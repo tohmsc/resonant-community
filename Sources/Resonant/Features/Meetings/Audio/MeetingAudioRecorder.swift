@@ -11,6 +11,19 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         case system
     }
 
+    private static let chunkFrameCount = 8192
+    private static let maxPendingWrites = 512
+
+    private struct AppendState: Sendable {
+        var isClosed = false
+        var pendingCount = 0
+        var droppedWriteCount = 0
+        var isPaused = false
+        var pauseStartedUptime: TimeInterval?
+        var completedPauses: [(start: TimeInterval, end: TimeInterval)] = []
+        var leadingSilenceByChannel: [Channel: TimeInterval] = [:]
+    }
+
     private let log = Logger.resonant("MeetingAudioRecorder")
     private let queue: DispatchQueue
     private let format = AVAudioFormat(
@@ -23,12 +36,16 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     private let micURL: URL
     private let systemURL: URL
     private let mixURL: URL
+    private let appendState = OSAllocatedUnfairLock(initialState: AppendState())
+    private let writeScratchBuffer: AVAudioPCMBuffer
+    private let silenceScratchBuffer: AVAudioPCMBuffer
 
     private var micFile: AVAudioFile?
     private var systemFile: AVAudioFile?
-    private var firstChunkUptimeByChannel: [Channel: TimeInterval] = [:]
+    private var wroteInitialSilenceChannels: Set<Channel> = []
     private var sampleCountByChannel: [Channel: Int] = [:]
     private var didFail = false
+    private var didFinalize = false
     private var didReportFailure = false
 
     /// Invoked at most once when audio capture stops being viable mid-session
@@ -36,8 +53,20 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     /// callers should surface this to the user before that happens silently.
     var onCaptureFailed: (@Sendable (String) -> Void)?
 
-    init(sessionID: UUID) throws {
+    init(sessionID: UUID, startedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) throws {
         queue = DispatchQueue(label: "com.resonance.resonant.meeting-audio.\(sessionID.uuidString.lowercased())")
+        let capacity = AVAudioFrameCount(Self.chunkFrameCount)
+        guard let writeScratch = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity),
+              let silenceScratch = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
+            throw MeetingAudioRecorderError.bufferAllocationFailed
+        }
+        silenceScratch.frameLength = capacity
+        if let silenceChannel = silenceScratch.floatChannelData?[0] {
+            silenceChannel.initialize(repeating: 0, count: Self.chunkFrameCount)
+        }
+        self.writeScratchBuffer = writeScratch
+        self.silenceScratchBuffer = silenceScratch
+
         let root = AppSupportPaths.resonantRoot()
             .appendingPathComponent("meetings-active/audio", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -49,17 +78,73 @@ final class MeetingAudioRecorder: @unchecked Sendable {
 
         micFile = try Self.makeFile(at: micURL, format: format)
         systemFile = try Self.makeFile(at: systemURL, format: format)
-        startedUptime = ProcessInfo.processInfo.systemUptime
+        self.startedUptime = startedUptime
+    }
+
+    func setPaused(_ paused: Bool, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        appendState.withLock { state in
+            guard state.isPaused != paused else { return }
+            state.isPaused = paused
+            if paused {
+                state.pauseStartedUptime = uptime
+            } else {
+                if let pauseStart = state.pauseStartedUptime {
+                    let end = max(pauseStart, uptime)
+                    state.completedPauses.append((start: pauseStart, end: end))
+                }
+                state.pauseStartedUptime = nil
+            }
+        }
+    }
+
+    func leadingSilenceSeconds(for channel: Channel) -> TimeInterval {
+        appendState.withLock { $0.leadingSilenceByChannel[channel] ?? 0 }
     }
 
     func append(_ samples: [Float], channel: Channel, uptime: TimeInterval) {
         guard !samples.isEmpty else { return }
 
-        queue.sync {
-            guard !didFail else { return }
+        let (accepted, totalDropped, leadingSilence) = appendState.withLock { state -> (Bool, Int, TimeInterval?) in
+            guard !state.isClosed else { return (false, 0, nil) }
+            guard state.pendingCount < Self.maxPendingWrites else {
+                state.droppedWriteCount += 1
+                return (false, state.droppedWriteCount, nil)
+            }
+            state.pendingCount += 1
+            let resolvedLeading: TimeInterval?
+            if state.leadingSilenceByChannel[channel] == nil {
+                let activeElapsed = MeetingChannelTimelineTracker.activeElapsed(
+                    at: uptime,
+                    startedUptime: startedUptime,
+                    completedPauses: state.completedPauses,
+                    activePauseStart: state.isPaused ? state.pauseStartedUptime : nil
+                )
+                // Only leading integer silence samples written to disk become part of the media timeline.
+                let discreteLeading = Double(Int((activeElapsed * format.sampleRate).rounded(.down))) / format.sampleRate
+                state.leadingSilenceByChannel[channel] = discreteLeading
+                resolvedLeading = discreteLeading
+            } else {
+                resolvedLeading = nil
+            }
+            return (true, 0, resolvedLeading)
+        }
+        guard accepted else {
+            if totalDropped == 1 || (totalDropped > 0 && totalDropped.isMultiple(of: 50)) {
+                log.warning("Meeting audio recorder queue full; dropped_chunks=\(totalDropped, privacy: .public)")
+            }
+            return
+        }
+
+        queue.async { [self] in
+            defer {
+                appendState.withLock { $0.pendingCount = max(0, $0.pendingCount - 1) }
+            }
+            guard !didFail && !didFinalize else { return }
 
             do {
-                try writeInitialSilenceIfNeeded(for: channel, firstChunkUptime: uptime)
+                if let leadingSilence {
+                    try writeInitialSilenceIfNeeded(for: channel, leadingSeconds: leadingSilence)
+                }
                 try write(samples, to: channel)
             } catch {
                 didFail = true
@@ -69,57 +154,66 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         }
     }
 
-    func finish() -> URL? {
-        queue.sync {
-            guard !didFail else {
-                discardUnlocked()
-                return nil
-            }
-
-            micFile = nil
-            systemFile = nil
-
-            let micSamples = sampleCountByChannel[.mic] ?? 0
-            let systemSamples = sampleCountByChannel[.system] ?? 0
-            guard micSamples > 0 || systemSamples > 0 else {
-                discardUnlocked()
-                return nil
-            }
-
-            do {
-                if FileManager.default.fileExists(atPath: mixURL.path) {
-                    try FileManager.default.removeItem(at: mixURL)
+    func finish() async -> URL? {
+        appendState.withLock { $0.isClosed = true }
+        return await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                didFinalize = true
+                guard !didFail else {
+                    discardUnlocked()
+                    continuation.resume(returning: nil)
+                    return
                 }
 
-                if micSamples > 0 && systemSamples > 0 {
-                    try mixTracks()
-                } else {
-                    let sourceURL = micSamples > 0 ? micURL : systemURL
-                    try FileManager.default.copyItem(at: sourceURL, to: mixURL)
-                }
-            } catch {
-                log.error("Failed to finalize meeting audio: \(error.localizedDescription)")
-                reportFailureUnlocked(error.localizedDescription)
-                discardUnlocked()
-                return nil
-            }
+                micFile = nil
+                systemFile = nil
 
-            cleanupStemFiles()
-            return mixURL
+                let micSamples = sampleCountByChannel[.mic] ?? 0
+                let systemSamples = sampleCountByChannel[.system] ?? 0
+                guard micSamples > 0 || systemSamples > 0 else {
+                    discardUnlocked()
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                do {
+                    if FileManager.default.fileExists(atPath: mixURL.path) {
+                        try FileManager.default.removeItem(at: mixURL)
+                    }
+
+                    if micSamples > 0 && systemSamples > 0 {
+                        try mixTracks()
+                    } else {
+                        let sourceURL = micSamples > 0 ? micURL : systemURL
+                        try FileManager.default.copyItem(at: sourceURL, to: mixURL)
+                    }
+                } catch {
+                    log.error("Failed to finalize meeting audio: \(error.localizedDescription)")
+                    reportFailureUnlocked(error.localizedDescription)
+                    discardUnlocked()
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                cleanupStemFiles()
+                continuation.resume(returning: mixURL)
+            }
         }
     }
 
-    func discard() {
-        queue.sync {
-            discardUnlocked()
+    func discard() async {
+        appendState.withLock { $0.isClosed = true }
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                didFinalize = true
+                discardUnlocked()
+                continuation.resume()
+            }
         }
     }
 
-    private func writeInitialSilenceIfNeeded(for channel: Channel, firstChunkUptime: TimeInterval) throws {
-        guard firstChunkUptimeByChannel[channel] == nil else { return }
-        firstChunkUptimeByChannel[channel] = firstChunkUptime
-
-        let leadingSeconds = max(0, firstChunkUptime - startedUptime)
+    private func writeInitialSilenceIfNeeded(for channel: Channel, leadingSeconds: TimeInterval) throws {
+        guard wroteInitialSilenceChannels.insert(channel).inserted else { return }
         let leadingSamples = Int((leadingSeconds * format.sampleRate).rounded(.down))
         guard leadingSamples > 0 else { return }
 
@@ -127,21 +221,18 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     }
 
     private func write(_ samples: [Float], to channel: Channel) throws {
+        guard let channelData = writeScratchBuffer.floatChannelData?[0] else {
+            throw MeetingAudioRecorderError.bufferAllocationFailed
+        }
         var offset = 0
         while offset < samples.count {
-            let count = min(samples.count - offset, 8192)
-            let chunk = Array(samples[offset..<(offset + count)])
-            guard let buffer = AVAudioPCMBuffer(
-                pcmFormat: format,
-                frameCapacity: AVAudioFrameCount(count)
-            ), let channelData = buffer.floatChannelData?[0] else {
-                throw MeetingAudioRecorderError.bufferAllocationFailed
+            let count = min(samples.count - offset, Self.chunkFrameCount)
+            writeScratchBuffer.frameLength = AVAudioFrameCount(count)
+            samples.withUnsafeBufferPointer { source in
+                guard let base = source.baseAddress else { return }
+                channelData.update(from: base + offset, count: count)
             }
-            buffer.frameLength = AVAudioFrameCount(count)
-            for index in 0..<count {
-                channelData[index] = chunk[index]
-            }
-            try file(for: channel)?.write(from: buffer)
+            try file(for: channel)?.write(from: writeScratchBuffer)
             sampleCountByChannel[channel, default: 0] += count
             offset += count
         }
@@ -150,20 +241,9 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     private func writeSilence(frameCount: Int, to channel: Channel) throws {
         var remaining = frameCount
         while remaining > 0 {
-            let count = min(remaining, 8192)
-            guard let buffer = AVAudioPCMBuffer(
-                pcmFormat: format,
-                frameCapacity: AVAudioFrameCount(count)
-            ) else {
-                throw MeetingAudioRecorderError.bufferAllocationFailed
-            }
-            buffer.frameLength = AVAudioFrameCount(count)
-            if let channelData = buffer.floatChannelData?[0] {
-                for index in 0..<count {
-                    channelData[index] = 0
-                }
-            }
-            try file(for: channel)?.write(from: buffer)
+            let count = min(remaining, Self.chunkFrameCount)
+            silenceScratchBuffer.frameLength = AVAudioFrameCount(count)
+            try file(for: channel)?.write(from: silenceScratchBuffer)
             sampleCountByChannel[channel, default: 0] += count
             remaining -= count
         }
@@ -173,18 +253,27 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         let micInput = try AVAudioFile(forReading: micURL)
         let systemInput = try AVAudioFile(forReading: systemURL)
         let mixOutput = try Self.makeFile(at: mixURL, format: format)
-        let chunkSize: AVAudioFrameCount = 8192
+        let chunkSize = AVAudioFrameCount(Self.chunkFrameCount)
+
+        guard let micBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize),
+              let systemBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize),
+              let outputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize)
+        else {
+            throw MeetingAudioRecorderError.bufferAllocationFailed
+        }
 
         while true {
-            guard let micBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize),
-                  let systemBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize),
-                  let outputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize)
-            else {
-                throw MeetingAudioRecorderError.bufferAllocationFailed
-            }
+            micBuffer.frameLength = 0
+            systemBuffer.frameLength = 0
 
-            try micInput.read(into: micBuffer)
-            try systemInput.read(into: systemBuffer)
+            // `read(into:)` throws at end of file rather than returning zero
+            // frames, so stop reading each track once it is exhausted.
+            if micInput.framePosition < micInput.length {
+                try micInput.read(into: micBuffer)
+            }
+            if systemInput.framePosition < systemInput.length {
+                try systemInput.read(into: systemBuffer)
+            }
 
             let frameCount = max(micBuffer.frameLength, systemBuffer.frameLength)
             guard frameCount > 0 else { break }

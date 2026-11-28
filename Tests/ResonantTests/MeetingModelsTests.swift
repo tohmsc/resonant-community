@@ -334,6 +334,55 @@ final class MeetingModelsTests: XCTestCase {
         XCTAssertEqual(aliases["participant:SPEAKER_0"], "Grace Hopper")
     }
 
+    func testMergedAliasesDoNotGuessOrScrambleMultiPartySpeakers() {
+        let captureContext = MeetingCaptureContext(
+            calendarEventID: "evt_multi",
+            scheduledStartAt: nil,
+            scheduledEndAt: nil,
+            organizerName: "taylor@example.com",
+            attendeeNames: ["alice@example.com", "bob@example.com", "taylor@example.com"],
+            attendeeEmails: ["alice@example.com", "bob@example.com", "taylor@example.com"],
+            conferencingURL: nil,
+            calendarName: nil,
+            title: "Team Sync",
+            recordingOrigin: .automatic
+        )
+
+        let aliases = MeetingSpeakerAliasResolver.mergedAliases(
+            existing: [:],
+            speakers: [.you, .participant(id: "SPEAKER_0"), .participant(id: "SPEAKER_1")],
+            captureContext: captureContext,
+            userDisplayName: "Taylor Morgan",
+            userEmail: "taylor@example.com"
+        )
+
+        XCTAssertEqual(aliases["you"], "Taylor Morgan")
+        // Multi-party speakers must NOT be blindly zipped to arbitrary attendee emails.
+        XCTAssertNil(aliases["participant:SPEAKER_0"])
+        XCTAssertNil(aliases["participant:SPEAKER_1"])
+
+        // Candidate attendees exclude the local user's email and stay available for manual assignment.
+        let candidates = MeetingSpeakerAliasResolver.candidateAttendeeLabels(
+            from: captureContext,
+            userDisplayName: "Taylor Morgan",
+            userEmail: "taylor@example.com"
+        )
+        XCTAssertEqual(candidates, ["alice@example.com", "bob@example.com"])
+    }
+
+    func testGroundedMeetingSummaryInputIncludesLiveNotesAndSpeakerWarning() {
+        let input = ConvexClient.groundedMeetingSummaryInput(
+            transcript: "You: Let's ship Friday.\nSpeaker 1: Sounds good.",
+            liveNotes: "Confirm launch checklist",
+            hasUnattributedSpeakers: true
+        )
+
+        XCTAssertTrue(input.contains("Never invent attendees or organizations"))
+        XCTAssertTrue(input.contains("do not guess which attendee spoke"))
+        XCTAssertTrue(input.contains("Confirm launch checklist"))
+        XCTAssertTrue(input.contains("Speaker 1: Sounds good."))
+    }
+
     // MARK: - normalizedMeetingURL
 
     func testNormalizedMeetingURLRecognizesGoogleMeet() {

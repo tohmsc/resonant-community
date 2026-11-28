@@ -41,14 +41,24 @@ extension ITNProcessor {
     }()
 
     /// "two thirds" → "2/3", "three quarters" → "3/4", "one half" → "1/2".
-    /// Plurality must agree ("two third" stays prose), and time-span phrasing
-    /// ("the last three quarters") is left alone.
-    func normalizingSpokenFractions(in text: String) -> String {
+    /// Plurality must agree ("two third" stays prose), "two quarters" stays
+    /// prose (coins/fiscal quarters), and time-span phrasing ("the last three
+    /// quarters") is left alone. Skipped denominators are shielded so NeMo's
+    /// fraction grammar (v0.3.4+) doesn't rewrite them into "2/4" or "3/4"
+    /// while still letting NeMo digitize the leading cardinal.
+    func normalizingSpokenFractions(in text: String) -> ProtectedPunctuation {
         var result = text
+        var replacements: [String: String] = [:]
         let nsText = text as NSString
         let matches = Self.spokenFractionPattern.matches(
             in: text, range: NSRange(location: 0, length: nsText.length)
         ).reversed()
+
+        func shieldDenominator(_ range: Range<String.Index>) {
+            let placeholder = "__resonantdenom\(replacements.count)__"
+            replacements[placeholder] = String(result[range])
+            result.replaceSubrange(range, with: placeholder)
+        }
 
         for match in matches {
             guard let fullRange = Range(match.range, in: result),
@@ -62,22 +72,35 @@ extension ITNProcessor {
                   let denominator = Self.fractionDenominatorValues[denominatorText] else { continue }
 
             let denominatorIsPlural = denominatorText.hasSuffix("s")
-            if numerator == 1, denominatorIsPlural { continue }
-            if numerator > 1, !denominatorIsPlural { continue }
-            if denominatorText == "half", numerator != 1 { continue }
+            if numerator == 1, denominatorIsPlural {
+                shieldDenominator(denominatorRange)
+                continue
+            }
+            if numerator > 1, !denominatorIsPlural {
+                shieldDenominator(denominatorRange)
+                continue
+            }
+            if denominatorText == "half", numerator != 1 {
+                shieldDenominator(denominatorRange)
+                continue
+            }
             // Nobody dictates the unreduced fraction 2/4 — "two quarters" is
             // coins or fiscal quarters, so it stays prose.
-            if denominator == 4, numerator == 2 { continue }
+            if denominator == 4, numerator == 2 {
+                shieldDenominator(denominatorRange)
+                continue
+            }
 
             if let preceding = Self.wordPreceding(match.range.location, in: nsText),
                Self.fractionBlockedPrecedingWords.contains(preceding) {
+                shieldDenominator(denominatorRange)
                 continue
             }
 
             result.replaceSubrange(fullRange, with: "\(numerator)/\(denominator)")
         }
 
-        return result
+        return ProtectedPunctuation(text: result, replacements: replacements)
     }
 
     private static let andAHalfPattern: NSRegularExpression = {

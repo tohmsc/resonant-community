@@ -277,6 +277,14 @@ enum DictationAudioAnalyzer {
         )
     }
 
+    /// Starts a best-effort VAD asset download while the user is speaking.
+    /// Recognition never awaits it; recovery only loads a complete local cache,
+    /// so key-up remains network-free without permanently losing Silero quality
+    /// for users who have never opened the Meetings feature.
+    static func prefetchVADModelIfNeeded() async {
+        await defaultSegmenter.prefetchModelIfNeeded()
+    }
+
     static func diagnose(
         audioSamples: [Float],
         segmenter: any DictationSpeechSegmenting = defaultSegmenter,
@@ -563,6 +571,7 @@ actor DictationVADSegmenter: DictationSpeechSegmenting {
     private var manager: VadManager?
     private var loadingTask: Task<VadManager, Error>?
     private var loadingGeneration: UUID?
+    private var prefetchTask: Task<Void, Never>?
 
     init(
         modelURLProvider: @escaping ModelURLProvider = { DictationVADSegmenter.cachedModelURL() },
@@ -578,6 +587,32 @@ actor DictationVADSegmenter: DictationSpeechSegmenting {
         let segments = try await manager.segmentSpeech(samples, config: config)
         try Task.checkCancellation()
         return segments
+    }
+
+    func prefetchModelIfNeeded() {
+        guard manager == nil,
+              loadingTask == nil,
+              prefetchTask == nil,
+              Self.cachedModelURL() == nil else {
+            return
+        }
+
+        prefetchTask = Task(priority: .utility) { [weak self] in
+            do {
+                try await Self.downloadModelCache()
+            } catch is CancellationError {
+                // App shutdown or a superseded prefetch.
+            } catch {
+                Logger.resonant("DictationVADSegmenter").debug(
+                    "Background VAD prefetch unavailable: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+            await self?.clearPrefetchTask()
+        }
+    }
+
+    private func clearPrefetchTask() {
+        prefetchTask = nil
     }
 
     private func resolveManager() async throws -> VadManager {
@@ -695,8 +730,7 @@ actor DictationVADSegmenter: DictationSpeechSegmenting {
         return modelURL
     }
 
-    /// Downloads the VAD helper only from an explicit model-download action.
-    nonisolated static func downloadModelCache() async throws {
+    private nonisolated static func downloadModelCache() async throws {
         guard cachedModelURL() == nil,
               let appSupport = FileManager.default.urls(
                 for: .applicationSupportDirectory,
@@ -707,16 +741,8 @@ actor DictationVADSegmenter: DictationSpeechSegmenting {
         let modelsDirectory = appSupport
             .appendingPathComponent("FluidAudio", isDirectory: true)
             .appendingPathComponent("Models", isDirectory: true)
-        try await DownloadUtils.downloadRepo(.vad, to: modelsDirectory)
-    }
-
-    /// Builds a VAD manager from an already-complete cache. This deliberately
-    /// avoids `VadManager()` because that convenience initializer downloads.
-    nonisolated static func makeCachedManager() throws -> VadManager {
-        guard let modelURL = cachedModelURL() else {
-            throw DictationVADSegmenterError.cachedModelUnavailable
-        }
-        return VadManager(config: .default, vadModel: try MLModel(contentsOf: modelURL))
+        ModelCacheBackupExclusion.excludeDirectory(modelsDirectory)
+        try await ModelHub.download(.vad, to: modelsDirectory)
     }
 
     private nonisolated static func isNonEmptyFile(

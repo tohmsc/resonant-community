@@ -122,6 +122,10 @@ final class ContextExtractor {
             captureRichContext: true
         )
 
+        if Self.isOwnProcess(request.processIdentifier) {
+            return await MainActor.run { Self.extractHotContext(from: request) }
+        }
+
         var hot = await Task.detached(priority: .userInitiated) {
             Self.extractHotContext(from: request)
         }.value
@@ -158,7 +162,7 @@ final class ContextExtractor {
     func extractCorrectionHotSnapshot(
         from app: NSRunningApplication?
     ) async -> CorrectionHotSnapshot? {
-        guard let app else { return nil }
+        guard let app, !Self.isOwnProcess(app.processIdentifier) else { return nil }
         let request = CorrectionExtractionRequest(
             processIdentifier: app.processIdentifier,
             bundleIdentifier: app.bundleIdentifier
@@ -177,6 +181,7 @@ final class ContextExtractor {
         hot: HotContext
     ) -> Task<ActiveRecipientContext?, Never>? {
         guard let app,
+              !Self.isOwnProcess(app.processIdentifier),
               ActiveRecipientEligibility.allows(hot: hot),
               let expectedTargetFingerprint = hot.targetFingerprint else {
             return nil
@@ -198,7 +203,7 @@ final class ContextExtractor {
         windowTitle: String,
         browserURL: String
     ) async -> ColdContext {
-        guard let app else { return ColdContext() }
+        guard let app, !Self.isOwnProcess(app.processIdentifier) else { return ColdContext() }
         let request = ColdExtractionRequest(
             processIdentifier: app.processIdentifier,
             bundleId: bundleId,
@@ -232,6 +237,22 @@ final class ContextExtractor {
 
     // MARK: - Extraction internals
 
+    /// AX requests aimed at our own process never leave it: AppKit answers
+    /// them on the calling thread. From a detached task that runs AppKit off
+    /// the main thread, and walking our app's children opens the status menu,
+    /// whose rebuild then trips a main-queue assertion (APPLE-IOS-YN, Y9).
+    /// Our own windows carry no dictation context worth a tree walk, so the
+    /// detached extractors skip them and the hot path reads them on main.
+    static func isOwnProcess(_ processIdentifier: pid_t) -> Bool {
+        processIdentifier == ProcessInfo.processInfo.processIdentifier
+    }
+
+    private static func isOwnProcess(_ element: AXUIElement) -> Bool {
+        var processIdentifier: pid_t = 0
+        guard AXUIElementGetPid(element, &processIdentifier) == .success else { return false }
+        return isOwnProcess(processIdentifier)
+    }
+
     private static func extractHotContext(from request: ExtractionRequest) -> HotContext {
         var hot = HotContext()
         hot.appName = request.appName
@@ -250,7 +271,7 @@ final class ContextExtractor {
         )
 
         if isBrowser(request.bundleId) {
-            hot.browserURL = browserURL(axApp: axApp)
+            hot.browserURL = browserURL(axApp: axApp, focusedElement: focused)
         }
 
         let targetProfile = TextInputTargetProfile(
@@ -323,7 +344,8 @@ final class ContextExtractor {
             processIdentifier: request.processIdentifier,
             bundleIdentifier: request.bundleIdentifier,
             isSensitiveInput: fingerprint?.isSensitiveInput,
-            targetFingerprint: fingerprint
+            targetFingerprint: fingerprint,
+            elementIdentity: CorrectionElementIdentity.capture(for: focused)
         )
     }
 
@@ -378,12 +400,14 @@ final class ContextExtractor {
                   ) else {
                 continue
             }
-            let frameKey = [
-                Int(scopeFrame.minX.rounded()),
-                Int(scopeFrame.minY.rounded()),
-                Int(scopeFrame.width.rounded()),
-                Int(scopeFrame.height.rounded()),
-            ].map(String.init).joined(separator: ":")
+            let frameValues = [
+                scopeFrame.minX,
+                scopeFrame.minY,
+                scopeFrame.width,
+                scopeFrame.height,
+            ].compactMap(AXGeometry.roundedInt)
+            guard frameValues.count == 4 else { continue }
+            let frameKey = frameValues.map(String.init).joined(separator: ":")
             guard seenFrames.insert(frameKey).inserted else { continue }
 
             let evidence = activeRecipientEvidence(
@@ -666,6 +690,12 @@ final class ContextExtractor {
         BrowserCatalog.isBrowser(bundleId)
     }
 
+    /// Prefers the focused page's own URL and only then hunts for the omnibox.
+    static func browserURL(axApp: AXUIElement, focusedElement: AXUIElement?) -> String {
+        let pageURL = webAreaURL(containing: focusedElement)
+        return pageURL.isEmpty ? browserURL(axApp: axApp) : pageURL
+    }
+
     static func browserURL(axApp: AXUIElement) -> String {
         let urlRoles: Set<String> = [kAXTextFieldRole, "AXComboBox"]
         var result = ""
@@ -684,6 +714,41 @@ final class ContextExtractor {
             return true
         }
         return result
+    }
+
+    /// Reads the page URL from the `AXWebArea` that encloses the focused
+    /// element. Chromium browsers (Brave, Chrome, Arc) nest the omnibox deeper
+    /// than `browserURL(axApp:)` walks, and the AppleScript fallback is skipped
+    /// during dictation, so without this the URL was empty for every Brave
+    /// dictation and URL-only surfaces (Workspace Gmail) went undetected.
+    /// Iframe web areas (e.g. `about:srcdoc` composers) are skipped so the
+    /// walk continues to the top-level page.
+    static func webAreaURL(containing element: AXUIElement?) -> String {
+        guard var current = element else { return "" }
+        for _ in 0..<64 {
+            var role: AnyObject?
+            AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &role)
+            if (role as? String) == "AXWebArea",
+               let url = webAreaURLString(current),
+               url.hasPrefix("http://") || url.hasPrefix("https://") {
+                return url
+            }
+            guard let parent = copyElementAttribute(current, kAXParentAttribute as CFString) else {
+                return ""
+            }
+            current = parent
+        }
+        return ""
+    }
+
+    private static func webAreaURLString(_ element: AXUIElement) -> String? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &value) == .success,
+              let value else {
+            return nil
+        }
+        if let url = value as? URL { return url.absoluteString }
+        return value as? String
     }
 
     /// Matches full URLs (`https://…`) and bare domains (`threads.net`, `linear.app/…`).
@@ -843,7 +908,7 @@ final class ContextExtractor {
         return snippets
     }
 
-    private static func focusedElement(axApp: AXUIElement) -> AXUIElement? {
+    static func focusedElement(axApp: AXUIElement) -> AXUIElement? {
         var focused: AnyObject?
         guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let element = focused,
@@ -901,57 +966,21 @@ final class ContextExtractor {
     }
 
     private static func frame(for element: AXUIElement) -> CGRect? {
-        guard let position = copyCGPointAttribute(
-            element,
-            kAXPositionAttribute as CFString
-        ),
-        let size = copyCGSizeAttribute(
-            element,
-            kAXSizeAttribute as CFString
-        ),
-        size.width > 0,
-        size.height > 0 else {
+        guard let position = AXGeometry.point(element, kAXPositionAttribute as CFString),
+              let size = AXGeometry.size(element, kAXSizeAttribute as CFString),
+              size.width > 0,
+              size.height > 0 else {
             return nil
         }
         return CGRect(origin: position, size: size)
     }
 
     private static func frameBucket(for element: AXUIElement) -> String? {
-        guard let position = copyCGPointAttribute(element, kAXPositionAttribute as CFString),
-              let size = copyCGSizeAttribute(element, kAXSizeAttribute as CFString) else {
+        guard let position = AXGeometry.point(element, kAXPositionAttribute as CFString),
+              let size = AXGeometry.size(element, kAXSizeAttribute as CFString) else {
             return nil
         }
-        let x = Int((position.x / 80).rounded())
-        let y = Int((position.y / 80).rounded())
-        let width = Int((size.width / 80).rounded())
-        let height = Int((size.height / 40).rounded())
-        return "\(x):\(y):\(width):\(height)"
-    }
-
-    private static func copyCGPointAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGPoint? {
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else {
-            return nil
-        }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgPoint else { return nil }
-        var point = CGPoint.zero
-        return AXValueGetValue(axValue, .cgPoint, &point) ? point : nil
-    }
-
-    private static func copyCGSizeAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGSize? {
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else {
-            return nil
-        }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgSize else { return nil }
-        var size = CGSize.zero
-        return AXValueGetValue(axValue, .cgSize, &size) ? size : nil
+        return AXGeometry.frameBucket(position: position, size: size)
     }
 
     private static func selectedRangeBucket(_ range: SelectionRange) -> String {
@@ -989,6 +1018,7 @@ final class ContextExtractor {
         visitor: (AXUIElement) -> Bool
     ) -> Bool {
         guard depth <= maxDepth else { return true }
+        if depth == 0, isOwnProcess(element) { return true }
         guard visitor(element) else { return false }
 
         var children: AnyObject?

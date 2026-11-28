@@ -75,7 +75,7 @@ final class PersonalizationConsumerStateTests: XCTestCase {
             (
                 "low latency",
                 Self.runtimeContext(lowLatencyMode: true),
-                .lowLatencyPaused
+                .available
             ),
             (
                 "no eligible terms",
@@ -202,6 +202,7 @@ final class PersonalizationConsumerStateTests: XCTestCase {
         let cases: [(PersonalizationCloudCleanupAvailability, Bool)] = [
             (.disabled, false),
             (.signedOut, false),
+            (.entitlementRequired, false),
             (.lowLatencyPaused, false),
             (.eligible, true),
             (.polishVerbatim, false),
@@ -243,14 +244,16 @@ final class PersonalizationConsumerStateTests: XCTestCase {
             cloudProcessingEnabled: Bool,
             lowLatencyMode: Bool,
             isLoggedIn: Bool,
+            hasUnlimitedAccess: Bool,
             polish: DictationPolishSettings,
             expected: PersonalizationCloudCleanupAvailability
         )] = [
-            ("all open", true, false, true, .standard, .eligible),
-            ("cloud off", false, false, true, .standard, .disabled),
-            ("signed out", true, false, false, .standard, .signedOut),
-            ("instant on", true, true, true, .standard, .lowLatencyPaused),
-            ("verbatim everywhere", true, false, true, verbatim, .polishVerbatim),
+            ("all open", true, false, true, true, .standard, .eligible),
+            ("cloud off", false, false, true, true, .standard, .disabled),
+            ("signed out", true, false, false, true, .standard, .signedOut),
+            ("free plan", true, false, true, false, .standard, .entitlementRequired),
+            ("instant on", true, true, true, true, .standard, .eligible),
+            ("verbatim everywhere", true, false, true, true, verbatim, .polishVerbatim),
         ]
 
         for testCase in cases {
@@ -258,6 +261,7 @@ final class PersonalizationConsumerStateTests: XCTestCase {
                 cloudProcessingEnabled: testCase.cloudProcessingEnabled,
                 lowLatencyMode: testCase.lowLatencyMode,
                 isLoggedIn: testCase.isLoggedIn,
+                hasUnlimitedAccess: testCase.hasUnlimitedAccess,
                 polishSettings: testCase.polish
             )
             XCTAssertEqual(resolved, testCase.expected, "mirror verdict for \(testCase.name)")
@@ -267,6 +271,8 @@ final class PersonalizationConsumerStateTests: XCTestCase {
                 cloudProcessingEnabled: testCase.cloudProcessingEnabled,
                 lowLatencyMode: testCase.lowLatencyMode,
                 isLoggedIn: testCase.isLoggedIn,
+                hasUnlimitedAccess: testCase.hasUnlimitedAccess,
+                isProEntitlement: testCase.hasUnlimitedAccess,
                 fallbackSenderName: nil,
                 recentTexts: []
             )

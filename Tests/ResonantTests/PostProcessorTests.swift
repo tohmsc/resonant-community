@@ -27,9 +27,9 @@ final class PostProcessorTests: XCTestCase {
         settings.bulletPointsEnabled = false
 
         let processor = PostProcessor(dictionaryStore: DictionaryStore())
-        let result = await processor.process("Iwanttousemyprotonmailemailmail@example. com.  ")
+        let result = await processor.process("Iwanttousemyprotonmailemailmail@sourcetms. com.  ")
 
-        XCTAssertEqual(result, "I want to use my proton mail email mail@example.com.")
+        XCTAssertEqual(result, "I want to use my proton mail email mail@sourcetms.com.")
     }
 
     func testCollapsedRunRepairLeavesPascalCaseIdentifiersIntact() {

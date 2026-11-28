@@ -34,7 +34,7 @@ struct HomeDetailPanel: View {
 
     private var selectedItem: FeedItem? {
         guard let id = appState.selectedFeedItemID else { return nil }
-        return appState.feedManager.items.first { $0.id == id }
+        return appState.feedManager.itemForDetail(id: id)
     }
 
     var body: some View {
@@ -222,6 +222,7 @@ private struct MemoDetailContent: View {
     @State private var titleDraft: String = ""
     @State private var isDistilling = false
     @State private var distillError: String?
+    @State private var distillUpgradeReason: PremiumFeatureBlockReason?
     @State private var isDistillSheetPresented = false
     @State private var distillPrompt = kDefaultMemoDistillPrompt
     @State private var didCopy = false
@@ -235,7 +236,8 @@ private struct MemoDetailContent: View {
     }
 
     private var canDistill: Bool {
-        AppFeatureVisibility.hostedServices && appState.authManager.isLoggedIn
+        appState.authManager.isLoggedIn
+            && appState.subscriptionAccess.snapshot.isFeatureAvailable
     }
 
     var body: some View {
@@ -308,31 +310,29 @@ private struct MemoDetailContent: View {
 
                 // Actions
                 HStack(spacing: 8) {
-                    if AppFeatureVisibility.hostedServices {
-                        if canDistill {
-                            Menu {
-                                Button("Quick summary") { runDistillation(prompt: kDefaultMemoDistillPrompt) }
-                                Button("Action items") { runDistillation(prompt: "Extract action items from this memo as a bulleted list.") }
-                                Button("Meeting recap") { runDistillation(prompt: "Write a brief recap of this meeting/conversation.") }
-                                Divider()
-                                Button("Custom prompt...") { isDistillSheetPresented = true }
-                            } label: {
-                                DetailIconButton(
-                                    systemImage: isDistilling ? "hourglass" : (memo?.distilledText != nil ? "text.document.fill" : "sparkles"),
-                                    tone: .accent,
-                                    tooltip: "Distill"
-                                )
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                        } else {
-                            Button {
-                                promptForSignIn()
-                            } label: {
-                                DetailIconButton(systemImage: "lock.fill", tone: .locked, tooltip: "Distill (sign in)")
-                            }
-                            .buttonStyle(.plain)
+                    if canDistill {
+                        Menu {
+                            Button("Quick summary") { runDistillation(prompt: kDefaultMemoDistillPrompt) }
+                            Button("Action items") { runDistillation(prompt: "Extract action items from this memo as a bulleted list.") }
+                            Button("Meeting recap") { runDistillation(prompt: "Write a brief recap of this meeting/conversation.") }
+                            Divider()
+                            Button("Custom prompt...") { isDistillSheetPresented = true }
+                        } label: {
+                            DetailIconButton(
+                                systemImage: isDistilling ? "hourglass" : (memo?.distilledText != nil ? "text.document.fill" : "sparkles"),
+                                tone: .accent,
+                                tooltip: "Distill"
+                            )
                         }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    } else {
+                        Button {
+                            promptForUpgrade()
+                        } label: {
+                            DetailIconButton(systemImage: "lock.fill", tone: .locked, tooltip: "Distill (Pro)")
+                        }
+                        .buttonStyle(.plain)
                     }
 
                     Button {
@@ -392,6 +392,7 @@ private struct MemoDetailContent: View {
         .onChange(of: item.id) { _, _ in
             titleDraft = memo?.displayTitle ?? ""
             distillError = nil
+            distillUpgradeReason = nil
         }
         .onChange(of: titleDraft) { _, newTitle in
             guard let memo else { return }
@@ -401,23 +402,32 @@ private struct MemoDetailContent: View {
 
     private func runDistillation(prompt: String) {
         guard let memo else { return }
-        guard AppFeatureVisibility.hostedServices else { return }
-        guard appState.authManager.isLoggedIn else {
-            distillError = "Sign in to distill memos."
+        let decision = appState.premiumFeatureDecision(for: .memoDistillation)
+        switch decision {
+        case .blocked(let reason):
+            distillUpgradeReason = reason
+            distillError = appState.presentPremiumUpgrade(for: .memoDistillation, source: "home_memo_distill", reason: reason)
             return
+        case .unlimited, .freeUseAvailable:
+            break
         }
 
         isDistilling = true
         distillError = nil
+        let allowFree = decision.consumesDailyUseOnSuccess
 
         Task {
             let requestText = "\(prompt)\n\nMemo title: \(memo.displayTitle)\n\nMemo transcript:\n\(memo.text)"
             let result = await appState.convexClient.processMemo(
                 text: requestText,
+                allowFreeUsage: allowFree,
                 modelRoute: .meetingSummary
             )?.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if let result, !result.isEmpty {
+                if allowFree {
+                    appState.recordSuccessfulPremiumFeatureUse(feature: .memoDistillation, source: "home_memo_distill")
+                }
                 await appState.memoManager.updateDistilledText(for: memo, distilledText: result)
             } else {
                 distillError = "Distillation failed. Try again."
@@ -426,10 +436,14 @@ private struct MemoDetailContent: View {
         }
     }
 
-    private func promptForSignIn() {
-        guard AppFeatureVisibility.hostedServices else { return }
-        distillError = "Sign in to distill memos."
-        appState.initiateLogin(source: "home_memo_distill")
+    private func promptForUpgrade() {
+        let decision = appState.premiumFeatureDecision(for: .memoDistillation)
+        guard case .blocked(let reason) = decision else {
+            appState.openProWalkthrough(feature: .memoDistillation, source: "home_memo_distill")
+            return
+        }
+        distillUpgradeReason = reason
+        distillError = appState.presentPremiumUpgrade(for: .memoDistillation, source: "home_memo_distill", reason: reason)
     }
 
     private func formatDate(_ date: Date) -> String {
@@ -791,6 +805,9 @@ private struct DictationFullFieldsSection: View {
             if let copied = entry.copiedToClipboard {
                 row("Copied to clipboard", copied ? "Yes" : "No")
             }
+            if let verification = entry.deliveryVerification {
+                row("Insertion", DeliveryVerification.historyLabel(for: verification))
+            }
             if let autoSent = entry.autoSent {
                 row("Auto-sent", autoSent ? "Yes" : "No")
             }
@@ -1114,6 +1131,32 @@ private struct MeetingMetadataStrip: View {
                         if let aliases = trimmed(meeting.speakerAliasesJSON) {
                             row("Speaker aliases", aliases)
                         }
+                        if let templateID = trimmed(meeting.templateID) {
+                            row("Template", MeetingTemplateStore.shared.template(for: templateID).name)
+                        }
+                        if let folderID = trimmed(meeting.folderID),
+                           let folder = MeetingFolderStore.shared.folder(for: folderID) {
+                            row("Folder", folder.name)
+                        }
+                        if let engine = trimmed(meeting.enhancedNotesEngine) {
+                            row("Synthesis engine", engine)
+                        }
+                        if !meeting.actionItems.isEmpty {
+                            row("Action items", "\(meeting.actionItems.count)")
+                        }
+                        if !meeting.bookmarks.isEmpty {
+                            row("Bookmarks", "\(meeting.bookmarks.count)")
+                        }
+
+                        Button {
+                            appState.openMeetingInWorkspace(id: meeting.id)
+                        } label: {
+                            Label("Open in Meetings", systemImage: "arrow.up.right.square")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .padding(.top, 4)
                     }
                 }
             } else {

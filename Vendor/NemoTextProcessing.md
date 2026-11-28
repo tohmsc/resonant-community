@@ -1,6 +1,6 @@
 # NemoTextProcessing Vendor Notes
 
-Vendored from [FluidInference/text-processing-rs](https://github.com/FluidInference/text-processing-rs) at commit `1b90efaef7585d9f07d0074eb4dd7b5232eb3c3d`.
+Vendored from [FluidInference/text-processing-rs](https://github.com/FluidInference/text-processing-rs) at tag `v0.3.4` (commit `2e0856474b82fd0a8b6f8d1820639b999331c7fe`).
 
 This package uses the upstream Rust FFI through the local XCFramework at `Vendor/NemoTextProcessing.xcframework`.
 

@@ -70,6 +70,10 @@ extension PasteManager.DeliveryFailure {
             return "secure_input_active"
         case .partialDelivery:
             return "partial_delivery"
+        case .destinationChanged:
+            return "destination_changed"
+        case .unsuitableFocus:
+            return "unsuitable_focus"
         }
     }
 }

@@ -100,7 +100,7 @@ final class DispatchRouteReplayEvaluatorTests: XCTestCase {
                         appName: "Terminal",
                         bundleId: "com.apple.Terminal",
                         windowTitle: "Conductor - Devin",
-                        focusedFieldContent: "cd /Users/dev/conductor/workspaces/example-project/feature-branch",
+                        focusedFieldContent: "cd /Users/example/conductor/workspaces/parakeet-swift/rabat",
                         visibleTextSnippets: ["devin task in conductor for parakeet-swift"]
                     )
                 ],

@@ -23,12 +23,6 @@ esac
 EXPECTED_BUNDLE_ID="$(RESONANT_RELEASE_BUILD="$PACKAGE_RELEASE_BUILD" resonant_effective_bundle_identifier "$PACKAGE_RELEASE_BUILD")"
 EXPECTED_APP_ENV="$(RESONANT_RELEASE_BUILD="$PACKAGE_RELEASE_BUILD" resonant_effective_app_environment "$PACKAGE_RELEASE_BUILD")"
 EXPECTED_CALLBACK_SCHEME="$(RESONANT_RELEASE_BUILD="$PACKAGE_RELEASE_BUILD" resonant_effective_callback_scheme "$PACKAGE_RELEASE_BUILD")"
-EXPECTED_DISTRIBUTION="$(resonant_effective_distribution "$ROOT_DIR/Sources/Resonant/Info.plist")"
-if [[ "$EXPECTED_DISTRIBUTION" == "community" ]]; then
-    EXPECTED_APP_BUNDLE_NAME="Resonant Community.app"
-else
-    EXPECTED_APP_BUNDLE_NAME="Resonant.app"
-fi
 
 if [[ "${RESONANT_CLEAN_BUILD:-0}" == "1" ]]; then
     swift package clean
@@ -48,12 +42,12 @@ resolve_existing_app_dir() {
     local -a candidates=()
 
     if [[ -n "${RESONANT_APP_OUTPUT_DIR:-}" ]]; then
-        candidates+=("${RESONANT_APP_OUTPUT_DIR}/$EXPECTED_APP_BUNDLE_NAME")
+        candidates+=("${RESONANT_APP_OUTPUT_DIR}/Resonant.app")
     fi
 
     candidates+=(
-        "$ROOT_DIR/.build/xcode/$CONFIGURATION_DIR/$EXPECTED_APP_BUNDLE_NAME"
-        "$source_products_dir/$EXPECTED_APP_BUNDLE_NAME"
+        "$ROOT_DIR/.build/xcode/$CONFIGURATION_DIR/Resonant.app"
+        "$source_products_dir/Resonant.app"
     )
 
     local candidate
@@ -89,11 +83,11 @@ SOURCE_EXECUTABLE="$SOURCE_PRODUCTS_DIR/Resonant"
 APP_DIR="$(resolve_existing_app_dir "$SOURCE_PRODUCTS_DIR")"
 
 if needs_repackage "$APP_DIR" "$SOURCE_EXECUTABLE"; then
-    APP_DIR="$(RESONANT_DISTRIBUTION="$EXPECTED_DISTRIBUTION" RESONANT_RELEASE_BUILD="$PACKAGE_RELEASE_BUILD" RESONANT_BUNDLE_IDENTIFIER="$EXPECTED_BUNDLE_ID" RESONANT_APP_ENV="$EXPECTED_APP_ENV" RESONANT_CALLBACK_SCHEME="$EXPECTED_CALLBACK_SCHEME" "$ROOT_DIR/scripts/package_app.sh" "$CONFIGURATION_INPUT" | tail -n 1)"
+    APP_DIR="$(RESONANT_RELEASE_BUILD="$PACKAGE_RELEASE_BUILD" RESONANT_BUNDLE_IDENTIFIER="$EXPECTED_BUNDLE_ID" RESONANT_APP_ENV="$EXPECTED_APP_ENV" RESONANT_CALLBACK_SCHEME="$EXPECTED_CALLBACK_SCHEME" "$ROOT_DIR/scripts/package_app.sh" "$CONFIGURATION_INPUT" | tail -n 1)"
 fi
 
 if [[ -z "$APP_DIR" || ! -d "$APP_DIR" ]]; then
-    echo "Error: could not resolve a packaged $EXPECTED_APP_BUNDLE_NAME to launch." >&2
+    echo "Error: could not resolve a packaged Resonant.app to launch." >&2
     exit 1
 fi
 

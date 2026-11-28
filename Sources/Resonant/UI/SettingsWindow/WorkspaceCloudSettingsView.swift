@@ -11,7 +11,7 @@ struct WorkspaceCloudSettingsView: View {
 
     var body: some View {
         @Bindable var settings = appState.settingsManager
-        let isLoggedIn = appState.authManager.isLoggedIn
+        let isSignedIn = appState.authManager.isLoggedIn
         let cloudSyncEnabled = Binding<Bool>(
             get: { settings.workspaceCloudUploadEnabled },
             set: { isEnabled in
@@ -24,20 +24,22 @@ struct WorkspaceCloudSettingsView: View {
         )
 
         SettingsPage(
-            title: "Cloud Sync",
-            subtitle: isLoggedIn
-                ? "Background uploads of workspace text. Off until you enable it."
-                : "Requires sign-in. Nothing uploads unless you enable it after signing in."
+            title: "Backup & Sync",
+            subtitle: isSignedIn
+                ? "Optional backup and sync. Resonant stays free and offline on this Mac."
+                : "Optional — Resonant stays free and offline on this Mac. Sign in to turn on backup and new-Mac restore."
         ) {
             SettingsBackLink(target: .workspace) {
                 appState.selectedSettingsTab = .workspace
             }
 
             SettingsCardSection("Sync") {
-                SettingsValueRow("Status", detail: statusDetail(isLoggedIn: isLoggedIn)) {
-                    Text(statusText)
-                        .font(.caption)
-                        .foregroundStyle(statusColor)
+                SettingsValueRow("Status", detail: statusDetail(hasCloudAccess: isSignedIn)) {
+                    HStack(spacing: 8) {
+                        Text(statusText)
+                            .font(.caption)
+                            .foregroundStyle(statusColor)
+                    }
                 }
 
                 if let progress = appState.workspaceCloudUploadState.progressFraction {
@@ -56,17 +58,17 @@ struct WorkspaceCloudSettingsView: View {
                 SettingsRowDivider()
                 SettingsToggleRow(
                     "Sync this workspace",
-                    detail: "Uploads workspace text for account search. Local sync remains on-device.",
+                    detail: "Uploads workspace text for optional backup and account search. Audio stays 100% on-device.",
                     isOn: cloudSyncEnabled
                 )
-                .disabled(!isLoggedIn && !settings.workspaceCloudUploadEnabled)
+                .disabled(!isSignedIn && !settings.workspaceCloudUploadEnabled)
             }
 
-            if settings.workspaceCloudUploadEnabled || canOfferCloudDataDeletion {
+            if settings.workspaceCloudUploadEnabled || canOfferCloudDataDeletion || !isSignedIn {
                 SettingsCardSection("Manage cloud data") {
                     SettingsValueRow(
                         "Cloud data",
-                        detail: cloudDataDetail(isLoggedIn: isLoggedIn)
+                        detail: cloudDataDetail(hasCloudAccess: isSignedIn)
                     ) {
                         HStack(spacing: 8) {
                             if settings.workspaceCloudUploadEnabled {
@@ -75,10 +77,10 @@ struct WorkspaceCloudSettingsView: View {
                                         await appState.uploadWorkspaceToCloud(enableBackgroundSync: true)
                                     }
                                 } label: {
-                                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                                    Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(!isLoggedIn || appState.workspaceCloudUploadState.isActive)
+                                .disabled(!isSignedIn || appState.workspaceCloudUploadState.isActive)
                             }
 
                             if canOfferCloudDataDeletion {
@@ -89,6 +91,15 @@ struct WorkspaceCloudSettingsView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .disabled(appState.workspaceCloudUploadState.isActive)
+                            }
+
+                            if !isSignedIn {
+                                Button {
+                                    appState.selectedSettingsTab = .account
+                                } label: {
+                                    Label("Sign in…", systemImage: "person.crop.circle")
+                                }
+                                .buttonStyle(.bordered)
                             }
                         }
                     }
@@ -103,7 +114,7 @@ struct WorkspaceCloudSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes uploaded workspace data from Resonant Cloud. Local workspace data on this Mac is not deleted.")
+            Text("This removes uploaded workspace data from your backup server. Local workspace data on this Mac is not deleted.")
         }
         .sheet(isPresented: $isShowingCloudConsent) {
             WorkspaceCloudConsentSheet(
@@ -118,22 +129,22 @@ struct WorkspaceCloudSettingsView: View {
         }
     }
 
-    private func statusDetail(isLoggedIn: Bool) -> String {
-        guard isLoggedIn else { return "Sign in before uploads can run." }
+    private func statusDetail(hasCloudAccess: Bool) -> String {
+        guard hasCloudAccess else { return "Sign in to turn on backup and new-Mac restore." }
         if appState.settingsManager.workspaceCloudUploadEnabled {
-            return "Background uploads are allowed for this workspace."
+            return "Background backups are allowed for this workspace."
         }
         return "Off until you enable it."
     }
 
-    private func cloudDataDetail(isLoggedIn: Bool) -> String {
+    private func cloudDataDetail(hasCloudAccess: Bool) -> String {
         if appState.settingsManager.workspaceCloudUploadEnabled {
             return "Sync now or remove uploaded workspace data."
         }
         if canOfferCloudDataDeletion {
             return "Remove previously uploaded workspace data."
         }
-        return isLoggedIn ? "No cloud data has been uploaded." : "Sign in to enable background sync."
+        return hasCloudAccess ? "No cloud data has been uploaded." : "Sign in to turn on backup and new-Mac restore."
     }
 
     private var statusText: String {
@@ -157,9 +168,8 @@ struct WorkspaceCloudSettingsView: View {
     private var statusColor: Color {
         switch appState.workspaceCloudUploadState {
         case .failed: .red
-        case .preparing, .uploading, .deleting: .blue
-        case .deleted: .green
-        case .idle, .succeeded: .secondary
+        case .preparing, .uploading, .deleting: .primary
+        case .idle, .succeeded, .deleted: .secondary
         }
     }
 
@@ -196,11 +206,11 @@ private struct WorkspaceCloudConsentSheet: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "cloud")
                     .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(.primary)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Enable Cloud Sync")
+                    Text("Enable Backup & Sync")
                         .font(.title3.weight(.semibold))
-                    Text("This uploads your workspace text to Resonant Cloud in the background. Local workspace sync remains on-device either way.")
+                    Text("This uploads your workspace text to your backup server in the background. Local workspace sync remains on-device either way.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

@@ -1,0 +1,279 @@
+@preconcurrency import AVFoundation
+import FluidAudio
+import Foundation
+
+/// Multilingual streaming dictation backed by NVIDIA Nemotron Unified ASR 0.6B
+/// (25 European languages + auto-detect, int8 FastConformer-RNNT on ANE).
+/// One leased decoder owns the streaming state until finish/cancel.
+final class NemotronUnifiedAdapter: StreamingDictationTranscriber, @unchecked Sendable {
+    let id = "nemotron-unified-multilingual-int8"
+    let displayName = "Nemotron Unified (Beta)"
+    let description = "25 European languages · transcribes while you speak · Apple Neural Engine"
+    let downloadSizeBytes: Int64 = 650_000_000
+    let modelURL = URL(string: "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml")
+    let supportedLanguageCodes: Set<String> = Set(
+        NemotronUnifiedLanguage.allCases
+            .filter { $0 != .auto }
+            .map(\.rawValue)
+    )
+    let supportsAutoLanguageDetection = true
+    let supportsDiskBackedURLTranscription = true
+    let requiresDownload = true
+
+    private let lock = NSLock()
+    private var engine: NemotronUnifiedEngine?
+
+    private static let defaultConfig = UnifiedConfig(family: .nemotronMultilingual(.auto))
+    private static let repo = UnifiedModelFamily.nemotronMultilingual(.auto).repo
+    private static var root: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("FluidAudio/Models", isDirectory: true)
+    }
+    private static var directory: URL { root.appendingPathComponent(repo.folderName, isDirectory: true) }
+
+    var isLoaded: Bool { lock.withLock { engine != nil } }
+
+    var isDownloaded: Bool {
+        let family = UnifiedModelFamily.nemotronMultilingual(.auto)
+        let files = [
+            family.streamingEncoderFile(precision: .int8, contextSuffix: Self.defaultConfig.contextSuffix),
+            family.decoderFile,
+            family.jointDecisionFile,
+            family.vocab,
+        ]
+        return files.allSatisfy { name in
+            let url = Self.directory.appendingPathComponent(name)
+            if name.hasSuffix(".mlmodelc") {
+                return ["coremldata.bin", "model.mil", "weights/weight.bin"].allSatisfy {
+                    let path = url.appendingPathComponent($0).path
+                    return ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0) > 0
+                }
+            }
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    static func mapLanguage(_ language: String?) -> NemotronUnifiedLanguage {
+        guard let language, !language.isEmpty else { return .auto }
+        let normalized = language.lowercased()
+        if normalized == "auto" { return .auto }
+        let baseCode = normalized.split(separator: "-").first.map(String.init) ?? normalized
+        return NemotronUnifiedLanguage(rawValue: baseCode) ?? .auto
+    }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
+        let manager = StreamingUnifiedAsrManager(
+            config: Self.defaultConfig,
+            encoderPrecision: .int8
+        )
+        try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
+            try await manager.loadModels(to: Self.root) { onProgress(ModelDownloadProgress($0)) }
+        }
+        lock.withLock {
+            engine = NemotronUnifiedEngine(
+                manager: manager,
+                loadedLanguage: .auto,
+                modelDirectory: Self.directory
+            )
+        }
+    }
+
+    func load() async throws {
+        guard !isLoaded else { return }
+        guard isDownloaded else { throw TranscriberError.notDownloaded }
+        let manager = StreamingUnifiedAsrManager(
+            config: Self.defaultConfig,
+            encoderPrecision: .int8
+        )
+        try await manager.loadModels(from: Self.directory)
+        lock.withLock {
+            engine = NemotronUnifiedEngine(
+                manager: manager,
+                loadedLanguage: .auto,
+                modelDirectory: Self.directory
+            )
+        }
+    }
+
+    func unload() { lock.withLock { engine = nil } }
+
+    func purgeDownloadedModel() {
+        unload()
+        try? FileManager.default.removeItem(at: Self.directory)
+    }
+
+    func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder {
+        guard let engine = lock.withLock({ engine }) else { throw TranscriberError.notLoaded }
+        let resolvedLanguage = Self.mapLanguage(language)
+        return try await engine.acquire(language: resolvedLanguage)
+    }
+
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String {
+        try await transcribeDetailed(audioSamples: audioSamples, language: language).text
+    }
+
+    func transcribeDetailed(audioSamples: [Float], language: String?) async throws -> DetailedTranscription {
+        if !isLoaded { try await load() }
+        let decoder = try await makeDictationStream(language: language)
+        do {
+            let prepared = try TranscriberAudioSupport.preparedInput(audioSamples)
+            let samples = prepared.preparedSamples
+            for offset in stride(from: 0, to: samples.count, by: 16_000) {
+                try Task.checkCancellation()
+                _ = try await decoder.append(Array(samples[offset..<min(offset + 16_000, samples.count)]))
+            }
+            let result = try await decoder.finish()
+            return DetailedTranscription(
+                text: result.text,
+                tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(result.tokenTimings, for: prepared)
+            )
+        } catch {
+            await decoder.cancel()
+            throw error
+        }
+    }
+
+    func transcribe(audioURL: URL, language: String?) async throws -> String {
+        try await transcribeDetailed(audioURL: audioURL, language: language).text
+    }
+
+    func transcribeDetailed(audioURL: URL, language: String?) async throws -> DetailedTranscription {
+        if !isLoaded { try await load() }
+        let decoder = try await makeDictationStream(language: language)
+        do {
+            let file = try AVAudioFile(forReading: audioURL)
+            let converter = AudioConverter()
+            let format = file.processingFormat
+            guard let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(format.sampleRate)) else {
+                throw TranscriberError.transcriptionFailed("Cannot read recording")
+            }
+            while file.framePosition < file.length {
+                try Task.checkCancellation()
+                try file.read(into: chunk)
+                guard chunk.frameLength > 0 else {
+                    throw TranscriberError.transcriptionFailed("Incomplete recording")
+                }
+                _ = try await decoder.append(converter.resampleBuffer(chunk))
+            }
+            return try await decoder.finish()
+        } catch {
+            await decoder.cancel()
+            throw error
+        }
+    }
+}
+
+private actor NemotronUnifiedEngine {
+    private var manager: StreamingUnifiedAsrManager
+    private var loadedLanguage: NemotronUnifiedLanguage
+    private let modelDirectory: URL
+    private var owner: UUID?
+
+    init(
+        manager: StreamingUnifiedAsrManager,
+        loadedLanguage: NemotronUnifiedLanguage,
+        modelDirectory: URL
+    ) {
+        self.manager = manager
+        self.loadedLanguage = loadedLanguage
+        self.modelDirectory = modelDirectory
+    }
+
+    func acquire(language: NemotronUnifiedLanguage) async throws -> NemotronUnifiedDecoder {
+        guard owner == nil else {
+            throw TranscriberError.transcriptionFailed("Speech decoder is still finishing")
+        }
+        let id = UUID()
+        owner = id
+        do {
+            if language != loadedLanguage {
+                let nextManager = StreamingUnifiedAsrManager(
+                    config: UnifiedConfig(family: .nemotronMultilingual(language)),
+                    encoderPrecision: .int8
+                )
+                try await nextManager.loadModels(from: modelDirectory)
+                await manager.cleanup()
+                manager = nextManager
+                loadedLanguage = language
+            } else {
+                try await manager.reset()
+            }
+            return NemotronUnifiedDecoder(manager: manager, engine: self, id: id)
+        } catch {
+            owner = nil
+            throw error
+        }
+    }
+
+    func release(_ id: UUID) {
+        if owner == id { owner = nil }
+    }
+}
+
+private actor NemotronUnifiedDecoder: DictationStreamingDecoder {
+    let manager: StreamingUnifiedAsrManager
+    let engine: NemotronUnifiedEngine
+    let id: UUID
+    private var finished = false
+    private var sampleCount = 0
+    private var accumulatedTimings: [TranscriptTokenTiming] = []
+
+    init(manager: StreamingUnifiedAsrManager, engine: NemotronUnifiedEngine, id: UUID) {
+        self.manager = manager
+        self.engine = engine
+        self.id = id
+    }
+
+    func append(_ samples: [Float]) async throws -> String {
+        guard !finished else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard !samples.isEmpty else { return await manager.getPartialTranscript() }
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channel = pcm.floatChannelData?[0]
+        else {
+            throw TranscriberError.transcriptionFailed("Cannot prepare audio")
+        }
+        pcm.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
+        try await manager.appendAudio(pcm)
+        try await manager.processBufferedAudio()
+        drainTimings(await manager.consumeTokenTimings())
+        sampleCount += samples.count
+        return await manager.getPartialTranscript()
+    }
+
+    func finish() async throws -> DetailedTranscription {
+        guard !finished else { throw CancellationError() }
+        let text = try await manager.finish()
+        drainTimings(await manager.consumeTokenTimings())
+        finished = true
+        await engine.release(id)
+        return DetailedTranscription(
+            text: text,
+            tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(
+                accumulatedTimings,
+                originalSampleCount: sampleCount
+            )
+        )
+    }
+
+    func cancel() async {
+        guard !finished else { return }
+        finished = true
+        try? await manager.reset()
+        await engine.release(id)
+    }
+
+    private func drainTimings(_ timings: [TokenTiming]) {
+        for timing in timings {
+            accumulatedTimings.append(
+                TranscriptTokenTiming(
+                    token: timing.token,
+                    startTime: timing.startTime,
+                    endTime: timing.endTime
+                )
+            )
+        }
+    }
+}

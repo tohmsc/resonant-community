@@ -125,8 +125,13 @@ actor ParakeetVocabularyBoostEngine {
         _ result: ASRResult,
         audioSamples: [Float],
         languageHint: Language?,
-        selectedLanguage: String?
+        selectedLanguage: String?,
+        acousticScores: AcousticScores? = nil
     ) async -> (result: ASRResult, audit: VocabularyBoostAudit?) {
+        // Scores started beside the decode are only wanted on the path that
+        // reaches the rescorer; every other exit stops them.
+        var consumedAcousticScores = false
+        defer { if !consumedAcousticScores { acousticScores?.cancel() } }
         let configuration = await runtimeConfigurationProvider()
         let tokenTimings = result.tokenTimings
         let transcriptIsEmpty = result.text
@@ -167,10 +172,13 @@ actor ParakeetVocabularyBoostEngine {
         }
 
         do {
-            let spot = try await spotter.spotKeywordsWithLogProbs(
-                audioSamples: audioSamples,
-                customVocabulary: vocabulary
-            )
+            consumedAcousticScores = true
+            let spot: CtcKeywordSpotter.SpotKeywordsResult
+            if let acousticScores, let early = try await Self.value(of: acousticScores) {
+                spot = early
+            } else {
+                spot = try await Self.acousticScores(of: audioSamples, using: spotter)
+            }
             guard !spot.logProbs.isEmpty else {
                 await record(.attempted(result: .noChange, language: attemptLanguage))
                 return (result, nil)
@@ -238,14 +246,24 @@ actor ParakeetVocabularyBoostEngine {
                 ))
             }
 
-            if vetoCount > 0 {
+            // The rebuilt text becomes the raw transcript, so no later guard
+            // compares it with the decode. A rescore that fused words beyond
+            // a term, or split one, is treated like a veto.
+            let breaksWordBoundaries = Self.rescoreBreaksWordBoundaries(
+                original: result.text,
+                rescored: output.text,
+                language: languageHint?.rawValue,
+                terms: terms.map(\.text)
+            )
+
+            if vetoCount > 0 || breaksWordBoundaries {
                 // The rescorer hands back fully rebuilt text without span
                 // positions, so the surviving replacements can't be
                 // re-applied selectively. Fail open to the raw decode: a
                 // veto means the rescore overwrote real speech. Survivors
                 // are audited as dropped-with-veto, not applied.
                 Self.log.info(
-                    "Vocabulary boost vetoed realWordReplacements=\(vetoCount, privacy: .public); keeping original decode"
+                    "Vocabulary boost vetoed realWordReplacements=\(vetoCount, privacy: .public) wordBoundary=\(breaksWordBoundaries, privacy: .public); keeping original decode"
                 )
                 let audit = VocabularyBoostAudit(decisions: decisions.map { decision in
                     guard decision.outcome == .applied else { return decision }
@@ -294,6 +312,85 @@ actor ParakeetVocabularyBoostEngine {
         }
     }
 
+    // MARK: - Scoring beside the decode
+
+    /// The CTC model's pass over a clip, started before its transcript exists.
+    /// Nil when the pass was not worth starting or its assets are unavailable.
+    typealias AcousticScores = Task<CtcKeywordSpotter.SpotKeywordsResult?, Error>
+
+    /// Starts the CTC pass for `audioSamples` so it overlaps the TDT decode
+    /// instead of following it. The pass reads only the audio, and on a replay
+    /// of real recordings it took about three quarters as long as the decode
+    /// itself — all of it between key release and paste when run afterwards.
+    ///
+    /// Hand the returned task to `rescoredResult`, which uses it when the
+    /// transcript clears the preflight and cancels it otherwise.
+    ///
+    /// Auto language keeps its rule that nothing is loaded before the
+    /// transcript's language is known: there the pass starts only on assets an
+    /// earlier English dictation already built. The one case that spends a
+    /// pass for nothing is such a session's next dictation turning out not to
+    /// be English.
+    nonisolated func startAcousticScores(
+        audioSamples: [Float],
+        selectedLanguage: String?
+    ) -> AcousticScores {
+        Task {
+            try await self.acousticScoresIfLikelyNeeded(
+                audioSamples: audioSamples,
+                selectedLanguage: selectedLanguage
+            )
+        }
+    }
+
+    private func acousticScoresIfLikelyNeeded(
+        audioSamples: [Float],
+        selectedLanguage: String?
+    ) async throws -> CtcKeywordSpotter.SpotKeywordsResult? {
+        let configuration = await runtimeConfigurationProvider()
+        guard configuration.enabled,
+              let language = VocabularyBoostAttemptRouter.languageMode(for: selectedLanguage)
+        else { return nil }
+        switch language {
+        case .explicitEnglish:
+            guard modelDownloadedProvider() else { return nil }
+            let terms = Self.normalizedTerms(await termsProvider())
+            guard !terms.isEmpty else { return nil }
+            try Task.checkCancellation()
+            guard await prepareAssetsForAttempt(terms.map(\.text)) else { return nil }
+        case .automaticConditional:
+            break
+        }
+        guard let spotter, vocabulary != nil else { return nil }
+        try Task.checkCancellation()
+        return try await Self.acousticScores(of: audioSamples, using: spotter)
+    }
+
+    /// The CTC log-probabilities for a clip. The spotter's own keyword search
+    /// is skipped by handing it no terms: rescoring reads only the
+    /// log-probabilities, which do not depend on the vocabulary, and that
+    /// search is most of the pass in an unoptimized build.
+    private static func acousticScores(
+        of audioSamples: [Float],
+        using spotter: CtcKeywordSpotter
+    ) async throws -> CtcKeywordSpotter.SpotKeywordsResult {
+        try await spotter.spotKeywordsWithLogProbs(
+            audioSamples: audioSamples,
+            customVocabulary: CustomVocabularyContext(terms: [])
+        )
+    }
+
+    /// Waits for scores started earlier; cancelling the wait stops them.
+    private static func value(
+        of scores: AcousticScores
+    ) async throws -> CtcKeywordSpotter.SpotKeywordsResult? {
+        try await withTaskCancellationHandler {
+            try await scores.value
+        } onCancel: {
+            scores.cancel()
+        }
+    }
+
     /// Records the long-form constant-memory bypass through the same preflight
     /// policy as in-memory attempts. It never loads the audio or retains text.
     func recordDiskBackedBypass(selectedLanguage: String?) async {
@@ -318,7 +415,6 @@ actor ParakeetVocabularyBoostEngine {
     func prewarm(selectedLanguage: String?) async {
         let configuration = await runtimeConfigurationProvider()
         guard configuration.enabled,
-              !configuration.lowLatencyMode,
               VocabularyBoostAttemptRouter.languageMode(for: selectedLanguage)
                 == .explicitEnglish,
               modelDownloadedProvider() else { return }
@@ -427,6 +523,21 @@ actor ParakeetVocabularyBoostEngine {
     /// near-neighbor of what was actually heard; the exact spoken → written
     /// pairs a curated term is built from still rewrite text in the dictionary
     /// layer, which is where a distant replacement belongs.
+    /// Whether a rescore joined words into something other than a
+    /// vocabulary term or real word, or split a word into pieces.
+    nonisolated static func rescoreBreaksWordBoundaries(
+        original: String,
+        rescored: String,
+        language: String?,
+        terms: [String]
+    ) -> Bool {
+        WordBoundaryGuard.restore(
+            before: original,
+            after: rescored,
+            policy: .stage(language: language, knownTerms: terms)
+        ).changedText
+    }
+
     nonisolated static func replacementVetoed(
         original: String,
         replacement: String?,

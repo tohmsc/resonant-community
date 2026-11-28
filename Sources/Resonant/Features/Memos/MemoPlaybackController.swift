@@ -54,6 +54,24 @@ final class MemoPlaybackController: NSObject, ObservableObject, AVAudioPlayerDel
         currentTime = clamped
     }
 
+    func play(for memoID: UUID, audioURL: URL, at time: TimeInterval) {
+        do {
+            if playingMemoID != memoID {
+                try loadPlayer(for: memoID, audioURL: audioURL)
+            }
+            guard let player else { return }
+            let clamped = min(max(time, 0), player.duration)
+            player.currentTime = clamped
+            currentTime = clamped
+            player.rate = playbackRate
+            player.play()
+            isPlaying = true
+            startProgressTimer()
+        } catch {
+            stop()
+        }
+    }
+
     func setRate(_ rate: Float) {
         playbackRate = rate
         player?.rate = rate

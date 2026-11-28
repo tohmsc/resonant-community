@@ -3,12 +3,37 @@ import Accelerate
 import CoreAudio
 import FluidAudio
 import Foundation
+import ObjCExceptionCatcher
 import os
+
+/// Engine setup failures that AVFAudio reports as Objective-C exceptions or
+/// unusable formats. Thrown so start, resume, and restart treat them like any
+/// other setup error instead of crashing.
+enum HotMicAudioEngineError: LocalizedError, Equatable {
+    case invalidInputFormat(sampleRate: Double, channelCount: AVAudioChannelCount)
+    case tapInstallFailed(String)
+    case engineStartFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidInputFormat(let sampleRate, let channelCount):
+            // %.0f, not Int(_:), which traps on the NaN or infinite rates rejected here.
+            let rate = String(format: "%.0f", sampleRate)
+            return "The microphone reported an unusable format (\(rate) Hz, \(channelCount) channels)."
+        case .tapInstallFailed(let reason):
+            return "The microphone tap could not be installed: \(reason)"
+        case .engineStartFailed(let reason):
+            return "The microphone could not start: \(reason)"
+        }
+    }
+}
 
 @MainActor
 final class HotMicManager {
 
-    var onPasteTriggered: ((String) async -> Void)?
+    /// The post-processed payload and the transcript it came from, so the
+    /// delivery check can compare the two.
+    var onPasteTriggered: ((_ text: String, _ rawTranscript: String) async -> Void)?
     var onStateUpdate: ((Float, String) -> Void)?
     var onFatalError: ((String) -> Void)?
 
@@ -43,6 +68,8 @@ final class HotMicManager {
     private static let healthTimeoutSeconds: TimeInterval = 10
     private static let maxRestartAttempts = 3
     private static let configChangeCooldownSeconds: TimeInterval = 3
+    /// How long a stopped engine stays alive before its final release.
+    nonisolated static let engineReleaseDelay: TimeInterval = 5
 
     init(postProcessor: PostProcessor) {
         self.postProcessor = postProcessor
@@ -170,7 +197,11 @@ final class HotMicManager {
         do {
             try await manager.reset()
             guard generation == lifecycleGeneration, !Task.isCancelled else { return }
-            let uid = SettingsManager.shared.inputDeviceUID
+            let device = await AudioInputDeviceManager.configuredDevice(using: SettingsManager.shared)
+            guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+            guard let uid = device?.id else {
+                throw AudioRecorderError.noInputDevice
+            }
             storedInputDeviceUID = uid
             try await setupAudioEngineOffMain(inputDeviceUID: uid)
             guard generation == lifecycleGeneration, !Task.isCancelled else {
@@ -258,7 +289,7 @@ final class HotMicManager {
         isProcessingPaste = true
         defer { isProcessingPaste = false }
 
-        let finalText = await postProcessor.process(rawPayload)
+        let finalText = await postProcessor.process(rawPayload, language: SettingsManager.shared.transcriptionLanguage)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !finalText.isEmpty else {
@@ -267,7 +298,7 @@ final class HotMicManager {
         }
 
         SentryManager.shared.hotMicDispatch(wordCount: finalText.split(separator: " ").count)
-        await onPasteTriggered?(finalText)
+        await onPasteTriggered?(finalText, rawPayload)
         await resetAndClearDisplay(manager)
     }
 
@@ -298,9 +329,10 @@ final class HotMicManager {
         }
         healthWatchdogTask = nil
         levelPollingTask = nil
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
-        audioEngine = nil
+        if let engine = audioEngine {
+            audioEngine = nil
+            Self.retireEngine(engine, removingTap: true)
+        }
         updateConsumerTask = nil
         restartTask = nil
         isRestarting.withLock { $0 = false }
@@ -324,31 +356,67 @@ final class HotMicManager {
 
         let engine = try await Task.detached(priority: .userInitiated) {
             let engine = AVAudioEngine()
+            var inputNodeReady = false
+            do {
+                if let uid = inputDeviceUID {
+                    try Self.setInputDevice(uid: uid, on: engine)
+                }
 
-            if let uid = inputDeviceUID {
-                Self.setInputDevice(uid: uid, on: engine)
+                let inputNode = engine.inputNode
+                inputNodeReady = true
+                let format = try Self.tapFormat(
+                    hardware: inputNode.inputFormat(forBus: 0),
+                    current: inputNode.outputFormat(forBus: 0)
+                )
+                let forwarder = manager.map(StreamingAudioForwarder.init)
+
+                let tapBlock: AVAudioNodeTapBlock = { buffer, _ in
+                    timestampRef.withLock { $0 = Date() }
+
+                    guard let forwarder else { return }
+
+                    // Meter before forwarding. The first channel read builds the
+                    // buffer's channel-pointer table without a lock; racing the
+                    // recognizer's first read, either side could get a NULL
+                    // channel (the APPLE-IOS-XB race).
+                    if let channelData = buffer.floatChannelData?[0] {
+                        let frameLength = vDSP_Length(buffer.frameLength)
+                        var rms: Float = 0
+                        vDSP_rmsqv(channelData, 1, &rms, frameLength)
+                        let level = min(1.0, rms * 5.0)
+                        levelRef.withLock { $0 = level }
+                    }
+
+                    forwarder.send(buffer)
+                }
+
+                // AVFAudio raises NSExceptions, not Swift errors, from both calls,
+                // e.g. when the hardware format changes after `tapFormat` read it
+                // (APPLE-IOS-ER). Rethrow them so start, resume, and restart recover.
+                if let exception = ObjCTryCatch({
+                    inputNode.installTap(onBus: 0, bufferSize: 4096, format: format, block: tapBlock)
+                }) {
+                    throw HotMicAudioEngineError.tapInstallFailed(exception.reason ?? exception.name.rawValue)
+                }
+
+                var startError: Error?
+                if let exception = ObjCTryCatch({
+                    do {
+                        try engine.start()
+                    } catch {
+                        startError = error
+                    }
+                }) {
+                    throw HotMicAudioEngineError.engineStartFailed(exception.reason ?? exception.name.rawValue)
+                }
+                if let startError {
+                    throw startError
+                }
+                return engine
+            } catch {
+                Self.retireEngine(engine, removingTap: inputNodeReady)
+                throw error
             }
-
-            let inputNode = engine.inputNode
-            let format = inputNode.outputFormat(forBus: 0)
-
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak manager] buffer, _ in
-                timestampRef.withLock { $0 = Date() }
-
-                guard let manager else { return }
-
-                Task { await manager.streamAudio(buffer) }
-
-                guard let channelData = buffer.floatChannelData?[0] else { return }
-                let frameLength = vDSP_Length(buffer.frameLength)
-                var rms: Float = 0
-                vDSP_rmsqv(channelData, 1, &rms, frameLength)
-                let level = min(1.0, rms * 5.0)
-                levelRef.withLock { $0 = level }
-            }
-
-            try engine.start()
-            return engine
         }.value
 
         audioEngine = engine
@@ -411,6 +479,14 @@ final class HotMicManager {
         }
     }
 
+    func recoverUnavailableInput(devices: [AudioInputDevice], lidClosed: Bool) {
+        guard isActive, let uid = storedInputDeviceUID else { return }
+        let route = MicrophoneRoutingPolicy.candidates(
+            devices: devices, selection: .device(uid), priorityUIDs: [], lidClosed: lidClosed
+        ).first
+        if route?.id != uid { restartEngine() }
+    }
+
     private func restartEngine(attempt: Int = 1) {
         guard isRestarting.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
         guard isActive else {
@@ -424,10 +500,9 @@ final class HotMicManager {
         }
 
         if let engine = audioEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            audioEngine = nil
+            Self.retireEngine(engine, removingTap: true)
         }
-        audioEngine = nil
 
         restartTask?.cancel()
         restartTask = Task { [weak self] in
@@ -438,7 +513,16 @@ final class HotMicManager {
             }
 
             do {
-                try await self.setupAudioEngineOffMain(inputDeviceUID: self.storedInputDeviceUID)
+                let device = await AudioInputDeviceManager.configuredDevice(using: SettingsManager.shared)
+                guard self.isActive, !Task.isCancelled else {
+                    self.isRestarting.withLock { $0 = false }
+                    return
+                }
+                guard let device else {
+                    throw AudioRecorderError.noInputDevice
+                }
+                self.storedInputDeviceUID = device.id
+                try await self.setupAudioEngineOffMain(inputDeviceUID: device.id)
                 guard self.isActive, !Task.isCancelled else {
                     self.teardownPipeline()
                     return
@@ -468,7 +552,7 @@ final class HotMicManager {
 
     /// Shared with DictationLivePreviewController — binds an AVAudioEngine's
     /// input to a specific CoreAudio device by UID.
-    nonisolated static func setInputDevice(uid: String, on engine: AVAudioEngine) {
+    nonisolated static func setInputDevice(uid: String, on engine: AVAudioEngine) throws {
         var propSize: UInt32 = 0
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -497,11 +581,11 @@ final class HotMicManager {
             }
         }
 
-        guard targetDeviceID != 0 else { return }
+        guard targetDeviceID != 0 else { throw AudioRecorderError.noInputDevice }
 
         if let audioUnit = engine.inputNode.audioUnit {
             var deviceID = targetDeviceID
-            AudioUnitSetProperty(
+            let status = AudioUnitSetProperty(
                 audioUnit,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
@@ -509,6 +593,68 @@ final class HotMicManager {
                 &deviceID,
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
+            guard status == noErr else { throw AudioRecorderError.startFailed }
+        } else {
+            throw AudioRecorderError.startFailed
+        }
+    }
+
+    /// The format to tap the input node with. AVFAudio raises "Input HW format
+    /// and tap format not matching" unless the tap's sample rate equals the
+    /// hardware's (APPLE-IOS-ER). Right after a device or Bluetooth profile
+    /// switch the node's output format can still describe the old route, so it
+    /// is only used when it agrees with the hardware.
+    nonisolated static func tapFormat(
+        hardware: AVAudioFormat,
+        current: AVAudioFormat
+    ) throws -> AVAudioFormat {
+        guard isUsableFormat(hardware) else {
+            throw HotMicAudioEngineError.invalidInputFormat(
+                sampleRate: hardware.sampleRate,
+                channelCount: hardware.channelCount
+            )
+        }
+        if isUsableFormat(current), current.sampleRate == hardware.sampleRate {
+            return current
+        }
+        guard let format = AVAudioFormat(
+            standardFormatWithSampleRate: hardware.sampleRate,
+            channels: hardware.channelCount
+        ) else {
+            throw HotMicAudioEngineError.invalidInputFormat(
+                sampleRate: hardware.sampleRate,
+                channelCount: hardware.channelCount
+            )
+        }
+        return format
+    }
+
+    nonisolated private static func isUsableFormat(_ format: AVAudioFormat) -> Bool {
+        format.sampleRate.isFinite && format.sampleRate > 0 && format.channelCount > 0
+    }
+
+    /// Stops `engine` now and releases it later. Its IO unit queues CoreAudio
+    /// property-listener blocks that message it without retaining it, and a
+    /// stop usually lands while the device is still changing. Releasing the
+    /// engine at once let a queued block run against freed memory
+    /// (APPLE-IOS-WA), so the last reference goes on a later main-queue turn.
+    nonisolated static func retireEngine(
+        _ engine: AVAudioEngine,
+        removingTap: Bool,
+        releaseAfter delay: TimeInterval = engineReleaseDelay
+    ) {
+        if let exception = ObjCTryCatch({
+            if removingTap {
+                engine.inputNode.removeTap(onBus: 0)
+            }
+            engine.stop()
+        }) {
+            Logger.resonant("HotMicManager").error(
+                "Hot mic engine teardown raised \(exception.name.rawValue, privacy: .public)"
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            withExtendedLifetime(engine) {}
         }
     }
 }

@@ -6,6 +6,47 @@ import XCTest
 /// Llama 4 Scout where the model interprets dictation as a question or request.
 final class CloudAnswerDetectionTests: XCTestCase {
 
+    func testRejectsAnswersToQuestionsEvenWhenRecognitionAddsAPeriod() {
+        let cases: [(String, String)] = [
+            ("Can you send the report to the team tomorrow.",
+             "The report can be sent to the team tomorrow."),
+            ("The report is ready. Can you send it to the team tomorrow.",
+             "The report is ready and can be sent to the team tomorrow."),
+            ("Can you send the report tomorrow? The team needs it for review.",
+             "The report can be sent tomorrow. The team needs it for review."),
+            ("So, can you send the report to the team tomorrow.",
+             "The report can be sent to the team tomorrow."),
+        ]
+
+        for (original, answer) in cases {
+            for polishLevel in [DictationPolishLevel.clean, .polished] {
+                let result = CloudProcessingSupport.sanitizePostProcessingOutput(
+                    original: original, result: answer, polishLevel: polishLevel
+                )
+                XCTAssertFalse(result.accepted, original)
+                XCTAssertEqual(result.text, original, "Rejected answers must restore the dictation")
+            }
+        }
+    }
+
+    func testAcceptsPreservedQuestionsAndDeclarativeWhClauses() {
+        let cases: [(String, String)] = [
+            ("The report is ready. Can you send it to the team tomorrow.",
+             "The report is ready. Can you send it to the team tomorrow?"),
+            ("Can you send the report tomorrow? The team needs it for review.",
+             "Can you send the report tomorrow? The team needs it for review."),
+            ("So, can you send the report tomorrow.", "Can you send the report tomorrow?"),
+            ("What we need is a report for the team.", "We need a report for the team."),
+            ("When I get home I will send the report.", "When I get home, I will send the report."),
+            ("Do the report before the meeting.", "Do the report before the meeting."),
+        ]
+
+        for (original, cleaned) in cases {
+            let result = CloudProcessingSupport.sanitizePostProcessingOutput(original: original, result: cleaned)
+            XCTAssertTrue(result.accepted, "\(original): \(result.reason ?? "nil")")
+        }
+    }
+
     // MARK: - Conversational opener prefixes
 
     func testRejectsYesPrefixAnswer() {

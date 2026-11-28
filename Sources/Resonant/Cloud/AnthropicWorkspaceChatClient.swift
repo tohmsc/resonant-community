@@ -41,7 +41,7 @@ final class AnthropicWorkspaceChatClient {
     }
 
     private static let messagesURL = URL(string: "https://api.anthropic.com/v1/messages")!
-    private static let model = "claude-sonnet-4-20250514"
+    private static let model = "claude-sonnet-5-5"
     private static let maxToolRounds = 4
 
     private let apiKey: String
@@ -239,11 +239,20 @@ final class AnthropicWorkspaceChatClient {
         var blocks: [[String: Any]] = []
 
         for toolUse in toolUses {
-            let result = await WorkspaceTools.handle(
-                tool: toolUse.name,
-                arguments: toolUse.input,
-                dataStore: dataStore
-            )
+            let result: WorkspaceToolCallResult
+            if Self.excludedChatToolNames.contains(toolUse.name) {
+                result = WorkspaceToolCallResult(
+                    toolName: toolUse.name,
+                    payload: .object(["message": .string("Tool '\(toolUse.name)' is not available in cloud workspace chat.")]),
+                    isError: true
+                )
+            } else {
+                result = await WorkspaceTools.handle(
+                    tool: toolUse.name,
+                    arguments: toolUse.input,
+                    dataStore: dataStore
+                )
+            }
             blocks.append([
                 "type": "tool_result",
                 "tool_use_id": toolUse.id,
@@ -255,14 +264,20 @@ final class AnthropicWorkspaceChatClient {
         return blocks
     }
 
+    private static let excludedChatToolNames: Set<String> = [
+        "save_meeting_refinement"
+    ]
+
     private static var toolDefinitions: [[String: Any]] {
-        WorkspaceTools.allTools.map { tool in
-            [
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.inputSchema.anyValue
-            ]
-        }
+        WorkspaceTools.allTools
+            .filter { !excludedChatToolNames.contains($0.name) }
+            .map { tool in
+                [
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.inputSchema.anyValue
+                ]
+            }
     }
 
     private static func initialMessages(history: [TodayChatMessage], userMessage: String) -> [[String: Any]] {

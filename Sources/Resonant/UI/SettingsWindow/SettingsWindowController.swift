@@ -4,11 +4,32 @@ import SwiftUI
 @MainActor
 final class SettingsWindowController {
 
+    static let windowFrameAutosaveName = "ResonantMainWindow"
+
     private var window: NSWindow?
+    private lazy var webMainWindow = WebMainWindowController()
 
     func show(appState: AppState, selectedTab: SettingsTab = .home) {
+        // The new web main window replaces Home when enabled; every other tab
+        // still opens here until the web UI has it.
+        if selectedTab == .home, WebMainWindow.isEnabled {
+            webMainWindow.openLegacyTab = { [weak self, weak appState] tab in
+                guard let self, let appState else { return }
+                self.showLegacy(appState: appState, selectedTab: tab)
+            }
+            webMainWindow.show(appState: appState)
+            return
+        }
+        showLegacy(appState: appState, selectedTab: selectedTab)
+    }
+
+    private func showLegacy(appState: AppState, selectedTab: SettingsTab) {
         if let existing = window {
-            appState.selectedSettingsTab = selectedTab
+            // Assigning `selectedSettingsTab` always clears the "Back to …"
+            // target, so skip the write when the tab is already selected.
+            if appState.selectedSettingsTab != selectedTab {
+                appState.selectedSettingsTab = selectedTab
+            }
             appState.isShowingSettings = selectedTab.isSettingsTab
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate()
@@ -22,11 +43,13 @@ final class SettingsWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = ""
+        win.title = "Resonant"
+        win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.tabbingMode = .disallowed
-        win.center()
         win.minSize = CGSize(width: LayoutTier.windowMinWidth, height: 600)
+        win.center()
+        win.setFrameAutosaveName(Self.windowFrameAutosaveName)
         win.isReleasedWhenClosed = false
 
         win.contentView = makeHostingView(appState: appState)
@@ -39,6 +62,7 @@ final class SettingsWindowController {
 
     func close() {
         window?.close()
+        webMainWindow.close()
     }
 
     func miniaturize() {
@@ -51,7 +75,7 @@ final class SettingsWindowController {
     // MARK: - Hosting View
 
     private func makeHostingView(appState: AppState) -> NSHostingView<AnyView> {
-        let host = NSHostingView(rootView: AnyView(SettingsView().environment(appState)))
+        let host = NSHostingView(rootView: AnyView(SettingsView().environment(appState).tint(SettingsPalette.accent)))
         // Prevent SwiftUI from auto-resizing the window via updateAnimatedWindowSize,
         // which causes a re-entrant layout crash (SIGABRT) when display configuration
         // changes (e.g. clamshell mode, monitor connect/disconnect).
@@ -62,7 +86,7 @@ final class SettingsWindowController {
     private func refreshAudioDevicesSoon(appState: AppState) {
         Task { @MainActor in
             await Task.yield()
-            appState.audioInputDeviceManager.refresh()
+            await appState.audioInputDeviceManager.refresh()
         }
     }
 }

@@ -71,7 +71,7 @@ enum WorkspaceTools {
         ),
         WorkspaceTool(
             name: "get_meeting",
-            description: "Get a specific meeting's full transcript and notes by ID or exact title.",
+            description: "Get a specific meeting's full transcript (including immutable original transcript when refined) and notes by ID or exact title.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -84,6 +84,36 @@ enum WorkspaceTools {
                         "description": .string("Meeting title. Exact match, case-insensitive.")
                     ])
                 ])
+            ])
+        ),
+        WorkspaceTool(
+            name: "save_meeting_refinement",
+            description: "Save a refined meeting transcript (and optional updated summary or speaker aliases) from your own local AI or agent while keeping the immutable original transcript untouched in the vault (.original.md).",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "id": .object([
+                        "type": .string("string"),
+                        "description": .string("Meeting UUID to refine.")
+                    ]),
+                    "refined_transcript": .object([
+                        "type": .string("string"),
+                        "description": .string("Complete refined transcript body using '**Speaker** (HH:MM:SS)\\nUtterance text' format.")
+                    ]),
+                    "summary": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional updated markdown meeting summary grounded in the transcript.")
+                    ]),
+                    "speaker_aliases": .object([
+                        "type": .string("object"),
+                        "description": .string("Optional map of speaker storage keys (e.g. 'you', 'them', 'participant_1') to display names.")
+                    ]),
+                    "model": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional label of the local AI model or agent that produced this refinement (e.g. 'Ollama llama3.2', 'Claude MCP').")
+                    ])
+                ]),
+                "required": .array([.string("id"), .string("refined_transcript")])
             ])
         ),
         WorkspaceTool(
@@ -566,6 +596,7 @@ enum WorkspaceTools {
         case "search": return await handleSearch(args: args, engine: engine)
         case "recent_activity": return await handleRecentActivity(args: args, engine: engine)
         case "get_meeting": return await handleGetMeeting(args: args, engine: engine)
+        case "save_meeting_refinement": return await saveMeetingRefinement(args: args, dataStore: dataStore)
         case "get_journal": return await handleGetJournal(args: args, engine: engine)
         case "list_meetings": return await handleListMeetings(args: args, engine: engine)
         case "list_dictations": return await handleListDictations(args: args, engine: engine)
@@ -644,6 +675,135 @@ enum WorkspaceTools {
             return error(toolName: "get_meeting", "Meeting not found for the provided title.")
         }
         return success("get_meeting", ["meeting": JSONValue(any: meeting)])
+    }
+
+    static func saveMeetingRefinement(
+        args: [String: JSONValue],
+        dataStore: DataStore,
+        appSupportRoot: URL = AppSupportPaths.resonantRoot()
+    ) async -> WorkspaceToolCallResult {
+        guard let idString = args["id"]?.stringValue, let meetingID = UUID(uuidString: idString) else {
+            return error(toolName: "save_meeting_refinement", "Missing or invalid meeting ID.")
+        }
+        guard let refinedTranscript = args["refined_transcript"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !refinedTranscript.isEmpty else {
+            return error(toolName: "save_meeting_refinement", "Missing required parameter: refined_transcript")
+        }
+
+        struct TargetMeeting: Sendable {
+            let markdownPath: String?
+            let originalTranscriptPath: String?
+            let activeJSONLPath: String?
+        }
+
+        let descriptor = FetchDescriptor<MeetingEntry>(
+            predicate: #Predicate { $0.id == meetingID }
+        )
+        let targets = await dataStore.fetchMappedInBackground(descriptor) { entry in
+            TargetMeeting(
+                markdownPath: entry.markdownPath,
+                originalTranscriptPath: entry.originalTranscriptPath,
+                activeJSONLPath: entry.activeJSONLPath
+            )
+        }
+        guard let target = targets.first(where: { $0.activeJSONLPath == nil }) else {
+            return error(toolName: "save_meeting_refinement", "Meeting not found: \(idString)")
+        }
+        guard let markdownPath = target.markdownPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !markdownPath.isEmpty else {
+            return error(toolName: "save_meeting_refinement", "Meeting has no transcript markdown file to refine.")
+        }
+
+        let modelLabel: String = {
+            let raw = args["model"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return raw.isEmpty ? "Local AI (MCP / API)" : raw
+        }()
+        let summaryUpdate: String? = {
+            let raw = args["summary"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return raw.isEmpty ? nil : raw
+        }()
+        let aliasUpdates: [String: String]? = {
+            guard let object = args["speaker_aliases"]?.objectValue else { return nil }
+            var map: [String: String] = [:]
+            for (k, v) in object {
+                if let str = v.stringValue {
+                    map[k] = str
+                }
+            }
+            let normalized = MeetingSpeakerAliasResolver.normalized(map)
+            return normalized.isEmpty ? nil : normalized
+        }()
+
+        let archiveWriter = ArchiveWriter(appSupportRoot: appSupportRoot)
+        let writeResult = await archiveWriter.writeRefinedMeetingTranscript(
+            markdownPath: markdownPath,
+            existingOriginalPath: target.originalTranscriptPath,
+            refinedTranscriptBody: refinedTranscript,
+            modelLabel: modelLabel
+        )
+        guard let refinedPath = writeResult.refinedRelativePath else {
+            return error(toolName: "save_meeting_refinement", "Failed to write refined transcript file.")
+        }
+
+        if let summaryUpdate {
+            _ = await archiveWriter.rewriteMeetingSummary(
+                markdownPath: markdownPath,
+                newSummary: summaryUpdate
+            )
+        }
+
+        let originalPath = writeResult.originalRelativePath
+        let updatedAt = Date()
+        _ = await dataStore.performBackgroundWrite { context in
+            var fetch = FetchDescriptor<MeetingEntry>(
+                predicate: #Predicate { $0.id == meetingID }
+            )
+            fetch.fetchLimit = 1
+            guard let persisted = try? context.fetch(fetch).first else { return }
+            if persisted.originalTranscriptPath == nil {
+                persisted.originalTranscriptPath = originalPath
+            }
+            persisted.refinedTranscriptPath = refinedPath
+            persisted.refinedTranscriptModel = modelLabel
+            persisted.refinedTranscriptUpdatedAt = updatedAt
+            if let summaryUpdate {
+                if persisted.hasPreRefinementSummaryBackup != true {
+                    persisted.preRefinementSummary = persisted.summary
+                    persisted.hasPreRefinementSummaryBackup = true
+                }
+                persisted.summary = summaryUpdate
+            }
+            if let aliasUpdates {
+                var merged = persisted.speakerAliases
+                for (key, value) in aliasUpdates {
+                    merged[key] = value
+                }
+                persisted.speakerAliases = merged
+            }
+        }
+
+        NotificationCenter.default.post(name: .meetingRefinementDidSave, object: meetingID)
+        DistributedNotificationCenter.default().postNotificationName(
+            .meetingRefinementDidSave,
+            object: meetingID.uuidString,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+
+        var payload: [String: JSONValue] = [
+            "id": .string(meetingID.uuidString),
+            "refinedTranscriptPath": .string(refinedPath),
+            "model": .string(modelLabel),
+            "immutableOriginalPreserved": .bool(true)
+        ]
+        if let originalPath {
+            payload["originalTranscriptPath"] = .string(originalPath)
+        }
+        if let summaryUpdate {
+            payload["summaryUpdated"] = .bool(!summaryUpdate.isEmpty)
+        }
+        return success("save_meeting_refinement", payload)
     }
 
     private static func handleGetJournal(args: [String: JSONValue], engine: WorkspaceQueryEngine) async -> WorkspaceToolCallResult {

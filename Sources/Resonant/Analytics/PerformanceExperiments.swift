@@ -2,7 +2,7 @@ import Foundation
 
 /// Privacy-preserving experiment layer for app performance work.
 ///
-/// This module intentionally records only timings, coarse buckets, and coarse
+/// This module intentionally records only timings, coarse buckets, random per-attempt IDs, and coarse
 /// target categories. It must never receive transcripts, audio, selected text,
 /// window titles, URLs, or exact app names.
 @MainActor
@@ -56,7 +56,20 @@ final class PerformanceExperiments {
         var transformMs: Int?
         var pasteSetupMs: Int?
         var pasteMs: Int?
+        /// Paste start until input last reached the target: when the user
+        /// sees the text. `pasteMs` additionally covers the verification
+        /// wait, clipboard handling and auto-send that follow.
+        var pasteDispatchMs: Int?
         var totalMs: Int?
+        var qualityRepairMs: Int?
+        var gesture: String?
+        var triggerToAudioMs: Int?
+        var triggerToPartialMs: Int?
+        var stopToFinalTextMs: Int?
+        var stopToDeliveryMs: Int?
+        var deliveryEvidence: String?
+        var streamingOutcome: String?
+        var sessionID: String?
     }
 
     static let shared = PerformanceExperiments(analytics: AnalyticsManager.shared)
@@ -88,11 +101,23 @@ final class PerformanceExperiments {
 
     func recordDictationLatency(_ event: DictationLatencyEvent) {
         var properties: [String: Any] = [
-            "schema_version": 3,
+            "schema_version": 4,
             "outcome": Self.sanitizedOutcome(event.outcome),
             "target_profile": Self.targetProfile(bundleId: event.targetBundleId)
         ]
 
+        if let id = event.sessionID, UUID(uuidString: id) != nil { properties["session_id"] = id }
+        if let outcome = event.streamingOutcome,
+           ["not_started", "reused_stream", "fallback_audio_mismatch", "fallback_stream_error", "fallback_finish_error"].contains(outcome) {
+            properties["streaming_outcome"] = outcome
+        }
+        if let gesture = event.gesture, ["hold", "toggle"].contains(gesture) {
+            properties["gesture"] = gesture
+        }
+        if let evidence = event.deliveryEvidence,
+           ["verified", "dispatched_unverified", "failed", "copied", "not_requested"].contains(evidence) {
+            properties["delivery_evidence"] = evidence
+        }
         properties.merge(Self.metrics(from: event)) { _, newValue in newValue }
 
         if let totalMs = event.totalMs {
@@ -241,7 +266,13 @@ final class PerformanceExperiments {
         add("transform_ms", event.transformMs)
         add("paste_setup_ms", event.pasteSetupMs)
         add("paste_ms", event.pasteMs)
+        add("paste_dispatch_ms", event.pasteDispatchMs)
         add("total_ms", event.totalMs)
+        add("quality_repair_ms", event.qualityRepairMs)
+        add("trigger_to_audio_ms", event.triggerToAudioMs)
+        add("trigger_to_partial_ms", event.triggerToPartialMs)
+        add("stop_to_final_text_ms", event.stopToFinalTextMs)
+        add("stop_to_delivery_ms", event.stopToDeliveryMs)
         return properties
     }
 }

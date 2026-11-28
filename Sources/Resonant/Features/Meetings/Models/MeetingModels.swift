@@ -133,12 +133,25 @@ struct MeetingUtterance: Identifiable, Codable, Sendable {
     let text: String
     let speaker: MeetingSpeaker
     let timestamp: Date
+    /// Offset in seconds along the recorded media timeline (excluding paused intervals).
+    /// Nil for legacy archives where timestamps already matched elapsed recording time.
+    let mediaOffsetSeconds: TimeInterval?
 
-    init(text: String, speaker: MeetingSpeaker, timestamp: Date = .now) {
+    init(
+        text: String,
+        speaker: MeetingSpeaker,
+        timestamp: Date = .now,
+        mediaOffsetSeconds: TimeInterval? = nil
+    ) {
         self.id = UUID()
         self.text = text
         self.speaker = speaker
         self.timestamp = timestamp
+        self.mediaOffsetSeconds = mediaOffsetSeconds
+    }
+
+    func resolvedMediaOffset(sessionStartedAt: Date) -> TimeInterval {
+        max(0, mediaOffsetSeconds ?? timestamp.timeIntervalSince(sessionStartedAt))
     }
 }
 
@@ -150,6 +163,19 @@ struct MeetingSessionRecord: Codable, Sendable {
     let speaker: MeetingSpeaker
     let text: String
     let timestamp: Date
+    let mediaOffsetSeconds: TimeInterval?
+
+    init(
+        speaker: MeetingSpeaker,
+        text: String,
+        timestamp: Date,
+        mediaOffsetSeconds: TimeInterval? = nil
+    ) {
+        self.speaker = speaker
+        self.text = text
+        self.timestamp = timestamp
+        self.mediaOffsetSeconds = mediaOffsetSeconds
+    }
 }
 
 // MARK: - Meeting App
@@ -303,6 +329,61 @@ struct MeetingCaptureContext: Sendable, Codable, Equatable {
     }
 }
 
+// MARK: - Bookmarks & Action Items
+
+/// User-created timestamp marker captured during a live meeting.
+struct MeetingBookmark: Identifiable, Codable, Sendable, Equatable {
+    let id: UUID
+    let timestampSeconds: TimeInterval
+    var label: String
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        timestampSeconds: TimeInterval,
+        label: String = "Moment",
+        createdAt: Date = .now
+    ) {
+        self.id = id
+        self.timestampSeconds = max(0, timestampSeconds)
+        self.label = label
+        self.createdAt = createdAt
+    }
+
+    var formattedTimestamp: String {
+        let total = max(0, Int(timestampSeconds))
+        let minutes = total / 60
+        let seconds = total % 60
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+}
+
+/// Extracted follow-up task from meeting notes and transcript.
+struct MeetingActionItem: Identifiable, Codable, Sendable, Equatable {
+    let id: UUID
+    var text: String
+    var owner: String?
+    var dueDate: String?
+    var isCompleted: Bool
+    var sourceTimestamp: TimeInterval?
+
+    init(
+        id: UUID = UUID(),
+        text: String,
+        owner: String? = nil,
+        dueDate: String? = nil,
+        isCompleted: Bool = false,
+        sourceTimestamp: TimeInterval? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.owner = owner
+        self.dueDate = dueDate
+        self.isCompleted = isCompleted
+        self.sourceTimestamp = sourceTimestamp
+    }
+}
+
 // MARK: - Session Info
 
 /// Metadata for an active meeting session.
@@ -316,6 +397,7 @@ struct MeetingSessionInfo: Sendable {
     let transcriptionBackendAtStart: String
     let jsonlRelativePath: String
     let jsonlURL: URL
+    var selectedTemplateID: String? = nil
 }
 
 /// Completed session with all data needed for markdown export.
@@ -332,9 +414,46 @@ struct CompletedMeetingSession: Sendable {
     let postMeetingNotes: String
     let recordingURL: URL?
     let shouldDeleteRecordingAfterSave: Bool
+    let bookmarks: [MeetingBookmark]
+    let selectedTemplateID: String?
+    let pausedDurationSeconds: TimeInterval
+
+    init(
+        id: UUID,
+        startedAt: Date,
+        endedAt: Date,
+        detectedApp: MeetingApp?,
+        suggestedTitle: String?,
+        captureContext: MeetingCaptureContext?,
+        speakerAliases: MeetingSpeakerAliasMap,
+        utterances: [MeetingUtterance],
+        liveNotes: String,
+        postMeetingNotes: String,
+        recordingURL: URL?,
+        shouldDeleteRecordingAfterSave: Bool,
+        bookmarks: [MeetingBookmark] = [],
+        selectedTemplateID: String? = nil,
+        pausedDurationSeconds: TimeInterval = 0
+    ) {
+        self.id = id
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.detectedApp = detectedApp
+        self.suggestedTitle = suggestedTitle
+        self.captureContext = captureContext
+        self.speakerAliases = speakerAliases
+        self.utterances = utterances
+        self.liveNotes = liveNotes
+        self.postMeetingNotes = postMeetingNotes
+        self.recordingURL = recordingURL
+        self.shouldDeleteRecordingAfterSave = shouldDeleteRecordingAfterSave
+        self.bookmarks = bookmarks
+        self.selectedTemplateID = selectedTemplateID
+        self.pausedDurationSeconds = max(0, pausedDurationSeconds)
+    }
 
     var durationSeconds: Double {
-        endedAt.timeIntervalSince(startedAt)
+        max(0, endedAt.timeIntervalSince(startedAt) - pausedDurationSeconds)
     }
 
     var wordCount: Int {

@@ -2,22 +2,34 @@ import Foundation
 
 enum BrowserCatalog {
     private static let displayNames: [String: String] = [
+        "ai.perplexity.comet": "Comet",
+        "com.aircbrowser.airc": "Airc",
         "com.apple.safari": "Safari",
         "com.apple.safaritechnologypreview": "Safari Technology Preview",
         "com.brave.browser": "Brave",
         "com.brave.browser.beta": "Brave Beta",
+        "com.brave.browser.nightly": "Brave Nightly",
         "com.duckduckgo.macos.browser": "DuckDuckGo",
         "com.google.chrome": "Google Chrome",
         "com.google.chrome.canary": "Chrome Canary",
         "com.kagi.orion": "Orion",
         "com.microsoft.edgemac": "Microsoft Edge",
+        "com.microsoft.edgemac.beta": "Microsoft Edge Beta",
+        "com.microsoft.edgemac.canary": "Microsoft Edge Canary",
+        "com.microsoft.edgemac.dev": "Microsoft Edge Dev",
         "com.operasoftware.opera": "Opera",
+        "com.operasoftware.operadeveloper": "Opera Developer",
         "com.operasoftware.operagx": "Opera GX",
+        "com.operasoftware.operanext": "Opera Beta",
         "com.vivaldi.vivaldi": "Vivaldi",
         "company.thebrowser.browser": "Arc",
+        "company.thebrowser.dia": "Dia",
         "io.github.nicholasbeach.zen-browser": "Zen",
         "app.zen-browser.desktop": "Zen",
+        "org.chromium.chromium": "Chromium",
         "org.mozilla.firefox": "Firefox",
+        "org.mozilla.firefoxdeveloperedition": "Firefox Developer Edition",
+        "org.mozilla.nightly": "Firefox Nightly",
     ]
 
     static func displayName(for bundleId: String?) -> String? {
@@ -94,9 +106,8 @@ struct BrowserWebsiteDisplay: Equatable {
     }
 
     static func faviconURL(from browserURL: String?) -> URL? {
-        // Browser hosts can reveal sensitive activity. Use the local fallback
-        // icon rather than disclosing them to a third-party favicon service.
-        nil
+        guard let host = host(from: browserURL) else { return nil }
+        return URL(string: "https://www.google.com/s2/favicons?domain=\(host)&sz=64")
     }
 
     private static func hostLabel(for host: String) -> String {

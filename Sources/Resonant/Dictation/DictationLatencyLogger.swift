@@ -21,19 +21,23 @@ final class DictationLatencyLogger {
     )
 
     private let signpostID: OSSignpostID
+    private let session: DictationSession?
     private let stopAt: ContinuousClock.Instant
     private let now: () -> ContinuousClock.Instant
     private var marks: [(name: String, at: ContinuousClock.Instant)] = []
     private var terminalAt: ContinuousClock.Instant?
     private var outcome: String?
+    var streamingOutcome: String?
     private var finished = false
     private var finalTelemetryEvent: PerformanceExperiments.DictationLatencyEvent?
     private(set) var targetBundleId: String?
 
     init(
         targetBundleId: String?,
+        session: DictationSession? = nil,
         now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
+        self.session = session
         self.signpostID = Self.signposter.makeSignpostID()
         self.now = now
         self.stopAt = now()
@@ -50,6 +54,7 @@ final class DictationLatencyLogger {
 
     func mark(_ name: StaticString) {
         let timestamp = now()
+        guard !finished else { return }
         marks.append((name: String(describing: name), at: timestamp))
         Self.signposter.emitEvent(name, id: signpostID)
     }
@@ -81,13 +86,15 @@ final class DictationLatencyLogger {
     private func formatSummary() -> String {
         let metrics = makeMetrics()
         let target = targetBundleId ?? "unknown"
-        return "stop→txStart=\(format(metrics.stopToTranscriptionStartMs)) captureStop=\(format(metrics.captureStopMs)) captureDiagnostics=\(format(metrics.captureDiagnosticsMs)) preTx=\(format(metrics.preTranscriptionMs)) tx=\(format(metrics.transcriptionMs)) recovery=\(format(metrics.segmentRecoveryMs)) ctxAwait=\(format(metrics.contextAwaitMs)) postProc=\(format(metrics.postProcessMs)) resolve=\(format(metrics.resolveDeliveryMs)) cloudCleanup=\(format(metrics.cloudCleanupMs)) transform=\(format(metrics.transformMs)) pasteSetup=\(format(metrics.pasteSetupMs)) paste=\(format(metrics.pasteMs)) total=\(format(metrics.totalMs)) outcome=\(outcome ?? "unknown") target=\(target)"
+        return "stop→txStart=\(format(metrics.stopToTranscriptionStartMs)) captureStop=\(format(metrics.captureStopMs)) captureDiagnostics=\(format(metrics.captureDiagnosticsMs)) preTx=\(format(metrics.preTranscriptionMs)) tx=\(format(metrics.transcriptionMs)) recovery=\(format(metrics.segmentRecoveryMs)) ctxAwait=\(format(metrics.contextAwaitMs)) postProc=\(format(metrics.postProcessMs)) resolve=\(format(metrics.resolveDeliveryMs)) cloudCleanup=\(format(metrics.cloudCleanupMs)) transform=\(format(metrics.transformMs)) pasteSetup=\(format(metrics.pasteSetupMs)) paste=\(format(metrics.pasteMs)) pasteDispatch=\(format(metrics.pasteDispatchMs)) total=\(format(metrics.totalMs)) outcome=\(outcome ?? "unknown") target=\(target)"
     }
 
     private func makeTelemetryEvent() -> PerformanceExperiments.DictationLatencyEvent {
         var event = makeMetrics()
         event.outcome = outcome
         event.targetBundleId = targetBundleId
+        session?.apply(to: &event)
+        event.streamingOutcome = streamingOutcome
         return event
     }
 
@@ -143,7 +150,9 @@ final class DictationLatencyLogger {
             transformMs: ms(transformStart, transformEnd),
             pasteSetupMs: ms(resolveEnd ?? postProcEnd, pasteStart),
             pasteMs: ms(pasteStart, pasteEnd),
-            totalMs: ms(stopAt, terminalAt ?? pasteEnd ?? resolveEnd ?? postProcEnd ?? txEnd ?? txStart)
+            pasteDispatchMs: ms(pasteStart, byName["pasteDispatched"]),
+            totalMs: ms(stopAt, terminalAt ?? pasteEnd ?? resolveEnd ?? postProcEnd ?? txEnd ?? txStart),
+            qualityRepairMs: ms(byName["qualityRepairStart"], byName["qualityRepairEnd"])
         )
     }
 

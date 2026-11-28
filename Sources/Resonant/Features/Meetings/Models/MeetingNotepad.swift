@@ -21,6 +21,17 @@ final class MeetingNotepad {
     struct Snapshot: Sendable, Equatable {
         let liveNotes: String
         let postMeetingNotes: String
+        let bookmarks: [MeetingBookmark]
+
+        init(
+            liveNotes: String,
+            postMeetingNotes: String,
+            bookmarks: [MeetingBookmark] = []
+        ) {
+            self.liveNotes = liveNotes
+            self.postMeetingNotes = postMeetingNotes
+            self.bookmarks = bookmarks
+        }
     }
 
     @ObservationIgnored var onChange: ((Snapshot) -> Void)?
@@ -33,7 +44,8 @@ final class MeetingNotepad {
             emitChange(
                 previous: Snapshot(
                     liveNotes: oldValue,
-                    postMeetingNotes: postMeetingNotes
+                    postMeetingNotes: postMeetingNotes,
+                    bookmarks: bookmarks
                 )
             )
         }
@@ -45,7 +57,8 @@ final class MeetingNotepad {
             emitChange(
                 previous: Snapshot(
                     liveNotes: liveNotes,
-                    postMeetingNotes: oldValue
+                    postMeetingNotes: oldValue,
+                    bookmarks: bookmarks
                 )
             )
         }
@@ -55,14 +68,33 @@ final class MeetingNotepad {
     var processingHeadline: String?
     var processingDetail: String?
     var processingStages: [ProcessingStage] = []
+    var bookmarks: [MeetingBookmark] = [] {
+        didSet {
+            emitChange(
+                previous: Snapshot(
+                    liveNotes: liveNotes,
+                    postMeetingNotes: postMeetingNotes,
+                    bookmarks: oldValue
+                )
+            )
+        }
+    }
+    var actionItems: [MeetingActionItem] = []
 
     var snapshot: Snapshot {
-        Snapshot(liveNotes: liveNotes, postMeetingNotes: postMeetingNotes)
+        Snapshot(liveNotes: liveNotes, postMeetingNotes: postMeetingNotes, bookmarks: bookmarks)
     }
 
     func clear() {
         resetProcessing()
-        replace(liveNotes: "", postMeetingNotes: "")
+        let previous = snapshot
+        isApplyingBatchUpdate = true
+        bookmarks = []
+        actionItems = []
+        liveNotes = ""
+        postMeetingNotes = ""
+        isApplyingBatchUpdate = false
+        emitChange(previous: previous)
     }
 
     func replace(liveNotes: String, postMeetingNotes: String) {

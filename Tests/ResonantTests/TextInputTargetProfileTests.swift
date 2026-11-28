@@ -174,6 +174,14 @@ final class TextInputTargetProfileTests: XCTestCase {
         XCTAssertTrue(zen.bypassesAXValueInsertion)
         XCTAssertFalse(zen.prefersDirectTyping)
         XCTAssertTrue(zen.capturesFocusedFieldValue)
+
+        // Firefox's other channels share its engine and its insertion quirk.
+        for bundleID in ["org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly"] {
+            let channel = TextInputTargetProfile(bundleID: bundleID, windowTitle: "GitHub")
+            XCTAssertTrue(channel.bypassesAXValueInsertion, bundleID)
+            XCTAssertFalse(channel.prefersDirectTyping, bundleID)
+            XCTAssertTrue(channel.capturesFocusedFieldValue, bundleID)
+        }
     }
 
     func testUnknownSurfaceKeepsRichContextAndAXInsertion() {

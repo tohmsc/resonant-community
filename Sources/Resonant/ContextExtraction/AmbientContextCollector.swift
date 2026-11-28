@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import ObjCExceptionCatcher
 import SwiftData
 
 /// Passively captures screen context to build a dense activity log for ambient AI agents.
@@ -9,8 +8,9 @@ import SwiftData
 /// - **Lightweight poll** (every 5s): reads only window title + URL — costs microseconds.
 /// - **Full snapshot** (on change): walks the AX tree for visible text, field content, tabs, etc.
 ///
-/// Also monitors clipboard changes and app switches. Heavy AX work runs off the
-/// main thread; AppKit pasteboard access stays on the main actor.
+/// Also monitors clipboard changes and app switches. AX work, pasteboard reads
+/// and the screen-lock check all run off the main thread; the frontmost app
+/// comes from activation notifications instead of per-tick NSWorkspace calls.
 @MainActor
 @Observable
 final class AmbientContextCollector {
@@ -25,19 +25,21 @@ final class AmbientContextCollector {
         let task: Task<Void, Never>
     }
 
+    /// How a written snapshot is found again for its dwell-time update.
+    struct SnapshotReference: Sendable, Equatable {
+        let id: UUID
+        /// Permanent store ID, or nil if the save didn't yield one.
+        let persistentID: PersistentIdentifier?
+    }
+
     private struct PendingSnapshotFinalization: Sendable {
-        let snapshotID: UUID
+        let snapshot: SnapshotReference
         let dwellDurationSeconds: TimeInterval
     }
 
     private struct PollRequest: Sendable {
         let processIdentifier: pid_t
         let bundleId: String
-    }
-
-    private struct ClipboardUpdate: Sendable {
-        let changeCount: Int
-        let text: String?
     }
 
     private struct PollSnapshot: Sendable {
@@ -61,6 +63,8 @@ final class AmbientContextCollector {
     private let activityStreamWriter: ActivityStreamWriter
     private let correctionSnapshotExtractor: CorrectionSnapshotExtractor
     private let frontmostProcessIdentifierProvider: FrontmostProcessIdentifierProvider
+    private let frontmostApplicationTracker: AmbientFrontmostApplicationTracker
+    private let clipboardReader: AmbientClipboardReader
 
     // Observers
     private var appSwitchObserver: NSObjectProtocol?
@@ -72,8 +76,10 @@ final class AmbientContextCollector {
     // Dedup state — `lastSnapshotKey` is the canonical key set only in `captureSnapshot`.
     private var lastSnapshotKey: String?
     private var lastSnapshotTimestamp: Date?
-    private var lastSnapshot: AmbientContextSnapshot?
-    private var lastClipboardChangeCount: Int = 0
+    private var lastSnapshot: SnapshotReference?
+    /// Nil until the first background read records the clipboard that
+    /// predates polling as the baseline.
+    private var lastClipboardChangeCount: Int?
     private var lastClipboardText: String?
     private var pendingNotificationHint: NotificationHint?
 
@@ -104,7 +110,10 @@ final class AmbientContextCollector {
             return await contextExtractor.extractCorrectionHotSnapshot(from: app)
         }
         self.frontmostProcessIdentifierProvider = frontmostProcessIdentifierProvider
-        self.lastClipboardChangeCount = NSPasteboard.general.changeCount
+        self.frontmostApplicationTracker = AmbientFrontmostApplicationTracker()
+        // No pasteboard read here: `changeCount` is a synchronous XPC call
+        // (APPLE-IOS-GF). The first poll's background read sets the baseline.
+        self.clipboardReader = AmbientClipboardReader()
     }
 
     // MARK: - Lifecycle
@@ -125,6 +134,7 @@ final class AmbientContextCollector {
                 self?.enqueueAppSwitch(app, generation: generation)
             }
         }
+        frontmostApplicationTracker.begin()
 
         let timer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -200,6 +210,7 @@ final class AmbientContextCollector {
 
     private func enqueueAppSwitch(_ app: NSRunningApplication, generation: UInt64) {
         guard isGenerationActive(generation) else { return }
+        frontmostApplicationTracker.activated(app)
         let id = UUID()
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -211,6 +222,8 @@ final class AmbientContextCollector {
 
     private func enqueuePollTick(generation: UInt64) {
         guard isGenerationActive(generation) else { return }
+        // App switches still produce snapshots; only the periodic re-scan is shed.
+        guard SystemLoadMonitor.shared.level.allowsAmbientPolling else { return }
         let id = UUID()
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -243,7 +256,9 @@ final class AmbientContextCollector {
     private func handlePollTick(generation: UInt64) async {
         guard isGenerationActive(generation), isEnabled() else { return }
 
-        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        // Kept current by the activation observer. Asking NSWorkspace here
+        // blocked the main thread on every tick (APPLE-IOS-3P).
+        guard let app = frontmostApplicationTracker.application else { return }
         let bundleId = app.bundleIdentifier ?? ""
         if shouldExclude(bundleId: bundleId) { return }
 
@@ -256,13 +271,20 @@ final class AmbientContextCollector {
         let snapshotTask = Task.detached(priority: .utility) {
             Self.collectPollSnapshot(for: pollRequest)
         }
-        let clipboardUpdate = Self.clipboardUpdate(since: lastChangeCount)
+        // Pasteboard reads block on the pasteboard daemon (APPLE-IOS-GF/F5),
+        // so they run on the reader's queue; while one is stuck, ticks skip it.
+        let clipboardOutcome = await clipboardReader.read(since: lastChangeCount)
         let pollSnapshot = await snapshotTask.value
         guard !Task.isCancelled, isGenerationActive(generation) else { return }
 
-        if let clipboardUpdate {
-            lastClipboardChangeCount = clipboardUpdate.changeCount
-            lastClipboardText = clipboardUpdate.text
+        switch clipboardOutcome {
+        case .baseline(let changeCount) where lastClipboardChangeCount == nil:
+            lastClipboardChangeCount = changeCount
+        case .changed(let changeCount, let text):
+            lastClipboardChangeCount = changeCount
+            lastClipboardText = text
+        default:
+            break
         }
 
         if pollSnapshot.isScreenLocked { return }
@@ -284,7 +306,6 @@ final class AmbientContextCollector {
         guard !isCapturing else { return }
         let bundleId = app.bundleIdentifier ?? ""
         if shouldExclude(bundleId: bundleId) { return }
-        if Self.isScreenLocked() { return }
 
         if let lastTimestamp = lastSnapshotTimestamp,
            Date().timeIntervalSince(lastTimestamp) < Self.minimumSnapshotInterval {
@@ -293,6 +314,14 @@ final class AmbientContextCollector {
 
         isCapturing = true
         defer { isCapturing = false }
+
+        // CGSessionCopyCurrentDictionary waits on WindowServer; called from
+        // the main actor it hung the app (APPLE-IOS-32). The capture is
+        // already claimed, so no second trigger starts one during this await.
+        let isScreenLocked = await Task.detached(priority: .utility) {
+            Self.isScreenLocked()
+        }.value
+        guard !isScreenLocked, isGenerationActive(generation), !Task.isCancelled else { return }
 
         let pid = app.processIdentifier
         async let contextTask = contextExtractor.extract(
@@ -311,28 +340,25 @@ final class AmbientContextCollector {
         let notificationHint = matchingNotificationHint(for: storedContext, now: now)
         guard key != lastSnapshotKey || notificationHint != nil else { return }
 
-        if let prev = lastSnapshot, let prevTimestamp = lastSnapshotTimestamp {
-            let prevID = prev.id
+        // Stream events are built inside the background writes: re-fetching by
+        // ID on the main context scanned the unindexed snapshot table (APPLE-IOS-59).
+        if let previous = lastSnapshot, let prevTimestamp = lastSnapshotTimestamp {
             let dwellDurationSeconds = now.timeIntervalSince(prevTimestamp)
-            _ = await dataStore.performBackgroundWrite { context in
-                var descriptor = FetchDescriptor<AmbientContextSnapshot>(
-                    predicate: #Predicate { $0.id == prevID }
-                )
-                descriptor.fetchLimit = 1
-                guard let snapshot = try? context.fetch(descriptor).first else { return }
+            let prevEvent = await dataStore.performBackgroundWrite { context -> (AmbientStreamEvent, Date)? in
+                guard let snapshot = Self.persistedSnapshot(for: previous, in: context) else { return nil }
                 snapshot.dwellDurationSeconds = dwellDurationSeconds
+                return (ActivityStreamWriter.makeAmbientEvent(from: snapshot), snapshot.timestamp)
             }
             guard isGenerationActive(generation), !Task.isCancelled else { return }
-            if let persisted = dataStore.ambientSnapshot(id: prevID) {
-                await activityStreamWriter.writeAmbientSnapshot(persisted)
+            if let (event, timestamp) = prevEvent ?? nil {
+                await activityStreamWriter.writeAmbientEvent(event, timestamp: timestamp)
                 guard isGenerationActive(generation), !Task.isCancelled else { return }
-                lastSnapshot = persisted
             }
         }
 
         let snapshotID = UUID()
         let clipboardText = lastClipboardText
-        _ = await dataStore.performBackgroundWrite { context in
+        let written = await dataStore.performBackgroundWrite { context -> (AmbientStreamEvent, SnapshotReference) in
             let snapshot = AmbientContextSnapshot(
                 id: snapshotID,
                 timestamp: now,
@@ -354,13 +380,14 @@ final class AmbientContextCollector {
                 notificationURL: notificationHint?.url,
                 notificationReceivedAt: notificationHint?.receivedAt
             )
-            context.insert(snapshot)
+            let reference = try Self.insertSnapshot(snapshot, in: context)
+            return (ActivityStreamWriter.makeAmbientEvent(from: snapshot), reference)
         }
         guard isGenerationActive(generation), !Task.isCancelled else { return }
-        if let persisted = dataStore.ambientSnapshot(id: snapshotID) {
-            await activityStreamWriter.writeCurrentAmbientSnapshot(persisted)
+        if let (currentEvent, reference) = written {
+            await activityStreamWriter.writeCurrentAmbientEvent(currentEvent)
             guard isGenerationActive(generation), !Task.isCancelled else { return }
-            lastSnapshot = persisted
+            lastSnapshot = reference
         }
 
         lastSnapshotKey = key
@@ -475,7 +502,10 @@ final class AmbientContextCollector {
         let axApp = AXUIElementCreateApplication(request.processIdentifier)
         let windowTitle = ContextExtractor.windowTitle(axApp: axApp)
         let browserURL = BrowserCatalog.isBrowser(request.bundleId)
-            ? ContextExtractor.browserURL(axApp: axApp)
+            ? ContextExtractor.browserURL(
+                axApp: axApp,
+                focusedElement: ContextExtractor.focusedElement(axApp: axApp)
+            )
             : ""
 
         let resolvedContext: (String, String)
@@ -501,66 +531,11 @@ final class AmbientContextCollector {
         )
     }
 
-    private static func clipboardUpdate(since lastClipboardChangeCount: Int) -> ClipboardUpdate? {
-        let pasteboard = NSPasteboard.general
-        var changeCount = NSInteger(lastClipboardChangeCount)
-        var caughtException: NSException?
-        let text = ObjCSafePasteboardString(
-            pasteboard,
-            .string,
-            &changeCount,
-            &caughtException
-        )
-        let currentCount = Int(changeCount)
-
-        if caughtException != nil {
-            guard currentCount != lastClipboardChangeCount else { return nil }
-            return ClipboardUpdate(changeCount: currentCount, text: nil)
-        }
-
-        guard currentCount != lastClipboardChangeCount else { return nil }
-
-        guard let text,
-              !text.isEmpty,
-              text.count <= 2000,
-              !looksLikeSensitive(text) else {
-            return ClipboardUpdate(changeCount: currentCount, text: nil)
-        }
-
-        return ClipboardUpdate(changeCount: currentCount, text: text)
-    }
-
+    /// Blocks in SkyLight while WindowServer is busy, so callers run it off the
+    /// main actor (APPLE-IOS-32).
     private nonisolated static func isScreenLocked() -> Bool {
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
         return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
-    }
-
-    /// Skip clipboard content that looks like a secret or token.
-    /// Intentionally conservative — may skip long UUIDs or SHAs to avoid capturing passwords.
-    nonisolated static func looksLikeSensitive(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Multi-line clipboard payloads commonly contain private keys,
-        // environment files, recovery codes, or structured credentials. The
-        // ambient collector is optional context, so prefer dropping them.
-        if trimmed.contains("\n") || trimmed.contains("\r") { return true }
-
-        let lowercase = trimmed.lowercased()
-        let secretMarkers = [
-            "-----begin ",
-            "authorization: bearer ",
-            "api_key=",
-            "apikey=",
-            "api-key:",
-            "client_secret=",
-            "password=",
-            "private_key=",
-        ]
-        if secretMarkers.contains(where: lowercase.contains) { return true }
-
-        // A single long token-like value is much more likely to be a password,
-        // session token, UUID, or hash than useful prose.
-        if trimmed.count > 20 && trimmed.rangeOfCharacter(from: .whitespaces) == nil { return true }
-        return false
     }
 
     private func truncate(_ text: String, max: Int) -> String? {
@@ -576,32 +551,68 @@ final class AmbientContextCollector {
         lastSnapshotTimestamp = nil
         lastSnapshotKey = nil
         return PendingSnapshotFinalization(
-            snapshotID: snapshot.id,
+            snapshot: snapshot,
             dwellDurationSeconds: max(time.timeIntervalSince(lastTimestamp), 0)
         )
+    }
+
+    /// Inserts and saves `snapshot`, returning how to find it again. The save
+    /// happens here because only a saved row has a permanent store ID; a
+    /// temporary one is not valid in a fetch predicate.
+    nonisolated static func insertSnapshot(
+        _ snapshot: AmbientContextSnapshot,
+        in context: ModelContext
+    ) throws -> SnapshotReference {
+        context.insert(snapshot)
+        try context.save()
+        let persistentID = snapshot.persistentModelID
+        return SnapshotReference(
+            id: snapshot.id,
+            persistentID: persistentID.storeIdentifier == nil ? nil : persistentID
+        )
+    }
+
+    /// The previous snapshot, for its dwell-time update. `id` is unindexed, so
+    /// fetching by it read the whole snapshot table (236 MB on one Mac) from
+    /// disk on every app or window switch. The permanent store ID is a
+    /// primary-key lookup. A deleted row comes back as nil.
+    nonisolated static func persistedSnapshot(
+        for reference: SnapshotReference,
+        in context: ModelContext
+    ) -> AmbientContextSnapshot? {
+        if let persistentID = reference.persistentID {
+            var descriptor = FetchDescriptor<AmbientContextSnapshot>(
+                predicate: #Predicate { $0.persistentModelID == persistentID }
+            )
+            descriptor.fetchLimit = 1
+            return try? context.fetch(descriptor).first
+        }
+        let snapshotID = reference.id
+        var descriptor = FetchDescriptor<AmbientContextSnapshot>(
+            predicate: #Predicate { $0.id == snapshotID }
+        )
+        descriptor.fetchLimit = 1
+        return try? context.fetch(descriptor).first
     }
 
     private func finalizePendingSnapshot(
         _ finalization: PendingSnapshotFinalization,
         stoppedGeneration: UInt64
     ) async {
-        let snapshotID = finalization.snapshotID
+        let snapshot = finalization.snapshot
         let dwellDurationSeconds = finalization.dwellDurationSeconds
-        _ = await dataStore.performBackgroundWrite { context in
-            var descriptor = FetchDescriptor<AmbientContextSnapshot>(
-                predicate: #Predicate { $0.id == snapshotID }
-            )
-            descriptor.fetchLimit = 1
-            guard let persisted = try? context.fetch(descriptor).first else { return }
+        let finalEvent = await dataStore.performBackgroundWrite { context -> (AmbientStreamEvent, Date)? in
+            guard let persisted = Self.persistedSnapshot(for: snapshot, in: context) else { return nil }
             persisted.dwellDurationSeconds = dwellDurationSeconds
+            return (ActivityStreamWriter.makeAmbientEvent(from: persisted), persisted.timestamp)
         }
         // A fresh start owns current.json. Never let an older stop erase it.
         guard !Task.isCancelled,
               !isActive,
               lifecycleGeneration == stoppedGeneration
         else { return }
-        if let persisted = dataStore.ambientSnapshot(id: snapshotID) {
-            await activityStreamWriter.writeAmbientSnapshot(persisted)
+        if let (event, timestamp) = finalEvent ?? nil {
+            await activityStreamWriter.writeAmbientEvent(event, timestamp: timestamp)
         }
         guard !Task.isCancelled,
               !isActive,

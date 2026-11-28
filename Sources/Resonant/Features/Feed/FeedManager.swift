@@ -60,7 +60,10 @@ final class FeedManager {
         var meetingDescriptor = FetchDescriptor<MeetingEntry>(
             sortBy: [SortDescriptor(\.startedAt, order: .reverse)]
         )
-        meetingDescriptor.fetchLimit = 50
+        // Meetings are few next to dictations, and the new UI filters folders,
+        // people and the Meetings view on the client, so load all of them;
+        // otherwise older imported meetings (Granola, Fireflies) never show.
+        meetingDescriptor.fetchLimit = 5_000
         let meetings = await dataStore.fetchInBackground(meetingDescriptor)
             .filter { $0.activeJSONLPath == nil }
         result += meetings.map(feedItem(from:))
@@ -80,7 +83,22 @@ final class FeedManager {
         }
     }
 
+    /// Recovery reminders can point beyond the recent dictation window. Resolve
+    /// those details without promoting an old transcript to "last dictation".
+    func itemForDetail(id: UUID) -> FeedItem? {
+        if let item = items.first(where: { $0.id == id }) {
+            return item
+        }
+        guard let entry = dataStore?.dictationEntry(id: id) else { return nil }
+        return feedItem(from: entry)
+    }
+
     func record(_ entry: DictationEntry) {
+        if let index = items.firstIndex(where: { $0.id == entry.id }) {
+            items[index] = feedItem(from: entry)
+            bumpVersion()
+            return
+        }
         prepend(feedItem(from: entry))
     }
 
@@ -231,7 +249,11 @@ final class FeedManager {
                 "duration": "\(durationSeconds)s",
                 "durationSeconds": "\(durationSeconds)",
                 "title": meeting.displayTitle,
-                "wordCount": "\(meeting.wordCount)"
+                "wordCount": "\(meeting.wordCount)",
+                // One per line; used for People, folders and suggestions.
+                "attendeeNames": meeting.attendeeNames.joined(separator: "\n"),
+                "attendeeEmails": meeting.attendeeEmails.joined(separator: "\n"),
+                "folderID": meeting.folderID ?? ""
             ]
         )
     }

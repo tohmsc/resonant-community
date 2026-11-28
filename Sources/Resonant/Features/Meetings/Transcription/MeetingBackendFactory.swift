@@ -4,6 +4,8 @@ import Foundation
 /// Stored as raw strings in `Defaults` via `SettingsManager.meetingTranscriptionBackend`.
 enum MeetingBackendKind: String, CaseIterable, Sendable {
     case parakeet
+    case parakeetUltra
+    case nemotron35Lite
     case qwen3
     case cohere
     case deepgram
@@ -11,6 +13,8 @@ enum MeetingBackendKind: String, CaseIterable, Sendable {
     var displayName: String {
         switch self {
         case .parakeet: return "Parakeet TDT v3"
+        case .parakeetUltra: return "Parakeet Ultra"
+        case .nemotron35Lite: return "Nemotron 3.5 Transcribe Lite"
         case .qwen3: return "Qwen3 ASR"
         case .cohere: return "Cohere Transcribe"
         case .deepgram: return "Deepgram Nova-3"
@@ -32,14 +36,14 @@ enum MeetingBackendKind: String, CaseIterable, Sendable {
 
     var unavailability: Unavailability? {
         switch self {
-        case .parakeet:
+        case .parakeet, .parakeetUltra:
             return nil
         case .deepgram:
             // Keep the enum/coder path for forward compatibility, but do not
             // expose Deepgram until the matching Convex proxy action is deployed.
             return .hidden
-        case .qwen3, .cohere:
-            // Both ship INT8/ANE weights that require the macOS 15 ANE runtime.
+        case .nemotron35Lite, .qwen3, .cohere:
+            // All three require macOS 15 CoreML / ANE runtimes.
             if #available(macOS 15, *) { return nil }
             return .requiresNewerOS("Requires macOS 15")
         }
@@ -51,15 +55,41 @@ enum MeetingBackendKind: String, CaseIterable, Sendable {
     /// Whether this backend appears in the settings picker. OS-gated backends
     /// still appear (disabled, with a reason); only `.hidden` ones are omitted.
     var isListedInPicker: Bool { unavailability != .hidden }
+
+    /// Matching `Transcriber.id` in `ModelRegistry` when this backend shares
+    /// on-disk model files with dictation.
+    var sharedDictationModelID: String? {
+        switch self {
+        case .parakeet: return "parakeet-tdt-0.6b-v3"
+        case .parakeetUltra: return "parakeet-ultra-0.6b"
+        case .nemotron35Lite: return "nemotron-3.5-transcribe-lite"
+        case .qwen3: return "qwen3-asr-0.6b"
+        case .cohere: return "cohere-transcribe-q8"
+        case .deepgram: return nil
+        }
+    }
 }
 
 /// Resolves a `MeetingBackendKind` to a fresh backend instance.
 /// Two instances are produced per meeting (mic + system); shared model
 /// weights are deduplicated inside `MeetingSharedModelStore`.
 enum MeetingBackendFactory {
-    static func make(_ kind: MeetingBackendKind) -> any MeetingTranscriptionBackend {
+    /// - Parameter deepgramCredentialsProvider: for the cloud backend, the
+    ///   credentials of the account the meeting belongs to; `nil` uses
+    ///   whoever is signed in.
+    static func make(
+        _ kind: MeetingBackendKind,
+        deepgramCredentialsProvider: MeetingDeepgramBackend.CredentialsProvider? = nil
+    ) -> any MeetingTranscriptionBackend {
         switch kind {
         case .parakeet:
+            return MeetingParakeetBackend(variant: .parakeetV3)
+        case .parakeetUltra:
+            return MeetingParakeetBackend(variant: .parakeetUltra)
+        case .nemotron35Lite:
+            if #available(macOS 15, *) {
+                return MeetingNemotron35LiteBackend()
+            }
             return MeetingParakeetBackend()
         case .qwen3:
             if #available(macOS 15, *) {
@@ -72,6 +102,9 @@ enum MeetingBackendFactory {
             }
             return MeetingParakeetBackend()
         case .deepgram:
+            if let deepgramCredentialsProvider {
+                return MeetingDeepgramBackend(credentialsProvider: deepgramCredentialsProvider)
+            }
             return MeetingDeepgramBackend()
         }
     }

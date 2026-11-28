@@ -41,6 +41,17 @@ struct DictationQualityTrace: Sendable, Equatable {
         var qualityRepairServerDurationMs: Int?
         var contextPersonalizationCloudEntitySubmittedCount: Int = 0
         var contextPersonalizationCloudStyleSubmitted: Bool = false
+        /// Fused spans found in cloud candidates (cleanup or quality repair)
+        /// that were rejected for losing word boundaries. Text-free.
+        var wordBoundaryFusedSpanCount: Int = 0
+        /// Whether any cloud candidate was rejected for fusing words. True
+        /// even when the count is unknown (the response sanitizer rejects
+        /// without counting).
+        var wordBoundaryCandidateRejected: Bool {
+            wordBoundaryFusedSpanCount > 0
+                || sanitizerRejectReason == CloudProcessingSupport.wordBoundaryFusedRejectReason
+                || qualityRepairRejectReason == CloudProcessingSupport.wordBoundaryFusedRejectReason
+        }
 
         static let notApplicable = Cleanup(
             status: .notApplicable,
@@ -169,6 +180,29 @@ struct DictationQualityTrace: Sendable, Equatable {
     /// never enter the quality pipeline's untyped property dictionary.
     var boostCounts: VocabularyBoostAudit.Counts
     var latencies: Latencies
+    /// Word-boundary guard outcome across post-processing, cloud candidates
+    /// and delivery. Counts, stage names and a length bucket; never text.
+    var wordBoundaryRestoredSpanCount: Int = 0
+    var wordBoundaryShreddedSpanCount: Int = 0
+    var wordBoundaryGuardStages: [String] = []
+    var maxTokenLettersBucket: String? = nil
+
+    /// Bucket for the longest letters-only token in delivered text. Real
+    /// words sit under 20 letters; 40+ is almost always a lost boundary.
+    static func tokenLettersBucket(_ count: Int) -> String {
+        switch count {
+        case ..<20:
+            return "<20"
+        case 20...29:
+            return "20-29"
+        case 30...39:
+            return "30-39"
+        case 40...59:
+            return "40-59"
+        default:
+            return "60+"
+        }
+    }
 }
 
 enum DictationQualityReadbackStatus: String, Sendable {
@@ -331,6 +365,14 @@ enum DictationQualityPipeline {
             trace.confidence?.postProcessingChangedStages.map { $0.joined(separator: ",") },
             to: &properties
         )
+        properties["word_boundary_restored_spans"] = min(max(trace.wordBoundaryRestoredSpanCount, 0), 100)
+        properties["word_boundary_shredded_spans"] = min(max(trace.wordBoundaryShreddedSpanCount, 0), 100)
+        if !trace.wordBoundaryGuardStages.isEmpty {
+            properties["word_boundary_guard_stages"] = trace.wordBoundaryGuardStages
+                .prefix(8)
+                .joined(separator: ",")
+        }
+        add("max_token_letters_bucket", trace.maxTokenLettersBucket, to: &properties)
         add("observation_age_ms", observationAgeMs.map { min(max($0, 0), 300_000) }, to: &properties)
         add("correction_count", correctionCount.map { min(max($0, 0), 100) }, to: &properties)
         add("normalized_edit_distance", editDistance.map { rounded($0) }, to: &properties)

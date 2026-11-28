@@ -2,16 +2,28 @@ import FluidAudio
 import Foundation
 import os
 
+/// Assigns speakers to transcribed segments of a single mixed audio channel.
+protocol MeetingSpeakerAttributing: AnyObject, Sendable {
+    /// Called with every 16 kHz mono chunk as the transcriber ingests it.
+    func feedAudio(_ samples: [Float])
+    /// The speaker who talked most between `startTime` and `endTime`
+    /// (seconds from the start of the audio), or `fallback` if none.
+    func dominantMeetingSpeaker(from startTime: Float, to endTime: Float, fallback: MeetingSpeaker) -> MeetingSpeaker
+    /// Releases the loaded model.
+    func cleanup()
+}
+
 /// Streaming speaker diarizer for meeting transcription.
 ///
 /// Uses FluidAudio's SortformerDiarizer (NVIDIA Sortformer, ~11% DER) in streaming mode.
 /// Audio is fed continuously via `feedAudio()`, and speaker queries are made against
 /// the accumulated timeline when ASR produces an utterance.
 ///
-/// Used for imported audio and Room Mode mixed-microphone recordings. Online
-/// calls can continue using channel-based attribution.
+/// Used for Room Mode mixed-microphone recordings, and for imported audio when
+/// the Nemotron 3 recording model (`MeetingNemotronDiarizer`) isn't downloaded.
+/// Online calls can continue using channel-based attribution.
 /// 4 fixed speaker slots (Sortformer limitation).
-final class MeetingSpeakerDiarizer: @unchecked Sendable {
+final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendable {
 
     static let enrolledLocalSpeakerName = "You"
 
@@ -40,19 +52,23 @@ final class MeetingSpeakerDiarizer: @unchecked Sendable {
             && fileIsNonEmpty(coreMLDataURL)
     }
 
-    static func downloadModels(progressHandler: DownloadUtils.ProgressHandler? = nil) async throws {
+    static func downloadModels(progressHandler: ProgressHandler? = nil) async throws {
         let config = SortformerConfig.default
         guard let bundle = ModelNames.Sortformer.bundle(for: config) else {
             throw MeetingSpeakerDiarizerError.modelNotDownloaded
         }
-        try await DownloadUtils.downloadRepo(
+        try await ModelHub.download(
             .sortformer,
-            to: modelsDirectory(),
+            to: prepareModelsDirectoryForDownload(),
             variant: bundle,
             progressHandler: progressHandler
         )
         guard isDownloaded(config: config) else {
             throw TranscriberError.downloadFailed("Room speaker model files are incomplete.")
+        }
+        // The pre-v3 bundles are ~230 MB each and FluidAudio 0.17 never loads them.
+        for bundle in legacyBundleURLs() {
+            try? FileManager.default.removeItem(at: bundle)
         }
     }
 
@@ -66,7 +82,26 @@ final class MeetingSpeakerDiarizer: @unchecked Sendable {
         if isDownloaded() {
             return "Speaker separation is unavailable because the speaker model could not load."
         }
+        if hasLegacyDownload() {
+            return "The Room speaker model was updated. Open Settings > Meetings to download the new version."
+        }
         return "Speaker separation requires a speaker model download. Open Settings > Meetings to download it."
+    }
+
+    /// A root-level bundle means the user downloaded the model before that move.
+    static func hasLegacyDownload() -> Bool {
+        !legacyBundleURLs().isEmpty
+    }
+
+    /// FluidAudio 0.17 moved Sortformer to rebuilt `v3/` bundles (the old
+    /// root-level ones fail to compile on newer BNNS).
+    private static func legacyBundleURLs() -> [URL] {
+        let repoDirectory = modelsDirectory()
+            .appendingPathComponent(Repo.sortformer.folderName, isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: repoDirectory.path)) ?? []
+        return entries
+            .filter { $0.hasSuffix(".mlmodelc") }
+            .map { repoDirectory.appendingPathComponent($0, isDirectory: true) }
     }
 
     /// Download models and initialize the streaming diarization pipeline.
@@ -76,9 +111,10 @@ final class MeetingSpeakerDiarizer: @unchecked Sendable {
         guard allowDownload || Self.isDownloaded(config: config) else {
             throw MeetingSpeakerDiarizerError.modelNotDownloaded
         }
+        // May download when `allowDownload` is set, so mark the cache first.
         let models = try await SortformerModels.loadFromHuggingFace(
             config: config,
-            cacheDirectory: Self.modelsDirectory()
+            cacheDirectory: Self.prepareModelsDirectoryForDownload()
         )
         let d = SortformerDiarizer(config: config)
         d.initialize(models: models)
@@ -197,6 +233,15 @@ final class MeetingSpeakerDiarizer: @unchecked Sendable {
     private static func modelsDirectory() -> URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("FluidAudio/Models", isDirectory: true)
+    }
+
+    /// Speaker downloads don't take `ModelDownloadLock`, so the shared cache is
+    /// excluded from backups here. Otherwise a speaker model that is the first
+    /// download would sit in a backed-up directory until the next launch.
+    static func prepareModelsDirectoryForDownload(_ override: URL? = nil) -> URL {
+        let directory = override ?? modelsDirectory()
+        ModelCacheBackupExclusion.excludeDirectory(directory)
+        return directory
     }
 
     private static func fileIsNonEmpty(_ url: URL) -> Bool {

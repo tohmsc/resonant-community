@@ -6,14 +6,19 @@ import SwiftUI
 struct VoiceProfileEnrollmentView: View {
     @Environment(AppState.self) private var appState
     @State private var controller = MeetingVoiceProfileEnrollmentController()
+    @State private var startTask: Task<Void, Never>?
 
     /// Analytics `source` property for enrollment events.
     let analyticsSource: String
 
     private var selectedInputDeviceUID: String? {
-        appState.settingsManager.meetingUseSelectedMicrophone
-            ? appState.settingsManager.inputDeviceUID
-            : nil
+        MicrophoneRoutingPolicy.candidates(
+            devices: appState.audioInputDeviceManager.devices,
+            selection: appState.settingsManager.meetingUseSelectedMicrophone
+                ? appState.settingsManager.microphoneSelection : .systemDefault,
+            priorityUIDs: appState.settingsManager.microphonePriorityUIDs,
+            lidClosed: appState.audioInputDeviceManager.isLidClosed
+        ).first?.id
     }
 
     private var minimumRemainingSeconds: Int {
@@ -65,12 +70,15 @@ struct VoiceProfileEnrollmentView: View {
                         appState.analyticsManager.capture("voice_profile_recording_started", properties: [
                             "source": analyticsSource
                         ])
-                        Task {
-                            await controller.start(selectedInputDeviceUID: selectedInputDeviceUID)
+                        startTask = Task {
+                            defer { startTask = nil }
+                            await appState.audioInputDeviceManager.refresh()
+                            guard !Task.isCancelled, let uid = selectedInputDeviceUID else { return }
+                            await controller.start(selectedInputDeviceUID: uid)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(controller.isSaving)
+                    .disabled(startTask != nil || controller.isSaving || selectedInputDeviceUID == nil)
                 }
             }
 
@@ -85,8 +93,10 @@ struct VoiceProfileEnrollmentView: View {
         .frame(maxWidth: .infinity)
         .onAppear {
             controller.refresh()
+            appState.audioInputDeviceManager.requestRefresh()
         }
         .onDisappear {
+            startTask?.cancel()
             Task { await controller.cancelIfRecording() }
         }
         .animation(.spring(duration: 0.3), value: controller.isRecording)

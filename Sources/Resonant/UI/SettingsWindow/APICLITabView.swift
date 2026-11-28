@@ -13,7 +13,7 @@ struct APICLITabView: View {
     }
 
     private var curlExample: String {
-        "curl -H \"Authorization: Bearer $(cat \(LocalAPIServer.tokenFilePath.path))\" \(toolsURL)"
+        "curl -H \"Authorization: Bearer $(cat ~/.resonant/api.token)\" \(toolsURL)"
     }
 
     var body: some View {
@@ -52,7 +52,7 @@ struct APICLITabView: View {
                 SettingsRowDivider()
                 copyableRow(
                     label: "Example",
-                    detail: "Uses the bearer token saved in \(LocalAPIServer.tokenFilePath.path).",
+                    detail: "Uses the bearer token saved in ~/.resonant/api.token.",
                     value: curlExample,
                     field: "curl",
                     buttonTitle: "Copy cURL",

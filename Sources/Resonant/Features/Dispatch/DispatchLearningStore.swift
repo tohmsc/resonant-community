@@ -756,7 +756,9 @@ final class DispatchLearningStore {
     }
 
     private nonisolated static func defaultStorageURL() -> URL {
-        AppSupportPaths.resonantRoot()
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSupport
+            .appendingPathComponent("Resonant", isDirectory: true)
             .appendingPathComponent("dispatch_learning.json")
     }
 

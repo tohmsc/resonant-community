@@ -1,5 +1,8 @@
 import AppKit
+import SwiftData
 import SwiftUI
+import KeyboardShortcuts
+import UniformTypeIdentifiers
 
 // MARK: - Layout Tier
 
@@ -132,8 +135,11 @@ struct SettingsView: View {
         case .home:            HomeTabView()
         case .space:           SpaceTabView()
         case .meetings:        MeetingsTabView()
+        case .people:          PeopleTabView()
+        case .insights:        InsightsTabView()
         case .progression:     ProgressionTabView()
         case .journal:         JournalTabView()
+        case .pro:             ProTabView()
         case .dictation:       DictationTabView()
         case .writing:         WritingTabView()
         case .personalization: PersonalizationSettingsView()
@@ -172,9 +178,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case home        = "Home"
     case space       = "Space"
     case meetings    = "Meetings"
+    case people      = "People"
+    case insights    = "Insights"
     case journal     = "Journal"
     // Settings — General
-    case account          = "General"
+    case account          = "Account"
+    case pro              = "Pro"
     // Settings — Capture
     case dictation        = "Dictation"
     case writing          = "Writing"
@@ -203,7 +212,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     /// Whether this tab belongs to the settings page (vs. the main sidebar).
     var isSettingsTab: Bool {
         switch self {
-        case .home, .space, .meetings, .journal, .support:
+        case .home, .space, .meetings, .people, .insights, .journal, .support:
             false
         default:
             true
@@ -211,12 +220,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     }
 
     /// Tabs shown in the main app sidebar.
-    static let mainTabs: [SettingsTab] = [.home, .meetings, .space]
+    static let mainTabs: [SettingsTab] = [.home, .meetings, .people, .space]
 
     /// Grouped sections for the settings sidebar.
     static var settingsSections: [(label: String?, tabs: [SettingsTab])] {
         var sections: [(label: String?, tabs: [SettingsTab])] = [
-            ("General",   [.account, .appearance]),
+            ("General",   [.account, .appearance, .pro]),
             ("Use",       [.dictation, .dictionary, .meetingSettings, .personalization, .smartLinks, .writing]),
             ("Privacy",   [.workspace]),
             ("Advanced",  [.advanced]),
@@ -270,8 +279,11 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .home:            "house.fill"
         case .space:           "square.stack.3d.up.fill"
         case .meetings:        "video.fill"
+        case .people:          "person.2.fill"
+        case .insights:        "chart.bar.xaxis"
         case .progression:     "trophy.fill"
         case .journal:         "book.closed.fill"
+        case .pro:             "bolt.fill"
         case .dictation:       "mic.fill"
         case .writing:         "text.append"
         case .personalization:  "brain.head.profile"
@@ -295,6 +307,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
+        case .space:           "Vault"
         case .meetingSettings: "Meetings"
         case .meetingAdvanced: "Meeting advanced"
         case .models:          "Models & Language"
@@ -303,6 +316,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .workspaceExcludedApps: "Excluded apps"
         case .mcpServer:       "MCP Server"
         case .apiCli:          "Local API"
+        case .pro:             "Subscription"
         case .dispatchDebug:    "Dispatch"
         default: rawValue
         }
@@ -326,6 +340,9 @@ private struct SidebarView: View {
                     ForEach(SettingsTab.mainTabs) { tab in
                         SidebarMainRow(tab: tab, selected: $selected)
                     }
+
+                    SidebarPeopleSection(selected: $selected)
+                        .padding(.top, 12)
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, 2)
@@ -337,22 +354,155 @@ private struct SidebarView: View {
                 if appState.availableUpdate != nil {
                     SidebarUpdateCard()
                 }
+
+                SidebarPlanCard()
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 2) {
-                SidebarSettingsButton {
+            SidebarFooterIconBar(
+                selected: $selected,
+                onOpenSettings: {
                     appState.openSettingsAtPreferredTab()
                 }
-
-                SidebarSupportButton(selected: $selected)
-            }
+            )
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+
+            Divider()
+
+            SidebarAccountButton()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
         }
+    }
+}
+
+// MARK: - Sidebar People Category (recent meeting contacts with email avatars)
+
+private struct SidebarPeopleSection: View {
+    @Binding var selected: SettingsTab?
+    @Environment(AppState.self) private var appState
+    @State private var recentPeople: [PersonProfile] = []
+
+    var body: some View {
+        Group {
+            if !recentPeople.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("People")
+                            .font(SettingsTypography.sectionLabel)
+                            .foregroundStyle(.secondary)
+                            .textCase(.uppercase)
+                        Spacer(minLength: 0)
+                        Button("All") {
+                            selected = .people
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+
+                    ForEach(recentPeople.prefix(5)) { person in
+                        SidebarPersonRow(
+                            person: person,
+                            avatar: appState.personAvatarManager.image(for: person.email),
+                            isSelected: selected == .people && appState.selectedPersonID == person.id
+                        ) {
+                            appState.openPerson(id: person.id)
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: reloadKey) {
+            await reloadRecentPeople()
+        }
+    }
+
+    private var reloadKey: String {
+        "\(appState.meetingDataVersion)-\(appState.settingsManager.peopleGravatarLookupEnabled)-\(appState.authManager.userEmail ?? "")"
+    }
+
+    private func reloadRecentPeople() async {
+        let descriptor = FetchDescriptor<MeetingEntry>(
+            sortBy: [SortDescriptor(\.startedAt, order: .reverse)]
+        )
+        let inputs = await appState.dataStore.fetchMappedInBackground(descriptor) { entry in
+            PeopleDirectoryBuilder.MeetingInput(
+                id: entry.id,
+                startedAt: entry.startedAt,
+                durationSeconds: entry.durationSeconds,
+                organizerName: entry.organizerName,
+                attendeeNames: entry.attendeeNames,
+                attendeeEmails: entry.attendeeEmails,
+                isActive: entry.activeJSONLPath != nil
+            )
+        }
+        let directory = PeopleDirectoryBuilder.build(
+            from: inputs,
+            excludingEmail: appState.authManager.userEmail,
+            excludingDisplayName: appState.settingsManager.resolvedEmailSignoffName
+        )
+        recentPeople = Array(directory.prefix(5))
+        appState.personAvatarManager.prefetch(
+            emails: recentPeople.compactMap(\.email),
+            allowGravatar: appState.settingsManager.peopleGravatarLookupEnabled
+        )
+    }
+}
+
+private struct SidebarPersonRow: View {
+    let person: PersonProfile
+    let avatar: NSImage?
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ProfileAvatarView(
+                    image: avatar,
+                    initials: person.initials,
+                    size: 20,
+                    tint: PersonAvatarManager.avatarTint(for: person.id)
+                )
+
+                Text(person.displayName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(isSelected ? AnyShapeStyle(SettingsPalette.infoText) : AnyShapeStyle(HierarchicalShapeStyle.primary))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 0)
+
+                Text("\(person.meetingCount)")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? SettingsPalette.accentFill : (isHovered ? SettingsPalette.elevatedBackground.opacity(0.55) : .clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isSelected ? SettingsPalette.accentBorder : .clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .onHover { isHovered = $0 }
+        .help(person.email ?? person.displayName)
     }
 }
 
@@ -461,6 +611,86 @@ private struct SidebarSearchField: View {
             isHovered = hovering
         }
         .help("Search feed (⌘K)")
+    }
+}
+
+private struct SidebarFooterIconBar: View {
+    @Binding var selected: SettingsTab?
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            SidebarFooterIconButton(
+                title: "Insights",
+                systemImage: SettingsTab.insights.icon,
+                helpText: "Insights & stats",
+                isSelected: selected == .insights
+            ) {
+                selected = .insights
+            }
+
+            SidebarFooterIconButton(
+                title: "Prompt",
+                systemImage: "text.bubble.fill",
+                helpText: "Submit a prompt & Help",
+                isSelected: selected == .support
+            ) {
+                selected = .support
+            }
+
+            SidebarFooterIconButton(
+                title: "Settings",
+                systemImage: "gearshape.fill",
+                helpText: "Settings (⌘,)",
+                isSelected: false,
+                action: onOpenSettings
+            )
+        }
+    }
+}
+
+private struct SidebarFooterIconButton: View {
+    let title: String
+    let systemImage: String
+    let helpText: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 13.5, weight: .medium))
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isSelected ? AnyShapeStyle(SettingsPalette.infoText) : AnyShapeStyle(HierarchicalShapeStyle.secondary))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(fillColor)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isSelected ? SettingsPalette.accentBorder : .clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .onHover { isHovered = $0 }
+        .help(helpText)
+        .accessibilityLabel(helpText)
+    }
+
+    private var fillColor: Color {
+        if isSelected { return SettingsPalette.accentFill }
+        if isHovered { return SettingsPalette.elevatedBackground.opacity(0.65) }
+        return .clear
     }
 }
 
@@ -587,14 +817,27 @@ private struct SettingsSidebarNavRow: View {
     let isSelected: Bool
     let action: () -> Void
 
+    @Environment(AppState.self) private var appState
     @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: tab.icon)
-                    .font(.system(size: 14, weight: .semibold))
+                if tab == .account, appState.authManager.isLoggedIn {
+                    ProfileAvatarView(
+                        image: appState.profileAvatarManager.currentImage,
+                        initials: ProfileAvatarManager.initials(
+                            displayName: appState.authManager.userDisplayName,
+                            email: appState.authManager.userEmail
+                        ),
+                        size: 20
+                    )
                     .frame(width: 22)
+                } else {
+                    Image(systemName: tab.icon)
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 22)
+                }
 
                 Text(tab.displayName)
                     .font(.system(size: 14, weight: .semibold))
@@ -628,6 +871,108 @@ private struct SettingsSidebarNavRow: View {
 }
 
 // MARK: - Settings Button (Main Sidebar Footer)
+
+private struct SidebarAccountButton: View {
+    @Environment(AppState.self) private var appState
+    @State private var isHovered = false
+
+    private var displayName: String {
+        ProfileAvatarManager.displayLabel(
+            displayName: appState.authManager.userDisplayName,
+            email: appState.authManager.userEmail
+        )
+    }
+
+    private var initials: String {
+        ProfileAvatarManager.initials(
+            displayName: appState.authManager.userDisplayName,
+            email: appState.authManager.userEmail
+        )
+    }
+
+    private var secondaryLine: String? {
+        guard let email = appState.authManager.userEmail?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !email.isEmpty else {
+            return nil
+        }
+        return email == displayName ? nil : email
+    }
+
+    var body: some View {
+        if appState.authManager.isLoggedIn {
+            Button {
+                appState.openAccountSettings()
+            } label: {
+                HStack(spacing: 9) {
+                    ProfileAvatarView(
+                        image: appState.profileAvatarManager.currentImage,
+                        initials: initials,
+                        size: 28
+                    )
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(displayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if let secondaryLine {
+                            Text(secondaryLine)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isHovered ? SettingsPalette.elevatedBackground.opacity(0.65) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+            .onHover { isHovered = $0 }
+            .help("Account settings")
+            .accessibilityLabel("\(displayName), Account settings")
+        } else {
+            Button {
+                appState.initiateLogin(source: "sidebar_footer")
+            } label: {
+                HStack(spacing: 8) {
+                    ProfileAvatarView(
+                        image: nil,
+                        initials: "",
+                        size: 24
+                    )
+
+                    Text("Sign in")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isHovered ? SettingsPalette.elevatedBackground.opacity(0.65) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+            .onHover { isHovered = $0 }
+            .help("Sign in to Resonant")
+        }
+    }
+}
 
 private struct SidebarSettingsButton: View {
     let action: () -> Void
@@ -723,6 +1068,122 @@ private struct SidebarUpdateCard: View {
     }
 }
 
+// MARK: - Sidebar Plan Card
+
+private struct SidebarPlanCard: View {
+    @Environment(AppState.self) private var appState
+    @State private var isHovered = false
+
+    private func openBilling() {
+        appState.presentBillingCheckout(source: .sidebarPlanCard)
+    }
+
+    private var subscription: SubscriptionAccessSnapshot { appState.subscriptionAccess.snapshot }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Resonant")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("Free, offline & open source")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(SettingsPalette.mutedCardBackground.opacity(isHovered ? 0.85 : 0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(SettingsPalette.border.opacity(0.18), lineWidth: 0.5)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+}
+
+private struct SidebarUpgradePill: View {
+    let isCardHovered: Bool
+    let onOpen: () -> Void
+
+    @Environment(AppState.self) private var appState
+    @State private var isButtonHovered = false
+    @State private var isShowingPopover = false
+    @State private var dismissTask: Task<Void, Never>?
+
+    private var subscription: SubscriptionAccessSnapshot { appState.subscriptionAccess.snapshot }
+
+    private static let cornerRadius: CGFloat = 7
+
+    var body: some View {
+        Button {
+            isShowingPopover = false
+            onOpen()
+        } label: {
+            Text(subscription.sidebarUpgradePillLabel)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 4.5)
+                .background(
+                    RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                        .fill(ResonantBrand.greenFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                        .stroke(Color.white.opacity(isButtonHovered ? 0.28 : 0.14), lineWidth: 0.5)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 4, y: 2)
+                .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isButtonHovered = hovering
+            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            handleHoverChange(hovering)
+        }
+        .popover(isPresented: $isShowingPopover, arrowEdge: .trailing) {
+            UpgradeHoverPopover(
+                presentation: subscription.upgradePopover,
+                onCTA: {
+                    isShowingPopover = false
+                    onOpen()
+                }
+            )
+            .onHover { hovering in
+                dismissTask?.cancel()
+                if !hovering { scheduleDismiss() }
+            }
+        }
+    }
+
+    private func handleHoverChange(_ hovering: Bool) {
+        dismissTask?.cancel()
+        if hovering {
+            isShowingPopover = true
+        } else {
+            scheduleDismiss()
+        }
+    }
+
+    private func scheduleDismiss() {
+        dismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            if !Task.isCancelled { isShowingPopover = false }
+        }
+    }
+}
 
 enum ResonantBrand {
     static let amber = Color(red: 0.85, green: 0.46, blue: 0.02)       // #D97706
@@ -739,7 +1200,149 @@ enum ResonantBrand {
     )
 }
 
+private struct UpgradeHoverPopover: View {
+    let presentation: SubscriptionUpgradePopoverPresentation
+    let onCTA: () -> Void
 
+    private var benefits: [UpgradeBenefit] {
+        ProFeature.all.map {
+            UpgradeBenefit(icon: $0.icon, title: $0.title, detail: $0.subtitle)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                Text(presentation.headline)
+                    .font(.system(size: 15, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.primary)
+
+                if let days = presentation.trialBadgeDays {
+                    trialBadge(days: days)
+                } else if let subhead = presentation.subhead {
+                    Text(subhead)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
+
+            Divider().opacity(0.4)
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(benefits) { benefit in
+                    BenefitRow(benefit: benefit, accent: ResonantBrand.amber)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            ViewPlansButton(label: presentation.ctaLabel, action: onCTA)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+        }
+        .frame(width: 340)
+        .background(SettingsPalette.warmBackdrop)
+    }
+
+    @ViewBuilder
+    private func trialBadge(days: Int) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(ResonantBrand.amber)
+                .frame(width: 6, height: 6)
+            Text("\(days) days left")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ResonantBrand.amberDark)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+            Capsule().fill(ResonantBrand.amber.opacity(0.12))
+        )
+        .overlay(
+            Capsule().stroke(ResonantBrand.amber.opacity(0.30), lineWidth: 0.5)
+        )
+    }
+}
+
+// MARK: - Upgrade Overlay
+
+struct UpgradeBenefit: Identifiable {
+    var icon: String? = nil
+    let title: String
+    let detail: String
+    var id: String { title }
+}
+
+private struct BenefitRow: View {
+    let benefit: UpgradeBenefit
+    let accent: Color
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(SettingsPalette.mutedCardBackground)
+                    .frame(width: 24, height: 24)
+                Image(systemName: benefit.icon ?? "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.06, green: 0.55, blue: 0.40))
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(benefit.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text(benefit.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct ViewPlansButton: View {
+    var label: String = "View plans"
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private static let cornerRadius: CGFloat = 12
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(
+                    RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                        .fill(ResonantBrand.greenFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                        .stroke(Color.white.opacity(isHovered ? 0.25 : 0.14), lineWidth: 0.5)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 5, y: 2)
+                .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+        }
+    }
+}
 
 private struct ScrollViewAxisConfigurator: NSViewRepresentable {
     let configure: (NSScrollView) -> Void
@@ -972,19 +1575,17 @@ struct JournalTabView: View {
                         expandedBlockIDs: $expandedBlockIDs
                     )
 
-                    if AppFeatureVisibility.hostedServices {
-                        JournalAskPanel(
-                            question: $journalQuestion,
-                            isAsking: isAskingQuestion,
-                            answer: questionAnswer,
-                            error: questionError,
-                            onSubmit: submitJournalQuestion,
-                            onPrompt: { prompt in
-                                journalQuestion = prompt
-                                submitJournalQuestion()
-                            }
-                        )
-                    }
+                    JournalAskPanel(
+                        question: $journalQuestion,
+                        isAsking: isAskingQuestion,
+                        answer: questionAnswer,
+                        error: questionError,
+                        onSubmit: submitJournalQuestion,
+                        onPrompt: { prompt in
+                            journalQuestion = prompt
+                            submitJournalQuestion()
+                        }
+                    )
                 }
             }
             .padding(.horizontal, 24)
@@ -1126,21 +1727,1465 @@ struct JournalTabView: View {
 
 // Journal shared views — see JournalSharedViews.swift
 
+// MARK: - Pro Tab
+
+struct ProBadge: View {
+    var body: some View {
+        Text("PRO")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule().fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.30, green: 0.56, blue: 0.96),
+                            Color(red: 0.20, green: 0.72, blue: 0.52)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            )
+    }
+}
+
+struct ProTabView: View {
+    @Environment(AppState.self) private var appState
+    @State private var showIntroModal = false
+    @State private var walkthroughFeature: ProFeature = .cloudCleanup
+    @State private var lastHandledWalkthroughToken = 0
+    @State private var isRestoringAccess = false
+
+    private var isLoggedIn: Bool { appState.authManager.isLoggedIn }
+    private var subscription: SubscriptionAccessSnapshot { appState.subscriptionAccess.snapshot }
+    private var hasCloudAccess: Bool { subscription.hasUnlimitedAccess }
+    private var hasDailyFreeAccess: Bool { subscription.hasDailyFreeAccess }
+    private var isFeatureAvailable: Bool { subscription.isFeatureAvailable }
+
+    var body: some View {
+        SettingsPage(title: "Subscription") {
+                if isLoggedIn {
+                    SettingsCardSection("Plan") {
+                        SettingsValueRow("Current plan") {
+                            Text(subscription.entitlement.planLabel)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if hasDailyFreeAccess {
+                            SettingsRowDivider()
+                            SettingsValueRow("Free Pro uses") {
+                                Text(subscription.dailyFreeUses.remainingText)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        SettingsRowDivider()
+                        if hasCloudAccess {
+                            SettingsSectionBody {
+                                HStack {
+                                    Spacer(minLength: 0)
+                                    Button("Manage billing") {
+                                        appState.openAccountBillingPage(source: "pro_tab")
+                                    }
+                                }
+                            }
+                        } else {
+                            SettingsSectionBody {
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text(subscription.proCTA.message)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Button(subscription.proCTA.buttonLabel) {
+                                        appState.analyticsManager.capture("pro_tab_primary_cta_clicked", properties: [
+                                            "tier": subscription.entitlement.rawTier,
+                                            "has_used_trial": subscription.hasUsedTrial
+                                        ])
+                                        appState.presentBillingCheckout(source: .proTab)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                            }
+                        }
+
+                        SettingsRowDivider()
+                        SettingsSectionBody {
+                            HStack {
+                                Spacer(minLength: 0)
+                                Button {
+                                    isRestoringAccess = true
+                                    Task {
+                                        await appState.convexClient.syncStatus()
+                                        appState.refreshPremiumFeatureAccess()
+                                        isRestoringAccess = false
+                                    }
+                                } label: {
+                                    Text(isRestoringAccess ? "Refreshing..." : "Refresh subscription")
+                                }
+                                .disabled(isRestoringAccess)
+                            }
+                        }
+                    }
+                    .id(SettingsAnchor.proHero)
+                } else {
+                    SettingsCardSection("Sign In") {
+                        SettingsSectionBody {
+                            Text("Sign in to start a trial or use the free daily allowance on an existing account.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if let sessionExpiredMessage = appState.authManager.sessionExpiredMessage {
+                            SettingsRowDivider()
+                            SettingsSectionBody {
+                                Text(sessionExpiredMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
+                        SettingsRowDivider()
+                        SettingsSectionBody {
+                            HStack(spacing: 10) {
+                                Button("Start 7-day trial") {
+                                    appState.analyticsManager.capture("pro_tab_signed_out_trial_clicked")
+                                    appState.initiateTrialLogin(source: .proTab)
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                Button("Sign in to an existing account") {
+                                    appState.analyticsManager.capture("pro_tab_existing_account_clicked")
+                                    appState.initiateLogin(source: "pro_tab_existing")
+                                }
+                            }
+                        }
+                    }
+                    .id(SettingsAnchor.proHero)
+                }
+
+                SettingsCardSection("Features", footer: "+ more voted and discussed in our Discord.") {
+                    SettingsSectionBody {
+                        Button {
+                            showWalkthrough(startingAt: .cloudCleanup)
+                        } label: {
+                            Label("How Pro features work", systemImage: "questionmark.circle")
+                        }
+                    }
+
+                    SettingsRowDivider()
+                    SettingsSectionBody {
+                    featureList
+                    }
+                }
+                .id(SettingsAnchor.proFeatures)
+
+        }
+        .overlay {
+            Group {
+                if showIntroModal {
+                    ProIntroModal(
+                        isPresented: $showIntroModal,
+                        selectedFeature: $walkthroughFeature
+                    )
+                    .transition(.opacity)
+                }
+            }
+        }
+        .task {
+            guard isLoggedIn else { return }
+            await appState.convexClient.syncStatus()
+        }
+        .task(id: appState.authManager.userId) {
+            guard isLoggedIn else { return }
+            await appState.convexClient.syncStatus()
+        }
+        .onAppear {
+            handleExternalWalkthroughTriggerIfNeeded()
+
+            if !showIntroModal, !appState.settingsManager.proIntroSeen {
+                appState.settingsManager.proIntroSeen = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    showWalkthrough(startingAt: .cloudCleanup)
+                }
+            }
+        }
+        .onChange(of: appState.proWalkthroughPresentationToken) { _, _ in
+            handleExternalWalkthroughTriggerIfNeeded()
+        }
+    }
+
+    private var howItWorksButtonRow: some View {
+        HStack {
+            Spacer()
+
+            Button {
+                showWalkthrough(startingAt: .cloudCleanup)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("How it works")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            }
+        }
+    }
+
+    // MARK: - Hero
+
+    private var proHero: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                SettingsPalette.semanticBlue.opacity(0.15),
+                                SettingsPalette.semanticBlue.opacity(0)
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: 50
+                        )
+                    )
+                    .frame(width: 96, height: 96)
+
+                if let appIcon = NSApplication.shared.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 64, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
+                }
+            }
+
+            VStack(spacing: 6) {
+                Text("Resonant Pro")
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
+
+                Text("Cloud-powered dictation, AI summaries, and more")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+
+            if isLoggedIn && hasCloudAccess {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color(red: 0.20, green: 0.72, blue: 0.52))
+                        .frame(width: 7, height: 7)
+                    Text(subscription.heroStatusLabel ?? "Active")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color(red: 0.20, green: 0.72, blue: 0.52))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.20, green: 0.72, blue: 0.52).opacity(0.12))
+                )
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 12)
+    }
+
+    // MARK: - Status bar
+
+    private var proStatusBar: some View {
+        HStack(spacing: 16) {
+            proStatItem(
+                label: "Plan",
+                value: subscription.entitlement.planLabel
+            )
+
+            if hasDailyFreeAccess {
+                proDivider
+                proStatItem(
+                    label: "Free Pro uses",
+                    value: subscription.dailyFreeUses.remainingText
+                )
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(SettingsPalette.cardGradient)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(SettingsPalette.border.opacity(0.26), lineWidth: 1)
+        )
+    }
+
+    private func proStatItem(label: String, value: String) -> some View {
+        VStack(spacing: 3) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 14, weight: .semibold))
+                .monospacedDigit()
+        }
+    }
+
+    private var proDivider: some View {
+        Rectangle()
+            .fill(SettingsPalette.border.opacity(0.3))
+            .frame(width: 1, height: 28)
+    }
+
+    private func showWalkthrough(startingAt feature: ProFeature) {
+        appState.proWalkthroughFeature = feature
+        walkthroughFeature = feature
+        showIntroModal = true
+    }
+
+    private func handleExternalWalkthroughTriggerIfNeeded() {
+        let token = appState.proWalkthroughPresentationToken
+        guard token > 0, token != lastHandledWalkthroughToken else { return }
+        lastHandledWalkthroughToken = token
+        showWalkthrough(startingAt: appState.proWalkthroughFeature)
+    }
+
+    // MARK: - CTA
+
+    private var proCTA: some View {
+        let cta = subscription.proCTA
+
+        return VStack(spacing: 14) {
+            Text(cta.message)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            ProCTAButton(label: cta.buttonLabel) {
+                appState.analyticsManager.capture("pro_tab_primary_cta_clicked", properties: [
+                    "tier": subscription.entitlement.rawTier,
+                    "has_used_trial": subscription.hasUsedTrial
+                ])
+                appState.presentBillingCheckout(source: .proTab)
+            }
+
+            Button {
+                isRestoringAccess = true
+                Task {
+                    await appState.convexClient.syncStatus()
+                    appState.refreshPremiumFeatureAccess()
+                    isRestoringAccess = false
+                }
+            } label: {
+                if isRestoringAccess {
+                    Text("Checking…")
+                } else {
+                    Text("Already subscribed? Restore access")
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .disabled(isRestoringAccess)
+            .onHover { hovering in
+                if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(SettingsPalette.cardGradient)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(SettingsPalette.border.opacity(0.26), lineWidth: 1)
+        )
+        .shadow(color: SettingsPalette.subtleShadow, radius: 14, x: 0, y: 8)
+    }
+
+    // MARK: - Sign in
+
+    private var signInCard: some View {
+        VStack(spacing: 12) {
+            Text(SubscriptionTrialCopy.signedOutProTitle)
+                .font(.system(size: 13, weight: .medium))
+
+            Text("Sign in to start your trial or use the free daily allowance on an existing account.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            if let sessionExpiredMessage = appState.authManager.sessionExpiredMessage {
+                Text(sessionExpiredMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button("Start 7-day trial") {
+                appState.analyticsManager.capture("pro_tab_signed_out_trial_clicked")
+                appState.initiateTrialLogin(source: .proTab)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+
+            Button("Sign in to an existing account") {
+                appState.analyticsManager.capture("pro_tab_existing_account_clicked")
+                appState.initiateLogin(source: "pro_tab_existing")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(SettingsPalette.cardGradient)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(SettingsPalette.border.opacity(0.26), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Feature grid
+
+    private var featureGrid: some View {
+        featureList
+    }
+
+    private var featureList: some View {
+        @Bindable var settings = appState.settingsManager
+
+        return VStack(spacing: 0) {
+            ForEach(Array(ProFeature.all.enumerated()), id: \.element.id) { index, feature in
+                ProFeatureRow(
+                    feature: feature,
+                    isAvailable: isAvailable(feature),
+                    binding: featureBinding(for: feature, settings: settings),
+                    overrideNote: overrideNote(for: feature, settings: settings)
+                )
+
+                if index < ProFeature.all.count - 1 {
+                    Divider()
+                        .padding(.leading, 52)
+                }
+            }
+        }
+    }
+
+    /// Cloud cleanup is skipped outright while the mic stays warm
+    /// (`DictationCleanupPipeline` returns before it reads the toggle), so the
+    /// row has to say so rather than showing a switch that does nothing.
+    private func overrideNote(for feature: ProFeature, settings: SettingsManager) -> String? {
+        switch feature {
+        case .cloudCleanup where settings.lowLatencyMode:
+            "Paused while Instant-on microphone is enabled because cloud cleanup adds a network round-trip."
+        default:
+            nil
+        }
+    }
+
+    private func featureBinding(for feature: ProFeature, settings: SettingsManager) -> Binding<Bool>? {
+        switch feature {
+        case .cloudCleanup:
+            Binding(
+                get: { settings.cloudProcessingEnabled },
+                set: { settings.cloudProcessingEnabled = $0 }
+            )
+        case .selectionTransform:
+            Binding(
+                get: { settings.selectionTransformEnabled },
+                set: { settings.selectionTransformEnabled = $0 }
+            )
+        case .journalSummaries:
+            Binding(
+                get: { settings.journalSummarizationEnabled },
+                set: { settings.journalSummarizationEnabled = $0 }
+            )
+        case .meetingSummaries:
+            Binding(
+                get: { settings.meetingSummarizationEnabled },
+                set: { settings.meetingSummarizationEnabled = $0 }
+            )
+        case .meetingWebhook:
+            Binding(
+                get: { settings.meetingWebhookEnabled },
+                set: { settings.meetingWebhookEnabled = $0 }
+            )
+        case .memoDistillation, .cloudSync, .cohereModel:
+            nil
+        }
+    }
+
+    private func isAvailable(_ feature: ProFeature) -> Bool {
+        isFeatureAvailable
+    }
+
+    // MARK: - Bring your own key
+
+    /*
+    private var byokSection: some View {
+        @Bindable var settings = appState.settingsManager
+        return BYOKSection(settings: settings)
+    }
+    */
+}
+
+/*
+private struct BYOKSection: View {
+    @Bindable var settings: SettingsManager
+    @State private var draftKey: String = ""
+    @State private var showSaved = false
+
+    private var hasStoredKey: Bool { !settings.byokAPIKey.isEmpty }
+    private var trimmedDraft: String { draftKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("BRING YOUR OWN KEY")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.7)
+                Text("Beta")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color(red: 0.30, green: 0.56, blue: 0.96)))
+            }
+            .padding(.leading, 4)
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Route Pro features through your own key")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("Billed by the provider, not us. Stored in your Keychain — never synced.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: $settings.byokEnabled)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .controlSize(.small)
+                }
+
+                if settings.byokEnabled {
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Text("Provider")
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(width: 72, alignment: .leading)
+                            Picker("", selection: $settings.byokProvider) {
+                                ForEach(BYOKProvider.allCases, id: \.self) { provider in
+                                    Text(provider.displayName).tag(provider)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                        }
+
+                        HStack(alignment: .center, spacing: 10) {
+                            Text("API key")
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(width: 72, alignment: .leading)
+                            SecureField(hasStoredKey ? "•••• stored" : settings.byokProvider.keyPlaceholder, text: $draftKey)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+
+                            if hasStoredKey && trimmedDraft.isEmpty {
+                                Button("Remove") {
+                                    settings.byokAPIKey = ""
+                                    draftKey = ""
+                                }
+                                .controlSize(.small)
+                            } else {
+                                Button(showSaved ? "Saved" : "Save") {
+                                    settings.byokAPIKey = trimmedDraft
+                                    draftKey = ""
+                                    showSaved = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                        showSaved = false
+                                    }
+                                }
+                                .controlSize(.small)
+                                .disabled(trimmedDraft.isEmpty)
+                            }
+                        }
+
+                        HStack(spacing: 4) {
+                            Spacer(minLength: 0)
+                            Link(destination: settings.byokProvider.consoleURL) {
+                                HStack(spacing: 3) {
+                                    Text("Get a \(settings.byokProvider.displayName) key")
+                                    Image(systemName: "arrow.up.right")
+                                }
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hovering in
+                                if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                            }
+                        }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(SettingsPalette.cardGradient)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(SettingsPalette.border.opacity(0.26), lineWidth: 1)
+            )
+            .shadow(color: SettingsPalette.subtleShadow, radius: 14, x: 0, y: 8)
+        }
+    }
+}
+*/
+
+private struct ProFeatureRow: View {
+    let feature: ProFeature
+    let isAvailable: Bool
+    let binding: Binding<Bool>?
+    /// Set when another setting neutralizes this feature while its own toggle
+    /// reads on, so the row states the override instead of quietly lying.
+    var overrideNote: String? = nil
+
+    @State private var isHovered = false
+
+    private var activeOverrideNote: String? {
+        guard isAvailable, binding?.wrappedValue == true else { return nil }
+        return overrideNote
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        isAvailable
+                            ? AnyShapeStyle(ResonantBrand.green.opacity(0.12))
+                            : AnyShapeStyle(Color.secondary.opacity(0.08))
+                    )
+                    .frame(width: 34, height: 34)
+
+                Image(systemName: feature.icon)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(isAvailable ? ResonantBrand.green : .secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(feature.title)
+                    .font(.system(size: 13, weight: .medium))
+
+                Text(feature.subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                if let activeOverrideNote {
+                    Label(activeOverrideNote, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SettingsPalette.semanticAmber)
+                        .lineLimit(2)
+                        .padding(.top, 2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let binding {
+                Toggle("", isOn: binding)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(!isAvailable)
+                    .controlSize(.small)
+            } else {
+                if isAvailable {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(Color(red: 0.20, green: 0.72, blue: 0.52))
+                } else {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHovered ? SettingsPalette.accentFill : .clear)
+        )
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct ProCTAButton: View {
+    let label: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private static let cornerRadius: CGFloat = 14
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 13, weight: .semibold))
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 11, weight: .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 11)
+            .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                    .fill(ResonantBrand.greenFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                    .stroke(Color.white.opacity(isHovered ? 0.25 : 0.14), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(0.18), radius: 6, y: 3)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Pro Intro Modal
+
+private struct ProIntroModal: View {
+    @Binding var isPresented: Bool
+    @Binding var selectedFeature: ProFeature
+
+    private let accent = SettingsPalette.semanticBlue
+    private let features = ProFeature.all
+
+    private var selectedIndex: Int {
+        features.firstIndex(of: selectedFeature) ?? 0
+    }
+
+    private var isFirstFeature: Bool {
+        selectedIndex == 0
+    }
+
+    private var isLastFeature: Bool {
+        selectedIndex == features.count - 1
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .onTapGesture { dismiss() }
+
+            VStack(spacing: 0) {
+                header
+                Divider().opacity(0.5)
+                content
+            }
+            .frame(width: 420)
+            .frame(maxHeight: 460)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(SettingsPalette.cardBackground)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(SettingsPalette.border.opacity(0.3), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.18), radius: 30, x: 0, y: 16)
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text("Pro features")
+                    .font(.system(size: 14, weight: .semibold))
+            }
+
+            Spacer()
+
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(SettingsPalette.elevatedBackground))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(SettingsPalette.elevatedBackground.opacity(0.6))
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            featureTabs
+
+            ZStack {
+                ProFeatureVisualization(feature: selectedFeature)
+                    .id(selectedFeature.id)
+                    .transition(
+                        .asymmetric(
+                            insertion: .move(edge: .trailing).combined(with: .opacity),
+                            removal: .move(edge: .leading).combined(with: .opacity)
+                        )
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(selectedFeature.title)
+                    .font(.system(size: 15, weight: .semibold))
+
+                Text(selectedFeature.walkthroughDescription)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button {
+                    step(by: -1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isFirstFeature)
+
+                Spacer()
+
+                Text("\(selectedIndex + 1) / \(features.count)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.tertiary)
+
+                Spacer()
+
+                Button {
+                    if isLastFeature {
+                        dismiss()
+                    } else {
+                        step(by: 1)
+                    }
+                } label: {
+                    Text(isLastFeature ? "Done" : "Next")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+    }
+
+    private var featureTabs: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(features) { feature in
+                    Button {
+                        selectedFeature = feature
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: feature.icon)
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(feature.shortTitle)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(feature == selectedFeature ? .white : .secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .contentShape(Capsule())
+                        .background(
+                            Capsule()
+                                .fill(feature == selectedFeature ? accent : SettingsPalette.elevatedBackground)
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    feature == selectedFeature
+                                        ? accent.opacity(0.2)
+                                        : SettingsPalette.border.opacity(0.35),
+                                    lineWidth: 1
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func step(by delta: Int) {
+        let nextIndex = min(max(selectedIndex + delta, 0), features.count - 1)
+        selectedFeature = features[nextIndex]
+    }
+
+    private func dismiss() {
+        isPresented = false
+    }
+}
+
+private struct ProFeatureVisualization: View {
+    let feature: ProFeature
+
+    private let accent = SettingsPalette.semanticBlue
+
+    var body: some View {
+        Group {
+            switch feature {
+            case .cloudCleanup:
+                cloudCleanupPreview
+            case .selectionTransform:
+                selectionTransformPreview
+            case .journalSummaries:
+                journalSummaryPreview
+            case .memoDistillation:
+                memoDistillationPreview
+            case .cloudSync:
+                cloudSyncPreview
+            case .meetingSummaries:
+                meetingSummaryPreview
+            case .cohereModel:
+                cohereModelPreview
+            case .meetingWebhook:
+                meetingWebhookPreview
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
+    }
+
+    private var cloudSyncPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "icloud.and.arrow.up.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("CloudSync")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("Pro")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule().fill(accent.opacity(0.12))
+                        )
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    ProWalkthroughBullet(text: "Dictations, memos, and meetings upload after consent.")
+                    ProWalkthroughBullet(text: "Your account can search synced workspace text.")
+                    ProWalkthroughBullet(text: "Pause sync or delete cloud data anytime.")
+                }
+            }
+        }
+    }
+
+    private var cloudCleanupPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("hi sarah just following up on the api timeline can you send the latest estimate by friday")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .strikethrough(color: .secondary.opacity(0.4))
+
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("Cloud cleanup")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                }
+
+                Text("Hi Sarah, just following up on the API timeline. Could you send the latest estimate by Friday?")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var selectionTransformPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                ProWalkthroughTextLine(text: "But we can still ship the beta on time if we keep scope small.", highlighted: true)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("\"Make this shorter and warmer\"")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                }
+
+                Text("We can keep this tight and ship the beta on time.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary)
+            }
+        }
+    }
+
+    private var journalSummaryPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    ProWalkthroughMiniEntry(time: "09:12", title: "Linear triage")
+                    ProWalkthroughMiniEntry(time: "11:40", title: "Website pass")
+                    ProWalkthroughMiniEntry(time: "15:05", title: "Team recap")
+                }
+
+                Divider()
+
+                HStack(spacing: 6) {
+                    Image(systemName: "book.closed.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("Closed onboarding copy, worked through launch blockers, and wrapped with a team recap.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var meetingSummaryPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2.wave.2.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("Standup with design")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("28m")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(.tertiary)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("TL;DR")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .tracking(0.6)
+                    Text("Aligned on the new onboarding flow; design ships Friday, eng wires up the data hooks next week.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("ACTION ITEMS")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .tracking(0.6)
+                    ProWalkthroughBullet(text: "Sarah: ship the trial paywall mock by Friday.")
+                    ProWalkthroughBullet(text: "Send recap to investors before EOD.")
+                }
+            }
+        }
+    }
+
+    private var cohereModelPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("Pro transcription")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("Local + Cloud")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                }
+
+                Text("Choose Cohere for local accuracy or Deepgram Nova-3 for cloud transcription in meetings.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                Text("LANGUAGES")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.tertiary)
+                    .tracking(0.6)
+
+                let languages = [
+                    "English", "Spanish", "French", "German",
+                    "Italian", "Portuguese", "Japanese", "Korean",
+                    "Chinese", "Arabic", "Hindi", "+3 more"
+                ]
+                VStack(spacing: 4) {
+                    ForEach(Array(stride(from: 0, to: languages.count, by: 4)), id: \.self) { rowStart in
+                        HStack(spacing: 4) {
+                            ForEach(rowStart..<min(rowStart + 4, languages.count), id: \.self) { idx in
+                                let language = languages[idx]
+                                Text(language)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(language.hasPrefix("+") ? accent : .secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(SettingsPalette.infoFill.opacity(0.6))
+                                    )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var meetingWebhookPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.forward.app.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("POST https://hooks.zapier.com/...")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    webhookEventRow(label: "meeting.started", color: Color(red: 0.30, green: 0.56, blue: 0.96))
+                    webhookEventRow(label: "meeting.completed", color: Color(red: 0.20, green: 0.72, blue: 0.52))
+                    webhookEventRow(label: "summary.ready", color: Color(red: 0.96, green: 0.62, blue: 0.30))
+                }
+
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Text("HMAC-signed when a secret is set")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+
+    private func webhookEventRow(label: String, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text("200 OK")
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var memoDistillationPreview: some View {
+        ProWalkthroughSurface {
+            VStack(alignment: .leading, spacing: 10) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(SettingsPalette.infoFill)
+                    .frame(height: 28)
+                    .overlay(
+                        HStack(spacing: 3) {
+                            ForEach(0..<14, id: \.self) { index in
+                                Capsule()
+                                    .fill(accent.opacity(index.isMultiple(of: 3) ? 0.9 : 0.4))
+                                    .frame(width: 3, height: CGFloat((index % 5) + 8))
+                            }
+                        }
+                    )
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    ProWalkthroughBullet(text: "Send the investor recap today.")
+                    ProWalkthroughBullet(text: "Tighten the onboarding paywall copy.")
+                    ProWalkthroughBullet(text: "Follow up with design on the trial screen.")
+                }
+            }
+        }
+    }
+
+}
+
+private struct ProWalkthroughSurface<Content: View>: View {
+    let padding: CGFloat
+    @ViewBuilder let content: Content
+
+    init(
+        padding: CGFloat = 16,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.padding = padding
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .padding(padding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(SettingsPalette.elevatedBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(SettingsPalette.border.opacity(0.35), lineWidth: 1)
+            )
+            .shadow(color: SettingsPalette.subtleShadow, radius: 10, x: 0, y: 4)
+    }
+}
+
+private struct ProWalkthroughMiniEntry: View {
+    let time: String
+    let title: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(time)
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+
+private struct ProWalkthroughTextLine: View {
+    let text: String
+    let highlighted: Bool
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(highlighted ? SettingsPalette.infoFill : SettingsPalette.mutedCardBackground.opacity(0.45))
+            )
+    }
+}
+
+
+private struct ProWalkthroughBullet: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Circle()
+                .fill(SettingsPalette.infoText)
+                .frame(width: 6, height: 6)
+                .padding(.top, 5)
+
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 
 private func triggerUsageHint(
     mode: HotkeyMode,
     trigger: HotkeyTrigger,
-    holdLockEnabled: Bool
+    holdLockEnabled: Bool,
+    doubleTapLockEnabled: Bool
 ) -> String {
+    let triggerName = trigger == .fn ? "fn" : trigger.displayName
     switch mode {
     case .hold:
+        var lockMethods: [String] = []
         if holdLockEnabled {
-            "Hold \(trigger.displayName), speak, release. Lock: \(trigger.displayName) + Spacebar. Stop a locked recording: tap \(trigger.displayName). Memos: \(trigger.displayName) + Control."
-        } else {
-            "Hold \(trigger.displayName), speak, release. Memos: \(trigger.displayName) + Control."
+            lockMethods.append("\(triggerName) + Spacebar")
         }
+        if doubleTapLockEnabled {
+            lockMethods.append("double-tap \(triggerName)")
+        }
+        if lockMethods.isEmpty {
+            return "Hold \(triggerName), speak, release. Memos: \(triggerName) + Control."
+        }
+        let lockSummary = lockMethods.joined(separator: " or ")
+        return "Hold \(triggerName), speak, release. Lock: \(lockSummary). Stop a locked recording: tap \(triggerName). Memos: \(triggerName) + Control."
     case .toggle:
-        "Tap \(trigger.displayName) to start, tap again to stop. Memos: \(trigger.displayName) + Control."
+        if holdLockEnabled {
+            return "Tap \(triggerName) to start, tap again to stop. Memos: hold \(triggerName) + Control (add Spacebar to lock)."
+        }
+        return "Tap \(triggerName) to start, tap again to stop. Memos: hold \(triggerName) + Control."
+    }
+}
+
+struct HotkeyShortcutsLegendCard: View {
+    let mode: HotkeyMode
+    let triggerKeycap: String
+    let holdLockEnabled: Bool
+    let doubleTapLockEnabled: Bool
+    let commandShortcutEnabled: Bool
+
+    struct ShortcutRow: Identifiable, Equatable, Sendable {
+        let id: String
+        let action: String
+        let prefix: String?
+        let keys: [String]
+    }
+
+    nonisolated static func shortcutRows(
+        mode: HotkeyMode,
+        triggerKeycap: String,
+        holdLockEnabled: Bool,
+        doubleTapLockEnabled: Bool,
+        commandShortcutEnabled: Bool
+    ) -> [ShortcutRow] {
+        var items: [ShortcutRow] = []
+        switch mode {
+        case .hold:
+            items.append(ShortcutRow(id: "dictate", action: "Dictate", prefix: "Hold", keys: [triggerKeycap]))
+            if holdLockEnabled {
+                items.append(ShortcutRow(id: "lock-space", action: "Hands-free", prefix: nil, keys: [triggerKeycap, "Space"]))
+            }
+            if doubleTapLockEnabled {
+                items.append(ShortcutRow(id: "lock-double-tap", action: "Hands-free", prefix: "Double-tap", keys: [triggerKeycap]))
+            }
+        case .toggle:
+            items.append(ShortcutRow(id: "dictate", action: "Dictate (hands-free)", prefix: "Tap", keys: [triggerKeycap]))
+        }
+        items.append(ShortcutRow(id: "memo", action: "Memo", prefix: nil, keys: [triggerKeycap, "⌃ Control"]))
+        if holdLockEnabled {
+            items.append(ShortcutRow(id: "memo-lock", action: "Hands-free memo", prefix: nil, keys: [triggerKeycap, "⌃ Control", "Space"]))
+        }
+        if commandShortcutEnabled {
+            items.append(ShortcutRow(id: "command", action: "Command", prefix: nil, keys: ["fn", "⇧ Shift"]))
+        }
+        return items
+    }
+
+    private var rows: [ShortcutRow] {
+        Self.shortcutRows(
+            mode: mode,
+            triggerKeycap: triggerKeycap,
+            holdLockEnabled: holdLockEnabled,
+            doubleTapLockEnabled: doubleTapLockEnabled,
+            commandShortcutEnabled: commandShortcutEnabled
+        )
+    }
+
+    var body: some View {
+        let items = rows
+        SettingsCardSection("Shortcuts") {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                if index > 0 {
+                    SettingsRowDivider()
+                }
+                HStack(spacing: 12) {
+                    Text(item.action)
+                        .font(SettingsTypography.body)
+                        .foregroundStyle(.primary)
+
+                    Spacer(minLength: 12)
+
+                    HStack(spacing: 5) {
+                        if let prefix = item.prefix {
+                            Text(prefix)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(item.keys.enumerated()), id: \.offset) { keyIndex, key in
+                            if keyIndex > 0 {
+                                Text("+")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(key)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .frame(minWidth: 26, minHeight: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(SettingsPalette.elevatedBackground)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(SettingsPalette.border, lineWidth: 1)
+                                )
+                        }
+                    }
+                }
+                .padding(.horizontal, SettingsLayout.rowHorizontalPadding)
+                .padding(.vertical, 10)
+            }
+        }
     }
 }
 
@@ -1150,11 +3195,16 @@ struct DictationTabView: View {
     var body: some View {
         @Bindable var settings = appState.settingsManager
         let hotkeyDiagnostics = HotkeyDiagnostics.current()
+        let triggerName = settings.hotkeyTrigger == .fn ? "fn" : settings.hotkeyTrigger.displayName
+        let triggerKeycap = settings.hotkeyTrigger == .fn ? "fn" : settings.hotkeyTrigger.shortName
+        let hasHardwareNotch = appState.notchWindowManager?.currentTargetScreenHasHardwareNotch
+            ?? NotchWindowManager.targetScreenHasHardwareNotch(pinnedDisplayId: settings.pinnedDisplayId)
         let reconfigureHotkey = {
             appState.hotkeyManager.reconfigure(
                 triggers: settings.hotkeyTriggers,
                 mode: settings.hotkeyMode,
-                holdToTalkLockEnabled: settings.hotkeyHoldLockEnabled
+                holdToTalkLockEnabled: settings.hotkeyHoldLockEnabled,
+                doubleTapLockEnabled: settings.hotkeyDoubleTapLockEnabled
             )
         }
 
@@ -1169,7 +3219,8 @@ struct DictationTabView: View {
                 footer: triggerUsageHint(
                     mode: settings.hotkeyMode,
                     trigger: settings.hotkeyTrigger,
-                    holdLockEnabled: settings.hotkeyHoldLockEnabled
+                    holdLockEnabled: settings.hotkeyHoldLockEnabled,
+                    doubleTapLockEnabled: settings.hotkeyDoubleTapLockEnabled
                 )
             ) {
                 SettingsValueRow("Key") {
@@ -1192,15 +3243,27 @@ struct DictationTabView: View {
                 }
                 .accessibilityLabel("Start and stop")
 
+                SettingsRowDivider()
+                SettingsToggleRow(
+                    settings.hotkeyMode == .hold ? "Lock hold-to-talk" : "Lock memo with Spacebar",
+                    detail: settings.hotkeyMode == .hold
+                        ? "Press \(triggerName) + Spacebar to keep recording after you release; tap \(triggerName) to stop."
+                        : "While holding \(triggerName) + Control for a memo, tap Spacebar to keep recording after you release; tap \(triggerName) to stop.",
+                    isOn: $settings.hotkeyHoldLockEnabled
+                )
+                .onChange(of: settings.hotkeyHoldLockEnabled) { _, _ in
+                    reconfigureHotkey()
+                }
+
                 if settings.hotkeyMode == .hold {
                     SettingsRowDivider()
                     SettingsToggleRow(
-                        "Lock hold-to-talk",
-                        detail: "Press \(settings.hotkeyTrigger.displayName) + Spacebar to keep recording after you release; tap \(settings.hotkeyTrigger.displayName) to stop.",
-                        isOn: $settings.hotkeyHoldLockEnabled
+                        "Double-tap \(triggerName) for hands-free",
+                        detail: "Tap \(triggerName) twice to start dictating without holding. Tap \(triggerName) again to stop.",
+                        isOn: $settings.hotkeyDoubleTapLockEnabled
                     )
-                    .onChange(of: settings.hotkeyHoldLockEnabled) { _, _ in
-                        reconfigureHotkey()
+                    .onChange(of: settings.hotkeyDoubleTapLockEnabled) { _, newValue in
+                        appState.hotkeyManager.setDoubleTapLockEnabled(newValue)
                     }
                 }
 
@@ -1219,6 +3282,28 @@ struct DictationTabView: View {
                 }
             }
             .id(SettingsAnchor.dictationHotkey)
+
+            HotkeyShortcutsLegendCard(
+                mode: settings.hotkeyMode,
+                triggerKeycap: triggerKeycap,
+                holdLockEnabled: settings.hotkeyHoldLockEnabled,
+                doubleTapLockEnabled: settings.hotkeyDoubleTapLockEnabled,
+                commandShortcutEnabled: settings.isCommandShortcutAvailable
+            )
+
+            SettingsCardSection("Indicator") {
+                SettingsPickerRow(
+                    "Show dictation",
+                    detail: "Meetings stay at the top of the screen.",
+                    selection: $settings.dictationIndicatorAtBottom,
+                    presentation: .segmented,
+                    controlWidth: 380
+                ) {
+                    Text(hasHardwareNotch ? "In the notch" : "At the top of the screen").tag(false)
+                    Text("At the bottom of the screen").tag(true)
+                }
+            }
+            .id(SettingsAnchor.dictationIndicator)
 
             if AppFeatureVisibility.dispatch {
                 SettingsCardSection(
@@ -1242,51 +3327,15 @@ struct DictationTabView: View {
             SettingsCardSection("Output") {
                 SettingsToggleRow("Copy to clipboard", isOn: $settings.copyToClipboardEnabled)
                 SettingsRowDivider()
+                SettingsValueRow("Paste last dictation", detail: "Recover your last dictation from any app. Never presses Enter.") {
+                    KeyboardShortcuts.Recorder(for: .pasteLastDictation)
+                }
+                SettingsRowDivider()
                 SettingsToggleRow("Auto-send (Enter after paste)", isOn: $settings.autoSendEnabled)
             }
             .id(SettingsAnchor.dictationOutput)
 
-            SettingsCardSection("Microphone") {
-                SettingsPickerRow("Input device", selection: $settings.inputDeviceUID) {
-                        Text("System Default").tag(Optional<String>.none)
-                        ForEach(appState.audioInputDeviceManager.devices) { device in
-                            Text(device.isSystemDefault ? "\(device.name) (Default)" : device.name)
-                                .tag(Optional(device.id))
-                        }
-                }
-                .onChange(of: settings.inputDeviceUID) { _, _ in
-                    appState.didChangeInputSelection()
-                }
-
-                SettingsRowDivider()
-                SettingsValueRow("Refresh devices") {
-                    HStack(spacing: 10) {
-                        if let activeMicrophone = appState.activeInputDeviceName {
-                            SettingsMetaPill(title: "Active: \(activeMicrophone)", systemImage: "mic")
-                        }
-
-                        Button("Refresh") {
-                            appState.refreshAudioInputStatus()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-
-                if let routingMessage = appState.inputRoutingMessage {
-                    SettingsSectionBody {
-                        Text(routingMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                SettingsRowDivider()
-                SettingsToggleRow(
-                    "Switch microphone when lid is closed",
-                    detail: "In clamshell mode, swap from the built-in microphone to the next available external mic.",
-                    isOn: $settings.clamshellMicSwitchEnabled
-                )
-            }
+            MicrophoneSettingsSection()
             .id(SettingsAnchor.dictationAudio)
 
             TranscriptionLanguageSettingsSection(anchor: SettingsAnchor.dictationLanguage)
@@ -1326,62 +3375,87 @@ struct WritingTabView: View {
             }
             .id(SettingsAnchor.writingCleanup)
 
-            if AppFeatureVisibility.hostedServices {
-                SettingsCardSection(
-                    "Polish",
-                    footer: "How much the cloud cleanup may rewrite. Verbatim keeps exactly what you said, Clean fixes mistakes without rephrasing, Polished lightly rewrites so it reads as written."
+            SettingsCardSection(
+                "Polish",
+                footer: "How much the cloud cleanup may rewrite. Verbatim keeps exactly what you said, Clean fixes mistakes without rephrasing, Polished lightly rewrites so it reads as written."
+            ) {
+                SettingsPickerRow(
+                    "Messages",
+                    detail: "Slack, iMessage, and other chat apps.",
+                    selection: $settings.polishLevelChat,
+                    presentation: .segmented
                 ) {
-                    SettingsPickerRow(
-                        "Messages",
-                        detail: "Slack, iMessage, and other chat apps.",
-                        selection: $settings.polishLevelChat,
-                        presentation: .segmented
-                    ) {
-                        ForEach(DictationPolishLevel.allCases, id: \.self) { level in
-                            Text(level.displayName).tag(level)
-                        }
-                    }
-                    SettingsRowDivider()
-                    SettingsPickerRow(
-                        "Email",
-                        detail: "Detected email compose windows.",
-                        selection: $settings.polishLevelEmail,
-                        presentation: .segmented
-                    ) {
-                        ForEach(DictationPolishLevel.allCases, id: \.self) { level in
-                            Text(level.displayName).tag(level)
-                        }
-                    }
-                    SettingsRowDivider()
-                    SettingsPickerRow(
-                        "Everything else",
-                        detail: "Docs, notes, and other writing surfaces.",
-                        selection: $settings.polishLevelOther,
-                        presentation: .segmented
-                    ) {
-                        ForEach(DictationPolishLevel.allCases, id: \.self) { level in
-                            Text(level.displayName).tag(level)
-                        }
+                    ForEach(DictationPolishLevel.allCases, id: \.self) { level in
+                        Text(level.displayName).tag(level)
                     }
                 }
+                SettingsRowDivider()
+                SettingsPickerRow(
+                    "Email",
+                    detail: "Detected email compose windows.",
+                    selection: $settings.polishLevelEmail,
+                    presentation: .segmented
+                ) {
+                    ForEach(DictationPolishLevel.allCases, id: \.self) { level in
+                        Text(level.displayName).tag(level)
+                    }
+                }
+                SettingsRowDivider()
+                SettingsPickerRow(
+                    "Everything else",
+                    detail: "Docs, notes, and other writing surfaces.",
+                    selection: $settings.polishLevelOther,
+                    presentation: .segmented
+                ) {
+                    ForEach(DictationPolishLevel.allCases, id: \.self) { level in
+                        Text(level.displayName).tag(level)
+                    }
+                }
+                SettingsRowDivider()
+                SettingsPickerRow(
+                    "Finishing speed",
+                    detail: "Limits time spent on cloud polish. If it takes too long, dictation finishes with the best text already available.",
+                    selection: $settings.dictationFinishingMode,
+                    presentation: .segmented
+                ) {
+                    ForEach(DictationFinishingMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+            }
+            .id(SettingsAnchor.writingPolish)
 
-                SettingsCardSection("Selection Transform") {
-                    SettingsValueRow(
-                        "Rewrite highlighted text",
-                        detail: "Highlight any text, press your dictation key, and say what to do — like \"rewrite more formally\", \"shorten this\", or \"reformat as bullets\". Resonant transforms the selection instead of replacing it."
-                    ) {
+            SettingsCardSection("Selection Transform") {
+                SettingsValueRow(
+                    "Rewrite highlighted text",
+                    detail: "Highlight any text, press your dictation key, and say what to do — like \"rewrite more formally\", \"shorten this\", or \"reformat as bullets\". Resonant transforms the selection instead of replacing it."
+                ) {
+                    HStack(spacing: 8) {
+                        ProBadge()
                         Toggle("", isOn: $settings.selectionTransformEnabled)
                             .toggleStyle(.switch)
                             .labelsHidden()
+                            .disabled(!appState.subscriptionAccess.snapshot.hasUnlimitedAccess)
+                    }
+                }
+
+                if !appState.subscriptionAccess.snapshot.hasUnlimitedAccess {
+                    SettingsRowDivider()
+                    SettingsSectionBody {
+                        Button {
+                            appState.openProWalkthrough(feature: .selectionTransform, source: "writing_selection_transform")
+                        } label: {
+                            Label("Unlock with Resonant Pro", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
                     }
                 }
             }
 
             SettingsCardSection(
                 "Email",
-                footer: AppRuntime.distributionFlavor == .official
-                    ? "The footer is added in detected email compose windows and can be turned off here."
-                    : "Controls formatting for detected email compose windows."
+                footer: "The footer is added in detected email compose windows and can be turned off here."
             ) {
                 SettingsTextFieldRow(
                     "Sign-off name",
@@ -1394,21 +3468,19 @@ struct WritingTabView: View {
                     controlWidth: 260
                 )
 
-                if AppRuntime.distributionFlavor == .official {
-                    SettingsRowDivider()
-                    SettingsToggleRow("Add Resonant footer", isOn: $settings.emailSignatureEnabled)
+                SettingsRowDivider()
+                SettingsToggleRow("Add Resonant footer", isOn: $settings.emailSignatureEnabled)
 
-                    if settings.emailSignatureEnabled {
-                        SettingsRowDivider()
-                        SettingsValueRow("Footer preview") {
-                            HStack(spacing: 0) {
-                                Text("Sent with ")
-                                    .foregroundStyle(.secondary)
-                                Link("Resonant", destination: resonantWebsiteURL)
-                                    .foregroundStyle(Color(red: 0, green: 0, blue: 0.933))
-                            }
-                            .font(.caption)
+                if settings.emailSignatureEnabled {
+                    SettingsRowDivider()
+                    SettingsValueRow("Footer preview") {
+                        HStack(spacing: 0) {
+                            Text("Sent with ")
+                                .foregroundStyle(.secondary)
+                            Link("Resonant", destination: resonantWebsiteURL)
+                                .foregroundStyle(Color(red: 0, green: 0, blue: 0.933))
                         }
+                        .font(.caption)
                     }
                 }
             }
@@ -1605,7 +3677,7 @@ private struct PasteDiagnosticResultView: View {
             return "Secure Keyboard Entry is blocking paste"
         case .partialDelivery:
             return "Text was only partially inserted"
-        case .targetActivationFailed, .noFrontmostTarget:
+        case .targetActivationFailed, .noFrontmostTarget, .destinationChanged, .unsuitableFocus:
             return "No focused target"
         case .deliveryUnverified:
             return "Insertion was not verified"
@@ -1630,7 +3702,7 @@ private struct PasteDiagnosticResultView: View {
             return "Close password prompts or Terminal secure input sessions, then run the test again."
         case .partialDelivery:
             return "The target changed or Secure Keyboard Entry activated during direct typing. Refocus the field and try again."
-        case .targetActivationFailed, .noFrontmostTarget:
+        case .targetActivationFailed, .noFrontmostTarget, .destinationChanged, .unsuitableFocus:
             return "Click the test field and run the test again."
         case .deliveryUnverified:
             return "Try Clipboard or Direct typing from Paste method, then test again."
@@ -1974,6 +4046,10 @@ private struct TranscriptionModelSettingsSection: View {
                 if index > 0 {
                     SettingsRowDivider()
                 }
+                let modelIsProGated = ProGating.isProOnlyModel(id: model.id)
+                let userHasPro = appState.subscriptionAccess.snapshot.hasUnlimitedAccess
+                let modelIsLocked = modelIsProGated && !userHasPro
+
                 SettingsValueRow(model.displayName, detail: model.description) {
                     HStack(spacing: 8) {
                         if let url = model.modelURL {
@@ -1989,6 +4065,9 @@ private struct TranscriptionModelSettingsSection: View {
                             .frame(width: 20)
                         } else {
                             Color.clear.frame(width: 20)
+                        }
+                        if modelIsProGated {
+                            ProBadge()
                         }
 
                         Spacer(minLength: 0)
@@ -2011,7 +4090,17 @@ private struct TranscriptionModelSettingsSection: View {
                                     .monospacedDigit()
                             }
                         } else {
-                            Button("Download") {
+                            // The failure was already recorded on the registry; without
+                            // this the row silently reverted to "Download".
+                            if let downloadError = appState.modelRegistry.downloadError {
+                                Text(downloadError)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(maxWidth: 220, alignment: .trailing)
+                            }
+                            Button(appState.modelRegistry.downloadError == nil ? "Download" : "Retry") {
                                 Task {
                                     try? await appState.modelRegistry.prepareActive(source: .settings)
                                 }
@@ -2019,6 +4108,12 @@ private struct TranscriptionModelSettingsSection: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                         }
+                    } else if modelIsLocked {
+                        Button("Unlock with Pro") {
+                            appState.openProWalkthrough(feature: .cohereModel, source: "dictation_model_picker")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
                     } else {
                         if model.isDownloaded {
                             SettingsStatusPill(
@@ -2094,12 +4189,12 @@ private struct TranscriptionLanguageSettingsSection: View {
 
             if let activeId = appState.modelRegistry.active?.id {
                 let language = settings.transcriptionLanguage
-                if activeId == "parakeet-tdt-0.6b-v3",
+                if (activeId == "parakeet-tdt-0.6b-v3" || activeId == "parakeet-ultra-0.6b"),
                    language != "auto",
                    FluidAudioLanguageHint.map(language) == nil {
                     SettingsRowDivider()
                     SettingsSectionBody {
-                        Text("Parakeet v3's script-aware filter doesn't cover this language; output may mix scripts. Switch to Qwen3 ASR or Cohere Transcribe for full coverage.")
+                        Text("Parakeet's script-aware filter doesn't cover this language; output may mix scripts. Switch to Qwen3 ASR or Cohere Transcribe for full coverage.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -2243,14 +4338,14 @@ struct AdvancedTabView: View {
                     SettingsRowDivider()
                     SettingsToggleRow(
                         "Instant-on microphone",
-                        detail: "Keeps the mic ready in the background so dictation starts the moment you press the key. Uses a little more battery, and skips cloud cleanup and vocabulary boost to stay fast.",
+                        detail: "Keeps the mic ready in the background for faster starts. Uses a little more battery. Your transcription quality, cleanup, and vocabulary settings still apply.",
                         isOn: $settings.lowLatencyMode
                     )
 
                     SettingsRowDivider()
                     SettingsToggleRow(
                         "Live transcript while dictating",
-                        detail: "Shows your words in the notch as you speak. The pasted text still comes from the full-quality pass at the end.",
+                        detail: "Shows your words in the notch as you speak. Your selected model finishes the transcript before it is pasted.",
                         isOn: $settings.liveTranscriptPreviewEnabled
                     )
 	                }
@@ -2319,6 +4414,18 @@ struct AdvancedTabView: View {
 
 struct AccountTabView: View {
     @Environment(AppState.self) private var appState
+    @State private var referralInvite: ReferralInvite?
+    @State private var referralInviteError: String?
+    /// The session (and request) whose invite is loading; another account's
+    /// pending load never shows as loading, or blocks, this one.
+    @State private var loadingReferralSessionID: UUID?
+    @State private var loadingReferralRequestID: UUID?
+    @State private var didCopyReferralInvite = false
+
+    private var isLoadingReferralInvite: Bool {
+        guard let activeSessionID = appState.authManager.activeSessionID else { return false }
+        return loadingReferralSessionID == activeSessionID
+    }
 
     private var analyticsBinding: Binding<Bool> {
         Binding(
@@ -2344,9 +4451,8 @@ struct AccountTabView: View {
     var body: some View {
         @Bindable var settings = appState.settingsManager
 
-        SettingsPage(title: "General") {
-            if AppFeatureVisibility.hostedServices,
-               let sessionExpiredMessage = appState.authManager.sessionExpiredMessage {
+        SettingsPage(title: "Account") {
+            if let sessionExpiredMessage = appState.authManager.sessionExpiredMessage {
                 SettingsCardSection("Account") {
                     SettingsSectionBody {
                         Text(sessionExpiredMessage)
@@ -2356,71 +4462,247 @@ struct AccountTabView: View {
                 }
             }
 
-            if AppFeatureVisibility.hostedServices {
-                accountSection()
-                    .id(SettingsAnchor.accountIdentity)
+            accountSection()
+                .id(SettingsAnchor.accountIdentity)
+            if appState.authManager.isLoggedIn {
+                inviteSection()
             }
-            generalSection(launchAtLogin: $settings.launchAtLogin)
+            generalSection(
+                launchAtLogin: $settings.launchAtLogin,
+                showInDock: $settings.showInDock
+            )
                 .id(SettingsAnchor.accountGeneral)
-            if analyticsRuntimeConfigured {
-                betaSection(betaTesterEnabled: betaTesterBinding)
-                    .id(SettingsAnchor.accountBeta)
-            }
+            betaSection(betaTesterEnabled: betaTesterBinding)
+                .id(SettingsAnchor.accountBeta)
             gettingStartedSection()
                 .id(SettingsAnchor.accountOnboarding)
-            if diagnosticsRuntimeConfigured {
-                diagnosticsSection(
-                    crashDiagnosticsEnabled: crashDiagnosticsBinding,
-                    analyticsEnabled: analyticsBinding
-                )
-                .id(SettingsAnchor.accountDiagnostics)
-            }
+            diagnosticsSection(
+                crashDiagnosticsEnabled: crashDiagnosticsBinding,
+                analyticsEnabled: analyticsBinding
+            )
+            .id(SettingsAnchor.accountDiagnostics)
 
-            if AppFeatureVisibility.hostedServices, appState.authManager.isLoggedIn {
+            if appState.authManager.isLoggedIn {
                 signOutSection()
                     .id(SettingsAnchor.accountSignOut)
             }
         }
-    }
-
-    private var analyticsRuntimeConfigured: Bool {
-        AnalyticsRuntimeConfiguration.from(infoDictionary: Bundle.main.infoDictionary) != nil
-    }
-
-    private var diagnosticsRuntimeConfigured: Bool {
-        analyticsRuntimeConfigured
-            || SentryRuntimeConfiguration.from(infoDictionary: Bundle.main.infoDictionary) != nil
+        .task(id: appState.authManager.activeSessionID) {
+            // A new session (even the same user again) starts from nothing:
+            // the previous session's invite and errors never carry over.
+            referralInvite = nil
+            referralInviteError = nil
+            didCopyReferralInvite = false
+            guard appState.authManager.isLoggedIn,
+                  let targetSessionID = appState.authManager.activeSessionID else {
+                loadingReferralSessionID = nil
+                loadingReferralRequestID = nil
+                return
+            }
+            if appState.authManager.userAvatarURL == nil {
+                await appState.authManager.refreshUserProfile()
+            }
+            guard appState.authManager.activeSessionID == targetSessionID else { return }
+            appState.syncProfileAvatar()
+            await appState.convexClient.syncStatus()
+            guard appState.authManager.activeSessionID == targetSessionID else { return }
+            await loadReferralInvite(for: targetSessionID)
+        }
     }
 
     @ViewBuilder
     private func accountSection() -> some View {
-        if appState.authManager.isLoggedIn {
-            SettingsCardSection("Account") {
-                SettingsValueRow("Email") {
-                    Text(appState.authManager.userEmail ?? "")
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+        SettingsCardSection("Resonant", footer: "Everything runs locally on your Mac. No account, sign-in, or subscription is required.") {
+            SettingsValueRow("Edition") {
+                Text("Free, Offline & Open Source")
+                    .foregroundStyle(.secondary)
             }
-        } else {
-            SettingsCardSection("Account", footer: "Sign in to use cloud features like cleanup, summaries, and selection transform.") {
-                SettingsSectionBody {
-                    HStack {
-                        Spacer(minLength: 0)
-                        Button("Sign in") {
-                            appState.initiateLogin(source: "account_tab_existing")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
+            SettingsRowDivider()
+            SettingsValueRow("Local vault") {
+                Button("Reveal in Finder") {
+                    _ = NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: AppSupportPaths.resonantRoot().path)
                 }
             }
         }
     }
 
-    private func generalSection(launchAtLogin: Binding<Bool>) -> some View {
-        SettingsCardSection("General", footer: "Start Resonant automatically when you sign in to your Mac.") {
-            SettingsToggleRow("Launch at login", isOn: launchAtLogin)
+    private var profilePhotoSourceSubtitle: String {
+        switch appState.profileAvatarManager.source {
+        case .custom:
+            return "Custom photo · \(ProfileAvatarManager.recommendedPixelSize) × \(ProfileAvatarManager.recommendedPixelSize) px"
+        case .provider:
+            return ProfileAvatarManager.providerLabel(for: appState.authManager.userAvatarURL)
+        case .initials:
+            return "Using account initials"
+        }
+    }
+
+    private func profilePhotoSection() -> some View {
+        SettingsSectionBody {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 14) {
+                    ProfileAvatarView(
+                        image: appState.profileAvatarManager.currentImage,
+                        initials: ProfileAvatarManager.initials(
+                            displayName: appState.authManager.userDisplayName,
+                            email: appState.authManager.userEmail
+                        ),
+                        size: 52
+                    )
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Profile photo")
+                            .font(SettingsTypography.rowTitle)
+                            .foregroundStyle(.primary)
+
+                        Text(profilePhotoSourceSubtitle)
+                            .font(SettingsTypography.rowDetail)
+                            .foregroundStyle(.secondary)
+
+                        Text(ProfileAvatarManager.sizeGuidanceText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button("Upload Photo…") {
+                            chooseProfilePhoto()
+                        }
+
+                        if appState.profileAvatarManager.hasCustomPhoto {
+                            Button(appState.authManager.userAvatarURL != nil ? "Use Account Photo" : "Remove") {
+                                guard let userId = appState.authManager.userId else { return }
+                                appState.profileAvatarManager.removeCustomPhoto(
+                                    userId: userId,
+                                    fallbackRemoteURLString: appState.authManager.userAvatarURL
+                                )
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                    }
+                }
+
+                if let uploadError = appState.profileAvatarManager.uploadError {
+                    Text(uploadError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func chooseProfilePhoto() {
+        guard let userId = appState.authManager.userId else { return }
+
+        let panel = NSOpenPanel()
+        panel.title = "Choose Profile Photo"
+        panel.message = ProfileAvatarManager.sizeGuidanceText
+        panel.allowedContentTypes = ProfileAvatarManager.supportedFileTypes
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        _ = appState.profileAvatarManager.uploadCustomPhoto(from: url, userId: userId)
+    }
+
+    private func inviteSection() -> some View {
+        SettingsCardSection("Invite a Teammate", footer: "Share Resonant — free, offline, and open source for Mac.") {
+            if let referralInvite {
+                SettingsValueRow("Invite link") {
+                    Text(referralInvite.url.absoluteString)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button {
+                            copyReferralInvite(referralInvite)
+                        } label: {
+                            Label(didCopyReferralInvite ? "Copied" : "Copy Link", systemImage: "doc.on.doc")
+                        }
+
+                        Button {
+                            openReferralEmail(referralInvite)
+                        } label: {
+                            Label("Email Invite", systemImage: "envelope")
+                        }
+                    }
+                }
+            } else if isLoadingReferralInvite {
+                SettingsSectionBody {
+                    HStack {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Creating invite link...")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                SettingsSectionBody {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button {
+                            Task { await loadReferralInvite(force: true) }
+                        } label: {
+                            Label("Create Invite Link", systemImage: "person.badge.plus")
+                        }
+                    }
+                }
+            }
+
+            if let referralInvite, referralInvite.referralCount > 0, referralInvite.maxReferrals > 0 {
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    Text("\(referralInvite.proConversionCount) of \(referralInvite.maxReferrals) Pro rewards credited")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let referralInvite, let proBonusUntil = referralInvite.proBonusUntil, proBonusUntil > Date() {
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    Text("Your invite Pro access is active until \(proBonusUntil.formatted(date: .abbreviated, time: .omitted))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let referralInviteError {
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    Text(referralInviteError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
+    }
+
+    private func generalSection(
+        launchAtLogin: Binding<Bool>,
+        showInDock: Binding<Bool>
+    ) -> some View {
+        SettingsCardSection("General") {
+            SettingsToggleRow(
+                "Launch at login",
+                detail: "Start Resonant automatically when you sign in to your Mac.",
+                isOn: launchAtLogin
+            )
+            SettingsRowDivider()
+            SettingsToggleRow(
+                "Show in Dock",
+                detail: "Keep Resonant in the Dock and App Switcher. Turn off to run from the menu bar only.",
+                isOn: showInDock
+            )
         }
     }
 
@@ -2439,7 +4721,7 @@ struct AccountTabView: View {
     // match the "Beta Testers" cohort. Feature flags targeting that cohort then
     // evaluate to true, gating beta-only features throughout the app.
     private func betaSection(betaTesterEnabled: Binding<Bool>) -> some View {
-        SettingsCardSection("Beta", footer: "Get early access to new features before they're released. Beta features may be less stable.") {
+        SettingsCardSection("Beta", footer: "Get early-access app updates and preview features before general release. Beta builds may be less stable.") {
             SettingsToggleRow("Join the beta program", isOn: betaTesterEnabled)
         }
     }
@@ -2470,6 +4752,75 @@ struct AccountTabView: View {
         }
     }
 
+    /// Loads the invite for `expectedSessionID` (default: the session
+    /// signed in now). The result, or error, shows only if that session and
+    /// this request are still current when it arrives.
+    @MainActor
+    private func loadReferralInvite(force: Bool = false, for expectedSessionID: UUID? = nil) async {
+        guard let sessionID = expectedSessionID ?? appState.authManager.activeSessionID,
+              appState.authManager.activeSessionID == sessionID else { return }
+        if loadingReferralSessionID == sessionID { return }
+        if referralInvite != nil, !force { return }
+
+        let requestID = UUID()
+        loadingReferralSessionID = sessionID
+        loadingReferralRequestID = requestID
+        referralInviteError = nil
+        defer {
+            if loadingReferralRequestID == requestID {
+                loadingReferralSessionID = nil
+                loadingReferralRequestID = nil
+            }
+        }
+
+        do {
+            let invite = try await appState.convexClient.fetchReferralInvite(expectedSessionID: sessionID)
+            guard appState.authManager.activeSessionID == sessionID,
+                  loadingReferralRequestID == requestID else { return }
+            referralInvite = invite
+        } catch is CancellationError {
+            // The account changed while loading: not an error to show.
+            return
+        } catch {
+            guard appState.authManager.activeSessionID == sessionID,
+                  loadingReferralRequestID == requestID else { return }
+            referralInviteError = error.localizedDescription
+        }
+    }
+
+    private func copyReferralInvite(_ invite: ReferralInvite) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(invite.url.absoluteString, forType: .string)
+        didCopyReferralInvite = true
+        appState.analyticsManager.capture("referral_link_copied", properties: [
+            "surface": "mac_account_settings",
+            "referral_code": invite.code
+        ])
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            didCopyReferralInvite = false
+        }
+    }
+
+    private func openReferralEmail(_ invite: ReferralInvite) {
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: "Try Resonant"),
+            URLQueryItem(
+                name: "body",
+                value: "I've been using Resonant for private voice dictation on Mac. You can try it here:\n\n\(invite.url.absoluteString)"
+            )
+        ]
+
+        guard let url = components.url else { return }
+        NSWorkspace.shared.open(url)
+        appState.analyticsManager.capture("referral_email_started", properties: [
+            "surface": "mac_account_settings",
+            "referral_code": invite.code
+        ])
+    }
 }
 
 private enum BugSeverity: String, CaseIterable, Identifiable {
@@ -2496,8 +4847,23 @@ private enum BugSeverity: String, CaseIterable, Identifiable {
     }
 }
 
+private enum PromptSubmissionCategory: String, CaseIterable, Identifiable {
+    case feature = "Feature idea"
+    case workflow = "Prompt / Workflow"
+    case improvement = "Improvement"
+    case question = "Question"
+
+    var id: String { rawValue }
+}
+
 struct SupportTabView: View {
     @Environment(AppState.self) private var appState
+
+    @State private var promptCategory: PromptSubmissionCategory = .feature
+    @State private var promptText = ""
+    @State private var promptSubmitted = false
+    @State private var isSubmittingPrompt = false
+    @State private var promptSubmissionError: String?
 
     @State private var bugSeverity: BugSeverity?
     @State private var bugDescription = ""
@@ -2505,6 +4871,14 @@ struct SupportTabView: View {
     @State private var isSubmittingBug = false
     @State private var showSeverityError = false
     @State private var bugSubmissionError: String?
+    @State private var isExportingDiagnostics = false
+    @State private var exportedDiagnosticsURL: URL?
+    @State private var diagnosticExportError: String?
+
+    private var canSubmitPrompt: Bool {
+        !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isSubmittingPrompt
+    }
 
     private var canSubmitBug: Bool {
         bugSeverity != nil
@@ -2513,9 +4887,109 @@ struct SupportTabView: View {
     }
 
     var body: some View {
-        SettingsPage(title: "Help & Support") {
-            if AppRuntime.hasHostedServices {
-                SettingsCardSection("Report a Bug") {
+        SettingsPage(
+            title: "Prompts & Help",
+            subtitle: "Submit a prompt or request to Resonant, or browse help and diagnostics."
+        ) {
+            SettingsCardSection(
+                "Submit a Prompt",
+                footer: "Tell us what you want Resonant to do, automate, or improve."
+            ) {
+                if promptSubmitted {
+                    SettingsSectionBody {
+                        Label("Thanks. Your prompt was submitted.", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                } else {
+                    SettingsPickerRow(
+                        "Topic",
+                        detail: "Categorize your prompt so it reaches the right workflow.",
+                        selection: $promptCategory,
+                        controlWidth: 240
+                    ) {
+                        ForEach(PromptSubmissionCategory.allCases) { category in
+                            Text(category.rawValue).tag(category)
+                        }
+                    }
+
+                    SettingsRowDivider()
+                    SettingsTextEditorRow(
+                        title: "Your prompt",
+                        detail: "Include your email if you'd like us to follow up.",
+                        placeholder: "Describe a prompt, workflow, or feature you'd like in Resonant…",
+                        text: $promptText,
+                        minHeight: 86
+                    )
+
+                    SettingsRowDivider()
+                    SettingsSectionBody {
+                        HStack {
+                            Text("Sent directly to the Resonant team.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                submitPrompt()
+                            } label: {
+                                Label(isSubmittingPrompt ? "Sending…" : "Submit Prompt", systemImage: "paperplane.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canSubmitPrompt)
+                        }
+                    }
+
+                    if let promptSubmissionError {
+                        SettingsRowDivider()
+                        SettingsSectionBody {
+                            Text(promptSubmissionError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+
+            SettingsCardSection("Help & Quick Guide") {
+                SettingsValueRow(
+                    "Dictation hotkey",
+                    detail: "Hold or tap in any app to speak and paste directly at your cursor."
+                ) {
+                    Text(appState.settingsManager.hotkeyTrigger.shortName)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(SettingsPalette.mutedCardBackground)
+                        )
+                }
+                SettingsRowDivider()
+                SettingsValueRow(
+                    "Search & settings shortcuts",
+                    detail: "Press ⌘K to search your feed, or ⌘, to open Settings from anywhere in the app."
+                ) {
+                    Text("⌘K · ⌘,")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    HStack(spacing: 10) {
+                        Button("Reopen Onboarding") {
+                            appState.reopenOnboarding()
+                        }
+
+                        Button("Open Help Docs") {
+                            appState.openSupportURL(kind: "support_docs", value: "https://onresonant.com/support")
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+
+            SettingsCardSection("Report a Bug") {
                 if bugSubmitted {
                     SettingsSectionBody {
                         Label("Thanks. We got your report.", systemImage: "checkmark.circle.fill")
@@ -2550,6 +5024,10 @@ struct SupportTabView: View {
                     SettingsRowDivider()
                     SettingsSectionBody {
 	                        HStack {
+                            Text(SupportDiagnostics.disclosure)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
 	                            Spacer()
 	                            Button {
 	                                if bugSeverity == nil {
@@ -2574,27 +5052,59 @@ struct SupportTabView: View {
                         }
                     }
                 }
-                }
-            } else {
-                SettingsCardSection("Report a Bug") {
-                    SettingsSectionBody {
-                        Text("This build has no configured support relay. Report issues through the repository that supplied your build. Review the report before posting and do not attach recordings, transcripts, API keys, or other private data.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
             }
 
             SettingsCardSection("Paste Reliability") {
                 PasteReliabilitySettingsView()
             }
 
-            if AppRuntime.distributionFlavor == .official {
-                SettingsCardSection("Connect") {
-                    SettingsSectionBody {
-                        ConnectGrid(appState: appState)
+            SettingsCardSection("Diagnostic Report", footer: SupportDiagnostics.exportDisclosure) {
+                SettingsSectionBody {
+                    HStack(spacing: 10) {
+                        Button {
+                            exportDiagnosticReport()
+                        } label: {
+                            Label(
+                                isExportingDiagnostics ? "Collecting Logs…" : "Export Diagnostic Report…",
+                                systemImage: "doc.text.magnifyingglass"
+                            )
+                        }
+                        .disabled(isExportingDiagnostics)
+
+                        if let exportedDiagnosticsURL {
+                            Button("Reveal in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([exportedDiagnosticsURL])
+                            }
+                            .buttonStyle(.link)
+                        }
+
+                        Spacer(minLength: 0)
                     }
+                }
+
+                if let exportedDiagnosticsURL {
+                    SettingsRowDivider()
+                    SettingsSectionBody {
+                        Label("Saved \(exportedDiagnosticsURL.lastPathComponent)", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                if let diagnosticExportError {
+                    SettingsRowDivider()
+                    SettingsSectionBody {
+                        Text(diagnosticExportError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .id(SettingsAnchor.supportDiagnostics)
+
+            SettingsCardSection("Connect") {
+                SettingsSectionBody {
+                    ConnectGrid(appState: appState)
                 }
             }
 
@@ -2603,19 +5113,72 @@ struct SupportTabView: View {
                     Text(AppRuntime.appVersion)
                         .foregroundStyle(.secondary)
                 }
-                if let noticeURL = Bundle.main.url(forResource: "NOTICE", withExtension: nil) {
-                    SettingsRowDivider()
-                    SettingsValueRow("Licenses", detail: "Source, dependency, and model notices bundled with this build.") {
-                        Button("Open") {
-                            NSWorkspace.shared.open(noticeURL)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
             }
         }
         .onAppear {
             appState.analyticsManager.capture("support_tab_viewed")
+        }
+    }
+
+    // MARK: - Diagnostic export
+
+    private func exportDiagnosticReport() {
+        guard !isExportingDiagnostics else { return }
+        isExportingDiagnostics = true
+        diagnosticExportError = nil
+
+        Task { @MainActor in
+            defer { isExportingDiagnostics = false }
+            let outcome = await SupportDiagnostics.exportReportInteractively()
+            switch outcome {
+            case .saved(let url):
+                exportedDiagnosticsURL = url
+                appState.analyticsManager.capture("support_diagnostics_exported", properties: [
+                    "surface": "support_tab",
+                ])
+            case .cancelled:
+                break
+            case .failed(let message):
+                diagnosticExportError = "Could not save diagnostic report: \(message)"
+            }
+        }
+    }
+
+    // MARK: - Prompt submission
+
+    private func submitPrompt() {
+        guard canSubmitPrompt else { return }
+        isSubmittingPrompt = true
+        promptSubmissionError = nil
+        let prompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let category = promptCategory.rawValue
+        let submissionID = UUID().uuidString.lowercased()
+        let diagnostics = SupportDiagnostics.summary()
+
+        Task { @MainActor in
+            let result = await TelegramReporter.shared.sendPromptSubmission(
+                category: category,
+                prompt: prompt,
+                submissionID: submissionID,
+                diagnostics: diagnostics
+            )
+
+            guard result.delivered else {
+                promptSubmissionError = "Could not send your prompt. Check your connection and try again."
+                isSubmittingPrompt = false
+                return
+            }
+
+            appState.analyticsManager.capture("support_prompt_submitted", properties: [
+                "submission_id": submissionID,
+                "category": category,
+                "prompt_length": prompt.count,
+            ])
+            promptSubmitted = true
+            try? await Task.sleep(for: .seconds(3))
+            promptText = ""
+            promptSubmitted = false
+            isSubmittingPrompt = false
         }
     }
 
@@ -2627,6 +5190,7 @@ struct SupportTabView: View {
         bugSubmissionError = nil
         let description = bugDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         let reportID = UUID().uuidString.lowercased()
+        let diagnostics = SupportDiagnostics.summary()
         let analyticsProperties: [String: Any] = [
             "report_id": reportID,
             "severity": severity.rawValue,
@@ -2638,7 +5202,8 @@ struct SupportTabView: View {
             let result = await TelegramReporter.shared.sendBugReport(
                 severity: severity.rawValue,
                 description: description,
-                reportID: reportID
+                reportID: reportID,
+                diagnostics: diagnostics
             )
 
             guard result.delivered else {
@@ -2659,6 +5224,11 @@ struct SupportTabView: View {
                 return
             }
 
+            SentryManager.shared.captureSupportFeedback(
+                message: description,
+                reportID: reportID,
+                severity: severity.rawValue
+            )
             var submittedProperties = analyticsProperties
             submittedProperties["attempts"] = result.attempts
             if let route = result.route {
@@ -2731,7 +5301,7 @@ private struct ConnectCard: View {
 
                 Image(systemName: item.icon)
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(isHovered ? Color.accentColor : .secondary)
+                    .foregroundStyle(isHovered ? SettingsPalette.accent : .secondary)
             }
 
             VStack(spacing: 2) {

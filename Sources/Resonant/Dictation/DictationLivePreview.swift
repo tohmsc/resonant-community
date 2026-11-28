@@ -1,168 +1,115 @@
-import Accelerate
-@preconcurrency import AVFoundation
-import FluidAudio
 import Foundation
 import os
 
-/// Streams a best-effort live transcript into the notch while the user is
-/// dictating. Purely cosmetic: the delivered text still comes from the batch
-/// decode at stop time, so preview text may lag or differ slightly — it exists
-/// to make dictation feel alive instead of a silent "Listening…" strip.
-///
-/// Deliberately simpler than HotMicManager: no health watchdog, no engine
-/// restarts. A preview that dies mid-recording just stops updating; it must
-/// never delay, break, or contend with the capture path. All failures are
-/// logged and swallowed.
+/// Best-effort preview of the latest speech. One bounded PCM window and one
+/// awaited inference at a time, using the recorder's microphone and the batch
+/// model's weights. Final transcription always reads the complete audio file.
 @MainActor
 final class DictationLivePreviewController {
-
-    /// Fired with the combined confirmed+volatile transcript (may be empty).
+    typealias Decode = @Sendable ([Float]) async throws -> [TranscriptTokenTiming]
     var onPreviewText: ((String) -> Void)?
 
     private let log = Logger.resonant("DictationLivePreview")
+    private var task: Task<Void, Never>?
+    private var buffer: DictationPreviewBuffer?
+    private var generation: UInt64 = 0
+    private let interval: Duration
+    private let initialInterval: Duration
+    private let minimumSamples: Int
+    private let shouldRun: @MainActor () -> Bool
 
-    private var streamingManager: SlidingWindowAsrManager?
-    private var audioEngine: AVAudioEngine?
-    private var updateConsumerTask: Task<Void, Never>?
-    /// Bumped on every begin/end so a slow async setup can't install a tap for
-    /// a session that already ended.
-    private var sessionGeneration: UInt64 = 0
-    private var isSettingUp = false
-
-    /// Whether preview should run for this capture. Requires the loaded local
-    /// Parakeet model (the streaming manager reuses its cached files — never
-    /// trigger a load/download from the recording path).
-    static func isEligible(
-        settings: SettingsManager,
-        modelRegistry: ModelRegistry
-    ) -> Bool {
-        guard settings.liveTranscriptPreviewEnabled else { return false }
-        guard let active = modelRegistry.active as? FluidAudioAdapter, active.isLoaded else {
-            return false
-        }
-        return true
+    // Short first feedback, then a bounded rolling window. A measured duty
+    // cycle keeps cosmetic batch preview from occupying the decoder under load;
+    // native streaming models reuse their work through DictationManager.
+    init(
+        interval: Duration = .seconds(2),
+        initialInterval: Duration = .seconds(1),
+        minimumSamples: Int = 16_000,
+        shouldRun: @escaping @MainActor () -> Bool = { SystemLoadMonitor.shared.level.allowsLiveTranscriptPreview }
+    ) {
+        self.interval = interval
+        self.initialInterval = initialInterval
+        self.minimumSamples = minimumSamples
+        self.shouldRun = shouldRun
     }
 
-    /// Starts a preview session for the recording that just began. Runs its
-    /// heavy setup asynchronously; call-and-forget from the start path.
-    func begin(inputDeviceUID: String?) {
-        sessionGeneration &+= 1
-        let generation = sessionGeneration
-        guard !isSettingUp else { return }
-        isSettingUp = true
+    static func isEligible(settings: SettingsManager, modelRegistry: ModelRegistry) -> Bool {
+        settings.liveTranscriptPreviewEnabled
+            && (modelRegistry.active as? FluidAudioAdapter)?.isLoaded == true
+    }
 
-        Task { @MainActor [weak self] in
-            defer { self?.isSettingUp = false }
-            guard let self, self.sessionGeneration == generation else { return }
+    func begin(buffer: DictationPreviewBuffer, decode: @escaping Decode) {
+        end()
+        generation &+= 1
+        let session = generation
+        let priorTask = task
+        self.buffer = buffer
+        buffer.activate()
+        let interval = interval
+        let initialInterval = initialInterval
+        let minimumSamples = minimumSamples
+        let shouldRun = shouldRun
+        // Retain the old task until it quiesces: an uncancellable Core ML
+        // prediction must not overlap a newer generation's preview decoder.
+        task = Task { [weak self] in
+            await priorTask?.value
+            guard !Task.isCancelled else { return }
+            var revision: UInt64 = 0
+            var transcript = DictationPreviewTranscript()
+            var delay = initialInterval
+            defer {
+                if self?.generation == session {
+                    self?.buffer?.deactivate()
+                    self?.buffer = nil
+                    self?.task = nil
+                }
+            }
             do {
-                try await self.setUpSession(generation: generation, inputDeviceUID: inputDeviceUID)
+                while !Task.isCancelled {
+                    try await Task.sleep(for: delay)
+                    delay = interval
+                    guard shouldRun() else { return }
+                    guard let snapshot = buffer.snapshot(after: revision, minimumSamples: minimumSamples) else {
+                        if revision == 0 { delay = .milliseconds(100) }
+                        continue
+                    }
+                    revision = snapshot.revision
+                    let previewSamples = Array(snapshot.samples.suffix(6 * 16_000))
+                    let began = ContinuousClock.now
+                    let tokens = try await decode(previewSamples)
+                    // At most ~10% decoder duty cycle, with a two-second floor.
+                    delay = max(interval, began.duration(to: .now) * 9)
+
+                    guard !Task.isCancelled, let self, self.generation == session else { return }
+                    let windowStart = Double(snapshot.revision - UInt64(previewSamples.count)) / 16_000
+                    self.onPreviewText?(transcript.update(tokens: tokens, windowStart: windowStart))
+                }
+            } catch is CancellationError {
+                // End, unload, or superseding capture.
             } catch {
-                self.log.info("Live preview unavailable: \(error.localizedDescription, privacy: .public)")
-                self.tearDownPipeline()
+                self?.log.info("Live preview unavailable: \(error.localizedDescription, privacy: .public)")
             }
         }
     }
 
-    /// Ends the session and clears the preview text.
     func end() {
-        sessionGeneration &+= 1
-        tearDownPipeline()
+        generation &+= 1
+        buffer?.deactivate()
+        buffer = nil
+        task?.cancel()
         onPreviewText?("")
-        // The streaming manager stays loaded across dictations so the next
-        // begin() is cheap; reset just clears its transcript state.
-        if let manager = streamingManager {
-            Task { try? await manager.reset() }
+        // Keep the task as a join handle, but release its closure/model when
+        // it finishes. Never let an old cleanup clear a newer session.
+        let retired = task
+        let endedGeneration = generation
+        Task { [weak self] in
+            await retired?.value
+            if self?.generation == endedGeneration { self?.task = nil }
         }
     }
 
-    private func setUpSession(generation: UInt64, inputDeviceUID: String?) async throws {
-        let manager: SlidingWindowAsrManager
-        if let existing = streamingManager {
-            // Mirror HotMicManager's pause/resume contract: `startStreaming`
-            // runs once per manager lifetime; a reused manager only needs its
-            // transcript state cleared.
-            manager = existing
-            try await manager.reset()
-        } else {
-            // Same cached files as the batch adapter — mmapped weights, no
-            // download, no duplicate compile.
-            let models = try await Task.detached(priority: .utility) {
-                try await AsrModels.loadFromCache(version: .v3)
-            }.value
-            guard sessionGeneration == generation else { return }
-            let created = SlidingWindowAsrManager(config: .streaming)
-            try await created.loadModels(models)
-            guard sessionGeneration == generation else {
-                await created.cancel()
-                return
-            }
-            try await created.startStreaming(source: .microphone)
-            guard sessionGeneration == generation else {
-                await created.cancel()
-                return
-            }
-            streamingManager = created
-            manager = created
-        }
-
-        let engine = try await Task.detached(priority: .utility) {
-            let engine = AVAudioEngine()
-            if let uid = inputDeviceUID {
-                HotMicManager.setInputDevice(uid: uid, on: engine)
-            }
-            let inputNode = engine.inputNode
-            let format = inputNode.outputFormat(forBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak manager] buffer, _ in
-                guard let manager else { return }
-                Task { await manager.streamAudio(buffer) }
-            }
-            try engine.start()
-            return engine
-        }.value
-        guard sessionGeneration == generation else {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            try? await manager.reset()
-            return
-        }
-        audioEngine = engine
-        startConsumingUpdates(from: manager, generation: generation)
-    }
-
-    private func startConsumingUpdates(from manager: SlidingWindowAsrManager, generation: UInt64) {
-        updateConsumerTask?.cancel()
-        updateConsumerTask = Task { [weak self] in
-            let updates = await manager.transcriptionUpdates
-            for await _ in updates {
-                guard !Task.isCancelled else { break }
-                guard let self, self.sessionGeneration == generation else { break }
-                let confirmed = await manager.confirmedTranscript
-                let volatile = await manager.volatileTranscript
-                guard self.sessionGeneration == generation else { break }
-                let display = [confirmed, volatile]
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " ")
-                self.onPreviewText?(display)
-            }
-        }
-    }
-
-    private func tearDownPipeline() {
-        updateConsumerTask?.cancel()
-        updateConsumerTask = nil
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
-        audioEngine = nil
-    }
-
-    /// Fully releases the streaming model (e.g. when the preview setting turns
-    /// off) so the memory is reclaimed.
     func unload() async {
-        sessionGeneration &+= 1
-        tearDownPipeline()
-        if let manager = streamingManager {
-            await manager.cancel()
-        }
-        streamingManager = nil
+        end()
+        await task?.value
     }
 }

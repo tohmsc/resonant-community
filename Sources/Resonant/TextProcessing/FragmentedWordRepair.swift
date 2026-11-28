@@ -11,7 +11,12 @@ import NaturalLanguage
 enum FragmentedWordRepair {
 
     private static let minJoinedLength = 8
-    private static let maxWindowWordCount = 8
+    /// The most fragments any merge may join. Shared with `WordBoundaryGuard`,
+    /// which treats a fusion past either bound as a lost word boundary.
+    static let maxWindowWordCount = WordBoundaryGuard.maximumLegitimateFragmentCount
+    /// The longest word (in letters) any merge may produce. One word split
+    /// into slivers is never this long; a sentence with its spaces lost is.
+    static let maxMergedLetterCount = WordBoundaryGuard.maximumLegitimateMergedLength
     private static let minTwoFragmentJoinedLength = 6
     /// A chunk-seam split leaves the two halves nearly adjacent in the token
     /// timeline; a genuine pause between separate words is much longer.
@@ -70,23 +75,22 @@ enum FragmentedWordRepair {
         var locales = resolvedLocales(for: language, text: result)
         if locales.isEmpty { locales = ["en"] }
 
-        result = repairPunctuationSplits(in: result)
+        result = repairPunctuationSplits(in: result, locales: locales)
 
         // Multilingual over-segmentation re-merge runs on already-merged text so
         // the English heuristics below see whole words. Timings veto; no timings
         // makes this a safe no-op.
         result = repairOverSegmentation(result, timings: timings, language: language)
 
-        // Only the multi-fragment candidateReplacements path is locale-scoped: both
-        // production bugs lived there, and the two-fragment / German over-segmentation
-        // paths have their own guards (scoping the two-fragment path would let German
-        // compound slivers like "Mög lich" -> "Möglich" merge without timing support).
         let replacements = candidateReplacements(in: result, locales: locales)
         for replacement in replacements.reversed() {
             result.replaceSubrange(replacement.range, with: replacement.text)
         }
 
-        result = repairTwoFragmentSplits(in: result, timings: timings)
+        // The two-fragment path is locale-scoped too. Unscoped, macOS picks a
+        // dictionary per word and accepted "rainiais" ("Rainia is" fused) as
+        // some language's word.
+        result = repairTwoFragmentSplits(in: result, timings: timings, locales: locales)
 
         // Clipped false-start fragments ("send it to s Sarah" -> "send it to
         // Sarah") are a disfluency, not an ASR split, so this runs only when the
@@ -214,7 +218,11 @@ enum FragmentedWordRepair {
     private static func mergedWordIfValid(
         _ fragments: [String], locales: [String], memo: inout [String: Bool]
     ) -> String? {
-        guard fragments.count >= 2 else { return nil }
+        // A run of sub-0.3s gaps has no length cap: fluent speech between two
+        // sentence pauses is one run. Slivers of one word never number more
+        // than a handful, so a longer run is left alone rather than offered to
+        // the spell checker as a single "word".
+        guard fragments.count >= 2, fragments.count <= maxWindowWordCount else { return nil }
         // The final fragment may carry trailing sentence punctuation
         // (e.g. "ten." closing "Möglichkeiten."). Split it off, merge on the
         // bare letter cores, and re-append it to the result.
@@ -227,6 +235,7 @@ enum FragmentedWordRepair {
         guard cores.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isLetter) }) else { return nil }
         let casedFragments = [cores[0]] + cores.dropFirst().map(lowercasingFirstLetter)
         let joined = casedFragments.joined().precomposedStringWithCanonicalMapping
+        guard joined.count <= maxMergedLetterCount else { return nil }
         guard isCasingCompatible(joined) else { return nil }
         // Non-word guard: at least one fragment must not be a standalone word.
         // Each fragment is tested in the casing it actually arrived in — the
@@ -235,6 +244,12 @@ enum FragmentedWordRepair {
         guard casedFragments.contains(where: {
             !isWordStrict($0, locales: locales, allowCapitalizeVariant: false, memo: &memo)
         }) else { return nil }
+        // Phrase guard: one out-of-dictionary name ("posthog") satisfies the
+        // non-word guard above, so a short sentence around it would still be
+        // offered for merging. Slivers of one word are mostly non-words.
+        guard !looksLikeSpacedPhrase(casedFragments, locales: locales, memo: &memo) else {
+            return nil
+        }
         // Joined-word gate. The capitalize-variant is allowed ONLY when the head
         // fragment is already capitalized. Over-segmented German nouns start with
         // a capital ("Mög lich kei ten", "Haupt Bahn hof"), so their join is
@@ -268,6 +283,149 @@ enum FragmentedWordRepair {
         return (String(fragment[fragment.startIndex..<firstNonLetter]), String(trailing))
     }
 
+    /// The most standalone words of 3+ letters a run may hold and still be
+    /// read as slivers of one word. "Haupt Bahn hof" and "trans form ation"
+    /// hold two each.
+    private static let maxStandaloneWordFragments = 2
+    /// The most standalone words of 2+ letters a run may hold. "in for ma
+    /// tion" holds three ("in", "for", "ma"); "use posthog and do it" four.
+    private static let maxShortStandaloneWordFragments = 3
+
+    /// Whether a run of fragments reads as ordinary words spoken together
+    /// rather than one word split into slivers. Fragments are tested in the
+    /// casing they arrived in, like the non-word guard, so the lowercased
+    /// interior "hof" of "Haupt Bahn hof" does not count as the noun "Hof".
+    /// Single letters never count: the spell checker accepts all of them.
+    static func looksLikeSpacedPhrase(_ fragments: [String], language: String?) -> Bool {
+        var locales = resolvedLocales(for: language, text: fragments.joined(separator: " "))
+        if locales.isEmpty { locales = ["en"] }
+        var memo: [String: Bool] = [:]
+        return looksLikeSpacedPhrase(fragments, locales: locales, memo: &memo)
+    }
+
+    private static func looksLikeSpacedPhrase(
+        _ fragments: [String], locales: [String], memo: inout [String: Bool]
+    ) -> Bool {
+        var longWords = 0
+        var shortOrLongWords = 0
+        for fragment in fragments where fragment.count >= 2 {
+            guard isWordStrict(
+                fragment, locales: locales, allowCapitalizeVariant: false, memo: &memo
+            ) else { continue }
+            shortOrLongWords += 1
+            if fragment.count >= 3 { longWords += 1 }
+        }
+        return longWords > maxStandaloneWordFragments
+            || shortOrLongWords > maxShortStandaloneWordFragments
+    }
+
+    // MARK: - Shared word judgments
+
+    /// The spell-check locales a text is judged in: the dictation language
+    /// when it has a dictionary, else the language macOS identifies, else
+    /// English. `WordBoundaryGuard` and `CollapsedRunRepair` use the same
+    /// resolution as the merge paths, so a join one of them refuses is never
+    /// one the other makes.
+    static func wordLocales(language: String?, text: String) -> [String] {
+        let locales = resolvedLocales(for: language, text: text)
+        return locales.isEmpty ? ["en"] : locales
+    }
+
+    /// Whether `language` names a dictation language rather than asking for
+    /// detection.
+    static func isExplicitLanguage(_ language: String?) -> Bool {
+        guard let language, !language.isEmpty else { return false }
+        return language.lowercased() != "auto"
+    }
+
+    /// Which dictionary can say whether a string is a word of the text.
+    enum SpellLanguage: Equatable, Sendable {
+        /// The dictation language, chosen or detected with confidence, and
+        /// macOS has its dictionary.
+        case known(String)
+        /// The language was chosen or detected, but macOS has no dictionary
+        /// for it (Croatian, Estonian, Slovak, Latvian, Maltese). Its words
+        /// cannot be judged, and the English dictionary must not stand in.
+        case withoutDictionary
+        /// No language was chosen and macOS cannot tell which one the text
+        /// is in.
+        case unknown
+
+        /// The language's dictionary, when there is one.
+        var locale: String? {
+            if case .known(let locale) = self { return locale }
+            return nil
+        }
+    }
+
+    /// The language words of `text` are judged in. Unlike `wordLocales`,
+    /// this never answers English for a language it cannot check: callers
+    /// that must not guess (the word-boundary checks) treat anything but
+    /// `.known` as "cannot tell".
+    static func spellLanguage(language: String?, text: String) -> SpellLanguage {
+        let available = availableSpellCodes()
+        if isExplicitLanguage(language), let language {
+            let code = spellCode(for: language)
+            return available.contains(code) ? .known(code) : .withoutDictionary
+        }
+        // A text of one or two tokens, often a run with its spaces lost, is
+        // too little for the recognizer: "Iproposeditto" reads as Italian.
+        guard text.split(whereSeparator: \.isWhitespace).count >= minimumDetectableWordCount,
+              let dominant = SpellCheckSerialization.dominantLanguage(of: text),
+              dominant.confidence >= 0.5
+        else { return .unknown }
+        let code = spellCode(for: dominant.language.rawValue)
+        return available.contains(code) ? .known(code) : .withoutDictionary
+    }
+
+    private static let minimumDetectableWordCount = 3
+
+    /// The spell-dictionary codes of `languages` ("en-US", "de", "pt_BR")
+    /// that macOS has a dictionary for, in order and without repeats.
+    static func dictionaryCodes(for languages: [String]) -> [String] {
+        let available = availableSpellCodes()
+        var seen: Set<String> = []
+        return languages.compactMap { language in
+            let code = spellCode(for: language)
+            guard available.contains(code), seen.insert(code).inserted else { return nil }
+            return code
+        }
+    }
+
+    /// The two-letter code `NSSpellChecker` files a language under. macOS
+    /// has Norwegian as Bokmål ("nb") and Nynorsk ("nn"), not "no".
+    private static func spellCode(for language: String) -> String {
+        let code = String(language.lowercased().prefix(2))
+        return code == "no" ? "nb" : code
+    }
+
+    private static func availableSpellCodes() -> Set<String> {
+        SpellCheckSerialization.lock.withLock {
+            Set(NSSpellChecker.shared.availableLanguages.map { String($0.prefix(2)) })
+        }
+    }
+
+    /// Whether `piece` is a word on its own, in the casing it arrived in.
+    /// Single letters count only when they are words by themselves ("a",
+    /// "I"), because the spell checker accepts every letter.
+    static func isStandaloneWord(_ piece: String, locales: [String]) -> Bool {
+        let nfc = piece.precomposedStringWithCanonicalMapping
+        guard nfc.count > 1 else {
+            return standaloneLetters.contains(nfc.lowercased())
+        }
+        var memo: [String: Bool] = [:]
+        return isWordStrict(nfc, locales: locales, allowCapitalizeVariant: false, memo: &memo)
+    }
+
+    /// Whether `joined` is a word a merge may produce: the gate every merge
+    /// path in this file applies to its result.
+    static func isJoinableWholeWord(_ joined: String, locales: [String]) -> Bool {
+        guard !joined.isEmpty else { return false }
+        if knownWholeWords.contains(joined.lowercased()) { return true }
+        var memo: [String: Bool] = [:]
+        return isWordStrict(joined, locales: locales, allowCapitalizeVariant: true, memo: &memo)
+    }
+
     /// Locale-scoped word-ness for callers outside the repair pipeline (the
     /// vocabulary-boost veto). Same resolved-locale + strict-variant machinery
     /// as the repair paths, so "is a word" means the same thing everywhere.
@@ -296,13 +454,9 @@ enum FragmentedWordRepair {
             + word.precomposedStringWithCanonicalMapping
         if let hit = memo[key] { return hit }
         let variants = strictSpellVariants(word, allowCapitalizeVariant: allowCapitalizeVariant)
-        let ok = SpellCheckSerialization.lock.withLock {
-            locales.contains { lang in variants.contains { v in
-                NSSpellChecker.shared.checkSpelling(
-                    of: v, startingAt: 0, language: lang, wrap: false,
-                    inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
-            } }
-        }
+        let ok = locales.contains { lang in variants.contains { v in
+            SpellCheckSerialization.isSpelledCorrectly(v, language: lang)
+        } }
         memo[key] = ok
         return ok
     }
@@ -344,11 +498,9 @@ enum FragmentedWordRepair {
             let code = String(language.lowercased().prefix(2))
             return available.contains(code) ? [code] : []
         }
-        let r = NLLanguageRecognizer()
-        r.processString(text)
-        if let lang = r.dominantLanguage {
-            let code = String(lang.rawValue.prefix(2))
-            if (r.languageHypotheses(withMaximum: 1)[lang] ?? 0) >= 0.5, available.contains(code) {
+        if let dominant = SpellCheckSerialization.dominantLanguage(of: text) {
+            let code = String(dominant.language.rawValue.prefix(2))
+            if dominant.confidence >= 0.5, available.contains(code) {
                 return [code]
             }
         }
@@ -360,11 +512,13 @@ enum FragmentedWordRepair {
     /// Repairs a single word split into exactly two pieces, the dominant
     /// failure mode at chunk-merge seams (`trans cription` -> `transcription`).
     /// Joins only when at least one half is not a word on its own, the joined
-    /// form spell-checks as one word, and — when token timings align — the two
+    /// form spell-checks as one word in the dictation's language, neither
+    /// neighbour is another sliver, and — when token timings align — the two
     /// halves are nearly adjacent in the audio timeline.
     private static func repairTwoFragmentSplits(
         in text: String,
-        timings: [TranscriptTokenTiming]
+        timings: [TranscriptTokenTiming],
+        locales: [String]
     ) -> String {
         let words = whitespaceWords(in: text)
         guard words.count >= 2 else { return text }
@@ -381,7 +535,7 @@ enum FragmentedWordRepair {
                   !isPrecededByApostrophe(first.range.lowerBound, in: text),
                   first.text.allSatisfy(\.isLetter),
                   let secondCore = letterCore(of: second.text),
-                  shouldJoinTwoFragments(first.text, String(secondCore))
+                  shouldJoinTwoFragments(first.text, String(secondCore), locales: locales)
             else {
                 index += 1
                 continue
@@ -389,6 +543,15 @@ enum FragmentedWordRepair {
 
             // A measurable pause between the halves means two intended words.
             if let gaps, gaps[index] > maxIntraWordGapSeconds {
+                index += 1
+                continue
+            }
+
+            // A sliver next to the pair means a longer split ("Mög lich kei
+            // ten"): joining two of its pieces would leave the rest stranded
+            // ("Möglich kei ten"). That is the multi-fragment paths' job.
+            if isNonWordSliver(at: index - 1, in: words, locales: locales)
+                || isNonWordSliver(at: index + 2, in: words, locales: locales) {
                 index += 1
                 continue
             }
@@ -410,15 +573,26 @@ enum FragmentedWordRepair {
         return result
     }
 
-    private static func shouldJoinTwoFragments(_ first: String, _ second: String) -> Bool {
+    private static func isNonWordSliver(
+        at index: Int,
+        in words: [(text: String, range: Range<String.Index>)],
+        locales: [String]
+    ) -> Bool {
+        guard words.indices.contains(index), let core = letterCore(of: words[index].text) else { return false }
+        return !isStandaloneRealWord(String(core), locales: locales)
+    }
+
+    private static func shouldJoinTwoFragments(_ first: String, _ second: String, locales: [String]) -> Bool {
         guard first.count >= 2, second.count >= 2 else { return false }
 
         let joined = first + second
-        guard joined.count >= minTwoFragmentJoinedLength else { return false }
+        guard joined.count >= minTwoFragmentJoinedLength,
+              joined.count <= maxMergedLetterCount
+        else { return false }
         guard isCasingCompatible(first), second.allSatisfy({ !$0.isUppercase }) else { return false }
-        guard !(isValidWord(first) && isValidWord(second)) else { return false }
+        guard !(isValidWord(first, locales: locales) && isValidWord(second, locales: locales)) else { return false }
 
-        return isLikelyWholeWord(joined)
+        return isLikelyWholeWord(joined, locales: locales)
     }
 
     // MARK: - Clipped-prefix false starts
@@ -555,30 +729,13 @@ enum FragmentedWordRepair {
     /// "ndu", "ies", "thengram" all validate against *some* installed dictionary —
     /// which both glued real words and hid genuine over-segmentation slivers.
     private static func spellsAsWord(_ word: String, locales: [String]) -> Bool {
-        SpellCheckSerialization.lock.withLock {
-            locales.contains { language in
-                NSSpellChecker.shared.checkSpelling(
-                    of: word, startingAt: 0, language: language, wrap: false,
-                    inSpellDocumentWithTag: 0, wordCount: nil
-                ).location == NSNotFound
-            }
+        locales.contains { language in
+            SpellCheckSerialization.isSpelledCorrectly(word, language: language)
         }
     }
 
     private static func isValidWord(_ word: String, locales: [String]) -> Bool {
         spellsAsWord(word.lowercased(), locales: locales)
-    }
-
-    /// Unscoped (auto-identify) word check used ONLY by the two-fragment and
-    /// punctuation paths, preserving their original behavior. The multi-fragment
-    /// path uses the locale-scoped `isValidWord(_:locales:)` instead.
-    private static func isValidWord(_ word: String) -> Bool {
-        SpellCheckSerialization.lock.withLock {
-            NSSpellChecker.shared.checkSpelling(
-                of: word.lowercased(),
-                startingAt: 0
-            ).location == NSNotFound
-        }
     }
 
     private static func whitespaceWords(in text: String) -> [(text: String, range: Range<String.Index>)] {
@@ -676,6 +833,10 @@ enum FragmentedWordRepair {
                     guard !isOrdinarySpacedWordRun(window.words, locales: locales) else { continue }
 
                     let joined = window.words.joined()
+                    // The window is already capped at `maxWindowWordCount`
+                    // fragments; the letter cap keeps a window of long words
+                    // from reaching the spell checker as one "word".
+                    guard joined.count <= maxMergedLetterCount else { continue }
                     guard isLikelyWholeWord(joined, locales: locales) else { continue }
 
                     matchedReplacement = (
@@ -861,21 +1022,6 @@ enum FragmentedWordRepair {
         return spellsAsWord(normalized, locales: locales)
     }
 
-    /// Unscoped (auto-identify) whole-word check used ONLY by the two-fragment and
-    /// punctuation paths, preserving their original behavior.
-    private static func isLikelyWholeWord(_ word: String) -> Bool {
-        let normalized = word.lowercased()
-        if knownWholeWords.contains(normalized) {
-            return true
-        }
-        return SpellCheckSerialization.lock.withLock {
-            NSSpellChecker.shared.checkSpelling(
-                of: normalized,
-                startingAt: 0
-            ).location == NSNotFound
-        }
-    }
-
     private static func repairKnownCompoundSplits(in text: String) -> String {
         var result = text
         for split in knownCompoundSplits {
@@ -888,7 +1034,7 @@ enum FragmentedWordRepair {
         return result
     }
 
-    private static func repairPunctuationSplits(in text: String) -> String {
+    private static func repairPunctuationSplits(in text: String, locales: [String]) -> String {
         let matches = punctuationSplitPattern.matches(
             in: text,
             range: NSRange(text.startIndex..., in: text)
@@ -903,7 +1049,7 @@ enum FragmentedWordRepair {
             else { continue }
 
             let joined = String(text[firstRange]) + String(text[secondRange])
-            guard isLikelyWholeWord(joined) else { continue }
+            guard isLikelyWholeWord(joined, locales: locales) else { continue }
 
             result.replaceSubrange(fullRange, with: joined)
         }

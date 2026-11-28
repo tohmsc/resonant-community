@@ -134,10 +134,12 @@ final class PersonalizationMemoryStore {
     /// Exemplar-eligible correction event held in memory so `snapshot(for:)`
     /// can stay synchronous instead of fetching SwiftData per dictation.
     private struct EditExemplarRecord: Sendable, Equatable {
+        var eventID: UUID
         var surfaceKind: String?
         var appScope: String?
         var exemplar: DictationEditExemplar
         var recordedAt: Date
+        var review: JevExemplarReview? = nil
     }
 
     private let log = Logger.resonant("PersonalizationMemory")
@@ -164,6 +166,11 @@ final class PersonalizationMemoryStore {
     /// Newest-first ring of exemplar-eligible edits, seeded from the persisted
     /// correction-event log at setup.
     private var recentEditExemplars: [EditExemplarRecord] = []
+    var exemplarReviewMode: () -> JevExemplarReviewMode = { .off }
+    var exemplarReviewer: ((DictationEditExemplar, String) async -> JevExemplarReview?)?
+    private var exemplarReviewTasks: [UUID: Task<Void, Never>] = [:]
+    private var exemplarReviewGeneration = UUID()
+    private var isExemplarReviewSuspended = false
     private var formatPreferenceTouchCounter: UInt64 = 0
     private var dirtyEntityIDs: Set<UUID> = []
     private var dirtyStyleIDs: Set<UUID> = []
@@ -221,6 +228,9 @@ final class PersonalizationMemoryStore {
     }
 
     func setup(store: DataStore) {
+        exemplarReviewGeneration = UUID()
+        exemplarReviewTasks.values.forEach { $0.cancel() }
+        exemplarReviewTasks.removeAll()
         dataStore = store
         let entityModels = store.fetch(FetchDescriptor<LearnedContextEntity>())
         let styleModels = store.fetch(FetchDescriptor<LearnedStyleProfile>())
@@ -277,10 +287,12 @@ final class PersonalizationMemoryStore {
                         edited: event.editedTextPreview
                     ) else { return nil }
                     return EditExemplarRecord(
+                        eventID: event.id,
                         surfaceKind: event.surfaceKind,
                         appScope: Self.normalizedOptional(event.bundleId),
                         exemplar: exemplar,
-                        recordedAt: event.timestamp
+                        recordedAt: event.timestamp,
+                        review: JevExemplarReview.decode(event.jevReviewJSON)
                     )
                 }
                 .prefix(Self.maxEditExemplarBufferCount)
@@ -317,6 +329,7 @@ final class PersonalizationMemoryStore {
         let bundleId = Self.normalizedOptional(surface.bundleId)
         return recentEditExemplars
             .filter { $0.surfaceKind == kind }
+            .filter { exemplarReviewMode() != .filter || $0.review?.acceptsStyleExample == true }
             .sorted { lhs, rhs in
                 let lhsSameApp = lhs.appScope != nil && lhs.appScope == bundleId
                 let rhsSameApp = rhs.appScope != nil && rhs.appScope == bundleId
@@ -575,6 +588,7 @@ final class PersonalizationMemoryStore {
     func clearCorrectionEvents() async {
         guard beginMutation() else { return }
         defer { endMutation() }
+        await cancelExemplarReviews()
         recentEditExemplars.removeAll()
         guard let dataStore else { return }
         _ = await dataStore.performBackgroundWrite { context in
@@ -619,6 +633,7 @@ final class PersonalizationMemoryStore {
     /// the in-memory model. Call before the database clear transaction.
     func quiesceForWorkspaceClear() async {
         isWorkspaceWriteSuspended = true
+        await cancelExemplarReviews()
         let deferredSave = saveTask
         let deletions = Array(pendingDeletionTasks.values)
         deferredSave?.cancel()
@@ -1641,6 +1656,7 @@ final class PersonalizationMemoryStore {
            ) {
             recentEditExemplars.insert(
                 EditExemplarRecord(
+                    eventID: event.id,
                     surfaceKind: event.surfaceKind,
                     appScope: Self.normalizedOptional(surface.bundleId),
                     exemplar: exemplar,
@@ -1653,11 +1669,59 @@ final class PersonalizationMemoryStore {
             }
         }
 
-        guard let dataStore else { return }
-        _ = await dataStore.performBackgroundWrite { modelContext in
-            modelContext.insert(Self.model(from: event))
-            return true
+        if let dataStore {
+            _ = await dataStore.performBackgroundWrite { modelContext in
+                modelContext.insert(Self.model(from: event))
+                return true
+            }
         }
+        scheduleExemplarReview(eventID: event.id)
+    }
+
+    private func scheduleExemplarReview(eventID: UUID) {
+        let mode = exemplarReviewMode()
+        guard mode != .off, !isWorkspaceWriteSuspended, !isExemplarReviewSuspended,
+              exemplarReviewTasks.count < 2, let reviewer = exemplarReviewer,
+              let record = recentEditExemplars.first(where: { $0.eventID == eventID }),
+              let safe = JevExemplarReview.sanitizedInput(record.exemplar) else { return }
+        let generation = exemplarReviewGeneration
+        exemplarReviewTasks[eventID] = Task { [weak self] in
+            let review = await reviewer(safe, record.surfaceKind ?? "unknown")
+            guard let self else { return }
+            defer { self.exemplarReviewTasks.removeValue(forKey: eventID) }
+            guard !Task.isCancelled, self.exemplarReviewGeneration == generation,
+                  self.exemplarReviewMode() == mode, !self.isWorkspaceWriteSuspended,
+                  let review,
+                  let index = self.recentEditExemplars.firstIndex(where: { $0.eventID == eventID }) else { return }
+            self.recentEditExemplars[index].review = review
+            if let dataStore = self.dataStore {
+                _ = await dataStore.performBackgroundWrite { context in
+                    var descriptor = FetchDescriptor<DictationCorrectionEvent>(
+                        predicate: #Predicate { $0.id == eventID }
+                    )
+                    descriptor.fetchLimit = 1
+                    // Never resurrect an event deleted while a review was pending.
+                    guard let event = try? context.fetch(descriptor).first else { return false }
+                    event.jevReviewJSON = review.json
+                    return true
+                }
+            }
+        }
+    }
+
+    private func cancelExemplarReviews() async {
+        isExemplarReviewSuspended = true
+        defer { isExemplarReviewSuspended = false }
+        exemplarReviewGeneration = UUID()
+        let tasks = Array(exemplarReviewTasks.values)
+        tasks.forEach { $0.cancel() }
+        for task in tasks { await task.value }
+        exemplarReviewTasks.removeAll()
+    }
+
+    /// Used by bounded replay tests; production never waits for this at paste.
+    func waitForExemplarReviews() async {
+        for task in Array(exemplarReviewTasks.values) { await task.value }
     }
 
     /// Source-compatible fail-closed adapter for callers missing permissions.

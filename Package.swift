@@ -1,17 +1,26 @@
-// swift-tools-version: 5.10
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
     name: "Resonant",
     platforms: [.macOS(.v14)],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", .upToNextMinor(from: "0.14.8")),
-        .package(url: "https://github.com/PostHog/posthog-ios.git", from: "3.47.0"),
-        .package(url: "https://github.com/sindresorhus/Defaults", from: "7.0.0"),
-        .package(url: "https://github.com/sindresorhus/KeyboardShortcuts", from: "2.0.0"),
+        // Opt out of FluidAudio's bundled NeMo text-processing engine: Resonant links
+        // its own pinned build (Vendor/NemoTextProcessing.xcframework), and both
+        // define the CNemoTextProcessing module. Keep TTS and Diarizer enabled.
+        .package(
+            url: "https://github.com/FluidInference/FluidAudio.git",
+            .upToNextMinor(from: "0.18.4"),
+            traits: ["TTS", "Diarizer"]
+        ),
+        .package(url: "https://github.com/PostHog/posthog-ios.git", from: "4.1.1"),
+        .package(url: "https://github.com/sindresorhus/Defaults", from: "9.0.9"),
+        // Vendored 3.1.0, patched so its localized strings never touch SwiftPM's
+        // `Bundle.module`, which traps in the packaged app (Vendor/KeyboardShortcuts.md).
+        .package(path: "Vendor/KeyboardShortcuts"),
         .package(url: "https://github.com/sindresorhus/LaunchAtLogin", from: "5.0.0"),
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.0.0"),
-        .package(url: "https://github.com/getsentry/sentry-cocoa", from: "8.0.0"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
+        .package(url: "https://github.com/getsentry/sentry-cocoa", from: "9.36.0"),
     ],
     targets: [
         .target(
@@ -37,9 +46,11 @@ let package = Package(
                 .product(name: "Sentry", package: "sentry-cocoa"),
             ],
             path: "Sources/Resonant",
-            exclude: ["Info.plist"],
+            exclude: ["Info.plist", "Models/Qwen3/README.md"],
             resources: [
-                .process("Resources")
+                .process("Resources"),
+                // Built from WebUI/ (`npm run build`); copied as-is so index.html keeps its folder.
+                .copy("WebUIBundle")
             ]
         ),
         .testTarget(
@@ -47,5 +58,6 @@ let package = Package(
             dependencies: ["Resonant"],
             path: "Tests/ResonantTests"
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )

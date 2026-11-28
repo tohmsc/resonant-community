@@ -28,20 +28,203 @@ final class VocabularyBoostDownloadControllerTests: XCTestCase {
     }
 
     @MainActor
-    func testReconciliationNeverStartsAHelperDownloadWithoutVisibleConsent() async {
-        for isEligible in [false, true] {
+    func testEveryUnmetPrerequisiteStartsZeroAutomaticDownloads() async {
+        struct Scenario {
+            let name: String
+            var enabled = true
+            var adapter = true
+            var lowLatency = false
+            var language: String? = "en"
+            var terms = 1
+        }
+        let scenarios = [
+            Scenario(name: "off", enabled: false),
+            Scenario(name: "unsupported adapter", adapter: false),
+            Scenario(name: "unsupported language", language: "de"),
+            Scenario(name: "no eligible terms", terms: 0),
+        ]
+
+        for scenario in scenarios {
             let download = ControlledVocabularyDownload()
+            let state = VocabularyBoostRuntimeState.resolve(
+                enabled: scenario.enabled,
+                liveAdapterSupportsBoosting: scenario.adapter,
+                lowLatencyMode: scenario.lowLatency,
+                selectedLanguage: scenario.language,
+                eligibleTermCount: scenario.terms,
+                helperDownloadState: .absent
+            )
             let controller = VocabularyBoostDownloadController(
                 isDownloaded: { false },
                 download: { try await download.run() }
             )
 
-            await controller.reconcileAutomaticDownload(isEligible: isEligible)
+            await controller.reconcileAutomaticDownload(
+                isEligible: state.applicability.allowsAutomaticHelperDownload
+            )
 
             let callCount = await download.callCount
-            XCTAssertEqual(callCount, 0)
-            XCTAssertEqual(controller.state, .absent)
+            XCTAssertEqual(callCount, 0, scenario.name)
+            XCTAssertEqual(controller.state, .absent, scenario.name)
         }
+    }
+
+    @MainActor
+    func testEligibleAutomaticReconciliationIsSingleFlightWithInstantOn() async {
+        let state = VocabularyBoostRuntimeState.resolve(
+            enabled: true, liveAdapterSupportsBoosting: true,
+            lowLatencyMode: true, selectedLanguage: "en", eligibleTermCount: 1,
+            helperDownloadState: .absent
+        )
+        XCTAssertTrue(state.applicability.allowsAutomaticHelperDownload)
+        let availability = LockedDownloadAvailability()
+        let download = ControlledVocabularyDownload()
+        let controller = VocabularyBoostDownloadController(
+            isDownloaded: { availability.value },
+            download: { try await download.run() }
+        )
+
+        let first = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: state.applicability.allowsAutomaticHelperDownload)
+        }
+        let second = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: state.applicability.allowsAutomaticHelperDownload)
+        }
+        await download.waitUntilStarted(1)
+
+        let callCountWhileRunning = await download.callCount
+        XCTAssertEqual(callCountWhileRunning, 1)
+        XCTAssertEqual(controller.state, .downloading)
+
+        availability.value = true
+        await download.finishNext(with: .success(()))
+        await first.value
+        await second.value
+        XCTAssertEqual(controller.state, .ready)
+    }
+
+    @MainActor
+    func testInvalidatedCancellationInsensitiveSuccessReconcilesReadyWhileOffWithoutRedownload() async {
+        let availability = LockedDownloadAvailability()
+        let download = ControlledVocabularyDownload()
+        let controller = VocabularyBoostDownloadController(
+            isDownloaded: { availability.value },
+            download: { try await download.run() }
+        )
+
+        let activeRun = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: true)
+        }
+        await download.waitUntilStarted(1)
+        XCTAssertEqual(controller.state, .downloading)
+
+        await controller.reconcileAutomaticDownload(isEligible: false)
+        XCTAssertEqual(controller.state, .absent)
+        availability.value = true
+        // The harness deliberately ignores Task cancellation. Its operational
+        // result is stale, but the fresh positive disk fact is still true.
+        await download.finishNext(with: .success(()))
+        await activeRun.value
+
+        let offRuntime = VocabularyBoostRuntimeState.resolve(
+            enabled: false,
+            liveAdapterSupportsBoosting: true,
+            lowLatencyMode: false,
+            selectedLanguage: "en",
+            eligibleTermCount: 1,
+            helperDownloadState: controller.state
+        )
+        XCTAssertEqual(offRuntime.applicability, .off)
+        XCTAssertEqual(offRuntime.helper, .ready)
+        XCTAssertNil(offRuntime.helper.recoveryAction)
+        XCTAssertNil(controller.failureDescription)
+
+        await controller.startManualDownload()
+        await controller.reconcileAutomaticDownload(isEligible: true)
+        let finalCallCount = await download.callCount
+        XCTAssertEqual(finalCallCount, 1)
+    }
+
+    @MainActor
+    func testInvalidatedCancellationInsensitiveCompletionWithoutFilesRemainsAbsent() async {
+        let download = ControlledVocabularyDownload()
+        let controller = VocabularyBoostDownloadController(
+            isDownloaded: { false },
+            download: { try await download.run() }
+        )
+
+        let activeRun = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: true)
+        }
+        await download.waitUntilStarted(1)
+
+        await controller.reconcileAutomaticDownload(isEligible: false)
+        await download.finishNext(with: .success(()))
+        await activeRun.value
+
+        XCTAssertEqual(controller.state, .absent)
+        XCTAssertEqual(controller.state.recoveryAction, .download)
+    }
+
+    @MainActor
+    func testLatePositiveDiskFactCannotOverwriteNewerInFlightGeneration() async {
+        let availability = LockedDownloadAvailability()
+        let download = ControlledVocabularyDownload()
+        let controller = VocabularyBoostDownloadController(
+            isDownloaded: { availability.value },
+            download: { try await download.run() }
+        )
+
+        let oldRun = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: true)
+        }
+        await download.waitUntilStarted(1)
+        await controller.reconcileAutomaticDownload(isEligible: false)
+
+        let newerRun = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: true)
+        }
+        await download.waitUntilStarted(2)
+        availability.value = true
+        await download.finish(call: 1, with: .success(()))
+        await oldRun.value
+
+        XCTAssertEqual(controller.state, .downloading)
+
+        await download.finish(call: 2, with: .success(()))
+        await newerRun.value
+        XCTAssertEqual(controller.state, .ready)
+    }
+
+    @MainActor
+    func testLateFalseDiskCompletionCannotOverwriteNewerBoundedFailure() async {
+        let download = ControlledVocabularyDownload()
+        let controller = VocabularyBoostDownloadController(
+            isDownloaded: { false },
+            download: { try await download.run() }
+        )
+
+        let oldRun = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: true)
+        }
+        await download.waitUntilStarted(1)
+        await controller.reconcileAutomaticDownload(isEligible: false)
+
+        let newerRun = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: true)
+        }
+        await download.waitUntilStarted(2)
+        await download.finish(call: 2, with: .failure(.secretRemoteMessage))
+        await newerRun.value
+        XCTAssertEqual(controller.state, .failed(.unknown))
+
+        await download.finish(call: 1, with: .success(()))
+        await oldRun.value
+        XCTAssertEqual(controller.state, .failed(.unknown))
+        XCTAssertEqual(
+            controller.failureDescription,
+            VocabularyBoostHelperFailureCategory.unknown.detail
+        )
     }
 
     @MainActor
@@ -93,7 +276,7 @@ final class VocabularyBoostDownloadControllerTests: XCTestCase {
     }
 
     @MainActor
-    func testFailureIsBoundedAndExplicitRetryRecovers() async {
+    func testFailureIsBoundedAutomaticDoesNotLoopAndExplicitRetryRecovers() async {
         let availability = LockedDownloadAvailability()
         let download = ControlledVocabularyDownload()
         let controller = VocabularyBoostDownloadController(
@@ -101,7 +284,9 @@ final class VocabularyBoostDownloadControllerTests: XCTestCase {
             download: { try await download.run() }
         )
 
-        let firstRun = Task { @MainActor in await controller.startManualDownload() }
+        let firstRun = Task { @MainActor in
+            await controller.reconcileAutomaticDownload(isEligible: true)
+        }
         await download.waitUntilStarted(1)
         await download.finishNext(with: .failure(.secretRemoteMessage))
         await firstRun.value
@@ -110,7 +295,7 @@ final class VocabularyBoostDownloadControllerTests: XCTestCase {
         XCTAssertEqual(controller.failureDescription, VocabularyBoostHelperFailureCategory.unknown.detail)
         XCTAssertFalse(controller.failureDescription?.contains("SECRET_REMOTE_PAYLOAD") == true)
 
-        // Merely re-resolving eligibility must never create network work.
+        // Merely re-resolving eligibility must not create a retry loop.
         await controller.reconcileAutomaticDownload(isEligible: true)
         let callCountBeforeRetry = await download.callCount
         XCTAssertEqual(callCountBeforeRetry, 1)

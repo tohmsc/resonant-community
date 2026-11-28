@@ -1,8 +1,8 @@
-import FluidAudio
 import Foundation
 import os
 
-/// Wraps FluidAudio's Qwen3-ASR model (CoreML / Apple Neural Engine).
+/// Wraps the Qwen3-ASR model (CoreML / Apple Neural Engine). The inference code
+/// is vendored in `Models/Qwen3/` since FluidAudio dropped it.
 /// Supports 30 languages with optional language hinting.
 @available(macOS 15, *)
 final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
@@ -32,8 +32,8 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
         let dir = Qwen3AsrModels.defaultCacheDirectory()
         let fm = FileManager.default
         let modelDirectories = [
-            ModelNames.Qwen3ASR.audioEncoderFile,
-            ModelNames.Qwen3ASR.decoderStatefulFile,
+            Qwen3AsrModels.Files.audioEncoderFile,
+            Qwen3AsrModels.Files.decoderStatefulFile,
         ]
         let modelBundlesReady = modelDirectories.allSatisfy { fileName in
             let url = dir.appendingPathComponent(fileName)
@@ -43,17 +43,20 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
                 && fm.fileExists(atPath: url.appendingPathComponent("coremldata.bin").path)
         }
         return modelBundlesReady
-            && fm.fileExists(atPath: dir.appendingPathComponent(ModelNames.Qwen3ASR.embeddingsFile).path)
-            && fm.fileExists(atPath: dir.appendingPathComponent("vocab.json").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent(Qwen3AsrModels.Files.embeddingsFile).path)
+            && fm.fileExists(atPath: dir.appendingPathComponent(Qwen3AsrModels.Files.vocabularyFile).path)
     }
 
     var requiresDownload: Bool { true }
 
     static func downloadFilesOnly(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
-            _ = try await Qwen3AsrModels.download(variant: .f32) { progress in
-                onProgress(ModelDownloadProgress(progress))
-            }
+            onProgress(ModelDownloadProgress(fraction: 0, phase: .preparing))
+            try await ResumableModelDownloader(manifest: .qwen3AsrF32)
+                .download(to: Qwen3AsrModels.repoCacheDirectory()) { completedBytes, totalBytes in
+                    let fraction = totalBytes > 0 ? Double(completedBytes) / Double(totalBytes) : 0
+                    onProgress(ModelDownloadProgress(fraction: min(fraction, 1), phase: .downloading))
+                }
         }
     }
 
@@ -107,6 +110,6 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
     func purgeDownloadedModel() {
         unload()
         Self.log.info("Purging Qwen3 ASR cache")
-        try? FileManager.default.removeItem(at: Qwen3AsrModels.defaultCacheDirectory())
+        try? FileManager.default.removeItem(at: Qwen3AsrModels.repoCacheDirectory())
     }
 }

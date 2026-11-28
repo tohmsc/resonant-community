@@ -39,9 +39,42 @@ enum AppRuntime {
         hostedServicesConfiguration != nil
     }
     static let applicationsDirectoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+    static var userApplicationsDirectoryURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+    }
     static var installedApplicationURL: URL {
         let name = distributionFlavor == .community ? "Resonant Community.app" : "Resonant.app"
         return applicationsDirectoryURL.appendingPathComponent(name, isDirectory: true)
+    }
+
+    /// Chooses `/Applications` when writable, falling back to `~/Applications`
+    /// for non-admin / corporate-managed Macs and user-scoped Homebrew installs.
+    static func preferredInstallApplicationsDirectory(
+        systemApplicationsURL: URL = applicationsDirectoryURL,
+        userApplicationsURL: URL = userApplicationsDirectoryURL,
+        isWritable: (URL) -> Bool = { FileManager.default.isWritableFile(atPath: $0.path) }
+    ) -> URL {
+        isWritable(systemApplicationsURL) ? systemApplicationsURL : userApplicationsURL
+    }
+
+    static func installedApplicationURL(in applicationsDirectory: URL) -> URL {
+        let name = distributionFlavor == .community ? "Resonant Community.app" : "Resonant.app"
+        return applicationsDirectory.appendingPathComponent(name, isDirectory: true)
+    }
+
+    /// Isolate local schema experiments from an installed app's open database.
+    static func developmentStoreOverride(
+        environment: AppEnvironment = .current,
+        processEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        #if DEBUG
+        guard environment == .development,
+              let path = processEnvironment["RESONANT_DEVELOPMENT_STORE_PATH"],
+              path.hasPrefix("/"), !path.hasSuffix("/") else { return nil }
+        return URL(fileURLWithPath: path)
+        #else
+        return nil
+        #endif
     }
 
     enum InstallLocationIssue {
@@ -79,6 +112,10 @@ enum AppRuntime {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
     }
 
+    static var buildNumber: String {
+        Bundle.main.object(forInfoDictionaryKey: kCFBundleVersionKey as String) as? String ?? "Unknown"
+    }
+
     static var hasValidMainBundle: Bool {
         guard Bundle.main.bundleURL.pathExtension == "app" else {
             return false
@@ -99,24 +136,59 @@ enum AppRuntime {
     }
 
     static var installLocationIssue: InstallLocationIssue? {
+        let bundleURL = Bundle.main.bundleURL
+        let resourceValues = try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey, .volumeNameKey])
+        return installLocationIssue(
+            for: bundleURL,
+            bundleIdentifier: Bundle.main.bundleIdentifier,
+            hasValidMainBundle: hasValidMainBundle,
+            isReadOnlyVolume: resourceValues?.volumeIsReadOnly == true,
+            volumeName: resourceValues?.volumeName
+        )
+    }
+
+    static func installLocationIssue(
+        for bundleURL: URL,
+        bundleIdentifier: String?,
+        hasValidMainBundle: Bool,
+        isReadOnlyVolume: Bool,
+        volumeName: String?,
+        systemApplicationsURL: URL = applicationsDirectoryURL,
+        userApplicationsURL: URL = userApplicationsDirectoryURL
+    ) -> InstallLocationIssue? {
         guard hasValidMainBundle else { return nil }
 
-        let bundleURL = Bundle.main.bundleURL
         if bundleURL.path.contains("/AppTranslocation/") {
             return .appTranslocation
         }
 
-        let resourceValues = try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey, .volumeNameKey])
-        if resourceValues?.volumeIsReadOnly == true {
-            return .readOnlyVolume(name: resourceValues?.volumeName)
+        if isReadOnlyVolume {
+            return .readOnlyVolume(name: volumeName)
         }
 
-        if Bundle.main.bundleIdentifier == "com.resonance.resonant",
-           !bundleURL.standardizedFileURL.path.hasPrefix(applicationsDirectoryURL.path + "/") {
+        if bundleIdentifier == "com.resonance.resonant",
+           !isInsideApprovedApplicationsDirectory(
+               bundleURL,
+               systemApplicationsURL: systemApplicationsURL,
+               userApplicationsURL: userApplicationsURL
+           ) {
             return .outsideApplications
         }
 
         return nil
+    }
+
+    static func isInsideApprovedApplicationsDirectory(
+        _ bundleURL: URL,
+        systemApplicationsURL: URL = applicationsDirectoryURL,
+        userApplicationsURL: URL = userApplicationsDirectoryURL
+    ) -> Bool {
+        let normalizedBundlePath = bundleURL.standardizedFileURL.path
+        let approvedRoots = [systemApplicationsURL, userApplicationsURL].map { root -> String in
+            let path = root.standardizedFileURL.path
+            return path.hasSuffix("/") ? path : path + "/"
+        }
+        return approvedRoots.contains { normalizedBundlePath.hasPrefix($0) }
     }
 }
 
@@ -157,10 +229,23 @@ enum AppDefaults {
         "analyticsInstallDate",
         "analyticsLaunchCount",
         "analyticsLastActiveDate",
+        "analyticsLastLaunchedVersion",
         "streakLastDictationDate",
         "streakCurrentCount",
         "streakHighWater",
         "smartLinks",
+        "cachedSubscriptionUserID",
+        "cachedSubscriptionTier",
+        "cachedSubscriptionHasCloudAccess",
+        "cachedSubscriptionIsTrial",
+        "cachedSubscriptionHasUsedTrial",
+        "cachedSubscriptionWeeklyUsageCount",
+        "cachedSubscriptionWeeklyUsageLimit",
+        "cachedSubscriptionWeeklyWordCount",
+        "cachedSubscriptionLastSyncedAt",
+        "premiumFeatureUsageDate",
+        "premiumFeatureUsageUserID",
+        "premiumFeatureUsageCount",
         "meetingWebhookSecret",
     ])
 }

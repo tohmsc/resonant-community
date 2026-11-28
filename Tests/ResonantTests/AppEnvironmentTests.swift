@@ -3,6 +3,21 @@ import XCTest
 
 final class AppEnvironmentTests: XCTestCase {
 
+    func testLocalDebugStoreOverrideRequiresDevelopmentAndAbsoluteFilePath() {
+        let key = "RESONANT_DEVELOPMENT_STORE_PATH"
+        XCTAssertEqual(AppRuntime.developmentStoreOverride(
+            environment: .development, processEnvironment: [key: "/tmp/Resonant-local.store"]
+        )?.path, "/tmp/Resonant-local.store")
+        XCTAssertNil(AppRuntime.developmentStoreOverride(
+            environment: .production, processEnvironment: [key: "/tmp/Resonant-local.store"]
+        ))
+        for path in ["", "relative.store", "/tmp/"] {
+            XCTAssertNil(AppRuntime.developmentStoreOverride(
+                environment: .development, processEnvironment: [key: path]
+            ))
+        }
+    }
+
     func testDistributionDefaultsToCommunityIndependentlyOfAppEnvironment() {
         XCTAssertEqual(
             AppDistribution.resolve(processEnvironment: [:], infoDictionary: nil),

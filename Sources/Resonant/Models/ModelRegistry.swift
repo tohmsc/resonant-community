@@ -33,6 +33,23 @@ enum ModelPreparationState: Equatable {
     }
 }
 
+enum ModelRegistryDeleteError: LocalizedError, Equatable {
+    case downloadInProgress
+    case modelInUse
+    case unknownModel(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .downloadInProgress:
+            return "Wait for the current model download to finish before removing files."
+        case .modelInUse:
+            return "Wait for transcription to finish before removing this model."
+        case .unknownModel(let id):
+            return "Unknown dictation model \(id)"
+        }
+    }
+}
+
 /// Central registry of available STT models.
 /// SettingsManager stores the selected model ID; this resolves it to a live adapter.
 @MainActor
@@ -62,6 +79,7 @@ final class ModelRegistry {
         }
     }
     private var activePreparationRunID: UUID?
+    private var modelUseCounts: [String: Int] = [:]
     private let downloadStallPolicy: ModelDownloadStallPolicy
     private let captureAnalytics: (_ event: String, _ properties: [String: Any]) -> Void
     private let monotonicTime: () -> TimeInterval
@@ -96,15 +114,20 @@ final class ModelRegistry {
 
     private static func makeDefaultAdapters() -> [any Transcriber] {
         var adapters: [any Transcriber] = [
-            FluidAudioAdapter(),
+            FluidAudioAdapter(variant: .parakeetV3),
+            FluidAudioAdapter(variant: .parakeetUltra),
         ]
+        #if arch(arm64)
+        adapters.append(ParakeetUnifiedAdapter())
+        adapters.append(NemotronDictationAdapter())
+        adapters.append(NemotronUnifiedAdapter())
+        #endif
         if #available(macOS 15, *) {
+            adapters.append(FluidAudioAdapter(variant: .bark3Clean))
+            adapters.append(NemotronTranscribeLiteAdapter())
             adapters.append(Qwen3AudioAdapter())
-            // The Community distribution does not offer Cohere until the
-            // derivative model's redistribution terms are unambiguous.
-            if AppRuntime.distributionFlavor == .official {
-                adapters.append(CohereTranscribeAdapter())
-            }
+            // Cohere ships INT8-on-ANE; the q8 weights need the macOS 15 ANE runtime.
+            adapters.append(CohereTranscribeAdapter())
         }
         return adapters
     }
@@ -113,12 +136,59 @@ final class ModelRegistry {
         guard !isDownloading else { return }
         if let match = all.first(where: { $0.id == id }) {
             active = match
+            unloadUnusedModels()
             preparationState = match.isLoaded ? .ready : .idle
             downloadProgress = match.isDownloaded ? 1 : 0
             downloadError = nil
             if persistSelection {
                 SettingsManager.shared.selectedModelId = match.id
+                if match.isDownloaded, !match.isLoaded {
+                    Task { [weak self] in
+                        guard let self, self.active?.id == match.id else { return }
+                        try? await self.prepareActive(source: .settings)
+                    }
+                }
             }
+        }
+    }
+
+    /// Pin a model for an entire decode/recovery operation, including awaits
+    /// and extra segment passes. Changing the selection must not evict it in
+    /// the middle of that operation.
+    func retainForUse(_ model: any Transcriber) {
+        modelUseCounts[model.id, default: 0] += 1
+    }
+
+    func releaseAfterUse(_ model: any Transcriber) {
+        let remaining = max(0, modelUseCounts[model.id, default: 0] - 1)
+        modelUseCounts[model.id] = remaining == 0 ? nil : remaining
+        unloadUnusedModels()
+    }
+
+    func isInUse(id: String) -> Bool {
+        modelUseCounts[id, default: 0] > 0
+    }
+
+    /// Unload and delete cached weights for a dictation model when idle.
+    func deleteDownloadedModel(id: String) throws {
+        guard !isDownloading else { throw ModelRegistryDeleteError.downloadInProgress }
+        guard let model = all.first(where: { $0.id == id }) else {
+            throw ModelRegistryDeleteError.unknownModel(id)
+        }
+        guard !isInUse(id: id) else { throw ModelRegistryDeleteError.modelInUse }
+        model.unload()
+        model.purgeDownloadedModel()
+        if active?.id == id {
+            preparationState = .idle
+            downloadProgress = 0
+            downloadError = nil
+        }
+    }
+
+    private func unloadUnusedModels() {
+        for model in all where model.id != active?.id
+            && modelUseCounts[model.id, default: 0] == 0 && model.isLoaded {
+            model.unload()
         }
     }
 
@@ -134,13 +204,6 @@ final class ModelRegistry {
         if model.isLoaded {
             preparationState = .ready
             return
-        }
-
-        if !model.isDownloaded, !source.permitsModelDownload {
-            let error = ModelDownloadConsentRequiredError(modelDisplayName: model.displayName)
-            downloadError = error.localizedDescription
-            preparationState = .failed(message: error.localizedDescription)
-            throw error
         }
 
         let runID = UUID()
@@ -242,12 +305,6 @@ final class ModelRegistry {
                 } catch let error as CancellationError {
                     throw error
                 } catch {
-                    // A corrupt cache may require a fresh download. Only do
-                    // that while servicing the user's visible Download/Retry
-                    // action; launch and hotkey paths remain network-silent.
-                    guard source.permitsModelDownload else {
-                        throw error
-                    }
                     guard !didAttemptRecovery else {
                         throw error
                     }
@@ -317,8 +374,8 @@ final class ModelRegistry {
 
     var activeIsReady: Bool { active?.isLoaded ?? false }
 
-    /// A 700 MB download onto a nearly-full disk fails with a raw Cocoa error
-    /// and, worse, the load-phase self-heal then churns the same 700 MB
+    /// A 500 MB download onto a nearly-full disk fails with a raw Cocoa error
+    /// and, worse, the load-phase self-heal then churns the same 500 MB
     /// forever. Refuse up front with copy the user can act on.
     private static func ensureDiskSpace(for model: any Transcriber) throws {
         let headroomBytes: Int64 = 300_000_000
@@ -461,14 +518,6 @@ struct ModelIncompleteDownloadError: LocalizedError {
 
     var errorDescription: String? {
         "\(modelDisplayName) files are incomplete."
-    }
-}
-
-struct ModelDownloadConsentRequiredError: LocalizedError {
-    let modelDisplayName: String
-
-    var errorDescription: String? {
-        "(modelDisplayName) is not downloaded. Open Settings and choose Download."
     }
 }
 

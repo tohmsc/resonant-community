@@ -341,6 +341,9 @@ struct TranscriptionResult: Sendable {
     /// re-decode, non-boosting backend) or when a segment-recovery re-decode
     /// replaced the transcript the audit described.
     let vocabularyBoostAudit: VocabularyBoostAudit?
+    /// Explicit or capture-time transcription language ("en", "de", "auto", etc.)
+    /// used when scoping post-delivery correction diffs.
+    let transcriptionLanguage: String?
 
     init(
         text: String,
@@ -366,9 +369,11 @@ struct TranscriptionResult: Sendable {
         visibleTextSnippets: [String]?,
         contextPacket: ContextPacket? = nil,
         coldContextTask: Task<ContextExtractor.ColdContext, Never>? = nil,
-        vocabularyBoostAudit: VocabularyBoostAudit? = nil
+        vocabularyBoostAudit: VocabularyBoostAudit? = nil,
+        transcriptionLanguage: String? = nil
     ) {
         self.vocabularyBoostAudit = vocabularyBoostAudit
+        self.transcriptionLanguage = transcriptionLanguage
         self.text = text
         self.rawTranscript = rawTranscript
         self.pauseAnnotatedTranscript = pauseAnnotatedTranscript

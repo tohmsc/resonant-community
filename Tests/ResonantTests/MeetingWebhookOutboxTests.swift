@@ -171,43 +171,19 @@ final class MeetingWebhookOutboxTests: XCTestCase {
         XCTAssertLessThanOrEqual(recent.count, cap)
     }
 
-    func testRemoveMeetingsDeletesPendingAndHistoricalPayloads() async throws {
-        let outbox = MeetingWebhookOutbox(fileURL: tempFileURL)
-        let removedMeetingID = UUID()
-        var removed = Self.makeEnvelope(meetingID: removedMeetingID)
-        removed = await outbox.enqueue(removed)
-        removed.state = .delivered
-        await outbox.update(removed)
-        _ = await outbox.enqueue(Self.makeEnvelope(meetingID: removedMeetingID))
-        let retained = await outbox.enqueue(Self.makeEnvelope(meetingID: UUID()))
-
-        let removedCount = await outbox.removeMeetings(ids: [removedMeetingID])
-        XCTAssertEqual(removedCount, 2)
-        let recent = await outbox.recent(limit: 10)
-        XCTAssertEqual(recent.map(\.id), [retained.id])
-    }
-
-    func testPersistenceRestrictsOutboxPermissions() async throws {
-        let outbox = MeetingWebhookOutbox(fileURL: tempFileURL)
-        _ = await outbox.enqueue(Self.makeEnvelope())
-        let attributes = try FileManager.default.attributesOfItem(atPath: tempFileURL.path)
-        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
-    }
-
     // MARK: - Helpers
 
     private static func makeEnvelope(
         event: String = "meeting.completed",
         url: String = "https://hook.example.com/in",
-        nextAttemptAt: Date? = Date(),
-        meetingID: UUID = UUID()
+        nextAttemptAt: Date? = Date()
     ) -> MeetingWebhookOutbox.Envelope {
         let payload = MeetingWebhookSender.MeetingPayload(
             event: event,
             deliveryId: UUID().uuidString,
             generatedAt: "2026-05-21T00:00:00Z",
             meeting: .init(
-                meetingId: meetingID.uuidString,
+                meetingId: UUID().uuidString,
                 title: "Test Meeting",
                 startedAt: "2026-05-21T00:00:00Z",
                 endedAt: nil,

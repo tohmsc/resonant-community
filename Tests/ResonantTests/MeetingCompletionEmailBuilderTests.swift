@@ -107,25 +107,34 @@ final class MeetingCompletionEmailBuilderTests: XCTestCase {
         )
     }
 
-    func testCompletionEmailPolicyAllowsAnySignedInAccount() {
+    func testCompletionEmailPolicyRequiresSubscriptionAccess() {
+        XCTAssertFalse(AppState.canSendMeetingCompletionEmails(
+            isEnabled: true,
+            userEmail: "user@example.com",
+            hasUnlimitedAccess: false
+        ))
         XCTAssertTrue(AppState.canSendMeetingCompletionEmails(
             isEnabled: true,
-            userEmail: "user@example.com"
+            userEmail: "user@example.com",
+            hasUnlimitedAccess: true
         ))
     }
 
     func testCompletionEmailPolicyRequiresToggleAndEmail() {
         XCTAssertFalse(AppState.canSendMeetingCompletionEmails(
             isEnabled: false,
-            userEmail: "user@example.com"
+            userEmail: "user@example.com",
+            hasUnlimitedAccess: true
         ))
         XCTAssertFalse(AppState.canSendMeetingCompletionEmails(
             isEnabled: true,
-            userEmail: "   "
+            userEmail: "   ",
+            hasUnlimitedAccess: true
         ))
         XCTAssertFalse(AppState.canSendMeetingCompletionEmails(
             isEnabled: true,
-            userEmail: nil
+            userEmail: nil,
+            hasUnlimitedAccess: true
         ))
     }
 }

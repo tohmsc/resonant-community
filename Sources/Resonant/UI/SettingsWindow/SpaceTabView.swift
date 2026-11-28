@@ -39,7 +39,7 @@ struct SpaceTabView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Your Space")
+                Text("Your Vault")
                     .font(.system(size: 16, weight: .bold))
 
                 Text("Private local workspace — dictations, memos, meetings, and journals stay on your Mac.")
@@ -56,7 +56,7 @@ struct SpaceTabView: View {
     // MARK: - Metrics
 
     private var metricsSection: some View {
-        SpaceSection(icon: "square.stack.3d.up.fill", title: "Inside your space") {
+        SpaceSection(icon: "square.stack.3d.up.fill", title: "Inside your vault") {
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 140), spacing: 10, alignment: .top)],
                 alignment: .leading,
@@ -334,7 +334,10 @@ private enum SpaceVaultScanner {
                     case "caf", "m4a", "wav", "mp3":
                         result.recordingCount += 1
                     case "md":
-                        if url.lastPathComponent != "_daily-summary.md" {
+                        let name = url.lastPathComponent
+                        if name != "_daily-summary.md"
+                            && !name.hasSuffix(".original.md")
+                            && !name.hasSuffix(".refined.md") {
                             result.markdownCount += 1
                         }
                     case "jsonl":

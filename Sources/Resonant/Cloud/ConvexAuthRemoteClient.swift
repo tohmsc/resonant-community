@@ -9,6 +9,14 @@ struct ConvexAuthUser: Decodable, Equatable {
     let _id: String
     let email: String?
     let name: String?
+    let image: String?
+
+    init(_id: String, email: String?, name: String?, image: String? = nil) {
+        self._id = _id
+        self.email = email
+        self.name = name
+        self.image = image
+    }
 }
 
 enum ConvexPasswordSignInResult: Equatable {
@@ -259,9 +267,6 @@ final class ConvexAuthRemoteClient {
         args: [String: Any],
         bearerToken: String?
     ) async throws -> T {
-        guard AppFeatureVisibility.hostedServices else {
-            throw ConvexAuthRemoteError.httpError("Hosted authentication is not configured in this build.")
-        }
         let requestBody = try JSONSerialization.data(withJSONObject: [
             "path": path,
             "args": args

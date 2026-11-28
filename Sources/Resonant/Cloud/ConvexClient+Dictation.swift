@@ -87,7 +87,8 @@ extension ConvexClient {
         dictionaryTerms: [String],
         recentTexts: [String],
         styleHint: String? = nil,
-        cleanupProfileOverride: CloudProcessingSupport.CleanupPromptProfile? = nil
+        cleanupProfileOverride: CloudProcessingSupport.CleanupPromptProfile? = nil,
+        allowFreeUsage: Bool = false
     ) async -> String? {
         let result = await processDictationCleanupDetailed(
             transcript: transcript,
@@ -98,7 +99,8 @@ extension ConvexClient {
             dictionaryTerms: dictionaryTerms,
             recentTexts: recentTexts,
             styleHint: styleHint,
-            cleanupProfileOverride: cleanupProfileOverride
+            cleanupProfileOverride: cleanupProfileOverride,
+            allowFreeUsage: allowFreeUsage
         )
         return result.text
     }
@@ -116,6 +118,8 @@ extension ConvexClient {
         pauseAnnotatedTranscript: String? = nil,
         editExemplars: [DictationEditExemplar] = [],
         polishLevel: DictationPolishLevel = .clean,
+        allowFreeUsage: Bool = false,
+        expectedSessionID: UUID? = nil,
         attemptRunner: ((DictationCleanupRequest, CloudTextAttempt) async throws -> CloudTextResponse)? = nil
     ) async -> DictationCleanupResult {
         let normalizedTranscript = transcript.trimmedNilIfEmpty ?? transcript
@@ -146,6 +150,13 @@ extension ConvexClient {
             )
         }
 
+        // Every route belongs to one account: the one expected, or the one
+        // signed in now. If the expected one has already ended, send nothing.
+        let sessionID = expectedSessionID ?? authManager.activeSessionID
+        if let expectedSessionID, authManager.activeSessionID != expectedSessionID {
+            return skipped("session_changed")
+        }
+
         func finished(
             status: DictationQualityTrace.CleanupStatus,
             text: String? = nil,
@@ -173,7 +184,7 @@ extension ConvexClient {
             )
         }
 
-        guard settings.cloudProcessingEnabled, canPerformCloudRequest() else {
+        guard settings.cloudProcessingEnabled, canPerformCloudRequest(allowFreeUsage: allowFreeUsage) else {
             return skipped("cloud_unavailable")
         }
         guard let userID = resolvedUserID else {
@@ -214,7 +225,7 @@ extension ConvexClient {
                 if let attemptRunner {
                     response = try await attemptRunner(request, attempt)
                 } else {
-                    response = try await runCloudTextAttempt(attempt)
+                    response = try await runCloudTextAttempt(attempt, expectedSessionID: sessionID)
                 }
                 let clientDurationMs = Self.millisecondsSince(cleanupStartedAt)
                 let sanitized = Self.sanitizeDictationCleanupResponse(
@@ -259,6 +270,9 @@ extension ConvexClient {
                     clientDurationMs: clientDurationMs,
                     serverDurationMs: response.durationMs
                 )
+            } catch is CancellationError {
+                // The account changed mid-request: no fallback route, no report.
+                return skipped("session_changed")
             } catch {
                 let errorText = String(describing: error)
                 let clientDurationMs = Self.millisecondsSince(cleanupStartedAt)
@@ -358,13 +372,20 @@ extension ConvexClient {
         bundleId: String?,
         browserURL: String?,
         dictionaryTerms: [String],
-        styleHint: String? = nil
+        styleHint: String? = nil,
+        expectedSessionID: UUID? = nil
     ) async -> DictationQualityRepairResult {
+        // Both endpoints belong to one account: the one expected, or the one
+        // signed in now. If the expected one has already ended, send nothing.
+        let sessionID = expectedSessionID ?? authManager.activeSessionID
+        if let expectedSessionID, authManager.activeSessionID != expectedSessionID {
+            return .notAttempted(reason: "session_changed")
+        }
         let normalizedCandidate = candidateText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedCandidate.isEmpty, !issues.isEmpty else {
             return .notAttempted(reason: "no_quality_issues")
         }
-        guard settings.cloudProcessingEnabled, canPerformCloudRequest() else {
+        guard settings.cloudProcessingEnabled, canPerformCloudRequest(allowFreeUsage: false) else {
             return .notAttempted(reason: "cloud_unavailable")
         }
         guard let userID = resolvedUserID else {
@@ -420,7 +441,9 @@ extension ConvexClient {
 
         func sendRepairRequest(_ attempt: CloudTextAttempt) async throws -> CloudTextResponse {
             do {
-                return try await runCloudTextAttempt(attempt)
+                return try await runCloudTextAttempt(attempt, expectedSessionID: sessionID)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 SentryManager.shared.cloudProcessingError(path: attempt.resolvedSentryLabel, error: error)
                 throw error
@@ -435,6 +458,9 @@ extension ConvexClient {
                     args: args,
                     timeoutMs: CloudTimeouts.qualityRepairMs
                 ))
+            } catch is CancellationError {
+                // The account changed: no fallback endpoint.
+                throw CancellationError()
             } catch {
                 let errorText = String(describing: error)
                 guard CloudErrorClassifier.canFallbackFromDedicatedQualityRepair(errorText) else {
@@ -491,6 +517,16 @@ extension ConvexClient {
                 rejectReason: nil,
                 clientDurationMs: clientDurationMs,
                 serverDurationMs: response.durationMs
+            )
+        } catch is CancellationError {
+            // The account changed mid-repair: nothing attempted for the new one.
+            return DictationQualityRepairResult(
+                text: nil,
+                attempted: false,
+                accepted: false,
+                rejectReason: "session_changed",
+                clientDurationMs: Self.millisecondsSince(startedAt),
+                serverDurationMs: nil
             )
         } catch {
             let clientDurationMs = Self.millisecondsSince(startedAt)

@@ -1,6 +1,6 @@
 # Ubiquitous Language
 
-> Scope: Resonant Community Edition for macOS.
+> Scope: Resonant macOS Swift app (`parakeet-swift`). Built from project memory + recent branch context, not direct conversation.
 
 ## Capture surfaces
 
@@ -33,12 +33,22 @@
 | **Completion** | An acknowledged finish of a prior **Commitment** | Done item |
 | **Drift** | A **Commitment** that has aged without a matching **Completion** | Stale todo, overdue |
 
+## Identity & access
+
+| Term | Definition | Aliases to avoid |
+|------|-----------|-----------------|
+| **User** | An authenticated person using the app | Account (ambiguous) |
+| **Subscription** | A paid entitlement that unlocks gated features | Plan, tier |
+| **Gate** | A code path that checks **Subscription** before allowing a feature | Guard, check |
+| **BYOK** | A mode where the **User** supplies their own API key in lieu of a **Subscription** | Self-host, custom key |
+
 ## Relationships
 
 - A **Meeting** has exactly one **Backend** at a time; the **Backend** loads one or more **Models**.
 - A **Hot mic** stream is owned by one capture surface (**Dictation** or **Meeting**); the **Watchdog** supervises it.
 - The **Sidebar** replaces both the **Scratchpad** and the meeting **Notch** in the current revamp.
 - A **Commitment** belongs to one source artifact (**Dictation**, **Meeting**, or **Journal**) and produces zero or one **Completion**; otherwise it ages into **Drift**.
+- Every paid feature passes through three **Gate**s; **BYOK** bypasses the **Subscription** check but not the other gates.
 
 ## Example dialogue
 
@@ -46,6 +56,8 @@
 > **Domain expert:** "Yes — the **Model** is shared across **Meeting** and **Dictation** so we don't reload weights. The **Backend** wraps the **Model** with the streaming protocol."
 > **Dev:** "And if the **Hot mic** dies mid-**Meeting**?"
 > **Domain expert:** "The **Watchdog** restarts capture and surfaces a fatal in the **Notch**. Notes already in the **Sidebar** persist."
+> **Dev:** "What about a **BYOK** user — do they still hit the **Gate**s?"
+> **Domain expert:** "They skip the **Subscription** **Gate** but not the identity or feature **Gate**s. All three must agree."
 
 ## Number formatting policy (ITN)
 
@@ -64,4 +76,9 @@ How spoken numbers become text. Rules live in `Sources/Resonant/TextProcessing/`
 - **"Model"** is overloaded: it can mean transcription weights (Parakeet/Qwen3) or a Swift data model. Reserve **Model** for weights; use plain Swift type names for data structures.
 - **"Backend"** vs **"Model"** were used interchangeably during the multi-backend rollout. **Backend** = engine integration; **Model** = the weights it serves. A single **Backend** may support multiple **Models**.
 - **"Notch"** historically meant any top-screen overlay; now it is dictation-only. The **Meeting** equivalent is the **Sidebar** + **Pill**.
+- **"Account"** was used for both an authenticated **User** and a billing **Subscription** — keep them distinct.
 - **"Note"** is ambiguous between **Memo** (standalone artifact) and meeting notes (content inside a **Meeting**). Prefer the specific term.
+
+---
+
+I've written `UBIQUITOUS_LANGUAGE.md`. From this point forward I will use these terms consistently. If I drift from this language or you notice a term that should be added, let me know.

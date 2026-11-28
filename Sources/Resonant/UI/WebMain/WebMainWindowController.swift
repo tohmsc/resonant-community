@@ -1,0 +1,198 @@
+import AppKit
+import WebKit
+
+/// The new main window: the React + Base UI interface from `WebUI/`, built to
+/// a single `WebUIBundle/index.html` and hosted in a WKWebView.
+///
+/// Opt-in while it reaches parity with the SwiftUI window:
+/// `defaults write <suite> webMainWindowEnabled -bool YES`, or launch with `--web-ui`.
+/// Set `RESONANT_WEBUI_DEV_URL=http://localhost:5178` to load the Vite dev server instead.
+enum WebMainWindow {
+    static let enabledDefaultsKey = "webMainWindowEnabled"
+
+    /// The `window.webkit.messageHandlers` name every web surface talks to.
+    static let scriptMessageHandlerName = "resonant"
+
+    static var isEnabled: Bool {
+        ProcessInfo.processInfo.arguments.contains("--web-ui")
+            || AppDefaults.suite.bool(forKey: enabledDefaultsKey)
+    }
+
+    static func bundledIndexURL() -> URL? {
+        AppResources.bundle(named: AppResources.appBundleName)?
+            .url(forResource: "index", withExtension: "html", subdirectory: "WebUIBundle")
+    }
+
+    static func devServerURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+        guard let raw = environment["RESONANT_WEBUI_DEV_URL"]?.trimmingCharacters(in: .whitespaces),
+              let url = URL(string: raw),
+              let host = url.host,
+              host == "localhost" || host == "127.0.0.1"
+        else { return nil }
+        return url
+    }
+
+    /// Only the bundled UI (or the exact dev-server origin) may load in our web
+    /// views and talk to the bridge. Anything else that ends up in a frame must
+    /// not inherit access to meetings, recording controls or sign-in.
+    static func isTrustedPage(_ url: URL?, bundledIndex: URL? = bundledIndexURL(), devServer: URL? = devServerURL()) -> Bool {
+        guard let url else { return false }
+        if url.isFileURL, let index = bundledIndex {
+            let root = index.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            return path == index.standardizedFileURL.resolvingSymlinksInPath().path
+                || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+        }
+        if let dev = devServer {
+            return url.scheme == dev.scheme && url.host == dev.host && (url.port ?? -1) == (dev.port ?? -1)
+        }
+        return false
+    }
+}
+
+@MainActor
+final class WebMainWindowController: NSObject, NSWindowDelegate {
+
+    static let windowFrameAutosaveName = "ResonantWebMainWindow"
+
+    private var window: NSWindow?
+    private var webView: WKWebView?
+    private var bridge: WebUIBridge?
+    private var messageProxy: WeakScriptMessageHandlerProxy?
+    /// For the nonisolated `deinit`: set and cleared on the main actor only.
+    nonisolated(unsafe) private var registeredContentController: WKUserContentController?
+
+    /// Opens the SwiftUI window on a tab the web UI does not have yet.
+    var openLegacyTab: ((SettingsTab) -> Void)?
+
+    deinit {
+        if let registeredContentController {
+            WebHostTeardown.removeScriptMessageHandler(named: WebMainWindow.scriptMessageHandlerName, from: registeredContentController)
+        }
+    }
+
+    func show(appState: AppState) {
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            // Restarts observers after a close; only refreshes if already open.
+            bridge?.setVisible(true)
+            return
+        }
+
+        let bridge = WebUIBridge(appState: appState, surface: .main)
+        bridge.openLegacyTab = { [weak self] tab in self?.openLegacyTab?(tab) }
+        let proxy = WeakScriptMessageHandlerProxy(target: bridge)
+
+        let config = WKWebViewConfiguration()
+        config.userContentController.addUserScript(Self.windowRadiusUserScript())
+        config.userContentController.addScriptMessageHandler(proxy, contentWorld: .page, name: WebMainWindow.scriptMessageHandlerName)
+        #if DEBUG
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        #endif
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.setValue(false, forKey: "drawsBackground") // no white flash in dark mode
+        webView.allowsBackForwardNavigationGestures = false
+        webView.allowsMagnification = false
+        webView.navigationDelegate = bridge
+        bridge.webView = webView
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), // mid-size and centred by default; the layout adapts down to minSize
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Resonant"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        // An empty unified toolbar gives the standard 52pt title bar: traffic
+        // lights centred 26pt from the top (x 19…79). The page's title strip is
+        // 52px tall so its controls share that centre line. Clicks still reach
+        // the web view there (checked with hitTest); dragging goes through
+        // window.drag.
+        win.toolbar = NSToolbar(identifier: "ResonantWebMain")
+        win.toolbarStyle = .unified
+        win.titlebarSeparatorStyle = .none
+        win.tabbingMode = .disallowed
+        win.minSize = CGSize(width: 720, height: 560)
+        win.backgroundColor = .windowBackgroundColor
+        win.center()
+        win.setFrameAutosaveName(Self.windowFrameAutosaveName)
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.contentView = webView
+
+        if let dev = WebMainWindow.devServerURL() {
+            webView.load(URLRequest(url: dev))
+        } else if let index = WebMainWindow.bundledIndexURL() {
+            webView.loadFileURL(index, allowingReadAccessTo: index.deletingLastPathComponent())
+        } else {
+            webView.loadHTMLString(
+                "<p style='font:13px -apple-system;padding:48px;color:#888'>The web UI bundle is missing. Run <code>npm run build</code> in WebUI/.</p>",
+                baseURL: nil
+            )
+        }
+
+        self.window = win
+        self.webView = webView
+        self.bridge = bridge
+        self.messageProxy = proxy
+        self.registeredContentController = config.userContentController
+
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        bridge.setVisible(true)
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    /// Releases the window, web view and bridge; the next `show` builds fresh ones.
+    func tearDown() {
+        if let registeredContentController {
+            registeredContentController.removeScriptMessageHandler(forName: WebMainWindow.scriptMessageHandlerName, contentWorld: .page)
+        }
+        registeredContentController = nil
+        bridge?.tearDown()
+        window?.delegate = nil
+        window?.close()
+        window?.contentView = nil
+        window = nil
+        webView = nil
+        bridge = nil
+        messageProxy = nil
+    }
+
+    // MARK: NSWindowDelegate
+
+    func windowWillClose(_ notification: Notification) {
+        bridge?.setVisible(false)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        bridge?.setVisible(false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        bridge?.setVisible(true)
+    }
+
+    // MARK: Window chrome
+
+    static var windowCornerRadiusPx: Int {
+        if #available(macOS 26.0, *) {
+            return 26
+        }
+        return 10
+    }
+
+    /// Injects `--win-radius` before the page paints so bottom-corner cards
+    /// match the native macOS window border concentrically.
+    static func windowRadiusUserScript() -> WKUserScript {
+        let source = "document.documentElement.style.setProperty('--win-radius', '\(windowCornerRadiusPx)px');"
+        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+}

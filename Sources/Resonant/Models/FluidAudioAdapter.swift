@@ -2,8 +2,89 @@ import Foundation
 import FluidAudio
 import os
 
-/// Wraps FluidAudio's Parakeet v3 model (CoreML / Apple Neural Engine).
+/// Wraps FluidAudio's Parakeet v3-family models (CoreML / Apple Neural Engine):
+/// Parakeet TDT v3, Parakeet Ultra, and Underdog Bark 3.0 Clean.
 final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
+
+    enum Variant: Sendable, Equatable {
+        case parakeetV3
+        case parakeetUltra
+        case bark3Clean
+
+        var modelVersion: AsrModelVersion {
+            switch self {
+            case .parakeetV3: return .v3
+            case .parakeetUltra: return .ultra
+            case .bark3Clean: return .bark3Clean
+            }
+        }
+
+        var id: String {
+            switch self {
+            case .parakeetV3: return "parakeet-tdt-0.6b-v3"
+            case .parakeetUltra: return "parakeet-ultra-0.6b"
+            case .bark3Clean: return "bark-3.0-clean"
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .parakeetV3: return "Parakeet v3"
+            case .parakeetUltra: return "Parakeet Ultra"
+            case .bark3Clean: return "Bark 3.0 Clean (Beta)"
+            }
+        }
+
+        var description: String {
+            switch self {
+            case .parakeetV3:
+                return "Best accuracy · Apple Neural Engine · ~500 MB"
+            case .parakeetUltra:
+                return "Higher-accuracy Parakeet · 25 languages · Apple Neural Engine · ~630 MB"
+            case .bark3Clean:
+                return "Fast clean English · drops fillers & false starts · Apple Neural Engine · ~440 MB"
+            }
+        }
+
+        var downloadSizeBytes: Int64 {
+            switch self {
+            case .parakeetV3: return 500_000_000
+            case .parakeetUltra: return 630_000_000
+            case .bark3Clean: return 440_000_000
+            }
+        }
+
+        var modelURL: URL? {
+            switch self {
+            case .parakeetV3:
+                return URL(string: "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml")
+            case .parakeetUltra:
+                return URL(string: "https://huggingface.co/FluidInference/parakeet-ultra-coreml")
+            case .bark3Clean:
+                return URL(string: "https://huggingface.co/FluidInference/bark-3.0-coreml")
+            }
+        }
+
+        var supportedLanguageCodes: Set<String> {
+            switch self {
+            case .parakeetV3, .parakeetUltra:
+                return [
+                    "en", "es", "fr", "de", "it", "pt", "ro",
+                    "pl", "cs", "sk", "sl", "hr", "bs",
+                    "ru", "uk", "be", "bg", "sr",
+                ]
+            case .bark3Clean:
+                return ["en"]
+            }
+        }
+
+        var supportsAutoLanguageDetection: Bool {
+            switch self {
+            case .parakeetV3, .parakeetUltra: return true
+            case .bark3Clean: return false
+            }
+        }
+    }
 
     private static let log = Logger.resonant("FluidAudioAdapter")
 
@@ -11,25 +92,29 @@ final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
     /// users can have their cache migrated in place instead of re-downloading ~470 MB.
     private static let legacyV3FolderName = "parakeet-tdt-0.6b-v3-coreml"
 
-    let id = "parakeet-tdt-0.6b-v3"
-    let displayName = "Parakeet v3"
-    let description = "Best accuracy · Apple Neural Engine · ~700 MB"
-    let downloadSizeBytes: Int64 = 735_000_000
-    let modelURL: URL? = URL(string: "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml")
-    let supportedLanguageCodes: Set<String> = [
-        "en", "es", "fr", "de", "it", "pt", "ro",
-        "pl", "cs", "sk", "sl", "hr", "bs",
-        "ru", "uk", "be", "bg", "sr",
-    ]
-    let supportsAutoLanguageDetection = true
+    let variant: Variant
+    var id: String { variant.id }
+    var displayName: String { variant.displayName }
+    var description: String { variant.description }
+    /// Measured cache footprint. Overstating it makes the disk-space check
+    /// refuse installs that would fit.
+    var downloadSizeBytes: Int64 { variant.downloadSizeBytes }
+    var modelURL: URL? { variant.modelURL }
+    var supportedLanguageCodes: Set<String> { variant.supportedLanguageCodes }
+    var supportsAutoLanguageDetection: Bool { variant.supportsAutoLanguageDetection }
     let supportsDiskBackedURLTranscription = true
 
     private var asrManager: AsrManager?
+    private var loadedModels: AsrModels?
+    private var sharedRegistrationGeneration: UInt64 = 0
     private var vocabularyBoostEngine: ParakeetVocabularyBoostEngine?
     private let lock = NSLock()
 
-    init() {
-        Self.migrateV3CacheFolderIfNeeded()
+    init(variant: Variant = .parakeetV3) {
+        self.variant = variant
+        if variant == .parakeetV3 {
+            Self.migrateV3CacheFolderIfNeeded()
+        }
     }
 
     /// Installs (or removes) the engine that rescores decodes toward the
@@ -47,14 +132,19 @@ final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
         _ result: ASRResult,
         samples: [Float],
         languageHint: Language?,
-        selectedLanguage: String?
+        selectedLanguage: String?,
+        acousticScores: ParakeetVocabularyBoostEngine.AcousticScores? = nil
     ) async -> (result: ASRResult, audit: VocabularyBoostAudit?) {
-        guard let engine = lock.withLock({ vocabularyBoostEngine }) else { return (result, nil) }
+        guard let engine = lock.withLock({ vocabularyBoostEngine }) else {
+            acousticScores?.cancel()
+            return (result, nil)
+        }
         return await engine.rescoredResult(
             result,
             audioSamples: samples,
             languageHint: languageHint,
-            selectedLanguage: selectedLanguage
+            selectedLanguage: selectedLanguage,
+            acousticScores: acousticScores
         )
     }
 
@@ -63,7 +153,7 @@ final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
     }
 
     var isDownloaded: Bool {
-        let dir = AsrModels.defaultCacheDirectory(for: .v3)
+        let dir = AsrModels.defaultCacheDirectory(for: variant.modelVersion)
         let fm = FileManager.default
         let requiredFiles = ModelNames.ASR.requiredModelsV3(precision: .int8)
             .union([ModelNames.ASR.vocabularyFile])
@@ -113,7 +203,7 @@ final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
     var requiresDownload: Bool { true }
 
     var onDiskCacheBytes: Int64 {
-        let dir = AsrModels.defaultCacheDirectory(for: .v3)
+        let dir = AsrModels.defaultCacheDirectory(for: variant.modelVersion)
         guard let enumerator = FileManager.default.enumerator(
             at: dir,
             includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey],
@@ -128,34 +218,73 @@ final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
         return total
     }
 
-    static func downloadFilesOnly(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
-        let parent = AsrModels.defaultCacheDirectory(for: .v3).deletingLastPathComponent()
-        try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
-            try await DownloadUtils.downloadRepo(.parakeetV3, to: parent, variant: ParakeetEncoderPrecision.int8.rawValue) { progress in
-                onProgress(ModelDownloadProgress(progress))
+    static func downloadFilesOnly(
+        variant: Variant = .parakeetV3,
+        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
+    ) async throws {
+        switch variant {
+        case .parakeetV3:
+            // FluidAudio's own downloader restarts a dropped file from byte zero
+            // and never verifies content. The manifest is the same file set it
+            // would fetch, so the cache it later loads from is identical.
+            let cacheDirectory = AsrModels.defaultCacheDirectory(for: .v3)
+            try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
+                onProgress(ModelDownloadProgress(fraction: 0, phase: .preparing))
+                try await ResumableModelDownloader(manifest: .parakeetV3)
+                    .download(to: cacheDirectory) { completedBytes, totalBytes in
+                        let fraction = totalBytes > 0 ? Double(completedBytes) / Double(totalBytes) : 0
+                        onProgress(ModelDownloadProgress(fraction: min(fraction, 1), phase: .downloading))
+                    }
+            }
+        case .parakeetUltra, .bark3Clean:
+            try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
+                _ = try await AsrModels.download(version: variant.modelVersion) { progress in
+                    onProgress(ModelDownloadProgress(progress))
+                }
             }
         }
     }
 
     func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
-        try await Self.downloadFilesOnly(onProgress: onProgress)
+        try await Self.downloadFilesOnly(variant: variant, onProgress: onProgress)
         onProgress(ModelDownloadProgress(fraction: 1.0, phase: .downloading))
     }
 
     func load() async throws {
         guard !isLoaded else { return }
         // FluidAudio's loadFromCache silently re-downloads any missing file —
-        // a full 700 MB fetch with zero progress inside the registry's 240 s
+        // a full 500 MB fetch with zero progress inside the registry's 240 s
         // load watchdog, which then times out, purges, and downloads again.
         // Fail fast instead so the registry's download path (progress UI,
         // stall watchdog, retries) owns the network work.
         guard isDownloaded else {
             throw TranscriberError.notDownloaded
         }
-        let models = try await AsrModels.loadFromCache(version: .v3)
+        let models = try await AsrModels.loadFromCache(version: variant.modelVersion)
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
-        lock.withLock { asrManager = manager }
+        let generation = lock.withLock { () -> UInt64 in
+            asrManager = manager
+            loadedModels = models
+            sharedRegistrationGeneration &+= 1
+            return sharedRegistrationGeneration
+        }
+        if variant == .parakeetV3 {
+            Task { await MeetingSharedModelStore.shared.registerDictationParakeetModels(models, generation: generation) }
+        } else if variant == .parakeetUltra {
+            Task { await MeetingSharedModelStore.shared.registerDictationParakeetUltraModels(models, generation: generation) }
+        }
+        warmUp(manager)
+    }
+
+    /// The first prediction after a load pays Core ML's ANE program setup.
+    /// Spend it on a second of silence now instead of on the user's first
+    /// dictation. Detached so the load watchdog and "ready" state don't wait.
+    private func warmUp(_ manager: AsrManager) {
+        Task.detached(priority: .utility) { [weak self] in
+            let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
+            _ = try? await self?.transcribe(manager, samples: silence, language: nil)
+        }
     }
 
     func transcribe(audioURL: URL, language: String? = nil) async throws -> String {
@@ -252,52 +381,56 @@ final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
 
         let languageHint = FluidAudioLanguageHint.map(language)
         let preparedInput = try TranscriberAudioSupport.preparedInput(audioSamples)
-        let result = try await FluidAudioRetryPolicy.retryOnce(
-            operation: {
-                try await self.transcribe(
-                    manager,
-                    samples: preparedInput.preparedSamples,
-                    language: languageHint
-                )
-            },
-            retry: {
-                try await self.transcribe(
-                    manager,
-                    samples: preparedInput.preparedSamples,
-                    language: languageHint
-                )
-            },
-            shouldRetryResult: { result in
-                result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-        )
-        let boosted = await applyVocabularyBoostIfAvailable(
-            result,
-            samples: preparedInput.preparedSamples,
+        return try await decodedAndBoostedTranscription(
+            manager,
+            preparedInput: preparedInput,
             languageHint: languageHint,
             selectedLanguage: language
         )
-        var transcription = resolvedTranscription(
-            from: boosted.result, preparedInput: preparedInput
-        )
-        transcription.boostAudit = boosted.audit
-        return transcription
+    }
+
+    /// A separate decoder state with the same loaded Core ML model objects.
+    /// Never loads/downloads weights or invokes vocabulary recovery for preview.
+    func makePreviewDecoder() -> DictationLivePreviewController.Decode? {
+        guard let models = lock.withLock({ loadedModels }) else { return nil }
+        let manager = AsrManager(config: .default, models: models)
+        return { samples in
+            try Task.checkCancellation()
+            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            let result = try await manager.transcribe(samples, decoderState: &state)
+            try Task.checkCancellation()
+            return (result.tokenTimings ?? []).map {
+                TranscriptTokenTiming(token: $0.token, startTime: $0.startTime, endTime: $0.endTime)
+            }
+        }
     }
 
     func unload() {
-        lock.withLock { asrManager = nil }
+        let generation = lock.withLock { () -> UInt64 in
+            asrManager = nil
+            loadedModels = nil
+            sharedRegistrationGeneration &+= 1
+            return sharedRegistrationGeneration
+        }
+        if variant == .parakeetV3 {
+            Task { await MeetingSharedModelStore.shared.registerDictationParakeetModels(nil, generation: generation) }
+        } else if variant == .parakeetUltra {
+            Task { await MeetingSharedModelStore.shared.registerDictationParakeetUltraModels(nil, generation: generation) }
+        }
     }
 
     func purgeDownloadedModel() {
         unload()
 
         let fm = FileManager.default
-        let current = AsrModels.defaultCacheDirectory(for: .v3)
-        let legacy = current.deletingLastPathComponent().appendingPathComponent(Self.legacyV3FolderName)
+        let current = AsrModels.defaultCacheDirectory(for: variant.modelVersion)
 
-        Self.log.info("Purging Parakeet v3 cache")
+        Self.log.info("Purging \(self.displayName, privacy: .public) cache")
         try? fm.removeItem(at: current)
-        try? fm.removeItem(at: legacy)
+        if variant == .parakeetV3 {
+            let legacy = current.deletingLastPathComponent().appendingPathComponent(Self.legacyV3FolderName)
+            try? fm.removeItem(at: legacy)
+        }
     }
 
     private func resolvedText(from result: ASRResult) -> String {
@@ -393,30 +526,57 @@ final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
         selectedLanguage: String?
     ) async throws -> DetailedTranscription {
         let preparedInput = try TranscriberAudioSupport.preparedInput(from: audioURL)
-        let result = try await FluidAudioRetryPolicy.retryOnce(
-            operation: {
-                try await self.transcribe(
-                    manager,
-                    samples: preparedInput.preparedSamples,
-                    language: languageHint
-                )
-            },
-            retry: {
-                try await self.transcribe(
-                    manager,
-                    samples: preparedInput.preparedSamples,
-                    language: languageHint
-                )
-            },
-            shouldRetryResult: { result in
-                result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
+        return try await decodedAndBoostedTranscription(
+            manager,
+            preparedInput: preparedInput,
+            languageHint: languageHint,
+            selectedLanguage: selectedLanguage
         )
+    }
+
+    /// Decodes prepared samples and applies vocabulary rescoring. The CTC
+    /// pass the rescoring needs starts with the decode so the two overlap.
+    private func decodedAndBoostedTranscription(
+        _ manager: AsrManager,
+        preparedInput: TranscriberAudioSupport.PreparedInput,
+        languageHint: Language?,
+        selectedLanguage: String?
+    ) async throws -> DetailedTranscription {
+        let acousticScores = lock.withLock { vocabularyBoostEngine }?.startAcousticScores(
+            audioSamples: preparedInput.preparedSamples,
+            selectedLanguage: selectedLanguage
+        )
+        let result: ASRResult
+        do {
+            result = try await FluidAudioRetryPolicy.retryOnce(
+                operation: {
+                    try await self.transcribe(
+                        manager,
+                        samples: preparedInput.preparedSamples,
+                        language: languageHint
+                    )
+                },
+                retry: {
+                    try await self.transcribe(
+                        manager,
+                        samples: preparedInput.preparedSamples,
+                        language: languageHint
+                    )
+                },
+                shouldRetryResult: { result in
+                    result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+            )
+        } catch {
+            acousticScores?.cancel()
+            throw error
+        }
         let boosted = await applyVocabularyBoostIfAvailable(
             result,
             samples: preparedInput.preparedSamples,
             languageHint: languageHint,
-            selectedLanguage: selectedLanguage
+            selectedLanguage: selectedLanguage,
+            acousticScores: acousticScores
         )
         var transcription = resolvedTranscription(
             from: boosted.result, preparedInput: preparedInput

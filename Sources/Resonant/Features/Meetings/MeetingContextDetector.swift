@@ -58,6 +58,20 @@ final class MeetingContextDetector {
                 ) != nil
         }
 
+        /// Whether two sightings are the same call, not just the same app:
+        /// a different calendar event or meeting link in the same browser
+        /// is a new call. Without either, the same app counts as the same call.
+        func isSameCall(as other: DetectedMeeting) -> Bool {
+            if let a = calendarHint?.id.trimmedNilIfEmpty, let b = other.calendarHint?.id.trimmedNilIfEmpty {
+                return a.caseInsensitiveCompare(b) == .orderedSame
+            }
+            if let a = MeetingContextDetector.normalizedPromptMeetingURL(browserURL ?? calendarHint?.conferencingURL),
+               let b = MeetingContextDetector.normalizedPromptMeetingURL(other.browserURL ?? other.calendarHint?.conferencingURL) {
+                return a == b
+            }
+            return true
+        }
+
         func matchesLifecycleIdentity(of other: DetectedMeeting) -> Bool {
             if app.bundleID.caseInsensitiveCompare(other.app.bundleID) == .orderedSame {
                 return true
@@ -124,6 +138,10 @@ final class MeetingContextDetector {
     private var pendingAudioDetectionTask: Task<Void, Never>?
     private var lifecycleTrackingState: LifecycleTrackingState?
     private var lifecyclePollingTask: Task<Void, Never>?
+    /// Bumped whenever tracking starts or stops, so an evaluation that was
+    /// suspended across that change can tell its result is out of date.
+    private var lifecycleGeneration = 0
+    private let runningApplications: RunningApplicationsProvider
     private var lastPromptSignature: String?
     private var lastPromptedAt: Date?
     private var dismissedPromptState: DismissedPromptState?
@@ -144,13 +162,18 @@ final class MeetingContextDetector {
     nonisolated static let calendarOnlyBundleID = "com.resonance.resonant.calendar"
     private static let calendarOnlyAppName = "Scheduled meeting"
 
+    typealias RunningApplicationsProvider =
+        () async -> MeetingCandidateApplications.RunningApplications<NSRunningApplication>
+
     init(
         contextExtractor: ContextExtractor,
         settingsManager: SettingsManager,
         audioSignalSource: (any MeetingAudioSignalSource)? = nil,
         cameraSignalSource: (any MeetingCameraSignalSource)? = nil,
-        calendarHintSource: any MeetingCalendarHintSource
+        calendarHintSource: any MeetingCalendarHintSource,
+        runningApplications: @escaping RunningApplicationsProvider = { await MeetingCandidateApplications.running() }
     ) {
+        self.runningApplications = runningApplications
         self.contextExtractor = contextExtractor
         self.settingsManager = settingsManager
         self.injectedAudioSignalSource = audioSignalSource
@@ -298,6 +321,7 @@ final class MeetingContextDetector {
     }
 
     func beginLifecycleTracking(for meeting: DetectedMeeting) {
+        lifecycleGeneration &+= 1
         lifecycleTrackingState = LifecycleTrackingState(meeting: meeting)
         ensureLifecyclePolling()
     }
@@ -305,6 +329,7 @@ final class MeetingContextDetector {
     func stopLifecycleTracking() {
         lifecyclePollingTask?.cancel()
         lifecyclePollingTask = nil
+        lifecycleGeneration &+= 1
         lifecycleTrackingState = nil
     }
 
@@ -312,8 +337,8 @@ final class MeetingContextDetector {
         await evaluateTrackedMeeting()
     }
 
-    func requestCalendarAuthorizationIfNeeded() async -> Bool {
-        await calendarHintSource.requestAuthorizationIfNeeded()
+    func requestCalendarAuthorizationIfNeeded(userInitiated: Bool = false) async -> Bool {
+        await calendarHintSource.requestAuthorizationIfNeeded(userInitiated: userInitiated)
     }
 
     func recordPromptDismissal(for meeting: DetectedMeeting, now: Date = Date()) {
@@ -366,7 +391,8 @@ final class MeetingContextDetector {
             captureRichContext: true,
             allowBrowserAutomationFallback: false
         )
-        log.info("extracted browserURL=\(context.browserURL, privacy: .public)")
+        let browserHost = Self.sanitizedLogHost(for: context.browserURL)
+        log.info("extracted browserHost=\(browserHost, privacy: .public)")
         if let detectedMeeting = Self.detectMeeting(from: context) {
             log.info("detectMeeting=yes bundle=\(detectedMeeting.app.bundleID, privacy: .public) eligible=\(detectedMeeting.autoStartEligible)")
             let matchedHint = Self.bestCalendarHint(for: detectedMeeting, hints: await activeCalendarHints())
@@ -500,7 +526,7 @@ final class MeetingContextDetector {
         var bestMatch: DetectedMeeting?
         var bestScore = Int.min
 
-        for app in orderedMeetingCandidateApplications(preferredBundleID: preferredBundleID) {
+        for app in await orderedMeetingCandidateApplications(preferredBundleID: preferredBundleID) {
             let context = await contextExtractor.extract(
                 from: app,
                 captureRichContext: true,
@@ -556,7 +582,8 @@ final class MeetingContextDetector {
             context.browserURL = tabContext.browserURL ?? ""
 
             if let detectedMeeting = Self.detectMeeting(from: context) {
-                log.info("detectMeeting=browser_tab bundle=\(bundleID, privacy: .public) url=\(context.browserURL, privacy: .public)")
+                let browserHost = Self.sanitizedLogHost(for: context.browserURL)
+                log.info("detectMeeting=browser_tab bundle=\(bundleID, privacy: .public) host=\(browserHost, privacy: .public)")
                 return detectedMeeting
             }
         }
@@ -567,26 +594,24 @@ final class MeetingContextDetector {
         return nil
     }
 
-    private func orderedMeetingCandidateApplications(preferredBundleID: String? = nil) -> [NSRunningApplication] {
-        let preferred = preferredBundleID?.lowercased()
-        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
+    private static func sanitizedLogHost(for rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "none" }
+        if let host = URL(string: trimmed)?.host, !host.isEmpty {
+            return host
+        }
+        return "redacted"
+    }
 
-        return NSWorkspace.shared.runningApplications
-            .filter { app in
-                guard app.bundleIdentifier != Bundle.main.bundleIdentifier else { return false }
-                return Self.canHostMeeting(bundleID: app.bundleIdentifier)
-            }
-            .sorted { lhs, rhs in
-                let lhsPreferred = lhs.bundleIdentifier?.lowercased() == preferred
-                let rhsPreferred = rhs.bundleIdentifier?.lowercased() == preferred
-                if lhsPreferred != rhsPreferred { return lhsPreferred }
-
-                let lhsFrontmost = lhs.bundleIdentifier?.lowercased() == frontmost
-                let rhsFrontmost = rhs.bundleIdentifier?.lowercased() == frontmost
-                if lhsFrontmost != rhsFrontmost { return lhsFrontmost }
-
-                return (lhs.localizedName ?? "").localizedCaseInsensitiveCompare(rhs.localizedName ?? "") == .orderedAscending
-            }
+    /// Launch Services is read off the main thread (APPLE-IOS-90); see
+    /// `MeetingCandidateApplications`.
+    private func orderedMeetingCandidateApplications(preferredBundleID: String? = nil) async -> [NSRunningApplication] {
+        MeetingCandidateApplications.ordered(
+            await runningApplications(),
+            ownBundleID: Bundle.main.bundleIdentifier,
+            preferredBundleID: preferredBundleID,
+            canHostMeeting: Self.canHostMeeting(bundleID:)
+        )
     }
 
     private func deliverPromptIfNeeded(for detectedMeeting: DetectedMeeting) async {
@@ -622,8 +647,15 @@ final class MeetingContextDetector {
 
     private func evaluateTrackedMeeting() async {
         guard var tracking = lifecycleTrackingState else { return }
+        // The application lookups below suspend while Launch Services is
+        // read in the background. Tracking can stop, or restart for another
+        // recording, in that time; a result for the old tracking must not
+        // end the new one.
+        let generation = lifecycleGeneration
         if tracking.meeting.isCalendarOnly {
-            if let promotedMeeting = await promotedCalendarOnlyLifecycleMeeting(from: tracking.meeting) {
+            let promotedMeeting = await promotedCalendarOnlyLifecycleMeeting(from: tracking.meeting)
+            guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+            if let promotedMeeting {
                 lifecycleTrackingState = LifecycleTrackingState(meeting: promotedMeeting)
                 setCurrentMeeting(promotedMeeting)
                 await onLifecycleMeetingUpdated?(promotedMeeting)
@@ -636,7 +668,12 @@ final class MeetingContextDetector {
             return
         }
 
-        guard let runningApp = runningApplication(bundleID: tracking.meeting.app.bundleID) else {
+        let running = await runningApplications()
+        guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+        guard let runningApp = MeetingCandidateApplications.first(
+            in: running,
+            bundleID: tracking.meeting.app.bundleID
+        ) else {
             await requestTrackedMeetingEnd(tracking.meeting, signal: .strongEndSignal)
             return
         }
@@ -646,8 +683,11 @@ final class MeetingContextDetector {
             captureRichContext: true,
             allowBrowserAutomationFallback: false
         )
+        guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+        // From the off-main snapshot: reading `frontmostApplication` here
+        // would block the main thread on Launch Services every poll.
         let isFrontmostTrackedApp =
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
+            running.frontmostBundleID?.lowercased()
             == tracking.meeting.app.bundleID.lowercased()
 
         switch Self.lifecycleSignal(
@@ -714,8 +754,12 @@ final class MeetingContextDetector {
             isCameraActive: isCameraActive
         )
         if let shouldEndTrackedMeeting {
+            // Tracking can stop, or restart for another recording, while
+            // the end is being confirmed; an answer about the old meeting
+            // must not stop the new recording.
+            let generation = lifecycleGeneration
             let shouldEnd = await shouldEndTrackedMeeting(candidate)
-            guard shouldEnd else { return }
+            guard shouldEnd, generation == lifecycleGeneration else { return }
         }
 
         await handleTrackedMeetingEnded(meeting, signal: signal)
@@ -751,13 +795,6 @@ final class MeetingContextDetector {
             return false
         }
         return true
-    }
-
-    private func runningApplication(bundleID: String) -> NSRunningApplication? {
-        let normalizedBundleID = bundleID.lowercased()
-        return NSWorkspace.shared.runningApplications.first { app in
-            app.bundleIdentifier?.lowercased() == normalizedBundleID
-        }
     }
 
     static func shouldPrompt(

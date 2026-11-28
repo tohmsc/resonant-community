@@ -157,6 +157,16 @@ struct PostProcessingTrace: Sendable, Equatable {
     let finalLengthBucket: String
     let changed: Bool
     let stageChanges: [StageChange]
+    /// Stages whose output fused or split words and was corrected by
+    /// `WordBoundaryGuard`, in pipeline order. Names only, never text.
+    var wordBoundaryGuardStages: [String] = []
+    /// Fused spans undone across all stages.
+    var wordBoundaryRestoredSpanCount: Int = 0
+    /// Of those, spans whose letters had changed (a spoken address or
+    /// number absorbing too many words), reverted to the stage's input.
+    var wordBoundaryRevertedSpanCount: Int = 0
+    /// Words a stage split into pieces, put back.
+    var wordBoundaryShreddedSpanCount: Int = 0
 
     var changedStageCount: Int {
         stageChanges.filter(\.changed).count
@@ -207,8 +217,8 @@ final class PostProcessor {
         self.dictionaryStore = dictionaryStore
     }
 
-    func process(_ raw: String, contextPacket: ContextPacket? = nil) async -> String {
-        await processDetailed(raw, contextPacket: contextPacket).text
+    func process(_ raw: String, contextPacket: ContextPacket? = nil, language: String? = nil) async -> String {
+        await processDetailed(raw, contextPacket: contextPacket, language: language).text
     }
 
     func processDetailed(
@@ -317,10 +327,13 @@ enum PostProcessingPipeline {
             )
         }
         var text = raw
-        var stageChanges: [PostProcessingTrace.StageChange] = []
+        // Terms the user taught and names on screen count as words when the
+        // guard judges a join or a split, as they do for collapsed-run repair.
+        let knownTerms = corrections.map(\.written) + (contextPacket?.entities.map(\.value) ?? [])
+        var log = StageLog(policy: .stage(language: language, knownTerms: knownTerms))
 
         // 0. Strip leaked special tokens before any other processing
-        applyStage("special_tokens", to: &text, stageChanges: &stageChanges) { input in
+        applyStage("special_tokens", to: &text, log: &log) { input in
             Self.specialTokenPattern.stringByReplacingMatches(
                 in: input,
                 range: NSRange(input.startIndex..., in: input),
@@ -332,33 +345,40 @@ enum PostProcessingPipeline {
         // become list commas while token timings still align with the raw
         // text, so ITN can't fuse separate items into times or years.
         if configuration.itnEnabled, !tokenTimings.isEmpty {
-            applyStage("number_list_delimiting", to: &text, stageChanges: &stageChanges) {
+            applyStage("number_list_delimiting", to: &text, log: &log) {
                 NumberListSegmenter.delimit($0, timings: tokenTimings)
             }
         } else {
-            recordUnchangedStage("number_list_delimiting", text: text, stageChanges: &stageChanges)
+            recordUnchangedStage("number_list_delimiting", text: text, log: &log)
         }
 
         // 0.2. Pause-driven sentence/paragraph segmentation from token
         // timings — runs on the rawest text where tokens still align, and
         // bails entirely on any alignment mismatch.
         if configuration.autoPunctuationEnabled, !tokenTimings.isEmpty {
-            applyStage("pause_segmentation", to: &text, stageChanges: &stageChanges) {
+            applyStage("pause_segmentation", to: &text, log: &log) {
                 PauseSegmenter.segment($0, timings: tokenTimings)
             }
         } else {
-            recordUnchangedStage("pause_segmentation", text: text, stageChanges: &stageChanges)
+            recordUnchangedStage("pause_segmentation", text: text, log: &log)
         }
 
         // 0.5. Repair lost SentencePiece boundaries before downstream cleanup.
-        applyStage("collapsed_run_repair", to: &text, stageChanges: &stageChanges) {
-            CollapsedRunRepair.repair($0)
+        // The user's terms and names on screen count as words, and timings
+        // (when they align) say where the decoder's pieces end.
+        applyStage("collapsed_run_repair", to: &text, log: &log) {
+            CollapsedRunRepair.repair(
+                $0,
+                language: language,
+                knownTerms: knownTerms,
+                timings: tokenTimings
+            )
         }
 
         // 0.6. Repair suspicious intra-word spacing like
         // `t rans format i on` -> `transformation`. Token timings gate
         // two-fragment joins: a real pause between the halves blocks the join.
-        applyStage("fragmented_word_repair", to: &text, stageChanges: &stageChanges) {
+        applyStage("fragmented_word_repair", to: &text, log: &log) {
             FragmentedWordRepair.repair(
                 $0,
                 timings: tokenTimings,
@@ -367,8 +387,19 @@ enum PostProcessingPipeline {
             )
         }
 
+        // 0.7. Decode-window seams in long dictations: "from From",
+        // "clients Usually has", "font Remove the". Gated with
+        // auto-punctuation because it can add a period.
+        if configuration.autoPunctuationEnabled {
+            applyStage("seam_case_repair", to: &text, log: &log) {
+                SeamCaseRepair.repair($0, language: language)
+            }
+        } else {
+            recordUnchangedStage("seam_case_repair", text: text, log: &log)
+        }
+
         // 1. Fillers / false starts (settings-gated)
-        applyStage("filler_removal", to: &text, stageChanges: &stageChanges) { input in
+        applyStage("filler_removal", to: &text, log: &log) { input in
             fillerRemover.process(
                 input,
                 removeFillersEnabled: configuration.removeFillersEnabled,
@@ -378,7 +409,7 @@ enum PostProcessingPipeline {
 
         // 2. ITN
         if configuration.itnEnabled {
-            applyStage("itn", to: &text, stageChanges: &stageChanges) { input in
+            applyStage("itn", to: &text, log: &log) { input in
                 itnProcessor.process(
                     input,
                     autoPunctuationEnabled: configuration.autoPunctuationEnabled,
@@ -386,39 +417,42 @@ enum PostProcessingPipeline {
                 )
             }
         } else {
-            recordUnchangedStage("itn", text: text, stageChanges: &stageChanges)
+            recordUnchangedStage("itn", text: text, log: &log)
         }
 
         // 2.5. Spoken structural commands ("new line", "new paragraph",
         // "bullet point") become literal layout. Gated with auto-punctuation:
         // a user who wants "period" kept literal wants "new line" literal too.
         if configuration.autoPunctuationEnabled {
-            applyStage("spoken_commands", to: &text, stageChanges: &stageChanges) {
+            applyStage("spoken_commands", to: &text, log: &log) {
                 SpokenCommandProcessor.process($0)
             }
         } else {
-            recordUnchangedStage("spoken_commands", text: text, stageChanges: &stageChanges)
+            recordUnchangedStage("spoken_commands", text: text, log: &log)
         }
 
         // 3. Dictionary corrections
-        applyStage("dictionary_correction", to: &text, stageChanges: &stageChanges) {
+        // The user's own entries may join real words ("super center" ->
+        // "Supercenter"), within the guard's bounds.
+        applyStage("dictionary_correction", to: &text, log: &log, allowsWordJoins: true) {
             DictionaryCorrectionApplier.apply(corrections, to: $0)
         }
 
         // 3.5. Learned casing — the case-only corrections the user keeps
         // making that the word-level dictionary diff discards.
-        applyStage("learned_casing", to: &text, stageChanges: &stageChanges) {
+        applyStage("learned_casing", to: &text, log: &log) {
             LearnedCasingApplier.apply(configuration.learnedWordCasings, to: $0)
         }
 
         // 4. Contextual entity repair: exact visible names, handles, files,
         // tickets, and identifiers only when the transcript plausibly said them.
         var contextEntityRepairProvenance = ContextualEntityRepairProvenance.none
-        applyStage("contextual_entity_repair", to: &text, stageChanges: &stageChanges) {
+        applyStage("contextual_entity_repair", to: &text, log: &log, allowsWordJoins: true) {
             let repair = ContextualEntityRepair.repair(
                 $0,
                 using: contextPacket,
-                suppressedDomainHosts: configuration.suppressedDomainExpansionHosts
+                suppressedDomainHosts: configuration.suppressedDomainExpansionHosts,
+                dictionaryWrittenForms: corrections.map(\.written)
             )
             contextEntityRepairProvenance = repair.personalization
             return repair.text
@@ -428,7 +462,7 @@ enum PostProcessingPipeline {
         // derive text-free opportunity/application provenance after all later
         // local stages have run.
         let inputBeforeFinalFormatting = text
-        applyStage("final_formatting", to: &text, stageChanges: &stageChanges) { input in
+        applyStage("final_formatting", to: &text, log: &log) { input in
             let chatShortMessage = configuration.chatShortMessageDefaults
                 && Self.isShortChatMessage(input)
             let capitalizeLeadingLetters = switch configuration.learnedStylePolicy.openingCase {
@@ -462,7 +496,8 @@ enum PostProcessingPipeline {
                 bulletPointsEnabled: configuration.bulletPointsEnabled
                     && configuration.learnedStylePolicy.listMarkers != .omit,
                 ensureTrailingPunctuation: ensureTrailingPunctuation,
-                capitalizeLeadingLetters: capitalizeLeadingLetters
+                capitalizeLeadingLetters: capitalizeLeadingLetters,
+                language: language
             )
         }
 
@@ -472,7 +507,7 @@ enum PostProcessingPipeline {
         // final sentence unterminated, but neither may suppress a semantic
         // question mark.
         if configuration.autoPunctuationEnabled {
-            applyStage("question_inference", to: &text, stageChanges: &stageChanges) {
+            applyStage("question_inference", to: &text, log: &log) {
                 QuestionInference.apply(
                     to: $0,
                     appendWhenUnterminated: configuration.chatShortMessageDefaults
@@ -480,16 +515,16 @@ enum PostProcessingPipeline {
                 )
             }
         } else {
-            recordUnchangedStage("question_inference", text: text, stageChanges: &stageChanges)
+            recordUnchangedStage("question_inference", text: text, log: &log)
         }
 
         // 7. Single-line targets can't render line breaks — flatten to "; ".
         if configuration.flattenLineBreaks {
-            applyStage("line_break_flattening", to: &text, stageChanges: &stageChanges) {
+            applyStage("line_break_flattening", to: &text, log: &log) {
                 TextFormatter.flattenedLineBreaks($0)
             }
         } else {
-            recordUnchangedStage("line_break_flattening", text: text, stageChanges: &stageChanges)
+            recordUnchangedStage("line_break_flattening", text: text, log: &log)
         }
 
         let styleApplicationProvenance = StyleDeliveryProvenanceResolver
@@ -509,22 +544,53 @@ enum PostProcessingPipeline {
                 rawLengthBucket: PostProcessingTrace.lengthBucket(raw.count),
                 finalLengthBucket: PostProcessingTrace.lengthBucket(text.count),
                 changed: text != raw,
-                stageChanges: stageChanges
+                stageChanges: log.stageChanges,
+                wordBoundaryGuardStages: log.wordBoundaryGuardStages,
+                wordBoundaryRestoredSpanCount: log.wordBoundaryRestoredSpanCount,
+                wordBoundaryRevertedSpanCount: log.wordBoundaryRevertedSpanCount,
+                wordBoundaryShreddedSpanCount: log.wordBoundaryShreddedSpanCount
             ),
             contextEntityRepairProvenance: contextEntityRepairProvenance,
             styleApplicationProvenance: styleApplicationProvenance
         )
     }
 
+    /// What the stages did, gathered as they run.
+    private struct StageLog {
+        let policy: WordBoundaryGuard.Policy
+        var stageChanges: [PostProcessingTrace.StageChange] = []
+        var wordBoundaryGuardStages: [String] = []
+        var wordBoundaryRestoredSpanCount = 0
+        var wordBoundaryRevertedSpanCount = 0
+        var wordBoundaryShreddedSpanCount = 0
+    }
+
     private static func applyStage(
         _ stage: String,
         to text: inout String,
-        stageChanges: inout [PostProcessingTrace.StageChange],
+        log: inout StageLog,
+        allowsWordJoins: Bool = false,
         transform: (String) -> String
     ) {
         let before = text
-        let after = transform(before)
-        stageChanges.append(PostProcessingTrace.StageChange(
+        var after = transform(before)
+        // No stage may fuse a run of words into one token or split one word
+        // into pieces. Checking every stage's own input and output (rather
+        // than raw against final) means the restored words are exactly what
+        // the stage was given, and later stages work on spaced text.
+        let guarded = WordBoundaryGuard.restore(
+            before: before,
+            after: after,
+            policy: allowsWordJoins ? log.policy.allowingWordJoins() : log.policy
+        )
+        if guarded.changedText {
+            after = guarded.text
+            log.wordBoundaryGuardStages.append(stage)
+            log.wordBoundaryRestoredSpanCount += guarded.restoredSpanCount
+            log.wordBoundaryRevertedSpanCount += guarded.revertedSpanCount
+            log.wordBoundaryShreddedSpanCount += guarded.shreddedSpanCount
+        }
+        log.stageChanges.append(PostProcessingTrace.StageChange(
             stage: stage,
             changed: after != before,
             beforeLengthBucket: PostProcessingTrace.lengthBucket(before.count),
@@ -561,10 +627,10 @@ enum PostProcessingPipeline {
     private static func recordUnchangedStage(
         _ stage: String,
         text: String,
-        stageChanges: inout [PostProcessingTrace.StageChange]
+        log: inout StageLog
     ) {
         let bucket = PostProcessingTrace.lengthBucket(text.count)
-        stageChanges.append(PostProcessingTrace.StageChange(
+        log.stageChanges.append(PostProcessingTrace.StageChange(
             stage: stage,
             changed: false,
             beforeLengthBucket: bucket,

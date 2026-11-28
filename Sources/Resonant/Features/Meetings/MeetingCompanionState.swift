@@ -74,10 +74,18 @@ final class MeetingCompanionState {
 
     var phase: Phase = .hidden
     var isExpanded = false
+    /// When non-nil, the user explicitly collapsed or expanded the companion
+    /// panel, so automatic full-screen transitions keep their chosen state.
+    var userOverrideExpanded: Bool?
+    /// Tracks whether the panel was automatically collapsed because a
+    /// full-screen app moved on top, so it can restore when leaving full screen.
+    var autoCollapsedForFullScreen = false
     var origin: MeetingStartOrigin = .app
     var title: String?
     var subtitle: String?
     var detectedAppName: String?
+    var detectedURL: String?
+    var detectedEventID: String?
     var startedAt: Date?
     var statusDetail: String?
     var audioHealthMessage: String?
@@ -91,10 +99,15 @@ final class MeetingCompanionState {
     func showDetected(_ meeting: MeetingContextDetector.DetectedMeeting) {
         phase = .detecting
         isExpanded = false
+        userOverrideExpanded = nil
+        autoCollapsedForFullScreen = false
         origin = .automatic
         title = meeting.calendarHint?.title ?? meeting.app.name
         subtitle = detectionEvidence(for: meeting)
         detectedAppName = meeting.app.name
+        detectedURL = meeting.browserURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? meeting.calendarHint?.conferencingURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        detectedEventID = meeting.calendarHint.map { "\($0.id)#\(Int($0.startDate.timeIntervalSince1970))" }
         startedAt = nil
         statusDetail = "Possible meeting detected"
         audioHealthMessage = nil
@@ -109,11 +122,15 @@ final class MeetingCompanionState {
         subtitle: String?
     ) {
         phase = .starting
+        userOverrideExpanded = nil
+        autoCollapsedForFullScreen = false
         isExpanded = true
         self.origin = origin
         self.title = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.subtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.detectedAppName = detectedAppName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        detectedURL = nil
+        detectedEventID = nil
         startedAt = Date()
         statusDetail = "Preparing local transcription"
         audioHealthMessage = nil
@@ -123,13 +140,21 @@ final class MeetingCompanionState {
 
     func markRecording(session: MeetingSessionInfo) {
         phase = .recording
-        isExpanded = true
+        if let userOverrideExpanded {
+            isExpanded = userOverrideExpanded
+        } else if autoCollapsedForFullScreen {
+            isExpanded = false
+        } else {
+            isExpanded = true
+        }
         title = session.suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? session.captureContext?.effectiveTitle
             ?? session.detectedApp.map { "Meeting - \($0.name)" }
             ?? title
         subtitle = origin.displayLabel
         detectedAppName = session.detectedApp?.name ?? detectedAppName
+        detectedURL = nil
+        detectedEventID = nil
         startedAt = session.startedAt
         statusDetail = "Recording locally"
         errorMessage = nil
@@ -137,10 +162,18 @@ final class MeetingCompanionState {
 
     func markProcessing(title: String?) {
         phase = .processing
-        isExpanded = true
+        if let userOverrideExpanded {
+            isExpanded = userOverrideExpanded
+        } else if autoCollapsedForFullScreen {
+            isExpanded = false
+        } else {
+            isExpanded = true
+        }
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
             self.title = title
         }
+        detectedURL = nil
+        detectedEventID = nil
         statusDetail = "Wrapping up meeting"
         audioHealthMessage = nil
         errorMessage = nil
@@ -149,6 +182,10 @@ final class MeetingCompanionState {
     func markSaved(wordCount: Int) {
         phase = .saved
         isExpanded = false
+        userOverrideExpanded = nil
+        autoCollapsedForFullScreen = false
+        detectedURL = nil
+        detectedEventID = nil
         statusDetail = "Meeting saved"
         lastSavedWordCount = wordCount
         audioHealthMessage = nil
@@ -157,7 +194,15 @@ final class MeetingCompanionState {
 
     func markError(_ message: String) {
         phase = .error
-        isExpanded = true
+        if let userOverrideExpanded {
+            isExpanded = userOverrideExpanded
+        } else if autoCollapsedForFullScreen {
+            isExpanded = false
+        } else {
+            isExpanded = true
+        }
+        detectedURL = nil
+        detectedEventID = nil
         statusDetail = "Meeting could not start"
         errorMessage = message.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? "Something went wrong."
@@ -168,9 +213,43 @@ final class MeetingCompanionState {
         audioHealthMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
+    func applyUserExpandedChoice(_ expanded: Bool) {
+        userOverrideExpanded = expanded
+        autoCollapsedForFullScreen = false
+        isExpanded = expanded
+    }
+
+    /// Automatically collapses the side panel to the edge pill when a full-screen
+    /// app is on top, and restores it when returning to a non-full-screen space,
+    /// unless the user explicitly clicked to collapse or expand it.
+    /// Returns `true` when `isExpanded` changed.
+    @discardableResult
+    func applyFullScreenState(_ isFullScreenAppOnTop: Bool) -> Bool {
+        guard userOverrideExpanded == nil else { return false }
+        guard phase == .starting || phase == .recording || phase == .processing || phase == .error else {
+            return false
+        }
+
+        if isFullScreenAppOnTop {
+            guard isExpanded else { return false }
+            autoCollapsedForFullScreen = true
+            isExpanded = false
+            return true
+        } else {
+            guard autoCollapsedForFullScreen, !isExpanded else { return false }
+            autoCollapsedForFullScreen = false
+            isExpanded = true
+            return true
+        }
+    }
+
     func hide() {
         phase = .hidden
         isExpanded = false
+        userOverrideExpanded = nil
+        autoCollapsedForFullScreen = false
+        detectedURL = nil
+        detectedEventID = nil
         statusDetail = nil
         audioHealthMessage = nil
         errorMessage = nil

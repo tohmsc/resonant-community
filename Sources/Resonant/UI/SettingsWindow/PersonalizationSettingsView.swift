@@ -1081,6 +1081,8 @@ private struct PersonalizationCloudStyleAvailabilityPill: View {
             SettingsMetaPill(title: "cloud off", systemImage: "cloud.slash", tint: .orange)
         case .signedOut:
             SettingsMetaPill(title: "cloud signed out", systemImage: "person.crop.circle.badge.xmark", tint: .orange)
+        case .entitlementRequired:
+            SettingsMetaPill(title: "cloud plan required", systemImage: "lock", tint: .orange)
         }
     }
 }

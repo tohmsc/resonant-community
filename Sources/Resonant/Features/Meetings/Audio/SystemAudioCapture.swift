@@ -31,8 +31,10 @@ final class SystemAudioCapture: @unchecked Sendable {
     private let _sysContinuation = OSAllocatedUnfairLock<AsyncStream<AVAudioPCMBuffer>.Continuation?>(
         uncheckedState: nil
     )
+    private let _pauseGate = OSAllocatedUnfairLock<MeetingAudioPauseGate?>(uncheckedState: nil)
     private let _audioLevel = OSAllocatedUnfairLock<Float>(uncheckedState: 0)
     private let _sampleCount = OSAllocatedUnfairLock<Int>(uncheckedState: 0)
+    private let dropCounter = MeetingAudioDropCounter(channelLabel: "system")
     private let callbackQueue = DispatchQueue(
         label: "com.resonance.resonant.system-audio",
         qos: .userInteractive
@@ -49,6 +51,14 @@ final class SystemAudioCapture: @unchecked Sendable {
         let isDeviceScoped: Bool
     }
 
+    struct EventCaptureStreams {
+        let systemAudio: AsyncStream<MeetingAudioStreamEvent>
+        let pauseGate: MeetingAudioPauseGate
+        let resolvedDeviceTransport: MeetingAudioTransport
+        let isDeviceScoped: Bool
+        let boundDeviceUID: String?
+    }
+
     /// What to capture. Device scope taps a physical output device and is vulnerable
     /// to Bluetooth / device-switch failures. Process scopes tap meeting apps' output
     /// mixdown pre-routing, independent of the user's active output device.
@@ -61,14 +71,53 @@ final class SystemAudioCapture: @unchecked Sendable {
     func bufferStream(scope: CaptureScope = .device(nil)) async throws -> CaptureStreams {
         await stop()
 
-        let sysStream = AsyncStream<AVAudioPCMBuffer> { continuation in
+        let sysStream = AsyncStream<AVAudioPCMBuffer>(
+            bufferingPolicy: MeetingAudioStreamBackpressure.bufferingPolicy
+        ) { continuation in
             self._sysContinuation.withLock { $0 = continuation }
         }
+
+        let info = try startCapturePipeline(scope: scope)
+        return CaptureStreams(
+            systemAudio: sysStream,
+            resolvedDeviceTransport: info.resolvedDeviceTransport,
+            isDeviceScoped: info.isDeviceScoped
+        )
+    }
+
+    func bufferEventStream(
+        scope: CaptureScope = .device(nil),
+        pauseGate: MeetingAudioPauseGate,
+        eventStream: AsyncStream<MeetingAudioStreamEvent>
+    ) async throws -> EventCaptureStreams {
+        await stop()
+
+        self._pauseGate.withLock { $0 = pauseGate }
+
+        let info = try startCapturePipeline(scope: scope)
+        return EventCaptureStreams(
+            systemAudio: eventStream,
+            pauseGate: pauseGate,
+            resolvedDeviceTransport: info.resolvedDeviceTransport,
+            isDeviceScoped: info.isDeviceScoped,
+            boundDeviceUID: info.boundDeviceUID
+        )
+    }
+
+    static func currentDefaultOutputDeviceUID() -> String? {
+        guard let deviceID = try? defaultOutputDeviceID() else { return nil }
+        return try? deviceUID(for: deviceID)
+    }
+
+    private func startCapturePipeline(
+        scope: CaptureScope
+    ) throws -> (resolvedDeviceTransport: MeetingAudioTransport, isDeviceScoped: Bool, boundDeviceUID: String?) {
 
         let tapUUID = UUID()
         let clockDeviceID: AudioDeviceID
         let clockSubDeviceUID: String
         let isDeviceScoped: Bool
+        let boundDeviceUID: String?
         let tapDescription: CATapDescription
 
         switch scope {
@@ -78,6 +127,7 @@ final class SystemAudioCapture: @unchecked Sendable {
             clockDeviceID = deviceID
             clockSubDeviceUID = uid
             isDeviceScoped = true
+            boundDeviceUID = uid
 
             let desc = CATapDescription()
             desc.name = "Resonant System Audio"
@@ -94,7 +144,7 @@ final class SystemAudioCapture: @unchecked Sendable {
 
         case .processObjectIDs(let objectIDs):
             guard !objectIDs.isEmpty else {
-                _sysContinuation.withLock { $0?.finish(); $0 = nil }
+                finishStream()
                 throw CaptureError.emptyProcessScope
             }
             // Pin the aggregate clock to built-in output so the IO callback keeps
@@ -104,6 +154,7 @@ final class SystemAudioCapture: @unchecked Sendable {
             clockDeviceID = try Self.builtInOutputDeviceID()
             clockSubDeviceUID = try Self.deviceUID(for: clockDeviceID)
             isDeviceScoped = false
+            boundDeviceUID = nil
 
             // `initMonoMixdownOfProcesses:` already sets mono/mixdown/exclusive=false
             // and leaves deviceUID nil — process-scoped taps read pre-routing.
@@ -116,16 +167,17 @@ final class SystemAudioCapture: @unchecked Sendable {
 
         case .bundleIDs(let bundles):
             guard !bundles.isEmpty else {
-                _sysContinuation.withLock { $0?.finish(); $0 = nil }
+                finishStream()
                 throw CaptureError.emptyProcessScope
             }
             guard #available(macOS 26.0, *) else {
-                _sysContinuation.withLock { $0?.finish(); $0 = nil }
+                finishStream()
                 throw CaptureError.bundleIDsUnavailable
             }
             clockDeviceID = try Self.builtInOutputDeviceID()
             clockSubDeviceUID = try Self.deviceUID(for: clockDeviceID)
             isDeviceScoped = false
+            boundDeviceUID = nil
 
             let desc = CATapDescription()
             desc.name = "Resonant Meeting Audio"
@@ -143,7 +195,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         var tapID = AudioObjectID(kAudioObjectUnknown)
         var status = AudioHardwareCreateProcessTap(tapDescription, &tapID)
         guard status == noErr else {
-            _sysContinuation.withLock { $0?.finish(); $0 = nil }
+            finishStream()
             throw CaptureError.tapCreationFailed(status)
         }
 
@@ -175,16 +227,21 @@ final class SystemAudioCapture: @unchecked Sendable {
         )
         guard status == noErr else {
             _ = AudioHardwareDestroyProcessTap(tapID)
-            _sysContinuation.withLock { $0?.finish(); $0 = nil }
+            finishStream()
             throw CaptureError.aggregateDeviceCreationFailed(status)
         }
 
         let streamDescription = try Self.tapStreamDescription(for: tapID)
         var mutableStreamDescription = streamDescription
-        guard let format = AVAudioFormat(streamDescription: &mutableStreamDescription) else {
+        // A 0 Hz or channel-less tap would deliver buffers the transcriber
+        // cannot resample; fail here instead of dropping every buffer.
+        guard let format = AVAudioFormat(streamDescription: &mutableStreamDescription),
+              format.sampleRate > 0,
+              format.channelCount > 0
+        else {
             _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
             _ = AudioHardwareDestroyProcessTap(tapID)
-            _sysContinuation.withLock { $0?.finish(); $0 = nil }
+            finishStream()
             throw CaptureError.invalidTapFormat
         }
 
@@ -199,7 +256,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         guard status == noErr, let ioProcID else {
             _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
             _ = AudioHardwareDestroyProcessTap(tapID)
-            _sysContinuation.withLock { $0?.finish(); $0 = nil }
+            finishStream()
             throw CaptureError.ioProcCreationFailed(status)
         }
 
@@ -208,7 +265,7 @@ final class SystemAudioCapture: @unchecked Sendable {
             _ = AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
             _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
             _ = AudioHardwareDestroyProcessTap(tapID)
-            _sysContinuation.withLock { $0?.finish(); $0 = nil }
+            finishStream()
             throw CaptureError.startFailed(status)
         }
 
@@ -222,18 +279,24 @@ final class SystemAudioCapture: @unchecked Sendable {
         let resolvedTransport = MeetingAudioTransportInfo.transport(for: clockDeviceID)
         let clockName = MeetingAudioTransportInfo.deviceName(for: clockDeviceID) ?? "unknown"
         let scopeLabel = isDeviceScoped ? "device" : "process"
-        Self.logger.info("System audio capture started (format: \(format.sampleRate)Hz, \(format.channelCount)ch, scope: \(scopeLabel, privacy: .public), clock: \(clockName, privacy: .public))")
+        Self.logger.info("System audio capture started (format: \(format.sampleRate)Hz, \(format.channelCount)ch, scope: \(scopeLabel, privacy: .public), clock: \(clockName, privacy: .private(mask: .hash)))")
 
-        return CaptureStreams(
-            systemAudio: sysStream,
+        return (
             resolvedDeviceTransport: resolvedTransport,
-            isDeviceScoped: isDeviceScoped
+            isDeviceScoped: isDeviceScoped,
+            boundDeviceUID: boundDeviceUID
         )
     }
 
     /// Finish the async stream so consumers exit their for-await loop.
     func finishStream() {
         _sysContinuation.withLock { $0?.finish(); $0 = nil }
+        let gate = _pauseGate.withLock { state -> MeetingAudioPauseGate? in
+            let current = state
+            state = nil
+            return current
+        }
+        gate?.finish()
     }
 
     /// Registers a listener on `kAudioHardwarePropertyDefaultOutputDevice`. The block
@@ -320,6 +383,12 @@ final class SystemAudioCapture: @unchecked Sendable {
         _ inputData: UnsafePointer<AudioBufferList>,
         format: AVAudioFormat
     ) {
+        let captureUptime = ProcessInfo.processInfo.systemUptime
+        if let gate = _pauseGate.withLock({ $0 }), gate.isPaused {
+            _audioLevel.withLock { $0 = 0 }
+            return
+        }
+
         let sourceBuffers = UnsafeMutableAudioBufferListPointer(
             UnsafeMutablePointer(mutating: inputData)
         )
@@ -371,7 +440,19 @@ final class SystemAudioCapture: @unchecked Sendable {
             Self.logger.debug("System audio buffer #\(count): frames=\(frameCount) sr=\(streamDescription.pointee.mSampleRate) ch=\(streamDescription.pointee.mChannelsPerFrame)")
         }
 
-        _ = _sysContinuation.withLock { $0?.yield(pcmBuffer) }
+        // Gain and metering above make the buffer's first channel read on this
+        // thread. Keep them before the yield: that read is not thread-safe
+        // (APPLE-IOS-XB).
+        if let gate = _pauseGate.withLock({ $0 }) {
+            let outcome = gate.yieldBuffer(pcmBuffer, captureUptime: captureUptime)
+            if case .droppedWhilePaused = outcome {
+                _audioLevel.withLock { $0 = 0 }
+                return
+            }
+            dropCounter.record(outcome)
+        } else if let result = _sysContinuation.withLock({ $0?.yield(pcmBuffer) }) {
+            dropCounter.record(result)
+        }
     }
 
     // MARK: - CoreAudio Helpers

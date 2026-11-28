@@ -490,10 +490,10 @@ final class DeliveryPersonalizationRouterTests: XCTestCase {
 
         let retry = try methodSlice(
             source,
-            from: "func retryLastDictation() async",
+            from: "func pasteLastDictationForRecovery() async",
             to: "func saveFeedItemAsMemo"
         )
-        assertRouteAfterDelivery(retry, before: "let delivered =")
+        assertRouteAfterDelivery(retry, before: "entry?.deliveryVerification =")
 
         let normal = try methodSlice(
             source,

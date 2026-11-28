@@ -93,6 +93,52 @@ final class TelegramReporterTests: XCTestCase {
         XCTAssertTrue((args["description"] as? String)?.contains("Report: report-789") == true)
     }
 
+    func testSendBugReportKeepsDiagnosticsWhenDescriptionIsTruncated() async throws {
+        TelegramReporterURLProtocol.enqueue(statusCode: 200, body: #"{"status":"success","value":{}}"#)
+
+        let reporter = makeReporter(retryDelays: [])
+        _ = await reporter.sendBugReport(
+            severity: "annoying",
+            description: String(repeating: "word ", count: 2_000),
+            reportID: "report-long",
+            diagnostics: "Sentry user: install-123"
+        )
+
+        let body = try XCTUnwrap(TelegramReporterURLProtocol.requestBodies.first ?? nil)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let args = try XCTUnwrap(payload["args"] as? [String: Any])
+        let description = try XCTUnwrap(args["description"] as? String)
+
+        XCTAssertLessThanOrEqual(description.count, 3900)
+        XCTAssertTrue(description.contains("[truncated for length]"))
+        XCTAssertTrue(description.hasSuffix("Sentry user: install-123"))
+        XCTAssertTrue(description.contains("Report: report-long"))
+    }
+
+    func testSendPromptSubmissionUsesFeedbackFeatureMutation() async throws {
+        TelegramReporterURLProtocol.enqueue(statusCode: 200, body: #"{"status":"success","value":{}}"#)
+
+        let reporter = makeReporter(retryDelays: [])
+        let result = await reporter.sendPromptSubmission(
+            category: "Feature idea",
+            prompt: "Add custom meeting templates",
+            submissionID: "prompt-123"
+        )
+
+        XCTAssertTrue(result.delivered)
+        XCTAssertEqual(result.route, "feedback_mutation")
+        XCTAssertEqual(TelegramReporterURLProtocol.requests.map(\.url?.path), ["/api/mutation"])
+
+        let body = try XCTUnwrap(TelegramReporterURLProtocol.requestBodies.first ?? nil)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let args = try XCTUnwrap(payload["args"] as? [String: Any])
+        XCTAssertEqual(payload["path"] as? String, "feedback:submit")
+        XCTAssertEqual(args["kind"] as? String, "feature")
+        XCTAssertNil(args["severity"])
+        XCTAssertTrue((args["description"] as? String)?.contains("[Prompt · Feature idea]") == true)
+        XCTAssertTrue((args["description"] as? String)?.contains("Prompt ID: prompt-123") == true)
+    }
+
     private func makeReporter(retryDelays: [Duration]) -> TelegramReporter {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [TelegramReporterURLProtocol.self]

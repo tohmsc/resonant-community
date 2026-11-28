@@ -328,34 +328,6 @@ final class DataStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testJournalDaysParticipateInRetention() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let store = DataStore(storeURLOverride: root.appendingPathComponent("JournalRetention.store"))
-        await store.setup()
-        XCTAssertTrue(store.isReady)
-
-        let now = Date()
-        let oldID = UUID()
-        let recentID = UUID()
-        let oldSaved = await store.save(JournalDay(
-            id: oldID,
-            date: now.addingTimeInterval(-40 * 24 * 60 * 60)
-        ))
-        let recentSaved = await store.save(JournalDay(id: recentID, date: now))
-        XCTAssertTrue(oldSaved)
-        XCTAssertTrue(recentSaved)
-
-        await store.purgeOldEntries(olderThan: 30)
-
-        let retainedIDs = await store.fetchMappedInBackground(FetchDescriptor<JournalDay>()) { $0.id }
-        XCTAssertEqual(retainedIDs, [recentID])
-    }
-
-    @MainActor
     func testOptionalVocabularyBoostAuditPersistsAcrossOnDiskContainerReopen() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

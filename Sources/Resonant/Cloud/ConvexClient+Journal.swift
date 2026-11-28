@@ -5,11 +5,18 @@ import Foundation
 extension ConvexClient {
     /// Typed memo processing. Distinguishes quota, auth, and transport
     /// failures so callers can react instead of guessing at `nil`.
+    /// - Parameter expectedSessionID: the account the work belongs to; if
+    ///   another (or none) is signed in, nothing is sent.
     func processMemoDetailed(
         text: String,
-        modelRoute: CloudTextModelRoute? = nil
+        allowFreeUsage: Bool = false,
+        modelRoute: CloudTextModelRoute? = nil,
+        expectedSessionID: UUID? = nil
     ) async -> Result<String, CloudProcessingFailure> {
-        guard canPerformCloudRequest() else {
+        if let expectedSessionID, authManager.activeSessionID != expectedSessionID {
+            return .failure(.signInRequired)
+        }
+        guard canPerformCloudRequest(allowFreeUsage: allowFreeUsage) else {
             return .failure(resolvedCloudBearerToken == nil ? .signInRequired : .cloudUnavailable)
         }
         guard let userID = resolvedUserID else {
@@ -28,13 +35,16 @@ extension ConvexClient {
 
         var route = modelRoute
         var fallbackReason: String?
+        // Every attempt (and retry) belongs to one account: the expected one,
+        // or the one signed in now.
+        let sessionID = expectedSessionID ?? authManager.activeSessionID
         while true {
             do {
                 let response = try await runCloudTextAttempt(CloudTextAttempt(
                     path: memoPath,
                     args: args,
                     timeoutMs: CloudTimeouts.memo(for: route)
-                ))
+                ), expectedSessionID: sessionID)
                 AnalyticsManager.shared.capture("cloud_processing_used", properties: cloudProcessingUsedProperties(
                     path: memoPath,
                     appKey: nil,
@@ -46,6 +56,9 @@ extension ConvexClient {
                     return .failure(.outputRejected(reason: "empty-output"))
                 }
                 return .success(trimmed)
+            } catch is CancellationError {
+                // The account changed mid-request: stop quietly without retry or reporting.
+                return .failure(.signInRequired)
             } catch {
                 if fallbackReason == nil,
                    route != nil,
@@ -71,11 +84,15 @@ extension ConvexClient {
 
     func processMemo(
         text: String,
-        modelRoute: CloudTextModelRoute? = nil
+        allowFreeUsage: Bool = false,
+        modelRoute: CloudTextModelRoute? = nil,
+        expectedSessionID: UUID? = nil
     ) async -> String? {
         try? await processMemoDetailed(
             text: text,
-            modelRoute: modelRoute
+            allowFreeUsage: allowFreeUsage,
+            modelRoute: modelRoute,
+            expectedSessionID: expectedSessionID
         ).get()
     }
 
@@ -87,7 +104,7 @@ extension ConvexClient {
         CloudErrorClassifier.hasExtraFieldValidationError(errorText, fields: ["modelRoute"])
     }
 
-    func classifyJournalBlockTopic(_ block: JournalBlock) async -> String? {
+    func classifyJournalBlockTopic(_ block: JournalBlock, allowFreeUsage: Bool = false, expectedSessionID: UUID? = nil) async -> String? {
         let appsDescription = (block.appsUsed ?? []).map(\.appName).joined(separator: ", ")
         let cluesDescription = (block.contextClues ?? []).prefix(8).joined(separator: ", ")
         let entrySample = block.entries.prefix(5).joined(separator: "\n")
@@ -109,7 +126,9 @@ extension ConvexClient {
 
         guard let result = await processMemo(
             text: prompt,
-            modelRoute: .meetingSummary
+            allowFreeUsage: allowFreeUsage,
+            modelRoute: .meetingSummary,
+            expectedSessionID: expectedSessionID
         ) else { return nil }
 
         // Sanitize: strip quotes, enforce 2-60 char length
@@ -122,7 +141,7 @@ extension ConvexClient {
         return cleaned
     }
 
-    func summarizeJournalBlock(_ block: JournalBlock) async -> String? {
+    func summarizeJournalBlock(_ block: JournalBlock, allowFreeUsage: Bool = false, expectedSessionID: UUID? = nil) async -> String? {
         let transcript = block.entries.joined(separator: "\n")
         guard !transcript.isEmpty else { return nil }
 
@@ -140,12 +159,12 @@ extension ConvexClient {
         """
 
         return Self.normalizedJournalSummary(
-            from: await processMemo(text: prompt, modelRoute: .meetingSummary),
+            from: await processMemo(text: prompt, allowFreeUsage: allowFreeUsage, modelRoute: .meetingSummary, expectedSessionID: expectedSessionID),
             maxSentences: 3
         )
     }
 
-    func generateBlockAccomplishment(_ block: JournalBlock) async -> String? {
+    func generateBlockAccomplishment(_ block: JournalBlock, allowFreeUsage: Bool = false, expectedSessionID: UUID? = nil) async -> String? {
         let summaryText = block.summary ?? block.entries.joined(separator: " ")
         guard !summaryText.isEmpty else { return nil }
 
@@ -167,12 +186,12 @@ extension ConvexClient {
         """
 
         return Self.normalizedJournalSummary(
-            from: await processMemo(text: prompt, modelRoute: .meetingSummary),
+            from: await processMemo(text: prompt, allowFreeUsage: allowFreeUsage, modelRoute: .meetingSummary, expectedSessionID: expectedSessionID),
             maxSentences: 2
         )
     }
 
-    func summarizeJournalDay(blocks: [JournalBlock], date: Date) async -> String? {
+    func summarizeJournalDay(blocks: [JournalBlock], date: Date, allowFreeUsage: Bool = false, expectedSessionID: UUID? = nil) async -> String? {
         guard !blocks.isEmpty else { return nil }
 
         let threads = JournalDaySummaryInput.buildThreads(from: blocks)
@@ -218,7 +237,7 @@ extension ConvexClient {
         Return 4-6 bullet points, each on its own line starting with "- ". Nothing else.
         """
 
-        let raw = await processMemo(text: prompt, modelRoute: .meetingSummary)
+        let raw = await processMemo(text: prompt, allowFreeUsage: allowFreeUsage, modelRoute: .meetingSummary, expectedSessionID: expectedSessionID)
         return Self.normalizedBulletedSummary(from: raw, maxBullets: 6)
             ?? Self.normalizedJournalSummary(from: raw, maxSentences: 6)
     }
@@ -228,7 +247,7 @@ extension ConvexClient {
     /// Generates a 3-paragraph narrative brief for the day.
     /// Paragraph 1: what today was about. Paragraph 2: what you said you'd do next.
     /// Paragraph 3: a pattern observed (time-of-day, topic loop, app shift).
-    func generateDayBrief(blocks: [JournalBlock], date: Date) async -> String? {
+    func generateDayBrief(blocks: [JournalBlock], date: Date, allowFreeUsage: Bool = false, expectedSessionID: UUID? = nil) async -> String? {
         guard !blocks.isEmpty else { return nil }
 
         let threads = JournalDaySummaryInput.buildThreads(from: blocks)
@@ -281,7 +300,9 @@ extension ConvexClient {
 
         guard let raw = await processMemo(
             text: prompt,
-            modelRoute: .meetingSummary
+            allowFreeUsage: allowFreeUsage,
+            modelRoute: .meetingSummary,
+            expectedSessionID: expectedSessionID
         ) else { return nil }
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
@@ -293,7 +314,8 @@ extension ConvexClient {
         date: Date,
         history: [TodayChatMessage],
         userMessage: String,
-        attachments: [ChatMentionAttachment] = []
+        attachments: [ChatMentionAttachment] = [],
+        allowFreeUsage: Bool = false
     ) async -> String? {
         guard let prompt = buildChatPrompt(
             blocks: blocks,
@@ -305,6 +327,7 @@ extension ConvexClient {
 
         guard let raw = await processMemo(
             text: prompt,
+            allowFreeUsage: allowFreeUsage,
             modelRoute: .meetingSummary
         ) else { return nil }
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -397,10 +420,11 @@ extension ConvexClient {
 
     /// Stream a Groq-backed chat reply token by token.
     /// Yields incremental content deltas. Throws on auth/network/quota failure.
-    func streamChat(prompt: String) -> AsyncThrowingStream<String, Error> {
+    func streamChat(prompt: String, allowFreeUsage: Bool = false) -> AsyncThrowingStream<String, Error> {
         streamCloudText(
             endpointPath: "chat-stream",
             prompt: prompt,
+            allowFreeUsage: allowFreeUsage,
             timeout: CloudTimeouts.chatStreamSeconds
         )
     }
@@ -410,6 +434,7 @@ extension ConvexClient {
         streamCloudText(
             endpointPath: "command-stream",
             prompt: prompt,
+            allowFreeUsage: false,
             timeout: CloudTimeouts.commandStreamSeconds
         )
     }
@@ -418,11 +443,12 @@ extension ConvexClient {
     private func streamCloudText(
         endpointPath: String,
         prompt: String,
+        allowFreeUsage: Bool,
         timeout: TimeInterval
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             Task {
-                guard canPerformCloudRequest() else {
+                guard canPerformCloudRequest(allowFreeUsage: allowFreeUsage) else {
                     continuation.finish(throwing: ConvexError.httpError("Cloud processing unavailable"))
                     return
                 }

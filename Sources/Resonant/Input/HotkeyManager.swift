@@ -82,8 +82,19 @@ private final class SpaceChordSuppressionState: @unchecked Sendable {
     private var lockChordEnabled = true
     private var suppressingSpaceSequence = false
     private var observedFnDown = false
+    private var observedHIDFnDown = false
     private var observedRightOptionDown = false
+    private var observedHIDRightOptionDown = false
     private var observedCustomKeyCodesDown: Set<UInt16> = []
+
+    /// Must be called only while `lock` is held.
+    private var anyObservedTriggerDownLocked: Bool {
+        observedFnDown
+            || observedHIDFnDown
+            || observedRightOptionDown
+            || observedHIDRightOptionDown
+            || !observedCustomKeyCodesDown.isEmpty
+    }
 
     func updateTriggers(_ triggers: [HotkeyTrigger]) {
         lock.lock()
@@ -98,9 +109,11 @@ private final class SpaceChordSuppressionState: @unchecked Sendable {
         })
         if !observesFn {
             observedFnDown = false
+            observedHIDFnDown = false
         }
         if !observesRightOption {
             observedRightOptionDown = false
+            observedHIDRightOptionDown = false
         }
         observedCustomKeyCodesDown.formIntersection(customKeyCodes)
         lock.unlock()
@@ -127,7 +140,9 @@ private final class SpaceChordSuppressionState: @unchecked Sendable {
     func resetObservedTriggerState() {
         lock.lock()
         observedFnDown = false
+        observedHIDFnDown = false
         observedRightOptionDown = false
+        observedHIDRightOptionDown = false
         observedCustomKeyCodesDown.removeAll()
         suppressingSpaceSequence = false
         lock.unlock()
@@ -200,14 +215,13 @@ private final class SpaceChordSuppressionState: @unchecked Sendable {
     func anyObservedTriggerDown() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return observedFnDown || observedRightOptionDown || !observedCustomKeyCodesDown.isEmpty
+        return anyObservedTriggerDownLocked
     }
 
     func requiresActiveSuppression() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let observedTriggerDown = observedFnDown || observedRightOptionDown || !observedCustomKeyCodesDown.isEmpty
-        return lockChordEnabled && (observedTriggerDown || suppressingSpaceSequence)
+        return lockChordEnabled && (anyObservedTriggerDownLocked || suppressingSpaceSequence)
     }
 
     func observesKeyCode(_ keyCode: UInt16) -> Bool {
@@ -216,6 +230,24 @@ private final class SpaceChordSuppressionState: @unchecked Sendable {
         if keyCode == 63 || keyCode == 0xB3 { return observesFn || customKeyCodes.contains(keyCode) }
         if keyCode == 61 { return observesRightOption || customKeyCodes.contains(keyCode) }
         return customKeyCodes.contains(keyCode)
+    }
+
+    @discardableResult
+    func observeHIDEvent(usagePage: UInt32, usage: UInt32, isPressed: Bool) -> Bool {
+        let keyboardPage = UInt32(kHIDPage_KeyboardOrKeypad)
+        lock.lock()
+        defer { lock.unlock() }
+        if (usagePage == 0xFF && usage == 0x03) || (usagePage == keyboardPage && usage == 0xB3) {
+            guard observesFn else { return false }
+            observedHIDFnDown = isPressed
+            return true
+        }
+        if usagePage == keyboardPage && usage == 0xE6 {
+            guard observesRightOption else { return false }
+            observedHIDRightOptionDown = isPressed
+            return true
+        }
+        return false
     }
 
     func shouldSuppressEvent(eventType: CGEventType, keyCode: UInt16, flags: CGEventFlags) -> Bool {
@@ -227,7 +259,7 @@ private final class SpaceChordSuppressionState: @unchecked Sendable {
         let canSuppressEvents = canSuppressEvents
         let lockChordEnabled = lockChordEnabled
         let suppressingSpaceSequence = suppressingSpaceSequence
-        let observedTriggerDown = observedFnDown || observedRightOptionDown || !observedCustomKeyCodesDown.isEmpty
+        let observedTriggerDown = anyObservedTriggerDownLocked
         lock.unlock()
 
         guard canSuppressEvents, lockChordEnabled else { return false }
@@ -313,6 +345,16 @@ private final class SpaceChordSuppressionState: @unchecked Sendable {
 
 }
 
+/// Carries the tap's mach port to a background probe. The port and the
+/// WindowServer query are thread-safe; Swift just can't see that.
+private struct EventTapProbe: @unchecked Sendable {
+    let tap: CFMachPort
+
+    func isEnabled() -> Bool {
+        CGEvent.tapIsEnabled(tap: tap)
+    }
+}
+
 /// Detects FN (Globe) or Right Option key press/release via CGEventTap.
 /// Hold mode starts immediately on trigger-down so the notch responds on press.
 @MainActor
@@ -344,9 +386,54 @@ final class HotkeyManager {
         case stopping
     }
 
+    private enum DoubleTapPhase: Equatable {
+        case idle
+        case firstPressDown(startedAt: TimeInterval, captureGeneration: UInt64)
+        case awaitingSecondPress(firstReleasedAt: TimeInterval, captureGeneration: UInt64)
+        case secondPressDown(startedAt: TimeInterval, captureGeneration: UInt64)
+    }
+
+    private struct DoubleTapOffMainGateState: Sendable {
+        var enabled: Bool = false
+        var deadlineUptime: TimeInterval? = nil
+    }
+
+    private struct TapEventEvaluation: Sendable {
+        let triggerBecameDown: Bool
+        let shouldSuppressEvent: Bool
+        let shouldRefreshTapMode: Bool
+        let mustDispatch: Bool
+    }
+
+    private struct PendingRetiredEnd {
+        let mode: DictationMode
+        let stopUptime: TimeInterval
+        let effectiveEndUptime: TimeInterval?
+        var startRejected: Bool = false
+    }
+
+    private struct ConsumedGapSpacePress {
+        let downTimestamp: TimeInterval
+        var upTimestamp: TimeInterval?
+        var awaitingUp: Bool
+    }
+
+    nonisolated static let doubleTapMaxHoldDuration: TimeInterval = 0.25
+    nonisolated static let doubleTapMaxGapDuration: TimeInterval = 0.35
+    private static let doubleTapGapTimerDuration: Duration = .milliseconds(350)
+    private static let consumedGapSpaceTimestampEpsilon: TimeInterval = 0.01
+    /// Copies of one press across HID/CG/AppKit share its source time; a
+    /// separate press (another keyboard) is almost always further apart; one
+    /// within this window is treated as a copy (a known, accepted edge case).
+    private static let consumedGapSpaceExactCopyTolerance: TimeInterval = 0.002
     private static let lockChordGraceDuration: Duration = .milliseconds(250)
     private static let holdTriggerReleaseConfirmationDelay: Duration = .milliseconds(60)
     private static let commandChordGraceDuration: Duration = .milliseconds(250)
+    private static let memoChordPromotionWindow: TimeInterval = 0.12
+    private let commandChordSleep: (Duration) async throws -> Void
+    private let doubleTapGapSleep: (Duration) async throws -> Void
+    private let releaseConfirmationSleep: (Duration) async throws -> Void
+    private let nowProvider: () -> TimeInterval
     private static let toggleTapRescueInitialDelay: Duration = .milliseconds(80)
     private static let toggleTapRescueRetryDelay: Duration = .milliseconds(50)
     private static let toggleTapRescueRetryCount = 5
@@ -357,14 +444,142 @@ final class HotkeyManager {
     private static let toggleStopArmDelay: TimeInterval = 0.65
     private static let idlePollingInterval: Duration = .milliseconds(50)
     private static let activePollingInterval: Duration = .milliseconds(16)
-    private static let escapeKeyCode: UInt16 = 53
+    nonisolated private static let escapeKeyCode: UInt16 = 53
 
     // MARK: - Callbacks (set by AppState)
+
+    /// Speculative microphone preparation only; never starts a recording.
+    var onCapturePreparation: (() -> Void)?
+    private var handlingEventUptime: TimeInterval?
+    private var captureGestureStartedUptime: TimeInterval?
+    private var captureGestureEndedUptime: TimeInterval?
+    private var captureEffectiveEndUptime: TimeInterval?
+
+    func consumeCaptureGestureUptime() -> TimeInterval? {
+        defer {
+            captureGestureStartedUptime = nil
+            captureGestureEndedUptime = nil
+            captureEffectiveEndUptime = nil
+        }
+        return captureGestureStartedUptime
+    }
+
+    /// The system uptime of a `CGEvent.timestamp` or `IOHIDValueGetTimeStamp`.
+    /// Timestamps count mach absolute-time ticks (which equal nanoseconds only
+    /// on Intel; on Apple Silicon a tick is 125/3 ns). Falls back to nanoseconds
+    /// if mach-tick conversion is outside `maximumEventClockSkew`, and to `now`
+    /// if neither clock falls within skew.
+    nonisolated static func uptime(
+        ofEventTimestamp timestamp: CGEventTimestamp,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> TimeInterval {
+        guard timestamp > 0 else {
+            return now
+        }
+        var timebase = mach_timebase_info_data_t()
+        if mach_timebase_info(&timebase) == KERN_SUCCESS, timebase.denom > 0 {
+            let tickSeconds = Double(timestamp) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+            if abs(now - tickSeconds) <= maximumEventClockSkew {
+                return tickSeconds
+            }
+        }
+        let nanoSeconds = Double(timestamp) / 1_000_000_000
+        if abs(now - nanoSeconds) <= maximumEventClockSkew {
+            return nanoSeconds
+        }
+        return now
+    }
+
+    /// An input event is handled within this long of happening.
+    nonisolated static let maximumEventClockSkew: TimeInterval = 5
+
+    /// The press time recorded by the event source, for deduplicating copies of
+    /// one Space press across HID, CG and AppKit. Unlike `uptime(ofEventTimestamp:)`
+    /// it never substitutes `now` for an old event: a copy delayed past
+    /// `maximumEventClockSkew` must still compare as the original press, or it
+    /// would look newer than the consumed press and lock a fresh hold.
+    /// Only future-dated values (a misread clock) fall back to `now`.
+    nonisolated static func sourceUptime(
+        ofEventTimestamp timestamp: CGEventTimestamp,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> TimeInterval {
+        guard timestamp > 0 else { return now }
+        var timebase = mach_timebase_info_data_t()
+        if mach_timebase_info(&timebase) == KERN_SUCCESS, timebase.denom > 0 {
+            let tickSeconds = Double(timestamp) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+            if abs(now - tickSeconds) <= maximumEventClockSkew {
+                return tickSeconds
+            }
+        }
+        let nanoSeconds = Double(timestamp) / 1_000_000_000
+        if abs(now - nanoSeconds) <= maximumEventClockSkew {
+            return nanoSeconds
+        }
+        // Outside the skew window. HID stamps mach ticks; CG stamps nanoseconds
+        // (observed on Apple Silicon). The two readings differ by the timebase
+        // ratio (≈41× on Apple Silicon), so the right encoding is the reading
+        // nearest `now`; the misread one is wildly off. Trust it if it's in the
+        // past (a late copy), and fall back to `now` if it's future-dated.
+        var nearest = nanoSeconds
+        if mach_timebase_info(&timebase) == KERN_SUCCESS, timebase.denom > 0 {
+            let tickSeconds = Double(timestamp) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+            if abs(now - tickSeconds) < abs(now - nanoSeconds) {
+                nearest = tickSeconds
+            }
+        }
+        return nearest <= now ? nearest : now
+    }
+
+    /// Source press time for a timestamp whose encoding the caller knows:
+    /// `IOHIDValueGetTimeStamp` is mach ticks; `CGEvent.timestamp` is nanoseconds
+    /// since boot. No inference, so an arbitrarily old copy keeps its true time.
+    /// Zero or future-dated values fall back to `now`.
+    nonisolated static func sourceUptime(
+        ofMachTicks ticks: UInt64,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> TimeInterval {
+        guard ticks > 0 else { return now }
+        var timebase = mach_timebase_info_data_t()
+        guard mach_timebase_info(&timebase) == KERN_SUCCESS, timebase.denom > 0 else {
+            return sourceUptime(ofEventTimestamp: ticks, now: now)
+        }
+        let seconds = Double(ticks) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+        return seconds <= now + maximumEventClockSkew ? seconds : now
+    }
+
+    nonisolated static func sourceUptime(
+        ofNanoseconds nanoseconds: UInt64,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> TimeInterval {
+        guard nanoseconds > 0 else { return now }
+        let seconds = Double(nanoseconds) / 1_000_000_000
+        return seconds <= now + maximumEventClockSkew ? seconds : now
+    }
+
+    /// AppKit counterpart of `sourceUptime(ofEventTimestamp:)`: `NSEvent.timestamp`
+    /// is already seconds since boot.
+    nonisolated static func sourceUptime(
+        ofAppKitTimestamp timestamp: TimeInterval,
+        now: TimeInterval
+    ) -> TimeInterval {
+        (timestamp > 0 && timestamp <= now + maximumEventClockSkew) ? timestamp : now
+    }
+
+    func consumeCaptureStopUptime() -> TimeInterval? {
+        defer { captureGestureEndedUptime = nil }
+        return captureGestureEndedUptime
+    }
+
+    func consumeCaptureEffectiveEndUptime() -> TimeInterval? {
+        defer { captureEffectiveEndUptime = nil }
+        return captureEffectiveEndUptime
+    }
 
     var onDictationStart: (() async -> Void)?
     var onDictationEnd:   (() async -> Void)?
     var onMemoStart:      (() async -> Void)?
     var onMemoEnd:        (() async -> Void)?
+    var onPromoteDictationToMemo: (() async -> Bool)?
     var onRecordingLock:  (() async -> Void)?
     var onCancel:         (() async -> Void)?
     var onCommandToggle:  (() async -> Void)?
@@ -376,6 +591,7 @@ final class HotkeyManager {
     private var triggers: [HotkeyTrigger] = [.fn]
     private var mode: HotkeyMode = .hold
     private var holdToTalkLockEnabled = true
+    private var doubleTapLockEnabled = false
     private var customKeyCodes: Set<UInt16> = []
     private let log = Logger.resonant("HotkeyManager")
 
@@ -390,7 +606,16 @@ final class HotkeyManager {
     private var localKeyMonitor: Any?
     private var pollingTask: Task<Void, Never>?
     private var eventTapWatchdogTask: Task<Void, Never>?
-    private let spaceChordSuppressionState = SpaceChordSuppressionState()
+    nonisolated private let spaceChordSuppressionState = SpaceChordSuppressionState()
+    /// Runs on the event-tap thread the moment a trigger key goes down, before
+    /// the main actor has seen the press. Must be fast and thread-safe.
+    nonisolated private let triggerDownOffMainHandler = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+    /// A stalled main actor delays everything a press does; this hook lets the
+    /// microphone start keeping audio from the press itself.
+    nonisolated func setTriggerDownOffMainHandler(_ handler: (@Sendable () -> Void)?) {
+        triggerDownOffMainHandler.withLock { $0 = handler }
+    }
     private let inputRunLoop = InputRunLoopThread(name: "com.resonance.resonant.hotkey-input")
     private var eventTapRequestedMode: EventTapMode?
     private var tapReenableBackoff = EventTapReenableBackoff()
@@ -417,6 +642,8 @@ final class HotkeyManager {
     private var pendingLockedStop = false
     private var pendingLockAfterStart = false
     private var lockChordKeyDown = false
+    private var consumedGapSpacePress: ConsumedGapSpacePress?
+    private var activeLockChordDownTimestamp: TimeInterval?
     private var suppressNextTriggerUpEnd = false
     private var deferredLockChordAction: DeferredLockChordAction = .none
     private var lockChordGraceTask: Task<Void, Never>?
@@ -425,7 +652,17 @@ final class HotkeyManager {
     private var chordMode: DictationMode = .dictation
     private var activeMode: DictationMode = .dictation
     private var startTask: Task<Void, Never>?
+    private var startTaskHasFiredStart = false
+    private var holdStartInitiatedUptime: TimeInterval?
+    private var hasPromotedCurrentHoldToMemo = false
+    private var memoHoldSessionActive = false
     private var pendingHoldEnd = false
+    private var pendingForcedStop = false
+    private var pendingHoldEndStopUptime: TimeInterval?
+    private var pendingHoldEndEffectiveUptime: TimeInterval?
+    private var pendingPriorEndTask: Task<Void, Never>?
+    private var retiredHoldEnds: [UInt64: PendingRetiredEnd] = [:]
+    private var activeRetiredHoldTasks: [UInt64: Task<Void, Never>] = [:]
     private var toggleDictationState: ToggleDictationState = .idle
     private var toggleTapEligible = false
     private var toggleTapInvalidated = false
@@ -434,10 +671,123 @@ final class HotkeyManager {
     private var lastToggleStopActionAt: Date?
     private var toggleStopFinalizing = false
     private var pendingToggleRestart = false
+    private var doubleTapPhase: DoubleTapPhase = .idle
+    nonisolated private let doubleTapOffMainGate = OSAllocatedUnfairLock<DoubleTapOffMainGateState>(
+        initialState: DoubleTapOffMainGateState()
+    )
+    private var nonTriggerModifierHeld = false
+    private var holdCaptureGeneration: UInt64 = 0
+    private var activeCaptureGeneration: UInt64?
+    private var startTaskCaptureGeneration: UInt64?
+    private var startTaskRejected = false
+    private var doubleTapGapTimerTask: Task<Void, Never>?
+    private var currentTriggerDownUptime: TimeInterval?
+    private var activeHoldEndTask: (id: UUID, task: Task<Void, Never>)?
     private var captureTriggerStateMachine = CaptureTriggerStateMachine()
     private var escapeKeyDown = false
     private(set) var lastTriggerSource = "None"
     private var keyStateOverrides: [CGKeyCode: Bool] = [:]
+
+    nonisolated func isDoubleTapWindowActive(
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        doubleTapOffMainGate.withLock { state in
+            guard let deadline = state.deadlineUptime else { return false }
+            return now <= deadline
+        }
+    }
+
+    nonisolated private func armDoubleTapWindowDeadlineIfEnabled(from uptime: TimeInterval) {
+        doubleTapOffMainGate.withLock { state in
+            guard state.enabled else { return }
+            state.deadlineUptime = uptime + Self.doubleTapMaxGapDuration
+        }
+    }
+
+    nonisolated private func armDoubleTapWindowDeadline(from uptime: TimeInterval) {
+        doubleTapOffMainGate.withLock { state in
+            state.deadlineUptime = uptime + Self.doubleTapMaxGapDuration
+        }
+    }
+
+    nonisolated private func clearDoubleTapWindowDeadline() {
+        doubleTapOffMainGate.withLock { state in
+            state.deadlineUptime = nil
+        }
+    }
+
+    @MainActor
+    private func syncOffMainDoubleTapGateEnabled() {
+        let enabled = (mode == .hold) && doubleTapLockEnabled
+        doubleTapOffMainGate.withLock { state in
+            state.enabled = enabled
+            if !enabled {
+                state.deadlineUptime = nil
+            }
+        }
+    }
+
+    private var isAwaitingDoubleTapSecondPress: Bool {
+        if case .awaitingSecondPress = doubleTapPhase {
+            return true
+        }
+        return false
+    }
+
+    private func clearDoubleTapGapTimer() {
+        doubleTapGapTimerTask?.cancel()
+        doubleTapGapTimerTask = nil
+    }
+
+    private func armDoubleTapGapTimer(for captureGeneration: UInt64) {
+        clearDoubleTapGapTimer()
+        let doubleTapGapSleep = self.doubleTapGapSleep
+        doubleTapGapTimerTask = Task { [weak self] in
+            try? await doubleTapGapSleep(Self.doubleTapGapTimerDuration)
+            guard !Task.isCancelled, let self else { return }
+            self.handleDoubleTapGapTimerExpired(captureGeneration: captureGeneration)
+        }
+    }
+
+    private func handleDoubleTapGapTimerExpired(captureGeneration: UInt64) {
+        guard case .awaitingSecondPress(let firstReleasedAt, let awaitingGeneration) = doubleTapPhase,
+              awaitingGeneration == captureGeneration else {
+            return
+        }
+        clearDoubleTapGapTimer()
+        clearDoubleTapWindowDeadline()
+        doubleTapPhase = .idle
+        lastTriggerSource = "doubleTap: gapExpired"
+        endActiveHoldCapture(
+            expectedGeneration: captureGeneration,
+            stopUptime: firstReleasedAt,
+            effectiveEndUptime: firstReleasedAt
+        )
+    }
+
+    private func invalidateDoubleTapCandidate(endCaptureIfAwaiting: Bool = true) {
+        clearDoubleTapGapTimer()
+        clearDoubleTapWindowDeadline()
+        let awaitingInfo: (firstReleasedAt: TimeInterval, captureGeneration: UInt64)?
+        if case .awaitingSecondPress(let firstReleasedAt, let captureGeneration) = doubleTapPhase {
+            awaitingInfo = (firstReleasedAt, captureGeneration)
+        } else {
+            awaitingInfo = nil
+        }
+        doubleTapPhase = .idle
+        if endCaptureIfAwaiting, let awaitingInfo {
+            lastTriggerSource = "doubleTap: invalidated"
+            endActiveHoldCapture(
+                expectedGeneration: awaitingInfo.captureGeneration,
+                stopUptime: awaitingInfo.firstReleasedAt,
+                effectiveEndUptime: awaitingInfo.firstReleasedAt
+            )
+        }
+    }
+
+    private func currentUptime() -> TimeInterval {
+        handlingEventUptime ?? nowProvider()
+    }
 
     private var shouldObserveFnTrigger: Bool {
         triggers.contains(.fn)
@@ -452,7 +802,7 @@ final class HotkeyManager {
     }
 
     private var shouldObserveHIDKeyboard: Bool {
-        shouldObserveFnTrigger || shouldObserveRightOptionTrigger
+        shouldObserveFnTrigger || shouldObserveRightOptionTrigger || shouldObserveCustomTrigger
     }
 
     var isListening: Bool {
@@ -467,17 +817,38 @@ final class HotkeyManager {
     var hasAccessibilityPermission: Bool { Self.isAccessibilityTrusted(promptIfNeeded: false) }
     var hasInputMonitoringPermission: Bool { Self.hasListenEventAccess(promptIfNeeded: false) }
 
+    init(
+        commandChordSleep: @escaping (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        },
+        doubleTapGapSleep: @escaping (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        },
+        releaseConfirmationSleep: @escaping (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        },
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.commandChordSleep = commandChordSleep
+        self.doubleTapGapSleep = doubleTapGapSleep
+        self.releaseConfirmationSleep = releaseConfirmationSleep
+        self.nowProvider = now
+    }
+
     // MARK: - Setup
 
     func setup(
         triggers: [HotkeyTrigger] = [.fn],
         mode: HotkeyMode = .hold,
-        holdToTalkLockEnabled: Bool = true
+        holdToTalkLockEnabled: Bool = true,
+        doubleTapLockEnabled: Bool = false
     ) {
-        applyTriggers(triggers)
-        self.mode = mode.normalized
-        self.holdToTalkLockEnabled = holdToTalkLockEnabled
-        spaceChordSuppressionState.setLockChordEnabled(holdToTalkLockEnabled)
+        applyConfiguration(
+            triggers: triggers,
+            mode: mode,
+            holdToTalkLockEnabled: holdToTalkLockEnabled,
+            doubleTapLockEnabled: doubleTapLockEnabled
+        )
         resetObservedInputState()
         _ = refreshRegistration(promptIfNeeded: false)
     }
@@ -485,12 +856,14 @@ final class HotkeyManager {
     func setup(
         trigger: HotkeyTrigger = .fn,
         mode: HotkeyMode = .hold,
-        holdToTalkLockEnabled: Bool = true
+        holdToTalkLockEnabled: Bool = true,
+        doubleTapLockEnabled: Bool = false
     ) {
         setup(
             triggers: [trigger],
             mode: mode,
-            holdToTalkLockEnabled: holdToTalkLockEnabled
+            holdToTalkLockEnabled: holdToTalkLockEnabled,
+            doubleTapLockEnabled: doubleTapLockEnabled
         )
     }
 
@@ -555,26 +928,122 @@ final class HotkeyManager {
     func reconfigure(
         triggers: [HotkeyTrigger],
         mode: HotkeyMode,
-        holdToTalkLockEnabled: Bool = true
+        holdToTalkLockEnabled: Bool = true,
+        doubleTapLockEnabled: Bool = false
     ) {
-        applyTriggers(triggers)
-        self.mode = mode.normalized
-        self.holdToTalkLockEnabled = holdToTalkLockEnabled
-        spaceChordSuppressionState.setLockChordEnabled(holdToTalkLockEnabled)
-        resetObservedInputState()
+        let normalizedTriggers = HotkeyTrigger.normalizedList(triggers)
+        let normalizedMode = mode.normalized
+        if self.triggers == normalizedTriggers,
+           self.mode == normalizedMode,
+           self.holdToTalkLockEnabled == holdToTalkLockEnabled {
+            if self.doubleTapLockEnabled != doubleTapLockEnabled {
+                setDoubleTapLockEnabled(doubleTapLockEnabled)
+            }
+            return
+        }
+
+        if recordingLocked || isToggleDictationSessionInProgress {
+            applyConfiguration(
+                triggers: normalizedTriggers,
+                mode: normalizedMode,
+                holdToTalkLockEnabled: holdToTalkLockEnabled,
+                doubleTapLockEnabled: doubleTapLockEnabled
+            )
+            resetTransientInputStatePreservingActiveSession()
+            _ = refreshRegistration(promptIfNeeded: false)
+            return
+        }
+
+        let endingMode = activeMode
+        var pendingEnd: (stopUptime: TimeInterval, effectiveEndUptime: TimeInterval?)?
+        if case .awaitingSecondPress(let firstReleasedAt, _) = doubleTapPhase {
+            if startTaskHasFiredStart || startTask == nil {
+                pendingEnd = (firstReleasedAt, firstReleasedAt)
+            }
+        } else if (recordingActive && activeHoldEndTask == nil && retiredHoldEnds.isEmpty)
+            || activeCaptureGeneration != nil
+            || (startTask != nil && startTaskHasFiredStart) {
+            pendingEnd = (
+                pendingHoldEndStopUptime ?? currentUptime(),
+                pendingHoldEndEffectiveUptime
+            )
+        }
+
+        if let existingStartTask = startTask, startTaskHasFiredStart {
+            if let gen = startTaskCaptureGeneration {
+                let resolvedStopUptime = pendingEnd?.stopUptime ?? pendingHoldEndStopUptime ?? currentUptime()
+                let resolvedEffectiveEndUptime = pendingEnd?.effectiveEndUptime ?? pendingHoldEndEffectiveUptime
+                retiredHoldEnds[gen] = PendingRetiredEnd(
+                    mode: endingMode,
+                    stopUptime: resolvedStopUptime,
+                    effectiveEndUptime: resolvedEffectiveEndUptime,
+                    startRejected: startTaskRejected
+                )
+                activeRetiredHoldTasks[gen] = existingStartTask
+            }
+            startTask = nil
+            startTaskHasFiredStart = false
+            startTaskCaptureGeneration = nil
+            startTaskRejected = false
+            applyConfiguration(
+                triggers: normalizedTriggers,
+                mode: normalizedMode,
+                holdToTalkLockEnabled: holdToTalkLockEnabled,
+                doubleTapLockEnabled: doubleTapLockEnabled
+            )
+            resetObservedInputState(clearRetiredHoldEnds: false)
+        } else {
+            let shouldScheduleEnd = (startTask == nil) ? pendingEnd : nil
+            applyConfiguration(
+                triggers: normalizedTriggers,
+                mode: normalizedMode,
+                holdToTalkLockEnabled: holdToTalkLockEnabled,
+                doubleTapLockEnabled: doubleTapLockEnabled
+            )
+            resetObservedInputState(clearRetiredHoldEnds: false)
+            if let end = shouldScheduleEnd {
+                scheduleHoldEnd(
+                    mode: endingMode,
+                    stopUptime: end.stopUptime,
+                    effectiveEndUptime: end.effectiveEndUptime
+                )
+            }
+        }
         _ = refreshRegistration(promptIfNeeded: false)
     }
 
     func reconfigure(
         trigger: HotkeyTrigger,
         mode: HotkeyMode,
-        holdToTalkLockEnabled: Bool = true
+        holdToTalkLockEnabled: Bool = true,
+        doubleTapLockEnabled: Bool = false
     ) {
         reconfigure(
             triggers: [trigger],
             mode: mode,
-            holdToTalkLockEnabled: holdToTalkLockEnabled
+            holdToTalkLockEnabled: holdToTalkLockEnabled,
+            doubleTapLockEnabled: doubleTapLockEnabled
         )
+    }
+
+    func setDoubleTapLockEnabled(_ enabled: Bool) {
+        doubleTapLockEnabled = enabled
+        syncOffMainDoubleTapGateEnabled()
+        invalidateDoubleTapCandidate(endCaptureIfAwaiting: true)
+    }
+
+    private func applyConfiguration(
+        triggers: [HotkeyTrigger],
+        mode: HotkeyMode,
+        holdToTalkLockEnabled: Bool,
+        doubleTapLockEnabled: Bool
+    ) {
+        applyTriggers(triggers)
+        self.mode = mode.normalized
+        self.holdToTalkLockEnabled = holdToTalkLockEnabled
+        self.doubleTapLockEnabled = doubleTapLockEnabled
+        syncOffMainDoubleTapGateEnabled()
+        spaceChordSuppressionState.setLockChordEnabled(holdToTalkLockEnabled)
     }
 
     private func applyTriggers(_ triggers: [HotkeyTrigger]) {
@@ -594,43 +1063,126 @@ final class HotkeyManager {
         recordingLocked
     }
 
-    func syncRecordingState(isActive: Bool, isLocked: Bool, isFinishing: Bool = false) {
-        recordingActive = isActive
-        recordingLocked = isActive && isLocked
-        let isToggleDictationFinishing = mode == .toggle && activeMode == .dictation && !isActive && isFinishing
-        toggleStopFinalizing = isToggleDictationFinishing
+    func syncRecordingState(
+        isActive: Bool,
+        isLocked: Bool,
+        isFinishing: Bool = false,
+        startRejected: Bool = false
+    ) {
+        let isAwaitingPreStartGrace = startTask != nil && !startTaskHasFiredStart
+        let triggerStillDown = hidTriggerPressed
+            || keyEventTriggerDown
+            || flagsTriggerDown
+            || systemTriggerDown
+            || pollTriggerDown
+            || customTriggerPressed
 
-        if activeMode == .dictation {
-            if isActive {
-                toggleStopFinalizing = false
-                if toggleDictationState != .stopping, mode == .toggle {
-                    toggleDictationState = .active
+        if (startRejected || (!isActive && !recordingActive)) && !retiredHoldEnds.isEmpty && !startTaskHasFiredStart {
+            for gen in retiredHoldEnds.keys {
+                retiredHoldEnds[gen]?.startRejected = true
+            }
+            recordingActive = isActive
+            return
+        }
+
+        recordingActive = isActive
+        if startRejected {
+            recordingLocked = isActive ? isLocked : false
+            if startTask != nil {
+                startTaskRejected = true
+            }
+            pendingLockAfterStart = false
+            pendingHoldEnd = false
+            pendingForcedStop = false
+            pendingHoldEndStopUptime = nil
+            pendingHoldEndEffectiveUptime = nil
+            pendingPriorEndTask = nil
+            activeCaptureGeneration = nil
+            clearDeferredLockChordAction()
+            invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
+        } else if isActive {
+            recordingLocked = (isLocked || pendingLockAfterStart) && !pendingForcedStop
+        } else {
+            recordingLocked = isAwaitingPreStartGrace ? (pendingLockAfterStart && !pendingForcedStop) : false
+        }
+
+        let belongsToPriorHoldGeneration =
+            (!activeRetiredHoldTasks.isEmpty || activeHoldEndTask != nil)
+            && !isToggleDictationSessionInProgress
+
+        var isToggleDictationFinishing = false
+        if !isAwaitingPreStartGrace && !belongsToPriorHoldGeneration {
+            isToggleDictationFinishing = (mode == .toggle || toggleDictationState != .idle)
+                && activeMode == .dictation
+                && !isActive
+                && isFinishing
+            toggleStopFinalizing = isToggleDictationFinishing
+
+            if activeMode == .dictation {
+                if isActive {
+                    toggleStopFinalizing = false
+                    if toggleDictationState != .stopping, (mode == .toggle || toggleDictationState != .idle) {
+                        toggleDictationState = .active
+                    }
+                } else if isToggleDictationFinishing {
+                    toggleDictationState = .stopping
+                    pendingToggleRestart = false
+                } else {
+                    toggleDictationState = .idle
+                    toggleStartActionAt = nil
                 }
-            } else if isToggleDictationFinishing {
-                toggleDictationState = .stopping
-                pendingToggleRestart = false
-            } else {
-                toggleDictationState = .idle
-                toggleStartActionAt = nil
             }
         }
 
         if !isActive {
+            if !isAwaitingPreStartGrace {
+                if !startRejected {
+                    if startTask != nil && startTaskHasFiredStart {
+                        startTaskRejected = true
+                    }
+                    pendingLockAfterStart = false
+                    pendingHoldEnd = false
+                    pendingForcedStop = false
+                    pendingHoldEndStopUptime = nil
+                    pendingHoldEndEffectiveUptime = nil
+                    activeCaptureGeneration = nil
+                    clearDeferredLockChordAction()
+                    invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
+                }
+                memoHoldSessionActive = false
+                if holdTriggerReleaseConfirmationTask != nil {
+                    clearHoldTriggerReleaseConfirmationTask()
+                    if !triggerStillDown {
+                        fnDown = false
+                        currentTriggerDownUptime = nil
+                        lockChordKeyDown = false
+                        activeLockChordDownTimestamp = nil
+                        refreshEventTapModeIfNeeded()
+                    }
+                }
+            }
             pendingLockedStop = false
-            pendingLockAfterStart = false
             // Note: lockChordKeyDown is intentionally NOT cleared here — it is
             // reset by the spacebar-up / trigger-up events.  Clearing it during
             // the async stop callback creates a race where a duplicate spacebar
             // event (HID + CGEventTap both fire for the same press) slips past
             // the guard and phantom-locks with no active recording.
-            suppressNextTriggerUpEnd = false
-            clearHoldTriggerReleaseConfirmationTask()
-            toggleTapEligible = false
-            toggleTapInvalidated = false
-            clearDeferredLockChordAction()
-            clearToggleTapRescueTask()
+            let preserveInProgressToggleTap = !isToggleDictationSessionInProgress
+                && fnDown
+                && toggleTapEligible
+                && (!activeRetiredHoldTasks.isEmpty || activeHoldEndTask != nil)
+            if !preserveInProgressToggleTap {
+                toggleTapEligible = false
+                toggleTapInvalidated = false
+                clearToggleTapRescueTask()
+            }
 
-            if !isToggleDictationFinishing, pendingToggleRestart {
+            if !isAwaitingPreStartGrace,
+               !belongsToPriorHoldGeneration,
+               !startRejected,
+               !isToggleDictationFinishing,
+               pendingToggleRestart,
+               mode == .toggle {
                 pendingToggleRestart = false
                 Task { @MainActor [weak self] in
                     self?.startToggleDictation()
@@ -738,6 +1290,55 @@ final class HotkeyManager {
             || spaceChordSuppressionState.requiresActiveSuppression()
     }
 
+    nonisolated private func evaluateTapEvent(
+        eventType type: CGEventType,
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        eventUptime: TimeInterval
+    ) -> TapEventEvaluation {
+        let triggerWasDown = spaceChordSuppressionState.anyObservedTriggerDown()
+        spaceChordSuppressionState.observeEvent(eventType: type, keyCode: keyCode, flags: flags)
+        let triggerIsDown = spaceChordSuppressionState.anyObservedTriggerDown()
+
+        let triggerBecameDown: Bool
+        if !triggerWasDown && triggerIsDown {
+            triggerBecameDown = true
+        } else {
+            triggerBecameDown = false
+            if triggerWasDown && !triggerIsDown {
+                armDoubleTapWindowDeadlineIfEnabled(from: eventUptime)
+            }
+        }
+
+        let shouldSuppressEvent = spaceChordSuppressionState.shouldSuppressEvent(
+            eventType: type,
+            keyCode: keyCode,
+            flags: flags
+        )
+        let shouldRefreshTapMode =
+            type == .flagsChanged
+            || keyCode == 49
+            || spaceChordSuppressionState.observesKeyCode(keyCode)
+            || shouldSuppressEvent
+
+        // Skip MainActor dispatch for typing keys we don't observe and that can't affect trigger state.
+        let isKeyEvent = type == .keyDown || type == .keyUp
+        let mustDispatch =
+            !isKeyEvent
+            || keyCode == Self.escapeKeyCode
+            || keyCode == 49
+            || spaceChordSuppressionState.observesKeyCode(keyCode)
+            || triggerIsDown
+            || isDoubleTapWindowActive(now: eventUptime)
+
+        return TapEventEvaluation(
+            triggerBecameDown: triggerBecameDown,
+            shouldSuppressEvent: shouldSuppressEvent,
+            shouldRefreshTapMode: shouldRefreshTapMode,
+            mustDispatch: mustDispatch
+        )
+    }
+
     private func installTap() {
         guard eventTap == nil else { return }
 
@@ -763,37 +1364,32 @@ final class HotkeyManager {
                 return Unmanaged.passUnretained(event)
             }
 
-            // Extract scalar values synchronously — CGEvent is not Sendable
-            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            // Extract scalar values synchronously — CGEvent is not Sendable.
+            // The field is an Int64 and a trap here would take down the tap.
+            let keyCode = HotkeyManager.eventKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            manager.spaceChordSuppressionState.observeEvent(eventType: type, keyCode: keyCode, flags: flags)
-            let shouldSuppressEvent = manager.spaceChordSuppressionState.shouldSuppressEvent(
+            // Space keeps its source press time so a late copy still dedupes
+            // against the consumed press (see sourceUptime(ofEventTimestamp:)).
+            let eventUptime = keyCode == 49
+                ? HotkeyManager.sourceUptime(ofNanoseconds: event.timestamp)
+                : HotkeyManager.uptime(ofEventTimestamp: event.timestamp)
+            let isAutorepeat = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let evaluation = manager.evaluateTapEvent(
                 eventType: type,
                 keyCode: keyCode,
-                flags: flags
+                flags: flags,
+                eventUptime: eventUptime
             )
-            let shouldRefreshTapMode =
-                type == .flagsChanged
-                || keyCode == 49
-                || manager.spaceChordSuppressionState.observesKeyCode(keyCode)
-                || shouldSuppressEvent
-
-            // Skip MainActor dispatch for typing keys we don't observe and that can't affect trigger state.
-            let isKeyEvent = type == .keyDown || type == .keyUp
-            let mustDispatch =
-                !isKeyEvent
-                || keyCode == HotkeyManager.escapeKeyCode
-                || keyCode == 49
-                || manager.spaceChordSuppressionState.observesKeyCode(keyCode)
-                || manager.spaceChordSuppressionState.anyObservedTriggerDown()
-
-            if mustDispatch {
-                Task { @MainActor in manager.handleRawEvent(eventType: type, keyCode: keyCode, flags: flags) }
+            if evaluation.triggerBecameDown {
+                manager.triggerDownOffMainHandler.withLock { $0 }?()
             }
-            if shouldRefreshTapMode {
+            if evaluation.mustDispatch {
+                Task { @MainActor in manager.handleRawEvent(eventType: type, keyCode: keyCode, flags: flags, eventUptime: eventUptime, isAutorepeat: isAutorepeat) }
+            }
+            if evaluation.shouldRefreshTapMode {
                 Task { @MainActor in manager.refreshEventTapModeIfNeeded() }
             }
-            return shouldSuppressEvent ? nil : Unmanaged.passUnretained(event)
+            return evaluation.shouldSuppressEvent ? nil : Unmanaged.passUnretained(event)
         }
 
         // An active (.defaultTap) tap makes every keystroke on the system wait on
@@ -992,11 +1588,29 @@ final class HotkeyManager {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled else { break }
-                await MainActor.run { [weak self] in
-                    self?.reenableEventTapIfNeeded()
-                }
+                await self?.reenableEventTapAfterBackgroundProbe()
             }
         }
+    }
+
+    /// `CGEvent.tapIsEnabled` is a synchronous WindowServer round trip. Asked
+    /// from the main actor every 5 s, it hung the app whenever WindowServer
+    /// was busy (APPLE-IOS-A0). The watchdog probes from a background task
+    /// (not the input thread, which must keep servicing the tap) and returns
+    /// to the main actor only for the rare re-enable.
+    private func reenableEventTapAfterBackgroundProbe() async {
+        if let tapReenableBlockedUntil, Date() < tapReenableBlockedUntil { return }
+        guard eventTapRequestedMode == desiredEventTapMode else {
+            refreshEventTapModeIfNeeded()
+            return
+        }
+        guard let tap = eventTap else { return }
+        let probe = EventTapProbe(tap: tap)
+        let isEnabled = await Task.detached(priority: .utility) { probe.isEnabled() }.value
+        // The tap may have been replaced or put on timeout backoff meanwhile.
+        guard !isEnabled, eventTap === tap else { return }
+        if let tapReenableBlockedUntil, Date() < tapReenableBlockedUntil { return }
+        CGEvent.tapEnable(tap: tap, enable: true)
     }
 
     private func stopEventTapWatchdogIfNeeded() {
@@ -1037,6 +1651,34 @@ final class HotkeyManager {
         refreshTriggerState(source: "poll")
     }
 
+    nonisolated private func evaluateHIDEvent(
+        usagePage: UInt32,
+        usage: UInt32,
+        intValue: CFIndex,
+        eventUptime: TimeInterval
+    ) -> Bool {
+        let isPressed = intValue != 0
+        let triggerWasDown = spaceChordSuppressionState.anyObservedTriggerDown()
+        let observedTrigger = spaceChordSuppressionState.observeHIDEvent(
+            usagePage: usagePage,
+            usage: usage,
+            isPressed: isPressed
+        )
+        let triggerIsDown = spaceChordSuppressionState.anyObservedTriggerDown()
+
+        let triggerBecameDown: Bool
+        if !triggerWasDown && triggerIsDown {
+            triggerBecameDown = true
+        } else {
+            triggerBecameDown = false
+            if observedTrigger && !isPressed && !triggerIsDown {
+                armDoubleTapWindowDeadlineIfEnabled(from: eventUptime)
+            }
+        }
+
+        return triggerBecameDown
+    }
+
     private func installHIDManagerIfNeeded(hasInputMonitoringPermission: Bool) {
         guard shouldObserveHIDKeyboard else { return }
         // IOHIDManagerOpen against keyboard devices can make macOS surface the
@@ -1067,8 +1709,21 @@ final class HotkeyManager {
             let usagePage = UInt32(IOHIDElementGetUsagePage(element))
             let usage = UInt32(IOHIDElementGetUsage(element))
             let intValue = IOHIDValueGetIntegerValue(value)
+            let isSpacebar = usagePage == UInt32(kHIDPage_KeyboardOrKeypad) && usage == 0x2C
+            let eventUptime = isSpacebar
+                ? HotkeyManager.sourceUptime(ofMachTicks: IOHIDValueGetTimeStamp(value))
+                : HotkeyManager.uptime(ofEventTimestamp: IOHIDValueGetTimeStamp(value))
+            let triggerBecameDown = manager.evaluateHIDEvent(
+                usagePage: usagePage,
+                usage: usage,
+                intValue: intValue,
+                eventUptime: eventUptime
+            )
+            if triggerBecameDown {
+                manager.triggerDownOffMainHandler.withLock { $0 }?()
+            }
             Task { @MainActor in
-                manager.handleHIDValue(usagePage: usagePage, usage: usage, intValue: intValue)
+                manager.handleHIDValue(usagePage: usagePage, usage: usage, intValue: intValue, eventUptime: eventUptime)
             }
         }, Unmanaged.passUnretained(self).toOpaque())
         inputRunLoop.performSync { runLoop in
@@ -1098,7 +1753,9 @@ final class HotkeyManager {
         stopInputRunLoopIfIdle()
     }
 
-    private func handleHIDValue(usagePage: UInt32, usage: UInt32, intValue: CFIndex) {
+    private func handleHIDValue(usagePage: UInt32, usage: UInt32, intValue: CFIndex, eventUptime: TimeInterval? = nil) {
+        handlingEventUptime = eventUptime
+        defer { handlingEventUptime = nil }
         guard shouldObserveHIDKeyboard else { return }
         let isPressed = intValue != 0
         let keyboardPage = UInt32(kHIDPage_KeyboardOrKeypad)
@@ -1122,12 +1779,15 @@ final class HotkeyManager {
         }
         if isLeftControlUsage || isRightControlUsage {
             hidControlDown = isPressed
+            if isPressed && !isControlConfiguredAsTrigger {
+                invalidateDoubleTapCandidate()
+            }
         }
         if isSpacebarUsage {
             if isPressed {
-                handleLockChordKeyDown()
+                handleLockChordKeyDown(eventUptime: eventUptime)
             } else {
-                handleLockChordKeyUp()
+                handleLockChordKeyUp(eventUptime: eventUptime)
             }
             return
         }
@@ -1156,7 +1816,15 @@ final class HotkeyManager {
 
     /// Handles pre-extracted event data from the CGEventTap callback.
     /// Values are extracted synchronously in the callback to avoid passing CGEvent across actor boundaries.
-    private func handleRawEvent(eventType: CGEventType, keyCode: UInt16, flags: CGEventFlags) {
+    private func handleRawEvent(
+        eventType: CGEventType,
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        eventUptime: TimeInterval? = nil,
+        isAutorepeat: Bool = false
+    ) {
+        handlingEventUptime = eventUptime
+        defer { handlingEventUptime = nil }
         let modifierFlags = NSEvent.ModifierFlags(rawValue: UInt(flags.rawValue))
 
         switch eventType {
@@ -1164,16 +1832,29 @@ final class HotkeyManager {
             handleFlagsChanged(modifierFlags: modifierFlags, keyCode: keyCode)
         case .keyDown, .keyUp:
             let appKitType: NSEvent.EventType = eventType == .keyDown ? .keyDown : .keyUp
-            handleKeyEvent(type: appKitType, keyCode: keyCode)
+            handleKeyEvent(type: appKitType, keyCode: keyCode, eventUptime: eventUptime, isAutorepeat: isAutorepeat)
         default:
             break
         }
     }
 
     private func handleAppKitEvent(_ event: NSEvent) {
+        let now = nowProvider()
+        let eventUptime: TimeInterval
+        if (event.type == .keyDown || event.type == .keyUp), event.keyCode == 49 {
+            // Space keeps its source press time even when delivered late.
+            eventUptime = Self.sourceUptime(ofAppKitTimestamp: event.timestamp, now: now)
+        } else {
+            eventUptime = (event.timestamp > 0 && abs(now - event.timestamp) <= Self.maximumEventClockSkew)
+                ? event.timestamp
+                : now
+        }
+        handlingEventUptime = eventUptime
+        defer { handlingEventUptime = nil }
         switch event.type {
         case .keyDown, .keyUp:
-            handleKeyEvent(type: event.type, keyCode: event.keyCode)
+            let isAutorepeat = event.type == .keyDown && event.isARepeat
+            handleKeyEvent(type: event.type, keyCode: event.keyCode, eventUptime: eventUptime, isAutorepeat: isAutorepeat)
         case .systemDefined:
             handleSystemDefinedEvent(event)
         default:
@@ -1183,6 +1864,16 @@ final class HotkeyManager {
 
     private func handleFlagsChanged(modifierFlags: NSEvent.ModifierFlags, keyCode: UInt16) {
         handleCommandChord(modifierFlags: modifierFlags)
+
+        let hasNonTriggerModifier = hasNonTriggerModifierPressed(
+            modifierFlags: modifierFlags,
+            changedKeyCode: keyCode
+        )
+        nonTriggerModifierHeld = hasNonTriggerModifier
+        let isCapsLockToggle = keyCode == 57 && !customKeyCodes.contains(57)
+        if hasNonTriggerModifier || isCapsLockToggle {
+            invalidateDoubleTapCandidate()
+        }
 
         let modifierPressed = isCustomModifierPressed(
             modifierFlags: modifierFlags,
@@ -1202,10 +1893,54 @@ final class HotkeyManager {
            fnDown,
            modifierPressed,
            !isObservedTriggerKeyCode(keyCode) {
-            invalidateToggleTapCandidate()
+            let isControlMemoChordPromotion =
+                (keyCode == 59 || keyCode == 62)
+                && !isControlConfiguredAsTrigger
+                && !isToggleDictationSessionInProgress
+            if !isControlMemoChordPromotion {
+                invalidateToggleTapCandidate()
+            }
         }
 
         refreshTriggerState(source: "flagsChanged")
+    }
+
+    private func hasNonTriggerModifierPressed(
+        modifierFlags: NSEvent.ModifierFlags,
+        changedKeyCode: UInt16
+    ) -> Bool {
+        if modifierFlags.contains(.function),
+           !shouldObserveFnTrigger,
+           !customKeyCodes.contains(63),
+           !customKeyCodes.contains(0xB3) {
+            return true
+        }
+
+        let families: [(NSEvent.ModifierFlags, UInt16, UInt16)] = [
+            (.shift, 56, 60),
+            (.control, 59, 62),
+            (.option, 58, 61),
+            (.command, 55, 54),
+        ]
+        for (familyFlag, leftCode, rightCode) in families where modifierFlags.contains(familyFlag) {
+            let leftObserved = isObservedTriggerKeyCode(leftCode)
+            let rightObserved = isObservedTriggerKeyCode(rightCode)
+            if !leftObserved && !rightObserved {
+                return true
+            }
+            if !leftObserved,
+               SideSpecificModifierKey.isPressed(keyCode: leftCode, modifierFlags: modifierFlags) == true
+                || (changedKeyCode == leftCode && isCustomModifierPressed(modifierFlags: modifierFlags, keyCode: leftCode)) {
+                return true
+            }
+            if !rightObserved,
+               SideSpecificModifierKey.isPressed(keyCode: rightCode, modifierFlags: modifierFlags) == true
+                || (changedKeyCode == rightCode && isCustomModifierPressed(modifierFlags: modifierFlags, keyCode: rightCode)) {
+                return true
+            }
+        }
+
+        return false
     }
 
     private func handleCommandChord(modifierFlags: NSEvent.ModifierFlags) {
@@ -1214,6 +1949,10 @@ final class HotkeyManager {
             shiftDown: modifierFlags.contains(.shift),
             configuration: captureTriggerConfiguration
         )
+
+        if transition.shouldCancelPendingHoldTrigger || transition.action != nil {
+            invalidateDoubleTapCandidate()
+        }
 
         if transition.shouldCancelPendingHoldTrigger {
             cancelPendingTriggerForCommandChord()
@@ -1239,10 +1978,19 @@ final class HotkeyManager {
         }
     }
 
-    private func handleKeyEvent(type: NSEvent.EventType, keyCode: UInt16) {
+    private func handleKeyEvent(
+        type: NSEvent.EventType,
+        keyCode: UInt16,
+        eventUptime: TimeInterval? = nil,
+        isAutorepeat: Bool = false
+    ) {
         if keyCode == Self.escapeKeyCode {
             handleEscapeKeyEvent(type: type)
             return
+        }
+
+        if type == .keyDown, keyCode != 49, !isObservedTriggerKeyCode(keyCode) {
+            invalidateDoubleTapCandidate()
         }
 
         if customKeyCodes.contains(keyCode), !KeyCodeNames.isModifierKey(keyCode) {
@@ -1281,9 +2029,9 @@ final class HotkeyManager {
         if keyCode == 49 {
             switch type {
             case .keyDown:
-                handleLockChordKeyDown()
+                handleLockChordKeyDown(eventUptime: eventUptime, isAutorepeat: isAutorepeat)
             case .keyUp:
-                handleLockChordKeyUp()
+                handleLockChordKeyUp(eventUptime: eventUptime)
             default:
                 break
             }
@@ -1308,10 +2056,24 @@ final class HotkeyManager {
         }
     }
 
+    /// Key code from a CGEvent's Int64 keycode field. A value outside UInt16
+    /// maps to `.max`, which matches no observed key, instead of trapping
+    /// inside the event tap.
+    nonisolated static func eventKeyCode(_ rawValue: Int64) -> UInt16 {
+        UInt16(exactly: rawValue) ?? .max
+    }
+
+    /// Packed key data of a `.systemDefined` event lives in the low 32 bits of
+    /// `data1`. `data1` is a 64-bit Int, and `Int32(data1)` trapped on events
+    /// whose value doesn't fit (APPLE-IOS-YH, mostly macOS 27).
+    nonisolated static func systemDefinedKeyData(_ data1: Int) -> UInt32 {
+        UInt32(truncatingIfNeeded: data1)
+    }
+
     private func handleSystemDefinedEvent(_ event: NSEvent) {
         guard shouldObserveFnTrigger else { return }
 
-        let rawData = UInt32(bitPattern: Int32(event.data1))
+        let rawData = Self.systemDefinedKeyData(event.data1)
         let keyCode = UInt16((rawData & 0xFFFF0000) >> 16)
         let state = UInt8((rawData & 0x0000FF00) >> 8)
         let isDown = state == 0x0A
@@ -1329,11 +2091,15 @@ final class HotkeyManager {
     }
 
     private var isToggleDictationSessionInProgress: Bool {
-        mode == .toggle && toggleDictationState != .idle
+        toggleDictationState != .idle
     }
 
     private var isMemoHoldSessionInProgress: Bool {
-        activeMode == .memo && (recordingActive || startTask != nil || recordingLocked)
+        activeMode == .memo && (memoHoldSessionActive || recordingActive || startTask != nil || recordingLocked)
+    }
+
+    private var isControlCurrentlyPressed: Bool {
+        (hidControlDown || flagsControlDown || pollControlDown) && !isControlConfiguredAsTrigger
     }
 
     private func beginToggleTapCandidate() {
@@ -1345,6 +2111,7 @@ final class HotkeyManager {
 
     private func invalidateToggleTapCandidate() {
         guard toggleTapEligible else { return }
+        captureGestureStartedUptime = nil
         toggleTapInvalidated = true
         clearToggleTapRescueTask()
     }
@@ -1377,7 +2144,7 @@ final class HotkeyManager {
             noteToggleStopAction(at: now)
             requestToggleDictationStop()
         case .stopping:
-            guard !toggleStopFinalizing else {
+            guard mode == .toggle, !toggleStopFinalizing else {
                 lastTriggerSource = "toggle: finishingSuppressed"
                 return
             }
@@ -1387,18 +2154,35 @@ final class HotkeyManager {
     }
 
     private func startToggleDictation(startedAt: Date = Date()) {
+        let resolvedPriorEndTask = activeHoldEndTask?.task ?? activeRetiredHoldTasks.max(by: { $0.key < $1.key })?.value
         activeMode = .dictation
         toggleDictationState = .starting
         toggleStartActionAt = startedAt
+        pendingPriorEndTask = resolvedPriorEndTask
         startTask?.cancel()
+        startTaskHasFiredStart = false
+        startTaskCaptureGeneration = nil
+        startTaskRejected = false
         startTask = Task { [weak self] in
-            await self?.fireStart(mode: .dictation)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
+            if let resolvedPriorEndTask {
+                await resolvedPriorEndTask.value
+                guard !Task.isCancelled else { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            guard self.toggleDictationState == .starting else {
                 self.startTask = nil
-                if self.toggleDictationState == .starting {
-                    self.toggleDictationState = self.recordingActive ? .active : .idle
-                }
+                self.startTaskHasFiredStart = false
+                self.pendingPriorEndTask = nil
+                return
+            }
+            self.startTaskHasFiredStart = true
+            self.pendingPriorEndTask = nil
+            await self.fireStart(mode: .dictation)
+            guard !Task.isCancelled else { return }
+            self.startTask = nil
+            self.startTaskHasFiredStart = false
+            if self.toggleDictationState == .starting {
+                self.toggleDictationState = self.recordingActive ? .active : .idle
             }
         }
     }
@@ -1457,23 +2241,46 @@ final class HotkeyManager {
         isObservedTriggerKeyCode(keyCode) && (KeyCodeNames.isModifierKey(keyCode) || keyCode == 0xB3)
     }
 
-    private func handleLockChordKeyDown() {
+    private func isDuplicateOfConsumedGapSpaceDown(at timestamp: TimeInterval, isAutorepeat: Bool = false) -> Bool {
+        guard let consumed = consumedGapSpacePress else { return false }
+        // A copy of the consumed down carries the same source press time.
+        if abs(timestamp - consumed.downTimestamp) <= Self.consumedGapSpaceExactCopyTolerance {
+            return true
+        }
+        // Once the consumed press's release has been seen, only a down that
+        // happened before that release can be a copy of it; anything after is a
+        // new physical press (another keyboard included).
+        if let upTimestamp = consumed.upTimestamp {
+            return timestamp < upTimestamp
+        }
+        // Still held: its autorepeats are the same press, whatever their time.
+        if consumed.awaitingUp, isAutorepeat {
+            return true
+        }
+        return timestamp <= consumed.downTimestamp + Self.consumedGapSpaceTimestampEpsilon
+    }
+
+    private func isDuplicateOfConsumedGapSpaceUp(at timestamp: TimeInterval) -> Bool {
+        guard let consumed = consumedGapSpacePress, !consumed.awaitingUp else { return false }
+        if timestamp <= consumed.downTimestamp + Self.consumedGapSpaceTimestampEpsilon {
+            return true
+        }
+        if let upTimestamp = consumed.upTimestamp,
+           timestamp <= upTimestamp + Self.consumedGapSpaceTimestampEpsilon {
+            return true
+        }
+        return false
+    }
+
+    private func handleLockChordKeyDown(eventUptime: TimeInterval? = nil, isAutorepeat: Bool = false) {
         defer { refreshEventTapModeIfNeeded() }
-
-        guard holdToTalkLockEnabled else {
-            if mode == .toggle, fnDown {
-                invalidateToggleTapCandidate()
-            }
+        let eventTimestamp = eventUptime ?? currentUptime()
+        if isDuplicateOfConsumedGapSpaceDown(at: eventTimestamp, isAutorepeat: isAutorepeat) {
             return
         }
-
-        if mode == .toggle, !isMemoHoldSessionInProgress {
-            invalidateToggleTapCandidate()
-            return
-        }
-        guard !lockChordKeyDown else { return }
-        lockChordKeyDown = true
-        lockChordGraceTask?.cancel()
+        consumedGapSpacePress?.awaitingUp = false
+        let wasAwaitingDoubleTap = isAwaitingDoubleTapSecondPress
+        invalidateDoubleTapCandidate(endCaptureIfAwaiting: true)
 
         let triggerPressed = fnDown
             || hidTriggerPressed
@@ -1482,6 +2289,51 @@ final class HotkeyManager {
             || systemTriggerDown
             || pollTriggerDown
             || customTriggerPressed
+
+        if wasAwaitingDoubleTap && !triggerPressed {
+            consumedGapSpacePress = ConsumedGapSpacePress(
+                downTimestamp: eventTimestamp,
+                upTimestamp: nil,
+                awaitingUp: true
+            )
+            return
+        }
+
+        guard holdToTalkLockEnabled else {
+            if mode == .toggle, fnDown {
+                invalidateToggleTapCandidate()
+            }
+            return
+        }
+
+        if mode == .toggle,
+           !isMemoHoldSessionInProgress,
+           !(isControlCurrentlyPressed && triggerPressed && !isToggleDictationSessionInProgress) {
+            invalidateToggleTapCandidate()
+            return
+        }
+        guard !lockChordKeyDown else { return }
+        if !triggerPressed && !recordingLocked && (startTask != nil || recordingActive) {
+            return
+        }
+        lockChordKeyDown = true
+        activeLockChordDownTimestamp = eventTimestamp
+        lockChordGraceTask?.cancel()
+
+        if mode == .toggle,
+           isControlCurrentlyPressed,
+           !isMemoHoldSessionInProgress,
+           !recordingLocked,
+           !isToggleDictationSessionInProgress,
+           triggerPressed {
+            toggleTapEligible = false
+            toggleTapInvalidated = false
+            clearToggleTapRescueTask()
+            pendingLockAfterStart = true
+            beginHoldRecording(controlHeld: true)
+            lastTriggerSource = "spaceChord: lockPending"
+            return
+        }
 
         if recordingLocked {
             guard triggerPressed else {
@@ -1496,6 +2348,7 @@ final class HotkeyManager {
                 completeLockedStopUsingChord()
             } else {
                 fnDown = true
+                currentTriggerDownUptime = currentUptime()
                 pendingLockedStop = true
                 deferredLockChordAction = .stopAfterTrigger
                 lastTriggerSource = "spaceChord: stopPending"
@@ -1503,24 +2356,26 @@ final class HotkeyManager {
             return
         }
 
-        if startTask != nil {
-            recordingLocked = true
-            pendingLockAfterStart = true
-            pendingHoldEnd = false
-            deferredLockChordAction = .lockAfterTrigger
-            lastTriggerSource = "spaceChord: lockPending"
-            return
-        }
-
-        if recordingActive {
-            clearDeferredLockChordAction()
-            requestRecordingLock()
+        if pendingForcedStop || suppressNextTriggerUpEnd {
             return
         }
 
         if !triggerPressed {
             pendingLockAfterStart = true
             pendingHoldEnd = false
+            pendingHoldEndStopUptime = nil
+            pendingHoldEndEffectiveUptime = nil
+            deferredLockChordAction = .lockAfterTrigger
+            lastTriggerSource = "spaceChord: lockPending"
+            return
+        }
+
+        if startTask != nil {
+            recordingLocked = true
+            pendingLockAfterStart = true
+            pendingHoldEnd = false
+            pendingHoldEndStopUptime = nil
+            pendingHoldEndEffectiveUptime = nil
             deferredLockChordAction = .lockAfterTrigger
             lastTriggerSource = "spaceChord: lockPending"
             return
@@ -1530,10 +2385,31 @@ final class HotkeyManager {
         requestRecordingLock()
     }
 
-    private func handleLockChordKeyUp() {
+    private func handleLockChordKeyUp(eventUptime: TimeInterval? = nil) {
         defer { refreshEventTapModeIfNeeded() }
+        let eventTimestamp = eventUptime ?? currentUptime()
+
+        if let consumed = consumedGapSpacePress,
+           consumed.awaitingUp,
+           eventTimestamp >= consumed.downTimestamp {
+            consumedGapSpacePress?.upTimestamp = eventTimestamp
+            consumedGapSpacePress?.awaitingUp = false
+            lockChordKeyDown = false
+            activeLockChordDownTimestamp = nil
+            clearPendingLockIfIdle()
+            return
+        }
+
+        if let activeDown = activeLockChordDownTimestamp, eventTimestamp < activeDown {
+            return
+        }
+
+        if !lockChordKeyDown && isDuplicateOfConsumedGapSpaceUp(at: eventTimestamp) {
+            return
+        }
 
         lockChordKeyDown = false
+        activeLockChordDownTimestamp = nil
 
         guard deferredLockChordAction != .none, !fnDown else {
             clearPendingLockIfIdle()
@@ -1562,10 +2438,7 @@ final class HotkeyManager {
             || pollTriggerDown
             || customTriggerPressed
 
-        let isControlPressed = (hidControlDown
-            || flagsControlDown
-            || pollControlDown)
-            && !isControlConfiguredAsTrigger
+        let isControlPressed = isControlCurrentlyPressed
 
         handleTriggerState(isPressed: isTriggerPressed, controlHeld: isControlPressed, source: source)
     }
@@ -1580,7 +2453,9 @@ final class HotkeyManager {
         }
 
         if isPressed {
-            clearHoldTriggerReleaseConfirmationTask()
+            if holdTriggerReleaseConfirmationTask != nil {
+                clearHoldTriggerReleaseConfirmationTask()
+            }
         }
 
         if isPressed && !fnDown {
@@ -1602,22 +2477,29 @@ final class HotkeyManager {
 
     private func onTriggerDown(controlHeld: Bool) {
         clearHoldTriggerReleaseConfirmationTask()
+        suppressNextTriggerUpEnd = false
+        let now = currentUptime()
 
         if recordingLocked {
+            invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
             if deferredLockChordAction == .stopAfterTrigger {
                 fnDown = true
+                currentTriggerDownUptime = now
                 clearDeferredLockChordAction()
                 completeLockedStopUsingChord()
                 return
             }
 
             fnDown = true
+            currentTriggerDownUptime = now
             pendingLockedStop = true
             lastTriggerSource = "lockedTrigger: stopPending"
             return
         }
 
-        if mode == .toggle, isToggleDictationSessionInProgress {
+        if isToggleDictationSessionInProgress {
+            invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
+            currentTriggerDownUptime = now
             switch toggleDictationState {
             case .starting, .active, .stopping:
                 beginToggleTapCandidate()
@@ -1629,11 +2511,53 @@ final class HotkeyManager {
             return
         }
 
+        let canTrackDoubleTap =
+            mode == .hold
+            && doubleTapLockEnabled
+            && !controlHeld
+            && !lockChordKeyDown
+            && deferredLockChordAction == .none
+            && !pendingLockAfterStart
+            && !nonTriggerModifierHeld
+
+        var priorEndTask: Task<Void, Never>?
+        if case .awaitingSecondPress(let firstReleasedAt, let captureGeneration) = doubleTapPhase {
+            let gap = now - firstReleasedAt
+            if canTrackDoubleTap,
+               !pendingForcedStop,
+               activeCaptureGeneration == captureGeneration,
+               activeMode == .dictation,
+               gap >= 0,
+               gap <= Self.doubleTapMaxGapDuration {
+                clearDoubleTapGapTimer()
+                clearDoubleTapWindowDeadline()
+                doubleTapPhase = .secondPressDown(startedAt: now, captureGeneration: captureGeneration)
+                fnDown = true
+                currentTriggerDownUptime = now
+                pendingHoldEnd = false
+                pendingHoldEndStopUptime = nil
+                pendingHoldEndEffectiveUptime = nil
+                lastTriggerSource = "doubleTap: secondDown"
+                return
+            }
+            clearDoubleTapGapTimer()
+            clearDoubleTapWindowDeadline()
+            doubleTapPhase = .idle
+            priorEndTask = endActiveHoldCaptureForReplacement(
+                expectedGeneration: captureGeneration,
+                stopUptime: firstReleasedAt,
+                effectiveEndUptime: firstReleasedAt
+            )
+        }
+
+        captureGestureStartedUptime = now
+        onCapturePreparation?()
+
         if mode == .toggle, !controlHeld, !isMemoHoldSessionInProgress {
+            invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
+            currentTriggerDownUptime = now
             switch toggleDictationState {
-            case .idle:
-                beginToggleTapCandidate()
-            case .starting, .active:
+            case .idle, .starting, .active:
                 beginToggleTapCandidate()
             case .stopping:
                 fnDown = true
@@ -1643,45 +2567,229 @@ final class HotkeyManager {
             return
         }
 
-        beginHoldRecording(controlHeld: controlHeld)
+        currentTriggerDownUptime = now
+        let captureGeneration = beginHoldRecording(controlHeld: controlHeld, after: priorEndTask)
+        if canTrackDoubleTap {
+            doubleTapPhase = .firstPressDown(startedAt: now, captureGeneration: captureGeneration)
+        } else {
+            doubleTapPhase = .idle
+        }
     }
 
-    private func beginHoldRecording(controlHeld: Bool) {
+    @discardableResult
+    private func beginHoldRecording(
+        controlHeld: Bool,
+        after priorEndTask: Task<Void, Never>? = nil
+    ) -> UInt64 {
+        let resolvedPriorEndTask: Task<Void, Never>?
+        if let priorEndTask {
+            resolvedPriorEndTask = priorEndTask
+        } else if startTask != nil && startTaskHasFiredStart {
+            resolvedPriorEndTask = endActiveHoldCaptureForReplacement(
+                expectedGeneration: startTaskCaptureGeneration,
+                stopUptime: pendingHoldEndStopUptime ?? currentUptime(),
+                effectiveEndUptime: pendingHoldEndEffectiveUptime
+            )
+        } else if let existingEndTask = activeHoldEndTask?.task {
+            resolvedPriorEndTask = existingEndTask
+        } else {
+            resolvedPriorEndTask = activeRetiredHoldTasks.max(by: { $0.key < $1.key })?.value
+        }
+
         fnDown = true
+        if currentTriggerDownUptime == nil {
+            currentTriggerDownUptime = currentUptime()
+        }
         chordMode = controlHeld ? .memo : .dictation
         pendingHoldEnd = false
+        pendingForcedStop = false
+        pendingHoldEndStopUptime = nil
+        pendingHoldEndEffectiveUptime = nil
+        pendingPriorEndTask = resolvedPriorEndTask
+        holdStartInitiatedUptime = nowProvider()
+        hasPromotedCurrentHoldToMemo = false
+        memoHoldSessionActive = controlHeld
         if pendingLockAfterStart || lockChordKeyDown || deferredLockChordAction == .lockAfterTrigger {
             recordingLocked = true
             clearDeferredLockChordAction()
         }
 
         activeMode = chordMode
+        holdCaptureGeneration &+= 1
+        let captureGeneration = holdCaptureGeneration
+        activeCaptureGeneration = captureGeneration
         startTask?.cancel()
+        startTaskHasFiredStart = false
+        startTaskCaptureGeneration = captureGeneration
+        startTaskRejected = false
         let startedMode = activeMode
         let shouldWaitForCommandChord = shouldDelayHoldStartForCommandChord(controlHeld: controlHeld)
+        let commandChordSleep = self.commandChordSleep
         startTask = Task { [weak self] in
-            if shouldWaitForCommandChord {
-                try? await Task.sleep(for: Self.commandChordGraceDuration)
+            if let resolvedPriorEndTask {
+                await resolvedPriorEndTask.value
                 guard !Task.isCancelled else { return }
             }
-            await self?.fireStart(mode: startedMode)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.startTask = nil
-                if self.pendingLockAfterStart {
-                    self.requestRecordingLock()
-                }
-                guard self.pendingHoldEnd, !self.fnDown else { return }
-                self.pendingHoldEnd = false
-                Task { [weak self] in
-                    await self?.fireEnd(mode: startedMode)
-                }
+            if shouldWaitForCommandChord {
+                try? await commandChordSleep(Self.commandChordGraceDuration)
+                guard !Task.isCancelled else { return }
             }
+            await self?.runHoldStartTask(
+                mode: startedMode,
+                captureGeneration: captureGeneration
+            )
         }
+        return captureGeneration
+    }
+
+    private func runHoldStartTask(
+        mode startedMode: DictationMode,
+        captureGeneration: UInt64,
+        lockSourceOnPending: String? = nil
+    ) async {
+        defer {
+            activeRetiredHoldTasks.removeValue(forKey: captureGeneration)
+        }
+        guard !Task.isCancelled,
+              startTaskCaptureGeneration == captureGeneration,
+              !startTaskRejected,
+              activeCaptureGeneration == captureGeneration else {
+            return
+        }
+        startTaskHasFiredStart = true
+        pendingPriorEndTask = nil
+        await fireStart(mode: startedMode)
+        if let retired = retiredHoldEnds.removeValue(forKey: captureGeneration) {
+            if !retired.startRejected && !Task.isCancelled {
+                await fireEnd(
+                    mode: retired.mode,
+                    stopUptime: retired.stopUptime,
+                    effectiveEndUptime: retired.effectiveEndUptime
+                )
+            }
+            return
+        }
+        guard !Task.isCancelled,
+              startTaskCaptureGeneration == captureGeneration else {
+            return
+        }
+        startTask = nil
+        startTaskHasFiredStart = false
+        startTaskCaptureGeneration = nil
+        let startWasRejected = startTaskRejected
+        startTaskRejected = false
+        guard !startWasRejected, activeCaptureGeneration == captureGeneration else {
+            pendingHoldEnd = false
+            pendingForcedStop = false
+            pendingHoldEndStopUptime = nil
+            pendingHoldEndEffectiveUptime = nil
+            pendingLockAfterStart = false
+            return
+        }
+        if pendingLockAfterStart && !pendingForcedStop {
+            let source = lockSourceOnPending
+                ?? (lastTriggerSource == "doubleTap: lockPending"
+                    ? "doubleTap: lock"
+                    : "spaceChord: lock")
+            requestRecordingLock(source: source)
+        }
+        guard pendingHoldEnd, (pendingForcedStop || !fnDown) else { return }
+        let stopUptime = pendingHoldEndStopUptime
+        let effectiveEndUptime = pendingHoldEndEffectiveUptime
+        pendingHoldEnd = false
+        pendingForcedStop = false
+        pendingHoldEndStopUptime = nil
+        pendingHoldEndEffectiveUptime = nil
+        if activeCaptureGeneration == captureGeneration {
+            activeCaptureGeneration = nil
+        }
+        scheduleHoldEnd(
+            mode: activeMode,
+            stopUptime: stopUptime,
+            effectiveEndUptime: effectiveEndUptime
+        )
     }
 
     private func updateChordMode(controlHeld: Bool) {
         chordMode = controlHeld ? .memo : .dictation
+        if controlHeld {
+            invalidateDoubleTapCandidate()
+        }
+        guard controlHeld, !recordingLocked else { return }
+
+        // Toggle mode: Trigger pressed slightly before Control promotes cleanly into a memo hold session.
+        if mode == .toggle,
+           !isToggleDictationSessionInProgress,
+           !isMemoHoldSessionInProgress,
+           !recordingActive,
+           startTask == nil {
+            toggleTapEligible = false
+            toggleTapInvalidated = false
+            clearToggleTapRescueTask()
+            beginHoldRecording(controlHeld: true)
+            return
+        }
+
+        guard activeMode == .dictation else { return }
+
+        // Hold mode: Trigger pressed slightly before Control while startTask has not yet fired dictation start.
+        if startTask != nil, !startTaskHasFiredStart {
+            promotePendingStartToMemo()
+            return
+        }
+
+        // Hold mode: Trigger pressed slightly before Control within the chord grace window after start fired.
+        if !hasPromotedCurrentHoldToMemo,
+           let startedAt = holdStartInitiatedUptime,
+           nowProvider() - startedAt <= Self.memoChordPromotionWindow {
+            promoteActiveHoldToMemo()
+        }
+    }
+
+    private func promotePendingStartToMemo() {
+        guard let captureGeneration = activeCaptureGeneration,
+              startTaskCaptureGeneration == captureGeneration,
+              !startTaskRejected else {
+            return
+        }
+        hasPromotedCurrentHoldToMemo = true
+        chordMode = .memo
+        activeMode = .memo
+        memoHoldSessionActive = true
+        let priorEndTask = pendingPriorEndTask
+        startTask?.cancel()
+        startTaskHasFiredStart = false
+        startTaskCaptureGeneration = captureGeneration
+        startTaskRejected = false
+        startTask = Task { [weak self] in
+            if let priorEndTask {
+                await priorEndTask.value
+                guard !Task.isCancelled else { return }
+            }
+            await self?.runHoldStartTask(
+                mode: .memo,
+                captureGeneration: captureGeneration
+            )
+        }
+    }
+
+    private func promoteActiveHoldToMemo() {
+        hasPromotedCurrentHoldToMemo = true
+        chordMode = .memo
+        activeMode = .memo
+        memoHoldSessionActive = true
+        let promoteHandler = onPromoteDictationToMemo
+        Task { [weak self] in
+            guard let self else { return }
+            if let promoteHandler {
+                let promoted = await promoteHandler()
+                if !promoted, self.activeMode == .memo, self.fnDown || self.recordingLocked {
+                    await self.fireStart(mode: .memo)
+                }
+            } else {
+                await self.fireStart(mode: .memo)
+            }
+        }
     }
 
     private func shouldDelayHoldStartForCommandChord(controlHeld: Bool) -> Bool {
@@ -1707,49 +2815,127 @@ final class HotkeyManager {
         guard fnDown, startTask != nil, !recordingActive else { return }
         startTask?.cancel()
         startTask = nil
+        startTaskHasFiredStart = false
+        startTaskCaptureGeneration = nil
+        startTaskRejected = false
         fnDown = false
+        currentTriggerDownUptime = nil
         pendingHoldEnd = false
+        pendingForcedStop = false
+        pendingHoldEndStopUptime = nil
+        pendingHoldEndEffectiveUptime = nil
         pendingLockAfterStart = false
+        pendingPriorEndTask = nil
         lockChordKeyDown = false
+        activeLockChordDownTimestamp = nil
+        activeCaptureGeneration = nil
+        clearDoubleTapGapTimer()
+        clearDoubleTapWindowDeadline()
+        doubleTapPhase = .idle
         clearDeferredLockChordAction()
         clearHoldTriggerReleaseConfirmationTask()
     }
 
-    private func onTriggerUp() {
+    private func onTriggerUp(uptime: TimeInterval? = nil) {
+        let eventUptime = uptime ?? currentUptime()
         clearHoldTriggerReleaseConfirmationTask()
         fnDown = false
+        currentTriggerDownUptime = nil
         lockChordKeyDown = false
+        activeLockChordDownTimestamp = nil
 
         if suppressNextTriggerUpEnd {
+            invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
             suppressNextTriggerUpEnd = false
             pendingLockedStop = false
             return
         }
 
-        if mode == .toggle, !isMemoHoldSessionInProgress, (toggleTapEligible || isToggleDictationSessionInProgress) {
+        if !isMemoHoldSessionInProgress,
+           ((mode == .toggle && toggleTapEligible) || isToggleDictationSessionInProgress) {
+            captureGestureEndedUptime = eventUptime
+            captureEffectiveEndUptime = nil
+            invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
             handleToggleTriggerUp()
             return
         }
 
         if recordingLocked {
+            invalidateDoubleTapCandidate(endCaptureIfAwaiting: false)
             if pendingLockedStop {
                 pendingLockedStop = false
+                pendingLockAfterStart = false
                 recordingLocked = false
-                let endingMode = activeMode
-                Task { [weak self] in
-                    await self?.fireEnd(mode: endingMode)
-                }
+                endActiveHoldCapture(stopUptime: eventUptime, effectiveEndUptime: nil, forceStop: true)
             }
             return
         }
 
-        if startTask != nil {
-            pendingHoldEnd = !(pendingLockAfterStart || lockChordKeyDown)
-        } else {
-            let endingMode = activeMode
-            Task { [weak self] in
-                await self?.fireEnd(mode: endingMode)
+        if mode == .hold, doubleTapLockEnabled, activeMode == .dictation {
+            switch doubleTapPhase {
+            case .firstPressDown(let startedAt, let captureGeneration):
+                let held = eventUptime - startedAt
+                if held >= 0,
+                   held <= Self.doubleTapMaxHoldDuration,
+                   activeCaptureGeneration == captureGeneration,
+                   !startTaskRejected {
+                    captureGestureEndedUptime = nil
+                    captureEffectiveEndUptime = nil
+                    doubleTapPhase = .awaitingSecondPress(
+                        firstReleasedAt: eventUptime,
+                        captureGeneration: captureGeneration
+                    )
+                    armDoubleTapWindowDeadline(from: eventUptime)
+                    armDoubleTapGapTimer(for: captureGeneration)
+                    lastTriggerSource = "doubleTap: awaitingSecondPress"
+                    return
+                }
+                clearDoubleTapGapTimer()
+                clearDoubleTapWindowDeadline()
+                doubleTapPhase = .idle
+                endActiveHoldCapture(
+                    expectedGeneration: captureGeneration,
+                    stopUptime: eventUptime,
+                    effectiveEndUptime: nil
+                )
+                return
+            case .secondPressDown(let startedAt, let captureGeneration):
+                let held = eventUptime - startedAt
+                clearDoubleTapGapTimer()
+                clearDoubleTapWindowDeadline()
+                doubleTapPhase = .idle
+                if held >= 0,
+                   held <= Self.doubleTapMaxHoldDuration,
+                   activeCaptureGeneration == captureGeneration,
+                   !startTaskRejected {
+                    captureGestureEndedUptime = nil
+                    captureEffectiveEndUptime = nil
+                    lockForDoubleTap(captureGeneration: captureGeneration)
+                    return
+                }
+                endActiveHoldCapture(
+                    expectedGeneration: captureGeneration,
+                    stopUptime: eventUptime,
+                    effectiveEndUptime: nil
+                )
+                return
+            case .idle, .awaitingSecondPress:
+                clearDoubleTapGapTimer()
+                clearDoubleTapWindowDeadline()
+                doubleTapPhase = .idle
             }
+        } else {
+            clearDoubleTapGapTimer()
+            clearDoubleTapWindowDeadline()
+            doubleTapPhase = .idle
+        }
+
+        if let activeCaptureGeneration {
+            endActiveHoldCapture(
+                expectedGeneration: activeCaptureGeneration,
+                stopUptime: eventUptime,
+                effectiveEndUptime: nil
+            )
         }
     }
 
@@ -1763,7 +2949,15 @@ final class HotkeyManager {
         }
     }
 
-    private func fireEnd(mode: DictationMode) async {
+    private func fireEnd(
+        mode: DictationMode,
+        stopUptime: TimeInterval? = nil,
+        effectiveEndUptime: TimeInterval? = nil
+    ) async {
+        if let stopUptime {
+            captureGestureEndedUptime = stopUptime
+        }
+        captureEffectiveEndUptime = effectiveEndUptime
         switch mode {
         case .dictation: await onDictationEnd?()
         case .memo:      await onMemoEnd?()
@@ -1771,31 +2965,214 @@ final class HotkeyManager {
         }
     }
 
-    private func requestRecordingLock() {
+    private func requestRecordingLock(source: String = "spaceChord: lock") {
+        guard !pendingForcedStop else { return }
+        captureGestureEndedUptime = nil
+        captureEffectiveEndUptime = nil
         recordingLocked = true
         pendingLockAfterStart = false
         pendingHoldEnd = false
+        pendingHoldEndStopUptime = nil
+        pendingHoldEndEffectiveUptime = nil
         pendingLockedStop = false
-        lastTriggerSource = "spaceChord: lock"
+        lastTriggerSource = source
         Task { [weak self] in
             await self?.onRecordingLock?()
         }
     }
 
+    private func lockForDoubleTap(captureGeneration: UInt64) {
+        guard activeCaptureGeneration == captureGeneration, !startTaskRejected, !pendingForcedStop else {
+            return
+        }
+        captureGestureEndedUptime = nil
+        captureEffectiveEndUptime = nil
+        clearDeferredLockChordAction()
+        if startTask != nil {
+            guard startTaskCaptureGeneration == captureGeneration else { return }
+            recordingLocked = true
+            pendingLockAfterStart = true
+            pendingHoldEnd = false
+            pendingHoldEndStopUptime = nil
+            pendingHoldEndEffectiveUptime = nil
+            lastTriggerSource = "doubleTap: lockPending"
+            if !startTaskHasFiredStart {
+                // Tap 2 is already released so fn+Shift cannot follow; skip any
+                // remaining command-chord grace sleep and start locked immediately.
+                let priorEndTask = pendingPriorEndTask
+                startTask?.cancel()
+                let startedMode = activeMode
+                startTaskHasFiredStart = false
+                startTaskCaptureGeneration = captureGeneration
+                startTaskRejected = false
+                startTask = Task { [weak self] in
+                    if let priorEndTask {
+                        await priorEndTask.value
+                        guard !Task.isCancelled else { return }
+                    }
+                    await self?.runHoldStartTask(
+                        mode: startedMode,
+                        captureGeneration: captureGeneration,
+                        lockSourceOnPending: "doubleTap: lock"
+                    )
+                }
+            }
+            return
+        }
+        requestRecordingLock(source: "doubleTap: lock")
+    }
+
     private func completeLockedStopUsingChord() {
         guard recordingLocked else { return }
 
+        let stopUptime = currentUptime()
         recordingLocked = false
         pendingLockedStop = false
         pendingLockAfterStart = false
-        pendingHoldEnd = false
         suppressNextTriggerUpEnd = true
         lastTriggerSource = "spaceChord: stop"
 
-        let endingMode = activeMode
-        Task { [weak self] in
-            await self?.fireEnd(mode: endingMode)
+        endActiveHoldCapture(stopUptime: stopUptime, effectiveEndUptime: nil, forceStop: true)
+    }
+
+    private func endActiveHoldCapture(
+        expectedGeneration: UInt64? = nil,
+        stopUptime: TimeInterval? = nil,
+        effectiveEndUptime: TimeInterval? = nil,
+        forceStop: Bool = false
+    ) {
+        if let expectedGeneration, activeCaptureGeneration != expectedGeneration {
+            return
         }
+        let resolvedStopUptime = stopUptime ?? effectiveEndUptime ?? currentUptime()
+        if startTask != nil {
+            let blockedByLock = !forceStop && (pendingLockAfterStart || lockChordKeyDown)
+            let canCancelUnfiredStart = doubleTapLockEnabled || effectiveEndUptime != nil
+            if !startTaskHasFiredStart && !blockedByLock && canCancelUnfiredStart {
+                startTask?.cancel()
+                startTask = nil
+                startTaskHasFiredStart = false
+                startTaskCaptureGeneration = nil
+                startTaskRejected = false
+                pendingHoldEnd = false
+                pendingForcedStop = false
+                pendingHoldEndStopUptime = nil
+                pendingHoldEndEffectiveUptime = nil
+                pendingPriorEndTask = nil
+                activeCaptureGeneration = nil
+                if activeMode == .memo {
+                    memoHoldSessionActive = false
+                }
+            } else if !blockedByLock {
+                pendingHoldEnd = true
+                if forceStop {
+                    pendingForcedStop = true
+                }
+                if pendingHoldEndStopUptime == nil {
+                    pendingHoldEndStopUptime = resolvedStopUptime
+                    pendingHoldEndEffectiveUptime = effectiveEndUptime
+                }
+            }
+        } else {
+            activeCaptureGeneration = nil
+            scheduleHoldEnd(
+                mode: activeMode,
+                stopUptime: resolvedStopUptime,
+                effectiveEndUptime: effectiveEndUptime
+            )
+        }
+    }
+
+    private func endActiveHoldCaptureForReplacement(
+        expectedGeneration: UInt64? = nil,
+        stopUptime: TimeInterval? = nil,
+        effectiveEndUptime: TimeInterval? = nil
+    ) -> Task<Void, Never>? {
+        if let expectedGeneration, activeCaptureGeneration != expectedGeneration {
+            return activeHoldEndTask?.task ?? activeRetiredHoldTasks.max(by: { $0.key < $1.key })?.value
+        }
+        let resolvedStopUptime = stopUptime ?? effectiveEndUptime ?? pendingHoldEndStopUptime ?? currentUptime()
+        let resolvedEffectiveEndUptime = effectiveEndUptime ?? pendingHoldEndEffectiveUptime
+        if let existingStartTask = startTask {
+            if !startTaskHasFiredStart {
+                existingStartTask.cancel()
+                startTask = nil
+                startTaskHasFiredStart = false
+                startTaskCaptureGeneration = nil
+                startTaskRejected = false
+                pendingHoldEnd = false
+                pendingForcedStop = false
+                pendingHoldEndStopUptime = nil
+                pendingHoldEndEffectiveUptime = nil
+                pendingPriorEndTask = nil
+                activeCaptureGeneration = nil
+                if activeMode == .memo {
+                    memoHoldSessionActive = false
+                }
+                return activeHoldEndTask?.task ?? activeRetiredHoldTasks.max(by: { $0.key < $1.key })?.value
+            } else {
+                if let gen = startTaskCaptureGeneration {
+                    retiredHoldEnds[gen] = PendingRetiredEnd(
+                        mode: activeMode,
+                        stopUptime: resolvedStopUptime,
+                        effectiveEndUptime: resolvedEffectiveEndUptime,
+                        startRejected: startTaskRejected
+                    )
+                    activeRetiredHoldTasks[gen] = existingStartTask
+                }
+                startTask = nil
+                startTaskHasFiredStart = false
+                startTaskCaptureGeneration = nil
+                startTaskRejected = false
+                pendingHoldEnd = false
+                pendingForcedStop = false
+                pendingHoldEndStopUptime = nil
+                pendingHoldEndEffectiveUptime = nil
+                pendingLockAfterStart = false
+                pendingPriorEndTask = nil
+                activeCaptureGeneration = nil
+                return existingStartTask
+            }
+        } else {
+            if activeCaptureGeneration != nil || recordingActive {
+                activeCaptureGeneration = nil
+                return scheduleHoldEnd(
+                    mode: activeMode,
+                    stopUptime: resolvedStopUptime,
+                    effectiveEndUptime: resolvedEffectiveEndUptime
+                )
+            } else {
+                return activeHoldEndTask?.task ?? activeRetiredHoldTasks.max(by: { $0.key < $1.key })?.value
+            }
+        }
+    }
+
+    @discardableResult
+    private func scheduleHoldEnd(
+        mode endingMode: DictationMode,
+        stopUptime: TimeInterval? = nil,
+        effectiveEndUptime: TimeInterval? = nil
+    ) -> Task<Void, Never> {
+        if endingMode == .memo {
+            memoHoldSessionActive = false
+        }
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeHoldEndTask?.id == taskID {
+                    self.activeHoldEndTask = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await self.fireEnd(
+                mode: endingMode,
+                stopUptime: stopUptime,
+                effectiveEndUptime: effectiveEndUptime
+            )
+        }
+        activeHoldEndTask = (taskID, task)
+        return task
     }
 
     private var hidTriggerPressed: Bool {
@@ -1818,7 +3195,10 @@ final class HotkeyManager {
 
             for _ in 0..<Self.toggleTapRescueRetryCount {
                 guard !Task.isCancelled, let self else { return }
-                guard self.mode == .toggle, self.fnDown, self.toggleTapEligible, !self.toggleTapInvalidated else { return }
+                guard (self.mode == .toggle || self.isToggleDictationSessionInProgress),
+                      self.fnDown,
+                      self.toggleTapEligible,
+                      !self.toggleTapInvalidated else { return }
 
                 if !self.isTriggerPressedInCurrentState() {
                     self.clearObservedTriggerState()
@@ -1833,33 +3213,44 @@ final class HotkeyManager {
     }
 
     private func scheduleHoldTriggerReleaseConfirmationIfNeeded(source: String) -> Bool {
-        guard mode == .hold, shouldObserveFnTrigger else { return false }
+        guard mode == .hold,
+              shouldObserveFnTrigger,
+              !suppressNextTriggerUpEnd,
+              !recordingLocked else {
+            return false
+        }
 
         if isTriggerPressedInCurrentState() {
             lastTriggerSource = "\(source): releaseRescued"
             return true
         }
 
+        let releaseUptime = currentUptime()
+        if doubleTapLockEnabled,
+           let downUptime = currentTriggerDownUptime,
+           releaseUptime - downUptime <= Self.doubleTapMaxHoldDuration {
+            return false
+        }
+
         guard holdTriggerReleaseConfirmationTask == nil else { return true }
 
         lastTriggerSource = "\(source): upPending"
+        let releaseConfirmationSleep = self.releaseConfirmationSleep
         holdTriggerReleaseConfirmationTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.holdTriggerReleaseConfirmationDelay)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.holdTriggerReleaseConfirmationTask = nil
-                guard self.fnDown, self.mode == .hold else { return }
+            try? await releaseConfirmationSleep(Self.holdTriggerReleaseConfirmationDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.holdTriggerReleaseConfirmationTask = nil
+            guard self.fnDown, self.mode == .hold else { return }
 
-                if self.isTriggerPressedInCurrentState() {
-                    self.lastTriggerSource = "\(source): releaseRescued"
-                    self.log.debug("Rescued transient trigger release source=\(source, privacy: .public)")
-                    return
-                }
-
-                self.lastTriggerSource = "\(source): upConfirmed"
-                self.log.debug("Confirmed trigger release source=\(source, privacy: .public)")
-                self.onTriggerUp()
+            if self.isTriggerPressedInCurrentState() {
+                self.lastTriggerSource = "\(source): releaseRescued"
+                self.log.debug("Rescued transient trigger release source=\(source, privacy: .public)")
+                return
             }
+
+            self.lastTriggerSource = "\(source): upConfirmed"
+            self.log.debug("Confirmed trigger release source=\(source, privacy: .public)")
+            self.onTriggerUp(uptime: releaseUptime)
         }
         return true
     }
@@ -1874,8 +3265,9 @@ final class HotkeyManager {
         toggleTapRescueTask = nil
     }
 
-    private func resetObservedInputState() {
+    private func resetTransientInputStatePreservingActiveSession() {
         fnDown = false
+        currentTriggerDownUptime = nil
         hidFnDown = false
         hidRightOptionDown = false
         hidControlDown = false
@@ -1887,30 +3279,62 @@ final class HotkeyManager {
         customKeysDown.removeAll()
         flagsControlDown = false
         pollControlDown = false
-        recordingActive = false
-        recordingLocked = false
         pendingLockedStop = false
-        pendingLockAfterStart = false
         lockChordKeyDown = false
+        consumedGapSpacePress = nil
+        activeLockChordDownTimestamp = nil
         suppressNextTriggerUpEnd = false
         clearDeferredLockChordAction()
         clearHoldTriggerReleaseConfirmationTask()
         clearToggleTapRescueTask()
-        pendingHoldEnd = false
-        toggleDictationState = .idle
         toggleTapEligible = false
         toggleTapInvalidated = false
+        clearDoubleTapGapTimer()
+        clearDoubleTapWindowDeadline()
+        doubleTapPhase = .idle
+        nonTriggerModifierHeld = false
+        captureTriggerStateMachine.reset()
+        escapeKeyDown = false
+        spaceChordSuppressionState.resetObservedTriggerState()
+        refreshEventTapModeIfNeeded()
+    }
+
+    private func resetObservedInputState(clearRetiredHoldEnds: Bool = true) {
+        captureGestureStartedUptime = nil
+        captureGestureEndedUptime = nil
+        captureEffectiveEndUptime = nil
+        recordingActive = false
+        recordingLocked = false
+        pendingLockAfterStart = false
+        pendingHoldEnd = false
+        pendingForcedStop = false
+        pendingHoldEndStopUptime = nil
+        pendingHoldEndEffectiveUptime = nil
+        pendingPriorEndTask = nil
+        startTaskHasFiredStart = false
+        startTaskCaptureGeneration = nil
+        startTaskRejected = false
+        activeCaptureGeneration = nil
+        holdStartInitiatedUptime = nil
+        hasPromotedCurrentHoldToMemo = false
+        memoHoldSessionActive = false
+        chordMode = .dictation
+        activeMode = .dictation
+        toggleDictationState = .idle
         toggleStartActionAt = nil
         lastToggleTapActionAt = nil
         lastToggleStopActionAt = nil
         toggleStopFinalizing = false
         pendingToggleRestart = false
-        captureTriggerStateMachine.reset()
-        escapeKeyDown = false
+        if clearRetiredHoldEnds {
+            retiredHoldEnds.removeAll()
+            activeRetiredHoldTasks.removeAll()
+            activeHoldEndTask?.task.cancel()
+            activeHoldEndTask = nil
+        }
         startTask?.cancel()
         startTask = nil
-        spaceChordSuppressionState.resetObservedTriggerState()
-        refreshEventTapModeIfNeeded()
+        resetTransientInputStatePreservingActiveSession()
     }
 
     private func clearPendingLockIfIdle() {
@@ -1925,32 +3349,76 @@ final class HotkeyManager {
     }
 
 #if DEBUG
+    var debugPendingStartTask: Task<Void, Never>? { startTask }
+
     func debugConfigure(
         triggers: [HotkeyTrigger] = [.fn],
         mode: HotkeyMode = .hold,
-        holdToTalkLockEnabled: Bool = true
+        holdToTalkLockEnabled: Bool = true,
+        doubleTapLockEnabled: Bool = false
     ) {
-        applyTriggers(triggers)
-        self.mode = mode.normalized
-        self.holdToTalkLockEnabled = holdToTalkLockEnabled
-        spaceChordSuppressionState.setLockChordEnabled(holdToTalkLockEnabled)
+        applyConfiguration(
+            triggers: triggers,
+            mode: mode,
+            holdToTalkLockEnabled: holdToTalkLockEnabled,
+            doubleTapLockEnabled: doubleTapLockEnabled
+        )
         resetObservedInputState()
     }
 
     func debugConfigure(
         trigger: HotkeyTrigger = .fn,
         mode: HotkeyMode = .hold,
-        holdToTalkLockEnabled: Bool = true
+        holdToTalkLockEnabled: Bool = true,
+        doubleTapLockEnabled: Bool = false
     ) {
         debugConfigure(
             triggers: [trigger],
             mode: mode,
-            holdToTalkLockEnabled: holdToTalkLockEnabled
+            holdToTalkLockEnabled: holdToTalkLockEnabled,
+            doubleTapLockEnabled: doubleTapLockEnabled
         )
     }
 
     var debugWantsActiveEventTap: Bool {
         desiredEventTapMode == .activeSuppression
+    }
+
+    var debugIsDoubleTapWindowActive: Bool {
+        isDoubleTapWindowActive(now: nowProvider())
+    }
+
+    nonisolated func debugEvaluateTapEvent(
+        eventType: CGEventType,
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        eventUptime: TimeInterval
+    ) -> (mustDispatch: Bool, shouldSuppress: Bool) {
+        let evaluation = evaluateTapEvent(
+            eventType: eventType,
+            keyCode: keyCode,
+            flags: flags,
+            eventUptime: eventUptime
+        )
+        return (mustDispatch: evaluation.mustDispatch, shouldSuppress: evaluation.shouldSuppressEvent)
+    }
+
+    nonisolated func debugEvaluateHIDEvent(
+        usagePage: UInt32,
+        usage: UInt32,
+        intValue: CFIndex,
+        eventUptime: TimeInterval
+    ) {
+        _ = evaluateHIDEvent(
+            usagePage: usagePage,
+            usage: usage,
+            intValue: intValue,
+            eventUptime: eventUptime
+        )
+    }
+
+    func debugSetCanSuppressEvents(_ value: Bool) {
+        spaceChordSuppressionState.setCanSuppressEvents(value)
     }
 
     func debugSetTriggerHeldForTapPolicy(_ isHeld: Bool) {
@@ -1969,6 +3437,14 @@ final class HotkeyManager {
 
     func debugSimulateTriggerUp() {
         onTriggerUp()
+    }
+
+    func debugSimulateOtherKeyDown(keyCode: UInt16 = 0) {
+        handleKeyEvent(type: .keyDown, keyCode: keyCode)
+    }
+
+    func debugSimulateOtherKeyUp(keyCode: UInt16 = 0) {
+        handleKeyEvent(type: .keyUp, keyCode: keyCode)
     }
 
     func debugAllowImmediateToggleStop() {
@@ -2006,12 +3482,20 @@ final class HotkeyManager {
         }
     }
 
-    func debugSimulateLockChordKeyDown() {
-        handleLockChordKeyDown()
+    func debugSimulateLockChordKeyDown(eventUptime: TimeInterval? = nil) {
+        handleLockChordKeyDown(eventUptime: eventUptime)
     }
 
-    func debugSimulateLockChordKeyUp() {
+    func debugSimulateLockChordKeyUp(eventUptime: TimeInterval? = nil) {
+        let eventTimestamp = eventUptime ?? currentUptime()
+        if let consumed = consumedGapSpacePress,
+           consumed.awaitingUp,
+           eventTimestamp >= consumed.downTimestamp {
+            consumedGapSpacePress?.upTimestamp = eventTimestamp
+            consumedGapSpacePress?.awaitingUp = false
+        }
         lockChordKeyDown = false
+        activeLockChordDownTimestamp = nil
     }
 
     func debugSimulateHIDFnDown() {
@@ -2055,6 +3539,7 @@ final class HotkeyManager {
         control: Bool = false,
         command: Bool = false,
         option: Bool = false,
+        capsLock: Bool = false,
         keyCode: UInt16,
         deviceKeyCodes: Set<UInt16>? = nil
     ) {
@@ -2064,6 +3549,7 @@ final class HotkeyManager {
             control: control,
             command: command,
             option: option,
+            capsLock: capsLock,
             changedKeyCode: keyCode,
             deviceKeyCodes: deviceKeyCodes
         )
@@ -2076,6 +3562,7 @@ final class HotkeyManager {
         control: Bool = false,
         command: Bool = false,
         option: Bool = false,
+        capsLock: Bool = false,
         keyCode: UInt16,
         deviceKeyCodes: Set<UInt16>? = nil
     ) {
@@ -2085,6 +3572,7 @@ final class HotkeyManager {
             control: control,
             command: command,
             option: option,
+            capsLock: capsLock,
             changedKeyCode: keyCode,
             deviceKeyCodes: deviceKeyCodes
         )
@@ -2102,6 +3590,7 @@ final class HotkeyManager {
         control: Bool,
         command: Bool,
         option: Bool,
+        capsLock: Bool = false,
         changedKeyCode: UInt16,
         deviceKeyCodes: Set<UInt16>?
     ) -> NSEvent.ModifierFlags {
@@ -2120,6 +3609,9 @@ final class HotkeyManager {
         }
         if option {
             modifierFlags.insert(.option)
+        }
+        if capsLock {
+            modifierFlags.insert(.capsLock)
         }
 
         let effectiveDeviceKeyCodes: Set<UInt16>
@@ -2142,20 +3634,50 @@ final class HotkeyManager {
         return NSEvent.ModifierFlags(rawValue: rawValue)
     }
 
-    func debugSimulateHIDSpaceDown() {
+    func debugSimulateHIDSpaceDown(eventUptime: TimeInterval? = nil) {
         handleHIDValue(
             usagePage: UInt32(kHIDPage_KeyboardOrKeypad),
             usage: 0x2C,
+            intValue: 1,
+            eventUptime: eventUptime
+        )
+    }
+
+    func debugSimulateHIDSpaceUp(eventUptime: TimeInterval? = nil) {
+        handleHIDValue(
+            usagePage: UInt32(kHIDPage_KeyboardOrKeypad),
+            usage: 0x2C,
+            intValue: 0,
+            eventUptime: eventUptime
+        )
+    }
+
+    func debugSimulateHIDControlDown() {
+        handleHIDValue(
+            usagePage: UInt32(kHIDPage_KeyboardOrKeypad),
+            usage: 0xE0,
             intValue: 1
         )
     }
 
-    func debugSimulateHIDSpaceUp() {
+    func debugSimulateHIDControlUp() {
         handleHIDValue(
             usagePage: UInt32(kHIDPage_KeyboardOrKeypad),
-            usage: 0x2C,
+            usage: 0xE0,
             intValue: 0
         )
+    }
+
+    func debugSimulateSpaceKeyDown(eventUptime: TimeInterval? = nil, isAutorepeat: Bool = false) {
+        handleKeyEvent(type: .keyDown, keyCode: 49, eventUptime: eventUptime, isAutorepeat: isAutorepeat)
+    }
+
+    func debugSimulateSpaceKeyUp(eventUptime: TimeInterval? = nil) {
+        handleKeyEvent(type: .keyUp, keyCode: 49, eventUptime: eventUptime)
+    }
+
+    var debugActiveMode: DictationMode {
+        activeMode
     }
 
     func debugShouldSuppressSpaceTapEvent(eventType: CGEventType, keyCode: UInt16 = 49, triggerPressed: Bool) -> Bool {

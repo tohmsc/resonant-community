@@ -5,9 +5,24 @@ import os
 
 struct MeetingMicrophoneCaptureContext: Sendable {
     let continuation: AsyncStream<AVAudioPCMBuffer>.Continuation
+    let pauseGate: MeetingAudioPauseGate?
     let levelRef: OSAllocatedUnfairLock<Float>
     let bufferTimestamp: OSAllocatedUnfairLock<Date>
     let log: Logger
+
+    init(
+        continuation: AsyncStream<AVAudioPCMBuffer>.Continuation,
+        pauseGate: MeetingAudioPauseGate? = nil,
+        levelRef: OSAllocatedUnfairLock<Float>,
+        bufferTimestamp: OSAllocatedUnfairLock<Date>,
+        log: Logger
+    ) {
+        self.continuation = continuation
+        self.pauseGate = pauseGate
+        self.levelRef = levelRef
+        self.bufferTimestamp = bufferTimestamp
+        self.log = log
+    }
 }
 
 enum MeetingMicrophoneCaptureRoute: Equatable, Sendable {
@@ -31,6 +46,7 @@ enum MeetingMicrophoneCaptureRoute: Equatable, Sendable {
 }
 
 protocol MeetingMicrophoneCaptureSource: AnyObject {
+    var resolvedDeviceUID: String? { get }
     var displayName: String { get }
     var usesSystemDefault: Bool { get }
     var configurationChangeNotificationObject: AnyObject? { get }
@@ -46,7 +62,7 @@ enum MeetingMicrophoneCaptureSourceFactory {
     ) -> any MeetingMicrophoneCaptureSource {
         switch MeetingMicrophoneCaptureRoute.resolve(inputDeviceUID: inputDeviceUID) {
         case .systemDefault:
-            return MeetingCaptureSessionMicrophoneSource(deviceUID: nil, usesSystemDefault: true, context: context)
+            return MeetingCaptureSessionMicrophoneSource(deviceUID: inputDeviceUID, usesSystemDefault: true, context: context)
         case .selectedInput(let uid):
             return MeetingCaptureSessionMicrophoneSource(deviceUID: uid, usesSystemDefault: false, context: context)
         }
@@ -110,12 +126,20 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
         qos: .userInteractive
     )
     private let didLogFirstBuffer = OSAllocatedUnfairLock(initialState: false)
+    private let dropCounter = MeetingAudioDropCounter(channelLabel: "mic")
     private let startGate = AudioCaptureStartGate()
 
     private var session: AVCaptureSession?
     private var input: AVCaptureDeviceInput?
     private var output: AVCaptureAudioDataOutput?
     private var resolvedDisplayName: String?
+    private var resolvedUniqueID: String?
+
+    var resolvedDeviceUID: String? {
+        resolvedUniqueID
+            ?? resolvedDevice()?.uniqueID
+            ?? deviceUID
+    }
 
     var displayName: String {
         resolvedDisplayName
@@ -149,9 +173,10 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
                         guard let device = self.resolvedDevice() else {
                             throw MeetingAudioCaptureError.noInputDevice
                         }
+                        self.resolvedUniqueID = device.uniqueID
                         self.resolvedDisplayName = device.localizedName
                         let routeLabel = self.usesSystemDefault ? "system default" : "selected input"
-                        self.context.log.notice("Mic input device selection using AVCaptureSession route=\(routeLabel, privacy: .public) name=\(device.localizedName, privacy: .public)")
+                        self.context.log.notice("Mic input device selection using AVCaptureSession route=\(routeLabel, privacy: .public) name=\(device.localizedName, privacy: .private(mask: .hash))")
                         input = try AVCaptureDeviceInput(device: device)
                     }) else {
                         throw CancellationError()
@@ -245,16 +270,36 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        let captureUptime = ProcessInfo.processInfo.systemUptime
+        if let gate = context.pauseGate, gate.isPaused {
+            context.bufferTimestamp.withLock { $0 = Date() }
+            context.levelRef.withLock { $0 = 0 }
+            return
+        }
+
         guard let buffer = Self.copyPCMBuffer(from: sampleBuffer) else {
             context.log.error("Dropping mic sample buffer: unsupported PCM format")
             return
         }
 
-        context.continuation.yield(buffer)
-        context.bufferTimestamp.withLock { $0 = Date() }
-        context.levelRef.withLock {
-            $0 = min(MeetingMicrophoneAudioMeter.normalizedRMS(from: buffer) * 5, 1)
+        // Meter before yielding. The meter makes the buffer's first channel
+        // read, which builds its channel-pointer table without a lock; done
+        // after the yield, it raced the transcriber's read of the same buffer,
+        // which then copied from a NULL channel (APPLE-IOS-XB).
+        let level = min(MeetingMicrophoneAudioMeter.normalizedRMS(from: buffer) * 5, 1)
+        if let gate = context.pauseGate {
+            let outcome = gate.yieldBuffer(buffer, captureUptime: captureUptime)
+            if case .droppedWhilePaused = outcome {
+                context.bufferTimestamp.withLock { $0 = Date() }
+                context.levelRef.withLock { $0 = 0 }
+                return
+            }
+            dropCounter.record(outcome)
+        } else {
+            dropCounter.record(context.continuation.yield(buffer))
         }
+        context.bufferTimestamp.withLock { $0 = Date() }
+        context.levelRef.withLock { $0 = level }
 
         let shouldLog = didLogFirstBuffer.withLock { didLog -> Bool in
             guard !didLog else { return false }

@@ -122,6 +122,8 @@ struct TextInputTargetProfile: Equatable {
     // kAXSelectedTextAttribute at position 0 instead of the cursor.
     private static let firefoxEngineBundleIDs: Set<String> = [
         "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "org.mozilla.nightly",
         "app.zen-browser.desktop",
         "io.github.nicholasbeach.zen-browser",
     ]

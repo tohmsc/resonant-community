@@ -40,6 +40,9 @@ final class MainThreadStallMonitor {
         task = nil
     }
 
+    /// Logs through `os.Logger` only. The extra `NSLog` copy wrote to stderr
+    /// synchronously on the main actor and showed up as a hang of its own
+    /// (APPLE-IOS-F8).
     private nonisolated static func logStall(milliseconds: Int64) {
         let line = "mainActorStall=\(milliseconds)ms"
         if milliseconds >= severeThresholdMilliseconds {
@@ -47,6 +50,5 @@ final class MainThreadStallMonitor {
         } else {
             log.warning("main-thread.stall \(line, privacy: .public)")
         }
-        NSLog("[MainThreadStall] %@", line)
     }
 }

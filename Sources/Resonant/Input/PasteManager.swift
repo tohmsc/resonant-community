@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon
 import CoreGraphics
 import CryptoKit
+import Defaults
 import ObjCExceptionCatcher
 import os
 
@@ -21,6 +22,8 @@ final class PasteManager {
         case writeFailed
         case secureInputActive
         case partialDelivery
+        case destinationChanged
+        case unsuitableFocus
     }
 
     /// Privacy-preserving evidence around a delivered text region. All offsets
@@ -64,6 +67,7 @@ final class PasteManager {
         let targetObservedInsertedText: String
         let anchor: UTF16InsertionAnchor
 
+        let elementIdentity: CorrectionElementIdentity?
         fileprivate let element: AXUIElement
         fileprivate let windowTitle: String?
         fileprivate let browserURL: String?
@@ -75,7 +79,8 @@ final class PasteManager {
             anchor: UTF16InsertionAnchor,
             element: AXUIElement,
             windowTitle: String?,
-            browserURL: String?
+            browserURL: String?,
+            elementIdentity: CorrectionElementIdentity? = nil
         ) {
             self.targetProcessIdentifier = targetProcessIdentifier
             self.targetBundleIdentifier = targetBundleIdentifier
@@ -84,10 +89,16 @@ final class PasteManager {
             self.element = element
             self.windowTitle = windowTitle
             self.browserURL = browserURL
+            self.elementIdentity = elementIdentity
         }
     }
 
     struct DeliveryOutcome {
+        var verification: DeliveryVerification
+        /// Why a dispatched delivery has no readback proof; nil when it was
+        /// confirmed, failed, or never requested.
+        let unconfirmedReason: DeliveryUnconfirmedReason?
+        var copiedToClipboard: Bool
         /// Local correlation identifier. It is intentionally never included in
         /// analytics or remote request contracts.
         let deliveryAttemptID: UUID
@@ -101,7 +112,8 @@ final class PasteManager {
         let targetObservedSettledText: String?
         /// Text-free delivery evidence usable by a later no-receipt readback.
         let deliveryAttribution: DeliveryAttribution?
-        /// Text reached the target (or clipboard-only delivery completed).
+        /// Compatibility signal: insertion was dispatched or clipboard-only
+        /// delivery completed. Consult verification before claiming it landed.
         let delivered: Bool
         /// Return was posted when auto-send was requested. This is deliberately
         /// separate from `delivered`: a cancelled/failed send can leave text
@@ -123,8 +135,17 @@ final class PasteManager {
             requestedText: String? = nil,
             effectiveInsertedText: String? = nil,
             targetObservedSettledText: String? = nil,
-            deliveryAttribution: DeliveryAttribution? = nil
+            deliveryAttribution: DeliveryAttribution? = nil,
+            verification: DeliveryVerification? = nil,
+            unconfirmedReason: DeliveryUnconfirmedReason? = nil,
+            copiedToClipboard: Bool = false
         ) {
+            self.verification = verification ?? DeliveryRecoveryPolicy.verification(
+                delivered: delivered,
+                unconfirmedReason: unconfirmedReason
+            )
+            self.unconfirmedReason = delivered ? unconfirmedReason : nil
+            self.copiedToClipboard = copiedToClipboard
             self.deliveryAttemptID = deliveryAttemptID
             self.requestedText = requestedText
             self.effectiveInsertedText = effectiveInsertedText
@@ -199,6 +220,7 @@ final class PasteManager {
         let value: String
         let selectedRange: CFRange?
         let targetFingerprint: ContextTargetFingerprint?
+        let elementIdentity: CorrectionElementIdentity?
     }
 
     private struct TextInputCandidate {
@@ -271,6 +293,23 @@ final class PasteManager {
 
     static let shared = PasteManager()
 
+    /// Injectable transport keeps clipboard transaction tests independent of
+    /// real keyboard events and the user's currently focused application.
+    typealias PasteOperation = @MainActor (String, PasteDeliveryMode) async -> DeliveryOutcome
+    private let pasteboard: NSPasteboard
+    private let pasteOperation: PasteOperation?
+    private let recoveryClipboardHoldDuration: Duration
+
+    init(
+        pasteboard: NSPasteboard = .general,
+        recoveryClipboardHoldDuration: Duration = .seconds(1),
+        pasteOperation: PasteOperation? = nil
+    ) {
+        self.pasteboard = pasteboard
+        self.recoveryClipboardHoldDuration = recoveryClipboardHoldDuration
+        self.pasteOperation = pasteOperation
+    }
+
     // Transient pasteboard type — clipboard history managers ignore entries with this type
     static let transientType = NSPasteboard.PasteboardType("de.petermaurer.TransientPasteboardType")
     private static let editorBundleIDs: Set<String> = [
@@ -289,16 +328,105 @@ final class PasteManager {
     ]
     private let clipboardRestoreDelay: Duration = .milliseconds(300)
     private let targetActivationDelay: Duration = .milliseconds(250)
+    private var deliveryInProgress = false
+    private var deliveryClipboardChangeCount: Int?
+    private var deliveryClipboardText: String?
+    /// The user's clipboard as it was before this delivery first wrote to it.
+    private var deliveryPreviousClipboard: PasteboardSnapshot?
+    private var recoveryClipboardHold: RecoveryClipboardHold?
+    private var recoveryCopyChangeCount: Int?
+    /// Grace after a detected ⌘V so the target reads the pasteboard before
+    /// the previous clipboard comes back.
+    private let recoveryClipboardPasteGrace: Duration = .milliseconds(500)
+    private var activeDeliveryTarget: DeliveryTarget?
     private(set) var lastDeliveryFailure: DeliveryFailure?
 
     /// Set once the system Accessibility sheet has been raised in this launch.
     /// Not persisted: a relaunch is a fresh chance for the user to say yes.
     private var hasPromptedForAccessibility = false
 
-    /// True when the last delivery posted Cmd+V successfully but AX
-    /// verification could not confirm it, and the paste was trusted anyway.
-    /// Surfaced in analytics so the trust decision stays measurable.
-    private(set) var lastDeliveryVerificationDowngraded = false
+    /// Set when the last delivery posted input successfully but no readback
+    /// confirmed it, and the dispatch was trusted anyway. Names the step that
+    /// was unavailable so the trust decision stays measurable.
+    private(set) var lastDeliveryUnconfirmedReason: DeliveryUnconfirmedReason?
+
+    /// Decides how a dictation into Resonant's own window is reported; see
+    /// `DeliveryRecoveryPolicy.verification`.
+    var isOnboardingComplete: @MainActor () -> Bool = { true }
+
+    var lastDeliveryVerificationDowngraded: Bool {
+        lastDeliveryUnconfirmedReason != nil
+    }
+
+    /// Per-target delivery behaviour observed since launch.
+    private var strategyMemory = DeliveryStrategyMemory()
+    /// Called each time input for the current delivery reaches the target:
+    /// the moment the user sees text, before any verification wait.
+    private var dispatchObserver: (@MainActor () -> Void)?
+    /// The target had to be brought forward during this delivery, so its key
+    /// window may not be ready for synthetic input the instant it reports
+    /// frontmost.
+    private var activatedTargetDuringDelivery = false
+    /// This delivery set a selection range or caret over AX: a restored
+    /// selection, or the caret placed by an AX value write. If keyboard
+    /// delivery follows, the target may still be applying it.
+    private var restoredSelectionDuringDelivery = false
+    /// This delivery's AX write read back unchanged, so it went on to the
+    /// keyboard path.
+    private var accessibilityWriteIgnoredDuringDelivery = false
+    /// What the readback after this delivery's keyboard input showed.
+    private var keyboardReadbackDuringDelivery: KeyboardReadback?
+
+    /// Readback evidence about keyboard input, the only thing the AX-write
+    /// strategy is learned from. A dispatch that was merely trusted is not
+    /// evidence either way.
+    enum KeyboardReadback: Equatable {
+        /// The text read back in the field.
+        case landed
+        /// A readable field read exactly as before.
+        case unchanged
+    }
+
+    /// Stand-ins for the system calls on the synthetic-input path, so tests
+    /// can observe what is checked, awaited and posted, and in what order.
+    /// Nil in the app.
+    struct SyntheticInputHooks {
+        var targetIsCurrent: (NSRunningApplication?) -> Bool
+        var isSecureInputActive: () -> Bool
+        var blockingModifierFlags: () -> CGEventFlags
+        var sleep: (Duration) async -> Void
+        var postPasteShortcut: () -> Bool
+    }
+    var syntheticInputHooks: SyntheticInputHooks?
+
+    /// Stand-ins for chunked direct typing (pacing and posting), so tests
+    /// can observe which chunks are posted. Nil in the app.
+    struct DirectTypingHooks {
+        var sleep: (Duration) async -> Void
+        var postChunk: (String) -> Void
+    }
+    var directTypingHooks: DirectTypingHooks?
+    /// Set when the signed-in account changes mid-delivery: nothing more is
+    /// typed, sent or written to the clipboard for it.
+    private var activeDeliveryAbortedForSessionChange = false
+    private var activeDirectTypingTask: Task<Bool, Never>?
+
+    /// Stops the delivery in flight because its account signed out or
+    /// another signed in. Unlike Escape, this also stops typing the rest of
+    /// a chunked insertion, the auto-send Return and the recovery copy.
+    @MainActor
+    func abortActiveDeliveryForSessionChange() {
+        activeDeliveryAbortedForSessionChange = true
+        activeDirectTypingTask?.cancel()
+    }
+
+    /// Stand-ins for AX attribute writes, so tests can run the AX write
+    /// against a field they describe. Nil in the app.
+    struct AccessibilityWriteHooks {
+        var isSettable: (AXUIElement, String) -> Bool
+        var set: (AXUIElement, String) -> AXError
+    }
+    var accessibilityWriteHooks: AccessibilityWriteHooks?
 
     private var lastInsertion: SmartInsertionSpacing.LastDelivery?
 
@@ -446,6 +574,86 @@ final class PasteManager {
         }
     }
 
+    /// Learned AX-write skipping applies only where falling back to the
+    /// keyboard path is equivalent: an explicit Accessibility mode asks for
+    /// the AX write, and a selection transform needs it to replace the
+    /// range captured when dictation began.
+    static func shouldLearnAccessibilityWriteStrategy(
+        deliveryMode: PasteDeliveryMode,
+        isSelectionTransform: Bool
+    ) -> Bool {
+        deliveryMode == .automatic && !isSelectionTransform
+    }
+
+    /// What the keyboard path that followed an ignored or skipped AX write
+    /// says about the target. Skipping is learned only when the keyboard
+    /// input read back as landed where the AX write had not. A readable
+    /// field that stayed unchanged, or a skip that ended in a failed
+    /// delivery, hands the target back to the AX write.
+    static func keyboardPathObservation(
+        learnsAXStrategy: Bool,
+        accessibilityWriteIgnored: Bool,
+        accessibilityWriteSkipped: Bool,
+        keyboardReadback: KeyboardReadback?,
+        delivered: Bool
+    ) -> DeliveryStrategyMemory.Observation? {
+        guard learnsAXStrategy, accessibilityWriteIgnored || accessibilityWriteSkipped else { return nil }
+        if keyboardReadback == .unchanged || (accessibilityWriteSkipped && !delivered) {
+            return .keyboardInsertionNotConfirmed
+        }
+        if accessibilityWriteIgnored, keyboardReadback == .landed, delivered {
+            return .accessibilityWriteIgnored
+        }
+        return nil
+    }
+
+    /// Only keyboard input is evidence about the keyboard path, and only a
+    /// definite readback: a field that changed without showing the text, or
+    /// could not be read, says nothing.
+    static func keyboardReadback(
+        from evidence: DeliveryEvidence?,
+        afterKeyboardInput: Bool
+    ) -> KeyboardReadback? {
+        guard afterKeyboardInput else { return nil }
+        switch evidence {
+        case .landed: return .landed
+        case .unchanged: return .unchanged
+        case .changedWithoutText, nil: return nil
+        }
+    }
+
+    /// Pause before posting ⌘V. A target that was already frontmost when
+    /// delivery began has been checked for focus, window and field identity
+    /// and needs none. One that had to be activated may report frontmost a
+    /// beat before its key window takes input, and a selection this delivery
+    /// just set over AX may still be on its way to a web renderer.
+    static func preDispatchSettleDelay(
+        targetActivatedDuringDelivery: Bool,
+        selectionRestoredDuringDelivery: Bool
+    ) -> Duration {
+        targetActivatedDuringDelivery || selectionRestoredDuringDelivery ? .milliseconds(50) : .zero
+    }
+
+    /// The target and Secure Input were checked on entry. Checking them
+    /// again is only worth two more AX round trips when time has passed.
+    static func shouldRecheckTargetBeforeDispatch(suspendedSinceLastCheck: Bool) -> Bool {
+        suspendedSinceLastCheck
+    }
+
+    /// Names why a dispatch that could not be read back has no proof.
+    /// Only a profile that never reads back makes a target unverifiable; a
+    /// field that merely exposed no text stays unverified however often it
+    /// happens, because nothing shows that any of those pastes landed.
+    static func missingReadbackReason(
+        readbackExpected: Bool,
+        hadAdvisorySnapshot: Bool,
+        isSelfTargeting: Bool
+    ) -> DeliveryUnconfirmedReason {
+        if isSelfTargeting { return .selfTarget }
+        if hadAdvisorySnapshot { return .advisoryReadbackUnconfirmed }
+        return readbackExpected ? .noReadableElement : .targetBypassesReadback
+    }
+
     static func blockingSyntheticInputModifierFlags(from flags: CGEventFlags) -> CGEventFlags {
         flags.intersection(modifierFlagsBlockingSyntheticInput)
     }
@@ -470,11 +678,10 @@ final class PasteManager {
 
     @MainActor
     func paste(text: String) async -> Bool {
-        let deliveryAttemptID = UUID()
-        let outcome = await pasteWithOutcome(
+        let outcome = await deliverWithOutcome(
             text: text,
-            deliveryAttemptID: deliveryAttemptID,
-            restoreClipboard: true,
+            copyToClipboard: false,
+            autoPaste: true,
             autoSend: false,
             captureReceipt: false,
             targetApplication: nil,
@@ -526,7 +733,9 @@ final class PasteManager {
         windowTitle: String? = nil,
         browserURL: String? = nil,
         selectedRange: SelectionRange? = nil,
-        deliveryMode: PasteDeliveryMode = .automatic
+        deliveryMode: PasteDeliveryMode = .automatic,
+        deliveryTarget: DeliveryTarget? = nil,
+        onDispatch: (@MainActor () -> Void)? = nil
     ) async -> DeliveryOutcome {
         let deliveryAttemptID = UUID()
         guard !Task.isCancelled else {
@@ -543,7 +752,8 @@ final class PasteManager {
                 receipt: nil,
                 deliveryAttemptID: deliveryAttemptID,
                 requestedText: text,
-                effectiveInsertedText: autoPaste ? text : nil
+                effectiveInsertedText: autoPaste ? text : nil,
+                verification: .notRequested
             )
         }
         guard autoPaste || copyToClipboard else {
@@ -551,31 +761,96 @@ final class PasteManager {
                 delivered: true,
                 receipt: nil,
                 deliveryAttemptID: deliveryAttemptID,
-                requestedText: text
+                requestedText: text,
+                verification: .notRequested
             )
         }
 
         if autoPaste {
-            return await pasteWithOutcome(
-                text: text,
-                deliveryAttemptID: deliveryAttemptID,
-                restoreClipboard: !copyToClipboard,
-                autoSend: autoSend,
-                captureReceipt: captureReceipt && !autoSend,
-                targetApplication: targetApplication,
-                windowTitle: windowTitle,
-                browserURL: browserURL,
-                selectedRange: selectedRange,
-                deliveryMode: deliveryMode
-            )
+            // One clipboard transaction owns delivery at a time. A recovery
+            // shortcut must not interleave with an in-flight dictation.
+            guard !deliveryInProgress else {
+                return DeliveryOutcome(delivered: false, receipt: nil, requestedText: text)
+            }
+            deliveryInProgress = true
+            activeDeliveryAbortedForSessionChange = false
+            // A newer dictation supersedes an earlier recovery copy. Put the
+            // user's clipboard back first so this delivery snapshots it, not
+            // the stale dictation.
+            endRecoveryClipboardHold()
+            deliveryClipboardChangeCount = self.pasteboard.changeCount
+            deliveryClipboardText = nil
+            deliveryPreviousClipboard = nil
+            activeDeliveryTarget = deliveryTarget ?? captureDeliveryTarget()
+            dispatchObserver = onDispatch
+            defer {
+                deliveryInProgress = false
+                activeDeliveryAbortedForSessionChange = false
+                activeDirectTypingTask = nil
+                dispatchObserver = nil
+                activeDeliveryTarget = nil
+                deliveryClipboardChangeCount = nil
+                deliveryClipboardText = nil
+                deliveryPreviousClipboard = nil
+            }
+            var outcome: DeliveryOutcome
+            if let pasteOperation {
+                outcome = await pasteOperation(text, deliveryMode)
+            } else {
+                outcome = await pasteWithOutcome(
+                    text: text,
+                    deliveryAttemptID: deliveryAttemptID,
+                    restoreClipboard: !copyToClipboard,
+                    autoSend: autoSend,
+                    captureReceipt: captureReceipt && !autoSend,
+                    targetApplication: targetApplication,
+                    windowTitle: windowTitle,
+                    browserURL: browserURL,
+                    selectedRange: selectedRange,
+                    deliveryMode: deliveryMode
+                )
+            }
+            if DeliveryRecoveryPolicy.shouldKeepClipboard(copyRequested: copyToClipboard, verification: outcome.verification)
+                || (autoSend && outcome.delivered && !outcome.sent),
+               !activeDeliveryAbortedForSessionChange,
+               !Task.isCancelled || outcome.delivered || outcome.partiallyDelivered {
+                // A copy the user didn't ask for only borrows the clipboard;
+                // the previous contents come back once the hold ends.
+                let previousClipboard = copyToClipboard
+                    ? nil
+                    : deliveryPreviousClipboard ?? snapshotPasteboard(pasteboard)
+                outcome.copiedToClipboard = copyRecoveryIfStillOwned(
+                    text: deliveryClipboardText ?? text,
+                    expectedChangeCount: deliveryClipboardChangeCount,
+                    pasteboard: pasteboard
+                )
+                if outcome.copiedToClipboard {
+                    recoveryCopyChangeCount = pasteboard.changeCount
+                    if let previousClipboard {
+                        beginRecoveryClipboardHold(previous: previousClipboard)
+                    }
+                }
+            }
+            return outcome
         }
 
+        let copied = copy(text: text)
         return DeliveryOutcome(
-            delivered: copy(text: text),
+            delivered: copied,
             receipt: nil,
             deliveryAttemptID: deliveryAttemptID,
-            requestedText: text
+            requestedText: text,
+            verification: copied ? .notRequested : .failed,
+            copiedToClipboard: copied
         )
+    }
+
+    /// A copy made by the user during delivery always wins. History remains
+    /// the recovery source when clipboard ownership has changed.
+    @MainActor
+    func copyRecoveryIfStillOwned(text: String, expectedChangeCount: Int?, pasteboard: NSPasteboard = .general) -> Bool {
+        guard let expectedChangeCount, pasteboard.changeCount == expectedChangeCount else { return false }
+        return write(text: text, to: pasteboard, transient: false)
     }
 
     @MainActor
@@ -594,7 +869,7 @@ final class PasteManager {
 
     @MainActor
     func copy(text: String) -> Bool {
-        write(text: text, to: NSPasteboard.general, transient: false)
+        write(text: text, to: self.pasteboard, transient: false)
     }
 
     @MainActor
@@ -615,7 +890,9 @@ final class PasteManager {
 
         if !isFrontmost(resolvedTargetApplication) {
             _ = resolvedTargetApplication.activate(options: [.activateAllWindows])
-            try? await Task.sleep(for: targetActivationDelay)
+            _ = await DeliveryReadiness.wait(timeout: targetActivationDelay) {
+                self.isFrontmost(resolvedTargetApplication)
+            }
             guard isFrontmost(resolvedTargetApplication) else {
                 debugLog("Target app failed to become frontmost before copy-shortcut selection capture")
                 return nil
@@ -627,7 +904,7 @@ final class PasteManager {
             return nil
         }
 
-        let pasteboard = NSPasteboard.general
+        let pasteboard = self.pasteboard
         let snapshot = snapshotPasteboard(pasteboard)
         let initialChangeCount = pasteboard.changeCount
         guard await simulateCmdC(expectedTargetApplication: resolvedTargetApplication) else {
@@ -719,15 +996,27 @@ final class PasteManager {
             )
         }
         lastDeliveryFailure = nil
-        lastDeliveryVerificationDowngraded = false
+        lastDeliveryUnconfirmedReason = nil
+        activatedTargetDuringDelivery = false
+        restoredSelectionDuringDelivery = false
+        accessibilityWriteIgnoredDuringDelivery = false
+        keyboardReadbackDuringDelivery = nil
 
-        let resolvedTargetApplication = resolveTargetApplication(preferred: targetApplication)
+        let resolvedTargetApplication = activeDeliveryTarget?.application ?? resolveTargetApplication(preferred: targetApplication)
         let containsMarkdownLinks = Self.containsMarkdownLinks(text)
+
+        if let failure = deliveryTargetFailure() {
+            lastDeliveryFailure = failure
+            return DeliveryOutcome(delivered: false, receipt: nil, deliveryAttemptID: deliveryAttemptID, requestedText: text)
+        }
 
         if let resolvedTargetApplication,
            !isFrontmost(resolvedTargetApplication) {
+            activatedTargetDuringDelivery = true
             _ = resolvedTargetApplication.activate(options: [.activateAllWindows])
-            try? await Task.sleep(for: targetActivationDelay)
+            _ = await DeliveryReadiness.wait(timeout: targetActivationDelay) {
+                self.isFrontmost(resolvedTargetApplication)
+            }
 
             guard isFrontmost(resolvedTargetApplication) else {
                 debugLog("Target app failed to become frontmost before paste")
@@ -792,6 +1081,7 @@ final class PasteManager {
                 restoreCFRange,
                 targetApplication: resolvedTargetApplication
             )
+            restoredSelectionDuringDelivery = restored
             if isCodexTarget {
                 debugLog("[CodexDeliveryDebug] prePasteSelectionRestore restored=\(restored)")
             }
@@ -813,15 +1103,29 @@ final class PasteManager {
             )
             : text
         let plainText = Self.effectiveInsertedPlainText(afterSmartSpacing: smartSpacedText)
+        deliveryClipboardText = smartSpacedText
+        // The verification snapshot, the correction snapshot and the AX
+        // write all start from the same focused-element walk. Nothing below
+        // suspends before the write, so one walk serves all three instead of
+        // repeating dozens of AX round trips ahead of the paste.
+        var resolvedFocusedCandidates: FocusedInputCandidates??
+        func focusedCandidates() -> FocusedInputCandidates? {
+            if let resolved = resolvedFocusedCandidates { return resolved }
+            let resolved = focusedInputCandidates(for: resolvedTargetApplication)
+            resolvedFocusedCandidates = .some(resolved)
+            return resolved
+        }
         // Skip snapshot for AX-unreliable targets unless the profile
         // explicitly requires verified keyboard delivery.
-        let verificationSnapshot: TextInputSnapshot? = Self.shouldCaptureVerificationSnapshot(
+        let readbackExpected = Self.shouldCaptureVerificationSnapshot(
             bypassesAXValueInsertion: bypassesAXValueInsertion,
             requiresVerifiedKeyboardDelivery: requiresVerifiedKeyboardDelivery,
             isSelfTargeting: isSelfTargeting
         )
+        let strategyKey = DeliveryStrategyMemory.Key(bundleID: bundleID, browserURL: browserURL)
+        let verificationSnapshot: TextInputSnapshot? = readbackExpected
             ? focusedTextSnapshot(
-                targetApplication: resolvedTargetApplication,
+                candidates: focusedCandidates(),
                 bundleID: bundleID,
                 windowTitle: windowTitle,
                 browserURL: browserURL
@@ -836,7 +1140,7 @@ final class PasteManager {
                 isSelfTargeting: isSelfTargeting
             )
                 ? focusedTextSnapshot(
-                    targetApplication: resolvedTargetApplication,
+                    candidates: focusedCandidates(),
                     bundleID: bundleID,
                     windowTitle: windowTitle,
                     browserURL: browserURL
@@ -844,11 +1148,25 @@ final class PasteManager {
                 : nil
         )) : nil
         let axInsertionAttempt: AXInsertionAttempt
-        let shouldAttemptAXInsertion = Self.shouldAttemptAccessibilityDelivery(
+        let profileAllowsAXInsertion = Self.shouldAttemptAccessibilityDelivery(
             deliveryMode: deliveryMode,
             bypassesAXValueInsertion: bypassesAXValueInsertion,
             containsMarkdownLinks: containsMarkdownLinks
         )
+        // A target that keeps ignoring AX writes costs the AX settle budget
+        // on every delivery before the paste the user is waiting for. Only
+        // the plain automatic path may skip: an explicit Accessibility mode
+        // and selection transforms depend on the AX write itself.
+        let learnsAXStrategy = Self.shouldLearnAccessibilityWriteStrategy(
+            deliveryMode: deliveryMode,
+            isSelectionTransform: selectedRange != nil
+        )
+        // Secure Event Input blocks ⌘V but not an AX write, so the write is
+        // never skipped while it is on.
+        let skipsIgnoredAXWrite = profileAllowsAXInsertion && learnsAXStrategy
+            && !isSecureInputActive()
+            && !strategyMemory.shouldAttemptAccessibilityWrite(for: strategyKey)
+        let shouldAttemptAXInsertion = profileAllowsAXInsertion && !skipsIgnoredAXWrite
 
         guard !Task.isCancelled else {
             return DeliveryOutcome(
@@ -858,7 +1176,14 @@ final class PasteManager {
                 requestedText: text
             )
         }
+        if let failure = deliveryTargetFailure() {
+            lastDeliveryFailure = failure
+            return DeliveryOutcome(delivered: false, receipt: nil, deliveryAttemptID: deliveryAttemptID, requestedText: text)
+        }
         if !shouldAttemptAXInsertion {
+            if skipsIgnoredAXWrite {
+                debugLog("Skipping AX insertion: \(bundleID ?? "target") ignored recent AX writes")
+            }
             if isCodexTarget {
                 debugLog(
                     "[CodexDeliveryDebug] skippingAXInsertion reason=" +
@@ -869,9 +1194,11 @@ final class PasteManager {
         } else {
             axInsertionAttempt = insertIntoFocusedTextInput(
                 plainText,
+                candidates: focusedCandidates(),
                 targetApplication: resolvedTargetApplication,
                 restoreSelectedRange: restoreCFRange
             )
+            if axInsertionAttempt.usedAXInsertion { dispatchObserver?() }
             if isCodexTarget {
                 debugLog("[CodexDeliveryDebug] attemptedAXInsertion usedAX=\(axInsertionAttempt.usedAXInsertion)")
             }
@@ -895,12 +1222,26 @@ final class PasteManager {
             browserURL: browserURL,
             targetApplication: resolvedTargetApplication,
             baselineSnapshot: axInsertionAttempt.baselineSnapshot ?? verificationSnapshot,
+            advisoryBaselineSnapshot: correctionReceiptSnapshot,
             usedAXInsertion: axInsertionAttempt.usedAXInsertion,
             prefersDirectTyping: prefersDirectTyping,
             requiresVerifiedDelivery: requiresVerifiedKeyboardDelivery,
             restoreClipboard: restoreClipboard,
-            deliveryMode: deliveryMode
+            deliveryMode: deliveryMode,
+            readbackExpected: readbackExpected,
+            isSelfTargeting: isSelfTargeting,
+            strategyKey: strategyKey,
+            learnsAXStrategy: learnsAXStrategy
         )
+        if let observation = Self.keyboardPathObservation(
+            learnsAXStrategy: learnsAXStrategy,
+            accessibilityWriteIgnored: accessibilityWriteIgnoredDuringDelivery,
+            accessibilityWriteSkipped: skipsIgnoredAXWrite,
+            keyboardReadback: keyboardReadbackDuringDelivery,
+            delivered: success
+        ) {
+            strategyMemory.record(observation, for: strategyKey)
+        }
 
         let deliveryEvidence = success ? captureDeliveryEvidence(
             baselineSnapshot: axInsertionAttempt.baselineSnapshot
@@ -932,8 +1273,8 @@ final class PasteManager {
 
         var sent = false
         if success, autoSend {
-            try? await Task.sleep(for: sendDelay(for: targetProfile))
-            if !Task.isCancelled {
+            await syntheticInputSleep(sendDelay(for: targetProfile))
+            if !Task.isCancelled && !activeDeliveryAbortedForSessionChange {
                 sent = await sendReturn(expectedTargetApplication: resolvedTargetApplication)
             }
         }
@@ -949,7 +1290,13 @@ final class PasteManager {
             requestedText: text,
             effectiveInsertedText: success ? plainText : nil,
             targetObservedSettledText: deliveryEvidence?.targetObservedSettledText,
-            deliveryAttribution: deliveryEvidence?.attribution
+            deliveryAttribution: deliveryEvidence?.attribution,
+            verification: DeliveryRecoveryPolicy.verification(
+                delivered: success,
+                unconfirmedReason: lastDeliveryUnconfirmedReason,
+                onboardingCompleted: isOnboardingComplete()
+            ),
+            unconfirmedReason: lastDeliveryUnconfirmedReason
         )
     }
 
@@ -963,6 +1310,7 @@ final class PasteManager {
         bundleID: String? = nil,
         targetApplication: NSRunningApplication? = nil
     ) async -> Bool {
+        if !deliveryInProgress { activeDeliveryAbortedForSessionChange = false }
         guard !isSecureInputActive() else {
             lastDeliveryFailure = .secureInputActive
             return false
@@ -975,26 +1323,36 @@ final class PasteManager {
             return false
         }
 
-        let src = Self.syntheticKeyboardEventSource()
         let chunks = text.chunked(into: typingChunkSize(for: bundleID))
-        let events: [(CGEvent, CGEvent)] = chunks.compactMap { chunk in
-            let chars = Array(chunk.utf16)
-            guard let keyDown = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                  let keyUp = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
-            else {
-                return nil
+        // Posts one chunk: through the test hooks, or as Unicode key events.
+        let postChunk: (Int) -> Void
+        if let directTypingHooks {
+            postChunk = { index in directTypingHooks.postChunk(chunks[index]) }
+        } else {
+            let src = Self.syntheticKeyboardEventSource()
+            let events: [(CGEvent, CGEvent)] = chunks.compactMap { chunk in
+                let chars = Array(chunk.utf16)
+                guard let keyDown = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                      let keyUp = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
+                else {
+                    return nil
+                }
+
+                keyDown.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: chars)
+                return (keyDown, keyUp)
             }
-
-            keyDown.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: chars)
-            return (keyDown, keyUp)
+            guard events.count == chunks.count else {
+                debugLog("CGEvent creation failed for Unicode typing (source \(src == nil ? "unavailable" : "ok"))")
+                return false
+            }
+            postChunk = { index in
+                events[index].0.post(tap: .cghidEventTap)
+                events[index].1.post(tap: .cghidEventTap)
+            }
         }
-        guard events.count == chunks.count else {
-            debugLog("CGEvent creation failed for Unicode typing (source \(src == nil ? "unavailable" : "ok"))")
-            return false
-        }
 
-        guard let firstEvent = events.first else { return true }
-        guard !Task.isCancelled else { return false }
+        guard !chunks.isEmpty else { return true }
+        guard !Task.isCancelled, !activeDeliveryAbortedForSessionChange else { return false }
         guard syntheticInputTargetIsCurrent(targetApplication) else {
             lastDeliveryFailure = .targetActivationFailed
             return false
@@ -1007,34 +1365,38 @@ final class PasteManager {
         // The first chunk is the commit point and is posted synchronously. Only
         // after that irreversible event do we shield the remainder from caller
         // cancellation so pacing cannot collapse and make the target drop text.
-        firstEvent.0.post(tap: .cghidEventTap)
-        firstEvent.1.post(tap: .cghidEventTap)
-        let remainingEvents = Array(events.dropFirst())
-        guard !remainingEvents.isEmpty else { return true }
+        // A change of signed-in account still stops it.
+        postChunk(0)
+        guard chunks.count > 1 else { return true }
 
-        let deliveryTask = Task { @MainActor [remainingEvents] in
+        let typingSleep = directTypingHooks?.sleep
+        let deliveryTask = Task { @MainActor in
             let interChunkDelay = self.typingInterChunkDelay(for: bundleID)
-            try? await Task.sleep(for: interChunkDelay)
-            for (index, eventPair) in remainingEvents.enumerated() {
-                guard self.syntheticInputTargetIsCurrent(targetApplication),
+            for index in 1..<chunks.count {
+                if let typingSleep {
+                    await typingSleep(interChunkDelay)
+                } else {
+                    try? await Task.sleep(for: interChunkDelay)
+                }
+                guard !Task.isCancelled,
+                      !self.activeDeliveryAbortedForSessionChange,
+                      self.syntheticInputTargetIsCurrent(targetApplication),
                       !self.isSecureInputActive() else {
                     self.lastDeliveryFailure = .partialDelivery
                     return false
                 }
-
-                eventPair.0.post(tap: .cghidEventTap)
-                eventPair.1.post(tap: .cghidEventTap)
-                if index < remainingEvents.index(before: remainingEvents.endIndex) {
-                    try? await Task.sleep(for: interChunkDelay)
-                }
+                postChunk(index)
             }
             return true
         }
+        activeDirectTypingTask = deliveryTask
+        defer { activeDirectTypingTask = nil }
         return await deliveryTask.value
     }
 
     private func insertIntoFocusedTextInput(
         _ text: String,
+        candidates focusedCandidates: FocusedInputCandidates?,
         targetApplication: NSRunningApplication?,
         restoreSelectedRange: CFRange? = nil
     ) -> AXInsertionAttempt {
@@ -1042,14 +1404,13 @@ final class PasteManager {
             return AXInsertionAttempt(baselineSnapshot: nil, usedAXInsertion: false)
         }
 
-        let axApp = AXUIElementCreateApplication(targetApplication.processIdentifier)
-        guard let focusedElement = copyElementAttribute(axApp, kAXFocusedUIElementAttribute as CFString) else {
+        guard let focusedCandidates else {
             debugLog("No focused AX element for \(targetApplication.bundleIdentifier ?? targetApplication.localizedName ?? "unknown")")
             return AXInsertionAttempt(baselineSnapshot: nil, usedAXInsertion: false)
         }
 
-        let candidates = insertionCandidates(startingAt: focusedElement)
-        for candidate in candidates {
+        let focusedElement = focusedCandidates.focusedElement
+        for candidate in focusedCandidates.candidates {
             // A selection transform restores the dictation-start range immediately
             // before insertion. Anchor the receipt to that effective range rather
             // than the cursor position observed after ASR completed.
@@ -1061,7 +1422,8 @@ final class PasteManager {
                     targetFingerprint: targetFingerprint(
                         for: snapshot.element,
                         selectedRange: restoreSelectedRange ?? snapshot.selectedRange
-                    )
+                    ),
+                    elementIdentity: snapshot.elementIdentity
                 )
             }
             if tryInsertText(text, into: candidate, focusedElement: focusedElement, restoreSelectedRange: restoreSelectedRange) {
@@ -1092,11 +1454,7 @@ final class PasteManager {
         // inserting at whatever cursor position exists after the processing delay.
         if var range = restoreSelectedRange,
            let rangeValue = AXValueCreate(.cfRange, &range) {
-            _ = AXUIElementSetAttributeValue(
-                candidate.element,
-                kAXSelectedTextRangeAttribute as CFString,
-                rangeValue
-            )
+            setSelectedTextRange(rangeValue, in: candidate.element)
         }
 
         // Prefer kAXSelectedTextAttribute — replaces the current selection (or
@@ -1105,7 +1463,7 @@ final class PasteManager {
         // common failure mode where setting kAXValueAttribute resets the cursor
         // to position 0.
         if isAttributeSettable(candidate.element, attribute: kAXSelectedTextAttribute as CFString) {
-            let setResult = AXUIElementSetAttributeValue(
+            let setResult = setAccessibilityAttribute(
                 candidate.element,
                 kAXSelectedTextAttribute as CFString,
                 text as CFTypeRef
@@ -1125,7 +1483,7 @@ final class PasteManager {
             insertedText: text
         )
 
-        let setResult = AXUIElementSetAttributeValue(
+        let setResult = setAccessibilityAttribute(
             candidate.element,
             kAXValueAttribute as CFString,
             replacement.text as CFTypeRef
@@ -1237,11 +1595,7 @@ final class PasteManager {
             return
         }
 
-        _ = AXUIElementSetAttributeValue(
-            element,
-            kAXSelectedTextRangeAttribute as CFString,
-            selectionValue
-        )
+        setSelectedTextRange(selectionValue, in: element)
 
         let clampedDocumentLength = max(0, documentLength)
         guard clampedDocumentLength > 0 else { return }
@@ -1258,10 +1612,67 @@ final class PasteManager {
             return
         }
 
-        _ = AXUIElementSetAttributeValue(
+        _ = setAccessibilityAttribute(
             element,
             kAXVisibleCharacterRangeAttribute as CFString,
             visibleRangeValue
+        )
+    }
+
+    /// Every selection or caret change the AX write path makes goes through
+    /// here, so a keyboard delivery that follows knows to let it settle.
+    private func setSelectedTextRange(_ rangeValue: AXValue, in element: AXUIElement) {
+        restoredSelectionDuringDelivery = true
+        _ = setAccessibilityAttribute(element, kAXSelectedTextRangeAttribute as CFString, rangeValue)
+    }
+
+    private func setAccessibilityAttribute(
+        _ element: AXUIElement,
+        _ attribute: CFString,
+        _ value: CFTypeRef
+    ) -> AXError {
+        if let accessibilityWriteHooks {
+            return accessibilityWriteHooks.set(element, attribute as String)
+        }
+        return AXUIElementSetAttributeValue(element, attribute, value)
+    }
+
+    /// Runs the AX write exactly as a delivery does, against a field the
+    /// caller describes instead of one found by walking a live AX tree.
+    /// For tests, with `accessibilityWriteHooks` set.
+    func attemptAccessibilityWrite(
+        _ text: String,
+        into element: AXUIElement,
+        fieldValue: String,
+        fieldSelectedRange: CFRange?,
+        restoreSelectedRange: CFRange? = nil
+    ) -> Bool {
+        tryInsertText(
+            text,
+            into: TextInputCandidate(
+                element: element,
+                relation: .focused,
+                role: kAXTextAreaRole,
+                subrole: nil,
+                value: fieldValue,
+                placeholderValue: nil,
+                selectedRange: fieldSelectedRange,
+                isValueSettable: true
+            ),
+            focusedElement: element,
+            restoreSelectedRange: restoreSelectedRange
+        )
+    }
+
+    /// The ⌘V step of a delivery: settles first when this delivery activated
+    /// the target or changed its selection over AX.
+    func postPasteShortcutForCurrentDelivery(
+        expectedTargetApplication: NSRunningApplication?
+    ) async -> Bool {
+        await simulateCmdV(
+            expectedTargetApplication: expectedTargetApplication,
+            targetActivatedDuringDelivery: activatedTargetDuringDelivery,
+            selectionRestoredDuringDelivery: restoredSelectionDuringDelivery
         )
     }
 
@@ -1311,13 +1722,25 @@ final class PasteManager {
         browserURL: String?,
         targetApplication: NSRunningApplication?,
         baselineSnapshot: TextInputSnapshot?,
+        advisoryBaselineSnapshot: TextInputSnapshot?,
         usedAXInsertion: Bool,
         prefersDirectTyping: Bool,
         requiresVerifiedDelivery: Bool,
         restoreClipboard: Bool,
-        deliveryMode: PasteDeliveryMode
+        deliveryMode: PasteDeliveryMode,
+        readbackExpected: Bool,
+        isSelfTargeting: Bool,
+        strategyKey: DeliveryStrategyMemory.Key?,
+        learnsAXStrategy: Bool
     ) async -> Bool {
         guard !Task.isCancelled else { return false }
+        func noteDispatchWithoutReadback(hadAdvisorySnapshot: Bool = false) {
+            lastDeliveryUnconfirmedReason = Self.missingReadbackReason(
+                readbackExpected: readbackExpected,
+                hadAdvisorySnapshot: hadAdvisorySnapshot,
+                isSelfTargeting: isSelfTargeting
+            )
+        }
         if deliveryMode == .accessibility {
             guard usedAXInsertion else {
                 debugLog("Accessibility delivery requested but no writable focused text input was found")
@@ -1359,8 +1782,12 @@ final class PasteManager {
                 browserURL: browserURL
             )
             if verified {
+                if learnsAXStrategy, lastDeliveryUnconfirmedReason == nil {
+                    strategyMemory.record(.accessibilityWriteLanded, for: strategyKey)
+                }
                 return true
             }
+            accessibilityWriteIgnoredDuringDelivery = true
             debugLog("AX insertion unverified — falling through to keyboard delivery")
         }
 
@@ -1374,6 +1801,7 @@ final class PasteManager {
                 targetApplication: targetApplication
             )
             guard typed else { return false }
+            dispatchObserver?()
             guard let baselineSnapshot else {
                 if requiresVerifiedDelivery {
                     debugLog("Direct typing posted without verification baseline")
@@ -1384,6 +1812,7 @@ final class PasteManager {
                     lastDeliveryFailure = .deliveryUnverified
                     return false
                 }
+                noteDispatchWithoutReadback()
                 return true
             }
 
@@ -1419,7 +1848,8 @@ final class PasteManager {
             restoreClipboardIfNeeded(after: pasteboardWrite)
             return false
         }
-        if await simulateCmdV(expectedTargetApplication: targetApplication) {
+        if await postPasteShortcutForCurrentDelivery(expectedTargetApplication: targetApplication) {
+            dispatchObserver?()
             guard let baselineSnapshot else {
                 if requiresVerifiedDelivery {
                     debugLog("Cmd+V posted without verification baseline")
@@ -1432,12 +1862,25 @@ final class PasteManager {
                     restoreClipboardIfNeeded(after: pasteboardWrite)
                     return false
                 }
-                // Can't verify delivery for AX-bypass targets. Schedule a
-                // delayed restore anyway — the changeCount + transient-marker
-                // guards in restorePasteboardIfStillOwned prevent stomping on
-                // anything the user copies in the interim, and the delay still
-                // leaves a short manual-recovery window for a second ⌘V.
-                scheduleClipboardRestoreIfNeeded(after: pasteboardWrite)
+                // A read-only snapshot can only upgrade the result: seeing the
+                // text confirms the paste, while not seeing it changes nothing.
+                if let advisoryBaselineSnapshot,
+                   await readbackShowsLanding(
+                       of: text,
+                       baselineSnapshot: advisoryBaselineSnapshot,
+                       bundleID: bundleID,
+                       windowTitle: windowTitle,
+                       browserURL: browserURL
+                   ) {
+                    debugLog("Cmd+V confirmed by read-only snapshot")
+                    keyboardReadbackDuringDelivery = .landed
+                    scheduleClipboardRestoreIfNeeded(after: pasteboardWrite)
+                    return true
+                }
+                noteDispatchWithoutReadback(hadAdvisorySnapshot: advisoryBaselineSnapshot != nil)
+                // The outer delivery transaction turns this into a recovery
+                // copy held for the recovery window. Never restore an
+                // unconfirmed paste on the short confirmed-paste timer.
                 return true
             }
 
@@ -1465,8 +1908,7 @@ final class PasteManager {
             if !requiresVerifiedDelivery,
                unverifiedDeliveryStayedOnTarget(targetApplication, bundleID: bundleID, method: "Cmd+V") {
                 debugLog("Cmd+V unverified but target held foreground — trusting posted paste")
-                lastDeliveryVerificationDowngraded = true
-                scheduleClipboardRestoreIfNeeded(after: pasteboardWrite)
+                lastDeliveryUnconfirmedReason = lastDeliveryUnconfirmedReason ?? .readbackUnchanged
                 return true
             }
 
@@ -1496,6 +1938,7 @@ final class PasteManager {
         )
         restoreClipboardIfNeeded(after: pasteboardWrite)
         guard typed else { return false }
+        dispatchObserver?()
         guard let baselineSnapshot else {
             if requiresVerifiedDelivery {
                 debugLog("Direct typing fallback posted without verification baseline")
@@ -1506,6 +1949,7 @@ final class PasteManager {
                 lastDeliveryFailure = .deliveryUnverified
                 return false
             }
+            noteDispatchWithoutReadback()
             return true
         }
 
@@ -1540,6 +1984,7 @@ final class PasteManager {
         browserURL: String?
     ) async -> Bool {
         guard let baselineSnapshot else {
+            lastDeliveryUnconfirmedReason = .noReadableElement
             return true
         }
 
@@ -1548,7 +1993,40 @@ final class PasteManager {
         // independently-owned task so cancellation cannot collapse the delay
         // and misclassify already-delivered text as unchanged.
         let verificationTask = Task { @MainActor in
-            try? await Task.sleep(for: verificationDelay(for: method, bundleID: bundleID))
+            let expected = applyingInsertion(
+                to: baselineSnapshot.value,
+                selectedRange: baselineSnapshot.selectedRange,
+                insertedText: text
+            )
+            // Built once: every readback below compares against the same
+            // baseline, which is normalized at most once (APPLE-IOS-ZW).
+            let expectation = DeliveryEvidence.Expectation(
+                baseline: baselineSnapshot.value,
+                expected: expected.text,
+                inserted: text
+            )
+            let evidence: (TextInputSnapshot) -> DeliveryEvidence = { current in
+                expectation.classify(current.value)
+            }
+            // Only positive evidence may finish early. An unchanged/unreadable
+            // field is not evidence of failure until its settle budget expires.
+            let verified = await DeliveryReadiness.wait(
+                timeout: verificationDelay(for: method)
+            ) {
+                self.textSnapshot(
+                    for: baselineSnapshot.element,
+                    bundleID: bundleID,
+                    windowTitle: windowTitle,
+                    browserURL: browserURL
+                ).map(evidence) == .landed
+            }
+            let afterKeyboardInput = method != .accessibility
+            if verified {
+                keyboardReadbackDuringDelivery = Self.keyboardReadback(
+                    from: .landed, afterKeyboardInput: afterKeyboardInput
+                )
+                return true
+            }
 
             let currentSnapshot = textSnapshot(
                 for: baselineSnapshot.element,
@@ -1565,36 +2043,65 @@ final class PasteManager {
                     debugLog("Verification: element unreadable after \(method) — reporting failure")
                     return false
                 }
+                lastDeliveryUnconfirmedReason = .readbackUnreadable
                 debugLog("Verification: element unreadable after \(method) — assuming success")
                 return true
             }
 
-            let expected = applyingInsertion(
-                to: baselineSnapshot.value,
-                selectedRange: baselineSnapshot.selectedRange,
-                insertedText: text
+            let finalEvidence = evidence(currentSnapshot)
+            keyboardReadbackDuringDelivery = Self.keyboardReadback(
+                from: finalEvidence, afterKeyboardInput: afterKeyboardInput
             )
-
-            if currentSnapshot.value == expected.text {
+            switch finalEvidence {
+            case .landed:
                 return true
-            }
-
-            // Only report failure when the value is completely unchanged from
-            // baseline — that is the one signal that delivery genuinely did not
-            // reach the target element (e.g. the app intercepts Cmd+V for
-            // something else).
-            if currentSnapshot.value == baselineSnapshot.value {
+            case .unchanged:
+                // Only report failure when the value is completely unchanged
+                // from baseline — that is the one signal that delivery
+                // genuinely did not reach the target element (e.g. the app
+                // intercepts Cmd+V for something else).
                 debugLog("Verification: value unchanged after \(method) — delivery may have failed")
                 return false
+            case .changedWithoutText:
+                // The app likely accepted the text and transformed it beyond
+                // recognition. Treat as success to avoid double-paste.
+                lastDeliveryUnconfirmedReason = .readbackChangedWithoutText
+                debugLog("Verification: value changed after \(method) without the dictated text — assuming success")
+                return true
             }
-
-            // Value changed but doesn't match expected — the app likely accepted
-            // the text and transformed/reformatted it (common in terminals, web
-            // apps, rich text editors). Treat as success to avoid double-paste.
-            debugLog("Verification: value changed after \(method) — assuming success")
-            return true
         }
         return await verificationTask.value
+    }
+
+    /// Side-effect-free readback for targets whose snapshot is trusted to
+    /// confirm a paste but not to fail one.
+    @MainActor
+    private func readbackShowsLanding(
+        of text: String,
+        baselineSnapshot: TextInputSnapshot,
+        bundleID: String?,
+        windowTitle: String?,
+        browserURL: String?
+    ) async -> Bool {
+        let expected = applyingInsertion(
+            to: baselineSnapshot.value,
+            selectedRange: baselineSnapshot.selectedRange,
+            insertedText: text
+        )
+        return await DeliveryReadiness.wait(timeout: verificationDelay(for: .pasteShortcut)) {
+            guard let current = self.textSnapshot(
+                for: baselineSnapshot.element,
+                bundleID: bundleID,
+                windowTitle: windowTitle,
+                browserURL: browserURL
+            ) else { return false }
+            return DeliveryEvidence.classify(
+                baseline: baselineSnapshot.value,
+                expected: expected.text,
+                current: current.value,
+                inserted: text
+            ) == .landed
+        }
     }
 
     /// Reads only the element retained by a delivery receipt. Deliberately does
@@ -1625,7 +2132,8 @@ final class PasteManager {
             processIdentifier: runningApplication.processIdentifier,
             bundleIdentifier: runningApplication.bundleIdentifier,
             isSensitiveInput: snapshot.targetFingerprint?.isSensitiveInput,
-            targetFingerprint: snapshot.targetFingerprint
+            targetFingerprint: snapshot.targetFingerprint,
+            elementIdentity: snapshot.elementIdentity
         )
     }
 
@@ -1646,6 +2154,20 @@ final class PasteManager {
                 browserURL: browserURL
               )
         else {
+            return nil
+        }
+
+        let elementIdentity: CorrectionElementIdentity?
+        switch CorrectionElementIdentity.deliveryEvidence(
+            baseline: baselineSnapshot.elementIdentity,
+            settled: postDeliverySnapshot.elementIdentity
+        ) {
+        case .exact(let identity):
+            elementIdentity = identity
+        case .metadataOnly:
+            elementIdentity = nil
+        case .conflicting:
+            // A known window transition invalidates the insertion evidence.
             return nil
         }
 
@@ -1675,7 +2197,8 @@ final class PasteManager {
             targetBundleIdentifier: targetApplication.bundleIdentifier,
             targetFingerprint: baselineSnapshot.targetFingerprint,
             anchor: anchoredInsertion.anchor,
-            preDeliveryFieldUTF16Length: (baselineSnapshot.value as NSString).length
+            preDeliveryFieldUTF16Length: (baselineSnapshot.value as NSString).length,
+            elementIdentity: elementIdentity
         )
         let receipt = retainReceipt ? DeliveryReceipt(
             targetProcessIdentifier: targetApplication.processIdentifier,
@@ -1684,7 +2207,8 @@ final class PasteManager {
             anchor: anchoredInsertion.anchor,
             element: baselineSnapshot.element,
             windowTitle: windowTitle,
-            browserURL: browserURL
+            browserURL: browserURL,
+            elementIdentity: elementIdentity
         ) : nil
 
         return CapturedDeliveryEvidence(
@@ -1701,7 +2225,8 @@ final class PasteManager {
         targetBundleIdentifier: String?,
         targetFingerprint: ContextTargetFingerprint?,
         anchor: UTF16InsertionAnchor,
-        preDeliveryFieldUTF16Length: Int
+        preDeliveryFieldUTF16Length: Int,
+        elementIdentity: CorrectionElementIdentity? = nil
     ) -> DeliveryAttribution? {
         guard let targetProcessIdentifier,
               let targetBundleIdentifier,
@@ -1722,7 +2247,8 @@ final class PasteManager {
             anchor: anchor,
             preDeliveryFieldUTF16Length: preDeliveryFieldUTF16Length,
             wholeFieldOwned: anchor.replacedRange.location == 0
-                && anchor.replacedRange.length == preDeliveryFieldUTF16Length
+                && anchor.replacedRange.length == preDeliveryFieldUTF16Length,
+            elementIdentity: elementIdentity
         )
     }
 
@@ -1819,20 +2345,38 @@ final class PasteManager {
         return sorted
     }
 
-    private func focusedTextSnapshot(
-        targetApplication: NSRunningApplication?,
-        bundleID: String?,
-        windowTitle: String?,
-        browserURL: String?
-    ) -> TextInputSnapshot? {
+    /// One walk of the focused element's neighbourhood. Every candidate
+    /// carries the value it had at walk time, so reuse it only while no
+    /// suspension point or write of ours has intervened.
+    private struct FocusedInputCandidates {
+        let focusedElement: AXUIElement
+        let candidates: [TextInputCandidate]
+    }
+
+    private func focusedInputCandidates(
+        for targetApplication: NSRunningApplication?
+    ) -> FocusedInputCandidates? {
         guard let targetApplication else { return nil }
 
         let axApp = AXUIElementCreateApplication(targetApplication.processIdentifier)
         guard let focusedElement = copyElementAttribute(axApp, kAXFocusedUIElementAttribute as CFString) else {
             return nil
         }
+        return FocusedInputCandidates(
+            focusedElement: focusedElement,
+            candidates: insertionCandidates(startingAt: focusedElement)
+        )
+    }
 
-        for candidate in insertionCandidates(startingAt: focusedElement) {
+    private func focusedTextSnapshot(
+        candidates focusedCandidates: FocusedInputCandidates?,
+        bundleID: String?,
+        windowTitle: String?,
+        browserURL: String?
+    ) -> TextInputSnapshot? {
+        guard let focusedCandidates else { return nil }
+
+        for candidate in focusedCandidates.candidates {
             if let snapshot = textSnapshot(
                 for: candidate,
                 bundleID: bundleID,
@@ -1873,7 +2417,8 @@ final class PasteManager {
             targetFingerprint: targetFingerprint(
                 for: candidate.element,
                 selectedRange: selectedRange
-            )
+            ),
+            elementIdentity: CorrectionElementIdentity.capture(for: candidate.element)
         )
     }
 
@@ -1937,41 +2482,11 @@ final class PasteManager {
     }
 
     private func targetFrameBucket(for element: AXUIElement) -> String? {
-        guard let position = copyCGPointAttribute(element, kAXPositionAttribute as CFString),
-              let size = copyCGSizeAttribute(element, kAXSizeAttribute as CFString) else {
+        guard let position = AXGeometry.point(element, kAXPositionAttribute as CFString),
+              let size = AXGeometry.size(element, kAXSizeAttribute as CFString) else {
             return nil
         }
-        let x = Int((position.x / 80).rounded())
-        let y = Int((position.y / 80).rounded())
-        let width = Int((size.width / 80).rounded())
-        let height = Int((size.height / 40).rounded())
-        return "\(x):\(y):\(width):\(height)"
-    }
-
-    private func copyCGPointAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGPoint? {
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else {
-            return nil
-        }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgPoint else { return nil }
-        var point = CGPoint.zero
-        return AXValueGetValue(axValue, .cgPoint, &point) ? point : nil
-    }
-
-    private func copyCGSizeAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGSize? {
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else {
-            return nil
-        }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgSize else { return nil }
-        var size = CGSize.zero
-        return AXValueGetValue(axValue, .cgSize, &size) ? size : nil
+        return AXGeometry.frameBucket(position: position, size: size)
     }
 
     private static func selectedRangeBucket(_ range: CFRange) -> String {
@@ -2077,6 +2592,9 @@ final class PasteManager {
     }
 
     private func isAttributeSettable(_ element: AXUIElement, attribute: CFString) -> Bool {
+        if let accessibilityWriteHooks {
+            return accessibilityWriteHooks.isSettable(element, attribute as String)
+        }
         var isSettable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, attribute, &isSettable) == .success else {
             return false
@@ -2113,6 +2631,9 @@ final class PasteManager {
     ///   - Lowercases the first letter when continuing after prior prose,
     ///     even if the cursor sits after trailing spaces
     ///   - Capitalizes the first letter after a sentence boundary
+    ///   - After a bare word, lowercases clear continuations ("and", "but")
+    ///     or restores ". " when our last delivery was a finished sentence
+    ///     whose period was left off
     ///
     /// Only applies the space/lowercase adjustments when we can verify that
     /// the text before the cursor ends with our own most recent insertion.
@@ -2141,7 +2662,8 @@ final class PasteManager {
         let context = SmartInsertionSpacing.cursorContext(
             textBeforeCursor: textBeforeCursor,
             lastDelivery: lastInsertion,
-            target: target
+            target: target,
+            autoPunctuationEnabled: Defaults[.autoPunctuationEnabled]
         )
 
         return SmartInsertionSpacing.adjustedText(
@@ -2239,8 +2761,8 @@ final class PasteManager {
     }
 
     @MainActor
-    private func verificationDelay(for method: DeliveryMethod, bundleID: String?) -> Duration {
-        let baseMilliseconds = Self.baseVerificationDelayMilliseconds(for: method, bundleID: bundleID)
+    private func verificationDelay(for method: DeliveryMethod) -> Duration {
+        let baseMilliseconds = Self.baseVerificationDelayMilliseconds(for: method)
         let variant = PerformanceExperiments.shared.assignment(
             for: .pasteVerificationDelay,
             source: "paste_delivery"
@@ -2251,18 +2773,20 @@ final class PasteManager {
         ))
     }
 
-    private static func baseVerificationDelayMilliseconds(for method: DeliveryMethod, bundleID: String?) -> Int {
-        switch (bundleID, method) {
-        case ("com.openai.codex", .directTyping):
-            return 140
-        case ("com.openai.codex", .pasteShortcut):
-            return 180
-        case (_, .accessibility):
-            return 40
-        case (_, .directTyping):
-            return 90
-        case (_, .pasteShortcut):
-            return 120
+    /// Upper bound on waiting for readback evidence; a landed paste returns as
+    /// soon as it reads back. Chromium and WebKit publish AX value changes
+    /// asynchronously, often 100–250 ms after the keystroke, and a budget
+    /// shorter than that reports landed pastes as unconfirmed.
+    private static func baseVerificationDelayMilliseconds(for method: DeliveryMethod) -> Int {
+        switch method {
+        case .accessibility:
+            // Kept short: an ignored AX write falls through to Cmd+V, so this
+            // budget is paid before the user sees anything.
+            return 100
+        case .directTyping:
+            return 250
+        case .pasteShortcut:
+            return 350
         }
     }
 
@@ -2342,6 +2866,74 @@ final class PasteManager {
         return preferred
     }
 
+    /// Capture at speech stop, not at speech start. AX handles identify the
+    /// destination without retaining the user's surrounding text.
+    struct DeliveryTarget {
+        let application: NSRunningApplication?
+        let window: AXUIElement?
+        let field: AXUIElement?
+        let focus: DeliveryRecoveryPolicy.Focus
+        let windowTitle: String?
+        let browserURL: String?
+
+        /// Context extracted when recording began is reusable only while the
+        /// destination still identifies the same surface.
+        func matches(_ other: DeliveryTarget) -> Bool {
+            guard application?.processIdentifier == other.application?.processIdentifier,
+                  windowTitle == other.windowTitle, browserURL == other.browserURL else { return false }
+            func equal(_ lhs: AXUIElement?, _ rhs: AXUIElement?) -> Bool {
+                switch (lhs, rhs) {
+                case let (lhs?, rhs?): return CFEqual(lhs, rhs)
+                case (nil, nil): return true
+                default: return false
+                }
+            }
+            return equal(window, other.window) && equal(field, other.field)
+        }
+    }
+
+    @MainActor
+    func captureDeliveryTarget() -> DeliveryTarget {
+        let app = frontmostApplication()
+        guard let app else {
+            return DeliveryTarget(application: nil, window: nil, field: nil, focus: .unknown, windowTitle: nil, browserURL: nil)
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.025)
+        let window = copyElementAttribute(axApp, kAXFocusedWindowAttribute as CFString)
+        let field = copyElementAttribute(axApp, kAXFocusedUIElementAttribute as CFString)
+        if let window { AXUIElementSetMessagingTimeout(window, 0.025) }
+        if let field { AXUIElementSetMessagingTimeout(field, 0.025) }
+        let title = window.flatMap { copyStringAttribute($0, kAXTitleAttribute as CFString) }
+        let document = window.flatMap { copyStringAttribute($0, kAXDocumentAttribute as CFString) }
+        let profile = TextInputTargetProfile(bundleID: app.bundleIdentifier, windowTitle: title, browserURL: document)
+        let focus = DeliveryRecoveryPolicy.focus(
+            role: field.flatMap { copyStringAttribute($0, kAXRoleAttribute as CFString) },
+            subrole: field.flatMap { copyStringAttribute($0, kAXSubroleAttribute as CFString) },
+            isTerminal: profile.kind == .terminalApp
+        )
+        return DeliveryTarget(application: app, window: window, field: field, focus: focus, windowTitle: title, browserURL: document)
+    }
+
+    private func deliveryTargetFailure() -> DeliveryFailure? {
+        guard let target = activeDeliveryTarget else { return nil }
+        guard let app = target.application else { return .noFrontmostTarget }
+        guard isFrontmost(app) else { return .destinationChanged }
+        if target.focus == .unsuitable { return .unsuitableFocus }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.025)
+        let currentWindow = copyElementAttribute(axApp, kAXFocusedWindowAttribute as CFString)
+        let currentField = copyElementAttribute(axApp, kAXFocusedUIElementAttribute as CFString)
+        let sameWindow = target.window.flatMap { old in currentWindow.map { CFEqual(old, $0) } }
+        let sameField = target.field.flatMap { old in currentField.map { CFEqual(old, $0) } }
+        if DeliveryRecoveryPolicy.destinationChanged(
+            expectedPID: app.processIdentifier,
+            currentPID: frontmostApplication()?.processIdentifier,
+            sameWindow: sameWindow, sameField: sameField
+        ) { return .destinationChanged }
+        return nil
+    }
+
     private func frontmostApplication() -> NSRunningApplication? {
         guard let application = NSWorkspace.shared.frontmostApplication,
               !application.isTerminated else {
@@ -2358,7 +2950,10 @@ final class PasteManager {
     private func syntheticInputTargetIsCurrent(
         _ expectedTargetApplication: NSRunningApplication?
     ) -> Bool {
-        Self.syntheticInputTargetMatches(
+        if let syntheticInputHooks {
+            return syntheticInputHooks.targetIsCurrent(expectedTargetApplication)
+        }
+        return deliveryTargetFailure() == nil && Self.syntheticInputTargetMatches(
             expectedProcessIdentifier: expectedTargetApplication?.processIdentifier,
             frontmostProcessIdentifier: NSWorkspace.shared.frontmostApplication?.processIdentifier
         )
@@ -2376,6 +2971,7 @@ final class PasteManager {
             debugLog("\(method) posted without baseline and \(bundleID ?? "target") is no longer frontmost — reporting failure")
             return false
         }
+        guard deliveryTargetFailure() == nil else { return false }
         debugLog("\(method) posted without verification baseline — assuming success")
         return true
     }
@@ -2390,32 +2986,50 @@ final class PasteManager {
     }
 
     private func isSecureInputActive() -> Bool {
-        IsSecureEventInputEnabled()
+        syntheticInputHooks?.isSecureInputActive() ?? IsSecureEventInputEnabled()
     }
 
-    private func waitForSyntheticInputModifiersToSettle() async {
+    private func currentBlockingModifierFlags() -> CGEventFlags {
+        syntheticInputHooks?.blockingModifierFlags() ?? Self.blockingSyntheticInputModifierFlags(
+            from: CGEventSource.flagsState(.combinedSessionState)
+        )
+    }
+
+    private func syntheticInputSleep(_ duration: Duration) async {
+        if let syntheticInputHooks {
+            await syntheticInputHooks.sleep(duration)
+        } else {
+            try? await Task.sleep(for: duration)
+        }
+    }
+
+    /// Returns whether it had to wait, i.e. whether time passed since the
+    /// caller last checked the target.
+    @discardableResult
+    private func waitForSyntheticInputModifiersToSettle() async -> Bool {
         for attempt in 0..<3 {
-            let blockingFlags = Self.blockingSyntheticInputModifierFlags(
-                from: CGEventSource.flagsState(.combinedSessionState)
-            )
-            guard !blockingFlags.isEmpty else { return }
+            let blockingFlags = currentBlockingModifierFlags()
+            guard !blockingFlags.isEmpty else { return attempt > 0 }
 
             if attempt == 0 {
                 debugLog("Waiting for hardware modifiers to settle before synthetic input: \(blockingFlags.rawValue)")
             }
-            try? await Task.sleep(for: .milliseconds(50))
+            await syntheticInputSleep(.milliseconds(50))
         }
 
-        let blockingFlags = Self.blockingSyntheticInputModifierFlags(
-            from: CGEventSource.flagsState(.combinedSessionState)
-        )
+        let blockingFlags = currentBlockingModifierFlags()
         if !blockingFlags.isEmpty {
             debugLog("Posting synthetic input while hardware modifiers remain down: \(blockingFlags.rawValue)")
         }
+        return true
     }
 
-    private func simulateCmdV(
-        expectedTargetApplication: NSRunningApplication?
+    /// Not private so the dispatch order can be tested through
+    /// `syntheticInputHooks`.
+    func simulateCmdV(
+        expectedTargetApplication: NSRunningApplication?,
+        targetActivatedDuringDelivery: Bool,
+        selectionRestoredDuringDelivery: Bool
     ) async -> Bool {
         guard syntheticInputTargetIsCurrent(expectedTargetApplication) else {
             debugLog("No frontmost target application for Cmd+V")
@@ -2431,27 +3045,44 @@ final class PasteManager {
             return false
         }
 
-        // Brief delay to ensure target app is focused
-        try? await Task.sleep(for: .milliseconds(50))
+        // The target was just confirmed frontmost with the same window and
+        // field. Only a target this delivery had to activate gets a pause.
+        var suspendedSinceCheck = false
+        let settleDelay = Self.preDispatchSettleDelay(
+            targetActivatedDuringDelivery: targetActivatedDuringDelivery,
+            selectionRestoredDuringDelivery: selectionRestoredDuringDelivery
+        )
+        if settleDelay > .zero {
+            await syntheticInputSleep(settleDelay)
+            suspendedSinceCheck = true
+            guard !Task.isCancelled else { return false }
+
+            guard !isSecureInputActive() else {
+                debugLog("Secure Event Input became active before Cmd+V")
+                lastDeliveryFailure = .secureInputActive
+                return false
+            }
+        }
+
+        if await waitForSyntheticInputModifiersToSettle() {
+            suspendedSinceCheck = true
+        }
         guard !Task.isCancelled else { return false }
-
-        guard !isSecureInputActive() else {
-            debugLog("Secure Event Input became active before Cmd+V")
-            lastDeliveryFailure = .secureInputActive
-            return false
+        if Self.shouldRecheckTargetBeforeDispatch(suspendedSinceLastCheck: suspendedSinceCheck) {
+            guard syntheticInputTargetIsCurrent(expectedTargetApplication) else {
+                lastDeliveryFailure = .targetActivationFailed
+                return false
+            }
+            guard !isSecureInputActive() else {
+                lastDeliveryFailure = .secureInputActive
+                return false
+            }
         }
 
-        await waitForSyntheticInputModifiersToSettle()
-        guard !Task.isCancelled else { return false }
-        guard syntheticInputTargetIsCurrent(expectedTargetApplication) else {
-            lastDeliveryFailure = .targetActivationFailed
-            return false
-        }
-        guard !isSecureInputActive() else {
-            lastDeliveryFailure = .secureInputActive
-            return false
-        }
+        return syntheticInputHooks?.postPasteShortcut() ?? postPasteShortcutEvents()
+    }
 
+    private func postPasteShortcutEvents() -> Bool {
         let src = Self.syntheticKeyboardEventSource()
         let commandKey: CGKeyCode = 55
         let vKey: CGKeyCode = 9
@@ -2552,11 +3183,13 @@ final class PasteManager {
 
     @MainActor
     private func preparePasteboardForPaste(text: String, restoreClipboard: Bool) -> PasteboardWrite? {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = self.pasteboard
         let snapshot = restoreClipboard ? snapshotPasteboard(pasteboard) : nil
         guard write(text: text, to: pasteboard, transient: restoreClipboard) else {
             return nil
         }
+        deliveryClipboardChangeCount = pasteboard.changeCount
+        if deliveryPreviousClipboard == nil { deliveryPreviousClipboard = snapshot }
 
         return PasteboardWrite(
             snapshot: snapshot,
@@ -2592,20 +3225,31 @@ final class PasteManager {
     }
 
     @MainActor
-    private func scheduleClipboardRestoreIfNeeded(after pasteboardWrite: PasteboardWrite) {
+    private func scheduleClipboardRestoreIfNeeded(
+        after pasteboardWrite: PasteboardWrite,
+        deliveryVerified: Bool = true
+    ) {
+        // A dispatched but unverified paste must remain manually recoverable.
+        guard deliveryVerified, !lastDeliveryVerificationDowngraded else { return }
         guard let snapshot = pasteboardWrite.snapshot,
               let expectedChangeCount = pasteboardWrite.restoreChangeCount else {
             return
         }
 
-        let pasteboard = NSPasteboard.general
-        Task { @MainActor [clipboardRestoreDelay] in
-            try? await Task.sleep(for: clipboardRestoreDelay)
+        let pasteboard = self.pasteboard
+        let restoreDelay = clipboardRestoreDelay
+        Task { @MainActor in
+            try? await Task.sleep(for: restoreDelay)
+            let stillOwned = pasteboard.changeCount == expectedChangeCount
+                && Self.hasTransientPasteboardMarker(pasteboard)
             restorePasteboardIfStillOwned(
                 pasteboard,
                 snapshot: snapshot,
                 expectedChangeCount: expectedChangeCount
             )
+            if stillOwned, deliveryClipboardChangeCount == expectedChangeCount {
+                deliveryClipboardChangeCount = pasteboard.changeCount
+            }
         }
     }
 
@@ -2616,11 +3260,14 @@ final class PasteManager {
             return
         }
 
+        let owned = self.pasteboard.changeCount == expectedChangeCount
+            && Self.hasTransientPasteboardMarker(self.pasteboard)
         restorePasteboardIfStillOwned(
-            NSPasteboard.general,
+            self.pasteboard,
             snapshot: snapshot,
             expectedChangeCount: expectedChangeCount
         )
+        if owned { deliveryClipboardChangeCount = self.pasteboard.changeCount }
     }
 
     private func restorePasteboardIfStillOwned(
@@ -2631,6 +3278,80 @@ final class PasteManager {
         guard pb.changeCount == expectedChangeCount else { return }
         guard Self.hasTransientPasteboardMarker(pb) else { return }
         restorePasteboard(pb, snapshot: snapshot)
+    }
+
+    // MARK: - Recovery clipboard hold
+
+    /// An unrequested recovery copy holds the clipboard only briefly, so a
+    /// failed paste doesn't permanently replace what the user had copied.
+    /// The window is a quick ⌘V; after it, the paste-last-dictation shortcut
+    /// and History remain the recovery path.
+    private struct RecoveryClipboardHold {
+        let id: UUID
+        let previous: PasteboardSnapshot
+        let changeCount: Int
+        let deadline: ContinuousClock.Instant
+    }
+
+    /// Time left before the previous clipboard returns, or nil when the
+    /// clipboard holds no temporary recovery copy.
+    @MainActor
+    var recoveryClipboardHoldRemaining: Duration? {
+        guard let hold = recoveryClipboardHold,
+              pasteboard.changeCount == hold.changeCount else { return nil }
+        return max(.zero, hold.deadline - .now)
+    }
+
+    /// The last delivery's recovery copy is still what ⌘V would paste.
+    @MainActor
+    var recoveryCopyIsOnClipboard: Bool {
+        recoveryCopyChangeCount == pasteboard.changeCount
+    }
+
+    @MainActor
+    private func beginRecoveryClipboardHold(previous: PasteboardSnapshot) {
+        let hold = RecoveryClipboardHold(
+            id: UUID(),
+            previous: previous,
+            changeCount: pasteboard.changeCount,
+            deadline: .now + recoveryClipboardHoldDuration
+        )
+        recoveryClipboardHold = hold
+        scheduleRecoveryClipboardHoldEnd(hold.id, after: recoveryClipboardHoldDuration)
+    }
+
+    /// The user pasted the recovery copy, so it has done its job. The hold
+    /// takes a new id so its original deadline, which may be only a few
+    /// milliseconds away, can't revert the clipboard before the target reads it.
+    @MainActor
+    func recoveryClipboardWasPasted() {
+        guard let hold = recoveryClipboardHold else { return }
+        let graced = RecoveryClipboardHold(
+            id: UUID(),
+            previous: hold.previous,
+            changeCount: hold.changeCount,
+            deadline: .now + recoveryClipboardPasteGrace
+        )
+        recoveryClipboardHold = graced
+        scheduleRecoveryClipboardHoldEnd(graced.id, after: recoveryClipboardPasteGrace)
+    }
+
+    @MainActor
+    private func scheduleRecoveryClipboardHoldEnd(_ id: UUID, after delay: Duration) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            self?.endRecoveryClipboardHold(ifStill: id)
+        }
+    }
+
+    /// Restores the previous clipboard unless the user has copied something
+    /// since, in which case their newer copy wins.
+    @MainActor
+    func endRecoveryClipboardHold(ifStill id: UUID? = nil) {
+        guard let hold = recoveryClipboardHold, id == nil || hold.id == id else { return }
+        recoveryClipboardHold = nil
+        guard pasteboard.changeCount == hold.changeCount else { return }
+        restorePasteboard(pasteboard, snapshot: hold.previous)
     }
 
     static func hasTransientPasteboardMarker(_ pb: NSPasteboard) -> Bool {

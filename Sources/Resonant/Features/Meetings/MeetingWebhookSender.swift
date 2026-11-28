@@ -95,13 +95,23 @@ final class MeetingWebhookSender {
         let audioPath: String?
     }
 
+    enum SecretResolution: Equatable, Sendable {
+        case available(String)
+        case unavailable(String)
+    }
+
+    nonisolated private static let unavailableSecretRetryDelay: TimeInterval = 30
+
     // MARK: - Configuration
 
     private let outbox: MeetingWebhookOutbox
     private let urlSession: URLSession
-    private var secretProvider: @Sendable () async -> String = { "" }
+    private var secretProvider: @Sendable () async -> SecretResolution = { .available("") }
     private var drainTask: Task<Void, Never>?
     private var drainSleepTask: Task<Void, Never>?
+    /// The signed-in session now. When set, a meeting's webhooks are queued
+    /// and delivered only while its owner session is signed in.
+    private var activeSessionProvider: (@MainActor () -> UUID?)?
 
     init(
         outbox: MeetingWebhookOutbox = .shared,
@@ -111,9 +121,32 @@ final class MeetingWebhookSender {
         self.urlSession = urlSession
     }
 
-    /// Wires the secret-resolution callback. AppState calls this once during init.
-    func configure(secretProvider: @escaping @Sendable () async -> String) {
+    /// Wires the secret-resolution callback (and the signed-in session).
+    /// AppState calls this once during init.
+    func configure(
+        secretProvider: @escaping @Sendable () async -> SecretResolution,
+        activeSessionProvider: (@MainActor () -> UUID?)? = nil
+    ) {
         self.secretProvider = secretProvider
+        self.activeSessionProvider = activeSessionProvider
+    }
+
+    /// Drops what is still queued for a session that ended.
+    func dropPendingForEndedSession(_ endedSessionID: UUID) async {
+        await outbox.dropPending(ownedBy: endedSessionID, reason: Self.ownerSessionEndedReason)
+        drainSleepTask?.cancel()
+    }
+
+    nonisolated private static let ownerSessionEndedReason = "Account session ended before delivery."
+
+    /// Whether an envelope's owner session is still the one signed in. With
+    /// session tracking, an envelope with no recorded owner never qualifies;
+    /// without it (standalone use), every envelope does.
+    private func isOwnerSessionStillActive(_ envelope: MeetingWebhookOutbox.Envelope) -> Bool {
+        guard let activeSessionProvider else { return true }
+        guard let ownerSessionID = envelope.ownerSessionID,
+              let active = activeSessionProvider() else { return false }
+        return active == ownerSessionID
     }
 
     func snapshotEntry(_ entry: MeetingEntry) -> EntrySnapshot {
@@ -142,6 +175,8 @@ final class MeetingWebhookSender {
         session: MeetingSessionInfo,
         entrySnapshot: EntrySnapshot,
         webhookURL: String
+,
+        ownerSessionID: UUID? = nil
     ) async {
         await enqueue(
             event: .started,
@@ -154,7 +189,8 @@ final class MeetingWebhookSender {
             transcriptUtterances: [],
             entrySnapshot: entrySnapshot,
             summaryOverride: nil,
-            webhookURL: webhookURL
+            webhookURL: webhookURL,
+            ownerSessionID: ownerSessionID
         )
     }
 
@@ -162,6 +198,8 @@ final class MeetingWebhookSender {
         session: CompletedMeetingSession,
         entrySnapshot: EntrySnapshot,
         webhookURL: String
+,
+        ownerSessionID: UUID? = nil
     ) async {
         await enqueue(
             event: .completed,
@@ -174,7 +212,8 @@ final class MeetingWebhookSender {
             transcriptUtterances: session.utterances,
             entrySnapshot: entrySnapshot,
             summaryOverride: nil,
-            webhookURL: webhookURL
+            webhookURL: webhookURL,
+            ownerSessionID: ownerSessionID
         )
     }
 
@@ -183,6 +222,8 @@ final class MeetingWebhookSender {
         entrySnapshot: EntrySnapshot,
         webhookURL: String,
         summary: String
+,
+        ownerSessionID: UUID? = nil
     ) async {
         await enqueue(
             event: .summaryReady,
@@ -195,7 +236,8 @@ final class MeetingWebhookSender {
             transcriptUtterances: session.utterances,
             entrySnapshot: entrySnapshot,
             summaryOverride: summary,
-            webhookURL: webhookURL
+            webhookURL: webhookURL,
+            ownerSessionID: ownerSessionID
         )
     }
 
@@ -223,6 +265,9 @@ final class MeetingWebhookSender {
             return
         }
         await outbox.dropMismatchedDestinations(currentURL: trimmed)
+        if let activeSessionProvider {
+            await outbox.dropPendingNotOwnedBy(activeSessionProvider(), reason: Self.ownerSessionEndedReason)
+        }
         resumeDrain()
     }
 
@@ -230,30 +275,14 @@ final class MeetingWebhookSender {
     func retryFromLog(id: UUID, currentURL: String) async {
         let trimmedURL = currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard validate(webhookURL: trimmedURL) else { return }
-        if await outbox.retry(id: id, currentURL: trimmedURL) != nil {
+        if await outbox.retry(
+            id: id,
+            currentURL: trimmedURL,
+            expectedOwnerSessionID: activeSessionProvider?(),
+            requireOwnerMatch: activeSessionProvider != nil
+        ) != nil {
             resumeDrain()
         }
-    }
-
-    /// Establishes a cancellation boundary before deleting sensitive payloads.
-    func removeMeetings(ids: Set<UUID>) async {
-        guard !ids.isEmpty else { return }
-        await stopDrainAndWait()
-        await outbox.removeMeetings(ids: ids)
-    }
-
-    func clearPersistedPayloads() async {
-        await stopDrainAndWait()
-        await outbox.removeAll()
-    }
-
-    private func stopDrainAndWait() async {
-        drainSleepTask?.cancel()
-        drainTask?.cancel()
-        let activeDrain = drainTask
-        await activeDrain?.value
-        drainSleepTask = nil
-        drainTask = nil
     }
 
     // MARK: - Enqueue → Outbox
@@ -269,9 +298,15 @@ final class MeetingWebhookSender {
         transcriptUtterances: [MeetingUtterance],
         entrySnapshot: EntrySnapshot,
         summaryOverride: String?,
-        webhookURL: String
+        webhookURL: String,
+        ownerSessionID: UUID? = nil
     ) async {
         guard validate(webhookURL: webhookURL) else { return }
+        // With session tracking, only the meeting's own signed-in account
+        // queues its webhooks.
+        if let activeSessionProvider {
+            guard let ownerSessionID, activeSessionProvider() == ownerSessionID else { return }
+        }
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -330,7 +365,8 @@ final class MeetingWebhookSender {
             lastError: nil,
             lastStatusCode: nil,
             lastAttemptAt: nil,
-            nextAttemptAt: Date()
+            nextAttemptAt: Date(),
+            ownerSessionID: ownerSessionID
         )
 
         _ = await outbox.enqueue(envelope)
@@ -379,7 +415,7 @@ final class MeetingWebhookSender {
         }
     }
 
-    private func deliver(_ envelope: MeetingWebhookOutbox.Envelope) async {
+    func deliver(_ envelope: MeetingWebhookOutbox.Envelope) async {
         guard let url = URL(string: envelope.webhookURL) else {
             var failed = envelope
             failed.state = .failed
@@ -389,7 +425,38 @@ final class MeetingWebhookSender {
             return
         }
 
-        let secret = await secretProvider()
+        guard isOwnerSessionStillActive(envelope) else {
+            await dropForEndedOwner(envelope)
+            return
+        }
+
+        let secret: String
+        switch await secretProvider() {
+        case .available(let resolvedSecret):
+            secret = resolvedSecret
+        case .unavailable(let reason):
+            guard isOwnerSessionStillActive(envelope) else {
+                await dropForEndedOwner(envelope)
+                return
+            }
+            var deferred = envelope
+            deferred.state = .pending
+            deferred.lastError = reason
+            deferred.lastAttemptAt = Date()
+            deferred.nextAttemptAt = Date().addingTimeInterval(Self.unavailableSecretRetryDelay)
+            Self.logger.warning(
+                "Webhook delivery deferred (event=\(envelope.event, privacy: .public), reason=\(reason, privacy: .public))"
+            )
+            await outbox.update(deferred)
+            return
+        }
+
+        // The account may have changed while the secret was resolved.
+        guard isOwnerSessionStillActive(envelope) else {
+            await dropForEndedOwner(envelope)
+            return
+        }
+
         let attempts = envelope.attempts + 1
 
         let outcome = await Self.performRequest(
@@ -411,7 +478,12 @@ final class MeetingWebhookSender {
             updated.nextAttemptAt = nil
             Self.logger.info("Webhook delivered (event=\(envelope.event, privacy: .public), attempts=\(attempts, privacy: .public))")
         case .retry(let reason):
-            if attempts >= Self.maxAttempts {
+            if !isOwnerSessionStillActive(envelope) {
+                // Its account left during the attempt: never retried for it.
+                updated.state = .dropped
+                updated.lastError = Self.ownerSessionEndedReason
+                updated.nextAttemptAt = nil
+            } else if attempts >= Self.maxAttempts {
                 updated.state = .failed
                 updated.lastError = "\(reason) — gave up after \(attempts) attempts."
                 updated.nextAttemptAt = nil
@@ -431,6 +503,14 @@ final class MeetingWebhookSender {
         }
 
         await outbox.update(updated)
+    }
+
+    private func dropForEndedOwner(_ envelope: MeetingWebhookOutbox.Envelope) async {
+        var dropped = envelope
+        dropped.state = .dropped
+        dropped.lastError = Self.ownerSessionEndedReason
+        dropped.nextAttemptAt = nil
+        await outbox.update(dropped)
     }
 
     // MARK: - HTTP

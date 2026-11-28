@@ -1,4 +1,5 @@
 import Carbon.HIToolbox
+import os
 
 enum KeyCodeNames {
 
@@ -109,7 +110,31 @@ enum KeyCodeNames {
 
     // MARK: - UCKeyTranslate fallback
 
-    private static func translateKeyCode(_ keyCode: UInt16) -> String? {
+    /// Names the keyboard layout gave on the main thread, for callers on
+    /// other threads.
+    private static let translatedNames = OSAllocatedUnfairLock<[UInt16: String]>(initialState: [:])
+
+    /// The Text Input Source calls behind `layoutTranslation` assert that they
+    /// run on the main queue and crash with EXC_BREAKPOINT elsewhere
+    /// (APPLE-IOS-4X). Off the main thread, use the name last read on main,
+    /// or none, so the caller shows "Key <code>".
+    static func translateKeyCode(
+        _ keyCode: UInt16,
+        isMainThread: Bool = Thread.isMainThread
+    ) -> String? {
+        guard isMainThread else {
+            return translatedNames.withLock { $0[keyCode] }
+        }
+        let translated = layoutTranslation(for: keyCode)
+        translatedNames.withLock { $0[keyCode] = translated }
+        return translated
+    }
+
+    static func resetTranslatedNamesForTesting() {
+        translatedNames.withLock { $0.removeAll() }
+    }
+
+    private static func layoutTranslation(for keyCode: UInt16) -> String? {
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
                 ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
               let layoutDataRef = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)

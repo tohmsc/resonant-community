@@ -1,0 +1,51 @@
+import Foundation
+
+/// Keeps completed words when their audio leaves the bounded preview window.
+/// Only words in the overlapping window remain replaceable by later inference.
+/// Text history is inexpensive; retaining its PCM or decoder jobs is not.
+struct DictationPreviewTranscript {
+    private struct Word {
+        var text: String
+        let start: Double
+        var end: Double
+    }
+
+    private var confirmed = ""
+    private var confirmedThrough = -Double.infinity
+    private var pending: [Word] = []
+
+    var text: String {
+        [confirmed, pending.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)]
+            .filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    mutating func update(tokens: [TranscriptTokenTiming], windowStart: Double) -> String {
+        var words: [Word] = []
+        for token in tokens where token.startTime.isFinite && token.endTime.isFinite && !token.token.isEmpty {
+            let start = windowStart + token.startTime
+            let end = windowStart + token.endTime
+            if words.isEmpty || token.token.first?.isWhitespace == true {
+                words.append(Word(text: token.token, start: start, end: end))
+            } else {
+                // Keep subword pieces and punctuation with their whole word,
+                // including when the next audio window cuts through that word.
+                words[words.count - 1].text += token.token
+                words[words.count - 1].end = max(words[words.count - 1].end, end)
+            }
+        }
+        // A silence/failed hypothesis must not erase the displayed history.
+        guard !words.isEmpty else { return text }
+
+        for word in pending.prefix(while: { $0.start < windowStart }) {
+            let value = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                confirmed += (confirmed.isEmpty ? "" : " ") + value
+            }
+            confirmedThrough = max(confirmedThrough, word.end)
+        }
+        // Audio times distinguish overlapping words from real repeated speech.
+        // Retain a complete old word crossing the boundary, not its new fragment.
+        pending = words.filter { $0.start >= confirmedThrough }
+        return text
+    }
+}

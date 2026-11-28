@@ -40,7 +40,8 @@ enum CloudTimeouts {
     }
 }
 
-/// Local-day key (local time zone) for grouping cloud usage by calendar day.
+/// Local-day key used to gate free-tier cloud usage. Matches the
+/// PremiumFeatureAccessManager day boundary (local time zone).
 enum CloudUsageDay {
     private static let formatter: DateFormatter = {
         let formatter = DateFormatter()

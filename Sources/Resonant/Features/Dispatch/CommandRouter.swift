@@ -237,7 +237,8 @@ final class CommandRouter {
             )
         }
 
-        Self.log.info("Processing command: \(trimmed, privacy: .public)")
+        // Never log the spoken command itself: process logs end up in support exports.
+        Self.log.info("Processing command with cloud fallback chars=\(trimmed.count, privacy: .public)")
         onProgress?(.actionStarted(initialRoute.actionLine))
         traceStore.append(
             traceID: traceID,

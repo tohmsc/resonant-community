@@ -45,12 +45,12 @@ final class WorkspaceSyncEngineTests: XCTestCase {
             WorkspaceMeetingSettingsCodec.decode(from: json),
             WorkspaceMeetingSettingsCodec.Snapshot(
                 summarizationEnabled: false,
-                recordingEnabled: nil,
-                joinPromptEnabled: nil,
-                autoStartEnabled: nil,
-                autoStopEnabled: nil,
-                calendarHintsEnabled: nil,
-                saveAudioEnabled: nil
+                recordingEnabled: true,
+                joinPromptEnabled: true,
+                autoStartEnabled: true,
+                autoStopEnabled: true,
+                calendarHintsEnabled: true,
+                saveAudioEnabled: false
             )
         )
         XCTAssertEqual(WorkspaceSyncEngine.meetingSettingsSnapshot(from: json), WorkspaceMeetingSettingsCodec.decode(from: json))
@@ -104,7 +104,7 @@ final class WorkspaceSyncEngineTests: XCTestCase {
     }
 
     @MainActor
-    func testContinuousRoamingSettingsLeaveCaptureConsentDeviceLocal() {
+    func testContinuousRoamingSettingsApplyWithoutOverwritingIdenticalValues() {
         let settings = SettingsManager.shared
         let originalPauseMediaWhileRecording = settings.pauseMediaWhileRecording
         let originalDuckSystemAudioWhileRecording = settings.duckSystemAudioWhileRecording
@@ -203,12 +203,12 @@ final class WorkspaceSyncEngineTests: XCTestCase {
         XCTAssertTrue(settings.pauseMediaWhileRecording)
         XCTAssertTrue(settings.duckSystemAudioWhileRecording)
         XCTAssertFalse(settings.meetingSummarizationEnabled)
-        XCTAssertFalse(settings.meetingRecordingEnabled)
-        XCTAssertFalse(settings.meetingJoinPromptEnabled)
-        XCTAssertFalse(settings.meetingAutoStartEnabled)
-        XCTAssertFalse(settings.meetingAutoStopEnabled)
-        XCTAssertFalse(settings.meetingUseCalendarHints)
-        XCTAssertTrue(settings.meetingSaveAudio)
+        XCTAssertTrue(settings.meetingRecordingEnabled)
+        XCTAssertTrue(settings.meetingJoinPromptEnabled)
+        XCTAssertTrue(settings.meetingAutoStartEnabled)
+        XCTAssertTrue(settings.meetingAutoStopEnabled)
+        XCTAssertTrue(settings.meetingUseCalendarHints)
+        XCTAssertFalse(settings.meetingSaveAudio)
     }
 
     func testHotWordFallbackReadsLegacyWakePhraseKey() {
@@ -272,6 +272,58 @@ final class WorkspaceSyncEngineTests: XCTestCase {
             exportDirty: false,
             lastSyncedAt: Date()
         ))
+    }
+
+    /// An upload stopped because the account changed retires to idle for the
+    /// account signed in now; it never shows that account a failure.
+    @MainActor
+    func testCloudUploadStoppedByAnAccountChangeRetiresQuietlyToIdle() {
+        let lastSyncedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let finishedAt = Date(timeIntervalSince1970: 1_700_000_500)
+
+        let state = WorkspaceSyncEngine.cloudUploadState(
+            after: .failure(.accountChanged),
+            finishedAt: finishedAt,
+            lastSyncedAt: lastSyncedAt
+        )
+        XCTAssertEqual(state, .idle(lastSyncedAt: lastSyncedAt))
+        if case .failed = state { XCTFail("an account change showed as a failure") }
+
+        XCTAssertEqual(
+            WorkspaceSyncEngine.cloudUploadState(after: .failure(.accountChanged), finishedAt: finishedAt, lastSyncedAt: nil),
+            .idle(lastSyncedAt: nil)
+        )
+    }
+
+    /// Real failures and successes still show as such.
+    @MainActor
+    func testCloudUploadFailureAndSuccessStillReport() {
+        let finishedAt = Date(timeIntervalSince1970: 1_700_000_500)
+
+        XCTAssertEqual(
+            WorkspaceSyncEngine.cloudUploadState(
+                after: .failure(.sessionExpired("Session expired. Sign in again to sync your workspace.")),
+                finishedAt: finishedAt,
+                lastSyncedAt: nil
+            ),
+            .failed("Session expired. Sign in again to sync your workspace.")
+        )
+        XCTAssertEqual(
+            WorkspaceSyncEngine.cloudUploadState(
+                after: .failure(.serverError("Upload failed")),
+                finishedAt: finishedAt,
+                lastSyncedAt: nil
+            ),
+            .failed("Upload failed")
+        )
+        XCTAssertEqual(
+            WorkspaceSyncEngine.cloudUploadState(
+                after: .success(ConvexClient.WorkspaceTextSyncResult(inserted: 3, updated: 2)),
+                finishedAt: finishedAt,
+                lastSyncedAt: finishedAt
+            ),
+            .succeeded(inserted: 3, updated: 2, syncedAt: finishedAt)
+        )
     }
 
     func testExportMeetingHistoryIncludesCalendarMetadata() {

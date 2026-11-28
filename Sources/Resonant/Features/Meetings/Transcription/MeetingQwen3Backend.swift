@@ -1,4 +1,3 @@
-import FluidAudio
 import Foundation
 
 /// Transcription backend for Qwen3-ASR (30 languages, batch CoreML).

@@ -1,8 +1,8 @@
 import Defaults
 import SwiftUI
 
-/// Sub-page for Meetings advanced settings: transcription model, room speaker
-/// model, and post-meeting webhooks. Reached via a drill-in row on the main
+/// Sub-page for Meetings advanced settings: transcription model, speaker
+/// models, and post-meeting webhooks. Reached via a drill-in row on the main
 /// Meetings settings page.
 struct MeetingAdvancedSettingsView: View {
 
@@ -11,6 +11,10 @@ struct MeetingAdvancedSettingsView: View {
     @State private var speakerModelDownloading = false
     @State private var speakerModelProgress = 0.0
     @State private var speakerModelError: String?
+    @State private var recordingModelDownloaded = MeetingNemotronDiarizer.isDownloaded()
+    @State private var recordingModelDownloading = false
+    @State private var recordingModelProgress = 0.0
+    @State private var recordingModelError: String?
     @State private var voiceProfileEnrolled = MeetingVoiceProfileStore().hasEnrollment
 
     private let voiceProfileRefreshTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
@@ -36,10 +40,10 @@ struct MeetingAdvancedSettingsView: View {
             }
             .id(SettingsAnchor.meetingTranscriptionModel)
 
-            SettingsCardSection("Room speaker model") {
+            SettingsCardSection("Speaker models") {
                 recordingDependentContent(
                     isEnabled: settings.meetingRecordingEnabled,
-                    disabledMessage: "Enable meeting recording to download the Room Mode speaker model."
+                    disabledMessage: "Enable meeting recording to download speaker models."
                 ) {
                     speakerModelSection()
                 }
@@ -61,6 +65,7 @@ struct MeetingAdvancedSettingsView: View {
         }
         .onAppear {
             speakerModelDownloaded = MeetingSpeakerDiarizer.isDownloaded()
+            recordingModelDownloaded = MeetingNemotronDiarizer.isDownloaded()
             voiceProfileEnrolled = MeetingVoiceProfileStore().hasEnrollment
         }
         .onReceive(voiceProfileRefreshTimer) { _ in
@@ -97,21 +102,22 @@ struct MeetingAdvancedSettingsView: View {
     @ViewBuilder
     private func transcriptionModelSection(settings: SettingsManager) -> some View {
         @Bindable var settings = settings
-        let listedKinds = MeetingBackendKind.allCases.filter {
-            $0.isListedInPicker
-                && (AppRuntime.hasHostedServices || $0 != .deepgram)
-                && (AppRuntime.distributionFlavor == .official || $0 != .cohere)
-        }
+        let listedKinds = MeetingBackendKind.allCases.filter(\.isListedInPicker)
         let downloader = appState.meetingBackendDownloader
         let kind = settings.meetingTranscriptionBackend
         let isRecording = appState.meetingRecorderManager?.isRecording == true
         let isDownloaded = MeetingBackendDownloader.isDownloaded(kind)
         let isDownloading = downloader.activeKind == kind
+        let userHasPro = appState.subscriptionAccess.snapshot.hasUnlimitedAccess
         let backendBinding = Binding<MeetingBackendKind>(
             get: { settings.meetingTranscriptionBackend },
             set: { newValue in
                 // OS-gated backends are listed but disabled; ignore taps on them.
                 if newValue.unavailability != nil { return }
+                if ProGating.isProOnlyMeetingBackend(newValue), !userHasPro {
+                    appState.openProWalkthrough(feature: .cohereModel, source: "meeting_backend_picker")
+                    return
+                }
                 settings.meetingTranscriptionBackend = newValue
             }
         )
@@ -123,7 +129,7 @@ struct MeetingAdvancedSettingsView: View {
                 selection: backendBinding
             ) {
                 ForEach(listedKinds, id: \.self) { kind in
-                    Text(backendPickerLabel(kind))
+                    Text(backendPickerLabel(kind, locked: ProGating.isProOnlyMeetingBackend(kind) && !userHasPro))
                         .tag(kind)
                         .help(Self.backendHelp(kind))
                 }
@@ -147,6 +153,20 @@ struct MeetingAdvancedSettingsView: View {
                 }
             }
 
+            if kind == .parakeet {
+                SettingsRowDivider()
+                SettingsValueRow(
+                    "Model memory sharing",
+                    detail: "Shares Parakeet TDT v3 and Silero VAD weights across dictation, mic, and system channels."
+                ) {
+                    SettingsStatusPill(
+                        title: "Shared",
+                        systemImage: "memorychip",
+                        tint: SettingsPalette.semanticGreen
+                    )
+                }
+            }
+
             if kind == .cohere {
                 SettingsRowDivider()
                 SettingsSectionBody {
@@ -157,13 +177,25 @@ struct MeetingAdvancedSettingsView: View {
                 }
             }
 
-            if kind == .deepgram {
+            if kind == .deepgram, userHasPro {
                 SettingsRowDivider()
                 SettingsSectionBody {
                     SettingsCallout(
                         "Deepgram sends speech segments through Resonant's Convex backend for cloud transcription. No provider API key is stored on this Mac.",
                         systemImage: "cloud"
                     )
+                }
+            }
+
+            if !userHasPro {
+                SettingsRowDivider()
+                SettingsButtonRow(
+                    "Pro transcription",
+                    detail: "Higher-accuracy meeting transcription models are included with Resonant Pro.",
+                    buttonTitle: "Unlock with Pro",
+                    systemImage: "sparkles"
+                ) {
+                    appState.openProWalkthrough(feature: .cohereModel, source: "meeting_backend_picker_hint")
                 }
             }
 
@@ -188,7 +220,7 @@ struct MeetingAdvancedSettingsView: View {
 
         SettingsValueRow(
             "Room speaker model",
-            detail: "Optional speaker separation for Room Mode and imported audio."
+            detail: "Speaker separation for live Room Mode. Also used for imported audio when the recording model isn't downloaded."
         ) {
             HStack(spacing: 8) {
                 if speakerModelDownloading {
@@ -220,6 +252,44 @@ struct MeetingAdvancedSettingsView: View {
             SettingsRowDivider()
             SettingsSectionBody {
                 SettingsCallout(speakerModelError, tone: .warning)
+            }
+        }
+
+        SettingsRowDivider()
+        SettingsValueRow(
+            "Call & recording speaker model",
+            detail: "NVIDIA Nemotron 3. Separates remote speakers on calls, settles speaker labels when a meeting ends (Room Mode too), and labels imported recordings. Up to 8 speakers. ~190 MB."
+        ) {
+            HStack(spacing: 8) {
+                if recordingModelDownloading {
+                    ProgressView(value: recordingModelProgress)
+                        .progressViewStyle(.linear)
+                        .frame(width: 120)
+                    Text("\(Int(recordingModelProgress * 100))%")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else if recordingModelDownloaded {
+                    SettingsStatusPill(
+                        title: "Ready",
+                        detail: "Calls & imports",
+                        systemImage: "checkmark.circle.fill",
+                        tint: .green
+                    )
+                } else {
+                    Button("Download") {
+                        Task { await downloadRecordingModel() }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+
+        if let recordingModelError {
+            SettingsRowDivider()
+            SettingsSectionBody {
+                SettingsCallout(recordingModelError, tone: .warning)
             }
         }
 
@@ -297,13 +367,35 @@ struct MeetingAdvancedSettingsView: View {
         }
     }
 
-    private func backendPickerLabel(_ kind: MeetingBackendKind) -> String {
+    @MainActor
+    private func downloadRecordingModel() async {
+        guard !recordingModelDownloaded, !recordingModelDownloading else { return }
+        recordingModelDownloading = true
+        recordingModelProgress = 0
+        recordingModelError = nil
+        defer { recordingModelDownloading = false }
+
+        do {
+            try await MeetingNemotronDiarizer.downloadModels(onProgress: { progress in
+                Task { @MainActor in
+                    recordingModelProgress = progress
+                }
+            })
+            recordingModelProgress = 1
+            recordingModelDownloaded = MeetingNemotronDiarizer.isDownloaded()
+        } catch {
+            recordingModelError = error.localizedDescription
+        }
+    }
+
+    private func backendPickerLabel(_ kind: MeetingBackendKind, locked: Bool) -> String {
         let base = kind == .parakeet ? "\(kind.displayName) (Default)" : kind.displayName
-        // An unselectable backend should explain why it can't be picked at all.
+        // OS gate takes precedence over the Pro badge: an unselectable backend
+        // should explain why it can't be picked at all.
         if case .requiresNewerOS(let reason) = kind.unavailability {
             return "\(base) \u{2022} \(reason)"
         }
-        return base
+        return locked ? "\(base) \u{2022} Pro" : base
     }
 
     @ViewBuilder
@@ -343,6 +435,10 @@ struct MeetingAdvancedSettingsView: View {
         switch kind {
         case .parakeet:
             return "Best latency. ~5 s captions. English-leaning multilingual."
+        case .parakeetUltra:
+            return "Higher accuracy than Parakeet v3 across English and 25 languages at the same speed."
+        case .nemotron35Lite:
+            return "Ultra-fast English with 40 ms word timings (GPU/ANE)."
         case .qwen3:
             return "30 languages. Captions trail by ~7 s on dual-channel meetings."
         case .cohere:
@@ -354,7 +450,9 @@ struct MeetingAdvancedSettingsView: View {
 
     private static func backendHelp(_ kind: MeetingBackendKind) -> String {
         switch kind {
-        case .parakeet: return "Parakeet TDT v3 — streaming, ~700 MB"
+        case .parakeet: return "Parakeet TDT v3 — streaming, ~500 MB"
+        case .parakeetUltra: return "Parakeet Ultra — higher-accuracy v3, ~630 MB"
+        case .nemotron35Lite: return "Nemotron 3.5 Transcribe Lite — fast English batch, ~1.3 GB (requires macOS 15)"
         case .qwen3: return "Qwen3 ASR — batch, ~1.7 GB (requires macOS 15)"
         case .cohere: return "Cohere Transcribe — batch, ~2 GB (requires macOS 15)"
         case .deepgram: return "Deepgram Nova-3 — cloud API"
@@ -364,14 +462,19 @@ struct MeetingAdvancedSettingsView: View {
     @ViewBuilder
     private func webhookSection(settings: SettingsManager) -> some View {
         @Bindable var settings = settings
+        let userHasPro = appState.subscriptionAccess.snapshot.hasUnlimitedAccess
 
         SettingsValueRow(
             "Post-meeting webhook",
             detail: "Send meeting transcript and metadata after a recording finishes."
         ) {
-            Toggle("", isOn: $settings.meetingWebhookEnabled)
-                .toggleStyle(.switch)
-                .labelsHidden()
+            HStack(spacing: 8) {
+                ProBadge()
+                Toggle("", isOn: $settings.meetingWebhookEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(!userHasPro)
+            }
         }
         .onChange(of: settings.meetingWebhookEnabled) { oldValue, isEnabled in
             guard isEnabled != oldValue else { return }
@@ -382,7 +485,19 @@ struct MeetingAdvancedSettingsView: View {
             reconcileWebhookDestination(settings: settings)
         }
 
-        if settings.meetingWebhookEnabled {
+        if !userHasPro {
+            SettingsRowDivider()
+            SettingsButtonRow(
+                "Webhook access",
+                detail: "Post-meeting webhooks are included with Resonant Pro.",
+                buttonTitle: "Unlock with Pro",
+                systemImage: "sparkles"
+            ) {
+                appState.openProWalkthrough(feature: .meetingWebhook, source: "meeting_webhook_section")
+            }
+        }
+
+        if settings.meetingWebhookEnabled, userHasPro {
             SettingsRowDivider()
             SettingsTextFieldRow(
                 "Webhook URL",
@@ -404,6 +519,9 @@ struct MeetingAdvancedSettingsView: View {
                 text: $settings.meetingWebhookSecret,
                 isMonospaced: true
             )
+            .task {
+                await settings.hydrateMeetingWebhookSecretIfNeeded()
+            }
 
             SettingsRowDivider()
             MeetingWebhookDeliveryLogView()

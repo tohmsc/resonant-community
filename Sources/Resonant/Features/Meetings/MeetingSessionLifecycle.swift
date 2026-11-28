@@ -45,7 +45,8 @@ struct MeetingSessionLifecycle {
 
     @discardableResult
     mutating func beginEndingSession() -> MeetingSessionInfo? {
-        guard let session = activeSession else {
+        guard !isFinalizing else { return nil }
+        guard isRecording, let session = activeSession else {
             clearInconsistentSession()
             return nil
         }
@@ -103,6 +104,23 @@ struct MeetingSessionLifecycle {
         session.suggestedTitle = normalizedSuggestedTitle
             ?? captureContext.effectiveTitle
             ?? session.suggestedTitle
+        activeSession = session
+        return session
+    }
+
+    @discardableResult
+    mutating func updateActiveTitle(_ title: String?) -> MeetingSessionInfo? {
+        guard var session = activeSession else { return nil }
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        session.suggestedTitle = (trimmed?.isEmpty == false) ? trimmed : nil
+        activeSession = session
+        return session
+    }
+
+    @discardableResult
+    mutating func updateActiveTemplateID(_ templateID: String?) -> MeetingSessionInfo? {
+        guard var session = activeSession else { return nil }
+        session.selectedTemplateID = templateID
         activeSession = session
         return session
     }

@@ -23,32 +23,6 @@ enum AnalyticsModelFamily: String, CaseIterable {
     }
 }
 
-struct AnalyticsRuntimeConfiguration: Equatable {
-    static let apiKeyInfoKey = "ResonantPostHogAPIKey"
-    static let hostInfoKey = "ResonantPostHogHost"
-    static let defaultHost = "https://eu.i.posthog.com"
-
-    let apiKey: String
-    let host: String
-
-    static func from(infoDictionary: [String: Any]?) -> AnalyticsRuntimeConfiguration? {
-        guard let rawAPIKey = infoDictionary?[apiKeyInfoKey] as? String else {
-            return nil
-        }
-
-        let apiKey = rawAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !apiKey.isEmpty else {
-            return nil
-        }
-
-        let host = (infoDictionary?[hostInfoKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedHost = host?.isEmpty == false ? host! : Self.defaultHost
-
-        return AnalyticsRuntimeConfiguration(apiKey: apiKey, host: normalizedHost)
-    }
-}
-
 @MainActor
 final class AnalyticsManager {
 
@@ -57,9 +31,41 @@ final class AnalyticsManager {
         let isNewDay: Bool
         let daysSinceInstall: Int?
         let launchNumber: Int
+        /// Set on the first launch of a new version; nil on fresh installs.
+        let updatedFromVersion: String?
     }
 
     static let shared = AnalyticsManager()
+
+    static let postHogAPIKeyInfoKey = "ResonantPostHogAPIKey"
+    static let postHogHostInfoKey = "ResonantPostHogHost"
+    private static let defaultHost = "https://eu.i.posthog.com"
+
+    private static var configuredAPIKey: String? {
+        if let envKey = ProcessInfo.processInfo.environment["RESONANT_POSTHOG_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envKey.isEmpty {
+            return envKey
+        }
+        if let plistKey = Bundle.main.infoDictionary?[postHogAPIKeyInfoKey] as? String {
+            let trimmed = plistKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
+    private static var configuredHost: String {
+        if let envHost = ProcessInfo.processInfo.environment["RESONANT_POSTHOG_HOST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envHost.isEmpty {
+            return envHost
+        }
+        if let plistHost = Bundle.main.infoDictionary?[postHogHostInfoKey] as? String {
+            let trimmed = plistHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return defaultHost
+    }
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
@@ -72,7 +78,6 @@ final class AnalyticsManager {
     private let settings = SettingsManager.shared
     private let captureQueue = DispatchQueue(label: "com.resonance.resonant.analytics-capture", qos: .utility)
     private var isConfigured = false
-    private var hasLoggedMissingConfiguration = false
     private var sessionStartedAt: Date?
     private var sessionDictationCount = 0
     private let standardUTMQueryMap: [(query: String, initialStorage: Defaults.Key<String?>, latestStorage: Defaults.Key<String?>)] = [
@@ -107,13 +112,13 @@ final class AnalyticsManager {
     private init() {}
 
     var distinctId: String? {
-        guard isConfigured, settings.analyticsEnabled else { return nil }
+        guard isConfigured else { return nil }
         let value = PostHogSDK.shared.getDistinctId()
         return value.isEmpty ? nil : value
     }
 
     var anonymousId: String? {
-        guard isConfigured, settings.analyticsEnabled else { return nil }
+        guard isConfigured else { return nil }
         let value = PostHogSDK.shared.getAnonymousId()
         return value.isEmpty ? nil : value
     }
@@ -128,31 +133,24 @@ final class AnalyticsManager {
     }
 
     func setup() {
-        // Do not initialize the SDK before consent: initialization itself can
-        // preload feature flags and emit lifecycle requests.
-        guard settings.analyticsEnabled else { return }
         guard !isConfigured else {
             ensureStableAnalyticsProperties()
             syncOptState()
             return
         }
 
-        guard let configuration = AnalyticsRuntimeConfiguration.from(infoDictionary: Bundle.main.infoDictionary) else {
-            if !hasLoggedMissingConfiguration {
-                NSLog("%@ is missing from the app bundle. Skipping PostHog analytics setup.", AnalyticsRuntimeConfiguration.apiKeyInfoKey)
-                hasLoggedMissingConfiguration = true
-            }
+        guard let apiKey = Self.configuredAPIKey else {
             return
         }
 
-        let config = PostHogConfig(apiKey: configuration.apiKey, host: configuration.host)
+        let config = PostHogConfig(projectToken: apiKey, host: Self.configuredHost)
         config.captureApplicationLifecycleEvents = true
         config.captureScreenViews = false
         config.enableSwizzling = false
         config.reuseAnonymousId = true
         config.flushAt = 5
         config.flushIntervalSeconds = 30
-        config.optOut = false
+        config.optOut = !settings.analyticsEnabled
         config.setBeforeSend { event in
             AnalyticsEventSanitizer.process(event)
         }
@@ -189,11 +187,17 @@ final class AnalyticsManager {
         sessionStartedAt = now
         sessionDictationCount = 0
 
+        let currentVersion = AppRuntime.appVersion
+        let previousVersion = Defaults[.analyticsLastLaunchedVersion]
+        Defaults[.analyticsLastLaunchedVersion] = currentVersion
+        let updatedFromVersion = previousVersion.flatMap { $0 == currentVersion ? nil : $0 }
+
         return LaunchSessionContext(
             isFirstLaunch: launchNumber == 1,
             isNewDay: isNewDay,
             daysSinceInstall: Self.daysSinceInstall(now: now),
-            launchNumber: launchNumber
+            launchNumber: launchNumber,
+            updatedFromVersion: updatedFromVersion
         )
     }
 
@@ -207,7 +211,7 @@ final class AnalyticsManager {
     }
 
     func capture(_ event: String, properties: [String: Any] = [:], allowWhenDisabled: Bool = false) {
-        guard isConfigured, settings.analyticsEnabled else { return }
+        guard isConfigured, allowWhenDisabled || settings.analyticsEnabled else { return }
         let eventProperties = AnalyticsEventSanitizer.sanitizedProperties(
             enriched(properties),
             eventName: event
@@ -234,7 +238,7 @@ final class AnalyticsManager {
     }
 
     func resetIdentity() {
-        guard isConfigured, settings.analyticsEnabled else { return }
+        guard isConfigured else { return }
         drainCaptureQueue()
         PostHogSDK.shared.reset()
     }
@@ -242,9 +246,6 @@ final class AnalyticsManager {
     func setAnalyticsEnabled(_ enabled: Bool) {
         let previous = settings.analyticsEnabled
         settings.analyticsEnabled = enabled
-        if enabled, !isConfigured {
-            setup()
-        }
         guard isConfigured else { return }
         guard enabled != previous else {
             syncOptState()
@@ -253,15 +254,17 @@ final class AnalyticsManager {
 
         if enabled {
             PostHogSDK.shared.optIn()
-            capture("analytics_preference_changed", properties: ["enabled": true])
+            capture("analytics_preference_changed", properties: ["enabled": true], allowWhenDisabled: true)
         } else {
+            capture("analytics_preference_changed", properties: ["enabled": false], allowWhenDisabled: true)
             drainCaptureQueue()
+            PostHogSDK.shared.flush()
             PostHogSDK.shared.optOut()
         }
     }
 
     func flush() {
-        guard isConfigured, settings.analyticsEnabled else { return }
+        guard isConfigured else { return }
         drainCaptureQueue()
         PostHogSDK.shared.flush()
     }
@@ -339,20 +342,20 @@ final class AnalyticsManager {
 
     /// Check whether a feature flag is enabled for the current user.
     func isFeatureEnabled(_ flag: String) -> Bool {
-        guard isConfigured, settings.analyticsEnabled else { return false }
+        guard isConfigured else { return false }
         return PostHogSDK.shared.isFeatureEnabled(flag)
     }
 
     /// Get the raw value of a feature flag (useful for multivariate flags).
     func getFeatureFlag(_ flag: String) -> Any? {
-        guard isConfigured, settings.analyticsEnabled else { return nil }
+        guard isConfigured else { return nil }
         return PostHogSDK.shared.getFeatureFlag(flag)
     }
 
     /// Force a fresh fetch of all feature flag values from PostHog.
     func reloadFeatureFlags() {
-        guard isConfigured, settings.analyticsEnabled else { return }
-        PostHogSDK.shared.reloadFeatureFlags {
+        guard isConfigured else { return }
+        PostHogSDK.shared.reloadFeatureFlags { _ in
             Task { @MainActor in
                 PerformanceExperiments.shared.invalidateCachedAssignments()
             }
@@ -370,7 +373,7 @@ final class AnalyticsManager {
     /// Registers `beta_tester` as a super property so it's attached to every
     /// event and visible to PostHog for cohort/flag evaluation, then reloads flags.
     private func syncBetaTesterProperty() {
-        guard isConfigured, settings.analyticsEnabled else { return }
+        guard isConfigured else { return }
         PostHogSDK.shared.register(["beta_tester": settings.betaTesterEnabled])
         reloadFeatureFlags()
     }
@@ -389,7 +392,7 @@ final class AnalyticsManager {
     }
 
     private func syncMarketingAttributionProperties() {
-        guard isConfigured, settings.analyticsEnabled else { return }
+        guard isConfigured else { return }
         let properties = marketingAttributionProperties()
         guard !properties.isEmpty else { return }
         PostHogSDK.shared.register(properties)
@@ -674,6 +677,10 @@ enum AnalyticsEventSanitizer {
             "postproc_changed",
             "postproc_changed_stage_count",
             "postproc_changed_stages",
+            "word_boundary_restored_spans",
+            "word_boundary_shredded_spans",
+            "word_boundary_guard_stages",
+            "max_token_letters_bucket",
             "readback_status",
             "quality_evaluable",
             "readback_evaluable",

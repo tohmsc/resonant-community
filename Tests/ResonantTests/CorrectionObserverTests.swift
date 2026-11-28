@@ -783,6 +783,7 @@ final class CorrectionObserverTests: XCTestCase {
         var bundleIdentifier: String? = "com.example.editor"
         var targetFingerprint: ContextTargetFingerprint? = CorrectionObserverTests.fingerprint()
         private(set) var requestCount = 0
+        var onCorrectionSnapshot: ((Int) -> Void)?
 
         init(content: String?) {
             self.content = content
@@ -797,6 +798,7 @@ final class CorrectionObserverTests: XCTestCase {
             for app: NSRunningApplication?
         ) async -> CorrectionHotSnapshot? {
             requestCount += 1
+            onCorrectionSnapshot?(requestCount)
             guard let content else { return nil }
             return CorrectionHotSnapshot(
                 fullFieldContent: content,
@@ -804,51 +806,6 @@ final class CorrectionObserverTests: XCTestCase {
                 bundleIdentifier: bundleIdentifier,
                 isSensitiveInput: targetFingerprint?.isSensitiveInput,
                 targetFingerprint: targetFingerprint
-            )
-        }
-    }
-
-    @MainActor
-    private final class SuspendingAmbientFieldProvider: AmbientFieldContentProviding {
-        private(set) var requestCount = 0
-        private var suspendedContinuation: CheckedContinuation<String?, Never>?
-
-        func currentFieldContent(for app: NSRunningApplication?) async -> String? {
-            requestCount += 1
-            if requestCount == 2 {
-                return await withCheckedContinuation { continuation in
-                    suspendedContinuation = continuation
-                }
-            }
-            return "Alpha beta!"
-        }
-
-        func correctionHotSnapshot(
-            for app: NSRunningApplication?
-        ) async -> CorrectionHotSnapshot? {
-            requestCount += 1
-            if requestCount == 2 {
-                let content = await withCheckedContinuation { continuation in
-                    suspendedContinuation = continuation
-                }
-                guard let content else { return nil }
-                return Self.snapshot(content)
-            }
-            return Self.snapshot(requestCount == 1 ? "Alpha beta." : "Alpha beta!")
-        }
-
-        func resumeSuspendedReadback() {
-            suspendedContinuation?.resume(returning: "Alpha beta!")
-            suspendedContinuation = nil
-        }
-
-        private static func snapshot(_ content: String) -> CorrectionHotSnapshot {
-            CorrectionHotSnapshot(
-                fullFieldContent: content,
-                processIdentifier: 42,
-                bundleIdentifier: "com.example.editor",
-                isSensitiveInput: false,
-                targetFingerprint: CorrectionObserverTests.fingerprint()
             )
         }
     }
@@ -1426,18 +1383,20 @@ final class CorrectionObserverTests: XCTestCase {
 
     func testPendingObservationActuallyExpiresWithoutRetainingReadback() async {
         var capturedStatuses: [DictationQualityReadbackStatus] = []
+        let expired = expectation(description: "observation expired")
         let observer = CorrectionObserver(
             dictionaryStore: DictionaryStore(),
             pasteManager: PasteManager(),
-            readbackDelay: .seconds(1),
+            readbackDelay: .seconds(60),
             maximumObservationAge: 0.02,
             qualityRecorder: { _, status, _, _, _, _ in
                 capturedStatuses.append(status)
+                expired.fulfill()
             }
         )
 
         observer.observe(pastedText: "private field content", targetApp: nil)
-        try? await Task.sleep(for: .milliseconds(60))
+        await fulfillment(of: [expired], timeout: 5)
 
         XCTAssertEqual(capturedStatuses, [.stale])
     }
@@ -1447,14 +1406,16 @@ final class CorrectionObserverTests: XCTestCase {
         let observer = CorrectionObserver(
             dictionaryStore: DictionaryStore(),
             pasteManager: PasteManager(),
-            readbackDelay: .milliseconds(30),
-            maximumObservationAge: 0.05,
+            readbackDelay: .seconds(60),
+            maximumObservationAge: 120,
             qualityRecorder: { _, status, _, _, _, _ in
                 capturedStatuses.append(status)
             },
             outcomeRecorder: { _ in .finalized }
         )
-        let provider = SuspendingAmbientFieldProvider()
+        let provider = NonCooperativeFlushSnapshotProvider(
+            initialContent: "Alpha beta.", terminalContent: "Alpha beta."
+        )
         observer.ambientFieldContentProvider = provider
 
         let started = await observer.observe(
@@ -1464,17 +1425,20 @@ final class CorrectionObserverTests: XCTestCase {
             appliedStylePolicy: .none
         )
         XCTAssertTrue(started)
-        for _ in 0..<100 where provider.requestCount < 2 {
-            try? await Task.sleep(for: .milliseconds(2))
-        }
-        guard provider.requestCount == 2 else {
-            XCTFail("Expected expiry readback to suspend")
-            return
-        }
+        // Drive the sample and expiry directly. Wall-clock deadlines raced
+        // both the old observation and its replacement on loaded CI runners.
+        await observer.captureProvisionalSampleForTesting()
+        let expiry = Task { await observer.expirePendingObservationForTesting() }
+        await provider.waitUntilTerminalReadBlocked()
+        XCTAssertEqual(provider.requestCount, 3)
 
         observer.observe(pastedText: "Replacement observation", targetApp: nil)
-        provider.resumeSuspendedReadback()
-        try? await Task.sleep(for: .milliseconds(5))
+        let replacementID = observer.pendingObservationIDForTesting
+        XCTAssertNotNil(replacementID)
+        provider.releaseTerminalRead()
+        await expiry.value
+        XCTAssertEqual(observer.pendingObservationIDForTesting, replacementID)
+        XCTAssertTrue(observer.hasOwnedObservationTasksForTesting)
         await observer.cancel()
 
         XCTAssertEqual(capturedStatuses, [.observationReplaced, .observationCancelled])
@@ -1514,6 +1478,7 @@ final class CorrectionObserverTests: XCTestCase {
 
     func testTimerReadbackIsProvisionalAndTerminalFlushReadsFreshText() async {
         var capturedStatuses: [DictationQualityReadbackStatus] = []
+        let sampled = expectation(description: "timer read the provisional sample")
         let learningEngine = RecordingLearningEngine()
         let observer = CorrectionObserver(
             dictionaryStore: DictionaryStore(),
@@ -1526,6 +1491,7 @@ final class CorrectionObserverTests: XCTestCase {
             outcomeRecorder: { _ in .finalized }
         )
         let provider = StubAmbientFieldProvider(content: "Alpha beta.")
+        provider.onCorrectionSnapshot = { if $0 == 2 { sampled.fulfill() } }
         observer.ambientFieldContentProvider = provider
 
         let started = await startSafeObservation(
@@ -1534,7 +1500,7 @@ final class CorrectionObserverTests: XCTestCase {
             pastedText: "Alpha beta."
         )
         XCTAssertTrue(started)
-        try? await Task.sleep(for: .milliseconds(50))
+        await fulfillment(of: [sampled], timeout: 5)
 
         XCTAssertTrue(capturedStatuses.isEmpty)
         XCTAssertEqual(learningEngine.events.count, 0)
@@ -1549,15 +1515,15 @@ final class CorrectionObserverTests: XCTestCase {
         XCTAssertTrue(learningEngine.events.first?.wasEdited == true)
     }
 
-    func testStableDigestSamplesFinalizeStandaloneCorrectionAtExpiry() async {
+    func testStableDigestSamplesFinalizeStandaloneCorrectionBeforeExpiry() async {
         var capturedStatuses: [DictationQualityReadbackStatus] = []
         let learningEngine = RecordingLearningEngine()
         let observer = CorrectionObserver(
             dictionaryStore: DictionaryStore(),
             pasteManager: PasteManager(),
             personalizationLearningEngine: learningEngine,
-            readbackDelay: .milliseconds(15),
-            maximumObservationAge: 0.09,
+            readbackDelay: .seconds(60),
+            maximumObservationAge: 90,
             qualityRecorder: { _, status, _, _, _, _ in
                 capturedStatuses.append(status)
             },
@@ -1573,7 +1539,10 @@ final class CorrectionObserverTests: XCTestCase {
         )
         XCTAssertTrue(started)
         provider.content = "Alpha beta!"
-        try? await Task.sleep(for: .milliseconds(140))
+        // Drive both digest samples explicitly. Timer scheduling is covered
+        // separately; a loaded runner may reach expiry before a second tick.
+        await observer.captureProvisionalSampleForTesting()
+        await observer.captureProvisionalSampleForTesting()
 
         XCTAssertEqual(capturedStatuses, [.corrected])
         XCTAssertEqual(learningEngine.events.first?.editedText, "Alpha beta!")
@@ -1587,7 +1556,7 @@ final class CorrectionObserverTests: XCTestCase {
         let observer = CorrectionObserver(
             dictionaryStore: DictionaryStore(),
             pasteManager: PasteManager(),
-            readbackDelay: .milliseconds(15),
+            readbackDelay: .seconds(60),
             receiptReadback: { _ in
                 CorrectionReceiptSnapshot(
                     fullFieldContent: fieldContent,
@@ -1634,7 +1603,7 @@ final class CorrectionObserverTests: XCTestCase {
             deliveryReceipt: receipt,
             deliveryAttribution: attribution
         )
-        try? await Task.sleep(for: .milliseconds(25))
+        await observer.captureProvisionalSampleForTesting()
         await observer.flushBeforeDictation()
 
         XCTAssertEqual(fieldContent, "hullo")
@@ -1648,8 +1617,8 @@ final class CorrectionObserverTests: XCTestCase {
             dictionaryStore: DictionaryStore(),
             pasteManager: PasteManager(),
             personalizationLearningEngine: learningEngine,
-            readbackDelay: .milliseconds(20),
-            maximumObservationAge: 0.4,
+            readbackDelay: .seconds(60),
+            maximumObservationAge: 120,
             qualityRecorder: { _, status, _, _, _, _ in
                 capturedStatuses.append(status)
             },
@@ -1665,22 +1634,21 @@ final class CorrectionObserverTests: XCTestCase {
         )
         XCTAssertTrue(started)
 
-        // Let the first sample capture the unedited field, then edit.
-        try? await Task.sleep(for: .milliseconds(60))
+        // Establish the unedited digest before changing the field.
+        await observer.captureProvisionalSampleForTesting()
         provider.content = "Alpha beta!"
 
-        // Two stable samples after the change should finalize well before the
-        // 400ms horizon.
-        for _ in 0..<100 where capturedStatuses.isEmpty {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await observer.captureProvisionalSampleForTesting()
+        XCTAssertTrue(capturedStatuses.isEmpty)
+        await observer.captureProvisionalSampleForTesting()
 
         XCTAssertEqual(capturedStatuses, [.corrected])
         XCTAssertEqual(learningEngine.events.first?.editedText, "Alpha beta!")
 
-        // Expiry must not double-fire afterwards.
-        try? await Task.sleep(for: .milliseconds(450))
+        // A subsequent expiry signal must not double-finalize the observation.
+        await observer.expirePendingObservationForTesting()
         XCTAssertEqual(capturedStatuses, [.corrected])
+        XCTAssertFalse(observer.hasOwnedObservationTasksForTesting)
     }
 
     func testNearMissNameFeedsSuggestionSinkNotDictionary() async {
@@ -1774,5 +1742,149 @@ final class CorrectionObserverTests: XCTestCase {
         XCTAssertEqual(learningEngine.events.first?.corrections, [])
         XCTAssertTrue(learningEngine.events.first?.wasEdited == true)
         XCTAssertTrue(dictionaryStore.correctionSnapshot().contains { $0.spoken == "grafanna" })
+    }
+
+    func testDuplicateCorrectionInSingleObservationDoesNotReachThresholdTwo() async {
+        let dictionaryStore = DictionaryStore()
+        let learningEngine = RecordingLearningEngine()
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            personalizationLearningEngine: learningEngine,
+            outcomeRecorder: { _ in .finalized }
+        )
+        let provider = StubAmbientFieldProvider(content: "labs labs labs are here")
+        observer.ambientFieldContentProvider = provider
+
+        let started = await startSafeObservation(
+            observer,
+            provider: provider,
+            pastedText: "labs labs labs are here"
+        )
+        XCTAssertTrue(started)
+        provider.content = "Alabs Alabs Alabs are here"
+        await observer.flushBeforeDictation()
+
+        let entry = dictionaryStore.allWords.first { $0.spoken.lowercased() == "labs" }
+        XCTAssertEqual(entry?.correctedCount, 1)
+        XCTAssertEqual(entry?.seenUncorrectedCount, 0)
+        XCTAssertEqual(entry?.spokenIsRealWord, true)
+        XCTAssertFalse(dictionaryStore.correctionSnapshot().contains { $0.spoken == "labs" })
+        // Personalization memory must also receive only one confirmation per
+        // unique pair from a single observation.
+        XCTAssertEqual(learningEngine.events.count, 1)
+        XCTAssertEqual(learningEngine.events.first?.corrections.count, 1)
+    }
+
+    func testExplicitTranscriptionLanguageFlowsIntoSingleWordDiff() async {
+        let dictionaryStore = DictionaryStore()
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            outcomeRecorder: { _ in .finalized }
+        )
+        let provider = StubAmbientFieldProvider(content: "gehe")
+        observer.ambientFieldContentProvider = provider
+
+        let started = await observer.observe(
+            deliveryOutcome: makeWholeFieldOutcome(pastedText: "gehe"),
+            targetApp: nil,
+            capabilities: .correctionDerivedMutations,
+            appliedStylePolicy: .none,
+            transcriptionLanguage: "de"
+        )
+        XCTAssertTrue(started)
+        provider.content = "Gehex"
+        await observer.flushBeforeDictation()
+
+        let entry = dictionaryStore.allWords.first { $0.spoken.lowercased() == "gehe" }
+        XCTAssertEqual(entry?.correctedCount, 1)
+        XCTAssertEqual(entry?.spokenIsRealWord, true)
+        XCTAssertFalse(dictionaryStore.correctionSnapshot().contains { $0.spoken == "gehe" })
+    }
+
+    func testPositionalUncorrectedAccountingPreservesCaseDowncaseEvidence() async {
+        let dictionaryStore = DictionaryStore()
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            outcomeRecorder: { _ in .finalized }
+        )
+        let provider = StubAmbientFieldProvider(content: "use vibe Vibe often")
+        observer.ambientFieldContentProvider = provider
+
+        for _ in 0..<3 {
+            provider.content = "use vibe Vibe often"
+            let started = await startSafeObservation(
+                observer,
+                provider: provider,
+                pastedText: "use vibe Vibe often"
+            )
+            XCTAssertTrue(started)
+            provider.content = "use vibe vibe often"
+            await observer.flushBeforeDictation()
+        }
+
+        let entry = dictionaryStore.allWords.first { $0.spoken.lowercased() == "vibe" }
+        XCTAssertEqual(entry?.correctedCount, 3)
+        XCTAssertEqual(entry?.seenUncorrectedCount, 0)
+        XCTAssertTrue(dictionaryStore.correctionSnapshot().contains { $0.spoken == "vibe" })
+    }
+
+    func testUnlearnedDistantRewriteDoesNotCountAsUncorrectedEvidence() async {
+        let dictionaryStore = DictionaryStore()
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            outcomeRecorder: { _ in .finalized }
+        )
+        let provider = StubAmbientFieldProvider(content: "the labs are open and the labs are listed")
+        observer.ambientFieldContentProvider = provider
+
+        for _ in 0..<2 {
+            provider.content = "the labs are open and the labs are listed"
+            let started = await startSafeObservation(
+                observer,
+                provider: provider,
+                pastedText: "the labs are open and the labs are listed"
+            )
+            XCTAssertTrue(started)
+            provider.content = "the Alabs are open and the facilities are listed"
+            await observer.flushBeforeDictation()
+        }
+
+        let entry = dictionaryStore.allWords.first { $0.spoken.lowercased() == "labs" }
+        XCTAssertEqual(entry?.correctedCount, 2)
+        XCTAssertEqual(entry?.seenUncorrectedCount, 0)
+        XCTAssertTrue(dictionaryStore.correctionSnapshot().contains { $0.spoken == "labs" })
+    }
+
+    func testUntouchedDuplicateTokenStillCountsAsUncorrectedEvidence() async {
+        let dictionaryStore = DictionaryStore()
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            outcomeRecorder: { _ in .finalized }
+        )
+        let provider = StubAmbientFieldProvider(content: "the labs and labs are here")
+        observer.ambientFieldContentProvider = provider
+
+        for _ in 0..<2 {
+            provider.content = "the labs and labs are here"
+            let started = await startSafeObservation(
+                observer,
+                provider: provider,
+                pastedText: "the labs and labs are here"
+            )
+            XCTAssertTrue(started)
+            provider.content = "the Alabs and labs are here"
+            await observer.flushBeforeDictation()
+        }
+
+        let entry = dictionaryStore.allWords.first { $0.spoken.lowercased() == "labs" }
+        XCTAssertEqual(entry?.correctedCount, 2)
+        XCTAssertEqual(entry?.seenUncorrectedCount, 2)
+        // Ratio is 2/4 = 0.5 < 0.6 standard ratio, so the real-word proper noun stays inactive.
+        XCTAssertFalse(dictionaryStore.correctionSnapshot().contains { $0.spoken == "labs" })
     }
 }

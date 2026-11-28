@@ -11,6 +11,10 @@
     <true/>
     <key>com.apple.security.personal-information.addressbook</key>
     <true/>
+    <!-- Hardened runtime: without it, macOS refuses calendar access silently
+         and the shipped app never sees your meetings. -->
+    <key>com.apple.security.personal-information.calendars</key>
+    <true/>
     <key>com.apple.security.network.client</key>
     <true/>
 </dict>

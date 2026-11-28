@@ -65,6 +65,39 @@ final class MeetingTranscriptionEngineTests: XCTestCase {
         XCTAssertEqual(resolved, .participant(id: "SPEAKER_2"))
     }
 
+    func testAttachedDiarizerSplitsTheFixedThemChannel() {
+        let resolved = MeetingStreamingTranscriber.resolvedSpeaker(
+            configuredSpeaker: .them,
+            segmentSpeaker: .participant(id: "deepgram:0"),
+            diarizer: StubAttributor(answer: .participant(id: "SPEAKER_2")),
+            start: 0,
+            end: 1
+        )
+        XCTAssertEqual(resolved, .participant(id: "SPEAKER_2"))
+    }
+
+    func testFixedChannelWithoutDiarizerKeepsItsLabel() {
+        let resolved = MeetingStreamingTranscriber.resolvedSpeaker(
+            configuredSpeaker: .them,
+            segmentSpeaker: .participant(id: "deepgram:0"),
+            diarizer: nil,
+            start: 0,
+            end: 1
+        )
+        XCTAssertEqual(resolved, .them)
+    }
+
+    func testRoomModeStillPrefersBackendLabelsOverDiarizer() {
+        let resolved = MeetingStreamingTranscriber.resolvedSpeaker(
+            configuredSpeaker: .participant(id: "SPEAKER_0"),
+            segmentSpeaker: .participant(id: "deepgram:1"),
+            diarizer: StubAttributor(answer: .participant(id: "SPEAKER_3")),
+            start: 0,
+            end: 1
+        )
+        XCTAssertEqual(resolved, .participant(id: "deepgram:1"))
+    }
+
     func testDeepgramActionRequestUsesConvexProxyAndBase64Audio() throws {
         let requestBody = try MeetingDeepgramBackend.actionRequestBody(
             userID: "user123",
@@ -214,6 +247,7 @@ final class MeetingTranscriptionEngineTests: XCTestCase {
 
     @MainActor
     func testDeepgramMeetingBackendStaysHiddenUntilBackendProxyShips() {
+        XCTAssertTrue(ProGating.isProOnlyMeetingBackend(.deepgram))
         XCTAssertFalse(MeetingBackendKind.deepgram.isAvailable)
     }
 }
@@ -229,4 +263,20 @@ private extension Data {
             | (UInt32(self[offset + 2]) << 16)
             | (UInt32(self[offset + 3]) << 24)
     }
+}
+
+private final class StubAttributor: MeetingSpeakerAttributing, @unchecked Sendable {
+    let answer: MeetingSpeaker?
+
+    init(answer: MeetingSpeaker?) {
+        self.answer = answer
+    }
+
+    func feedAudio(_ samples: [Float]) {}
+
+    func dominantMeetingSpeaker(from startTime: Float, to endTime: Float, fallback: MeetingSpeaker) -> MeetingSpeaker {
+        answer ?? fallback
+    }
+
+    func cleanup() {}
 }

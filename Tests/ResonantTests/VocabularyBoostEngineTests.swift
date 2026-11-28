@@ -80,8 +80,10 @@ final class VocabularyBoostEngineTests: XCTestCase {
 
     /// The reported field failure: one correction of "Tees → Thijs" made
     /// "Thijs" a permanent acoustic competitor that then overwrote spoken
-    /// "things". The proper-noun fast path may rewrite that exact token in the
-    /// text layer, but reaching the decode costs the real-word evidence bar.
+    /// "things". A single real-word correction neither applies as text nor
+    /// reaches the decode; repeated real-word proper-noun fixes (tier < tier2)
+    /// and single non-word proper-noun fixes may rewrite that exact token in
+    /// the text layer, while reaching the decode costs the standard evidence bar.
     @MainActor
     func testSingleProperNounCorrectionDoesNotReachTheDecode() {
         let dictionary = DictionaryStore()
@@ -93,9 +95,33 @@ final class VocabularyBoostEngineTests: XCTestCase {
         )
 
         XCTAssertTrue(dictionary.vocabularyBoostTerms().isEmpty)
-        // ...while the exact pair still applies as post-processing text.
+        XCTAssertEqual(dictionary.applyCorrections(to: "call tees"), "call tees")
+        XCTAssertTrue(dictionary.cloudDictionaryTerms().isEmpty)
+
+        // Once the real-word proper-noun bar (2) is cleared, it applies as text
+        // while still staying out of the decode (which requires tier2 = 5).
+        dictionary.recordAutoCorrection(
+            spoken: "tees",
+            written: "Thijs",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+        XCTAssertTrue(dictionary.vocabularyBoostTerms().isEmpty)
         XCTAssertEqual(dictionary.applyCorrections(to: "call tees"), "call Thijs")
         XCTAssertEqual(dictionary.cloudDictionaryTerms(), ["Thijs"])
+
+        // A single non-word proper-noun correction applies as text immediately
+        // without reaching the decode (which requires tier1 = 2).
+        let nonWordDictionary = DictionaryStore()
+        nonWordDictionary.recordAutoCorrection(
+            spoken: "teece",
+            written: "Thijs",
+            spokenIsRealWord: false,
+            writtenIsProperNoun: true
+        )
+        XCTAssertTrue(nonWordDictionary.vocabularyBoostTerms().isEmpty)
+        XCTAssertEqual(nonWordDictionary.applyCorrections(to: "call teece"), "call Thijs")
+        XCTAssertEqual(nonWordDictionary.cloudDictionaryTerms(), ["Thijs"])
     }
 
     /// A non-word misrecognition is the shape the decode boost exists for, so
@@ -118,28 +144,46 @@ final class VocabularyBoostEngineTests: XCTestCase {
         )
     }
 
-    /// The fast path also relaxes the *ratio* (0.5 vs 0.6), so clearing the
-    /// standard count alone would still let a name the user accepts half the
+    /// The non-word fast path also relaxes the *ratio* (0.5 vs 0.6), so clearing
+    /// the standard count alone would still let a name the user accepts half the
     /// time bias the decode. Both halves of the standard bar must apply.
     @MainActor
     func testProperNounNeedsTheStandardRatioNotTheFastPathRatio() {
         let dictionary = DictionaryStore()
-        for _ in 0..<DictionaryStore.tier2Threshold {
+        for _ in 0..<DictionaryStore.tier1Threshold {
             dictionary.recordAutoCorrection(
+                spoken: "reinir",
+                written: "Reinier",
+                spokenIsRealWord: false,
+                writtenIsProperNoun: true
+            )
+        }
+        // Left uncorrected just as often: ratio 0.5 clears the non-word fast path
+        // for text post-processing, but not the 0.6 standard bar for decode.
+        for _ in 0..<DictionaryStore.tier1Threshold {
+            dictionary.recordUncorrected(spoken: "reinir")
+        }
+
+        XCTAssertEqual(dictionary.cloudDictionaryTerms(), ["Reinier"])
+        XCTAssertTrue(dictionary.vocabularyBoostTerms().isEmpty)
+
+        // When the spoken form is a real word, a 0.5 ratio is rejected even at
+        // the text layer (real-word proper nouns require the 0.6 standard ratio).
+        let realWordDictionary = DictionaryStore()
+        for _ in 0..<DictionaryStore.tier2Threshold {
+            realWordDictionary.recordAutoCorrection(
                 spoken: "rainier",
                 written: "Reinier",
                 spokenIsRealWord: true,
                 writtenIsProperNoun: true
             )
         }
-        // Left uncorrected just as often: ratio 0.5 clears the fast path but
-        // not the 0.6 standard bar.
         for _ in 0..<DictionaryStore.tier2Threshold {
-            dictionary.recordUncorrected(spoken: "rainier")
+            realWordDictionary.recordUncorrected(spoken: "rainier")
         }
 
-        XCTAssertEqual(dictionary.cloudDictionaryTerms(), ["Reinier"])
-        XCTAssertTrue(dictionary.vocabularyBoostTerms().isEmpty)
+        XCTAssertTrue(realWordDictionary.cloudDictionaryTerms().isEmpty)
+        XCTAssertTrue(realWordDictionary.vocabularyBoostTerms().isEmpty)
     }
 
     /// Case-only preferences carry no acoustic information, so they never
@@ -214,17 +258,6 @@ final class VocabularyBoostEngineTests: XCTestCase {
                 )
             ),
             (
-                "low latency",
-                VocabularyBoostAttemptRouter.enginePreflight(
-                    configuration: .init(enabled: true, lowLatencyMode: true),
-                    selectedLanguage: "en",
-                    hasTokenTimings: true,
-                    transcriptIsEmpty: false,
-                    eligibleTermCount: 1,
-                    helperModelDownloaded: true
-                )
-            ),
-            (
                 "unsupported language",
                 VocabularyBoostAttemptRouter.enginePreflight(
                     configuration: eligible,
@@ -282,7 +315,6 @@ final class VocabularyBoostEngineTests: XCTestCase {
         ]
         let expectedReasons: [VocabularyBoostAttemptSkipReason] = [
             .disabled,
-            .lowLatencyMode,
             .unsupportedLanguage,
             .missingTokenTimings,
             .emptyTranscript,
@@ -293,6 +325,19 @@ final class VocabularyBoostEngineTests: XCTestCase {
         for ((name, decision), reason) in zip(scenarios, expectedReasons) {
             XCTAssertEqual(decision, .skip(reason), name)
         }
+
+        XCTAssertEqual(
+            VocabularyBoostAttemptRouter.enginePreflight(
+                configuration: .init(enabled: true, lowLatencyMode: true),
+                selectedLanguage: "en",
+                hasTokenTimings: true,
+                transcriptIsEmpty: false,
+                eligibleTermCount: 1,
+                helperModelDownloaded: true
+            ),
+            .proceed(.explicitEnglish),
+            "Instant-on must retain vocabulary recognition"
+        )
 
         XCTAssertEqual(
             VocabularyBoostAttemptRouter.enginePreflight(
@@ -573,6 +618,147 @@ final class VocabularyBoostEngineTests: XCTestCase {
         XCTAssertEqual(assetCalls.value, 1)
     }
 
+    // MARK: - Scoring beside the decode
+
+    @MainActor
+    func testEarlyScoresUnderAutoNeverLoadAssetsBeforeTheLanguageDecision() async throws {
+        let modelAvailabilityCalls = VocabularyBoostInvocationCounter()
+        let assetCalls = VocabularyBoostInvocationCounter()
+        let engine = ParakeetVocabularyBoostEngine(
+            termsProvider: {
+                [VocabularyBoostTerm(text: "Kubernetes", source: .manual)]
+            },
+            modelDownloadedProvider: {
+                modelAvailabilityCalls.increment()
+                return true
+            },
+            assetPreparationOverride: { _ in
+                assetCalls.increment()
+                return true
+            }
+        )
+
+        let scores = try await engine.startAcousticScores(
+            audioSamples: [0],
+            selectedLanguage: "auto"
+        ).value
+
+        XCTAssertNil(scores)
+        XCTAssertEqual(modelAvailabilityCalls.value, 0)
+        XCTAssertEqual(assetCalls.value, 0)
+    }
+
+    @MainActor
+    func testEarlyScoresAreNotStartedWhenBoostIsOffOrLanguageUnsupported() async throws {
+        let assetCalls = VocabularyBoostInvocationCounter()
+        let disabled = ParakeetVocabularyBoostEngine(
+            termsProvider: {
+                [VocabularyBoostTerm(text: "Kubernetes", source: .manual)]
+            },
+            runtimeConfigurationProvider: {
+                VocabularyBoostEngineRuntimeConfiguration(enabled: false, lowLatencyMode: false)
+            },
+            modelDownloadedProvider: { true },
+            assetPreparationOverride: { _ in
+                assetCalls.increment()
+                return true
+            }
+        )
+        let disabledScores = try await disabled.startAcousticScores(
+            audioSamples: [0], selectedLanguage: "en"
+        ).value
+        XCTAssertNil(disabledScores)
+
+        let enabled = ParakeetVocabularyBoostEngine(
+            termsProvider: {
+                [VocabularyBoostTerm(text: "Kubernetes", source: .manual)]
+            },
+            modelDownloadedProvider: { true },
+            assetPreparationOverride: { _ in
+                assetCalls.increment()
+                return true
+            }
+        )
+        let germanScores = try await enabled.startAcousticScores(
+            audioSamples: [0], selectedLanguage: "de"
+        ).value
+        XCTAssertNil(germanScores)
+        XCTAssertEqual(assetCalls.value, 0)
+
+        let noTerms = ParakeetVocabularyBoostEngine(
+            termsProvider: { [] },
+            modelDownloadedProvider: { true },
+            assetPreparationOverride: { _ in
+                assetCalls.increment()
+                return true
+            }
+        )
+        let noTermScores = try await noTerms.startAcousticScores(
+            audioSamples: [0], selectedLanguage: "en"
+        ).value
+        XCTAssertNil(noTermScores)
+        XCTAssertEqual(assetCalls.value, 0)
+    }
+
+    @MainActor
+    func testRescoreStopsEarlyScoresItDoesNotUse() async {
+        let engine = ParakeetVocabularyBoostEngine(
+            termsProvider: {
+                [VocabularyBoostTerm(text: "Kubernetes", source: .manual)]
+            },
+            modelDownloadedProvider: { true },
+            assetPreparationOverride: { _ in true }
+        )
+        let firstPass = vocabularyBoostFirstPassResult(
+            text: "Bitte starte den Dienst nach der Migration der Datenbank neu."
+        )
+        // Stands in for a CTC pass still running when the transcript arrives.
+        let scores = ParakeetVocabularyBoostEngine.AcousticScores {
+            try await Task.sleep(for: .seconds(60))
+            return nil
+        }
+
+        let output = await engine.rescoredResult(
+            firstPass,
+            audioSamples: [0],
+            languageHint: nil,
+            selectedLanguage: "de",
+            acousticScores: scores
+        )
+
+        XCTAssertEqual(output.result.text, firstPass.text)
+        XCTAssertTrue(scores.isCancelled)
+    }
+
+    @MainActor
+    func testFailedEarlyScoresLeaveTheTranscriptUntouched() async {
+        struct ScoringFailure: Error {}
+        let recorder = VocabularyBoostAttemptRecorder()
+        let engine = ParakeetVocabularyBoostEngine(
+            termsProvider: {
+                [VocabularyBoostTerm(text: "Kubernetes", source: .manual)]
+            },
+            modelDownloadedProvider: { true },
+            assetPreparationOverride: { _ in true },
+            attemptRecorder: recorder
+        )
+        let firstPass = vocabularyBoostFirstPassResult(
+            text: "Please deploy the Kubernetes service after the database migration finishes."
+        )
+        let scores = ParakeetVocabularyBoostEngine.AcousticScores { throw ScoringFailure() }
+
+        let output = await engine.rescoredResult(
+            firstPass,
+            audioSamples: [0],
+            languageHint: nil,
+            selectedLanguage: "en",
+            acousticScores: scores
+        )
+
+        XCTAssertEqual(output.result.text, firstPass.text)
+        XCTAssertNil(output.audit)
+    }
+
     func testLocalLanguageDetectorTreatsShortInputAsUncertain() {
         let detection = VocabularyBoostLanguageDetector.localNaturalLanguage
             .detect("Please ship this.")
@@ -783,6 +969,29 @@ final class VocabularyBoostEngineTests: XCTestCase {
             original: "Entwurf",
             replacement: "Devin",
             isRealWord: { FragmentedWordRepair.isRealWord($0, language: nil) }
+        ))
+    }
+
+    func testRescoreThatFusesOrSplitsWordsIsVetoed() {
+        // A term replacing its spoken words is the point of the rescore.
+        XCTAssertFalse(ParakeetVocabularyBoostEngine.rescoreBreaksWordBoundaries(
+            original: "look at post hog errors",
+            rescored: "look at PostHog errors",
+            language: "en",
+            terms: ["PostHog"]
+        ))
+        // Joining the words around the term is not.
+        XCTAssertTrue(ParakeetVocabularyBoostEngine.rescoreBreaksWordBoundaries(
+            original: "look at post hog errors and everything",
+            rescored: "look atposthogerrors and everything",
+            language: "en",
+            terms: ["PostHog"]
+        ))
+        XCTAssertTrue(ParakeetVocabularyBoostEngine.rescoreBreaksWordBoundaries(
+            original: "see you on Wednesday",
+            rescored: "see you on Wed nes day",
+            language: "en",
+            terms: ["PostHog"]
         ))
     }
 }

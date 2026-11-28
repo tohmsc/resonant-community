@@ -43,6 +43,8 @@ struct ActivityStreamEvent: Codable, Sendable {
         let autoPasted: Bool
         let autoSent: Bool
         let copiedToClipboard: Bool
+        var verification: String? = nil
+        var targetBundleId: String? = nil
     }
 
     // Memo only

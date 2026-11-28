@@ -19,6 +19,16 @@ final class MeetingRecorderManager {
 
     // MARK: - Callbacks (wired by AppState)
 
+    /// Fired synchronously when a session or audio import is accepted, before
+    /// any async model or backend preparation starts.
+    var onSessionAccepted: ((UUID) -> Void)?
+    /// Fired if an accepted session or import fails before `onSessionEnded`.
+    var onSessionAborted: ((UUID) -> Void)?
+    /// The signed-in session that owns an accepted meeting (`nil`: recorded
+    /// signed out). Read right after `onSessionAccepted`.
+    var authSessionIDForMeeting: ((UUID) -> UUID?)?
+    /// Cloud transcription credentials bound to a meeting's owner session.
+    var deepgramCredentialsProvider: ((UUID?) -> MeetingDeepgramBackend.CredentialsProvider)?
     var onSessionStarted: ((MeetingSessionInfo) async -> Void)?
     var onSessionEnded: ((CompletedMeetingSession) async -> Void)?
     var onError: ((String) -> Void)?
@@ -38,12 +48,18 @@ final class MeetingRecorderManager {
     var activeSession: MeetingSessionInfo? { lifecycle.activeSession }
     var recordingStartedAt: Date? { lifecycle.recordingStartedAt }
     private(set) var liveUtterances: [MeetingUtterance] = []
+    private(set) var activeMicrophoneUID: String?
     private(set) var activeMicrophoneName: String?
     private(set) var activeMicrophoneUsesSystemDefault = true
     private(set) var lastUtteranceAt: Date?
     private(set) var systemAudioSilentSince: Date?
     private(set) var systemAudioStatus = "System audio"
     private(set) var captureMode: MeetingCaptureMode = .onlineCall
+    private(set) var isPaused = false
+    private(set) var pausedDurationSeconds: TimeInterval = 0
+    private(set) var selectedTemplateID: String?
+    private(set) var displayedElapsedSeconds: TimeInterval = 0
+    let liveAudioMeter = MeetingLiveAudioMeter()
 
     /// Cap on the in-memory live transcript. The full transcript is always on
     /// disk via `MeetingSessionWriter`; this buffer is only what the panel renders.
@@ -54,8 +70,13 @@ final class MeetingRecorderManager {
     let notepad = MeetingNotepad()
 
     var recordingElapsed: TimeInterval {
+        effectiveRecordingElapsed()
+    }
+
+    func effectiveRecordingElapsed(now: Date = Date()) -> TimeInterval {
         guard isRecording, let start = recordingStartedAt else { return 0 }
-        return Date().timeIntervalSince(start)
+        let activePause = isPaused ? (pauseStartedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0) : 0
+        return max(0, now.timeIntervalSince(start) - pausedDurationSeconds - activePause)
     }
 
     var isSystemAudioSilent: Bool {
@@ -71,10 +92,26 @@ final class MeetingRecorderManager {
 
     private var engine: MeetingTranscriptionEngine?
     private var sessionWriter: MeetingSessionWriter?
+    private var pendingWriterTask: Task<Void, Never>?
     private var audioRecorder: MeetingAudioRecorder?
     private var elapsedTimerTask: Task<Void, Never>?
     private var lifecycle = MeetingSessionLifecycle()
     private var workspaceClearPrepared = false
+    private var pauseStartedAt: Date?
+    private var pauseStartedUptime: TimeInterval?
+    private var startupCompletedPauseIntervals: [(start: TimeInterval, end: TimeInterval)] = []
+    private var engineHasStarted = false
+    private let liveEchoFilter = MeetingLiveEchoFilter()
+    private var runningInputSignalSource: CoreAudioMeetingAudioSignalSource?
+    private var microphoneAutoRouteTask: Task<Void, Never>?
+    private var lastObservedRunningInputUIDs: Set<String> = []
+    private var lastAutoMicrophoneSwitchAt: Date?
+    private var micSilenceStartedAt: Date?
+    private var isEvaluatingAutoMicrophoneSwitch = false
+
+    private static let autoSwitchMicActiveThreshold: Float = 0.005
+    private static let micSilenceReRouteDelaySeconds: TimeInterval = 6
+    private static let autoMicrophoneSwitchCooldownSeconds: TimeInterval = 3
 
     private let log = Logger.resonant("MeetingRecorderManager")
 
@@ -84,20 +121,50 @@ final class MeetingRecorderManager {
 
     // MARK: - Session Lifecycle
 
+    func seedNotepadForSessionStart(
+        initialLiveNotes: String,
+        initialPostMeetingNotes: String
+    ) {
+        notepad.onChange = nil
+        notepad.clear()
+        if !initialLiveNotes.isEmpty || !initialPostMeetingNotes.isEmpty {
+            notepad.replace(
+                liveNotes: initialLiveNotes,
+                postMeetingNotes: initialPostMeetingNotes
+            )
+        }
+    }
+
     func startSession(
+        sessionID: UUID = UUID(),
         detectedApp: MeetingApp? = nil,
         suggestedTitle: String? = nil,
         captureContext: MeetingCaptureContext? = nil,
+        captureModeOverride: MeetingCaptureMode? = nil,
+        initialLiveNotes: String = "",
+        initialPostMeetingNotes: String = "",
+        selectedTemplateID: String? = nil,
         shouldContinue: @escaping @MainActor @Sendable () -> Bool = { true }
     ) async {
         guard !workspaceClearPrepared, shouldContinue() else { return }
         guard lifecycle.beginStartingSession() else { return }
         defer { lifecycle.finishStartingSession() }
+        // Accepted: its owner is recorded now, before any await, and any
+        // cloud transcription is bound to that owner.
+        onSessionAccepted?(sessionID)
+        let ownerAuthSessionID = authSessionIDForMeeting?(sessionID)
+        let deepgramProvider = deepgramCredentialsProvider?(ownerAuthSessionID)
+        var didStartRecording = false
+        defer {
+            if !didStartRecording {
+                onSessionAborted?(sessionID)
+            }
+        }
 
-        let sessionID = UUID()
         let now = Date()
+        let sessionStartedUptime = ProcessInfo.processInfo.systemUptime
         let transcriptionBackendAtStart = SettingsManager.shared.meetingTranscriptionBackend.rawValue
-        let resolvedCaptureMode = MeetingCaptureMode.resolve(
+        let resolvedCaptureMode = captureModeOverride ?? MeetingCaptureMode.resolve(
             detectedApp: detectedApp,
             captureContext: captureContext
         )
@@ -115,7 +182,7 @@ final class MeetingRecorderManager {
 
         if SettingsManager.shared.meetingSaveAudio {
             do {
-                let recorder = try MeetingAudioRecorder(sessionID: sessionID)
+                let recorder = try MeetingAudioRecorder(sessionID: sessionID, startedUptime: sessionStartedUptime)
                 recorder.onCaptureFailed = { [weak self] message in
                     Task { @MainActor [weak self] in
                         self?.onWarning?(message)
@@ -141,7 +208,7 @@ final class MeetingRecorderManager {
             _ = await writer.close()
             await writer.deleteFile()
             sessionWriter = nil
-            audioRecorder?.discard()
+            await audioRecorder?.discard()
             audioRecorder = nil
             return
         }
@@ -159,24 +226,47 @@ final class MeetingRecorderManager {
             transcriptionBackendAtStart: transcriptionBackendAtStart,
             jsonlRelativePath: jsonlRelativePath,
             jsonlURL: AppSupportPaths.resonantRoot()
-                .appendingPathComponent(jsonlRelativePath)
+                .appendingPathComponent(jsonlRelativePath),
+            selectedTemplateID: selectedTemplateID
         )
 
         lifecycle.markRecordingStarted(info)
         liveUtterances = []
+        activeMicrophoneUID = nil
         activeMicrophoneName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
         systemAudioSilentSince = nil
         captureMode = resolvedCaptureMode
         systemAudioStatus = resolvedCaptureMode == .room ? "Room audio" : "System audio"
-        notepad.onChange = nil
-        notepad.clear()
+        isPaused = false
+        pausedDurationSeconds = 0
+        pauseStartedAt = nil
+        pauseStartedUptime = nil
+        startupCompletedPauseIntervals = []
+        engineHasStarted = false
+        displayedElapsedSeconds = 0
+        self.selectedTemplateID = selectedTemplateID
+        liveEchoFilter.reset()
+        liveAudioMeter.reset()
+        seedNotepadForSessionStart(
+            initialLiveNotes: initialLiveNotes,
+            initialPostMeetingNotes: initialPostMeetingNotes
+        )
 
         // Start transcription engine
         let transcriptionEngine = MeetingTranscriptionEngine()
         transcriptionEngine.onUtterance = { [weak self, weak writer] utterance in
             if let self {
+                if resolvedCaptureMode == .onlineCall {
+                    if utterance.speaker == .you {
+                        if self.liveEchoFilter.shouldSuppressMicUtterance(utterance) {
+                            return
+                        }
+                    } else {
+                        self.liveEchoFilter.recordSystemUtterance(utterance)
+                    }
+                }
                 self.lastUtteranceAt = Date()
                 self.liveUtterances.append(utterance)
                 self.log.info("Live meeting utterance appended speaker=\(utterance.speaker.storageKey, privacy: .public) words=\(utterance.text.split(separator: " ").count, privacy: .public) live_count=\(self.liveUtterances.count, privacy: .public)")
@@ -186,9 +276,12 @@ final class MeetingRecorderManager {
                 }
             }
             guard let writer else { return }
-            Task {
+            let previous = self?.pendingWriterTask
+            let appendTask = Task {
+                await previous?.value
                 await writer.append(utterance)
             }
+            self?.pendingWriterTask = appendTask
         }
         transcriptionEngine.onFatalError = { [weak self] message in
             self?.onError?(message)
@@ -206,24 +299,56 @@ final class MeetingRecorderManager {
         transcriptionEngine.onWarning = { [weak self] message in
             self?.onWarning?(message)
         }
-        transcriptionEngine.onMicrophoneInputChanged = { [weak self] name, usesSystemDefault in
+        transcriptionEngine.onMicrophoneInputChanged = { [weak self] uid, name, usesSystemDefault in
             guard let self else { return }
+            self.activeMicrophoneUID = uid
             self.activeMicrophoneName = name
             self.activeMicrophoneUsesSystemDefault = usesSystemDefault
-            self.log.notice("Meeting microphone route active name=\(name, privacy: .public) system_default=\(usesSystemDefault, privacy: .public)")
+            if let uid {
+                self.lastObservedRunningInputUIDs.insert(uid)
+            }
+            self.micSilenceStartedAt = nil
+            // Device names usually carry the owner's name; a hash still tells routes apart.
+            self.log.notice("Meeting microphone route active name=\(name, privacy: .private(mask: .hash)) system_default=\(usesSystemDefault, privacy: .public)")
         }
         engine = transcriptionEngine
 
+        let initialRunningUIDs: [String]
         do {
-            let meetingInputDeviceUID = SettingsManager.shared.meetingUseSelectedMicrophone
-                ? SettingsManager.shared.inputDeviceUID
-                : nil
+            let settings = SettingsManager.shared
+            initialRunningUIDs = await Task.detached(priority: .userInitiated) {
+                CoreAudioMeetingAudioSignalSource.runningInputDeviceUIDs()
+            }.value
+            let microphone = await AudioInputDeviceManager.resolveMeetingMicrophone(
+                using: settings,
+                runningDeviceUIDs: initialRunningUIDs
+            )
+            guard !workspaceClearPrepared, shouldContinue(), !Task.isCancelled else {
+                await discardSession()
+                return
+            }
+            guard let microphone else { throw MeetingAudioCaptureError.noInputDevice }
+            let meetingInputDeviceUID = microphone.id
+            activeMicrophoneUID = microphone.id
+            activeMicrophoneName = microphone.name
+            activeMicrophoneUsesSystemDefault = microphone.isSystemDefault
             try await transcriptionEngine.start(
                 inputDeviceUID: meetingInputDeviceUID,
                 audioRecorder: audioRecorder,
                 captureMode: resolvedCaptureMode,
-                sessionStartedAt: now
+                sessionStartedAt: now,
+                sessionStartedUptime: sessionStartedUptime,
+                initiallyPaused: isPaused,
+                initialPauseStartedUptime: pauseStartedUptime,
+                completedInitialPauseIntervals: startupCompletedPauseIntervals,
+                liveAudioMeter: liveAudioMeter,
+                deepgramCredentialsProvider: deepgramProvider
             )
+            engineHasStarted = true
+            startupCompletedPauseIntervals = []
+            if transcriptionEngine.isPaused != isPaused {
+                transcriptionEngine.setPaused(isPaused)
+            }
             if workspaceClearPrepared || !shouldContinue() {
                 await discardSession()
                 return
@@ -236,12 +361,24 @@ final class MeetingRecorderManager {
             let shouldReportFailure = shouldContinue() && !workspaceClearPrepared
             log.error("Failed to start transcription: \(error.localizedDescription)")
             lifecycle.markStartFailed()
+            stopMicrophoneAutoRoutingMonitor()
+            activeMicrophoneUID = nil
             activeMicrophoneName = nil
             activeMicrophoneUsesSystemDefault = true
             lastUtteranceAt = nil
             systemAudioSilentSince = nil
             systemAudioStatus = "System audio"
             captureMode = .onlineCall
+            isPaused = false
+            pausedDurationSeconds = 0
+            pauseStartedAt = nil
+            pauseStartedUptime = nil
+            startupCompletedPauseIntervals = []
+            engineHasStarted = false
+            self.selectedTemplateID = nil
+            displayedElapsedSeconds = 0
+            liveEchoFilter.reset()
+            liveAudioMeter.reset()
             await transcriptionEngine.teardown()
             engine = nil
             if let writer = sessionWriter {
@@ -249,7 +386,7 @@ final class MeetingRecorderManager {
                 await writer.deleteFile()
             }
             sessionWriter = nil
-            audioRecorder?.discard()
+            await audioRecorder?.discard()
             audioRecorder = nil
             if shouldReportFailure {
                 let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -258,18 +395,77 @@ final class MeetingRecorderManager {
             return
         }
 
-        // Elapsed timer for notch display
+        startMicrophoneAutoRoutingMonitor(initialRunningUIDs: initialRunningUIDs)
+
+        // Elapsed timer for live pill & companion header
         elapsedTimerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.isRecording else { break }
-                // Touch to trigger observation update
-                _ = self.recordingElapsed
+                if !self.isPaused {
+                    self.displayedElapsedSeconds = self.effectiveRecordingElapsed()
+                    await self.checkSilentMicrophoneAutoReRouteIfNeeded()
+                } else {
+                    self.micSilenceStartedAt = nil
+                }
             }
         }
 
         log.info("Meeting session started: \(sessionID.uuidString)")
+        didStartRecording = true
         await onSessionStarted?(info)
+    }
+
+    func pauseSession() {
+        guard isRecording, !isPaused else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        isPaused = true
+        pauseStartedAt = Date()
+        pauseStartedUptime = nowUptime
+        displayedElapsedSeconds = effectiveRecordingElapsed()
+        engine?.setPaused(true)
+        liveAudioMeter.setPaused(true)
+        log.info("Meeting recording paused")
+    }
+
+    func resumeSession() {
+        guard isRecording, isPaused else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if let pauseStartedAt {
+            pausedDurationSeconds += max(0, Date().timeIntervalSince(pauseStartedAt))
+        }
+        if !engineHasStarted, let pauseStart = pauseStartedUptime {
+            startupCompletedPauseIntervals.append((start: pauseStart, end: nowUptime))
+        }
+        pauseStartedAt = nil
+        pauseStartedUptime = nil
+        isPaused = false
+        displayedElapsedSeconds = effectiveRecordingElapsed()
+        engine?.setPaused(false)
+        liveAudioMeter.setPaused(false)
+        log.info("Meeting recording resumed")
+    }
+
+    @discardableResult
+    func addBookmark(label: String? = nil) -> MeetingBookmark? {
+        guard isRecording else { return nil }
+        let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLabel = (trimmed?.isEmpty == false) ? trimmed! : "Moment"
+        let bookmark = MeetingBookmark(
+            timestampSeconds: effectiveRecordingElapsed(),
+            label: resolvedLabel
+        )
+        notepad.bookmarks.append(bookmark)
+        return bookmark
+    }
+
+    func updateActiveTitle(_ title: String?) {
+        _ = lifecycle.updateActiveTitle(title)
+    }
+
+    func selectTemplate(_ templateID: String?) {
+        selectedTemplateID = templateID
+        _ = lifecycle.updateActiveTemplateID(templateID)
     }
 
     func endSession() async {
@@ -278,25 +474,42 @@ final class MeetingRecorderManager {
             return
         }
 
-        // Stop elapsed timer
+        let stopDate = Date()
+        if isPaused, let pauseStartedAt {
+            pausedDurationSeconds += max(0, stopDate.timeIntervalSince(pauseStartedAt))
+        }
+        let totalPaused = pausedDurationSeconds
+        let currentTemplateID = session.selectedTemplateID ?? selectedTemplateID
+
+        // Stop elapsed timer & auto-routing monitor
+        stopMicrophoneAutoRoutingMonitor()
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
 
-        // Teardown transcription engine (strict order)
+        // Teardown transcription engine (strict order: stops capture and drains trailing speech/ASR)
         if let transcriptionEngine = engine {
-            await transcriptionEngine.teardown()
+            await transcriptionEngine.teardown(discard: false)
         }
+        let utteranceSpans = engine?.utteranceSpans ?? []
+        let speakerTimeline = engine?.finishedSpeakerTimeline
         engine = nil
 
+        // Wait for every queued writer append before closing the JSONL file handle
+        await pendingWriterTask?.value
+        pendingWriterTask = nil
+
         // Close session writer and get utterances
-        let utterances: [MeetingUtterance]
+        var utterances: [MeetingUtterance]
         if let writer = sessionWriter {
             utterances = await writer.close()
         } else {
             utterances = []
         }
+        if let speakerTimeline {
+            utterances = relabelSpeakers(utterances, spans: utteranceSpans, timeline: speakerTimeline)
+        }
         let expectedAudio = audioRecorder != nil
-        let recordingURL = audioRecorder?.finish()
+        let recordingURL = await audioRecorder?.finish()
         let shouldDeleteRecordingAfterSave = recordingURL != nil
         if expectedAudio && recordingURL == nil {
             // Init succeeded but finish() dropped the file — the recorder's
@@ -309,7 +522,7 @@ final class MeetingRecorderManager {
         let completed = CompletedMeetingSession(
             id: session.id,
             startedAt: session.startedAt,
-            endedAt: Date(),
+            endedAt: stopDate,
             detectedApp: session.detectedApp,
             suggestedTitle: session.suggestedTitle,
             captureContext: session.captureContext,
@@ -318,19 +531,33 @@ final class MeetingRecorderManager {
             liveNotes: notepad.liveNotes,
             postMeetingNotes: notepad.postMeetingNotes,
             recordingURL: recordingURL,
-            shouldDeleteRecordingAfterSave: shouldDeleteRecordingAfterSave
+            shouldDeleteRecordingAfterSave: shouldDeleteRecordingAfterSave,
+            bookmarks: notepad.bookmarks,
+            selectedTemplateID: currentTemplateID,
+            pausedDurationSeconds: totalPaused
         )
 
         log.info("Meeting session ended: \(session.id.uuidString) — \(utterances.count) utterances, \(completed.wordCount) words")
 
         notepad.onChange = nil
         lifecycle.detachFinalizedSession()
+        activeMicrophoneUID = nil
         activeMicrophoneName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
         systemAudioSilentSince = nil
         systemAudioStatus = "System audio"
         captureMode = .onlineCall
+        isPaused = false
+        pausedDurationSeconds = 0
+        pauseStartedAt = nil
+        pauseStartedUptime = nil
+        startupCompletedPauseIntervals = []
+        engineHasStarted = false
+        selectedTemplateID = nil
+        displayedElapsedSeconds = 0
+        liveEchoFilter.reset()
+        liveAudioMeter.reset()
         // Drop the live transcript snapshot now that `completed` owns it; the
         // notepad is intentionally NOT cleared here because `onSessionEnded`
         // drives the post-meeting processing UI through `notepad.processingStages`,
@@ -358,33 +585,51 @@ final class MeetingRecorderManager {
 
     /// Manual discard — stop without saving.
     func discardSession() async {
-        guard lifecycle.beginDiscardingSession() != nil else { return }
+        guard let discardedSession = lifecycle.beginDiscardingSession() else { return }
+        // A discarded session never ends: drop its owner record.
+        defer { onSessionAborted?(discardedSession.id) }
 
+        stopMicrophoneAutoRoutingMonitor()
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
 
         if let transcriptionEngine = engine {
-            await transcriptionEngine.teardown()
+            await transcriptionEngine.teardown(discard: true)
         }
         engine = nil
+
+        pendingWriterTask?.cancel()
+        await pendingWriterTask?.value
+        pendingWriterTask = nil
 
         if let writer = sessionWriter {
             _ = await writer.close()
             await writer.deleteFile()
         }
         sessionWriter = nil
-        audioRecorder?.discard()
+        await audioRecorder?.discard()
         audioRecorder = nil
 
         lifecycle.finishDiscardingSession()
         notepad.onChange = nil
         liveUtterances = []
+        activeMicrophoneUID = nil
         activeMicrophoneName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
         systemAudioSilentSince = nil
         systemAudioStatus = "System audio"
         captureMode = .onlineCall
+        isPaused = false
+        pausedDurationSeconds = 0
+        pauseStartedAt = nil
+        pauseStartedUptime = nil
+        startupCompletedPauseIntervals = []
+        engineHasStarted = false
+        selectedTemplateID = nil
+        displayedElapsedSeconds = 0
+        liveEchoFilter.reset()
+        liveAudioMeter.reset()
         notepad.clear()
 
         log.info("Meeting session discarded")
@@ -435,6 +680,15 @@ final class MeetingRecorderManager {
         log.info("Importing audio file: \(url.lastPathComponent)")
 
         let sessionID = UUID()
+        onSessionAccepted?(sessionID)
+        let ownerAuthSessionID = authSessionIDForMeeting?(sessionID)
+        let deepgramProvider = deepgramCredentialsProvider?(ownerAuthSessionID)
+        var didDeliverEnded = false
+        defer {
+            if !didDeliverEnded {
+                onSessionAborted?(sessionID)
+            }
+        }
         let writer: MeetingSessionWriter
         do {
             writer = try MeetingSessionWriter(sessionID: sessionID)
@@ -449,22 +703,18 @@ final class MeetingRecorderManager {
             guard MeetingBackendDownloader.isDownloaded(backendKindAtStart) else {
                 throw MeetingTranscriptionBackendError.modelNotDownloaded(backendKindAtStart)
             }
-            let backend = MeetingBackendFactory.make(backendKindAtStart)
+            let backend = MeetingBackendFactory.make(
+                backendKindAtStart,
+                deepgramCredentialsProvider: deepgramProvider
+            )
             try await backend.prepare { [weak self] status in
                 self?.log.info("Import backend: \(status)")
             }
             defer { Task { await backend.tearDown() } }
-            let vad = try await Task.detached(priority: .userInitiated) {
-                try DictationVADSegmenter.makeCachedManager()
-            }.value
-            let diarizer = MeetingSpeakerDiarizer()
-            defer { diarizer.cleanup() }
-            do {
-                try await diarizer.prepare(allowDownload: false)
-            } catch {
-                log.warning("Import speaker diarization unavailable: \(error.localizedDescription)")
-                onWarning?(MeetingSpeakerDiarizer.unavailableWarningMessage())
-            }
+            let vad = try await MeetingSharedModelStore.shared.acquireVadManager()
+            defer { Task { await MeetingSharedModelStore.shared.releaseVadManager() } }
+            let diarizer = await prepareImportDiarizer(url: url)
+            defer { diarizer?.cleanup() }
 
             let bufferStream = try Self.decodeAudioFile(url: url)
             let importedAudioDuration = try Self.audioDuration(url: url)
@@ -487,14 +737,18 @@ final class MeetingRecorderManager {
                 locale: MeetingTranscriptionEngine.locale(
                     forTranscriptionLanguage: SettingsManager.shared.transcriptionLanguage
                 ),
+                language: SettingsManager.shared.transcriptionLanguage,
                 vadManager: vad,
                 speaker: MeetingSpeaker.participant(id: "SPEAKER_0"),
                 diarizer: diarizer
-            ) { (text: String, speaker: MeetingSpeaker, segmentStartOffset: TimeInterval) in
-                let timestamp = startedAt.addingTimeInterval(segmentStartOffset)
-                Task {
-                    await writer.append(MeetingUtterance(text: text, speaker: speaker, timestamp: timestamp))
-                }
+            ) { segment in
+                let timestamp = startedAt.addingTimeInterval(segment.start)
+                await writer.append(MeetingUtterance(
+                    text: segment.text,
+                    speaker: segment.speaker,
+                    timestamp: timestamp,
+                    mediaOffsetSeconds: segment.start
+                ))
             }
 
             await onSessionStarted?(info)
@@ -520,6 +774,7 @@ final class MeetingRecorderManager {
             )
 
             log.info("Import complete: \(utterances.count) utterances, \(completed.wordCount) words")
+            didDeliverEnded = true
             await onSessionEnded?(completed)
 
             // Match live session finalization: keep the lifecycle gate closed
@@ -535,6 +790,55 @@ final class MeetingRecorderManager {
             _ = await writer.close()
             await writer.deleteFile()
             return false
+        }
+    }
+
+    /// Replaces live speaker labels with the meeting's finished Nemotron 3
+    /// timeline. Live labels were chosen before later audio was heard; the
+    /// finished timeline has every chunk's right context and stable slots.
+    private func relabelSpeakers(
+        _ utterances: [MeetingUtterance],
+        spans: [MeetingUtteranceSpan],
+        timeline: MeetingTranscriptionEngine.FinishedSpeakerTimeline
+    ) -> [MeetingUtterance] {
+        defer { timeline.diarizer.cleanup() }
+        let relabeled = MeetingSpeakerRelabeler.relabel(
+            utterances: utterances,
+            spans: spans,
+            channel: timeline.channel,
+            keepsYou: timeline.keepsYou,
+            dominantSpeaker: { timeline.diarizer.dominantSpeakerIndex(from: $0, to: $1) }
+        )
+        let changed = zip(utterances, relabeled).filter { $0.speaker != $1.speaker }.count
+        log.info("Final speaker check speakers=\(timeline.diarizer.speakerCount, privacy: .public) relabeled=\(changed, privacy: .public) of=\(utterances.count, privacy: .public)")
+        return relabeled
+    }
+
+    /// Prefers a whole-file Nemotron 3 pass over the recording. Falls back to
+    /// streaming Sortformer when that model is missing or fails. Returns nil,
+    /// after warning the user, when neither model is usable.
+    private func prepareImportDiarizer(url: URL) async -> (any MeetingSpeakerAttributing)? {
+        if MeetingNemotronDiarizer.isDownloaded() {
+            let diarizer = MeetingNemotronDiarizer()
+            do {
+                try await diarizer.prepare()
+                try await diarizer.diarize(Self.decodeAudioFile(url: url))
+                return diarizer
+            } catch {
+                diarizer.cleanup()
+                log.warning("Import Nemotron 3 diarization failed, falling back to Sortformer: \(error.localizedDescription)")
+            }
+        }
+
+        let diarizer = MeetingSpeakerDiarizer()
+        do {
+            try await diarizer.prepare(allowDownload: false)
+            return diarizer
+        } catch {
+            diarizer.cleanup()
+            log.warning("Import speaker diarization unavailable: \(error.localizedDescription)")
+            onWarning?(MeetingSpeakerDiarizer.unavailableWarningMessage())
+            return nil
         }
     }
 
@@ -670,7 +974,9 @@ final class MeetingRecorderManager {
                     liveNotes: entry.userNotes ?? "",
                     postMeetingNotes: entry.postMeetingNotes ?? "",
                     recordingURL: nil,
-                    shouldDeleteRecordingAfterSave: false
+                    shouldDeleteRecordingAfterSave: false,
+                    bookmarks: entry.bookmarks,
+                    selectedTemplateID: entry.templateID
                 )
 
                 let recoveredEntry = MeetingEntry(
@@ -696,7 +1002,15 @@ final class MeetingRecorderManager {
                     speakerAliasesJSON: entry.speakerAliasesJSON,
                     conferencingURL: entry.conferencingURL,
                     calendarName: entry.calendarName,
-                    recordingOriginRaw: entry.recordingOriginRaw
+                    recordingOriginRaw: entry.recordingOriginRaw,
+                    templateID: entry.templateID,
+                    folderID: entry.folderID,
+                    enhancedNotes: entry.enhancedNotes,
+                    enhancedNotesEngine: entry.enhancedNotesEngine,
+                    actionItemsJSON: entry.actionItemsJSON,
+                    bookmarksJSON: entry.bookmarksJSON,
+                    chatHistoryJSON: entry.chatHistoryJSON,
+                    isPinned: entry.isPinned
                 )
 
                 await archiveWriter.writeMeeting(session: completed, entry: recoveredEntry)
@@ -749,11 +1063,11 @@ final class MeetingRecorderManager {
     // MARK: - Audio Levels (for notch display)
 
     var micLevel: Float {
-        engine?.micLevel ?? 0
+        liveAudioMeter.micLevel
     }
 
     var systemLevel: Float {
-        engine?.systemLevel ?? 0
+        liveAudioMeter.systemLevel
     }
 
     private nonisolated static func removeFileOffMain(_ url: URL) async {
@@ -790,9 +1104,127 @@ final class MeetingRecorderManager {
     }
 
     func switchMicrophoneInput(to inputDeviceUID: String?) {
+        activeMicrophoneUID = inputDeviceUID
         activeMicrophoneName = nil
         activeMicrophoneUsesSystemDefault = inputDeviceUID == nil
+        micSilenceStartedAt = nil
+        if let inputDeviceUID {
+            lastObservedRunningInputUIDs.insert(inputDeviceUID)
+        }
         engine?.switchMicrophoneInput(to: inputDeviceUID)
+    }
+
+    private func startMicrophoneAutoRoutingMonitor(initialRunningUIDs: [String]) {
+        stopMicrophoneAutoRoutingMonitor()
+        var baseline = Set(initialRunningUIDs)
+        if let activeMicrophoneUID {
+            baseline.insert(activeMicrophoneUID)
+        }
+        lastObservedRunningInputUIDs = baseline
+        lastAutoMicrophoneSwitchAt = nil
+        micSilenceStartedAt = nil
+
+        let signalSource = CoreAudioMeetingAudioSignalSource()
+        runningInputSignalSource = signalSource
+        let postStartRunningUIDs = signalSource.currentRunningInputDeviceUIDs()
+        microphoneAutoRouteTask = Task { [weak self] in
+            if Set(postStartRunningUIDs) != baseline {
+                await self?.evaluateAutoMicrophoneSwitch(
+                    runningDeviceUIDs: postStartRunningUIDs,
+                    micIsSilent: false
+                )
+            }
+            for await runningUIDs in signalSource.runningInputDeviceUIDSignals {
+                guard let self, !Task.isCancelled else { break }
+                await self.evaluateAutoMicrophoneSwitch(
+                    runningDeviceUIDs: runningUIDs,
+                    micIsSilent: false
+                )
+            }
+        }
+    }
+
+    private func stopMicrophoneAutoRoutingMonitor() {
+        microphoneAutoRouteTask?.cancel()
+        microphoneAutoRouteTask = nil
+        runningInputSignalSource = nil
+        lastObservedRunningInputUIDs.removeAll()
+        lastAutoMicrophoneSwitchAt = nil
+        micSilenceStartedAt = nil
+        isEvaluatingAutoMicrophoneSwitch = false
+    }
+
+    private func checkSilentMicrophoneAutoReRouteIfNeeded() async {
+        let settings = SettingsManager.shared
+        guard isRecording, !isPaused, !settings.meetingUseSelectedMicrophone else {
+            micSilenceStartedAt = nil
+            return
+        }
+
+        if micLevel > Self.autoSwitchMicActiveThreshold {
+            micSilenceStartedAt = nil
+            return
+        }
+
+        let now = Date()
+        if let silenceStart = micSilenceStartedAt {
+            guard now.timeIntervalSince(silenceStart) >= Self.micSilenceReRouteDelaySeconds else { return }
+            let runningUIDs = await Task.detached(priority: .utility) {
+                CoreAudioMeetingAudioSignalSource.runningInputDeviceUIDs()
+            }.value
+            await evaluateAutoMicrophoneSwitch(runningDeviceUIDs: runningUIDs, micIsSilent: true)
+        } else {
+            micSilenceStartedAt = now
+        }
+    }
+
+    private func evaluateAutoMicrophoneSwitch(
+        runningDeviceUIDs: [String],
+        micIsSilent: Bool
+    ) async {
+        let settings = SettingsManager.shared
+        guard isRecording,
+              !isPaused,
+              !settings.meetingUseSelectedMicrophone,
+              !isEvaluatingAutoMicrophoneSwitch
+        else {
+            return
+        }
+
+        if let lastSwitch = lastAutoMicrophoneSwitchAt,
+           Date().timeIntervalSince(lastSwitch) < Self.autoMicrophoneSwitchCooldownSeconds {
+            return
+        }
+
+        let previousRunning = lastObservedRunningInputUIDs
+        lastObservedRunningInputUIDs = Set(runningDeviceUIDs)
+
+        isEvaluatingAutoMicrophoneSwitch = true
+        defer { isEvaluatingAutoMicrophoneSwitch = false }
+
+        guard let target = await AudioInputDeviceManager.resolveAutoSwitchMeetingMicrophone(
+            using: settings,
+            currentMicrophoneUID: activeMicrophoneUID,
+            previousRunningDeviceUIDs: previousRunning,
+            currentRunningDeviceUIDs: runningDeviceUIDs,
+            micIsSilent: micIsSilent
+        ),
+        isRecording,
+        !isPaused,
+        !settings.meetingUseSelectedMicrophone,
+        target.id != activeMicrophoneUID
+        else {
+            return
+        }
+
+        lastAutoMicrophoneSwitchAt = Date()
+        micSilenceStartedAt = nil
+        activeMicrophoneUID = target.id
+        activeMicrophoneName = target.name
+        activeMicrophoneUsesSystemDefault = target.isSystemDefault
+        lastObservedRunningInputUIDs.insert(target.id)
+        log.notice("Auto-routing meeting microphone to active input silent_trigger=\(micIsSilent, privacy: .public)")
+        engine?.switchMicrophoneInput(to: target.id)
     }
 
     private func recoveredEndDate(for entry: MeetingEntry, url: URL) -> Date {

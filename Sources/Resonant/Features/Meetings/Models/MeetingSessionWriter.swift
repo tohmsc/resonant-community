@@ -39,7 +39,8 @@ actor MeetingSessionWriter {
         let record = MeetingSessionRecord(
             speaker: utterance.speaker,
             text: utterance.text,
-            timestamp: utterance.timestamp
+            timestamp: utterance.timestamp,
+            mediaOffsetSeconds: utterance.mediaOffsetSeconds
         )
 
         guard let data = try? encoder.encode(record) else { return }
@@ -82,7 +83,8 @@ actor MeetingSessionWriter {
             utterances.append(MeetingUtterance(
                 text: record.text,
                 speaker: record.speaker,
-                timestamp: record.timestamp
+                timestamp: record.timestamp,
+                mediaOffsetSeconds: record.mediaOffsetSeconds
             ))
         }
         return utterances

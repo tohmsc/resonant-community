@@ -235,8 +235,10 @@ final class DictationPolishAndExemplarTests: XCTestCase {
         let pipeline = DictationCleanupPipeline(
             convexClient: ConvexClient(authManager: AuthManager()),
             cloudProcessingEnabled: false,
-            lowLatencyMode: false,
+            lowLatencyMode: true,
             isLoggedIn: true,
+            hasUnlimitedAccess: true,
+            isProEntitlement: true,
             fallbackSenderName: nil,
             recentTexts: []
         )
@@ -252,9 +254,9 @@ final class DictationPolishAndExemplarTests: XCTestCase {
     }
 
     @MainActor
-    func testPrimaryAndQualityRepairAttemptsDeduplicateCloudSubmission() async {
+    func testInstantOnKeepsPrimaryAndQualityRepairAttemptsAndDeduplicatesCloudSubmission() async {
         let transcript = """
-        The launch plan has three parts. First we need to finish the project brief and make sure the Nimbus talking points are accurate. Second we need to confirm the production timeline with Jamie so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
+        The launch plan has three parts. First we need to finish the creator brief and make sure the Stripe talking points are accurate. Second we need to confirm the production timeline with Alexa so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
         """
         let packet = learnedCloudPacket(transcript: transcript)
         var primaryCalls = 0
@@ -262,8 +264,10 @@ final class DictationPolishAndExemplarTests: XCTestCase {
         var pipeline = DictationCleanupPipeline(
             convexClient: ConvexClient(authManager: AuthManager()),
             cloudProcessingEnabled: true,
-            lowLatencyMode: false,
+            lowLatencyMode: true,
             isLoggedIn: true,
+            hasUnlimitedAccess: true,
+            isProEntitlement: true,
             fallbackSenderName: nil,
             recentTexts: []
         )

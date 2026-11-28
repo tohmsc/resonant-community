@@ -69,6 +69,7 @@ enum PersonalizationCloudCleanupAvailability: Sendable, Equatable {
     case lowLatencyPaused
     case disabled
     case signedOut
+    case entitlementRequired
     case eligible
 
     /// Mirrors only the gates `DictationCleanupPipeline` can decide without a
@@ -81,13 +82,14 @@ enum PersonalizationCloudCleanupAvailability: Sendable, Equatable {
         cloudProcessingEnabled: Bool,
         lowLatencyMode: Bool,
         isLoggedIn: Bool,
+        hasUnlimitedAccess: Bool,
         polishSettings: DictationPolishSettings
     ) -> Self {
         // Same order as the pipeline's global gates.
         guard !polishSettings.isVerbatimEverywhere else { return .polishVerbatim }
-        guard !lowLatencyMode else { return .lowLatencyPaused }
         guard cloudProcessingEnabled else { return .disabled }
         guard isLoggedIn else { return .signedOut }
+        guard hasUnlimitedAccess else { return .entitlementRequired }
         return .eligible
     }
 }

@@ -100,21 +100,23 @@ final class DictationPipelinePrimitivesTests: XCTestCase {
     }
 
     func testDeadlineReturnsPromptlyWithoutCancellingLateTask() async {
+        let suspension = TestSuspension()
         let task = Task<String, Never> {
-            try? await Task.sleep(for: .milliseconds(180))
+            await suspension.wait()
             return "late metadata"
         }
-        let clock = ContinuousClock()
-        let start = clock.now
-
-        let immediate = await DictationAsyncDeadline.valueIfReady(
-            task,
-            timeoutNanoseconds: 15_000_000
-        )
-        let elapsed = start.duration(to: clock.now)
-
-        XCTAssertNil(immediate)
-        XCTAssertLessThan(elapsed, .milliseconds(120))
+        let returned = expectation(description: "Deadline returns before source is released")
+        let waiter = Task {
+            let immediate = await DictationAsyncDeadline.valueIfReady(
+                task, timeoutNanoseconds: 15_000_000
+            )
+            XCTAssertNil(immediate)
+            returned.fulfill()
+        }
+        await fulfillment(of: [returned], timeout: 5)
+        XCTAssertFalse(task.isCancelled)
+        await suspension.release()
+        await waiter.value
         let lateValue = await task.value
         XCTAssertEqual(lateValue, "late metadata")
     }
@@ -129,49 +131,49 @@ final class DictationPipelinePrimitivesTests: XCTestCase {
     }
 
     func testCancellationStopsWaitingForNonCooperativeSourceTask() async {
+        let suspension = TestSuspension()
         let source = Task<String, Never> {
-            try? await Task.sleep(for: .milliseconds(180))
+            await suspension.wait()
             return "eventual context"
         }
-        let clock = ContinuousClock()
-        let start = clock.now
+        let returned = expectation(description: "Cancellation stops waiting for suspended source")
         let waiter = Task {
-            await DictationAsyncDeadline.valueUnlessCancelled(source)
+            let value = await DictationAsyncDeadline.valueUnlessCancelled(source)
+            XCTAssertNil(value)
+            returned.fulfill()
         }
-
-        try? await Task.sleep(for: .milliseconds(10))
         waiter.cancel()
-        let value = await waiter.value
-        let elapsed = start.duration(to: clock.now)
-
-        XCTAssertNil(value)
-        XCTAssertLessThan(elapsed, .milliseconds(120))
+        await fulfillment(of: [returned], timeout: 5)
+        await suspension.release()
+        await waiter.value
         let sourceValue = await source.value
         XCTAssertEqual(sourceValue, "eventual context")
     }
 
     func testThrowingCancellationStopsWaitingForNonCooperativeOperation() async {
-        let clock = ContinuousClock()
-        let start = clock.now
+        let suspension = TestSuspension()
+        let entered = expectation(description: "Operation started")
+        let returned = expectation(description: "Cancellation stops waiting for suspended operation")
         let waiter = Task {
-            try await DictationAsyncDeadline.throwingValueUnlessCancelled {
-                try? await Task.sleep(for: .milliseconds(180))
-                return "eventual audio"
+            do {
+                _ = try await DictationAsyncDeadline.throwingValueUnlessCancelled {
+                    entered.fulfill()
+                    await suspension.wait()
+                    return "eventual audio"
+                }
+                XCTFail("Expected cancellation")
+            } catch is CancellationError {
+                // Expected.
+            } catch {
+                XCTFail("Unexpected error: \(error)")
             }
+            returned.fulfill()
         }
-
-        try? await Task.sleep(for: .milliseconds(10))
+        await fulfillment(of: [entered], timeout: 5)
         waiter.cancel()
-
-        do {
-            _ = try await waiter.value
-            XCTFail("Expected cancellation")
-        } catch is CancellationError {
-            // Expected.
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
-        XCTAssertLessThan(start.duration(to: clock.now), .milliseconds(120))
+        await fulfillment(of: [returned], timeout: 5)
+        await suspension.release()
+        await waiter.value
     }
 
     func testThrowingCancellationPreservesSourceError() async {
@@ -400,5 +402,21 @@ final class RecordingLevelWindowTests: XCTestCase {
         }
         XCTAssertEqual(window.samples.count, RecordingLevelWindow.capacity)
         XCTAssertTrue(window.indicatesSteadyLoudBed)
+    }
+}
+
+private actor TestSuspension {
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }

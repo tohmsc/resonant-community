@@ -197,6 +197,34 @@ resonant_assert_no_non_distributable_rpaths() {
     fi
 }
 
+# SwiftPM's generated `Bundle.module` only looks next to the .app root and at an
+# absolute build-machine path, then calls fatalError. A build path in the binary
+# means some module can still reach that accessor, which crashes on every Mac
+# except the one that built it.
+# FluidAudio's accessor is only reached from LuxTts G2p; Resonant uses Kokoro.
+RESONANT_ALLOWED_BUILD_PATH_BUNDLES=("FluidAudio_LuxTtsG2pResources.bundle")
+
+resonant_assert_no_build_path_resource_bundles() {
+    local executable_path="$1"
+    local bundle_path
+    local allowed
+    local -a bad_bundles=()
+
+    while IFS= read -r bundle_path; do
+        [[ -n "$bundle_path" ]] || continue
+        for allowed in "${RESONANT_ALLOWED_BUILD_PATH_BUNDLES[@]}"; do
+            [[ "$(basename "$bundle_path")" == "$allowed" ]] && continue 2
+        done
+        bad_bundles+=("$bundle_path")
+    done < <(strings -a "$executable_path" | grep -E '^/.*/[^/]+_[^/]+\.bundle$' | sort -u)
+
+    if (( ${#bad_bundles[@]} > 0 )); then
+        echo "Error: Resonant executable can still reach SwiftPM's Bundle.module for:" >&2
+        printf '  %s\n' "${bad_bundles[@]}" >&2
+        return 1
+    fi
+}
+
 cd "$ROOT_DIR"
 
 SOURCE_PRODUCTS_DIR=""
@@ -293,6 +321,10 @@ fi
 
 resonant_assert_no_non_distributable_rpaths "$MACOS_DIR/Resonant"
 
+if [[ "$CONFIGURATION" == "release" ]]; then
+    resonant_assert_no_build_path_resource_bundles "$MACOS_DIR/Resonant"
+fi
+
 if [[ -d "$SOURCE_PRODUCTS_DIR/Sparkle.framework" ]]; then
     ditto "$SOURCE_PRODUCTS_DIR/Sparkle.framework" "$FRAMEWORKS_DIR/Sparkle.framework"
 
@@ -330,9 +362,9 @@ mkdir -p "$THIRD_PARTY_LICENSES_DIR"
 license_specs=(
     "$ROOT_DIR/.build/checkouts/Defaults/license|Defaults-MIT.txt"
     "$ROOT_DIR/.build/checkouts/FluidAudio/LICENSE|FluidAudio-Apache-2.0.txt"
-    "$ROOT_DIR/.build/checkouts/KeyboardShortcuts/license|KeyboardShortcuts-MIT.txt"
+    "$ROOT_DIR/Vendor/KeyboardShortcuts/license|KeyboardShortcuts-MIT.txt"
     "$ROOT_DIR/.build/checkouts/LaunchAtLogin/license|LaunchAtLogin-MIT.txt"
-    "$ROOT_DIR/.build/checkouts/plcrashreporter/LICENSE|PLCrashReporter.txt"
+    "$ROOT_DIR/.build/checkouts/swift-syntax/LICENSE.txt|swift-syntax-Apache-2.0.txt"
     "$ROOT_DIR/.build/checkouts/posthog-ios/LICENSE|PostHog-MIT.txt"
     "$ROOT_DIR/.build/checkouts/sentry-cocoa/LICENSE.md|Sentry-MIT.txt"
     "$ROOT_DIR/.build/checkouts/Sparkle/LICENSE|Sparkle.txt"

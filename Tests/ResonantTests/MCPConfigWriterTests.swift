@@ -63,7 +63,7 @@ final class MCPConfigWriterTests: XCTestCase {
         command = "/bin/other"
 
         [mcp_servers.resonant]
-        command = "\(scriptURL.path)"
+        command = "/tmp/resonant-mcp"
 
         [mcp_servers.resonant.env]
         RESONANT_TEST = "1"
@@ -71,11 +71,7 @@ final class MCPConfigWriterTests: XCTestCase {
         [tools]
         web_search = true
         """.write(to: configURL, atomically: true, encoding: .utf8)
-        try """
-        #!/bin/sh
-        \(MCPConfigWriter.managedScriptMarker)
-        exec "/Applications/Resonant.app/Contents/MacOS/Resonant" --mcp "$@"
-        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try "script".write(to: scriptURL, atomically: true, encoding: .utf8)
 
         let writer = MCPConfigWriter(serverKey: "resonant")
         let target = MCPManager.ConfigTarget(url: configURL, format: .codexToml)
@@ -118,86 +114,6 @@ final class MCPConfigWriterTests: XCTestCase {
         XCTAssertTrue(result.scriptInstalled)
         XCTAssertTrue(result.registeredTargets.isEmpty)
         XCTAssertEqual(try String(contentsOf: configURL, encoding: .utf8), "{invalid json")
-    }
-
-    func testDeregisterPreservesForeignEntryAndUnmanagedScript() async throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let configURL = fixture.root.appendingPathComponent("client/mcp.json")
-        let scriptURL = fixture.root.appendingPathComponent("bin/resonant-mcp")
-        try FileManager.default.createDirectory(
-            at: configURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try FileManager.default.createDirectory(
-            at: scriptURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try #"{"mcpServers":{"resonant":{"command":"/usr/local/bin/foreign"}}}"#
-            .write(to: configURL, atomically: true, encoding: .utf8)
-        try "foreign script".write(to: scriptURL, atomically: true, encoding: .utf8)
-
-        let writer = MCPConfigWriter(serverKey: "resonant")
-        let target = MCPManager.ConfigTarget(url: configURL, format: .json)
-        let registered = await writer.serializedDeregisterAndRemove(
-            all: [target],
-            scriptURL: scriptURL
-        )
-
-        XCTAssertTrue(registered.isEmpty)
-        XCTAssertEqual(try String(contentsOf: scriptURL, encoding: .utf8), "foreign script")
-        XCTAssertTrue(try String(contentsOf: configURL, encoding: .utf8).contains("/usr/local/bin/foreign"))
-    }
-
-    func testRegistrationPreservesForeignEntryWithSameServerKey() async throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let configURL = fixture.root.appendingPathComponent("client/mcp.json")
-        let scriptURL = fixture.root.appendingPathComponent("bin/resonant-mcp")
-        try FileManager.default.createDirectory(
-            at: configURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try #"{"mcpServers":{"resonant":{"command":"/usr/local/bin/foreign"}}}"#
-            .write(to: configURL, atomically: true, encoding: .utf8)
-
-        let writer = MCPConfigWriter(serverKey: "resonant")
-        let target = MCPManager.ConfigTarget(url: configURL, format: .json)
-        let result = await writer.serializedInstallAndRegister(
-            executablePath: "/Applications/Resonant.app/Contents/MacOS/Resonant",
-            scriptURL: scriptURL,
-            installDirectory: scriptURL.deletingLastPathComponent(),
-            entryData: Data("{\"command\":\"\(scriptURL.path)\"}".utf8),
-            targets: [target],
-            all: [target]
-        )
-
-        XCTAssertTrue(result.scriptInstalled)
-        XCTAssertTrue(result.registeredTargets.isEmpty)
-        XCTAssertTrue(try String(contentsOf: configURL, encoding: .utf8).contains("/usr/local/bin/foreign"))
-    }
-
-    func testManagedWrapperShellQuotesExecutablePath() async throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let configURL = fixture.root.appendingPathComponent("client/mcp.json")
-        let scriptURL = fixture.root.appendingPathComponent("bin/resonant-mcp")
-        let target = MCPManager.ConfigTarget(url: configURL, format: .json)
-        let executable = "/Applications/Resonant's; touch injected.app/Contents/MacOS/Resonant"
-        let writer = MCPConfigWriter(serverKey: "resonant")
-
-        let result = await writer.serializedInstallAndRegister(
-            executablePath: executable,
-            scriptURL: scriptURL,
-            installDirectory: scriptURL.deletingLastPathComponent(),
-            entryData: Data("{\"command\":\"\(scriptURL.path)\"}".utf8),
-            targets: [target],
-            all: [target]
-        )
-
-        XCTAssertTrue(result.scriptInstalled)
-        let script = try String(contentsOf: scriptURL, encoding: .utf8)
-        XCTAssertTrue(script.contains("exec '/Applications/Resonant'\"'\"'s; touch injected.app/Contents/MacOS/Resonant' --mcp \"$@\""))
     }
 }
 

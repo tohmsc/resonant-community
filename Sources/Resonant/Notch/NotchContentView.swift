@@ -90,12 +90,12 @@ struct NotchContentView: View {
         .animation(NotchMotion.animation, value: coordinator.showsHome)
         .animation(NotchMotion.animation, value: overlayMode)
         .onChange(of: targetSize.width) { _, newWidth in
-            withAnimation(newWidth > clipWidth ? NotchMotion.openWidthAnimation : NotchMotion.closeAnimation) {
+            withAnimation(newWidth > clipWidth ? NotchMotion.openWidthAnimation : closeAnimation) {
                 clipWidth = newWidth
             }
         }
         .onChange(of: targetSize.height) { _, newHeight in
-            withAnimation(newHeight > clipHeight ? NotchMotion.openHeightAnimation : NotchMotion.closeAnimation) {
+            withAnimation(newHeight > clipHeight ? NotchMotion.openHeightAnimation : closeAnimation) {
                 clipHeight = newHeight
             }
         }
@@ -104,6 +104,16 @@ struct NotchContentView: View {
             clipWidth = size.width
             clipHeight = size.height
         }
+    }
+
+    /// A session notch that just ended poofs away (NotchDismissPoof) rather
+    /// than shrinking, so the real shape ducks out fast underneath the ghost.
+    private var closeAnimation: Animation {
+        if let poofedAt = coordinator.lastDismissPoofAt,
+           ContinuousClock.now - poofedAt < .milliseconds(100) {
+            return NotchMotion.poofCollapseAnimation
+        }
+        return NotchMotion.closeAnimation
     }
 
     @ViewBuilder
@@ -207,6 +217,11 @@ struct NotchContentView: View {
                 isHotMic: coordinator.isHotMicActive,
                 hotMicLiveText: coordinator.hotMicLiveText,
                 recordingLiveText: coordinator.recordingLiveText,
+                recordingHint: coordinator.recordingHint,
+                recordingHold: recordingHoldLabel,
+                recordingHotkey: hotkeyName,
+                recordingMicInfo: coordinator.recordingMicInfo,
+                isAudioSilent: coordinator.isAudioInputSilent,
                 closedNotchSize: currentClosedNotchSize()
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -246,14 +261,15 @@ struct NotchContentView: View {
                 .transition(.notchContentSwap)
         } else {
             let isCommandProcessing = coordinator.voiceMode == "command" && coordinator.isCommandThinking
-            let orbMode = coordinator.voiceMode == "command" && !isCommandProcessing ? "listening" : coordinator.voiceMode
+            let orbMode = coordinator.voiceMode
             HStack(spacing: 18) {
                 ZStack(alignment: .bottomTrailing) {
                     OriginalOrbView(
                         mode: orbMode,
                         reactiveLevel: CGFloat(coordinator.audioLevel),
                         expression: nil,
-                        customHue: appState.settingsManager.dictationOrbHue
+                        customHue: appState.settingsManager.dictationOrbHue,
+                        isDimmed: coordinator.isAudioInputSilent && !isCommandProcessing && coordinator.voiceMode != "processing"
                     )
                     .frame(width: 58, height: 58)
 
@@ -285,7 +301,9 @@ struct NotchContentView: View {
                     isProcessing: coordinator.voiceMode == "processing" || coordinator.isCommandThinking,
                     progress: coordinator.processingProgress,
                     mode: orbMode,
-                    isLocked: coordinator.isRecordingLocked
+                    isLocked: coordinator.isRecordingLocked,
+                    micInfo: coordinator.isCommandThinking ? nil : coordinator.recordingMicInfo,
+                    isAudioSilent: coordinator.isAudioInputSilent
                 )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -295,19 +313,50 @@ struct NotchContentView: View {
         }
     }
 
+    private var hotkeyName: String {
+        let trigger = appState.settingsManager.hotkeyTrigger
+        return trigger == .fn ? "fn" : trigger.shortName
+    }
+
+    private var recordingHoldLabel: String? {
+        switch coordinator.state {
+        case .recording(let mode, _, _):
+            return NotchCoordinator.recordingHoldLabel(
+                mode: mode,
+                locked: coordinator.isRecordingLocked,
+                hotkey: hotkeyName,
+                hotkeyMode: appState.settingsManager.hotkeyMode
+            )
+        case .command(.listening):
+            return NotchCoordinator.recordingHoldLabel(
+                mode: .command,
+                locked: false,
+                hotkey: hotkeyName,
+                hotkeyMode: appState.settingsManager.hotkeyMode
+            )
+        case .command(.awaitingFollowUp):
+            return "Command · listening"
+        default:
+            return nil
+        }
+    }
+
     private var statusText: String {
         switch coordinator.state {
         case .recording(let mode, _, _):
-            if mode != .memo,
-               let liveText = coordinator.recordingLiveText?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let liveText = coordinator.recordingLiveText?.trimmingCharacters(in: .whitespacesAndNewlines),
                !liveText.isEmpty {
                 return liveText
             }
-            if coordinator.isRecordingLocked {
-                return mode == .memo ? "Memo locked. Keep talking..." : "Locked. Keep talking..."
-            }
             if let recordingHint = coordinator.recordingHint {
                 return recordingHint
+            }
+            // How it's held and which mic, e.g. "Holding fn · AirPods Pro".
+            if let hold = recordingHoldLabel {
+                return [hold, coordinator.recordingMicInfo?.name].compactMap { $0 }.joined(separator: " · ")
+            }
+            if coordinator.isRecordingLocked {
+                return mode == .memo ? "Memo locked. Keep talking..." : "Locked. Keep talking..."
             }
             return mode == .memo ? "Recording memo..." : "Listening..."
         case .processing(_, let stage):

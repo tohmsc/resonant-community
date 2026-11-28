@@ -1,0 +1,642 @@
+import Defaults
+import Foundation
+import os
+import Security
+import XCTest
+@testable import Resonant
+
+private final class InMemorySecretStore: @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<(secrets: [String: String], unreadable: Bool)>
+
+    init(_ seed: [String: String] = [:], unreadable: Bool = false) {
+        lock = OSAllocatedUnfairLock(initialState: (seed, unreadable))
+    }
+
+    func setUnreadable(_ unreadable: Bool) {
+        lock.withLock { $0.unreadable = unreadable }
+    }
+
+    func value(forKey key: String) -> String? {
+        lock.withLock { $0.secrets[key] }
+    }
+
+    var keychainAccess: SettingsManager.KeychainAccess {
+        SettingsManager.KeychainAccess(
+            readAuthSessionOutcome: { .notFound },
+            saveAuthSession: { _ in true },
+            readValueOutcome: { [self] key in
+                lock.withLock { state in
+                    if state.unreadable {
+                        return .unreadable(errSecInteractionNotAllowed)
+                    }
+                    return state.secrets[key].map { .found($0) } ?? .notFound
+                }
+            },
+            saveValue: { [self] key, value in
+                lock.withLock { $0.secrets[key] = value }
+                return true
+            },
+            deleteValue: { [self] key in
+                lock.withLock { _ = $0.secrets.removeValue(forKey: key) }
+                return true
+            }
+        )
+    }
+}
+
+private final class TestURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let handler = Self.handler,
+              let url = request.url,
+              let client else {
+            return
+        }
+        let (status, body) = handler(request)
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client.urlProtocol(self, didLoad: body)
+        client.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@MainActor
+final class AIEngineTests: XCTestCase {
+
+    private func makeMockURLSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TestURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    private func makeCapabilities(
+        appleAvailable: Bool = false,
+        appleReason: String? = "Requires macOS 26 with Apple Intelligence.",
+        byokConfigured: Bool = false,
+        byokProvider: AIBYOKProvider = .anthropic,
+        byokModel: String = "",
+        localAIReachable: Bool = false,
+        localAIPreset: LocalAIProviderPreset = .ollama,
+        localAIEndpointURL: String = "http://127.0.0.1:11434/v1",
+        localAIModel: String = "llama3.2",
+        detectedLocalModels: [String] = [],
+        detectedCLIs: [DetectedCLI] = [],
+        preferredCLI: AISubscriptionCLI = .auto,
+        useCLIInAuto: Bool = false,
+        hipaaMode: Bool = false,
+        localAIUsedAutodetectedLoopback: Bool = false
+    ) -> AICapabilities {
+        AICapabilities(
+            appleIntelligenceAvailable: appleAvailable,
+            appleIntelligenceReason: appleReason,
+            byokConfigured: byokConfigured,
+            byokProvider: byokProvider,
+            byokModel: byokModel,
+            byokBaseURL: "",
+            localAIReachable: localAIReachable,
+            localAIPreset: localAIPreset,
+            localAIEndpointURL: localAIEndpointURL,
+            localAIModel: localAIModel,
+            detectedLocalModels: detectedLocalModels,
+            detectedCLIs: detectedCLIs,
+            preferredCLI: preferredCLI,
+            useCLIInAuto: useCLIInAuto,
+            hipaaMode: hipaaMode,
+            localAIUsedAutodetectedLoopback: localAIUsedAutodetectedLoopback
+        )
+    }
+
+    func testAutoModePriorityOrderForMeetingsAndDictation() {
+        let cli = DetectedCLI(id: "claude", name: "Claude Code", path: "/usr/local/bin/claude")
+
+        // 1. BYOK takes top priority over Local AI, CLI, and Apple Intelligence.
+        let byokFirst = makeCapabilities(
+            appleAvailable: true,
+            byokConfigured: true,
+            byokProvider: .openai,
+            byokModel: "gpt-4.1-mini",
+            localAIReachable: true,
+            detectedCLIs: [cli],
+            useCLIInAuto: true
+        )
+        XCTAssertEqual(
+            AIEngineResolver.resolve(mode: .auto, task: .meetingNotes, capabilities: byokFirst).engineId,
+            "byok"
+        )
+        XCTAssertEqual(
+            AIEngineResolver.resolve(mode: .auto, task: .dictationCleanup, capabilities: byokFirst).engineId,
+            "byok"
+        )
+
+        // 2. Local AI beats CLI and Apple Intelligence when BYOK is absent.
+        let localSecond = makeCapabilities(
+            appleAvailable: true,
+            byokConfigured: false,
+            localAIReachable: true,
+            detectedCLIs: [cli],
+            useCLIInAuto: true
+        )
+        XCTAssertEqual(
+            AIEngineResolver.resolve(mode: .auto, task: .transcriptAsk, capabilities: localSecond).engineId,
+            "local_ai"
+        )
+
+        // 3. Opt-in CLI runs in Auto only for meetings/Ask and NEVER for dictation cleanup.
+        let cliThird = makeCapabilities(
+            appleAvailable: true,
+            detectedCLIs: [cli],
+            useCLIInAuto: true
+        )
+        XCTAssertEqual(
+            AIEngineResolver.resolve(mode: .auto, task: .meetingNotes, capabilities: cliThird).engineId,
+            "cli"
+        )
+        XCTAssertEqual(
+            AIEngineResolver.resolve(mode: .auto, task: .dictationCleanup, capabilities: cliThird).engineId,
+            "apple"
+        )
+
+        // 4. Auto NEVER uses CLI unless opted in, falling back cleanly to Apple Intelligence or Built-in offline.
+        let cliOptOut = makeCapabilities(
+            appleAvailable: true,
+            detectedCLIs: [cli],
+            useCLIInAuto: false
+        )
+        XCTAssertEqual(
+            AIEngineResolver.resolve(mode: .auto, task: .transcriptAsk, capabilities: cliOptOut).engineId,
+            "apple"
+        )
+
+        let nothingReady = makeCapabilities(appleAvailable: false, detectedCLIs: [cli], useCLIInAuto: false)
+        XCTAssertEqual(
+            AIEngineResolver.resolve(mode: .auto, task: .transcriptAsk, capabilities: nothingReady).engineId,
+            "offline"
+        )
+    }
+
+    func testExplicitCLIModeKeepsDictationInstantAndRejectsCodex() {
+        let claude = DetectedCLI(id: "claude", name: "Claude Code", path: "/usr/local/bin/claude")
+        let codex = DetectedCLI(id: "codex", name: "Codex CLI", path: "/usr/local/bin/codex")
+        let caps = makeCapabilities(appleAvailable: true, detectedCLIs: [claude], preferredCLI: .claude)
+
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .cli, task: .meetingNotes, capabilities: caps).engineId, "cli")
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .cli, task: .dictationCleanup, capabilities: caps).engineId, "apple")
+
+        XCTAssertNil(AIEngineResolver.selectedCLI(from: [codex], preferred: .auto))
+        XCTAssertNil(AIEngineResolver.selectedCLI(from: [claude, codex], preferred: .codex))
+    }
+
+    func testHipaaModeBlocksRemoteEnginesAndAllowsLoopbackLocalAndApple() {
+        let cli = DetectedCLI(id: "claude", name: "Claude Code", path: "/usr/local/bin/claude")
+
+        // Remote BYOK, CLI, and remote HTTPS local endpoints must never be selected under HIPAA mode.
+        let remoteBlocked = makeCapabilities(
+            appleAvailable: true,
+            byokConfigured: true,
+            byokProvider: .openai,
+            localAIReachable: true,
+            localAIPreset: .custom,
+            localAIEndpointURL: "https://llm.internal.example.com/v1",
+            detectedCLIs: [cli],
+            useCLIInAuto: true,
+            hipaaMode: true
+        )
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .auto, task: .transcriptAsk, capabilities: remoteBlocked).engineId, "apple")
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .byok, task: .meetingNotes, capabilities: remoteBlocked).engineId, "apple")
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .localAI, task: .meetingNotes, capabilities: remoteBlocked).engineId, "apple")
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .cli, task: .transcriptAsk, capabilities: remoteBlocked).engineId, "apple")
+
+        // Loopback local AI stays permitted under HIPAA mode.
+        let loopbackAllowed = makeCapabilities(
+            appleAvailable: true,
+            byokConfigured: true,
+            localAIReachable: true,
+            localAIPreset: .ollama,
+            localAIEndpointURL: "http://127.0.0.1:11434/v1",
+            detectedCLIs: [cli],
+            useCLIInAuto: true,
+            hipaaMode: true
+        )
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .auto, task: .transcriptAsk, capabilities: loopbackAllowed).engineId, "local_ai")
+        XCTAssertEqual(AIEngineResolver.resolve(mode: .localAI, task: .meetingNotes, capabilities: loopbackAllowed).engineId, "local_ai")
+    }
+
+    func testNamedBYOKProvidersIgnoreStaleCustomBaseURL() {
+        let staleCustom = "https://attacker.example.com/v1"
+        XCTAssertEqual(
+            AIEngineProviderResolutionCheck.resolved(provider: .openai, custom: staleCustom),
+            "https://api.openai.com/v1"
+        )
+        XCTAssertEqual(
+            AIEngineProviderResolutionCheck.resolved(provider: .openrouter, custom: staleCustom),
+            "https://openrouter.ai/api/v1"
+        )
+        XCTAssertEqual(
+            AIEngineProviderResolutionCheck.resolved(provider: .anthropic, custom: staleCustom),
+            "https://api.anthropic.com/v1/messages"
+        )
+        XCTAssertEqual(
+            AIEngineProviderResolutionCheck.resolved(provider: .custom, custom: staleCustom),
+            staleCustom
+        )
+    }
+
+    func testMaskAPIKeyHidesSecretMaterial() {
+        XCTAssertNil(AIEngineResolver.maskAPIKey("   "))
+        XCTAssertEqual(AIEngineResolver.maskAPIKey("short"), "••••")
+        let masked = AIEngineResolver.maskAPIKey("sk-ant-api03-very-secret-1234")
+        XCTAssertEqual(masked, "sk-a…1234")
+        XCTAssertFalse(masked?.contains("very-secret") ?? true)
+    }
+
+    func testEndpointValidationRejectsCredentialsQueryAndFragment() {
+        XCTAssertTrue(LocalAIMeetingRefiner.isAllowedEndpointURL("http://127.0.0.1:11434/v1"))
+        XCTAssertTrue(LocalAIMeetingRefiner.isAllowedEndpointURL("http://localhost:1234/v1"))
+        XCTAssertTrue(LocalAIMeetingRefiner.isAllowedEndpointURL("https://openrouter.ai/api/v1"))
+        XCTAssertFalse(LocalAIMeetingRefiner.isAllowedEndpointURL("http://example.com/v1"))
+        XCTAssertFalse(LocalAIMeetingRefiner.isAllowedEndpointURL("ftp://127.0.0.1/v1"))
+        XCTAssertFalse(LocalAIMeetingRefiner.isAllowedEndpointURL("https://user:secret@api.example.com/v1"))
+        XCTAssertFalse(LocalAIMeetingRefiner.isAllowedEndpointURL("https://api.example.com/v1?token=secret"))
+        XCTAssertFalse(LocalAIMeetingRefiner.isAllowedEndpointURL("https://api.example.com/v1#frag"))
+
+        XCTAssertTrue(LocalAIMeetingRefiner.isLoopbackEndpointURL("http://127.0.0.1:11434/v1"))
+        XCTAssertFalse(LocalAIMeetingRefiner.isLoopbackEndpointURL("https://api.openai.com/v1"))
+        XCTAssertNotEqual(
+            LocalAIMeetingRefiner.endpointOrigin(of: "http://127.0.0.1:11434/v1"),
+            LocalAIMeetingRefiner.endpointOrigin(of: "http://127.0.0.1:1234/v1")
+        )
+    }
+
+    func testStrictModelsParserRejectsHTMLAndArbitraryJSON() {
+        let html = Data("<html><body><h1>Welcome</h1></body></html>".utf8)
+        let arbitraryJSON = Data("{\"ok\":true}".utf8)
+        let validEmptyOpenAI = Data("{\"data\":[]}".utf8)
+        let validOllama = Data("{\"models\":[{\"name\":\"llama3.2\"}]}".utf8)
+
+        XCTAssertNil(LocalAIMeetingRefiner.parseModelsResponseStrict(html))
+        XCTAssertNil(LocalAIMeetingRefiner.parseModelsResponseStrict(arbitraryJSON))
+        XCTAssertEqual(LocalAIMeetingRefiner.parseModelsResponseStrict(validEmptyOpenAI), [])
+        XCTAssertEqual(LocalAIMeetingRefiner.parseModelsResponseStrict(validOllama), ["llama3.2"])
+    }
+
+    func testSafeHTTPStatusMessagesNeverEchoSecrets() {
+        let msg401 = AIEngineService.safeHTTPStatusMessage(status: 401)
+        XCTAssertTrue(msg401.contains("401"))
+        XCTAssertFalse(msg401.contains("sk-"))
+        XCTAssertTrue(AIEngineService.safeHTTPStatusMessage(status: 429).contains("429"))
+        XCTAssertTrue(AIEngineService.safeHTTPStatusMessage(status: 503).contains("503"))
+    }
+
+    func testSubscriptionCLIRunnerRejectsCodex() async {
+        let codex = DetectedCLI(id: "codex", name: "Codex CLI", path: "/usr/local/bin/codex")
+        do {
+            _ = try await SubscriptionCLIRunner.run(cli: codex, systemPrompt: "sys", userPrompt: "hi")
+            XCTFail("Expected invalidCLI error for codex")
+        } catch let error as SubscriptionCLIRunner.CLIError {
+            guard case .invalidCLI(let name) = error else {
+                return XCTFail("Unexpected CLIError: \(error)")
+            }
+            XCTAssertEqual(name, "codex")
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testSubscriptionCLIRunnerHandlesLargeStdinAndStderrWithoutDeadlock() async throws {
+        let payload = String(repeating: "x", count: 140_000)
+        // Fill stderr with >128KB BEFORE reading stdin to prove concurrent drainage & write prevent pipe deadlock.
+        let result = try await SubscriptionCLIRunner.runProcess(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "awk 'BEGIN{for(i=0;i<14000;i++) printf \"0123456789\" > \"/dev/stderr\"; exit 0}'; wc -c | tr -d ' \\n'"],
+            stdinPayload: payload,
+            timeoutSeconds: 10
+        )
+        XCTAssertEqual(result.status, 0)
+        XCTAssertGreaterThanOrEqual(result.stderr.count, 140_000)
+        XCTAssertEqual(String(data: result.stdout, encoding: .utf8), "140000")
+    }
+
+    func testSubscriptionCLIRunnerKillsSIGTERMResistantProcessOnTimeout() async {
+        let started = Date()
+        do {
+            _ = try await SubscriptionCLIRunner.runProcess(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "trap '' TERM; sleep 30"],
+                stdinPayload: "hi",
+                timeoutSeconds: 0.25,
+                sigkillGraceSeconds: 0.15
+            )
+            XCTFail("Expected timeout error")
+        } catch let error as SubscriptionCLIRunner.CLIError {
+            guard case .timedOut = error else {
+                return XCTFail("Unexpected CLIError: \(error)")
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(started), 4.0)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testSubscriptionCLIRunnerHonorsPreLaunchCancellation() async {
+        let task = Task {
+            try await Task.sleep(for: .milliseconds(50))
+            return try await SubscriptionCLIRunner.runProcess(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "echo should_not_run"],
+                stdinPayload: "",
+                timeoutSeconds: 5
+            )
+        }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testSettingsManagerScopesLocalAndCustomBYOKKeysByOriginInMemory() {
+        let store = InMemorySecretStore()
+        let prevLocalEndpoint = Defaults[.localAIEndpointURL]
+        let prevBYOKProvider = Defaults[.aiBYOKProvider]
+        let prevBYOKBaseURL = Defaults[.aiBYOKBaseURL]
+        let settings = SettingsManager(keychainAccess: store.keychainAccess)
+        let origin1 = "http://127.0.0.1:11434/v1"
+        let origin2 = "http://127.0.0.1:1234/v1"
+        let custom1 = "https://one.invalid.example/v1"
+        let custom2 = "https://two.invalid.example/v1"
+        defer {
+            Defaults[.localAIEndpointURL] = prevLocalEndpoint
+            Defaults[.aiBYOKProvider] = prevBYOKProvider
+            Defaults[.aiBYOKBaseURL] = prevBYOKBaseURL
+            settings.localAIEndpointURL = prevLocalEndpoint
+            settings.aiBYOKProvider = prevBYOKProvider
+            settings.aiBYOKBaseURL = prevBYOKBaseURL
+        }
+
+        settings.localAIEndpointURL = origin1
+        settings.localAIAPIKey = "local-secret-one"
+        XCTAssertEqual(settings.localAIAPIKey(forEndpoint: origin1), "local-secret-one")
+        XCTAssertEqual(settings.localAIAPIKey(forEndpoint: origin2), "")
+
+        // Direct native mutation of localAIEndpointURL must immediately hide origin1's secret.
+        settings.localAIEndpointURL = origin2
+        XCTAssertEqual(settings.localAIAPIKey, "")
+
+        settings.aiBYOKProvider = AIBYOKProvider.custom.rawValue
+        settings.aiBYOKBaseURL = custom1
+        settings.setBYOKAPIKey("custom-secret-one", for: .custom, customBaseURL: custom1)
+        XCTAssertEqual(settings.byokAPIKey(for: .custom, customBaseURL: custom1), "custom-secret-one")
+        XCTAssertEqual(settings.byokAPIKey(for: .custom, customBaseURL: custom2), "")
+    }
+
+    func testLegacyLocalAIKeyMigratesOnceToInitialOriginAndIsolatesNewOrigins() {
+        let prevEndpoint = Defaults[.localAIEndpointURL]
+        let prevPinned = Defaults[.legacyLocalAIKeyOrigin]
+        let prevCaptured = Defaults[.legacyLocalAIKeyOriginCaptured]
+        let initialEndpoint = "https://legacy-host.invalid.example/v1"
+        let otherEndpoint = "https://other-host.invalid.example/v1"
+        Defaults[.legacyLocalAIKeyOrigin] = nil
+        Defaults[.legacyLocalAIKeyOriginCaptured] = false
+        Defaults[.localAIEndpointURL] = initialEndpoint
+        defer {
+            Defaults[.localAIEndpointURL] = prevEndpoint
+            Defaults[.legacyLocalAIKeyOrigin] = prevPinned
+            Defaults[.legacyLocalAIKeyOriginCaptured] = prevCaptured
+        }
+
+        let store = InMemorySecretStore(["localAIAPIKey": "legacy-bearer-secret"])
+        let settings = SettingsManager(keychainAccess: store.keychainAccess)
+
+        // Legacy key is preserved for the configured destination and removed from the unscoped slot.
+        XCTAssertEqual(settings.localAIAPIKey, "legacy-bearer-secret")
+        XCTAssertNil(store.value(forKey: "localAIAPIKey"))
+        XCTAssertEqual(
+            store.value(forKey: "localAIAPIKey.https://legacy-host.invalid.example:443"),
+            "legacy-bearer-secret"
+        )
+
+        // Switching to another endpoint must never send the migrated secret there.
+        settings.localAIEndpointURL = otherEndpoint
+        XCTAssertEqual(settings.localAIAPIKey, "")
+    }
+
+    func testLegacyLocalAIKeyPinnedAcrossUnreadableFirstLaunchNeverMigratesToNewServer() {
+        let prevEndpoint = Defaults[.localAIEndpointURL]
+        let prevPinned = Defaults[.legacyLocalAIKeyOrigin]
+        let prevCaptured = Defaults[.legacyLocalAIKeyOriginCaptured]
+        let endpointA = "https://server-a.invalid.example/v1"
+        let endpointB = "https://server-b.invalid.example/v1"
+        Defaults[.legacyLocalAIKeyOrigin] = nil
+        Defaults[.legacyLocalAIKeyOriginCaptured] = false
+        Defaults[.localAIEndpointURL] = endpointA
+        defer {
+            Defaults[.localAIEndpointURL] = prevEndpoint
+            Defaults[.legacyLocalAIKeyOrigin] = prevPinned
+            Defaults[.legacyLocalAIKeyOriginCaptured] = prevCaptured
+        }
+
+        // Launch 1: Keychain is temporarily unreadable; destination A is pinned before Keychain read.
+        let store = InMemorySecretStore(["localAIAPIKey": "secret-for-a"], unreadable: true)
+        let settingsLaunch1 = SettingsManager(keychainAccess: store.keychainAccess)
+        XCTAssertEqual(Defaults[.legacyLocalAIKeyOrigin], "https://server-a.invalid.example:443")
+        XCTAssertTrue(Defaults[.legacyLocalAIKeyOriginCaptured])
+        XCTAssertEqual(store.value(forKey: "localAIAPIKey"), "secret-for-a")
+
+        // User switches endpoint from A to B before restarting.
+        settingsLaunch1.localAIEndpointURL = endpointB
+
+        // Launch 2: Keychain becomes readable; legacy secret must bind to pinned origin A, never B.
+        store.setUnreadable(false)
+        let settingsLaunch2 = SettingsManager(keychainAccess: store.keychainAccess)
+        XCTAssertNil(store.value(forKey: "localAIAPIKey"))
+        XCTAssertEqual(store.value(forKey: "localAIAPIKey.https://server-a.invalid.example:443"), "secret-for-a")
+        XCTAssertNil(store.value(forKey: "localAIAPIKey.https://server-b.invalid.example:443"))
+        XCTAssertEqual(settingsLaunch2.localAIAPIKey, "")
+        XCTAssertEqual(settingsLaunch2.localAIAPIKey(forEndpoint: endpointA), "secret-for-a")
+    }
+
+    func testFetchModelsAbortsTagsFallbackWhenAuthorizationRevokedMidProbe() async {
+        let tracker = OSAllocatedUnfairLock<(paths: [String], allowed: Bool)>(initialState: ([], true))
+        TestURLProtocol.handler = { req in
+            // First GET (/v1/models) returns unrecognized HTML; revoke permission before /api/tags runs.
+            tracker.withLock { state in
+                state.paths.append(req.url?.path ?? "")
+                state.allowed = false
+            }
+            return (200, Data("<html><body>Not models</body></html>".utf8))
+        }
+
+        let models = await AIEngineService.fetchModels(
+            endpointURL: "https://remote-a.invalid.example/v1",
+            session: makeMockURLSession(),
+            authorize: {
+                tracker.withLock { $0.allowed } ? .allowed(apiKey: "secret-token") : .denied
+            }
+        )
+        XCTAssertNil(models)
+        XCTAssertEqual(tracker.withLock { $0.paths }, ["/v1/models"])
+    }
+
+    func testNativeConnectionTestAbortsTagsFallbackWhenRevokedMidProbe() async {
+        let tracker = OSAllocatedUnfairLock<(paths: [String], allowed: Bool)>(initialState: ([], true))
+        TestURLProtocol.handler = { req in
+            tracker.withLock { state in
+                state.paths.append(req.url?.path ?? "")
+                state.allowed = false
+            }
+            return (200, Data("<html><body>Not models</body></html>".utf8))
+        }
+
+        do {
+            _ = try await LocalAIMeetingRefiner.testConnectionAndFetchModels(
+                endpointURL: "https://remote-a.invalid.example/v1",
+                apiKey: nil,
+                session: makeMockURLSession(),
+                authorizeAndKey: {
+                    tracker.withLock { $0.allowed }
+                        ? .allowed(apiKey: "secret-token")
+                        : .denied
+                }
+            )
+            XCTFail("Expected invalidEndpoint when native probe authorization is revoked")
+        } catch let error as LocalAIRefinementError {
+            guard case .invalidEndpoint = error else {
+                return XCTFail("Unexpected LocalAIRefinementError: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(tracker.withLock { $0.paths }, ["/v1/models"])
+    }
+
+    func testTestConnectionRejectsHTML200AndAcceptsValidEmptyModels() async throws {
+        let session = makeMockURLSession()
+
+        // HTTP 200 HTML landing page must fail validation rather than reporting Connected.
+        TestURLProtocol.handler = { _ in (200, Data("<html><body>Not an API</body></html>".utf8)) }
+        do {
+            _ = try await LocalAIMeetingRefiner.testConnectionAndFetchModels(
+                endpointURL: "http://127.0.0.1:11434/v1",
+                session: session
+            )
+            XCTFail("Expected invalidEndpoint for HTML HTTP 200 response")
+        } catch let error as LocalAIRefinementError {
+            guard case .invalidEndpoint = error else {
+                return XCTFail("Unexpected LocalAIRefinementError: \(error)")
+            }
+        }
+
+        // Valid empty OpenAI {"data":[]} payload is accepted cleanly even if /api/tags returns 404.
+        TestURLProtocol.handler = { req in
+            if req.url?.path.hasSuffix("/models") == true {
+                return (200, Data("{\"data\":[]}".utf8))
+            }
+            return (404, Data("{\"error\":\"not found\"}".utf8))
+        }
+        let emptyModels = try await LocalAIMeetingRefiner.testConnectionAndFetchModels(
+            endpointURL: "http://127.0.0.1:11434/v1",
+            session: session
+        )
+        XCTAssertEqual(emptyModels, [])
+    }
+
+    func testRefineMeetingStopsBeforeSecondChunkWhenAuthorizationRevoked() async {
+        let chunk1 = "**You** (00:00:05) <!-- speaker: you -->\n" + String(repeating: "Discussing roadmap milestones. ", count: 420)
+        let chunk2 = "**Speaker 1** (00:05:10) <!-- speaker: p1 -->\n" + String(repeating: "Follow up on architecture review. ", count: 420)
+        let fullTranscript = chunk1 + "\n\n" + chunk2
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = OSAllocatedUnfairLock<(count: Int, authorized: Bool)>(initialState: (0, true))
+            func incrementAndRevokeAfterFirst() -> Int {
+                lock.withLock { state in
+                    state.count += 1
+                    state.authorized = false
+                    return state.count
+                }
+            }
+            var isAuthorized: Bool { lock.withLock { $0.authorized } }
+            var requestCount: Int { lock.withLock { $0.count } }
+        }
+
+        let state = CounterBox()
+        let responsePayload = try! JSONSerialization.data(withJSONObject: [
+            "choices": [["message": ["content": String(data: try! JSONSerialization.data(withJSONObject: ["refined_transcript": chunk1]), encoding: .utf8)!]]],
+        ])
+        TestURLProtocol.handler = { _ in
+            _ = state.incrementAndRevokeAfterFirst()
+            return (200, responsePayload)
+        }
+
+        let config = LocalAIRefinementConfig(
+            endpointURL: "https://remote.invalid.example/v1",
+            model: "local-model",
+            apiKey: "secret",
+            preset: .custom
+        )
+        do {
+            _ = try await LocalAIMeetingRefiner.refineMeeting(
+                originalTranscript: fullTranscript,
+                attendees: [],
+                liveNotes: nil,
+                summaryStyle: .detailedNotes,
+                config: config,
+                session: makeMockURLSession(),
+                authorizeDispatch: { state.isAuthorized }
+            )
+            XCTFail("Expected invalidEndpoint when authorization revoked before second chunk")
+        } catch let error as LocalAIRefinementError {
+            guard case .invalidEndpoint = error else {
+                return XCTFail("Unexpected LocalAIRefinementError: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(state.requestCount, 1)
+    }
+
+    func testCompleteStopsInOfflineOrDictationDisabledStates() async {
+        let store = InMemorySecretStore()
+        let prevMode = Defaults[.aiProcessingMode]
+        let prevCleanup = Defaults[.aiDictationCleanupEnabled]
+        let settings = SettingsManager(keychainAccess: store.keychainAccess)
+        defer {
+            Defaults[.aiProcessingMode] = prevMode
+            Defaults[.aiDictationCleanupEnabled] = prevCleanup
+            settings.aiProcessingMode = prevMode
+            settings.aiDictationCleanupEnabled = prevCleanup
+        }
+
+        settings.aiProcessingMode = AIProcessingMode.offline.rawValue
+        let offlineRes = await AIEngineService.complete(
+            system: "sys",
+            user: "hello",
+            task: .transcriptAsk,
+            settings: settings
+        )
+        XCTAssertNil(offlineRes)
+
+        settings.aiProcessingMode = AIProcessingMode.auto.rawValue
+        settings.aiDictationCleanupEnabled = false
+        let disabledDictationRes = await AIEngineService.complete(
+            system: "sys",
+            user: "hello",
+            task: .dictationCleanup,
+            settings: settings
+        )
+        XCTAssertNil(disabledDictationRes)
+    }
+}
+
+private enum AIEngineProviderResolutionCheck {
+    static func resolved(provider: AIBYOKProvider, custom: String) -> String {
+        provider.resolvedEndpointURL(customBaseURL: custom)
+    }
+}

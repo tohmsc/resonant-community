@@ -48,7 +48,7 @@ final class VocabularyBoostAttemptRoutingTests: XCTestCase {
                 eligibleTermCount: 1,
                 helperModelDownloaded: true
             ),
-            .skipped(.lowLatencyMode)
+            .skipped(.diskBackedLongForm)
         )
         XCTAssertEqual(
             VocabularyBoostAttemptRouter.diskBackedOutcome(

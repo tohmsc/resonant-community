@@ -1,12 +1,55 @@
 import Foundation
 import Network
 
+/// The socket listener behind a `LoopbackRedirectServer`. The server owns
+/// its state on the main actor; tests supply a fake to drive state changes
+/// without a real socket.
+@MainActor
+protocol LoopbackListener: AnyObject, Sendable {
+    /// The bound port, once the listener is ready.
+    var port: UInt16? { get }
+    /// Starts listening. The handlers may be called on any queue.
+    func start(
+        stateUpdateHandler: @escaping @Sendable (NWListener.State) -> Void,
+        newConnectionHandler: @escaping @Sendable (NWConnection) -> Void
+    )
+    /// Stops listening and drops the handlers; no further state updates.
+    func cancel()
+}
+
+/// A TCP listener on 127.0.0.1, any free port.
+@MainActor
+final class NetworkLoopbackListener: LoopbackListener {
+    private let listener: NWListener
+    private let queue: DispatchQueue
+
+    init(queue: DispatchQueue) throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        listener = try NWListener(using: parameters)
+        self.queue = queue
+    }
+
+    var port: UInt16? { listener.port?.rawValue }
+
+    func start(
+        stateUpdateHandler: @escaping @Sendable (NWListener.State) -> Void,
+        newConnectionHandler: @escaping @Sendable (NWConnection) -> Void
+    ) {
+        listener.stateUpdateHandler = stateUpdateHandler
+        listener.newConnectionHandler = newConnectionHandler
+        listener.start(queue: queue)
+    }
+
+    func cancel() {
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
+        listener.cancel()
+    }
+}
+
 @MainActor
 final class LoopbackRedirectServer {
-
-    private final class ResumeState: @unchecked Sendable {
-        var didResume = false
-    }
 
     enum ServerError: LocalizedError {
         case listenerFailed(String)
@@ -31,84 +74,145 @@ final class LoopbackRedirectServer {
         }
     }
 
+    typealias ListenerFactory = @MainActor (DispatchQueue) throws -> any LoopbackListener
+
     private let callbackPath = "/auth/callback"
     private let queue = DispatchQueue(label: "com.resonance.resonant.auth-loopback")
+    private let makeListener: ListenerFactory
 
-    private var listener: NWListener?
+    private var listener: (any LoopbackListener)?
     private var callbackOriginURL: URL?
     private var expectedState: String?
     private var receivedCallbackURL: URL?
+    /// The pending `start` call; resumed at most once (`finishStart`).
+    private var startContinuation: CheckedContinuation<URL, Error>?
     private var waitContinuation: CheckedContinuation<URL, Error>?
+    /// Identifies the pending `waitForCallback`, so a late cancellation of
+    /// an older wait never ends a newer one.
+    private var waitID: UUID?
+    /// How the listener ended after `start` returned but before anyone
+    /// waited (it failed, was cancelled, or got a bad callback). The next
+    /// `waitForCallback` throws it at once instead of waiting for nothing.
+    private var terminalWaitError: Error?
     private var timeoutTask: Task<Void, Never>?
 
-    func start(expectedState: String) async throws -> URL {
-        invalidateCurrentListener(resumePendingWaiter: true)
-        self.expectedState = expectedState
-        receivedCallbackURL = nil
+    /// - Parameter makeListener: makes the listener for each `start`; tests
+    ///   supply a fake.
+    init(makeListener: @escaping ListenerFactory = { try NetworkLoopbackListener(queue: $0) }) {
+        self.makeListener = makeListener
+    }
 
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-        let listener = try NWListener(using: parameters)
+    /// Starts listening and returns the callback URL once the listener is
+    /// ready. Ends any earlier listener and its waits. Throws
+    /// `CancellationError` if the task is cancelled, or `cancel()` is called,
+    /// before the listener is ready.
+    func start(expectedState: String) async throws -> URL {
+        // End the previous listener and its waiters, then start clean: the
+        // old listener's outcome must not poison this one.
+        invalidateCurrentListener(resumePendingWaiter: true)
+        terminalWaitError = nil
+        receivedCallbackURL = nil
+        self.expectedState = expectedState
+
+        let listener = try makeListener(queue)
         self.listener = listener
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let resumeState = ResumeState()
-            @Sendable func resume(_ result: Result<URL, Error>) {
-                objc_sync_enter(resumeState)
-                let shouldResume: Bool
-                if resumeState.didResume {
-                    shouldResume = false
-                } else {
-                    resumeState.didResume = true
-                    shouldResume = true
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                startContinuation = continuation
+                // Cancelled before (or as) it started: the cancellation
+                // handler may have run before there was anything to resume.
+                guard !Task.isCancelled else {
+                    stopListener(listener)
+                    return
                 }
-                objc_sync_exit(resumeState)
 
-                guard shouldResume else { return }
-                continuation.resume(with: result)
-            }
-
-            listener.newConnectionHandler = { [weak self] connection in
-                Task { @MainActor [weak self] in
-                    self?.handleConnection(connection)
-                }
-            }
-
-            listener.stateUpdateHandler = { [weak self, weak listener] state in
-                guard let self else { return }
-
-                switch state {
-                case .ready:
-                    guard let port = listener?.port else {
-                        resume(.failure(ServerError.listenerFailed("The local auth callback listener did not bind to a port.")))
+                listener.start(
+                    stateUpdateHandler: { [weak self] state in
                         Task { @MainActor [weak self] in
-                            self?.invalidateCurrentListener(resumePendingWaiter: true)
+                            self?.handleListenerStateUpdate(state, from: listener, expectedState: expectedState)
                         }
-                        return
+                    },
+                    newConnectionHandler: { [weak self] connection in
+                        Task { @MainActor [weak self] in
+                            self?.handleConnection(connection, from: listener)
+                        }
                     }
+                )
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.stopListener(listener)
+            }
+        }
+    }
 
-                    let originURL = URL(string: "http://127.0.0.1:\(port.rawValue)")!
-                    let callbackURL = Self.callbackURL(
-                        originURL: originURL,
-                        path: self.callbackPath,
-                        state: expectedState
-                    )
-                    Task { @MainActor [weak self] in
-                        self?.callbackOriginURL = originURL
-                    }
-                    resume(.success(callbackURL))
-                case .failed(let error):
-                    resume(.failure(ServerError.listenerFailed(error.localizedDescription)))
-                    Task { @MainActor [weak self] in
-                        self?.invalidateCurrentListener(resumePendingWaiter: true)
-                    }
-                default:
-                    break
-                }
+    /// Applies a listener state change on the main actor. Updates from a
+    /// listener that is no longer current (cancelled or replaced) are ignored.
+    private func handleListenerStateUpdate(
+        _ state: NWListener.State,
+        from sourceListener: any LoopbackListener,
+        expectedState: String
+    ) {
+        guard let listener, listener === sourceListener else { return }
+
+        switch state {
+        case .ready:
+            guard let port = listener.port else {
+                let serverError = ServerError.listenerFailed("The local auth callback listener did not bind to a port.")
+                finishStart(with: .failure(serverError))
+                invalidateCurrentListener(resumePendingWaiter: true, terminalError: serverError)
+                return
             }
 
-            listener.start(queue: queue)
+            let originURL = URL(string: "http://127.0.0.1:\(port)")!
+            callbackOriginURL = originURL
+            finishStart(with: .success(Self.callbackURL(
+                originURL: originURL,
+                path: callbackPath,
+                state: expectedState
+            )))
+        case .failed(let error):
+            let serverError = ServerError.listenerFailed(error.localizedDescription)
+            if startContinuation != nil {
+                finishStart(with: .failure(serverError))
+                invalidateCurrentListener(resumePendingWaiter: true, terminalError: serverError)
+            } else if waitContinuation != nil {
+                completeWaiting(with: .failure(serverError))
+            } else {
+                // Ready, but nobody is waiting yet: the next wait fails now.
+                terminalWaitError = serverError
+                stopCurrentListenerOnly()
+            }
+        case .cancelled:
+            if startContinuation != nil {
+                finishStart(with: .failure(CancellationError()))
+                stopCurrentListenerOnly()
+            } else if waitContinuation != nil {
+                completeWaiting(with: .failure(ServerError.cancelled))
+            } else {
+                if receivedCallbackURL == nil, terminalWaitError == nil {
+                    terminalWaitError = ServerError.cancelled
+                }
+                stopCurrentListenerOnly()
+            }
+        default:
+            break
         }
+    }
+
+    /// Resumes the pending `start`, if any, and forgets it: at most once.
+    private func finishStart(with result: Result<URL, Error>) {
+        let continuation = startContinuation
+        startContinuation = nil
+        continuation?.resume(with: result)
+    }
+
+    /// Ends `listener` if it is still the current one (a cancelled `start`
+    /// never stops a newer listener).
+    private func stopListener(_ listener: any LoopbackListener) {
+        guard self.listener === listener else { return }
+        cancel()
     }
 
     nonisolated static func callbackURL(originURL: URL, path: String, state: String) -> URL {
@@ -134,33 +238,80 @@ final class LoopbackRedirectServer {
         return state == expectedState
     }
 
+    /// Waits for the browser's callback. Returns at once if it already
+    /// came, and throws at once if the listener already ended (failed,
+    /// cancelled, or a bad callback) or was never started. Throws
+    /// `CancellationError` if the task is cancelled while waiting.
     func waitForCallback(timeout: TimeInterval = 180) async throws -> URL {
         if let receivedCallbackURL {
             return receivedCallbackURL
         }
+        if let terminalWaitError {
+            throw terminalWaitError
+        }
+        guard listener != nil else {
+            throw ServerError.cancelled
+        }
+        try Task.checkCancellation()
 
-        return try await withCheckedThrowingContinuation { continuation in
-            waitContinuation = continuation
-            timeoutTask?.cancel()
-            timeoutTask = Task { @MainActor [weak self] in
-                let duration = max(timeout, 1)
-                try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
-                guard let self else { return }
-                self.completeWaiting(with: .failure(ServerError.timedOut))
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                // One waiter at a time: an older one ends rather than hangs.
+                if let previous = waitContinuation {
+                    waitContinuation = nil
+                    previous.resume(throwing: ServerError.cancelled)
+                }
+                waitContinuation = continuation
+                waitID = id
+                guard !Task.isCancelled else {
+                    endWait(id, throwing: CancellationError())
+                    return
+                }
+                timeoutTask?.cancel()
+                timeoutTask = Task { @MainActor [weak self] in
+                    let duration = max(timeout, 1)
+                    try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+                    guard !Task.isCancelled, let self, self.waitID == id else { return }
+                    self.completeWaiting(with: .failure(ServerError.timedOut))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.endWait(id, throwing: CancellationError())
             }
         }
+    }
+
+    /// Ends the wait `id` with `error` if it is still the pending one. The
+    /// listener keeps running.
+    private func endWait(_ id: UUID, throwing error: Error) {
+        guard waitID == id, let continuation = waitContinuation else { return }
+        waitContinuation = nil
+        waitID = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        continuation.resume(throwing: error)
     }
 
     func cancel() {
         invalidateCurrentListener(resumePendingWaiter: true)
     }
 
-    private func handleConnection(_ connection: NWConnection) {
+    private func handleConnection(_ connection: NWConnection, from sourceListener: any LoopbackListener) {
+        guard let listener, listener === sourceListener else {
+            connection.cancel()
+            return
+        }
         connection.start(queue: queue)
-        receiveRequest(on: connection, accumulated: Data())
+        receiveRequest(on: connection, from: sourceListener, accumulated: Data())
     }
 
-    private nonisolated func receiveRequest(on connection: NWConnection, accumulated: Data) {
+    private nonisolated func receiveRequest(
+        on connection: NWConnection,
+        from sourceListener: any LoopbackListener,
+        accumulated: Data
+    ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { [weak self] data, _, isComplete, error in
             guard let self else { return }
 
@@ -180,7 +331,7 @@ final class LoopbackRedirectServer {
 
             if buffer.range(of: Data("\r\n\r\n".utf8)) != nil || isComplete {
                 Task { @MainActor [weak self] in
-                    self?.processRequest(buffer, on: connection)
+                    self?.processRequest(buffer, on: connection, from: sourceListener)
                 }
                 return
             }
@@ -194,22 +345,41 @@ final class LoopbackRedirectServer {
                 return
             }
 
-            self.receiveRequest(on: connection, accumulated: buffer)
+            self.receiveRequest(on: connection, from: sourceListener, accumulated: buffer)
         }
     }
 
-    private func processRequest(_ data: Data, on connection: NWConnection) {
+    private func processRequest(_ data: Data, on connection: NWConnection, from sourceListener: any LoopbackListener) {
+        // A connection accepted by a listener that has since stopped (or
+        // been replaced) is not this sign-in's.
+        guard let listener, listener === sourceListener else {
+            connection.cancel()
+            return
+        }
+        processCallbackData(data, from: sourceListener) { statusLine, body in
+            Self.respond(on: connection, statusLine: statusLine, body: body)
+        }
+    }
+
+    /// Handles one callback request received by `sourceListener`: answers
+    /// the browser through `respond` and delivers the outcome to the wait,
+    /// in the same main-actor turn. Requests from a listener that is no
+    /// longer current are ignored. Internal so tests can deliver requests
+    /// without a socket.
+    func processCallbackData(
+        _ data: Data,
+        from sourceListener: any LoopbackListener,
+        respond: (_ statusLine: String, _ body: String) -> Void
+    ) {
+        guard let listener, listener === sourceListener else { return }
         guard let callbackOriginURL,
               let request = String(data: data, encoding: .utf8),
               let requestLine = request.components(separatedBy: "\r\n").first else {
-            Self.respond(
-                on: connection,
-                statusLine: "HTTP/1.1 400 Bad Request",
-                body: "<html><body><h1>Resonant sign-in failed</h1><p>The callback request was invalid.</p></body></html>"
+            respond(
+                "HTTP/1.1 400 Bad Request",
+                "<html><body><h1>Resonant sign-in failed</h1><p>The callback request was invalid.</p></body></html>"
             )
-            Task { @MainActor [weak self] in
-                self?.completeWaiting(with: .failure(ServerError.invalidCallbackRequest))
-            }
+            completeWaiting(with: .failure(ServerError.invalidCallbackRequest))
             return
         }
 
@@ -218,58 +388,54 @@ final class LoopbackRedirectServer {
               components[0] == "GET",
               let callbackURL = URL(string: String(components[1]), relativeTo: callbackOriginURL)?.absoluteURL,
               callbackURL.path == callbackPath else {
-            Self.respond(
-                on: connection,
-                statusLine: "HTTP/1.1 404 Not Found",
-                body: "<html><body><h1>Resonant sign-in failed</h1><p>The callback path was not recognized.</p></body></html>"
+            respond(
+                "HTTP/1.1 404 Not Found",
+                "<html><body><h1>Resonant sign-in failed</h1><p>The callback path was not recognized.</p></body></html>"
             )
             return
         }
 
         guard Self.callbackStateIsValid(callbackURL, expectedState: expectedState) else {
-            Self.respond(
-                on: connection,
-                statusLine: "HTTP/1.1 400 Bad Request",
-                body: "<html><body><h1>Resonant sign-in failed</h1><p>The callback state was invalid.</p></body></html>"
+            respond(
+                "HTTP/1.1 400 Bad Request",
+                "<html><body><h1>Resonant sign-in failed</h1><p>The callback state was invalid.</p></body></html>"
             )
-            Task { @MainActor [weak self] in
-                self?.completeWaiting(with: .failure(ServerError.invalidCallbackRequest))
-            }
+            completeWaiting(with: .failure(ServerError.invalidCallbackRequest))
             return
         }
 
         let urlComponents = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)
+        // Providers may deny with only an `error` code and no description —
+        // surface whichever they sent instead of the generic missing-code text.
+        let errorCode = urlComponents?.queryItems?
+            .first(where: { $0.name == "error" })?
+            .value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let errorDescription = urlComponents?.queryItems?
             .first(where: { $0.name == "error_description" })?
             .value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? errorCode
         let authorizationCode = urlComponents?.queryItems?
             .first(where: { $0.name == "code" })?
             .value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let authorizationCode, !authorizationCode.isEmpty {
-            Self.respond(
-                on: connection,
-                statusLine: "HTTP/1.1 200 OK",
-                body: Self.successHandoffPage()
+            respond(
+                "HTTP/1.1 200 OK",
+                Self.successHandoffPage()
             )
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.receivedCallbackURL = callbackURL
-                self.completeWaiting(with: .success(callbackURL))
-            }
+            receivedCallbackURL = callbackURL
+            completeWaiting(with: .success(callbackURL))
             return
         }
 
-        Self.respond(
-            on: connection,
-            statusLine: "HTTP/1.1 400 Bad Request",
-            body: "<html><body><h1>Resonant sign-in failed</h1><p>\(Self.htmlEscape(errorDescription ?? "The browser callback did not include an authorization code."))</p></body></html>"
+        respond(
+            "HTTP/1.1 400 Bad Request",
+            "<html><body><h1>Resonant sign-in failed</h1><p>\(Self.htmlEscape(errorDescription ?? "The browser callback did not include an authorization code."))</p></body></html>"
         )
-        Task { @MainActor [weak self] in
-            self?.completeWaiting(with: .failure(ServerError.missingAuthorizationCode(errorDescription)))
-        }
+        completeWaiting(with: .failure(ServerError.missingAuthorizationCode(errorDescription)))
     }
 
     private nonisolated static func htmlEscape(_ text: String) -> String {
@@ -429,41 +595,64 @@ final class LoopbackRedirectServer {
         })
     }
 
+    /// Delivers the listener's outcome: to the pending wait, or, if nobody
+    /// waits yet, kept for the next `waitForCallback` (the callback URL, or
+    /// the error). Then stops the listener.
     private func completeWaiting(with result: Result<URL, Error>) {
+        if let continuation = waitContinuation {
+            waitContinuation = nil
+            waitID = nil
+            continuation.resume(with: result)
+        } else {
+            switch result {
+            case .success(let url):
+                receivedCallbackURL = url
+            case .failure(let error):
+                terminalWaitError = error
+            }
+        }
+
+        // The listener stops here; a `start` still waiting for it never
+        // hears from it again.
+        finishStart(with: .failure(CancellationError()))
+        stopCurrentListenerOnly()
+    }
+
+    /// Stops the listener and its timeout, keeping what it delivered
+    /// (`receivedCallbackURL`, `terminalWaitError`) for a later wait.
+    private func stopCurrentListenerOnly() {
         timeoutTask?.cancel()
         timeoutTask = nil
-
-        let continuation = waitContinuation
-        waitContinuation = nil
-        continuation?.resume(with: result)
-
-        clearListenerHandlers(listener)
         listener?.cancel()
         listener = nil
         callbackOriginURL = nil
         expectedState = nil
     }
 
-    private func invalidateCurrentListener(resumePendingWaiter: Bool) {
-        timeoutTask?.cancel()
-        timeoutTask = nil
-
-        clearListenerHandlers(listener)
-        listener?.cancel()
-        listener = nil
-        callbackOriginURL = nil
-        expectedState = nil
+    /// Stops the current listener and clears its state. A pending `start`
+    /// always ends with `CancellationError`. If `resumePendingWaiter`, a
+    /// pending `waitForCallback` ends with `terminalError` (by default
+    /// `ServerError.cancelled`); with no waiter yet, the next wait throws it.
+    private func invalidateCurrentListener(
+        resumePendingWaiter: Bool,
+        terminalError: Error? = ServerError.cancelled
+    ) {
+        stopCurrentListenerOnly()
         receivedCallbackURL = nil
 
-        guard resumePendingWaiter else { return }
+        finishStart(with: .failure(CancellationError()))
 
-        let continuation = waitContinuation
-        waitContinuation = nil
-        continuation?.resume(throwing: ServerError.cancelled)
-    }
+        guard resumePendingWaiter else {
+            terminalWaitError = nil
+            return
+        }
 
-    private func clearListenerHandlers(_ listener: NWListener?) {
-        listener?.newConnectionHandler = nil
-        listener?.stateUpdateHandler = nil
+        if let continuation = waitContinuation {
+            waitContinuation = nil
+            waitID = nil
+            continuation.resume(throwing: terminalError ?? ServerError.cancelled)
+        } else {
+            terminalWaitError = terminalError
+        }
     }
 }

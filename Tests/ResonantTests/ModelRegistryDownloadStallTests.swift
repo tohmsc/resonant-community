@@ -22,7 +22,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
         let startedAt = Date()
 
         do {
-            try await registry.prepareActive(source: .settings)
+            try await registry.prepareActive()
             XCTFail("Expected stalled download to time out")
         } catch {
             XCTAssertTrue(
@@ -62,7 +62,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             )
         )
 
-        let task = Task { try await registry.prepareActive(source: .settings) }
+        let task = Task { try await registry.prepareActive() }
         // Far longer than the download budget: had the preparing phase been held
         // to it, the watchdog would have fired many times over by now.
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -89,7 +89,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
         )
 
         do {
-            try await registry.prepareActive(source: .settings)
+            try await registry.prepareActive()
             XCTFail("Expected load timeout")
         } catch {
             XCTAssertTrue(
@@ -127,7 +127,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             )
         )
 
-        _ = try? await registry.prepareActive(source: .settings)
+        _ = try? await registry.prepareActive()
 
         XCTAssertEqual(model.purgeCallCount, 1)
         XCTAssertEqual(model.loadWasRunningAtPurge, false)
@@ -146,7 +146,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             )
         )
 
-        try await registry.prepareActive(source: .settings)
+        try await registry.prepareActive()
 
         XCTAssertTrue(registry.activeIsReady)
         XCTAssertTrue(model.isLoaded)
@@ -210,7 +210,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             captureAnalytics: { events.append(($0, $1)) },
             monotonicTime: { ticks.removeFirst() }
         )
-        let first = Task { try? await registry.prepareActive(source: .settings) }
+        let first = Task { try? await registry.prepareActive(source: .onboardingPrefetch) }
         while !registry.isDownloading {
             await Task.yield()
         }
@@ -239,7 +239,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             captureAnalytics: { events.append(($0, $1)) },
             monotonicTime: { ticks.removeFirst() }
         )
-        let task = Task { try await registry.prepareActive(source: .settings) }
+        let task = Task { try await registry.prepareActive(source: .appLaunch) }
         while !registry.isDownloading {
             await Task.yield()
         }
@@ -284,7 +284,7 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             waitBeforeDownloadRetry: { _ in }
         )
 
-        _ = try? await registry.prepareActive(source: .settings)
+        _ = try? await registry.prepareActive(source: .appLaunch)
 
         XCTAssertEqual(model.downloadCallCount, 3)
         XCTAssertEqual(events.map(\.0), ["model_prepare_started", "model_prepare_failed"])
@@ -316,23 +316,6 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             ModelPreparationTelemetry.failureKind(for: TranscriberError.downloadFailed("raw detail")),
             "download_failed"
         )
-    }
-
-    @MainActor
-    func testBackgroundPreparationNeverDownloadsMissingModel() async throws {
-        let model = NetworkFailureTranscriber()
-        let registry = ModelRegistry(adapters: [model])
-
-        for source in [ModelPreparationSource.appLaunch, .hotkeyRecovery, .dictationStart, .unknown] {
-            do {
-                try await registry.prepareActive(source: source)
-                XCTFail("Expected consent requirement for \(source.rawValue)")
-            } catch is ModelDownloadConsentRequiredError {
-                // Expected: only a visible Download/Retry action may acquire a model.
-            }
-        }
-
-        XCTAssertEqual(model.downloadCallCount, 0)
     }
 }
 

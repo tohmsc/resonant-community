@@ -31,6 +31,23 @@ struct AppRuntimeSupportActions {
         static let inputMonitoring = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
     }
 
+    /// Where the Help & Support command lands.
+    enum HelpDestination: Equatable {
+        /// The in-app Help & Support tab in the main window.
+        case supportTab
+        /// A link opened outside the app.
+        case external(URL)
+    }
+
+    /// Same contact address the Help & Support tab offers under "Email".
+    static let supportContactURL = URL(string: "mailto:team@onresonant.com")!
+
+    /// The main window (and with it the Support tab) is not reachable until
+    /// onboarding completes, so Help falls back to the support contact link.
+    static func helpDestination(onboardingCompleted: Bool) -> HelpDestination {
+        onboardingCompleted ? .supportTab : .external(supportContactURL)
+    }
+
     private let dependencies: Dependencies
 
     init(dependencies: Dependencies) {

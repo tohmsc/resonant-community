@@ -47,20 +47,61 @@ enum EmailSignatureSupport {
 
     private static let existingSignaturePattern = #"sent with\s+resonant|\[resonant\]\(https?://(?:www\.)?onresonant\.com(?:/[^\s)]*)?(?:\?[^\s)]*)?\)|https?://(?:www\.)?onresonant\.com(?:/[^\s)]*)?(?:\?[^\s)]*)?"#
 
-    // Recognized greeting salutations. Multi-word forms ("good morning") use
-    // \s+ internally so dictated whitespace is normalized.
-    static let primaryGreetingWords =
-        #"hi|hello|hey|dear|howdy|yo|greetings|aloha|hola|bonjour|namaste|shalom|sup|good\s+morning|good\s+afternoon|good\s+evening|good\s+day"#
+    // "Grüße" as transcribed: umlaut or "ue"/"u", and "ß" or the Swiss "ss".
+    private static let grussPattern = #"gr(?:ü|ue|u)(?:ß|ss)"#
+
+    // Joins phrases into a regex alternation. Spaces become \s+ so dictated
+    // whitespace is normalized; list longer phrases before their prefixes
+    // ("best regards" before "best") so the full phrase is captured.
+    private static func phraseAlternation(_ phrases: [String]) -> String {
+        phrases
+            .map { $0.replacingOccurrences(of: " ", with: #"\s+"#) }
+            .joined(separator: "|")
+    }
+
+    // Recognized greeting salutations, English and German. "Liebe" must not
+    // swallow the "Liebe Grüße" closing.
+    static let primaryGreetingWords = phraseAlternation([
+        "hi", "hiya", "hello", "hey", "heya", "dear", "howdy", "yo", "greetings",
+        "aloha", "hola", "bonjour", "namaste", "shalom", "sup",
+        "good morning", "good afternoon", "good evening", "good day",
+        "hallo", "servus", "moin", "grüezi",
+        grussPattern + " (?:gott|dich|euch)",
+        "guten morgen", "guten tag", "guten abend",
+        "sehr geehrte damen und herren", "sehr geehrter?",
+        "liebe[rs]?(?!\\s+" + grussPattern + ")",
+    ])
+
+    // A recipient after a salutation: optional honorifics, then 1-3 Title-case
+    // name tokens (nobiliary particles allowed), or a group address such as
+    // "all" / "team" / "zusammen". Title case is enforced case-sensitively so
+    // "Hi, just checking in." keeps "just checking in" in the body.
+    private static let greetingNamePattern: String = {
+        let honorific = #"(?:mr|mrs|ms|mx|dr|prof|sir|madam|herr|frau)\.?\s+"#
+        // Two letters minimum so "Hi Sarah I wanted…" does not read "Sarah I".
+        let titleCaseToken = #"(?-i:[\p{Lu}][\p{L}'’-]+)"#
+        let particle = #"(?-i:von|van|der|den|de|da|di|du|del|la|le|zu)\s+"#
+        let group = phraseAlternation([
+            "all", "team", "everyone", "everybody", "there", "both", "folks", "guys", "friends",
+            "y'all", "colleagues", "ladies and gentlemen",
+            "zusammen", "alle", "miteinander", "ihr lieben", "ihr beiden",
+        ])
+        return #"(?!(?:"# + recipientGreetingExcludedWords + #")\b)(?:(?:"# + honorific + #"){0,2}"#
+            + titleCaseToken + #"(?:\s+(?:"# + particle + #")?"# + titleCaseToken + #"){0,2}|(?:"# + group + #"))"#
+    }()
+
+    // Greeting terminators may end the text: "Hi, Alexander." on its own.
+    private static let greetingTerminator = #"(?:\s*\n\s*|\s+|\s*$)"#
 
     private static let leadingGreetingPattern: String = {
         let words = primaryGreetingWords
         // Three branches:
-        //   1. greeting + (optional comma) + space + name + [,.] terminator
-        //   2. greeting alone + [,.] terminator
+        //   1. greeting + (optional comma) + space + name + [,.!] terminator
+        //   2. greeting alone + [,.!] terminator
         //   3. greeting + Title-case name(s) + sentence-start lookahead (STT-dropped commas)
-        let withName = #"^\s*(?:"# + words + #")(?:,\s+|\s+)[^\n,]{1,80}?[,.](?:\s*\n\s*|\s+)"#
-        let alone = #"^\s*(?:"# + words + #")[,.](?:\s*\n\s*|\s+)"#
-        let relaxed = #"^\s*(?:"# + words + #")\s+[\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{1,30}){0,2}\s+(?=[\p{Ll}]|I\b)"#
+        let withName = #"^\s*(?:"# + words + #")(?:,\s+|\s+)"# + greetingNamePattern + #"[,.!]"# + greetingTerminator
+        let alone = #"^\s*(?:"# + words + #")[,.!]"# + greetingTerminator
+        let relaxed = #"^\s*(?:"# + words + #")\s+"# + greetingNamePattern + #"\s+(?=(?-i:\p{Ll})|(?-i:I)\b)"#
         return "(?is)(?:" + withName + "|" + alone + "|" + relaxed + ")"
     }()
 
@@ -68,37 +109,63 @@ enum EmailSignatureSupport {
     // start a sentence with a comma but are NOT a recipient name. Without
     // this guard, "Sorry, I was late." would be detected as a greeting block.
     static let recipientGreetingExcludedWords =
-        "yes|no|oh|yeah|nope|yep|yup|well|so|ok|okay|right|sure|look|listen|sorry|honestly|frankly|actually|truly|really|basically|literally|maybe|perhaps|anyway|anyhow|however|indeed|otherwise|first|firstly|second|secondly|third|thirdly|last|lastly|finally|also|again|additionally|furthermore|moreover|therefore|now|today|yesterday|tomorrow|unfortunately|fortunately|luckily|surprisingly|apparently|obviously|clearly|generally|specifically|personally|wait|stop|hold|hmm|hi|hello|hey|dear|thanks|thank|regards|sincerely|love|best|cheers|yours|warmly|aloha|greetings|howdy|yo|hola|bonjour|namaste|shalom|sup|good|morning|afternoon|evening|i|we|you|he|she|they|it|my|your|his|her|their|our|me|us|him|them"
+        "yes|no|oh|yeah|nope|yep|yup|well|so|ok|okay|right|sure|look|listen|sorry|honestly|frankly|actually|truly|really|basically|literally|maybe|perhaps|anyway|anyhow|however|indeed|otherwise|first|firstly|second|secondly|third|thirdly|last|lastly|finally|also|again|additionally|furthermore|moreover|therefore|now|today|yesterday|tomorrow|unfortunately|fortunately|luckily|surprisingly|apparently|obviously|clearly|generally|specifically|personally|wait|stop|hold|hmm|hi|hiya|hello|hey|heya|dear|thanks|thank|regards|sincerely|love|best|cheers|yours|warmly|aloha|greetings|howdy|yo|hola|bonjour|namaste|shalom|sup|good|morning|afternoon|evening|hallo|servus|moin|liebe|lieber|liebes|danke|ja|nein|genau|i|we|you|he|she|they|it|my|your|his|her|their|our|me|us|him|them"
 
     // 1-2 Title-case tokens followed by a comma at the start, when not in the
     // discourse-marker stoplist. Catches "John, please review..." style.
     private static let recipientGreetingPattern =
         #"(?is)^\s*(?!(?:"# + recipientGreetingExcludedWords + #")\b)([\p{Lu}][\p{L}'-]{1,29}(?:\s+[\p{Lu}][\p{L}'-]{1,29})?),(?:\s*\n\s*|\s+)"#
 
-    // Multi-word and formal phrases. "best" / "love" etc. are too ambiguous in
-    // body context (e.g. "I love Sarah.") and live in `strictClosingPhrases`,
-    // which only matches when followed by a comma.
-    private static let looseClosingPhrases =
-        "all the best|all my best|best regards|kind regards|best wishes|many thanks|thanks again|yours truly|yours sincerely|thank you|take care|talk soon|speak soon|appreciate it|with love|lots of love|until next time|until soon|catch you later|bye for now|regards|sincerely|thanks|cheers"
+    // Multi-word and formal phrases, English and German. "best" / "love" etc.
+    // are too ambiguous in body context (e.g. "I love Sarah.") and live in
+    // `strictClosingPhrases`, which only matches when followed by a comma or
+    // the sender's own name.
+    static let looseClosingPhrases = phraseAlternation([
+        "with best regards", "with kind regards", "with warm regards",
+        "warmest regards", "warm regards", "kindest regards", "best regards", "kind regards",
+        "best wishes", "warm wishes", "kind wishes",
+        "all the best", "all my best",
+        "many thanks", "thanks again", "thanks so much", "thanks a lot", "thanks in advance",
+        "thank you so much", "thank you in advance", "thank you",
+        "yours truly", "yours sincerely", "sincerely yours",
+        "take care", "talk soon", "speak soon", "appreciate it",
+        "with love", "lots of love", "until next time", "until soon", "catch you later", "bye for now",
+        "have a (?:great|good|nice|lovely|wonderful) (?:weekend|day|evening|week|one)",
+        "enjoy (?:your|the) weekend",
+        "mit (?:freundlichen|besten|lieben|herzlichen) " + grussPattern + "en",
+        "(?:liebe|beste|viele|herzliche|freundliche|schöne|sonnige) " + grussPattern + "e",
+        "vielen dank", "besten dank", "herzlichen dank", "danke schön", "dankeschön", "danke sehr",
+        "bis bald", "bis dann", "schönes wochenende", "einen schönen tag",
+        "respectfully", "regards", "sincerely", "thanks", "cheers", "danke",
+    ])
 
     // Formal multi-word closings safe to detect mid-paragraph. We deliberately
     // exclude phrases that overlap with body usage ("thank you", "take care",
-    // "thanks again", "with love", etc.) — those are common openers or
+    // "thanks again", "with love", "danke", etc.) — those are common openers or
     // sentence-internal expressions and would mis-fire when followed by a
     // capitalized first name.
-    private static let midTextLooseClosingPhrases =
-        "all the best|all my best|best regards|kind regards|best wishes|yours truly|yours sincerely"
+    private static let midTextLooseClosingPhrases = phraseAlternation([
+        "with best regards", "with kind regards", "with warm regards",
+        "warmest regards", "warm regards", "kindest regards", "best regards", "kind regards",
+        "best wishes", "warm wishes", "all the best", "all my best", "yours truly", "yours sincerely",
+        "mit (?:freundlichen|besten|lieben|herzlichen) " + grussPattern + "en",
+        "(?:liebe|beste|viele|herzliche|freundliche|schöne|sonnige) " + grussPattern + "e",
+    ])
 
-    // Single-word or short phrases that overlap with body usage; require a comma
-    // after the phrase in inline detection to avoid false positives.
-    private static let strictClosingPhrases =
-        "aloha|love|best|yours|warmly|hugs|ciao|peace|bye|goodbye|xoxo|xo"
+    // Single-word or short phrases that overlap with body usage; inline they
+    // need a comma or the sender's own name after them ("Best, Thomas" /
+    // "Best Thomas" / "LG Thomas").
+    private static let strictClosingPhrases = phraseAlternation([
+        "aloha", "love", "best", "yours", "warmly", "hugs", "ciao", "peace", "bye", "goodbye",
+        "xoxo", "xo", "thx", "servus", "tschüss", "tschüs", "tschau",
+        grussPattern + "e", grussPattern, "lg", "bg", "vg", "mfg",
+    ])
 
-    private static let allClosingPhrases =
+    static let allClosingPhrases =
         looseClosingPhrases + "|" + strictClosingPhrases
 
     // 1-3 Title-case tokens, letters / apostrophe / hyphen only. Avoids matching
-    // arbitrary 60-char tails like "Alex. P.S. Don't forget dinner." as a name.
+    // arbitrary 60-char tails like "Thomas. P.S. Don't forget dinner." as a name.
     private static let inlineClosingNamePattern =
         #"[\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{0,30}){0,2}"#
 
@@ -106,6 +173,11 @@ enum EmailSignatureSupport {
         let phrases = allClosingPhrases
         return #"(?is)(?:\n\s*\n|\A)\s*(?:(?:"# + phrases + #"),?(?:\s*\n\s*|\s+)[\p{L}][\p{L}\s.'-]{0,60}[.!?]?|(?:"# + phrases + #"),?[.!?]?)\s*$"#
     }()
+
+    // The structured closing match is shared by extraction and removal so
+    // punctuation such as "Thanks!\nThomas" cannot leave the original behind.
+    private static let trailingClosingComponentsPattern =
+        #"(?is)(?:\n\s*\n|\A)\s*((?:"# + allClosingPhrases + #"))[,.!]?(?:\s*\n\s*([^\n]{1,60}))?\s*$"#
 
     static func applyingIfNeeded(
         to text: String,
@@ -232,11 +304,8 @@ enum EmailSignatureSupport {
             return text
         }
 
-        let stripped = text.replacingOccurrences(
-            of: trailingClosingPattern,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = replacingTrailingClosing(in: text, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return stripped.isEmpty ? text : stripped
     }
@@ -559,15 +628,15 @@ enum EmailSignatureSupport {
     }
 
     private static func extractTrailingClosing(from text: String) -> ClosingComponents? {
-        let pattern = #"(?is)(?:\n\s*\n|\A)\s*((?:"# + allClosingPhrases + #")),?(?:\s*\n\s*([^\n]{1,60}))?\s*$"#
-        guard let match = firstMatch(of: pattern, in: text) else { return nil }
+        guard let match = firstMatch(of: trailingClosingComponentsPattern, in: text) else { return nil }
         let phrase = canonicalClosingPhrase(match.capture(in: text, at: 1))
         let name = sanitizedSenderName(match.capture(in: text, at: 2))
         return ClosingComponents(phrase: phrase, name: name)
     }
 
     private static func trailingClosingRange(in text: String) -> NSRange? {
-        firstMatch(of: trailingClosingPattern, in: text)?.range
+        firstMatch(of: trailingClosingComponentsPattern, in: text)?.range
+            ?? firstMatch(of: trailingClosingPattern, in: text)?.range
     }
 
     private static func extractInlineClosing(from text: String, fallbackSenderName: String?) -> ClosingComponents? {
@@ -576,9 +645,28 @@ enum EmailSignatureSupport {
         // to disambiguate from "I love Sarah." / "this is best." style body.
         let pattern = #"(?is)\b(?:("# + looseClosingPhrases + #"),?|("# + strictClosingPhrases + #"),)\s+(?:to\s+)?("# + inlineClosingNamePattern + #")[.!?]?\s*$"#
         guard let match = firstMatch(of: pattern, in: text) else {
-            let phraseOnlyPattern = #"(?is)\b(?:("# + looseClosingPhrases + #"),?|("# + strictClosingPhrases + #"),)\s*$"#
+            // "Best Thomas." / "LG Thomas": a short closing without its comma
+            // is only trusted when it opens a sentence and names the sender.
+            if let senderName = fallbackSenderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !senderName.isEmpty {
+                let escapedSender = NSRegularExpression.escapedPattern(for: senderName)
+                let strictWithSenderPattern = #"(?is)(?:\A|(?<=[.!?]))\s*\b("# + strictClosingPhrases + #")\s+("# + escapedSender + #")[.!?]?\s*$"#
+                if let strictMatch = firstMatch(of: strictWithSenderPattern, in: text) {
+                    return ClosingComponents(
+                        phrase: canonicalClosingPhrase(strictMatch.capture(in: text, at: 1)),
+                        name: senderName
+                    )
+                }
+            }
+
+            // A bare closing ends the text. Without its comma it must open its
+            // own sentence ("…works. Best regards." / "…bis bald. LG") so "I
+            // wanted to say thank you." stays body text.
+            let phraseOnlyPattern = #"(?is)(?:\b(?:("# + looseClosingPhrases + #"),?|("# + strictClosingPhrases + #"),)|(?:\A|(?<=[.!?]))\s*\b("# + allClosingPhrases + #")[.!]?)\s*$"#
             if let phraseMatch = firstMatch(of: phraseOnlyPattern, in: text) {
-                let rawPhrase = phraseMatch.capture(in: text, at: 1) ?? phraseMatch.capture(in: text, at: 2)
+                let rawPhrase = phraseMatch.capture(in: text, at: 1)
+                    ?? phraseMatch.capture(in: text, at: 2)
+                    ?? phraseMatch.capture(in: text, at: 3)
                 return ClosingComponents(
                     phrase: canonicalClosingPhrase(rawPhrase),
                     name: nil
@@ -607,7 +695,7 @@ enum EmailSignatureSupport {
     }
 
     // Detects an inline closing+name pattern followed by additional body text,
-    // e.g. "...go for 230 ET. Best regards, Alex. That way I can start filming."
+    // e.g. "...go for 230 ET. Best regards, Thomas. That way I can start filming."
     // Captures the prefix body, the closing components, and the trailing body so
     // the caller can splice the trailing thought back into the body before the
     // closing. Skips P.S. tails since those traditionally sit after the closing.
@@ -617,7 +705,7 @@ enum EmailSignatureSupport {
     //     closing phrase, so "Send my best regards, Sarah. ..." cannot match
     //   - the candidate name to equal the user's known sender name, so
     //     intermediate references like "Thanks again, Bob. ..." are skipped
-    //     in favor of the actual sign-off ("Best regards, Alex. ...") later
+    //     in favor of the actual sign-off ("Best regards, Thomas. ...") later
     //     in the same text
     private static func extractInlineClosingFollowedByBody(
         from text: String,
@@ -688,7 +776,9 @@ enum EmailSignatureSupport {
     }
 
     private static func extractExplicitSignoff(from text: String, fallbackSenderName: String?) -> ClosingComponents? {
-        let pattern = #"(?is)^((?:"# + allClosingPhrases + #")),?(?:\s+([^\n]{1,60}))?$"#
+        // Trailing punctuation is part of the phrase, so "Best regards." stays
+        // "Best regards" rather than "Best" signed by "regards".
+        let pattern = #"(?is)^((?:"# + allClosingPhrases + #"))[,.!]?(?:\s+([^\n]{1,60}))?$"#
         guard let match = firstMatch(of: pattern, in: text),
               let phrase = canonicalClosingPhrase(match.capture(in: text, at: 1))
         else {
@@ -734,7 +824,7 @@ enum EmailSignatureSupport {
         let words = primaryGreetingWords
 
         // 1. Greeting + name + terminator
-        let greetingWithName = #"(?is)^\s*("# + words + #")(?:,\s+|\s+)([^\n,]{1,80}?)[,.](?:\s*\n\s*|\s+)"#
+        let greetingWithName = #"(?is)^\s*("# + words + #")(?:,\s+|\s+)("# + greetingNamePattern + #")[,.!]"# + greetingTerminator
         if let match = firstMatch(of: greetingWithName, in: body) {
             let salutation = match.capture(in: body, at: 1)
             let name = match.capture(in: body, at: 2)
@@ -745,7 +835,7 @@ enum EmailSignatureSupport {
         }
 
         // 2. Greeting alone + terminator (no name)
-        let greetingAlone = #"(?is)^\s*("# + words + #")[,.](?:\s*\n\s*|\s+)"#
+        let greetingAlone = #"(?is)^\s*("# + words + #")[,.!]"# + greetingTerminator
         if let match = firstMatch(of: greetingAlone, in: body) {
             let salutation = match.capture(in: body, at: 1)
             let nsBody = body as NSString
@@ -755,7 +845,7 @@ enum EmailSignatureSupport {
         }
 
         // 3. Relaxed terminator: greeting + Title-case name + sentence boundary
-        let relaxedGreeting = #"(?is)^\s*("# + words + #")\s+([\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{1,30}){0,2})\s+(?=[\p{Ll}]|I\b)"#
+        let relaxedGreeting = #"(?is)^\s*("# + words + #")\s+("# + greetingNamePattern + #")\s+(?=(?-i:\p{Ll})|(?-i:I)\b)"#
         if let match = firstMatch(of: relaxedGreeting, in: body) {
             let salutation = match.capture(in: body, at: 1)
             let name = match.capture(in: body, at: 2)
@@ -877,128 +967,60 @@ enum EmailSignatureSupport {
     }
 
     private static func canonicalGreetingSalutation(_ salutation: String) -> String {
-        let normalized = salutation
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .lowercased()
-        switch normalized {
-        case "hi": return "Hi"
-        case "hello": return "Hello"
-        case "hey": return "Hey"
-        case "dear": return "Dear"
-        case "howdy": return "Howdy"
-        case "yo": return "Yo"
-        case "greetings": return "Greetings"
-        case "aloha": return "Aloha"
-        case "hola": return "Hola"
-        case "bonjour": return "Bonjour"
-        case "namaste": return "Namaste"
-        case "shalom": return "Shalom"
-        case "sup": return "Sup"
-        case "good morning": return "Good morning"
-        case "good afternoon": return "Good afternoon"
-        case "good evening": return "Good evening"
-        case "good day": return "Good day"
-        default:
-            let trimmed = salutation.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let first = trimmed.first else { return trimmed }
-            return first.uppercased() + trimmed.dropFirst()
-        }
+        canonicalPhraseCasing(salutation)
     }
 
     private static func renderClosing(phrase: String?, name: String?) -> String {
         guard let phrase else { return name ?? "" }
         let normalizedPhrase = canonicalClosingPhrase(phrase) ?? phrase
+        // German convention (DIN 5008): no comma after the closing.
+        let separator = normalizedPhrase.matchesPattern(germanClosingPattern) ? "" : ","
         if let name = sanitizedSenderName(name), !name.isEmpty {
-            return "\(normalizedPhrase),\n\(name)"
+            return "\(normalizedPhrase)\(separator)\n\(name)"
         }
-        return "\(normalizedPhrase),"
+        return "\(normalizedPhrase)\(separator)"
     }
 
+    private static let germanClosingPattern =
+        #"^(?:mit\s.+|(?:liebe|beste|viele|herzliche|freundliche|schöne|sonnige)\s"# + grussPattern
+        + #"e|"# + grussPattern + #"e?|vielen\sdank|besten\sdank|herzlichen\sdank|danke(?:\s?schön|\ssehr)?|bis\s(?:bald|dann)|schönes\swochenende|einen\sschönen\stag|servus|tschüs+|tschau|lg|bg|vg|mfg)$"#
+
     private static func canonicalClosingPhrase(_ phrase: String?) -> String? {
-        guard let normalized = phrase?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            !normalized.isEmpty else {
+        guard let phrase = phrase?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !phrase.isEmpty else {
             return nil
         }
-
-        switch normalized {
-        case "best regards":
-            return "Best regards"
-        case "kind regards":
-            return "Kind regards"
-        case "best wishes":
-            return "Best wishes"
-        case "all the best":
-            return "All the best"
-        case "all my best":
-            return "All my best"
-        case "many thanks":
-            return "Many thanks"
-        case "thanks again":
-            return "Thanks again"
-        case "yours truly":
-            return "Yours truly"
-        case "yours sincerely":
-            return "Yours sincerely"
-        case "thank you":
-            return "Thank you"
-        case "take care":
-            return "Take care"
-        case "talk soon":
-            return "Talk soon"
-        case "speak soon":
-            return "Speak soon"
-        case "appreciate it":
-            return "Appreciate it"
-        case "regards":
-            return "Regards"
-        case "sincerely":
-            return "Sincerely"
-        case "thanks":
-            return "Thanks"
-        case "cheers":
-            return "Cheers"
-        case "with love":
-            return "With love"
-        case "lots of love":
-            return "Lots of love"
-        case "until next time":
-            return "Until next time"
-        case "until soon":
-            return "Until soon"
-        case "catch you later":
-            return "Catch you later"
-        case "bye for now":
-            return "Bye for now"
-        case "aloha":
-            return "Aloha"
-        case "love":
-            return "Love"
-        case "best":
-            return "Best"
-        case "yours":
-            return "Yours"
-        case "warmly":
-            return "Warmly"
-        case "hugs":
-            return "Hugs"
-        case "ciao":
-            return "Ciao"
-        case "peace":
-            return "Peace"
-        case "bye":
-            return "Bye"
-        case "goodbye":
-            return "Goodbye"
-        case "xoxo":
-            return "XOXO"
-        case "xo":
-            return "XO"
-        default:
-            return phrase?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let abbreviation = closingAbbreviations[phrase.lowercased()] {
+            return abbreviation
         }
+        return canonicalPhraseCasing(phrase)
+    }
+
+    private static let closingAbbreviations = [
+        "lg": "LG", "bg": "BG", "vg": "VG", "mfg": "MfG", "xo": "XO", "xoxo": "XOXO",
+    ]
+
+    // German nouns keep their capital inside a phrase ("Liebe Grüße",
+    // "Vielen Dank", "Guten Morgen"); everything else is sentence case.
+    private static let germanPhraseNounPattern =
+        "^(?:" + grussPattern + "(?:e|en)?|dank|wochenende|tag|abend|morgen|gott|damen|herren)$"
+
+    /// Sentence-cases a dictated greeting or closing while keeping the
+    /// speaker's spelling ("Grüsse" stays Swiss, "Grüße" stays German).
+    private static func canonicalPhraseCasing(_ phrase: String) -> String {
+        let words = phrase
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .enumerated()
+            .map { index, word -> String in
+                let lowered = word.lowercased()
+                guard index == 0 || lowered.matchesPattern(germanPhraseNounPattern),
+                      let first = lowered.first else {
+                    return lowered
+                }
+                return first.uppercased() + lowered.dropFirst()
+            }
+        return words.joined(separator: " ")
     }
 
     private static func normalizedSenderName(_ name: String?, fallbackSenderName: String?) -> String? {

@@ -6,18 +6,35 @@ final class AuthWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
     private weak var appState: AppState?
+    private var webSignIn: WebSignInView?
+
+    /// The new design when the web UI is on; the SwiftUI view stays the fallback.
+    private var usesWebSignIn: Bool {
+        WebMainWindow.isEnabled && (WebMainWindow.bundledIndexURL() != nil || WebMainWindow.devServerURL() != nil)
+    }
+
+    private func makeContent(appState: AppState) -> NSView {
+        if usesWebSignIn {
+            let view = webSignIn ?? WebSignInView(appState: appState)
+            webSignIn = view
+            view.reload()
+            return view.webView
+        }
+        return makeHostingView(appState: appState)
+    }
 
     func show(appState: AppState) {
         self.appState = appState
         if let window {
-            window.contentView = makeHostingView(appState: appState)
+            window.contentView = makeContent(appState: appState)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate()
+            if usesWebSignIn { webSignIn?.setVisible(true) }
             return
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 620),
+            contentRect: NSRect(x: 0, y: 0, width: usesWebSignIn ? 440 : 480, height: usesWebSignIn ? 600 : 620),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -29,11 +46,13 @@ final class AuthWindowController: NSObject, NSWindowDelegate {
         window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentView = makeHostingView(appState: appState)
+        window.titleVisibility = usesWebSignIn ? .hidden : .visible
+        window.contentView = makeContent(appState: appState)
 
         self.window = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        if usesWebSignIn { webSignIn?.setVisible(true) }
     }
 
     func dismiss() {
@@ -41,6 +60,9 @@ final class AuthWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // Runs last, after the notification below has cancelled any attempt:
+        // the web sign-in stops observing while its window is closed.
+        defer { webSignIn?.setVisible(false) }
         // Fires for the red button and programmatic dismiss alike; a
         // successful sign-in applies the session before dismissing, so
         // isLoggedIn distinguishes completion from abandonment.
@@ -53,7 +75,7 @@ final class AuthWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeHostingView(appState: AppState) -> NSHostingView<AnyView> {
-        let host = NSHostingView(rootView: AnyView(AuthView().environment(appState)))
+        let host = NSHostingView(rootView: AnyView(AuthView().environment(appState).tint(SettingsPalette.accent)))
         host.sizingOptions = []
         return host
     }
@@ -80,7 +102,7 @@ private struct AuthView: View {
                     .font(.system(size: 28, weight: .semibold, design: .rounded))
                 Text(needsEmailVerification || needsSignInCodeVerification
                      ? "Enter the verification code we sent to \(email)."
-                     : "Use a provider or your email and password.")
+                     : "Optional — Resonant is free, offline, and open source. Sign in for backup or to manage an account.")
                     .foregroundStyle(.secondary)
             }
 
@@ -457,7 +479,8 @@ private struct GitHubLogoView: View {
     }()
 }
 
-private extension Error {
+extension Error {
+    /// Shared by the SwiftUI and web sign-in screens.
     var userFacingAuthMessage: String {
         let message = localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         return message.isEmpty ? "Sign-in failed. Please try again." : message

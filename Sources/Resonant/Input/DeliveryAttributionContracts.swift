@@ -57,13 +57,15 @@ struct CorrectionHotSnapshot: Sendable, Equatable {
     let bundleIdentifier: String?
     let isSensitiveInput: Bool?
     let targetFingerprint: ContextTargetFingerprint?
+    var elementIdentity: CorrectionElementIdentity? = nil
 
     var targetIdentity: CorrectionTargetIdentity {
         CorrectionTargetIdentity(
             processIdentifier: processIdentifier,
             bundleIdentifier: bundleIdentifier,
             isSensitiveInput: isSensitiveInput,
-            fingerprint: targetFingerprint
+            fingerprint: targetFingerprint,
+            elementIdentity: elementIdentity
         )
     }
 }
@@ -80,13 +82,15 @@ struct CorrectionReceiptSnapshot: Sendable, Equatable {
     let bundleIdentifier: String?
     let isSensitiveInput: Bool?
     let targetFingerprint: ContextTargetFingerprint?
+    var elementIdentity: CorrectionElementIdentity? = nil
 
     var targetIdentity: CorrectionTargetIdentity {
         CorrectionTargetIdentity(
             processIdentifier: processIdentifier,
             bundleIdentifier: bundleIdentifier,
             isSensitiveInput: isSensitiveInput,
-            fingerprint: targetFingerprint
+            fingerprint: targetFingerprint,
+            elementIdentity: elementIdentity
         )
     }
 }
@@ -134,17 +138,20 @@ struct CorrectionTargetIdentity: Sendable, Equatable {
     let bundleIdentifier: String?
     let isSensitiveInput: Bool?
     let fingerprint: ContextTargetFingerprint?
+    let elementIdentity: CorrectionElementIdentity?
 
     init(
         processIdentifier: pid_t?,
         bundleIdentifier: String?,
         isSensitiveInput: Bool?,
-        fingerprint: ContextTargetFingerprint?
+        fingerprint: ContextTargetFingerprint?,
+        elementIdentity: CorrectionElementIdentity? = nil
     ) {
         self.processIdentifier = processIdentifier
         self.bundleIdentifier = bundleIdentifier
         self.isSensitiveInput = isSensitiveInput
         self.fingerprint = fingerprint
+        self.elementIdentity = elementIdentity
     }
 }
 
@@ -154,8 +161,50 @@ enum CorrectionTargetMatchResult: Sendable, Equatable {
     case insufficientEvidence
 }
 
+/// Coarse local diagnostic categories only; never AX values or user text.
+enum CorrectionIdentityFailureReason: String {
+    case missingAttribution = "missing_attribution"
+    case incompleteReceipt = "incomplete_receipt"
+    case missingProcess = "missing_process"
+    case missingBundle = "missing_bundle"
+    case unknownSensitivity = "unknown_sensitivity"
+    case missingFingerprint = "missing_fingerprint"
+    case missingElementReference = "missing_element_reference"
+    case missingRole = "missing_role"
+    case incompleteIdentifier = "incomplete_identifier"
+    case missingFallbackGeometry = "missing_fallback_geometry"
+    case missingFallbackLabels = "missing_fallback_labels"
+}
+
 /// Exhaustive, fail-closed target matching for correction readback.
 enum CorrectionTargetMatcher {
+    static func insufficientEvidenceReason(
+        delivery: CorrectionTargetIdentity,
+        observed: CorrectionTargetIdentity
+    ) -> CorrectionIdentityFailureReason? {
+        guard match(delivery: delivery, observed: observed) == .insufficientEvidence else { return nil }
+        if (delivery.processIdentifier ?? 0) <= 0 || (observed.processIdentifier ?? 0) <= 0 {
+            return .missingProcess
+        }
+        if delivery.bundleIdentifier?.isEmpty != false || observed.bundleIdentifier?.isEmpty != false {
+            return .missingBundle
+        }
+        if resolvedSensitivity(delivery) == nil || resolvedSensitivity(observed) == nil {
+            return .unknownSensitivity
+        }
+        guard let lhs = delivery.fingerprint, let rhs = observed.fingerprint else { return .missingFingerprint }
+        if delivery.elementIdentity != nil && observed.elementIdentity == nil {
+            return .missingElementReference
+        }
+        if delivery.elementIdentity != nil { return .missingRole }
+        if (lhs.identifierToken == nil) != (rhs.identifierToken == nil) { return .incompleteIdentifier }
+        if !equalNonNil(lhs.role, rhs.role) || !equalNonNil(lhs.subrole, rhs.subrole)
+            || !equalNonNil(lhs.frameBucket, rhs.frameBucket) {
+            return .missingFallbackGeometry
+        }
+        return .missingFallbackLabels
+    }
+
     static func match(
         delivery: CorrectionTargetIdentity,
         observed: CorrectionTargetIdentity
@@ -171,10 +220,10 @@ enum CorrectionTargetMatcher {
             return .mismatch
         }
 
-        guard delivery.processIdentifier != nil,
-              observed.processIdentifier != nil,
-              delivery.bundleIdentifier != nil,
-              observed.bundleIdentifier != nil,
+        guard (delivery.processIdentifier ?? 0) > 0,
+              (observed.processIdentifier ?? 0) > 0,
+              delivery.bundleIdentifier?.isEmpty == false,
+              observed.bundleIdentifier?.isEmpty == false,
               deliverySensitivity != nil,
               observedSensitivity != nil else {
             return .insufficientEvidence
@@ -183,6 +232,27 @@ enum CorrectionTargetMatcher {
         guard let deliveryFingerprint = delivery.fingerprint,
               let observedFingerprint = observed.fingerprint else {
             return .insufficientEvidence
+        }
+
+        switch (delivery.elementIdentity, observed.elementIdentity) {
+        case let (deliveryElement?, observedElement?):
+            guard deliveryElement == observedElement else { return .mismatch }
+            guard equalNonNil(deliveryFingerprint.role, observedFingerprint.role) else {
+                return conflicts(deliveryFingerprint.role, observedFingerprint.role)
+                    ? .mismatch : .insufficientEvidence
+            }
+            if conflicts(deliveryFingerprint.identifierToken, observedFingerprint.identifierToken) {
+                return .mismatch
+            }
+            // Exact field + window ownership replaces missing AX labels, never
+            // process/sensitivity checks or contradictory target metadata.
+            return strongIdentifierMatch(delivery: deliveryFingerprint, observed: observedFingerprint)
+        case (_?, nil):
+            return .insufficientEvidence
+        case (nil, _):
+            // A delivery admitted using metadata keeps those requirements.
+            // Newly available AX references cannot establish a past identity.
+            break
         }
 
         switch (deliveryFingerprint.identifierToken, observedFingerprint.identifierToken) {
@@ -385,13 +455,15 @@ extension PasteManager {
         let anchor: UTF16InsertionAnchor
         let preDeliveryFieldUTF16Length: Int
         let wholeFieldOwned: Bool
+        var elementIdentity: CorrectionElementIdentity? = nil
 
         var targetIdentity: CorrectionTargetIdentity {
             CorrectionTargetIdentity(
                 processIdentifier: targetProcessIdentifier,
                 bundleIdentifier: targetBundleIdentifier,
                 isSensitiveInput: isSensitiveInput,
-                fingerprint: targetFingerprint
+                fingerprint: targetFingerprint,
+                elementIdentity: elementIdentity
             )
         }
     }

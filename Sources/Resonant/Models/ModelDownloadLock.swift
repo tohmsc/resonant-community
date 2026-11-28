@@ -46,12 +46,9 @@ enum ModelDownloadLock {
     }
 
     private static func openAndLock() -> Int32? {
-        let url = MLModelConfigurationUtils.defaultModelsDirectory()
-            .appendingPathComponent(lockFileName)
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        let modelsDirectory = MLModelConfigurationUtils.defaultModelsDirectory()
+        let url = modelsDirectory.appendingPathComponent(lockFileName)
+        _ = ModelCacheBackupExclusion.excludeDirectory(modelsDirectory)
 
         let descriptor = open(url.path, O_CREAT | O_RDWR, 0o644)
         guard descriptor >= 0 else {

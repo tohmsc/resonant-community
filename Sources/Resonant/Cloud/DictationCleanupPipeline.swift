@@ -20,14 +20,29 @@ struct DictationCleanupPipeline {
     let cloudProcessingEnabled: Bool
     let lowLatencyMode: Bool
     let isLoggedIn: Bool
+    let hasUnlimitedAccess: Bool
+    let isProEntitlement: Bool
     let fallbackSenderName: String?
     let recentTexts: [String]
     /// Injectable result seams keep the orchestration testable without making
     /// network calls. Production leaves both nil and uses ConvexClient.
     var cleanupResultProvider: (() async -> ConvexClient.DictationCleanupResult)?
     var qualityRepairResultProvider: (() async -> ConvexClient.DictationQualityRepairResult)?
+    /// Direct on-device / Local AI / BYOK cleanup provider used when no hosted
+    /// cloud cleanup runs. Nil by default so unit tests stay deterministic.
+    var directAICleanupProvider: (@MainActor (_ transcript: String, _ contextHint: String?, _ dictionaryTerms: [String]) async -> (text: String, engineLabel: String)?)? = nil
     /// Per-surface cleanup latitude; `.standard` keeps today's behavior.
     var polishSettings: DictationPolishSettings = .standard
+    /// The dictation language setting and the user's dictionary terms, for
+    /// the local repairs' word decisions. Names on screen are added from
+    /// each result's context packet.
+    var language: String?
+    var dictionaryTerms: [String] = []
+    var finishingBudget: Duration = DictationFinishingMode.balanced.budget
+    /// The signed-in session the dictation belongs to. Cleanup and quality
+    /// repair run only while it is current; `nil` means the one signed in
+    /// when `resolve` starts.
+    var expectedSessionID: UUID?
 
     /// Notch progress callback; nil when the workflow UI is not visible.
     var onStage: ((_ progress: Double, _ stage: String) -> Void)?
@@ -39,6 +54,7 @@ struct DictationCleanupPipeline {
         result: TranscriptionResult,
         emailMode: CloudProcessingSupport.EmailDictationMode
     ) async -> Outcome {
+        let budget = DictationFinishingBudget(duration: finishingBudget)
         let cleanupProfile = CloudProcessingSupport.cleanupPromptProfile(
             appName: result.targetApp,
             bundleId: result.targetBundleId,
@@ -52,6 +68,11 @@ struct DictationCleanupPipeline {
         )
         let profileName = String(describing: cleanupProfile)
         let listIntentName = listIntent.rawValue
+        let pipelineSessionID = expectedSessionID ?? convexClient.authManager.activeSessionID
+        func sessionChanged() -> Bool {
+            guard let pipelineSessionID else { return false }
+            return convexClient.authManager.activeSessionID != pipelineSessionID
+        }
 
         func localOutcome(
             reason: String,
@@ -92,6 +113,11 @@ struct DictationCleanupPipeline {
             )
         }
 
+        // The dictation's account already ended: nothing goes to the cloud.
+        if let expectedSessionID, convexClient.authManager.activeSessionID != expectedSessionID {
+            return localOutcome(reason: "session_changed")
+        }
+
         if emailMode == .signoffOnly {
             return localOutcome(reason: "email_signoff_only")
         }
@@ -99,10 +125,6 @@ struct DictationCleanupPipeline {
         let polishLevel = polishSettings.level(for: cleanupProfile)
         if polishLevel == .verbatim {
             return localOutcome(reason: "polish_verbatim")
-        }
-
-        if lowLatencyMode {
-            return localOutcome(reason: "low_latency_mode")
         }
 
         if CloudProcessingSupport.shouldBypassCloudCleanupForShortDictation(
@@ -114,7 +136,34 @@ struct DictationCleanupPipeline {
 
         // Skip the network round-trip entirely when cloud cleanup can't run.
         guard cloudProcessingEnabled, isLoggedIn else {
+            if let directOutcome = await attemptDirectAICleanup(
+                transcript: transcript,
+                result: result,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                budget: budget
+            ) {
+                return directOutcome
+            }
             return localOutcome(reason: cloudProcessingEnabled ? "signed_out" : "cloud_disabled")
+        }
+
+        // Cloud cleanup is Pro-only. Trust the current entitlement snapshot
+        // here so free users stay on the no-network local path.
+        guard hasUnlimitedAccess else {
+            if let directOutcome = await attemptDirectAICleanup(
+                transcript: transcript,
+                result: result,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                budget: budget
+            ) {
+                return directOutcome
+            }
+            captureAnalytics?("cloud_processing_skipped", ["reason": "pro_required"])
+            return localOutcome(reason: "pro_required")
         }
 
         onStage?(0.5, "Cleaning up…")
@@ -123,11 +172,17 @@ struct DictationCleanupPipeline {
         let cloudContextPayload = CloudContextSanitizer.cleanupPayload(
             from: result.contextPacket
         )
-        let cleanupResult: ConvexClient.DictationCleanupResult
-        if let cleanupResultProvider {
-            cleanupResult = await cleanupResultProvider()
-        } else {
-            cleanupResult = await convexClient.processDictationCleanupDetailed(
+        var cleanupStarted = false
+        let cleanupResult = await budget.value {
+            if sessionChanged() {
+                return ConvexClient.DictationCleanupResult(
+                    text: nil,
+                    trace: .skipped(reason: "session_changed", profile: profileName, listIntent: listIntentName)
+                )
+            }
+            cleanupStarted = true
+            if let cleanupResultProvider { return await cleanupResultProvider() }
+            return await convexClient.processDictationCleanupDetailed(
                 transcript: transcript,
                 windowTitle: result.windowTitle,
                 appName: result.targetApp,
@@ -139,7 +194,18 @@ struct DictationCleanupPipeline {
                 cleanupProfileOverride: cleanupProfile,
                 pauseAnnotatedTranscript: result.pauseAnnotatedTranscript,
                 editExemplars: result.contextPacket?.editExemplars ?? [],
-                polishLevel: polishLevel
+                polishLevel: polishLevel,
+                allowFreeUsage: false,
+                expectedSessionID: pipelineSessionID
+            )
+        }
+        guard let cleanupResult else {
+            markLatency?("cloudCleanupEnd")
+            return localOutcome(
+                reason: Task.isCancelled ? "cancelled" : "finishing_deadline",
+                status: .fallbackLocal,
+                attempted: cleanupStarted,
+                cloudSubmission: cleanupStarted ? cloudContextPayload.personalizationSubmission : .none
             )
         }
         let cloudSubmission = cleanupResult.trace.attempted
@@ -195,6 +261,26 @@ struct DictationCleanupPipeline {
             )
         }
 
+        // The account changed after cleanup: no quality repair under another
+        // account, and the cleaned text is not used.
+        if sessionChanged() {
+            let fallback = localOutcome(
+                reason: "session_changed",
+                status: .fallbackLocal,
+                attempted: cleanupResult.trace.attempted,
+                accepted: false,
+                path: cleanupResult.trace.path,
+                clientDurationMs: cleanupResult.trace.clientDurationMs,
+                serverDurationMs: cleanupResult.trace.serverDurationMs,
+                cloudSubmission: cloudSubmission
+            )
+            var trace = fallback.cleanup
+            trace.qualityRepairAttempted = false
+            trace.qualityRepairAccepted = false
+            trace.qualityRepairRejectReason = "session_changed"
+            return Outcome(text: fallback.text, cleanup: trace)
+        }
+
         let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
             cleaned,
             mode: emailMode,
@@ -208,7 +294,66 @@ struct DictationCleanupPipeline {
             cleanupProfile: cleanupProfile,
             listIntent: listIntent,
             emailMode: emailMode,
-            cleanupTrace: cleanupTrace
+            cleanupTrace: cleanupTrace,
+            budget: budget,
+            expectedSessionID: pipelineSessionID
+        )
+    }
+
+    private func attemptDirectAICleanup(
+        transcript: String,
+        result: TranscriptionResult,
+        cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
+        listIntent: CloudProcessingSupport.ListIntent,
+        emailMode: CloudProcessingSupport.EmailDictationMode,
+        budget: DictationFinishingBudget
+    ) async -> Outcome? {
+        guard let directAICleanupProvider else { return nil }
+        onStage?(0.5, "Cleaning up…")
+        let contextHint = [result.targetApp, result.windowTitle]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " — ")
+        let terms = knownTerms(for: result)
+        let aiResult = await budget.value {
+            await directAICleanupProvider(transcript, contextHint.isEmpty ? nil : contextHint, terms)
+        }
+        guard case let .some(.some(resolved)) = aiResult else { return nil }
+        let candidate = resolved.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return nil }
+
+        let gateDecision = DictationCleanupCandidateGate.resolve(
+            original: transcript,
+            candidate: candidate
+        )
+        guard gateDecision.accepted else {
+            return nil
+        }
+
+        let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
+            candidate,
+            mode: emailMode,
+            fallbackSenderName: fallbackSenderName,
+            existingFieldContent: result.focusedFieldContent
+        )
+        let trace = DictationQualityTrace.Cleanup(
+            status: .accepted,
+            profile: String(describing: cleanupProfile),
+            listIntent: listIntent.rawValue,
+            attempted: true,
+            accepted: true,
+            path: resolved.engineLabel,
+            fallbackReason: nil,
+            sanitizerRejectReason: nil,
+            clientDurationMs: nil,
+            serverDurationMs: nil
+        )
+        return localQualityOutcome(
+            transcript: transcript,
+            normalizedText: normalized,
+            result: result,
+            cleanupProfile: cleanupProfile,
+            cleanupTrace: trace
         )
     }
 
@@ -221,7 +366,9 @@ struct DictationCleanupPipeline {
         cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
         listIntent: CloudProcessingSupport.ListIntent,
         emailMode: CloudProcessingSupport.EmailDictationMode,
-        cleanupTrace: DictationQualityTrace.Cleanup
+        cleanupTrace: DictationQualityTrace.Cleanup,
+        budget: DictationFinishingBudget,
+        expectedSessionID: UUID?
     ) async -> Outcome {
         let localQuality = localQualityOutcome(
             transcript: transcript,
@@ -240,7 +387,9 @@ struct DictationCleanupPipeline {
             candidateText: candidateText,
             profile: cleanupProfile,
             appKey: appKey,
-            surfaceKind: surfaceKind
+            surfaceKind: surfaceKind,
+            language: language,
+            knownTerms: knownTerms(for: result)
         )
 
         trace.qualityPolicy = lint.policy.mode.rawValue
@@ -254,10 +403,16 @@ struct DictationCleanupPipeline {
             return Outcome(text: candidateText, cleanup: trace)
         }
 
-        guard isLoggedIn,
-              cloudProcessingEnabled,
-              !lowLatencyMode
+        guard isProEntitlement,
+              cloudProcessingEnabled
         else {
+            return Outcome(text: candidateText, cleanup: trace)
+        }
+
+        if let expectedSessionID, convexClient.authManager.activeSessionID != expectedSessionID {
+            trace.qualityRepairAttempted = false
+            trace.qualityRepairAccepted = false
+            trace.qualityRepairRejectReason = "session_changed"
             return Outcome(text: candidateText, cleanup: trace)
         }
 
@@ -266,11 +421,14 @@ struct DictationCleanupPipeline {
         let cloudContextPayload = CloudContextSanitizer.cleanupPayload(
             from: result.contextPacket
         )
-        let repairResult: ConvexClient.DictationQualityRepairResult
-        if let qualityRepairResultProvider {
-            repairResult = await qualityRepairResultProvider()
-        } else {
-            repairResult = await convexClient.repairDictationQuality(
+        var repairStarted = false
+        let repairResult = await budget.value {
+            if let expectedSessionID, convexClient.authManager.activeSessionID != expectedSessionID {
+                return ConvexClient.DictationQualityRepairResult.notAttempted(reason: "session_changed")
+            }
+            repairStarted = true
+            if let qualityRepairResultProvider { return await qualityRepairResultProvider() }
+            return await convexClient.repairDictationQuality(
                 originalTranscript: transcript,
                 candidateText: candidateText,
                 issues: lint.issueCodes,
@@ -281,11 +439,19 @@ struct DictationCleanupPipeline {
                 bundleId: result.targetBundleId,
                 browserURL: result.browserURL,
                 dictionaryTerms: cloudContextPayload.biasTerms,
-                styleHint: cloudContextPayload.styleHint
+                styleHint: cloudContextPayload.styleHint,
+                expectedSessionID: expectedSessionID
             )
         }
         markLatency?("qualityRepairEnd")
 
+        guard let repairResult else {
+            trace.qualityRepairAttempted = repairStarted
+            if repairStarted { trace.recordCloudContextSubmission(cloudContextPayload.personalizationSubmission) }
+            trace.qualityRepairAccepted = false
+            trace.qualityRepairRejectReason = Task.isCancelled ? "cancelled" : "finishing_deadline"
+            return Outcome(text: candidateText, cleanup: trace)
+        }
         trace.qualityRepairAttempted = repairResult.attempted
         trace.qualityRepairAccepted = repairResult.accepted
         trace.qualityRepairRejectReason = repairResult.rejectReason
@@ -320,7 +486,9 @@ struct DictationCleanupPipeline {
             candidateText: normalizedRepair,
             profile: cleanupProfile,
             appKey: appKey,
-            surfaceKind: surfaceKind
+            surfaceKind: surfaceKind,
+            language: language,
+            knownTerms: knownTerms(for: result)
         )
         trace.qualityIssuesAfterRepair = postLint.issueCodes
         let repairDecision = DictationCleanupCandidateGate.resolve(
@@ -328,6 +496,7 @@ struct DictationCleanupPipeline {
             candidate: normalizedRepair
         )
         guard repairDecision.accepted else {
+            trace.wordBoundaryFusedSpanCount += repairDecision.wordBoundaryFusedSpanCount
             trace.qualityRepairAccepted = false
             trace.qualityRepairRejectReason = repairDecision.issue?.rawValue
                 ?? DictationQualityIssue.parallelClauseContentDeletion.rawValue
@@ -358,11 +527,15 @@ struct DictationCleanupPipeline {
             candidateText: normalizedText,
             profile: cleanupProfile,
             appKey: appKey,
-            surfaceKind: surfaceKind
+            surfaceKind: surfaceKind,
+            language: language,
+            knownTerms: knownTerms(for: result)
         )
         let locallyRepaired = DictationQualityLint.applyLocalRepairs(
             to: normalizedText,
-            policy: lint.policy
+            policy: lint.policy,
+            language: language,
+            knownTerms: knownTerms(for: result)
         )
         let postLocalLint = locallyRepaired == normalizedText
             ? lint
@@ -371,7 +544,9 @@ struct DictationCleanupPipeline {
                 candidateText: locallyRepaired,
                 profile: cleanupProfile,
                 appKey: appKey,
-                surfaceKind: surfaceKind
+                surfaceKind: surfaceKind,
+                language: language,
+                knownTerms: knownTerms(for: result)
             )
 
         var trace = cleanupTrace
@@ -380,6 +555,12 @@ struct DictationCleanupPipeline {
         trace.qualityLocalRepairApplied = locallyRepaired != normalizedText
         trace.qualityIssuesAfterLocalRepair = postLocalLint.issueCodes
         return Outcome(text: locallyRepaired, cleanup: trace)
+    }
+
+    /// Words the local repairs treat as words: the user's dictionary terms
+    /// and the names on screen.
+    private func knownTerms(for result: TranscriptionResult) -> [String] {
+        dictionaryTerms + (result.contextPacket?.entities.map(\.value) ?? [])
     }
 
     private func shouldAttemptQualityRepair(

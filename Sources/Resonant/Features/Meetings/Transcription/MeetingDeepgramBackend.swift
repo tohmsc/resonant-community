@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Cloud transcription backend for meetings. The existing meeting pipeline still
 /// owns capture, VAD, channel labeling, and post-processing; this backend sends
@@ -8,6 +9,14 @@ final class MeetingDeepgramBackend: MeetingTranscriptionBackend, @unchecked Send
     struct ConvexCredentials: Sendable, Equatable {
         let userID: String
         let bearerToken: String
+        /// The signed-in session these credentials belong to, when known.
+        let sessionID: UUID?
+
+        init(userID: String, bearerToken: String, sessionID: UUID? = nil) {
+            self.userID = userID
+            self.bearerToken = bearerToken
+            self.sessionID = sessionID
+        }
     }
 
     typealias CredentialsProvider = @Sendable () async -> ConvexCredentials?
@@ -22,7 +31,15 @@ final class MeetingDeepgramBackend: MeetingTranscriptionBackend, @unchecked Send
     private let credentialsProvider: CredentialsProvider
     private let baseURL: URL
     private let session: URLSession
-    private var prepared = false
+
+    /// Set by `prepare`: the account (user and session) the meeting belongs
+    /// to. Every segment is sent for that account only.
+    private struct State: Sendable {
+        var prepared = false
+        var pinnedUserID: String?
+        var pinnedSessionID: UUID?
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     init(
         credentialsProvider: @escaping CredentialsProvider = {
@@ -38,10 +55,26 @@ final class MeetingDeepgramBackend: MeetingTranscriptionBackend, @unchecked Send
 
     func prepare(onStatus: @Sendable (String) -> Void) async throws {
         onStatus("Preparing Deepgram cloud transcription...")
-        guard await credentialsProvider() != nil else {
+        guard let credentials = await credentialsProvider() else {
             throw MeetingDeepgramBackendError.missingCloudSession
         }
-        prepared = true
+        state.withLock {
+            $0 = State(prepared: true, pinnedUserID: credentials.userID, pinnedSessionID: credentials.sessionID)
+        }
+    }
+
+    func tearDown() async {
+        state.withLock { $0 = State() }
+    }
+
+    /// Whether `credentials` are still the account this backend was
+    /// prepared for (same user and same session).
+    private func matchesPinnedCredentials(_ credentials: ConvexCredentials) -> Bool {
+        state.withLock { state in
+            state.prepared
+                && credentials.userID == state.pinnedUserID
+                && credentials.sessionID == state.pinnedSessionID
+        }
     }
 
     func transcribe(_ samples: [Float], locale: Locale) async throws -> String {
@@ -50,11 +83,13 @@ final class MeetingDeepgramBackend: MeetingTranscriptionBackend, @unchecked Send
     }
 
     func transcribeSegments(_ samples: [Float], locale: Locale) async throws -> [MeetingTranscriptionSegment] {
-        guard prepared else {
+        guard state.withLock({ $0.prepared }) else {
             throw MeetingTranscriptionBackendError.notPrepared
         }
 
-        guard let credentials = await credentialsProvider() else {
+        // Signed out or another account (or session) since `prepare`: send
+        // nothing.
+        guard let credentials = await credentialsProvider(), matchesPinnedCredentials(credentials) else {
             throw MeetingDeepgramBackendError.missingCloudSession
         }
 
@@ -73,7 +108,18 @@ final class MeetingDeepgramBackend: MeetingTranscriptionBackend, @unchecked Send
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = requestBody
 
+        // Encoding took time: confirm the owner once more right before
+        // sending, and send with the token current now.
+        guard let sendCredentials = await credentialsProvider(), matchesPinnedCredentials(sendCredentials) else {
+            throw MeetingDeepgramBackendError.missingCloudSession
+        }
+        request.setValue("Bearer \(sendCredentials.bearerToken)", forHTTPHeaderField: "Authorization")
+
         let (data, response) = try await session.data(for: request)
+        // The account changed while the segment was out: drop its answer.
+        guard let currentCredentials = await credentialsProvider(), matchesPinnedCredentials(currentCredentials) else {
+            throw MeetingDeepgramBackendError.missingCloudSession
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw MeetingDeepgramBackendError.invalidResponse
         }
@@ -422,7 +468,7 @@ enum MeetingDeepgramBackendError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .missingCloudSession:
-            return "Deepgram cloud transcription requires signing in to Resonant."
+            return "Deepgram cloud transcription requires signing in to Resonant Pro."
         case .invalidResponse:
             return "Deepgram cloud transcription returned an invalid response."
         case .proxyError(let statusCode, let message):

@@ -1,23 +1,59 @@
 @preconcurrency import AVFoundation
 import Foundation
 import ObjCExceptionCatcher
+import os
 
 /// Records mic audio as linear PCM CAF in app-owned recovery storage.
 /// CAF supports an open-ended data chunk during recording, so a hard process
 /// kill leaves materially more recoverable audio than an unfinalized MP4/AAC
 /// container in the purgeable system temporary directory.
-/// Fires onLevelUpdate at ~20 Hz during recording.
+///
+/// A selected microphone is captured through one `AVCaptureAudioDataOutput`
+/// that `DictationCaptureSink` writes to disk. Starting a recording never
+/// reconfigures the capture session: attaching an `AVCaptureAudioFileOutput`
+/// at the press tore the graph down and rebuilt it, which stopped and
+/// restarted the device and intermittently left a session that recorded nothing.
+/// Fires onLevelUpdate at ~10 Hz during recording.
 @MainActor
 final class AudioRecorder: NSObject {
 
+    private static let log = Logger.resonant("AudioRecorder")
+
     var onLevelUpdate: ((Float) async -> Void)?
     var onWarmSessionReadyChange: ((Bool) -> Void)?
+
+    /// Instant-on: a warm session stays open and delivering between captures.
+    private let isLowLatencyModeEnabled: @MainActor () -> Bool
+
+    init(isLowLatencyModeEnabled: @escaping @MainActor () -> Bool = { SettingsManager.shared.lowLatencyMode }) {
+        self.isLowLatencyModeEnabled = isLowLatencyModeEnabled
+        super.init()
+    }
 
     private var levelTimer: Task<Void, Never>?
     private let captureQueue = AudioCaptureHardwareCoordinator.lifecycleQueue
     nonisolated private let warmRequestGenerationGate = AudioWarmRequestGenerationGate()
     private var captureLifecycle = AudioCaptureLifecycleStateMachine()
     private var activeCapture: AudioCaptureContext?
+
+    nonisolated let streamingAudio = DictationStreamingAudioBuffer()
+    func prepareStreamingCapture(enabled: Bool) {
+        if enabled { streamingAudio.begin() }
+        else { streamingAudio.reset() }
+    }
+    var previewAudioBuffer: DictationPreviewBuffer? { activeCapture?.previewSource?.buffer }
+
+    /// Destination for every microphone buffer. Armed at hotkey key-down so the
+    /// words spoken before `start` runs open the recording.
+    nonisolated let captureSink = DictationCaptureSink()
+    private var preRollArmTimeout: Task<Void, Never>?
+    /// A key-down that never becomes a capture (chord, cancelled tap) must not
+    /// leave the microphone's audio accumulating.
+    private static let preRollArmTimeout: Duration = .seconds(3)
+
+    /// True once words spoken now are kept even though `start` has not finished.
+    var isCapturingPreRoll: Bool { captureSink.hasAudio }
+    var firstRetainedAudioUptime: TimeInterval? { captureSink.firstAudioUptime ?? streamingAudio.firstAudioUptime }
 
     // Live warm-session AVFoundation objects are confined to `captureQueue`: created,
     // retained, and released ONLY inside captureQueue blocks. `nonisolated(unsafe)` opts them
@@ -26,6 +62,7 @@ final class AudioRecorder: NSObject {
     // never run on another thread concurrently with a new input's -[AVCaptureDevice open:].
     nonisolated(unsafe) private var warmSessionQueueOnly: AVCaptureSession?
     nonisolated(unsafe) private var warmInputQueueOnly: AVCaptureDeviceInput?
+    nonisolated(unsafe) private var warmPreviewSourceQueueOnly: DictationPreviewAudioSource?
     nonisolated(unsafe) private var warmSessionGenerationQueueOnly: UInt64?
     nonisolated(unsafe) private var warmSessionDeviceUIDQueueOnly: String?
 
@@ -33,6 +70,7 @@ final class AudioRecorder: NSObject {
     private var warmSessionReadyFlag = false
     private var warmSessionDeviceUID: String?
     private var warmSessionIntent: WarmUpIntent?
+    private var warmSessionPreviewEnabled = false
 
     // Monotonic, MainActor-only token. Bumped on every warmUp/teardown/promotion so a
     // superseded in-flight build can't flip readiness for a session that's being torn down.
@@ -47,30 +85,60 @@ final class AudioRecorder: NSObject {
     private(set) var lastCaptureDeviceName: String?
     private(set) var lastCaptureDeviceIsSystemDefault: Bool?
 
-    /// Dead-capture watchdog rebuilds performed during the most recent capture,
+    /// Stalled-capture rebuilds performed during the most recent capture,
     /// for telemetry. Reset on next start.
     private(set) var lastCaptureRestartCount: Int = 0
-    /// Fired after each dead-capture watchdog rebuild with whether the fresh
-    /// session started recording.
+    /// Audio kept from before `start` opened the file in the last capture,
+    /// for telemetry. Reset on next start.
+    private(set) var lastPreRollRecoveredMilliseconds: Int = 0
+    /// Fired after each stalled-capture rebuild with whether a fresh session started.
     var onDeadCaptureRestart: ((Bool) -> Void)?
+    /// Whether the last capture-session recording held any non-zero sample.
+    /// False means the microphone delivered only digital silence (a muted
+    /// device, or a capture graph a hardware change left behind). Nil for the
+    /// system-default backend or before a recording finished. Reset on next start.
+    private(set) var lastCaptureHadNonZeroAudio: Bool?
+    /// Rebuilds of the last capture made because it delivered only exact
+    /// zeros, for telemetry. Reset on next start.
+    private(set) var lastCaptureDigitalSilenceRestartCount: Int = 0
+
+    private var warmHealthMonitor: Task<Void, Never>?
+    private var warmReadySinceUptime: TimeInterval?
+    private var lastWarmRebuildUptime: TimeInterval?
+    /// An idle warm session that stopped delivering is rebuilt, so the next
+    /// press finds a live microphone instead of discovering a dead one.
+    private static let warmHealthCheckInterval: Duration = .seconds(2)
+    private static let warmStalledAfterSeconds: TimeInterval = 3
+    private static let minimumSecondsBetweenWarmRebuilds: TimeInterval = 15
+    /// The last idle rebuild made for digital silence, so a hardware-muted
+    /// microphone is rebuilt once rather than every 15 s. Cleared by an
+    /// explicit teardown (device or hardware change, sleep, settings).
+    private var warmDigitalSilenceRebuild: (deviceUID: String?, uptime: TimeInterval)?
 
     private static let minimumSystemDefaultRecordingDuration: TimeInterval = 0.3
     private static let minimumCaptureSessionRecordingDuration: TimeInterval = 0.3
-    private static let captureSessionStartGraceDuration: TimeInterval = 1.0
-    private static let captureSessionStartAcknowledgementTimeoutNanoseconds: UInt64 = 1_000_000_000
+    /// How long `start` waits for the first kept buffer before returning. A
+    /// promoted session that stays silent this long is rebuilt at once.
+    private static let promotedFirstAudioWait: TimeInterval = 0.3
+    private static let coldFirstAudioWait: TimeInterval = 1.0
+    /// Buffers lag the microphone by a few tens of ms; stop waits this long at
+    /// most for the audio spoken up to the stop request to arrive.
+    private static let stopTailDrainTimeout: TimeInterval = 0.12
     private static let startupCancellationJoinTimeoutNanoseconds: UInt64 = 250_000_000
     private static let deadCaptureRestartSettleTimeout: TimeInterval = 2.0
 
     /// 16 kHz mono 16-bit little-endian linear PCM — the transcriber's native input.
-    private static let captureAudioSettings: [String: Any] = [
-        AVFormatIDKey: Int(kAudioFormatLinearPCM),
-        AVSampleRateKey: 16_000.0,
-        AVNumberOfChannelsKey: 1,
-        AVLinearPCMBitDepthKey: 16,
-        AVLinearPCMIsFloatKey: false,
-        AVLinearPCMIsBigEndianKey: false,
-        AVLinearPCMIsNonInterleaved: false,
-    ]
+    nonisolated private static var captureAudioSettings: [String: Any] {
+        [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+    }
 
     // MARK: - Warm session
 
@@ -95,20 +163,6 @@ final class AudioRecorder: NSObject {
         }
     }
 
-    /// Bounded window `start(...)` grants an in-flight speculative warm build
-    /// before falling back to a cold path. A promoted running session records
-    /// immediately; a cold start pays device-open plus hardware ramp, so a
-    /// short wait is usually cheaper than falling back.
-    enum WarmPromotionWaitPolicy {
-        static let pollIntervalNanoseconds: UInt64 = 10_000_000
-
-        static func waitBudget(isSystemDefaultMic: Bool) -> Duration {
-            // Cold fallback for the default mic (AVAudioRecorder) is cheaper
-            // than a fresh AVCaptureSession, so it gets a tighter budget.
-            isSystemDefaultMic ? .milliseconds(200) : .milliseconds(400)
-        }
-    }
-
     @discardableResult
     private func advanceWarmGeneration() -> UInt64 {
         warmGeneration &+= 1
@@ -117,14 +171,16 @@ final class AudioRecorder: NSObject {
     }
 
     func warmUp(selectedInputDeviceUID: String?, intent: WarmUpIntent = .persistent) {
-        let isSystemDefault = selectedInputDeviceUID == nil
-            || selectedInputDeviceUID == AVCaptureDevice.default(for: .audio)?.uniqueID
-
         // Persistent warming of the default mic is reserved for low-latency
-        // mode. Custom mics always warm; an imminent capture may warm anything.
-        if intent == .persistent, isSystemDefault, !SettingsManager.shared.lowLatencyMode {
-            teardownWarmSession()
-            return
+        // mode. Avoid a default-device lookup on speculative key-down when a
+        // concrete route is already known.
+        if intent == .persistent {
+            let isSystemDefault = selectedInputDeviceUID == nil
+                || selectedInputDeviceUID == AVCaptureDevice.default(for: .audio)?.uniqueID
+            if isSystemDefault, !isLowLatencyModeEnabled() {
+                teardownWarmSession()
+                return
+            }
         }
 
         // A speculative build must never trigger the microphone TCC prompt —
@@ -136,8 +192,13 @@ final class AudioRecorder: NSObject {
 
         // Resolve to a concrete UID so the warm session and subsequent recording can match.
         let resolvedUID = selectedInputDeviceUID ?? AVCaptureDevice.default(for: .audio)?.uniqueID
+        if let silenceRebuild = warmDigitalSilenceRebuild, silenceRebuild.deviceUID != resolvedUID {
+            warmDigitalSilenceRebuild = nil
+        }
 
-        if warmSessionReadyFlag, warmSessionDeviceUID == resolvedUID {
+        let previewEnabled = SettingsManager.shared.liveTranscriptPreviewEnabled
+        if warmSessionIntent != nil, warmSessionDeviceUID == resolvedUID,
+           warmSessionPreviewEnabled == previewEnabled {
             // A capture-time speculative request may reuse a persistent warm
             // session, but must not downgrade its ownership. Otherwise a
             // failed capture start leaves the session live while AppState is
@@ -147,7 +208,7 @@ final class AudioRecorder: NSObject {
                 requested: intent
             )
             warmSessionIntent = mergedIntent
-            onWarmSessionReadyChange?(mergedIntent == .persistent)
+            onWarmSessionReadyChange?(warmSessionReadyFlag && mergedIntent == .persistent)
             return
         }
 
@@ -158,9 +219,14 @@ final class AudioRecorder: NSObject {
         warmSessionReadyFlag = false
         warmSessionDeviceUID = resolvedUID
         warmSessionIntent = intent
+        warmSessionPreviewEnabled = previewEnabled
         onWarmSessionReadyChange?(false)
 
         let requestedInputDeviceUID = selectedInputDeviceUID
+        // Instant-on keeps the graph running so the first buffer after a
+        // press is already flowing. Otherwise the output stays off until a
+        // key-down arms the sink.
+        let keepsDelivering = isLowLatencyModeEnabled()
         captureQueue.async { [weak self] in
             guard let self else { return }
 
@@ -213,7 +279,15 @@ final class AudioRecorder: NSObject {
                 return
             }
             session.addInput(createdInput)
+            // The data output is the session's only output and is the same
+            // one the recording uses, so promotion changes nothing in the graph.
+            let previewSource = DictationPreviewAudioSource.attach(
+                to: session,
+                sink: self.captureSink,
+                stream: self.streamingAudio
+            )
             session.commitConfiguration()
+            previewSource?.setCaptureEnabled(keepsDelivering || self.captureSink.isArmed)
 
             session.startRunning()
             guard session.isRunning else {
@@ -225,6 +299,7 @@ final class AudioRecorder: NSObject {
             // this serial queue (in releaseWarmSessionObjectsOnQueue or promotion).
             self.warmSessionQueueOnly = session
             self.warmInputQueueOnly = createdInput
+            self.warmPreviewSourceQueueOnly = previewSource
             self.warmSessionGenerationQueueOnly = generation
             self.warmSessionDeviceUIDQueueOnly = resolvedUID
 
@@ -235,11 +310,15 @@ final class AudioRecorder: NSObject {
     }
 
     func teardownWarmSession() {
+        // An explicit teardown (device or hardware change, sleep, settings)
+        // earns a digitally silent microphone another rebuild.
+        warmDigitalSilenceRebuild = nil
         // Supersede any in-flight warm create and clear MainActor-visible readiness.
         advanceWarmGeneration()
         warmSessionReadyFlag = false
         warmSessionDeviceUID = nil
         warmSessionIntent = nil
+        stopWarmHealthMonitor()
         onWarmSessionReadyChange?(false)
 
         // Release the live AV objects on the serial queue so the input's KVO removeObserver on
@@ -268,6 +347,7 @@ final class AudioRecorder: NSObject {
         }
         warmSessionQueueOnly = nil
         warmInputQueueOnly = nil
+        warmPreviewSourceQueueOnly = nil
         warmSessionGenerationQueueOnly = nil
         warmSessionDeviceUIDQueueOnly = nil
     }
@@ -278,6 +358,70 @@ final class AudioRecorder: NSObject {
         warmSessionReadyFlag = true
         if warmSessionIntent == .persistent {
             onWarmSessionReadyChange?(true)
+            startWarmHealthMonitor(generation: generation)
+        }
+    }
+
+    private func startWarmHealthMonitor(generation: UInt64) {
+        stopWarmHealthMonitor()
+        guard isLowLatencyModeEnabled() else { return }
+        warmReadySinceUptime = ProcessInfo.processInfo.systemUptime
+        warmHealthMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.warmHealthCheckInterval)
+                guard !Task.isCancelled, let self else { return }
+                self.rebuildStalledWarmSessionIfNeeded(generation: generation)
+            }
+        }
+    }
+
+    private func stopWarmHealthMonitor() {
+        warmHealthMonitor?.cancel()
+        warmHealthMonitor = nil
+        warmReadySinceUptime = nil
+    }
+
+    private func rebuildStalledWarmSessionIfNeeded(generation: UInt64) {
+        guard warmGeneration == generation, warmSessionReadyFlag,
+              warmSessionIntent == .persistent,
+              isLowLatencyModeEnabled(),
+              captureLifecycle.phase == .idle || captureLifecycle.phase == .terminal,
+              let readySince = warmReadySinceUptime else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let lastDelivery = captureSink.lastDeliveryUptime
+        let lastActivity = max(readySince, lastDelivery ?? 0)
+        let isStalled = now - lastActivity >= Self.warmStalledAfterSeconds
+        let deviceUID = warmSessionDeviceUID
+        var isDigitallySilent = false
+        if !isStalled {
+            let previousSilenceRebuild = warmDigitalSilenceRebuild?.deviceUID == deviceUID
+                ? warmDigitalSilenceRebuild?.uptime
+                : nil
+            isDigitallySilent = CaptureStallPolicy.isWarmSessionDigitallySilent(
+                secondsSinceSessionStart: now - readySince,
+                secondsSinceLastDelivery: lastDelivery.map { now - $0 },
+                secondsSinceDigitalSilenceBegan: captureSink.digitalSilenceStartUptime.map { now - $0 }
+            ) && CaptureStallPolicy.mayRebuildWarmSessionForDigitalSilence(
+                secondsSincePreviousSilenceRebuild: previousSilenceRebuild.map { now - $0 },
+                secondsSinceLastNonZeroDelivery: captureSink.lastNonZeroDeliveryUptime.map { now - $0 }
+            )
+        }
+        guard isStalled || isDigitallySilent else { return }
+        if let lastRebuild = lastWarmRebuildUptime,
+           now - lastRebuild < Self.minimumSecondsBetweenWarmRebuilds {
+            return
+        }
+        lastWarmRebuildUptime = now
+        if isDigitallySilent {
+            Self.log.error("Warm microphone session delivers only digital silence; rebuilding it once")
+        } else {
+            Self.log.error("Warm microphone session stopped delivering audio; rebuilding it")
+        }
+        teardownWarmSession()
+        warmUp(selectedInputDeviceUID: deviceUID, intent: .persistent)
+        if isDigitallySilent {
+            // Set after the teardown, which clears it for explicit teardowns.
+            warmDigitalSilenceRebuild = (deviceUID, now)
         }
     }
 
@@ -290,6 +434,45 @@ final class AudioRecorder: NSObject {
         onWarmSessionReadyChange?(false)
     }
 
+    // MARK: - Pre-roll
+
+    /// Starts keeping what the microphone hears, from the hotkey press on.
+    /// `start` writes it to the head of the recording. A no-op while a
+    /// capture is in flight; without a warm session the first audio arrives
+    /// once one is built.
+    func armPreRoll() {
+        guard captureLifecycle.phase == .idle || captureLifecycle.phase == .terminal else { return }
+        captureSink.arm()
+        captureQueue.async { [weak self] in
+            self?.warmPreviewSourceQueueOnly?.setCaptureEnabled(true)
+        }
+        preRollArmTimeout?.cancel()
+        preRollArmTimeout = Task { [weak self] in
+            try? await Task.sleep(for: Self.preRollArmTimeout)
+            guard !Task.isCancelled, let self,
+                  self.captureLifecycle.phase == .idle || self.captureLifecycle.phase == .terminal
+            else { return }
+            self.disarmPreRoll()
+        }
+    }
+
+    private func disarmPreRoll() {
+        if captureLifecycle.phase == .idle || captureLifecycle.phase == .terminal { streamingAudio.reset() }
+        preRollArmTimeout?.cancel()
+        preRollArmTimeout = nil
+        retirePreRoll()
+    }
+
+    /// Drops audio that never became a recording and returns a warm session
+    /// to its idle delivery state.
+    private func retirePreRoll() {
+        captureSink.disarm()
+        let keepsDelivering = isLowLatencyModeEnabled()
+        captureQueue.async { [weak self] in
+            self?.warmPreviewSourceQueueOnly?.setCaptureEnabled(keepsDelivering)
+        }
+    }
+
     // MARK: - Start
 
     func start(
@@ -298,9 +481,14 @@ final class AudioRecorder: NSObject {
         recordingRetention: DictationRecordingRetentionPolicy = .recoverable
     ) async throws -> URL {
         didUseWarmSession = false
+        preRollArmTimeout?.cancel()
+        preRollArmTimeout = nil
         lastCaptureDeviceName = nil
         lastCaptureDeviceIsSystemDefault = nil
         lastCaptureRestartCount = 0
+        lastCaptureDigitalSilenceRestartCount = 0
+        lastCaptureHadNonZeroAudio = nil
+        lastPreRollRecoveredMilliseconds = 0
 
         // A completed context stays installed so late stop/cancel callers can still join
         // its cached terminal operation. It is retired only when the next start begins.
@@ -363,7 +551,7 @@ final class AudioRecorder: NSObject {
         // bump also strands any still-in-flight build, whose stored session is
         // then released by the FIFO capture queue.
         defer {
-            if !SettingsManager.shared.lowLatencyMode {
+            if !isLowLatencyModeEnabled() {
                 teardownWarmSession()
             }
         }
@@ -380,9 +568,8 @@ final class AudioRecorder: NSObject {
             )?.localizedName
             SentryManager.shared.micCaptureStart(deviceName: resolvedDeviceName)
 
-            // If we have a running warm session (custom mic OR default mic via low-latency),
-            // promote it through the capture-session path. Otherwise fall through to
-            // AVAudioRecorder for the default mic — zero regression for users not opted in.
+            // Promote a matching warm session when available. Concrete device
+            // requests always bind that device; only nil opts into OS routing.
             let defaultMicUID = AVCaptureDevice.default(for: .audio)?.uniqueID
             let resolvedUID = selectedInputDeviceUID ?? defaultMicUID
             lastCaptureDeviceName = resolvedDeviceName
@@ -390,27 +577,9 @@ final class AudioRecorder: NSObject {
             lastCaptureDeviceIsSystemDefault = selectedInputDeviceUID == nil
                 || selectedInputDeviceUID == defaultMicUID
 
-            // A speculative warm build for this device may still be ramping —
-            // grant it a bounded window before paying for a cold start.
-            if !warmSessionReadyFlag, warmSessionDeviceUID == resolvedUID, resolvedUID != nil {
-                let clock = ContinuousClock()
-                let deadline = clock.now.advanced(
-                    by: WarmPromotionWaitPolicy.waitBudget(
-                        isSystemDefaultMic: resolvedUID == defaultMicUID
-                    )
-                )
-                while !warmSessionReadyFlag,
-                      warmSessionDeviceUID == resolvedUID,
-                      clock.now < deadline,
-                      owns(context),
-                      !context.cancellationRequested,
-                      !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: WarmPromotionWaitPolicy.pollIntervalNanoseconds)
-                }
-                guard owns(context) else { throw CancellationError() }
-                guard !context.cancellationRequested else { throw CancellationError() }
-            }
-
+            // Promotion joins the same lifecycle queue as warm construction.
+            // Resolve it there directly instead of polling MainActor readiness
+            // every 10 ms before enqueuing the actual start operation.
             let shouldResolveMatchingWarmBuild = AudioWarmPromotionPolicy
                 .shouldResolveOnCaptureQueue(
                     requestedDeviceUID: warmSessionDeviceUID,
@@ -419,8 +588,8 @@ final class AudioRecorder: NSObject {
 
             let url: URL
             if shouldResolveMatchingWarmBuild, let deviceUID = resolvedUID {
-                // The MainActor readiness hop can lose the bounded race even though the
-                // matching warm build is immediately ahead of us on captureQueue. Resolve
+                // The MainActor readiness notification may not have run even though the
+                // matching warm build completed on captureQueue. Resolve
                 // that generation on the queue: promote it if it completed, otherwise
                 // retire its objects before constructing the cold capture-session fallback.
                 context.backend = .captureSession
@@ -429,9 +598,9 @@ final class AudioRecorder: NSObject {
                     outputURL: outputURL,
                     context: context
                 )
-            } else if let selectedInputDeviceUID,
-                      selectedInputDeviceUID != defaultMicUID {
-                // Treat an explicitly selected default microphone the same as "System Default".
+            } else if let selectedInputDeviceUID {
+                // Bind a concrete route even if it currently equals the OS default.
+                // A default-input change must not silently switch an active capture.
                 context.backend = .captureSession
                 url = try await startCaptureSessionRecording(
                     selectedInputDeviceUID: selectedInputDeviceUID,
@@ -452,6 +621,7 @@ final class AudioRecorder: NSObject {
             }
             return url
         } catch {
+            retirePreRoll()
             cleanupCaptureResources(context, deleteRecording: true)
             if owns(context), !context.finalizationOperation.isStarted {
                 _ = captureLifecycle.markTerminal(context.generation)
@@ -468,6 +638,8 @@ final class AudioRecorder: NSObject {
         context: AudioCaptureContext
     ) async throws -> URL {
         stopLevelPolling()
+        // This backend records through AVAudioRecorder, not the sink.
+        retirePreRoll()
 
         let url = outputURL
         context.outputURL = url
@@ -532,25 +704,9 @@ final class AudioRecorder: NSObject {
         context.outputURL = url
         context.captureDeviceUID = selectedInputDeviceUID
 
-        let startBarrier = AudioCaptureStartBarrier(generation: context.generation)
-        context.captureStartBarrier = startBarrier
-        let recordingDelegate = CaptureRecordingDelegate(startBarrier: startBarrier)
-        recordingDelegate.onFinish = { [weak self, weak context] finishedURL, error in
-            Task { @MainActor [weak self, weak context] in
-                guard let self, let context else { return }
-                self.handleCaptureRecordingFinished(
-                    outputURL: finishedURL,
-                    error: error,
-                    context: context
-                )
-            }
-        }
-
-        let audioSettings = Self.captureAudioSettings
-
         // Capture the exact matching warm generation before superseding its MainActor
         // readiness notification. The FIFO capture queue can then promote that generation
-        // even if the bounded MainActor poll lost the completion race.
+        // even if its MainActor readiness notification has not run yet.
         let warmPromotionGeneration = warmSessionDeviceUID == selectedInputDeviceUID
             ? warmGeneration
             : nil
@@ -558,159 +714,197 @@ final class AudioRecorder: NSObject {
         warmSessionReadyFlag = false
         warmSessionDeviceUID = nil
         warmSessionIntent = nil
+        stopWarmHealthMonitor()
         onWarmSessionReadyChange?(false)
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        let sink = captureSink
+        let streamingAudio = streamingAudio
+        let started: StartedCaptureSession = try await withCheckedThrowingContinuation { continuation in
             captureQueue.async {
-                var sessionForCleanup: AVCaptureSession?
-                var outputForCleanup: AVCaptureAudioFileOutput?
+                var promoted: BuiltCaptureSession?
+                if AudioWarmPromotionPolicy.canPromote(
+                    requestedGeneration: warmPromotionGeneration,
+                    requestedDeviceUID: selectedInputDeviceUID,
+                    builtGeneration: self.warmSessionGenerationQueueOnly,
+                    builtDeviceUID: self.warmSessionDeviceUIDQueueOnly
+                ),
+                   let session = self.warmSessionQueueOnly,
+                   let input = self.warmInputQueueOnly,
+                   let source = self.warmPreviewSourceQueueOnly,
+                   session.isRunning,
+                   Self.isWorthPromoting(source, sink: sink) {
+                    // Ownership transfers to the active recording; clear queue-confined refs.
+                    promoted = BuiltCaptureSession(session: session, input: input, source: source)
+                    self.warmSessionQueueOnly = nil
+                    self.warmInputQueueOnly = nil
+                    self.warmPreviewSourceQueueOnly = nil
+                    self.warmSessionGenerationQueueOnly = nil
+                    self.warmSessionDeviceUIDQueueOnly = nil
+                } else {
+                    // Not promoting (or warm objects gone or stalled): release them
+                    // on this queue before opening the device again.
+                    self.releaseWarmSessionObjectsOnQueue()
+                }
+
+                var token: UInt64?
                 do {
-                    let session: AVCaptureSession
-                    let input: AVCaptureDeviceInput
-                    let didPromoteWarmSession: Bool
-
-                    if AudioWarmPromotionPolicy.canPromote(
-                        requestedGeneration: warmPromotionGeneration,
-                        requestedDeviceUID: selectedInputDeviceUID,
-                        builtGeneration: self.warmSessionGenerationQueueOnly,
-                        builtDeviceUID: self.warmSessionDeviceUIDQueueOnly
-                    ),
-                       let promotedSession = self.warmSessionQueueOnly,
-                       let promotedInput = self.warmInputQueueOnly,
-                       promotedSession.isRunning {
-                        session = promotedSession
-                        input = promotedInput
-                        didPromoteWarmSession = true
-                        // Ownership transfers to the active recording; clear queue-confined refs.
-                        self.warmSessionQueueOnly = nil
-                        self.warmInputQueueOnly = nil
-                        self.warmSessionGenerationQueueOnly = nil
-                        self.warmSessionDeviceUIDQueueOnly = nil
+                    // The file is open before a cold device starts, so its
+                    // first buffer is already part of the recording.
+                    let recordingToken = try sink.beginRecording(to: url)
+                    token = recordingToken
+                    let built: BuiltCaptureSession
+                    if let promoted {
+                        promoted.source.setCaptureEnabled(true)
+                        built = promoted
                     } else {
-                        // Not promoting (or warm objects gone): release any stale warm objects
-                        // on this queue, then build fresh ones.
-                        self.releaseWarmSessionObjectsOnQueue()
-                        didPromoteWarmSession = false
-
-                        let device = AudioInputDeviceManager.resolveCaptureDevice(uid: selectedInputDeviceUID)
-                        guard let device else {
-                            throw AudioRecorderError.noInputDevice
-                        }
-
-                        input = try AVCaptureDeviceInput(device: device)
-                        session = AVCaptureSession()
-                        session.beginConfiguration()
-                        guard session.canAddInput(input) else {
-                            session.commitConfiguration()
-                            throw AudioRecorderError.startFailed
-                        }
-                        session.addInput(input)
-                        session.commitConfiguration()
-                        session.startRunning()
+                        built = try Self.buildCaptureSession(
+                            deviceUID: selectedInputDeviceUID,
+                            sink: sink,
+                            stream: streamingAudio,
+                            reusing: nil
+                        )
                     }
-                    sessionForCleanup = session
-
-                    guard session.isRunning else {
-                        throw AudioRecorderError.startFailed
-                    }
-
-                    session.beginConfiguration()
-                    let output = AVCaptureAudioFileOutput()
-                    outputForCleanup = output
-                    output.audioSettings = audioSettings
-                    guard session.canAddOutput(output) else {
-                        session.commitConfiguration()
-                        throw AudioRecorderError.startFailed
-                    }
-                    session.addOutput(output)
-                    session.commitConfiguration()
-
-                    output.metadata = [] // Reduce likelihood of _avMetadataToID3Metadata crash
-
-                    // AVCaptureAudioFileOutput.startRecording can throw an uncatchable
-                    // NSException in _avMetadataToID3Metadata on macOS 15+.
-                    // Wrap in ObjC @try/@catch to prevent a hard crash.
-                    if ObjCTryCatch({
-                        output.startRecording(to: url, outputFileType: .caf, recordingDelegate: recordingDelegate)
-                    }) != nil {
-                        session.removeOutput(output)
-                        throw AudioRecorderError.startFailed
-                    }
-
-                    Task { @MainActor in
-                        guard self.owns(context),
-                              !context.cancellationRequested,
-                              context.captureStartBarrier === startBarrier else {
-                            _ = startBarrier.resolve(.cancelled)
-                            recordingDelegate.onFinish = nil
-                            self.captureQueue.async {
-                                if output.isRecording {
-                                    output.stopRecording()
-                                }
-                                if session.isRunning {
-                                    session.stopRunning()
-                                }
-                                withExtendedLifetime((session, input, output)) {}
-                            }
-                            if context.cancellationRequested {
-                                continuation.resume(throwing: CancellationError())
-                            } else {
-                                continuation.resume(throwing: AudioRecorderError.startFailed)
-                            }
-                            return
-                        }
-
-                        context.captureSession = session
-                        context.captureInput = input
-                        context.captureFileOutput = output
-                        context.captureRecordingDelegate = recordingDelegate
-                        self.didUseWarmSession = didPromoteWarmSession
-                        continuation.resume(returning: ())
-                    }
+                    continuation.resume(returning: StartedCaptureSession(
+                        built: built,
+                        token: recordingToken,
+                        didPromoteWarmSession: promoted != nil
+                    ))
                 } catch {
-                    recordingDelegate.onFinish = nil
-                    _ = startBarrier.resolve(.cancelled)
-                    if let outputForCleanup, outputForCleanup.isRecording {
-                        outputForCleanup.stopRecording()
+                    if let token { sink.abort(token) }
+                    if let promoted, promoted.session.isRunning {
+                        promoted.session.stopRunning()
                     }
-                    if let sessionForCleanup, sessionForCleanup.isRunning {
-                        sessionForCleanup.stopRunning()
-                    }
-                    Task { @MainActor in
-                        continuation.resume(throwing: error)
-                    }
+                    continuation.resume(throwing: error)
                 }
             }
         }
 
-        let startOutcome = await startBarrier.wait(
-            timeoutNanoseconds: Self.captureSessionStartAcknowledgementTimeoutNanoseconds
-        )
-        switch startOutcome {
-        case .started(let startedURL, let startedAt):
-            guard startedURL.standardizedFileURL == url.standardizedFileURL else {
-                throw AudioRecorderError.startFailed
-            }
-            guard owns(context),
-                  !context.cancellationRequested,
-                  startBarrier.generation == context.generation,
-                  context.captureStartBarrier === startBarrier,
-                  context.captureFileOutput != nil else {
-                if context.cancellationRequested {
-                    throw CancellationError()
+        guard owns(context), !context.cancellationRequested else {
+            let built = started.built
+            captureQueue.async {
+                sink.abort(started.token)
+                if built.session.isRunning {
+                    built.session.stopRunning()
                 }
-                throw AudioRecorderError.startFailed
+                withExtendedLifetime(built) {}
             }
-            context.recordingStartedAt = startedAt
-            startLevelPolling()
-            return url
-        case .finishedBeforeStart(let reason):
-            throw AudioRecorderError.finishFailed(reason)
-        case .timedOut:
-            throw AudioRecorderError.finishFailed("recording start was not acknowledged")
-        case .cancelled:
-            throw CancellationError()
+            throw context.cancellationRequested ? CancellationError() : AudioRecorderError.startFailed
         }
+
+        context.captureSession = started.built.session
+        context.captureInput = started.built.input
+        context.previewSource = started.built.source
+        context.sinkToken = started.token
+        context.recordingStartedAt = Date()
+        didUseWarmSession = started.didPromoteWarmSession
+
+        let hasAudio = await waitForFirstKeptAudio(
+            timeout: started.didPromoteWarmSession
+                ? Self.promotedFirstAudioWait
+                : Self.coldFirstAudioWait,
+            context: context
+        )
+        guard owns(context), !context.cancellationRequested else {
+            throw context.cancellationRequested ? CancellationError() : AudioRecorderError.startFailed
+        }
+        if !hasAudio, started.didPromoteWarmSession, !context.backendRestartInFlight {
+            // The warm session was running but is not delivering. Rebuild now
+            // instead of leaving the stall watchdog to notice a second later.
+            Self.log.error("Promoted warm session delivered no audio; rebuilding the capture session")
+            beginStalledCaptureRestart(context: context)
+        }
+        startLevelPolling()
+        return url
+    }
+
+    /// A warm session is promoted when it is delivering audio now, or when
+    /// its output was switched on too recently to have delivered yet. One
+    /// that delivers on schedule but only exact zeros is left for a fresh
+    /// session: a hardware change can leave such a graph behind, and
+    /// promoting it records nothing.
+    nonisolated private static func isWorthPromoting(
+        _ source: DictationPreviewAudioSource,
+        sink: DictationCaptureSink
+    ) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let enabledSince = source.enabledSinceUptime else { return true }
+        if now - enabledSince < CaptureStallPolicy.firstBufferGraceSeconds { return true }
+        let secondsSinceLastDelivery = sink.lastDeliveryUptime.map { now - $0 }
+        guard CaptureStallPolicy.isWarmSessionDelivering(
+            secondsSinceLastDelivery: secondsSinceLastDelivery
+        ) else { return false }
+        if CaptureStallPolicy.isWarmSessionDigitallySilent(
+            secondsSinceSessionStart: now - enabledSince,
+            secondsSinceLastDelivery: secondsSinceLastDelivery,
+            secondsSinceDigitalSilenceBegan: sink.digitalSilenceStartUptime.map { now - $0 }
+        ) {
+            log.error("Warm microphone session delivers only digital silence; starting a fresh session")
+            return false
+        }
+        return true
+    }
+
+    /// Builds and starts a session whose only output feeds `sink`. Runs on the capture queue.
+    nonisolated private static func buildCaptureSession(
+        deviceUID: String,
+        sink: DictationCaptureSink,
+        stream: DictationStreamingAudioBuffer,
+        reusing existingSource: DictationPreviewAudioSource?
+    ) throws -> BuiltCaptureSession {
+        guard let device = AudioInputDeviceManager.resolveCaptureDevice(uid: deviceUID) else {
+            throw AudioRecorderError.noInputDevice
+        }
+        var input: AVCaptureDeviceInput?
+        var creationError: Error?
+        let exception = ObjCTryCatch {
+            do {
+                input = try AVCaptureDeviceInput(device: device)
+            } catch {
+                creationError = error
+            }
+        }
+        guard exception == nil, let input else {
+            throw creationError ?? AudioRecorderError.startFailed
+        }
+
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            throw AudioRecorderError.startFailed
+        }
+        session.addInput(input)
+        guard let source = DictationPreviewAudioSource.attach(
+            to: session,
+            reusing: existingSource,
+            sink: sink,
+            stream: stream
+        ) else {
+            session.commitConfiguration()
+            throw AudioRecorderError.startFailed
+        }
+        session.commitConfiguration()
+        source.setCaptureEnabled(true)
+        session.startRunning()
+        guard session.isRunning else {
+            throw AudioRecorderError.startFailed
+        }
+        return BuiltCaptureSession(session: session, input: input, source: source)
+    }
+
+    private func waitForFirstKeptAudio(
+        timeout: TimeInterval,
+        context: AudioCaptureContext
+    ) async -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !captureSink.hasAudio {
+            guard owns(context), !context.cancellationRequested,
+                  ProcessInfo.processInfo.systemUptime < deadline else {
+                return captureSink.hasAudio
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
     }
 
     func reserveRecoveryCaptureURL() throws -> URL {
@@ -732,8 +926,14 @@ final class AudioRecorder: NSObject {
 
     // MARK: - Stop
 
-    func stop() async throws -> URL? {
+    func stop(effectiveEndUptime: TimeInterval? = nil) async throws -> URL? {
         guard let context = activeCapture else { return nil }
+        if context.requestedEffectiveEndUptime == nil {
+            context.requestedEffectiveEndUptime = effectiveEndUptime
+        }
+        if effectiveEndUptime != nil {
+            streamingAudio.seal()
+        }
         guard captureLifecycle.requestFinalization(context.generation, intent: .stop) else {
             return nil
         }
@@ -767,7 +967,6 @@ final class AudioRecorder: NSObject {
         let startupIsIncomplete = context.startOperation.isStarted
             && !context.startOperation.isCompleted
         context.cancellationRequested = true
-        _ = context.captureStartBarrier?.resolve(.cancelled)
         guard captureLifecycle.requestFinalization(context.generation, intent: .cancel) else {
             deleteRecordingIfNeeded(context, url: context.outputURL)
             return nil
@@ -799,7 +998,6 @@ final class AudioRecorder: NSObject {
             return
         }
         context.cancellationRequested = true
-        _ = context.captureStartBarrier?.resolve(.cancelled)
         guard captureLifecycle.requestFinalization(context.generation, intent: .cancel) else {
             deleteRecordingIfNeeded(context, url: context.outputURL)
             return
@@ -841,16 +1039,18 @@ final class AudioRecorder: NSObject {
                 }
             }
 
-            cleanupCaptureResources(context, deleteRecording: false)
+            streamingAudio.seal()
+            cleanupCaptureResources(context, deleteRecording: false, keepSessionWarm: true)
+            retirePreRoll()
             if context.cancellationRequested {
                 deleteRecordingIfNeeded(context, url: url ?? context.outputURL)
                 markTerminalIfCurrent(context)
                 return .cancelled
             }
-
             markTerminalIfCurrent(context)
             return .finished(url)
         } catch {
+            retirePreRoll()
             cleanupCaptureResources(
                 context,
                 deleteRecording: context.recordingRetention
@@ -873,7 +1073,7 @@ final class AudioRecorder: NSObject {
         levelTimer = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
-                self.restartDeadCaptureIfNeeded()
+                self.restartStalledCaptureIfNeeded()
                 if let callback = self.onLevelUpdate {
                     let normalized = self.currentAudioLevel()
                     await callback(normalized)
@@ -895,24 +1095,17 @@ final class AudioRecorder: NSObject {
             recorder.updateMeters()
             return Self.normalizedAudioPower(recorder.averagePower(forChannel: 0))
         }
-
-        let capturePower = context.captureFileOutput?
-            .connection(with: .audio)?
-            .audioChannels
-            .map(\.averagePowerLevel)
-            .max() ?? -160
-        return Self.normalizedAudioPower(capturePower)
+        guard context.backend == .captureSession else { return 0 }
+        return Self.normalizedAudioPower(captureSink.consumeAveragePower())
     }
 
-    // MARK: - Dead-capture watchdog
+    // MARK: - Stalled-capture watchdog
 
-    /// Level polling calls this each tick. A capture-session backend whose file
-    /// output stops accruing media while wall clock advances is the
-    /// persistent-silence cohort: the session claims to run but the device
-    /// delivers no frames, so every second spoken into it is lost. Only a cold
-    /// session rebuild recovers the capture, and the dead file held nothing but
-    /// zeros, so a rebuild discards no real audio.
-    private func restartDeadCaptureIfNeeded() {
+    /// Level polling calls this each tick. A capture session can keep claiming
+    /// to run while its graph delivers nothing ("out of buffers"), and every
+    /// second spoken into it is lost. The sink and its file stay as they are;
+    /// only the session is rebuilt, so the recording continues after the gap.
+    private func restartStalledCaptureIfNeeded() {
         guard let context = activeCapture,
               owns(context),
               captureLifecycle.phase == .recording,
@@ -920,193 +1113,109 @@ final class AudioRecorder: NSObject {
               !context.backendRestartInFlight,
               !context.finalizationOperation.isStarted,
               !context.cancellationRequested,
-              context.backendCompletion == nil,
-              let output = context.captureFileOutput,
-              output.isRecording,
-              let recordingStartedAt = context.recordingStartedAt
+              context.sinkToken != nil,
+              let enabledSince = context.previewSource?.enabledSinceUptime
         else { return }
 
-        guard DeadCaptureRestartPolicy.shouldRestart(
-            elapsedSeconds: Date().timeIntervalSince(recordingStartedAt),
-            recordedSeconds: output.recordedDuration.seconds,
+        // A failed rebuild leaves no new session; count its grace from the attempt.
+        let sessionStart = max(enabledSince, context.lastRestartUptime ?? 0)
+        let now = ProcessInfo.processInfo.systemUptime
+        let secondsSinceLastDelivery = captureSink.lastDeliveryUptime.map { now - $0 }
+        if CaptureStallPolicy.shouldRestart(
+            secondsSinceSessionStart: now - sessionStart,
+            secondsSinceLastDelivery: secondsSinceLastDelivery,
             restartsSoFar: context.backendRestartCount
-        ) else { return }
-
-        context.backendRestartCount += 1
-        context.backendRestartInFlight = true
-        beginDeadCaptureRestart(context: context)
-    }
-
-    private func beginDeadCaptureRestart(context: AudioCaptureContext) {
-        guard let outputURL = try? reserveRecoveryCaptureURL() else {
-            finishDeadCaptureRestart(context: context, promoted: false)
+        ) {
+            Self.log.error("Capture session stopped delivering audio; rebuilding it (restart \(context.backendRestartCount + 1, privacy: .public))")
+            beginStalledCaptureRestart(context: context)
             return
         }
 
-        let restartBarrier = AudioCaptureStartBarrier(generation: context.generation)
-        let restartDelegate = CaptureRecordingDelegate(startBarrier: restartBarrier)
-        restartDelegate.onFinish = { [weak self, weak context] finishedURL, error in
-            Task { @MainActor [weak self, weak context] in
-                guard let self, let context else { return }
-                self.handleCaptureRecordingFinished(
-                    outputURL: finishedURL,
-                    error: error,
-                    context: context
+        // Buffers arriving on time with every sample zero is a dead graph
+        // too. A muted microphone looks the same, hence one rebuild at most.
+        guard CaptureStallPolicy.shouldRestartForDigitalSilence(
+            secondsSinceSessionStart: now - sessionStart,
+            secondsSinceLastDelivery: secondsSinceLastDelivery,
+            secondsSinceDigitalSilenceBegan: captureSink.digitalSilenceStartUptime.map { now - $0 },
+            captureHasNonZeroAudio: captureSink.currentCaptureHasNonZeroAudio,
+            restartsSoFar: context.backendRestartCount,
+            digitalSilenceRestartsSoFar: context.digitalSilenceRestartCount
+        ) else { return }
+
+        context.digitalSilenceRestartCount += 1
+        lastCaptureDigitalSilenceRestartCount = context.digitalSilenceRestartCount
+        Self.log.error("Capture session delivers only digital silence; rebuilding it (restart \(context.backendRestartCount + 1, privacy: .public))")
+        beginStalledCaptureRestart(context: context)
+    }
+
+    private func beginStalledCaptureRestart(context: AudioCaptureContext) {
+        context.backendRestartCount += 1
+        context.backendRestartInFlight = true
+        context.lastRestartUptime = ProcessInfo.processInfo.systemUptime
+
+        let oldSession = context.captureSession
+        let oldInput = context.captureInput
+        let source = context.previewSource
+        let deviceUID = context.captureDeviceUID
+        let sink = captureSink
+        let streamingAudio = streamingAudio
+        captureQueue.async { [weak self] in
+            // Release the stalled session's hold on the device before opening it again.
+            if let oldSession, oldSession.isRunning {
+                oldSession.stopRunning()
+            }
+            var built: BuiltCaptureSession?
+            if let deviceUID {
+                built = try? Self.buildCaptureSession(
+                    deviceUID: deviceUID,
+                    sink: sink,
+                    stream: streamingAudio,
+                    reusing: source
                 )
             }
-        }
-        let deviceUID = context.captureDeviceUID
-        let audioSettings = Self.captureAudioSettings
-
-        captureQueue.async { [weak self] in
-            guard let self else { return }
-            var builtSession: AVCaptureSession?
-            var builtInput: AVCaptureDeviceInput?
-            var builtOutput: AVCaptureAudioFileOutput?
-            var started = false
-
-            build: do {
-                guard let device = AudioInputDeviceManager.resolveCaptureDevice(uid: deviceUID) else {
-                    break build
+            withExtendedLifetime((oldSession, oldInput)) {}
+            let rebuilt = built
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    rebuilt?.session.stopRunning()
+                    return
                 }
-                let session = AVCaptureSession()
-                session.beginConfiguration()
-                var input: AVCaptureDeviceInput?
-                let exception = ObjCTryCatch {
-                    input = try? AVCaptureDeviceInput(device: device)
-                }
-                guard exception == nil, let createdInput = input, session.canAddInput(createdInput) else {
-                    session.commitConfiguration()
-                    break build
-                }
-                session.addInput(createdInput)
-                session.commitConfiguration()
-                session.startRunning()
-                builtSession = session
-                builtInput = createdInput
-                guard session.isRunning else { break build }
-
-                session.beginConfiguration()
-                let output = AVCaptureAudioFileOutput()
-                output.audioSettings = audioSettings
-                guard session.canAddOutput(output) else {
-                    session.commitConfiguration()
-                    break build
-                }
-                session.addOutput(output)
-                session.commitConfiguration()
-                builtOutput = output
-
-                output.metadata = [] // Reduce likelihood of _avMetadataToID3Metadata crash
-                guard ObjCTryCatch({
-                    output.startRecording(to: outputURL, outputFileType: .caf, recordingDelegate: restartDelegate)
-                }) == nil else { break build }
-                started = true
-            }
-
-            if started, let session = builtSession, let input = builtInput, let output = builtOutput {
-                Task { @MainActor in
-                    await self.promoteDeadCaptureRestart(
-                        context: context,
-                        session: session,
-                        input: input,
-                        output: output,
-                        delegate: restartDelegate,
-                        barrier: restartBarrier,
-                        outputURL: outputURL
-                    )
-                }
-            } else {
-                // Local AV objects are released here on captureQueue as the
-                // closure returns; a session retains its input until then.
-                restartDelegate.onFinish = nil
-                _ = restartBarrier.resolve(.cancelled)
-                if let builtOutput, builtOutput.isRecording {
-                    builtOutput.stopRecording()
-                }
-                if let builtSession, builtSession.isRunning {
-                    builtSession.stopRunning()
-                }
-                Task { @MainActor in
-                    self.finishDeadCaptureRestart(context: context, promoted: false)
-                }
+                self.finishStalledCaptureRestart(context: context, rebuilt: rebuilt)
             }
         }
     }
 
-    private func promoteDeadCaptureRestart(
+    private func finishStalledCaptureRestart(
         context: AudioCaptureContext,
-        session: AVCaptureSession,
-        input: AVCaptureDeviceInput,
-        output: AVCaptureAudioFileOutput,
-        delegate: CaptureRecordingDelegate,
-        barrier: AudioCaptureStartBarrier,
-        outputURL: URL
-    ) async {
-        let outcome = await barrier.wait(
-            timeoutNanoseconds: Self.captureSessionStartAcknowledgementTimeoutNanoseconds
-        )
-
-        // Retire the dead backend only after the fresh one acknowledged its
-        // start and the capture is still live: an abandoned rebuild must leave
-        // the old objects in place so stop/cancel finalize them as before.
-        if case .started(let startedURL, let startedAt) = outcome,
-           startedURL.standardizedFileURL == outputURL.standardizedFileURL,
-           owns(context),
-           !context.cancellationRequested,
-           !context.finalizationOperation.isStarted,
-           context.backendCompletion == nil {
-            let oldSession = context.captureSession
-            let oldInput = context.captureInput
-            let oldOutput = context.captureFileOutput
-            let oldURL = context.outputURL
-            context.captureRecordingDelegate?.onFinish = nil
-            context.captureSession = session
-            context.captureInput = input
-            context.captureFileOutput = output
-            context.captureRecordingDelegate = delegate
-            context.captureStartBarrier = barrier
-            context.outputURL = outputURL
-            context.recordingStartedAt = startedAt
-            lastCaptureRestartCount += 1
-
-            captureQueue.async {
-                if let oldOutput, oldOutput.isRecording {
-                    oldOutput.stopRecording()
-                }
-                if let oldSession, oldSession.isRunning {
-                    oldSession.stopRunning()
-                }
-                if let oldURL {
-                    _ = DictationRecordingFileDeletion.removeIfPresent(oldURL)
-                }
-                withExtendedLifetime((oldSession, oldInput, oldOutput)) {}
-            }
-            finishDeadCaptureRestart(context: context, promoted: true)
-        } else {
-            delegate.onFinish = nil
-            _ = barrier.resolve(.cancelled)
-            captureQueue.async {
-                if output.isRecording {
-                    output.stopRecording()
-                }
-                if session.isRunning {
-                    session.stopRunning()
-                }
-                withExtendedLifetime((session, input, output)) {}
-            }
-            finishDeadCaptureRestart(context: context, promoted: false)
-        }
-    }
-
-    private func finishDeadCaptureRestart(context: AudioCaptureContext, promoted: Bool) {
+        rebuilt: BuiltCaptureSession?
+    ) {
         context.backendRestartInFlight = false
-        onDeadCaptureRestart?(promoted)
+        // The old session was stopped on the capture queue either way.
+        context.captureSession = nil
+        context.captureInput = nil
+
+        guard let rebuilt else {
+            onDeadCaptureRestart?(false)
+            return
+        }
+        guard owns(context), context.sinkToken != nil else {
+            captureQueue.async {
+                if rebuilt.session.isRunning {
+                    rebuilt.session.stopRunning()
+                }
+                withExtendedLifetime(rebuilt) {}
+            }
+            return
+        }
+        context.captureSession = rebuilt.session
+        context.captureInput = rebuilt.input
+        context.previewSource = rebuilt.source
+        lastCaptureRestartCount += 1
+        onDeadCaptureRestart?(true)
     }
 
     /// Finalization must not race a rebuild that is mid-swap: wait for the
-    /// in-flight attempt to settle so `captureFileOutput` is the output that
-    /// will actually deliver the finish callback.
+    /// in-flight attempt to settle so cleanup stops the session that is live.
     private func waitForDeadCaptureRestartToSettle(_ context: AudioCaptureContext) async {
         let deadline = Date().addingTimeInterval(Self.deadCaptureRestartSettleTimeout)
         while context.backendRestartInFlight, Date() < deadline {
@@ -1115,46 +1224,64 @@ final class AudioRecorder: NSObject {
     }
 
     private func stopCaptureSessionRecording(context: AudioCaptureContext) async throws -> URL? {
-        if let backendCompletion = context.backendCompletion {
-            return try backendCompletion.get()
-        }
-
         await waitForDeadCaptureRestartToSettle(context)
-        if let backendCompletion = context.backendCompletion {
-            return try backendCompletion.get()
-        }
-
-        guard let captureFileOutput = context.captureFileOutput else {
+        guard let token = context.sinkToken else {
             return context.outputURL
         }
 
-        await ensureMinimumRecordingDuration(context)
-        if let backendCompletion = context.backendCompletion {
-            return try backendCompletion.get()
+        let effectiveEndUptime = context.requestedEffectiveEndUptime
+        if effectiveEndUptime == nil {
+            await ensureMinimumRecordingDuration(context)
         }
+        let tailDrainRequestedAt = effectiveEndUptime.map {
+            $0 + DictationCaptureSink.effectiveEndTrimToleranceSeconds
+        } ?? ProcessInfo.processInfo.systemUptime
+        await drainCaptureTail(requestedAt: tailDrainRequestedAt)
 
-        if !captureFileOutput.isRecording {
-            let didStart = await waitForCaptureSessionRecordingToStart(
-                captureFileOutput,
-                context: context
+        // Closing the file can touch the disk; keep it off the main actor.
+        let sink = captureSink
+        let summary = await withCheckedContinuation { (continuation: CheckedContinuation<DictationCaptureSink.Summary?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: sink.finish(token, effectiveEndUptime: effectiveEndUptime))
+            }
+        }
+        context.sinkToken = nil
+
+        guard let summary else {
+            throw AudioRecorderError.finishFailed("recording was no longer active")
+        }
+        lastPreRollRecoveredMilliseconds = summary.preRollFrameCount * 1000 / DictationAudioAnalyzer.sampleRate
+        // Read before cleanup decides whether this session may stay warm:
+        // `finish` has already reset the sink's per-capture state.
+        context.didObserveNonZeroAudio = summary.hasNonZeroAudio
+        lastCaptureHadNonZeroAudio = summary.hasNonZeroAudio
+        if summary.trimmedToEmpty {
+            _ = deleteRecordingIfNeeded(context, url: summary.url)
+            return nil
+        }
+        if !summary.hasNonZeroAudio, summary.frameCount > 0 {
+            Self.log.error("Recording held only digital silence (\(summary.frameCount, privacy: .public) frames)")
+        }
+        if let writeFailure = summary.writeFailure {
+            Self.log.error("Recording file write failed: \(writeFailure, privacy: .public)")
+        }
+        guard summary.frameCount > 0 else {
+            throw AudioRecorderError.finishFailed(
+                summary.writeFailure ?? "the microphone delivered no audio"
             )
-            if let backendCompletion = context.backendCompletion {
-                return try backendCompletion.get()
-            }
-            guard didStart, context.captureFileOutput === captureFileOutput else {
-                throw AudioRecorderError.finishFailed("recording never started")
-            }
         }
+        return summary.url
+    }
 
-        guard captureFileOutput.isRecording else {
-            throw AudioRecorderError.finishFailed("recording stopped before finalization")
-        }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            context.captureStopContinuation = continuation
-            captureQueue.async {
-                captureFileOutput.stopRecording()
+    /// Waits until a buffer that arrived after the stop request is in, so the
+    /// end of the last word is not cut by the capture graph's latency.
+    private func drainCaptureTail(requestedAt: TimeInterval) async {
+        let deadline = requestedAt + Self.stopTailDrainTimeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if let lastDelivery = captureSink.lastDeliveryUptime, lastDelivery >= requestedAt {
+                return
             }
+            try? await Task.sleep(for: .milliseconds(5))
         }
     }
 
@@ -1164,7 +1291,13 @@ final class AudioRecorder: NSObject {
             return try backendCompletion.get()
         }
 
-        await ensureMinimumRecordingDuration(context)
+        // `AVAudioRecorder` does not expose per-buffer timestamps, so
+        // `.systemDefault` fallback skips the minimum-duration pad for retroactive
+        // lone taps and relies on `effectiveEndUptime` for policy classification
+        // and metrics.
+        if context.requestedEffectiveEndUptime == nil {
+            await ensureMinimumRecordingDuration(context)
+        }
         if let backendCompletion = context.backendCompletion {
             return try backendCompletion.get()
         }
@@ -1222,45 +1355,10 @@ final class AudioRecorder: NSObject {
         markTerminalIfCurrent(context)
     }
 
-    private func handleCaptureRecordingFinished(
-        outputURL: URL,
-        error: Error?,
-        context: AudioCaptureContext
-    ) {
-        guard context.backendCompletion == nil else { return }
-        let continuation = context.captureStopContinuation
-        context.captureStopContinuation = nil
-        context.recordingStartedAt = nil
-
-        let result: Result<URL, Error>
-        let finishedSuccessfully = error.map { recordingFinishedSuccessfully(with: $0) } ?? true
-        if let error, !finishedSuccessfully {
-            let finishError = AudioRecorderError.finishFailed(error.localizedDescription)
-            result = .failure(finishError)
-            continuation?.resume(throwing: finishError)
-        } else {
-            result = .success(outputURL)
-            continuation?.resume(returning: outputURL)
-        }
-        context.backendCompletion = result
-
-        guard !context.finalizationOperation.isStarted else { return }
-        if case .failure(let finishError) = result {
-            reportCaptureFailureOnce(finishError, context: context)
-        }
-        cleanupCaptureResources(
-            context,
-            deleteRecording: !finishedSuccessfully
-                && context.recordingRetention.deletesRecordingAfterFailedFinalization(
-                    cancellationRequested: context.cancellationRequested
-                )
-        )
-        markTerminalIfCurrent(context)
-    }
-
     private func cleanupCaptureResources(
         _ context: AudioCaptureContext,
-        deleteRecording: Bool
+        deleteRecording: Bool,
+        keepSessionWarm: Bool = false
     ) {
         if activeCapture === context {
             stopLevelPolling()
@@ -1271,10 +1369,6 @@ final class AudioRecorder: NSObject {
             context.recorderStopContinuation = nil
             continuation.resume(throwing: teardownError)
         }
-        if let continuation = context.captureStopContinuation {
-            context.captureStopContinuation = nil
-            continuation.resume(throwing: teardownError)
-        }
 
         let recorder = context.recorder
         context.recorder = nil
@@ -1283,35 +1377,105 @@ final class AudioRecorder: NSObject {
 
         let session = context.captureSession
         let input = context.captureInput
-        let output = context.captureFileOutput
-        let startBarrier = context.captureStartBarrier
+        let previewSource = context.previewSource
+        previewSource?.buffer.deactivate()
+        context.previewSource = nil
         context.captureSession = nil
         context.captureInput = nil
-        context.captureFileOutput = nil
-        context.captureRecordingDelegate?.onFinish = nil
-        context.captureRecordingDelegate = nil
-        context.captureStartBarrier = nil
         context.recordingStartedAt = nil
-        _ = startBarrier?.resolve(.cancelled)
 
-        if recorder != nil || session != nil || input != nil || output != nil {
+        // A recording that was not finished through `stop` is closed here so
+        // its file has a valid header whether it is kept or deleted.
+        if let token = context.sinkToken {
+            context.sinkToken = nil
+            let sink = captureSink
+            DispatchQueue.global(qos: .utility).async {
+                sink.abort(token)
+            }
+        }
+
+        if keepSessionWarm, let session, let input, let previewSource,
+           let deviceUID = context.captureDeviceUID,
+           shouldKeepSessionWarm(context, source: previewSource) {
+            keepWarm(session: session, input: input, source: previewSource, deviceUID: deviceUID)
+        } else if recorder != nil || session != nil || input != nil {
             captureQueue.async {
                 if let recorder, recorder.isRecording {
                     recorder.stop()
                 }
-                if let output, output.isRecording {
-                    output.stopRecording()
-                }
                 if let session, session.isRunning {
                     session.stopRunning()
                 }
-                withExtendedLifetime((recorder, session, input, output)) {}
+                withExtendedLifetime((recorder, session, input, previewSource)) {}
             }
         }
 
         if deleteRecording {
             deleteRecordingIfNeeded(context, url: context.outputURL)
         }
+    }
+
+    /// Instant-on keeps a finished capture's session as the next warm session
+    /// when it is still delivering, so a press right after a dictation is as
+    /// instant as one after a long pause. Closing and reopening the device
+    /// left a few hundred ms in which the microphone was not yet live.
+    ///
+    /// A session that recorded only exact zeros, or has gone digitally silent
+    /// since, is closed instead: recycling it would hand the same dead graph
+    /// to the next recording.
+    private func shouldKeepSessionWarm(
+        _ context: AudioCaptureContext,
+        source: DictationPreviewAudioSource
+    ) -> Bool {
+        guard isLowLatencyModeEnabled(),
+              context.backend == .captureSession,
+              warmSessionIntent == nil,
+              !context.backendRestartInFlight,
+              context.didObserveNonZeroAudio else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        let secondsSinceLastDelivery = captureSink.lastDeliveryUptime.map { now - $0 }
+        guard CaptureStallPolicy.isWarmSessionDelivering(
+            secondsSinceLastDelivery: secondsSinceLastDelivery
+        ) else { return false }
+        guard let enabledSince = source.enabledSinceUptime else { return true }
+        let silence = CaptureStallPolicy.secondsOfDigitalSilence(
+            secondsSinceSessionStart: now - max(enabledSince, context.lastRestartUptime ?? 0),
+            secondsSinceLastDelivery: secondsSinceLastDelivery,
+            secondsSinceDigitalSilenceBegan: captureSink.digitalSilenceStartUptime.map { now - $0 }
+        )
+        return (silence ?? 0) < CaptureStallPolicy.digitalSilenceRestartAfterSeconds
+    }
+
+    private func keepWarm(
+        session: AVCaptureSession,
+        input: AVCaptureDeviceInput,
+        source: DictationPreviewAudioSource,
+        deviceUID: String
+    ) {
+        let generation = advanceWarmGeneration()
+        warmSessionReadyFlag = true
+        warmSessionDeviceUID = deviceUID
+        warmSessionIntent = .persistent
+        warmSessionPreviewEnabled = SettingsManager.shared.liveTranscriptPreviewEnabled
+        let kept = BuiltCaptureSession(session: session, input: input, source: source)
+        captureQueue.async { [weak self] in
+            guard let self, self.warmRequestGenerationGate.isCurrent(generation), kept.session.isRunning else {
+                // Superseded by a newer warm request or teardown.
+                if kept.session.isRunning {
+                    kept.session.stopRunning()
+                }
+                withExtendedLifetime(kept) {}
+                return
+            }
+            self.releaseWarmSessionObjectsOnQueue()
+            self.warmSessionQueueOnly = kept.session
+            self.warmInputQueueOnly = kept.input
+            self.warmPreviewSourceQueueOnly = kept.source
+            self.warmSessionGenerationQueueOnly = generation
+            self.warmSessionDeviceUIDQueueOnly = deviceUID
+        }
+        onWarmSessionReadyChange?(true)
+        startWarmHealthMonitor(generation: generation)
     }
 
     @discardableResult
@@ -1363,27 +1527,6 @@ final class AudioRecorder: NSObject {
         guard remaining > 0 else { return }
 
         try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-    }
-
-    private func waitForCaptureSessionRecordingToStart(
-        _ output: AVCaptureAudioFileOutput,
-        context: AudioCaptureContext
-    ) async -> Bool {
-        let deadline = Date().addingTimeInterval(Self.captureSessionStartGraceDuration)
-        while Date() < deadline {
-            guard !Task.isCancelled else { return false }
-            guard owns(context) else { return false }
-            guard context.captureFileOutput === output else { return false }
-            if output.isRecording { return true }
-            do {
-                try await Task.sleep(for: .milliseconds(20))
-            } catch {
-                return false
-            }
-        }
-        return owns(context)
-            && context.captureFileOutput === output
-            && output.isRecording
     }
 
     nonisolated static func normalizedAudioPower(_ power: Float) -> Float {
@@ -1455,105 +1598,6 @@ enum AudioWarmPromotionPolicy {
         }
         return requestedGeneration == builtGeneration
             && requestedDeviceUID == builtDeviceUID
-    }
-}
-
-/// Watchdog policy for the persistent-silence cohort. A healthy microphone
-/// advances the file output's recorded duration in lockstep with wall clock
-/// even in a silent room — silence is still delivered frames — so a recorded
-/// duration pinned near zero this deep into a capture proves the device is
-/// delivering nothing, and only a cold session rebuild can save the dictation.
-enum DeadCaptureRestartPolicy {
-    /// Long enough that a slow first buffer or start acknowledgement can't
-    /// trip the watchdog on a healthy capture.
-    static let minimumElapsedSeconds: TimeInterval = 2.5
-    /// Well below any healthy capture at `minimumElapsedSeconds` (≥ ~2 s
-    /// recorded) yet far above what dead sessions accrue (tens of ms).
-    static let maximumRecordedSeconds: TimeInterval = 0.5
-    /// One rebuild per capture: a second dead session means the device itself
-    /// is gone and further restarts would only churn.
-    static let maximumRestartsPerCapture = 1
-
-    static func shouldRestart(
-        elapsedSeconds: TimeInterval,
-        recordedSeconds: TimeInterval,
-        restartsSoFar: Int
-    ) -> Bool {
-        guard restartsSoFar < maximumRestartsPerCapture else { return false }
-        guard elapsedSeconds >= minimumElapsedSeconds else { return false }
-        let recorded = recordedSeconds.isFinite ? recordedSeconds : 0
-        return recorded < maximumRecordedSeconds
-    }
-}
-
-enum AudioCaptureStartOutcome: Equatable, Sendable {
-    case started(URL, Date)
-    case finishedBeforeStart(String)
-    case timedOut
-    case cancelled
-}
-
-/// Thread-safe one-shot acknowledgement for one capture generation. AVCapture delegate
-/// callbacks resolve it synchronously, so callback ordering is preserved even when the
-/// MainActor is busy. Timeout and cancellation also resolve the same gate exactly once.
-final class AudioCaptureStartBarrier: @unchecked Sendable {
-    let generation: UInt64
-
-    private let lock = NSLock()
-    private var outcome: AudioCaptureStartOutcome?
-    private var continuation: CheckedContinuation<AudioCaptureStartOutcome, Never>?
-
-    init(generation: UInt64) {
-        self.generation = generation
-    }
-
-    @discardableResult
-    func resolve(_ outcome: AudioCaptureStartOutcome) -> Bool {
-        lock.lock()
-        guard self.outcome == nil else {
-            lock.unlock()
-            return false
-        }
-        self.outcome = outcome
-        let continuation = continuation
-        self.continuation = nil
-        lock.unlock()
-
-        continuation?.resume(returning: outcome)
-        return true
-    }
-
-    func wait(timeoutNanoseconds: UInt64) async -> AudioCaptureStartOutcome {
-        let timeoutTask = Task<Void, Never> { [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: timeoutNanoseconds)
-            } catch {
-                return
-            }
-            _ = self?.resolve(.timedOut)
-        }
-
-        let result = await withTaskCancellationHandler {
-            await value()
-        } onCancel: { [weak self] in
-            _ = self?.resolve(.cancelled)
-        }
-        timeoutTask.cancel()
-        return result
-    }
-
-    private func value() async -> AudioCaptureStartOutcome {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if let outcome {
-                lock.unlock()
-                continuation.resume(returning: outcome)
-                return
-            }
-            precondition(self.continuation == nil, "capture start barrier supports one waiter")
-            self.continuation = continuation
-            lock.unlock()
-        }
     }
 }
 
@@ -1718,6 +1762,7 @@ private final class AudioCaptureContext {
     var backend: AudioCaptureBackend?
     var outputURL: URL?
     var recordingStartedAt: Date?
+    var requestedEffectiveEndUptime: TimeInterval?
     var backendCompletion: Result<URL, Error>?
     var cancellationRequested = false
     var didDeleteRecording = false
@@ -1729,16 +1774,22 @@ private final class AudioCaptureContext {
 
     var captureSession: AVCaptureSession?
     var captureInput: AVCaptureDeviceInput?
-    var captureFileOutput: AVCaptureAudioFileOutput?
-    var captureRecordingDelegate: CaptureRecordingDelegate?
-    var captureStartBarrier: AudioCaptureStartBarrier?
-    var captureStopContinuation: CheckedContinuation<URL, Error>?
+    var previewSource: DictationPreviewAudioSource?
+    /// Names this capture's recording in the sink; nil once it is finished or aborted.
+    var sinkToken: UInt64?
 
-    /// Device UID this capture recorded from, kept so the dead-capture
+    /// Device UID this capture recorded from, kept so the stalled-capture
     /// watchdog can rebuild a session for the same microphone.
     var captureDeviceUID: String?
     var backendRestartCount = 0
+    /// Rebuilds made because the session delivered only exact zeros; capped
+    /// separately so a muted microphone is rebuilt once, not three times.
+    var digitalSilenceRestartCount = 0
     var backendRestartInFlight = false
+    var lastRestartUptime: TimeInterval?
+    /// Whether the finished recording held any non-zero sample. Read from the
+    /// sink's summary before cleanup, which decides whether to keep the session warm.
+    var didObserveNonZeroAudio = false
 
     init(
         generation: UInt64,
@@ -1769,35 +1820,18 @@ enum AudioRecorderError: LocalizedError {
     }
 }
 
-private final class CaptureRecordingDelegate: NSObject, AVCaptureFileOutputRecordingDelegate, @unchecked Sendable {
-    private let startBarrier: AudioCaptureStartBarrier
-    var onFinish: ((URL, Error?) -> Void)?
+/// A started capture session and the source that drains it. Created and
+/// released on the capture queue; the main actor only holds references.
+private struct BuiltCaptureSession: @unchecked Sendable {
+    let session: AVCaptureSession
+    let input: AVCaptureDeviceInput
+    let source: DictationPreviewAudioSource
+}
 
-    init(startBarrier: AudioCaptureStartBarrier) {
-        self.startBarrier = startBarrier
-    }
-
-    func fileOutput(
-        _ output: AVCaptureFileOutput,
-        didStartRecordingTo outputFileURL: URL,
-        from connections: [AVCaptureConnection]
-    ) {
-        _ = startBarrier.resolve(.started(outputFileURL, Date()))
-    }
-
-    func fileOutput(
-        _ output: AVCaptureFileOutput,
-        didFinishRecordingTo outputFileURL: URL,
-        from connections: [AVCaptureConnection],
-        error: Error?
-    ) {
-        _ = startBarrier.resolve(
-            .finishedBeforeStart(
-                error?.localizedDescription ?? "recording finished before start acknowledgement"
-            )
-        )
-        onFinish?(outputFileURL, error)
-    }
+private struct StartedCaptureSession: @unchecked Sendable {
+    let built: BuiltCaptureSession
+    let token: UInt64
+    let didPromoteWarmSession: Bool
 }
 
 private final class RecorderStopDelegate: NSObject, AVAudioRecorderDelegate, @unchecked Sendable {

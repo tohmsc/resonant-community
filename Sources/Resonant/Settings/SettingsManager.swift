@@ -1,6 +1,7 @@
 import Foundation
 import Defaults
 import LaunchAtLogin
+import Security
 import os
 
 // MARK: - Keys
@@ -27,6 +28,7 @@ extension Defaults.Keys {
     static let hotkeyAlternateTriggers = Key<[String]>("hotkeyAlternateTriggers", default: [], suite: AppDefaults.suite)
     static let hotkeyMode            = Key<String>("hotkeyMode",    default: HotkeyMode.hold.rawValue, suite: AppDefaults.suite)
     static let hotkeyHoldLockEnabled = Key<Bool>("hotkeyHoldLockEnabled", default: true, suite: AppDefaults.suite)
+    static let hotkeyDoubleTapLockEnabled = Key<Bool>("hotkeyDoubleTapLockEnabled", default: false, suite: AppDefaults.suite)
 
     // Model
     static let selectedModelId       = Key<String>("selectedModelId", default: "parakeet-tdt-0.6b-v3", suite: AppDefaults.suite)
@@ -37,26 +39,40 @@ extension Defaults.Keys {
     static let removeFalseStartsEnabled  = Key<Bool>("removeFalseStartsEnabled",  default: true, suite: AppDefaults.suite)
     static let itnEnabled                = Key<Bool>("itnEnabled",                default: true, suite: AppDefaults.suite)
     static let vocabularyBoostEnabled    = Key<Bool>("vocabularyBoostEnabled",    default: true, suite: AppDefaults.suite)
+    static let dictationFinishingMode = Key<String>("dictationFinishingMode", default: DictationFinishingMode.balanced.rawValue, suite: AppDefaults.suite)
     static let liveTranscriptPreviewEnabled = Key<Bool>("liveTranscriptPreviewEnabled", default: true, suite: AppDefaults.suite)
+    static let memoLiveTranscriptPreviewEnabled = Key<Bool>("memoLiveTranscriptPreviewEnabled", default: true, suite: AppDefaults.suite)
     static let autoPunctuationEnabled    = Key<Bool>("autoPunctuationEnabled",    default: true, suite: AppDefaults.suite)
     static let bulletPointsEnabled       = Key<Bool>("bulletPointsEnabled",       default: false, suite: AppDefaults.suite)
     static let cloudProcessingEnabled    = Key<Bool>("cloudProcessingEnabled",    default: false, suite: AppDefaults.suite)
-    // One-shot: sign-in enables cloud processing once; after that the user's choice wins.
-    static let cloudProcessingAutoEnabled = Key<Bool>("cloudProcessingAutoEnabled", default: false, suite: AppDefaults.suite)
     static let polishLevelChat           = Key<String>("polishLevelChat",         default: DictationPolishLevel.clean.rawValue, suite: AppDefaults.suite)
     static let polishLevelEmail          = Key<String>("polishLevelEmail",        default: DictationPolishLevel.clean.rawValue, suite: AppDefaults.suite)
     static let polishLevelOther          = Key<String>("polishLevelOther",        default: DictationPolishLevel.clean.rawValue, suite: AppDefaults.suite)
     static let selectionTransformEnabled = Key<Bool>("selectionTransformEnabled", default: true, suite: AppDefaults.suite)
     static let journalSummarizationEnabled = Key<Bool>("journalSummarizationEnabled", default: true, suite: AppDefaults.suite)
     static let meetingSummarizationEnabled = Key<Bool>("meetingSummarizationEnabled", default: true, suite: AppDefaults.suite)
-    static let meetingSummaryStyle         = Key<String>("meetingSummaryStyle",       default: MeetingSummaryStyle.standard.rawValue, suite: AppDefaults.suite)
+    static let meetingSummaryStyle         = Key<String>("meetingSummaryStyle",       default: MeetingSummaryStyle.detailedNotes.rawValue, suite: AppDefaults.suite)
+    static let localAIRefinementEnabled    = Key<Bool>("localAIRefinementEnabled",    default: false, suite: AppDefaults.suite)
+    static let localAIProviderPreset       = Key<String>("localAIProviderPreset",     default: "ollama", suite: AppDefaults.suite)
+    static let localAIEndpointURL          = Key<String>("localAIEndpointURL",        default: "http://127.0.0.1:11434/v1", suite: AppDefaults.suite)
+    static let legacyLocalAIKeyOrigin         = Key<String?>("legacyLocalAIKeyOrigin",         default: nil,   suite: AppDefaults.suite)
+    static let legacyLocalAIKeyOriginCaptured = Key<Bool>("legacyLocalAIKeyOriginCaptured",    default: false, suite: AppDefaults.suite)
+    static let localAIModelName            = Key<String>("localAIModelName",          default: "llama3.2", suite: AppDefaults.suite)
+    static let aiProcessingMode          = Key<String>("aiProcessingMode",          default: "auto", suite: AppDefaults.suite)
+    static let aiDictationCleanupEnabled = Key<Bool>("aiDictationCleanupEnabled",   default: true, suite: AppDefaults.suite)
+    static let aiUseCLIInAuto            = Key<Bool>("aiUseCLIInAuto",              default: false, suite: AppDefaults.suite)
+    static let aiBYOKProvider            = Key<String>("aiBYOKProvider",            default: "anthropic", suite: AppDefaults.suite)
+    static let aiBYOKModel               = Key<String>("aiBYOKModel",               default: "", suite: AppDefaults.suite)
+    static let aiBYOKBaseURL             = Key<String>("aiBYOKBaseURL",             default: "", suite: AppDefaults.suite)
+    static let aiPreferredCLI            = Key<String>("aiPreferredCLI",            default: "auto", suite: AppDefaults.suite)
+    static let peopleGravatarLookupEnabled = Key<Bool>("peopleGravatarLookupEnabled", default: false, suite: AppDefaults.suite)
 
     // Output
     static let autoPasteEnabled          = Key<Bool>("autoPasteEnabled",          default: true, suite: AppDefaults.suite)
     static let copyToClipboardEnabled    = Key<Bool>("copyToClipboardEnabled",    default: false, suite: AppDefaults.suite)
     static let autoSendEnabled           = Key<Bool>("autoSendEnabled",           default: false, suite: AppDefaults.suite)
     static let pasteDeliveryMode         = Key<String>("pasteDeliveryMode",       default: PasteDeliveryMode.automatic.rawValue, suite: AppDefaults.suite)
-    static let emailSignatureEnabled     = Key<Bool>("emailSignatureEnabled",     default: false, suite: AppDefaults.suite)
+    static let emailSignatureEnabled     = Key<Bool>("emailSignatureEnabled",     default: true, suite: AppDefaults.suite)
     static let emailSignoffName          = Key<String?>("emailSignoffName",       default: nil, suite: AppDefaults.suite)
 
     // Appearance
@@ -65,11 +81,16 @@ extension Defaults.Keys {
     static let overlayMode               = Key<String>("overlayMode",             default: "notch", suite: AppDefaults.suite)
     static let notchIdleVisible          = Key<Bool>("notchIdleVisible",          default: true, suite: AppDefaults.suite)
     static let notchHidden               = Key<Bool>("notchHidden",               default: false, suite: AppDefaults.suite)
+    static let dictationIndicatorAtBottom = Key<Bool>("dictationIndicatorAtBottom", default: false, suite: AppDefaults.suite)
     static let recoverableDictationIssueNoticesEnabled = Key<Bool>("recoverableDictationIssueNoticesEnabled", default: false, suite: AppDefaults.suite)
     static let dictationOrbHue           = Key<Double>("dictationOrbHue",         default: 0.60, suite: AppDefaults.suite)
 
     // Audio
     static let inputDeviceUID            = Key<String?>("inputDeviceUID",         default: nil, suite: AppDefaults.suite)
+    // Hardware preferences stay on this Mac; never include them in workspace sync.
+    static let followSystemMicrophone = Key<Bool>("followSystemMicrophone", default: false, suite: AppDefaults.suite)
+    static let microphonePriorityUIDs = Key<[String]>("microphonePriorityUIDs", default: [], suite: AppDefaults.suite)
+    static let microphoneDeviceNames = Key<[String: String]>("microphoneDeviceNames", default: [:], suite: AppDefaults.suite)
     static let hotMicEnabled             = Key<Bool>("hotMicEnabled",             default: false, suite: AppDefaults.suite)
     static let pauseMediaWhileRecording  = Key<Bool>("pauseMediaWhileRecording",  default: false, suite: AppDefaults.suite)
     static let duckSystemAudioWhileRecording = Key<Bool>("duckSystemAudioWhileRecording", default: false, suite: AppDefaults.suite)
@@ -79,7 +100,6 @@ extension Defaults.Keys {
     static let dispatchTTSEnabled        = Key<Bool>("dispatchTTSEnabled",        default: false, suite: AppDefaults.suite)
     static let dispatchCloudFallbackEnabled = Key<Bool>("dispatchCloudFallbackEnabled", default: false, suite: AppDefaults.suite)
     static let lowLatencyMode            = Key<Bool>("lowLatencyMode",            default: false, suite: AppDefaults.suite)
-    static let clamshellMicSwitchEnabled = Key<Bool>("clamshellMicSwitchEnabled", default: false, suite: AppDefaults.suite)
     static let clamshellMicPreSwitchUID  = Key<String?>("clamshellMicPreSwitchUID", default: nil, suite: AppDefaults.suite)
     static let clamshellMicSwitchedToUID = Key<String?>("clamshellMicSwitchedToUID", default: nil, suite: AppDefaults.suite)
 
@@ -89,10 +109,13 @@ extension Defaults.Keys {
     static let meetingAutoStartEnabled   = Key<Bool>("meetingAutoStartEnabled",   default: true, suite: AppDefaults.suite)
     static let meetingAutoStopEnabled    = Key<Bool>("meetingAutoStopEnabled",    default: true, suite: AppDefaults.suite)
     static let meetingUseCalendarHints   = Key<Bool>("meetingUseCalendarHints",   default: false, suite: AppDefaults.suite)
-    static let meetingSaveAudio          = Key<Bool>("meetingSaveAudio",          default: false, suite: AppDefaults.suite)
+    static let meetingSaveAudio          = Key<Bool>("meetingSaveAudio",          default: true, suite: AppDefaults.suite)
     static let meetingUseSelectedMicrophone = Key<Bool>("meetingUseSelectedMicrophone", default: false, suite: AppDefaults.suite)
     static let meetingProcessScopedTapsEnabled = Key<Bool>("meetingProcessScopedTapsEnabled", default: false, suite: AppDefaults.suite)
     static let meetingTranscriptionBackend = Key<String>("meetingTranscriptionBackend", default: MeetingBackendKind.parakeet.rawValue, suite: AppDefaults.suite)
+    static let meetingEnhancementMode    = Key<String>("meetingEnhancementMode",    default: MeetingEnhancementMode.automatic.rawValue, suite: AppDefaults.suite)
+    static let meetingDefaultTemplateID  = Key<String>("meetingDefaultTemplateID",  default: MeetingTemplate.topicsTemplateID, suite: AppDefaults.suite)
+    static let meetingAutoOpenEnhancedNotes = Key<Bool>("meetingAutoOpenEnhancedNotes", default: true, suite: AppDefaults.suite)
     static let meetingWebhookURL         = Key<String>("meetingWebhookURL",        default: "", suite: AppDefaults.suite)
     static let meetingWebhookEnabled     = Key<Bool>("meetingWebhookEnabled",      default: false, suite: AppDefaults.suite)
     static let meetingTranscriptEmailEnabled = Key<Bool>("meetingTranscriptEmailEnabled", default: false, suite: AppDefaults.suite)
@@ -102,29 +125,28 @@ extension Defaults.Keys {
     static let meetingTimelineHiddenEventIDs = Key<[String]>("meetingTimelineHiddenEventIDs", default: [], suite: AppDefaults.suite)
     static let meetingTimelineIgnoredEventIDs = Key<[String]>("meetingTimelineIgnoredEventIDs", default: [], suite: AppDefaults.suite)
     static let meetingTimelineAutoRecordEventIDs = Key<[String]>("meetingTimelineAutoRecordEventIDs", default: [], suite: AppDefaults.suite)
+    static let passiveVoiceEnrollmentEnabled = Key<Bool>("passiveVoiceEnrollmentEnabled", default: true, suite: AppDefaults.suite)
+
     // MCP
     static let mcpServerEnabled          = Key<Bool>("mcpServerEnabled",          default: false, suite: AppDefaults.suite)
 
     // Local API
     static let localAPIEnabled           = Key<Bool>("localAPIEnabled",           default: false, suite: AppDefaults.suite)
 
-    // Dormant BYOK prototype. It is intentionally not part of the Community settings surface.
+    // BYOK (bring your own key) — Pro feature, persists provider + toggle in Defaults; API key lives in Keychain
     // static let byokEnabled               = Key<Bool>("byokEnabled",               default: false, suite: AppDefaults.suite)
     // static let byokProvider              = Key<String>("byokProvider",            default: "anthropic", suite: AppDefaults.suite)
 
     // Ambient context
-    static let ambientContextEnabled     = Key<Bool>("ambientContextEnabled",     default: false, suite: AppDefaults.suite)
+    static let ambientContextEnabled     = Key<Bool>("ambientContextEnabled",     default: true, suite: AppDefaults.suite)
     static let ambientExcludedBundleIds  = Key<[String]>("ambientExcludedBundleIds", default: passwordManagerBundleIds, suite: AppDefaults.suite)
 
     // Privacy
-    static let saveAudioEnabled          = Key<Bool>("saveAudioEnabled",          default: false, suite: AppDefaults.suite)
+    static let saveAudioEnabled          = Key<Bool>("saveAudioEnabled",          default: true, suite: AppDefaults.suite)
     static let workspaceCloudUploadEnabled = Key<Bool>("workspaceCloudUploadEnabled", default: false, suite: AppDefaults.suite)
     static let workspaceCloudTextLastSyncedAt = Key<Date?>("workspaceCloudTextLastSyncedAt", default: nil, suite: AppDefaults.suite)
     static let historyRetentionDays      = Key<Int>("historyRetentionDays",       default: 90, suite: AppDefaults.suite)
-    static let contextMetadataEnabled    = Key<Bool>("contextMetadataEnabled",    default: false, suite: AppDefaults.suite)
-    /// Device-local marker for the fail-closed migration from historical
-    /// default-on privacy settings.
-    static let privacyConsentSchemaVersion = Key<Int>("privacyConsentSchemaVersion", default: 0, suite: AppDefaults.suite)
+    static let contextMetadataEnabled    = Key<Bool>("contextMetadataEnabled",    default: true, suite: AppDefaults.suite)
     static let hipaaMode                 = Key<Bool>("hipaaMode",                 default: false, suite: AppDefaults.suite)
     /// Device-local consent. Intentionally omitted from WorkspaceSyncEngine's
     /// roaming settings snapshot and codec.
@@ -144,23 +166,30 @@ extension Defaults.Keys {
 
     // Misc
     static let launchAtLogin             = Key<Bool>("launchAtLogin",             default: false, suite: AppDefaults.suite)
-    static let crashDiagnosticsEnabled   = Key<Bool>("crashDiagnosticsEnabled",   default: false, suite: AppDefaults.suite)
-    static let analyticsEnabled          = Key<Bool>("analyticsEnabled",          default: false, suite: AppDefaults.suite)
+    /// Device-local preference. Intentionally omitted from WorkspaceSyncEngine's
+    /// roaming settings snapshot so Dock visibility can vary per Mac.
+    static let showInDock                = Key<Bool>("showInDock",                default: true,  suite: AppDefaults.suite)
+    static let crashDiagnosticsEnabled   = Key<Bool>("crashDiagnosticsEnabled",   default: true, suite: AppDefaults.suite)
+    static let analyticsEnabled          = Key<Bool>("analyticsEnabled",          default: true, suite: AppDefaults.suite)
     static let authToken                 = Key<String?>("authToken",              default: nil, suite: AppDefaults.suite)
     static let userId                    = Key<String?>("userId",                 default: nil, suite: AppDefaults.suite)
     static let userEmail                 = Key<String?>("userEmail",              default: nil, suite: AppDefaults.suite)
     static let userDisplayName           = Key<String?>("userDisplayName",        default: nil, suite: AppDefaults.suite)
+    static let userAvatarURL             = Key<String?>("userAvatarURL",          default: nil, suite: AppDefaults.suite)
     static let postHogSettingsURL        = Key<String?>("postHogSettingsURL",     default: nil, suite: AppDefaults.suite)
 
     // UI State
+    static let feedBannerDismissed       = Key<Bool>("feedBannerDismissed",       default: false, suite: AppDefaults.suite)
     static let memoBannerDismissed       = Key<Bool>("memoBannerDismissed",       default: false, suite: AppDefaults.suite)
     static let journalBannerDismissed    = Key<Bool>("journalBannerDismissed",    default: false, suite: AppDefaults.suite)
     static let smartLinksIntroSeen       = Key<Bool>("smartLinksIntroSeen",       default: false, suite: AppDefaults.suite)
     static let memosIntroSeen            = Key<Bool>("memosIntroSeen",            default: false, suite: AppDefaults.suite)
     static let journalIntroSeen          = Key<Bool>("journalIntroSeen",          default: false, suite: AppDefaults.suite)
     static let journalRedesignEnabled    = Key<Bool>("journalRedesignEnabled",    default: false, suite: AppDefaults.suite)
+    static let proIntroSeen              = Key<Bool>("proIntroSeen",              default: false, suite: AppDefaults.suite)
     static let progressionIntroSeen     = Key<Bool>("progressionIntroSeen",     default: false, suite: AppDefaults.suite)
     static let dictionaryIntroSeen      = Key<Bool>("dictionaryIntroSeen",      default: false, suite: AppDefaults.suite)
+    static let hasUsedTrial              = Key<Bool>("hasUsedTrial",              default: false, suite: AppDefaults.suite)
     static let archiveInfoSeen           = Key<Bool>("archiveInfoSeen",           default: false, suite: AppDefaults.suite)
 }
 
@@ -175,35 +204,6 @@ final class SettingsManager {
 
     static let shared = SettingsManager()
     nonisolated static let defaultHotWord = "paste it"
-    nonisolated static let currentPrivacyConsentSchemaVersion = 1
-
-    /// Historical releases defaulted these behaviors on, so a stored `true`
-    /// has no reliable consent provenance. Fail them closed exactly once; the
-    /// version marker preserves choices made after this migration.
-    @discardableResult
-    nonisolated static func applyPrivacyConsentMigration(
-        to defaults: UserDefaults,
-        targetVersion: Int = currentPrivacyConsentSchemaVersion
-    ) -> Bool {
-        let markerKey = "privacyConsentSchemaVersion"
-        guard defaults.integer(forKey: markerKey) < targetVersion else { return false }
-
-        for key in [
-            "emailSignatureEnabled",
-            "meetingSaveAudio",
-            "saveAudioEnabled",
-            "contextMetadataEnabled",
-            "ambientContextEnabled",
-            "crashDiagnosticsEnabled",
-            "analyticsEnabled",
-            "mcpServerEnabled",
-            "localAPIEnabled",
-        ] {
-            defaults.set(false, forKey: key)
-        }
-        defaults.set(targetVersion, forKey: markerKey)
-        return true
-    }
 
     nonisolated static func effectiveCloudPersonalizationExamplesConsent(
         explicitConsent: Bool,
@@ -227,12 +227,60 @@ final class SettingsManager {
         return normalized
     }
 
-    struct PersistedAuthState: Equatable {
+    enum KeychainReadOutcome<Value>: @unchecked Sendable {
+        case found(Value)
+        case notFound
+        case unreadable(OSStatus)
+    }
+
+    enum CredentialHydrationStatus: Equatable, Sendable {
+        case pending
+        case authoritative
+        case unreadable
+    }
+
+    struct InspectedMeetingWebhookSecret: Equatable, Sendable {
+        let secret: String
+        let shouldMigrateLegacyToKeychain: Bool
+        let shouldClearLegacyDefaults: Bool
+        let isAuthoritative: Bool
+
+        init(
+            secret: String,
+            shouldMigrateLegacyToKeychain: Bool,
+            shouldClearLegacyDefaults: Bool,
+            isAuthoritative: Bool = true
+        ) {
+            self.secret = secret
+            self.shouldMigrateLegacyToKeychain = shouldMigrateLegacyToKeychain
+            self.shouldClearLegacyDefaults = shouldClearLegacyDefaults
+            self.isAuthoritative = isAuthoritative
+        }
+    }
+
+    struct PersistedAuthState: Equatable, Sendable {
         let authToken: String?
         let cloudAuthToken: String?
         let refreshToken: String?
         let shouldClearLegacyDefaultsAuthToken: Bool
         let shouldPersistUnifiedSessionImmediately: Bool
+        let isAuthoritative: Bool
+
+        init(
+            authToken: String?,
+            cloudAuthToken: String?,
+            refreshToken: String?,
+            shouldClearLegacyDefaultsAuthToken: Bool,
+            shouldPersistUnifiedSessionImmediately: Bool,
+            isAuthoritative: Bool = true
+        ) {
+            self.authToken = authToken
+            self.cloudAuthToken = cloudAuthToken
+            self.refreshToken = refreshToken
+            self.shouldClearLegacyDefaultsAuthToken = shouldClearLegacyDefaultsAuthToken
+            self.shouldPersistUnifiedSessionImmediately = shouldPersistUnifiedSessionImmediately
+            self.isAuthoritative = isAuthoritative
+        }
     }
 
     nonisolated static let defaultsBackedKeys: Set<String> = [
@@ -241,11 +289,13 @@ final class SettingsManager {
         "hotkeyAlternateTriggers",
         "hotkeyMode",
         "hotkeyHoldLockEnabled",
+        "hotkeyDoubleTapLockEnabled",
         "selectedModelId",
         "transcriptionLanguage",
         "removeFillersEnabled",
         "removeFalseStartsEnabled",
         "itnEnabled",
+        "memoLiveTranscriptPreviewEnabled",
         "autoPunctuationEnabled",
         "bulletPointsEnabled",
         "cloudProcessingEnabled",
@@ -253,6 +303,18 @@ final class SettingsManager {
         "journalSummarizationEnabled",
         "meetingSummarizationEnabled",
         "meetingSummaryStyle",
+        "localAIRefinementEnabled",
+        "localAIProviderPreset",
+        "localAIEndpointURL",
+        "localAIModelName",
+        "aiProcessingMode",
+        "aiDictationCleanupEnabled",
+        "aiUseCLIInAuto",
+        "aiBYOKProvider",
+        "aiBYOKModel",
+        "aiBYOKBaseURL",
+        "aiPreferredCLI",
+        "peopleGravatarLookupEnabled",
         "autoPasteEnabled",
         "copyToClipboardEnabled",
         "autoSendEnabled",
@@ -265,6 +327,7 @@ final class SettingsManager {
         "overlayMode",
         "notchIdleVisible",
         "notchHidden",
+        "dictationIndicatorAtBottom",
         "recoverableDictationIssueNoticesEnabled",
         "dictationOrbHue",
         "inputDeviceUID",
@@ -276,7 +339,9 @@ final class SettingsManager {
         "dispatchTTSEnabled",
         "dispatchCloudFallbackEnabled",
         "lowLatencyMode",
-        "clamshellMicSwitchEnabled",
+        "followSystemMicrophone",
+        "microphonePriorityUIDs",
+        "microphoneDeviceNames",
         "saveAudioEnabled",
         "workspaceCloudUploadEnabled",
         "workspaceCloudTextLastSyncedAt",
@@ -284,23 +349,27 @@ final class SettingsManager {
         "contextMetadataEnabled",
         "hipaaMode",
         "cloudPersonalizationExamplesEnabled",
-        "privacyConsentSchemaVersion",
         "pinnedDisplayId",
         "launchAtLogin",
+        "showInDock",
         "crashDiagnosticsEnabled",
         "analyticsEnabled",
         "userId",
         "userEmail",
         "userDisplayName",
+        "userAvatarURL",
         "postHogSettingsURL",
+        "feedBannerDismissed",
         "memoBannerDismissed",
         "journalBannerDismissed",
         "smartLinksIntroSeen",
         "memosIntroSeen",
         "journalIntroSeen",
         "journalRedesignEnabled",
+        "proIntroSeen",
         "progressionIntroSeen",
         "dictionaryIntroSeen",
+        "hasUsedTrial",
         "archiveInfoSeen",
         "meetingRecordingEnabled",
         "meetingJoinPromptEnabled",
@@ -311,6 +380,9 @@ final class SettingsManager {
         "meetingUseSelectedMicrophone",
         "meetingProcessScopedTapsEnabled",
         "meetingTranscriptionBackend",
+        "meetingEnhancementMode",
+        "meetingDefaultTemplateID",
+        "meetingAutoOpenEnhancedNotes",
         "meetingWebhookURL",
         "meetingWebhookEnabled",
         "meetingTranscriptEmailEnabled",
@@ -356,6 +428,7 @@ final class SettingsManager {
     }
     var hotkeyMode: HotkeyMode           { didSet { Defaults[.hotkeyMode]            = hotkeyMode.rawValue } }
     var hotkeyHoldLockEnabled: Bool      { didSet { Defaults[.hotkeyHoldLockEnabled] = hotkeyHoldLockEnabled } }
+    var hotkeyDoubleTapLockEnabled: Bool { didSet { Defaults[.hotkeyDoubleTapLockEnabled] = hotkeyDoubleTapLockEnabled } }
 
     // Model
     var selectedModelId: String          { didSet { Defaults[.selectedModelId]       = selectedModelId } }
@@ -371,12 +444,23 @@ final class SettingsManager {
     /// the optional 98 MB helper. Every attempt still fails open to the
     /// original decode while assets are absent.
     var vocabularyBoostEnabled: Bool     { didSet { Defaults[.vocabularyBoostEnabled]   = vocabularyBoostEnabled } }
-    /// Live streaming transcript in the notch while dictating (cosmetic; the
-    /// delivered text still comes from the batch decode at stop).
+    /// Shared deadline for optional cloud cleanup and quality repair.
+    var dictationFinishingMode: DictationFinishingMode {
+        didSet { Defaults[.dictationFinishingMode] = dictationFinishingMode.rawValue }
+    }
+
+    /// Whether live recognition updates are shown in the notch.
     var liveTranscriptPreviewEnabled: Bool {
         didSet {
             Defaults[.liveTranscriptPreviewEnabled] = liveTranscriptPreviewEnabled
             NotificationCenter.default.post(name: .liveTranscriptPreviewChanged, object: nil)
+        }
+    }
+    /// Whether live recognition updates are shown while recording a memo.
+    var memoLiveTranscriptPreviewEnabled: Bool {
+        didSet {
+            Defaults[.memoLiveTranscriptPreviewEnabled] = memoLiveTranscriptPreviewEnabled
+            NotificationCenter.default.post(name: .memoLiveTranscriptPreviewChanged, object: nil)
         }
     }
     var autoPunctuationEnabled: Bool     { didSet { Defaults[.autoPunctuationEnabled]   = autoPunctuationEnabled } }
@@ -405,6 +489,100 @@ final class SettingsManager {
     var meetingSummaryStyle: MeetingSummaryStyle {
         didSet { Defaults[.meetingSummaryStyle] = meetingSummaryStyle.rawValue }
     }
+    var localAIRefinementEnabled: Bool {
+        didSet { Defaults[.localAIRefinementEnabled] = localAIRefinementEnabled }
+    }
+    var localAIProviderPreset: String {
+        didSet { Defaults[.localAIProviderPreset] = localAIProviderPreset }
+    }
+    var localAIEndpointURL: String {
+        didSet { Defaults[.localAIEndpointURL] = localAIEndpointURL }
+    }
+    var localAIModelName: String {
+        didSet { Defaults[.localAIModelName] = localAIModelName }
+    }
+    var peopleGravatarLookupEnabled: Bool {
+        didSet { Defaults[.peopleGravatarLookupEnabled] = peopleGravatarLookupEnabled }
+    }
+    private func readKeychainSecret(forKey key: String) -> String? {
+        switch keychainAccess.readValueOutcome(key) {
+        case .found(let value):
+            return value
+        case .notFound, .unreadable:
+            return nil
+        }
+    }
+
+    func localAIAPIKey(forEndpoint endpointURL: String) -> String {
+        guard let origin = LocalAIMeetingRefiner.endpointOrigin(of: endpointURL) else {
+            return ""
+        }
+        return readKeychainSecret(forKey: Self.localAIAPIKeyKey(forOrigin: origin)) ?? ""
+    }
+
+    func setLocalAIAPIKey(_ value: String, forEndpoint endpointURL: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            _ = keychainAccess.deleteValue(Self.legacyLocalAIAPIKeyKey)
+            if let origin = LocalAIMeetingRefiner.endpointOrigin(of: endpointURL) {
+                _ = keychainAccess.deleteValue(Self.localAIAPIKeyKey(forOrigin: origin))
+            }
+            return
+        }
+        guard let origin = LocalAIMeetingRefiner.endpointOrigin(of: endpointURL) else {
+            return
+        }
+        _ = keychainAccess.saveValue(Self.localAIAPIKeyKey(forOrigin: origin), trimmed)
+    }
+
+    var localAIAPIKey: String {
+        get { localAIAPIKey(forEndpoint: localAIEndpointURL) }
+        set { setLocalAIAPIKey(newValue, forEndpoint: localAIEndpointURL) }
+    }
+    private nonisolated static func localAIAPIKeyKey(forOrigin origin: String) -> String {
+        "localAIAPIKey.\(origin)"
+    }
+    private nonisolated static let legacyLocalAIAPIKeyKey = "localAIAPIKey"
+
+    private func migrateLegacyLocalAIKeyIfNeeded() {
+        // Pin the pre-upgrade destination BEFORE touching Keychain so if Keychain is unreadable on
+        // launch 1 and the user switches endpoints before restart, launch 2 never sends A's key to B.
+        if !Defaults[.legacyLocalAIKeyOriginCaptured] {
+            Defaults[.legacyLocalAIKeyOrigin] = LocalAIMeetingRefiner.endpointOrigin(of: localAIEndpointURL)
+            Defaults[.legacyLocalAIKeyOriginCaptured] = true
+        }
+
+        switch keychainAccess.readValueOutcome(Self.legacyLocalAIAPIKeyKey) {
+        case .unreadable:
+            return
+        case .notFound:
+            Defaults[.legacyLocalAIKeyOrigin] = nil
+            return
+        case .found(let rawLegacy):
+            let legacyTrimmed = rawLegacy.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !legacyTrimmed.isEmpty else {
+                _ = keychainAccess.deleteValue(Self.legacyLocalAIAPIKeyKey)
+                Defaults[.legacyLocalAIKeyOrigin] = nil
+                return
+            }
+            guard let pinnedOrigin = Defaults[.legacyLocalAIKeyOrigin] else {
+                return
+            }
+            let scopedKey = Self.localAIAPIKeyKey(forOrigin: pinnedOrigin)
+            switch keychainAccess.readValueOutcome(scopedKey) {
+            case .found(let existing) where !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                _ = keychainAccess.deleteValue(Self.legacyLocalAIAPIKeyKey)
+                Defaults[.legacyLocalAIKeyOrigin] = nil
+            case .notFound, .found:
+                if keychainAccess.saveValue(scopedKey, legacyTrimmed) {
+                    _ = keychainAccess.deleteValue(Self.legacyLocalAIAPIKeyKey)
+                    Defaults[.legacyLocalAIKeyOrigin] = nil
+                }
+            case .unreadable:
+                break
+            }
+        }
+    }
     // Output
     var autoPasteEnabled: Bool           { didSet { Defaults[.autoPasteEnabled]         = autoPasteEnabled } }
     var copyToClipboardEnabled: Bool     { didSet { Defaults[.copyToClipboardEnabled]   = copyToClipboardEnabled } }
@@ -425,6 +603,12 @@ final class SettingsManager {
         }
     }
 
+    /// Dictation shows in a pill at the bottom centre of the screen instead of
+    /// the notch. Meetings, Hot Mic and commands stay at the notch.
+    var dictationIndicatorAtBottom: Bool {
+        didSet { Defaults[.dictationIndicatorAtBottom] = dictationIndicatorAtBottom }
+    }
+
     var notchHidden: Bool {
         didSet {
             Defaults[.notchHidden] = notchHidden
@@ -440,6 +624,37 @@ final class SettingsManager {
 
     // Audio
     var inputDeviceUID: String?          { didSet { Defaults[.inputDeviceUID]           = inputDeviceUID } }
+    var followSystemMicrophone: Bool { didSet { Defaults[.followSystemMicrophone] = followSystemMicrophone } }
+    var microphonePriorityUIDs: [String] { didSet { Defaults[.microphonePriorityUIDs] = microphonePriorityUIDs } }
+    var microphoneDeviceNames: [String: String] { didSet { Defaults[.microphoneDeviceNames] = microphoneDeviceNames } }
+
+    var microphoneSelection: MicrophoneSelection {
+        get {
+            if let inputDeviceUID { return .device(inputDeviceUID) }
+            return followSystemMicrophone ? .systemDefault : .automatic
+        }
+        set {
+            switch newValue {
+            case .automatic:
+                inputDeviceUID = nil
+                followSystemMicrophone = false
+            case .systemDefault:
+                inputDeviceUID = nil
+                followSystemMicrophone = true
+            case .device(let uid):
+                inputDeviceUID = uid
+            }
+        }
+    }
+
+    func rememberMicrophones(_ devices: [AudioInputDevice]) {
+        let priorities = MicrophoneRoutingPolicy.remembering(devices: devices, priorityUIDs: microphonePriorityUIDs)
+        if priorities != microphonePriorityUIDs { microphonePriorityUIDs = priorities }
+        var names = microphoneDeviceNames
+        for device in devices { names[device.id] = device.name }
+        if names != microphoneDeviceNames { microphoneDeviceNames = names }
+    }
+
     var hotMicEnabled: Bool {
         didSet {
             Defaults[.hotMicEnabled] = hotMicEnabled
@@ -465,6 +680,9 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .dispatchEnabledChanged, object: nil)
         }
     }
+    var isCommandShortcutAvailable: Bool {
+        AppFeatureVisibility.dispatch && dispatchEnabled
+    }
     var dispatchTTSEnabled: Bool         { didSet { Defaults[.dispatchTTSEnabled]      = dispatchTTSEnabled } }
     var dispatchCloudFallbackEnabled: Bool { didSet { Defaults[.dispatchCloudFallbackEnabled] = dispatchCloudFallbackEnabled } }
     var lowLatencyMode: Bool {
@@ -473,13 +691,6 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .lowLatencyModeChanged, object: nil)
         }
     }
-    var clamshellMicSwitchEnabled: Bool {
-        didSet {
-            Defaults[.clamshellMicSwitchEnabled] = clamshellMicSwitchEnabled
-            NotificationCenter.default.post(name: .clamshellMicSwitchEnabledChanged, object: nil)
-        }
-    }
-
     // Privacy
     var saveAudioEnabled: Bool           { didSet { Defaults[.saveAudioEnabled]         = saveAudioEnabled } }
     var workspaceCloudUploadEnabled: Bool {
@@ -490,13 +701,7 @@ final class SettingsManager {
         }
     }
     private var workspaceCloudUploadEnabledStorage = false
-    var historyRetentionDays: Int {
-        didSet {
-            Defaults[.historyRetentionDays] = historyRetentionDays
-            guard historyRetentionDays != oldValue else { return }
-            NotificationCenter.default.post(name: .historyRetentionDaysChanged, object: nil)
-        }
-    }
+    var historyRetentionDays: Int        { didSet { Defaults[.historyRetentionDays]     = historyRetentionDays } }
     var contextMetadataEnabled: Bool {
         didSet {
             Defaults[.contextMetadataEnabled] = contextMetadataEnabled
@@ -542,12 +747,120 @@ final class SettingsManager {
     }
 
     // Misc
+    struct LaunchAtLoginAccess: Sendable {
+        let read: @Sendable () -> Bool
+        let write: @MainActor @Sendable (Bool) -> Void
+
+        /// Registering with Service Management can take seconds; doing it on
+        /// the main thread froze the "Open at login" switch. Writes run in
+        /// order on their own queue; the stored setting changes at once.
+        private static let writeQueue = DispatchQueue(label: "com.resonance.resonant.launch-at-login", qos: .userInitiated)
+
+        static let system = Self(
+            // Reads queue behind pending writes, so a status check can't
+            // report the state from before the switch was flipped.
+            read: { writeQueue.sync { LaunchAtLogin.isEnabled } },
+            write: { enabled in
+                writeQueue.async {
+                    if LaunchAtLogin.isEnabled != enabled {
+                        LaunchAtLogin.isEnabled = enabled
+                    }
+                }
+            }
+        )
+    }
+
+    struct KeychainAccess: Sendable {
+        let readAuthSessionOutcome: @Sendable () -> KeychainReadOutcome<KeychainAuthSession>
+        let saveAuthSession: @Sendable (KeychainAuthSession?) -> Bool
+        let readValueOutcome: @Sendable (String) -> KeychainReadOutcome<String>
+        let saveValue: @Sendable (String, String) -> Bool
+        let deleteValue: @Sendable (String) -> Bool
+
+        init(
+            readAuthSessionOutcome: @escaping @Sendable () -> KeychainReadOutcome<KeychainAuthSession>,
+            saveAuthSession: @escaping @Sendable (KeychainAuthSession?) -> Bool,
+            readValueOutcome: @escaping @Sendable (String) -> KeychainReadOutcome<String>,
+            saveValue: @escaping @Sendable (String, String) -> Bool,
+            deleteValue: @escaping @Sendable (String) -> Bool
+        ) {
+            self.readAuthSessionOutcome = readAuthSessionOutcome
+            self.saveAuthSession = saveAuthSession
+            self.readValueOutcome = readValueOutcome
+            self.saveValue = saveValue
+            self.deleteValue = deleteValue
+        }
+
+        init(
+            readAuthSession: @escaping @Sendable () -> KeychainAuthSession?,
+            saveAuthSession: @escaping @Sendable (KeychainAuthSession?) -> Bool,
+            readValue: @escaping @Sendable (String) -> String?,
+            saveValue: @escaping @Sendable (String, String) -> Bool,
+            deleteValue: @escaping @Sendable (String) -> Bool
+        ) {
+            self.readAuthSessionOutcome = {
+                readAuthSession().map { .found($0) } ?? .notFound
+            }
+            self.saveAuthSession = saveAuthSession
+            self.readValueOutcome = { key in
+                readValue(key).map { .found($0) } ?? .notFound
+            }
+            self.saveValue = saveValue
+            self.deleteValue = deleteValue
+        }
+
+        static let system = Self(
+            readAuthSessionOutcome: { SettingsManager.readAuthSessionOutcomeFromKeychain() },
+            saveAuthSession: { KeychainHelper.saveAuthSession($0) },
+            readValueOutcome: { SettingsManager.readStringOutcomeFromKeychain(key: $0) },
+            saveValue: { KeychainHelper.save(key: $0, value: $1) },
+            deleteValue: { KeychainHelper.delete(key: $0) }
+        )
+    }
+
+    /// Serializes Keychain mutations across MainActor setters and background
+    /// migration tasks so an older migration can never overwrite a newer write.
+    private nonisolated final class RevisionedWriteGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var latestCommittedRevision: UInt64 = 0
+
+        func commit(revision: UInt64, operation: () -> Bool) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if revision > latestCommittedRevision {
+                latestCommittedRevision = revision
+            }
+            return operation()
+        }
+
+        func migrateIfUnchanged(expectedRevision: UInt64, operation: () -> Bool) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard latestCommittedRevision == expectedRevision else { return false }
+            return operation()
+        }
+    }
+
+    @ObservationIgnored private let launchAtLoginAccess: LaunchAtLoginAccess
+    @ObservationIgnored private let keychainAccess: KeychainAccess
+    @ObservationIgnored private let authSessionWriteGate = RevisionedWriteGate()
+    @ObservationIgnored private let meetingWebhookSecretWriteGate = RevisionedWriteGate()
+    @ObservationIgnored private var launchAtLoginRevision: UInt64 = 0
+    @ObservationIgnored private var isApplyingLaunchAtLoginStatus = false
+
     var launchAtLogin: Bool {
         didSet {
+            launchAtLoginRevision &+= 1
             Defaults[.launchAtLogin] = launchAtLogin
-            if LaunchAtLogin.isEnabled != launchAtLogin {
-                LaunchAtLogin.isEnabled = launchAtLogin
+            if !isApplyingLaunchAtLoginStatus {
+                launchAtLoginAccess.write(launchAtLogin)
             }
+        }
+    }
+    var showInDock: Bool {
+        didSet {
+            Defaults[.showInDock] = showInDock
+            NotificationCenter.default.post(name: .showInDockChanged, object: nil)
         }
     }
     var crashDiagnosticsEnabled: Bool {
@@ -557,23 +870,54 @@ final class SettingsManager {
         }
     }
     var analyticsEnabled: Bool           { didSet { Defaults[.analyticsEnabled]         = analyticsEnabled } }
-    var authToken: String?               { didSet { persistAuthSession() } }
-    var cloudAuthToken: String?          { didSet { persistAuthSession() } }
-    var refreshToken: String?            { didSet { persistAuthSession() } }
+    var authToken: String? {
+        didSet {
+            guard !isApplyingHydratedAuthSession else { return }
+            authSessionMutationRevision &+= 1
+            hasExplicitAuthSessionMutation = true
+            hasHydratedPersistedAuthState = true
+            authHydrationStatus = .authoritative
+            persistAuthSession()
+        }
+    }
+    var cloudAuthToken: String? {
+        didSet {
+            guard !isApplyingHydratedAuthSession else { return }
+            authSessionMutationRevision &+= 1
+            hasExplicitAuthSessionMutation = true
+            hasHydratedPersistedAuthState = true
+            authHydrationStatus = .authoritative
+            persistAuthSession()
+        }
+    }
+    var refreshToken: String? {
+        didSet {
+            guard !isApplyingHydratedAuthSession else { return }
+            authSessionMutationRevision &+= 1
+            hasExplicitAuthSessionMutation = true
+            hasHydratedPersistedAuthState = true
+            authHydrationStatus = .authoritative
+            persistAuthSession()
+        }
+    }
     var userId: String?                  { didSet { Defaults[.userId]                   = userId } }
     var userEmail: String?               { didSet { Defaults[.userEmail]               = userEmail } }
     var userDisplayName: String?         { didSet { Defaults[.userDisplayName]         = userDisplayName?.trimmedNilIfEmpty } }
+    var userAvatarURL: String?           { didSet { Defaults[.userAvatarURL]           = userAvatarURL?.trimmedNilIfEmpty } }
     var postHogSettingsURL: String?      { didSet { Defaults[.postHogSettingsURL]      = postHogSettingsURL } }
 
     // UI State
+    var feedBannerDismissed: Bool        { didSet { Defaults[.feedBannerDismissed]     = feedBannerDismissed } }
     var memoBannerDismissed: Bool        { didSet { Defaults[.memoBannerDismissed]     = memoBannerDismissed } }
     var journalBannerDismissed: Bool     { didSet { Defaults[.journalBannerDismissed]  = journalBannerDismissed } }
     var smartLinksIntroSeen: Bool        { didSet { Defaults[.smartLinksIntroSeen]     = smartLinksIntroSeen } }
     var memosIntroSeen: Bool             { didSet { Defaults[.memosIntroSeen]          = memosIntroSeen } }
     var journalIntroSeen: Bool           { didSet { Defaults[.journalIntroSeen]        = journalIntroSeen } }
     var journalRedesignEnabled: Bool     { didSet { Defaults[.journalRedesignEnabled]  = journalRedesignEnabled } }
+    var proIntroSeen: Bool               { didSet { Defaults[.proIntroSeen]            = proIntroSeen } }
     var progressionIntroSeen: Bool      { didSet { Defaults[.progressionIntroSeen]   = progressionIntroSeen } }
     var dictionaryIntroSeen: Bool       { didSet { Defaults[.dictionaryIntroSeen]    = dictionaryIntroSeen } }
+    var hasUsedTrial: Bool               { didSet { Defaults[.hasUsedTrial]             = hasUsedTrial } }
     var archiveInfoSeen: Bool            { didSet { Defaults[.archiveInfoSeen]          = archiveInfoSeen } }
 
     // Meetings
@@ -633,6 +977,24 @@ final class SettingsManager {
             Defaults[.meetingTranscriptionBackend] = meetingTranscriptionBackend.rawValue
         }
     }
+    var meetingEnhancementMode: MeetingEnhancementMode {
+        didSet {
+            Defaults[.meetingEnhancementMode] = meetingEnhancementMode.rawValue
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
+    var meetingDefaultTemplateID: String {
+        didSet {
+            Defaults[.meetingDefaultTemplateID] = meetingDefaultTemplateID
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
+    var meetingAutoOpenEnhancedNotes: Bool {
+        didSet {
+            Defaults[.meetingAutoOpenEnhancedNotes] = meetingAutoOpenEnhancedNotes
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
     var meetingWebhookURL: String {
         didSet {
             Defaults[.meetingWebhookURL] = meetingWebhookURL
@@ -654,6 +1016,10 @@ final class SettingsManager {
     var meetingWebhookSecret: String {
         didSet {
             guard !isNormalizingMeetingWebhookSecret else { return }
+            meetingWebhookSecretMutationRevision &+= 1
+            hasExplicitMeetingWebhookSecretMutation = true
+            hasHydratedMeetingWebhookSecret = true
+            meetingWebhookSecretHydrationStatus = .authoritative
             persistMeetingWebhookSecret()
             NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
         }
@@ -691,6 +1057,88 @@ final class SettingsManager {
         }
     }
 
+    var aiProcessingMode: String {
+        didSet { Defaults[.aiProcessingMode] = aiProcessingMode }
+    }
+    var aiDictationCleanupEnabled: Bool {
+        didSet { Defaults[.aiDictationCleanupEnabled] = aiDictationCleanupEnabled }
+    }
+    var aiUseCLIInAuto: Bool {
+        didSet { Defaults[.aiUseCLIInAuto] = aiUseCLIInAuto }
+    }
+    var aiBYOKProvider: String {
+        didSet { Defaults[.aiBYOKProvider] = aiBYOKProvider }
+    }
+    var aiBYOKModel: String {
+        didSet { Defaults[.aiBYOKModel] = aiBYOKModel }
+    }
+    var aiBYOKBaseURL: String {
+        didSet { Defaults[.aiBYOKBaseURL] = aiBYOKBaseURL }
+    }
+    var aiPreferredCLI: String {
+        didSet { Defaults[.aiPreferredCLI] = aiPreferredCLI }
+    }
+    private nonisolated static func byokAPIKeyKey(for provider: AIBYOKProvider, customOrigin: String?) -> String? {
+        switch provider {
+        case .anthropic, .openai, .openrouter:
+            return "aiBYOKAPIKey.\(provider.rawValue)"
+        case .custom:
+            guard let customOrigin else { return nil }
+            return "aiBYOKAPIKey.custom.\(customOrigin)"
+        }
+    }
+
+    func byokAPIKey(for provider: AIBYOKProvider, customBaseURL: String? = nil) -> String {
+        let resolvedCustomOrigin = provider == .custom
+            ? LocalAIMeetingRefiner.endpointOrigin(of: customBaseURL ?? aiBYOKBaseURL)
+            : nil
+        guard let key = Self.byokAPIKeyKey(for: provider, customOrigin: resolvedCustomOrigin) else {
+            return ""
+        }
+        return readKeychainSecret(forKey: key) ?? ""
+    }
+
+    func setBYOKAPIKey(_ value: String, for provider: AIBYOKProvider, customBaseURL: String? = nil) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCustomOrigin = provider == .custom
+            ? LocalAIMeetingRefiner.endpointOrigin(of: customBaseURL ?? aiBYOKBaseURL)
+            : nil
+        if trimmed.isEmpty {
+            if let key = Self.byokAPIKeyKey(for: provider, customOrigin: resolvedCustomOrigin) {
+                _ = keychainAccess.deleteValue(key)
+            }
+            if provider == .custom {
+                _ = keychainAccess.deleteValue("aiBYOKAPIKey.custom")
+            }
+            if provider == aiBYOKProviderEnum {
+                _ = keychainAccess.deleteValue(Self.legacyBYOKAPIKeyKey)
+            }
+            return
+        }
+        guard let key = Self.byokAPIKeyKey(for: provider, customOrigin: resolvedCustomOrigin) else {
+            return
+        }
+        _ = keychainAccess.saveValue(key, trimmed)
+    }
+
+    var aiBYOKAPIKey: String {
+        get { byokAPIKey(for: aiBYOKProviderEnum) }
+        set { setBYOKAPIKey(newValue, for: aiBYOKProviderEnum) }
+    }
+    private nonisolated static let legacyBYOKAPIKeyKey = "aiBYOKAPIKey"
+
+    var aiProcessingModeEnum: AIProcessingMode {
+        AIProcessingMode(rawValue: aiProcessingMode) ?? .auto
+    }
+
+    var aiBYOKProviderEnum: AIBYOKProvider {
+        AIBYOKProvider(rawValue: aiBYOKProvider) ?? .anthropic
+    }
+
+    var aiPreferredCLIEnum: AISubscriptionCLI {
+        AISubscriptionCLI(rawValue: aiPreferredCLI) ?? .auto
+    }
+
     // BYOK
     /*
     var byokEnabled: Bool {
@@ -714,7 +1162,22 @@ final class SettingsManager {
     */
 
     nonisolated static let meetingWebhookSecretKey = "meetingWebhookSecret"
-    private var isNormalizingMeetingWebhookSecret = false
+    @ObservationIgnored private var isNormalizingMeetingWebhookSecret = false
+    @ObservationIgnored private var authSessionMutationRevision: UInt64 = 0
+    @ObservationIgnored private var isApplyingHydratedAuthSession = false
+    @ObservationIgnored private var hasExplicitAuthSessionMutation = false
+    @ObservationIgnored private var hasHydratedPersistedAuthState = false
+    @ObservationIgnored private(set) var authHydrationStatus: CredentialHydrationStatus = .pending
+    @ObservationIgnored private var persistedAuthHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var meetingWebhookSecretMutationRevision: UInt64 = 0
+    @ObservationIgnored private var hasExplicitMeetingWebhookSecretMutation = false
+    @ObservationIgnored private var hasHydratedMeetingWebhookSecret = false
+    @ObservationIgnored private(set) var meetingWebhookSecretHydrationStatus: CredentialHydrationStatus = .pending
+    @ObservationIgnored private var meetingWebhookSecretHydrationTask: Task<Void, Never>?
+
+    var hasAuthoritativeAuthHydration: Bool {
+        authHydrationStatus == .authoritative
+    }
 
     // Ambient context
     var ambientContextEnabled: Bool {
@@ -727,8 +1190,12 @@ final class SettingsManager {
         didSet { Defaults[.ambientExcludedBundleIds] = ambientExcludedBundleIds }
     }
 
-    private init() {
-        Self.applyPrivacyConsentMigration(to: AppDefaults.suite)
+    init(
+        launchAtLoginAccess: LaunchAtLoginAccess = .system,
+        keychainAccess: KeychainAccess = .system
+    ) {
+        self.launchAtLoginAccess = launchAtLoginAccess
+        self.keychainAccess = keychainAccess
         let initialHIPAAMode = Defaults[.hipaaMode]
         let initialCloudPersonalizationExamplesEnabled =
             Self.normalizeStoredCloudPersonalizationExamplesConsent()
@@ -751,13 +1218,16 @@ final class SettingsManager {
         }
         hotkeyMode               = (HotkeyMode(rawValue: Defaults[.hotkeyMode]) ?? .hold).normalized
         hotkeyHoldLockEnabled    = Defaults[.hotkeyHoldLockEnabled]
+        hotkeyDoubleTapLockEnabled = Defaults[.hotkeyDoubleTapLockEnabled]
         selectedModelId          = Defaults[.selectedModelId]
         transcriptionLanguage   = Defaults[.transcriptionLanguage]
         removeFillersEnabled     = Defaults[.removeFillersEnabled]
         removeFalseStartsEnabled = Defaults[.removeFalseStartsEnabled]
         itnEnabled               = Defaults[.itnEnabled]
         vocabularyBoostEnabled   = Defaults[.vocabularyBoostEnabled]
+        dictationFinishingMode = DictationFinishingMode(rawValue: Defaults[.dictationFinishingMode]) ?? .balanced
         liveTranscriptPreviewEnabled = Defaults[.liveTranscriptPreviewEnabled]
+        memoLiveTranscriptPreviewEnabled = Defaults[.memoLiveTranscriptPreviewEnabled]
         autoPunctuationEnabled   = Defaults[.autoPunctuationEnabled]
         bulletPointsEnabled      = Defaults[.bulletPointsEnabled]
         cloudProcessingEnabled   = Defaults[.cloudProcessingEnabled]
@@ -766,7 +1236,19 @@ final class SettingsManager {
         polishLevelOther         = DictationPolishLevel(rawValue: Defaults[.polishLevelOther]) ?? .clean
         journalSummarizationEnabled = Defaults[.journalSummarizationEnabled]
         meetingSummarizationEnabled = Defaults[.meetingSummarizationEnabled]
-        meetingSummaryStyle = MeetingSummaryStyle(rawValue: Defaults[.meetingSummaryStyle]) ?? .standard
+        meetingSummaryStyle = MeetingSummaryStyle(rawValue: Defaults[.meetingSummaryStyle]) ?? .detailedNotes
+        localAIRefinementEnabled = Defaults[.localAIRefinementEnabled]
+        localAIProviderPreset = Defaults[.localAIProviderPreset]
+        localAIEndpointURL = Defaults[.localAIEndpointURL]
+        localAIModelName = Defaults[.localAIModelName]
+        aiProcessingMode = Defaults[.aiProcessingMode]
+        aiDictationCleanupEnabled = Defaults[.aiDictationCleanupEnabled]
+        aiUseCLIInAuto = Defaults[.aiUseCLIInAuto]
+        aiBYOKProvider = Defaults[.aiBYOKProvider]
+        aiBYOKModel = Defaults[.aiBYOKModel]
+        aiBYOKBaseURL = Defaults[.aiBYOKBaseURL]
+        aiPreferredCLI = Defaults[.aiPreferredCLI]
+        peopleGravatarLookupEnabled = Defaults[.peopleGravatarLookupEnabled]
         selectionTransformEnabled = Defaults[.selectionTransformEnabled]
         autoPasteEnabled         = Defaults[.autoPasteEnabled]
         copyToClipboardEnabled   = Defaults[.copyToClipboardEnabled]
@@ -780,9 +1262,21 @@ final class SettingsManager {
 
         notchIdleVisible         = Defaults[.notchIdleVisible]
         notchHidden              = Defaults[.notchHidden]
+        dictationIndicatorAtBottom = Defaults[.dictationIndicatorAtBottom]
         recoverableDictationIssueNoticesEnabled = Defaults[.recoverableDictationIssueNoticesEnabled]
         dictationOrbHue          = Defaults[.dictationOrbHue]
-        inputDeviceUID           = Defaults[.inputDeviceUID]
+        let restoredMicrophoneUID = MicrophoneRoutingPolicy.restoredSelection(
+            selectedUID: Defaults[.inputDeviceUID],
+            clamshellUID: Defaults[.clamshellMicSwitchedToUID],
+            previousUID: Defaults[.clamshellMicPreSwitchUID]
+        )
+        inputDeviceUID = restoredMicrophoneUID
+        Defaults[.inputDeviceUID] = restoredMicrophoneUID
+        Defaults[.clamshellMicSwitchedToUID] = nil
+        Defaults[.clamshellMicPreSwitchUID] = nil
+        followSystemMicrophone = Defaults[.followSystemMicrophone]
+        microphonePriorityUIDs = Defaults[.microphonePriorityUIDs]
+        microphoneDeviceNames = Defaults[.microphoneDeviceNames]
         hotMicEnabled            = Defaults[.hotMicEnabled]
         pauseMediaWhileRecording = Defaults[.pauseMediaWhileRecording]
         duckSystemAudioWhileRecording = Defaults[.duckSystemAudioWhileRecording]
@@ -791,7 +1285,6 @@ final class SettingsManager {
         dispatchTTSEnabled       = Defaults[.dispatchTTSEnabled]
         dispatchCloudFallbackEnabled = Defaults[.dispatchCloudFallbackEnabled]
         lowLatencyMode           = Defaults[.lowLatencyMode]
-        clamshellMicSwitchEnabled = Defaults[.clamshellMicSwitchEnabled]
         saveAudioEnabled         = Defaults[.saveAudioEnabled]
         workspaceCloudUploadEnabledStorage = AppFeatureVisibility.cloudSync && Defaults[.workspaceCloudUploadEnabled]
         if !AppFeatureVisibility.cloudSync {
@@ -804,42 +1297,28 @@ final class SettingsManager {
         pinnedDisplayId          = Defaults[.pinnedDisplayId]
         betaTesterEnabled        = Defaults[.betaTesterEnabled]
         launchAtLogin            = Defaults[.launchAtLogin]
+        showInDock               = Defaults[.showInDock]
         crashDiagnosticsEnabled  = Defaults[.crashDiagnosticsEnabled]
         analyticsEnabled         = Defaults[.analyticsEnabled]
-        let persistedAuthState = Self.resolvePersistedAuthState(
-            unifiedSession: KeychainHelper.readAuthSession(),
-            legacyDefaultsAuthToken: Defaults[.authToken],
-            legacyAuthToken: KeychainHelper.read(key: "authToken"),
-            legacyCloudAuthToken: KeychainHelper.read(key: "cloudAuthToken"),
-            legacyRefreshToken: KeychainHelper.read(key: "refreshToken")
-        )
-        if persistedAuthState.shouldClearLegacyDefaultsAuthToken {
-            Defaults[.authToken] = nil
-        }
-        authToken                = persistedAuthState.authToken
-        cloudAuthToken           = persistedAuthState.cloudAuthToken
-        refreshToken             = persistedAuthState.refreshToken
-        if persistedAuthState.shouldPersistUnifiedSessionImmediately {
-            KeychainHelper.saveAuthSession(
-                Self.makeAuthSession(
-                    authToken: persistedAuthState.authToken,
-                    cloudAuthToken: persistedAuthState.cloudAuthToken,
-                    refreshToken: persistedAuthState.refreshToken
-                )
-            )
-        }
+        authToken                = nil
+        cloudAuthToken           = nil
+        refreshToken             = nil
         userId                   = Defaults[.userId]
         userEmail                = Defaults[.userEmail]
         userDisplayName          = Defaults[.userDisplayName]
+        userAvatarURL            = Defaults[.userAvatarURL]
         postHogSettingsURL       = Defaults[.postHogSettingsURL]
+        feedBannerDismissed      = Defaults[.feedBannerDismissed]
         memoBannerDismissed      = Defaults[.memoBannerDismissed]
         journalBannerDismissed   = Defaults[.journalBannerDismissed]
         smartLinksIntroSeen      = Defaults[.smartLinksIntroSeen]
         memosIntroSeen           = Defaults[.memosIntroSeen]
         journalIntroSeen         = Defaults[.journalIntroSeen]
         journalRedesignEnabled   = Defaults[.journalRedesignEnabled]
+        proIntroSeen             = Defaults[.proIntroSeen]
         progressionIntroSeen    = Defaults[.progressionIntroSeen]
         dictionaryIntroSeen     = Defaults[.dictionaryIntroSeen]
+        hasUsedTrial             = Defaults[.hasUsedTrial]
         archiveInfoSeen          = Defaults[.archiveInfoSeen]
         meetingRecordingEnabled  = Defaults[.meetingRecordingEnabled]
         meetingJoinPromptEnabled = Defaults[.meetingJoinPromptEnabled]
@@ -851,10 +1330,13 @@ final class SettingsManager {
         meetingProcessScopedTapsEnabled = Defaults[.meetingProcessScopedTapsEnabled]
         let persistedBackend = MeetingBackendKind(rawValue: Defaults[.meetingTranscriptionBackend]) ?? .parakeet
         meetingTranscriptionBackend = persistedBackend.isAvailable ? persistedBackend : .parakeet
+        meetingEnhancementMode   = MeetingEnhancementMode(rawValue: Defaults[.meetingEnhancementMode]) ?? .automatic
+        meetingDefaultTemplateID = Defaults[.meetingDefaultTemplateID]
+        meetingAutoOpenEnhancedNotes = Defaults[.meetingAutoOpenEnhancedNotes]
         meetingWebhookURL        = Defaults[.meetingWebhookURL]
         meetingWebhookEnabled    = Defaults[.meetingWebhookEnabled]
         meetingTranscriptEmailEnabled = Defaults[.meetingTranscriptEmailEnabled]
-        meetingWebhookSecret     = Self.resolvedMeetingWebhookSecret(legacyDefaultsValue: Defaults[.meetingWebhookSecret])
+        meetingWebhookSecret     = Defaults[.meetingWebhookSecret].trimmingCharacters(in: .whitespacesAndNewlines)
         meetingTimelineHiddenEventIDs = Defaults[.meetingTimelineHiddenEventIDs]
         meetingTimelineIgnoredEventIDs = Defaults[.meetingTimelineIgnoredEventIDs]
         meetingTimelineAutoRecordEventIDs = Defaults[.meetingTimelineAutoRecordEventIDs]
@@ -864,14 +1346,28 @@ final class SettingsManager {
         // byokProvider             = BYOKProvider(rawValue: Defaults[.byokProvider]) ?? .anthropic
         ambientContextEnabled    = Defaults[.ambientContextEnabled]
         ambientExcludedBundleIds = Defaults[.ambientExcludedBundleIds]
+        migrateLegacyLocalAIKeyIfNeeded()
     }
 
-    func synchronizeLaunchAtLoginState() {
-        let isEnabled = LaunchAtLogin.isEnabled
-        if launchAtLogin != isEnabled {
-            launchAtLogin = isEnabled
-        } else {
-            Defaults[.launchAtLogin] = isEnabled
+    /// `SMAppService.status` is an XPC round trip to smd, which is slow right
+    /// after login, so read it off the main actor (APPLE-IOS-35).
+    @discardableResult
+    func synchronizeLaunchAtLoginState() -> Task<Void, Never> {
+        launchAtLoginRevision &+= 1
+        let revision = launchAtLoginRevision
+        let readStatus = launchAtLoginAccess.read
+        return Task { @MainActor [weak self] in
+            let isEnabled = await Task.detached(priority: .utility) { readStatus() }.value
+            guard let self, !Task.isCancelled, launchAtLoginRevision == revision else { return }
+            // A status read only refreshes the displayed/persisted value. It
+            // must not perform a second status query or register on main.
+            isApplyingLaunchAtLoginStatus = true
+            defer { isApplyingLaunchAtLoginStatus = false }
+            if launchAtLogin != isEnabled {
+                launchAtLogin = isEnabled
+            } else {
+                Defaults[.launchAtLogin] = isEnabled
+            }
         }
     }
 
@@ -881,11 +1377,13 @@ final class SettingsManager {
         Defaults[.hotkeyAlternateTriggers] = hotkeyAlternateTriggers.map(\.rawValue)
         Defaults[.hotkeyMode] = hotkeyMode.rawValue
         Defaults[.hotkeyHoldLockEnabled] = hotkeyHoldLockEnabled
+        Defaults[.hotkeyDoubleTapLockEnabled] = hotkeyDoubleTapLockEnabled
         Defaults[.selectedModelId] = selectedModelId
         Defaults[.transcriptionLanguage] = transcriptionLanguage
         Defaults[.removeFillersEnabled] = removeFillersEnabled
         Defaults[.removeFalseStartsEnabled] = removeFalseStartsEnabled
         Defaults[.itnEnabled] = itnEnabled
+        Defaults[.memoLiveTranscriptPreviewEnabled] = memoLiveTranscriptPreviewEnabled
         Defaults[.autoPunctuationEnabled] = autoPunctuationEnabled
         Defaults[.bulletPointsEnabled] = bulletPointsEnabled
         Defaults[.cloudProcessingEnabled] = cloudProcessingEnabled
@@ -893,6 +1391,18 @@ final class SettingsManager {
         Defaults[.journalSummarizationEnabled] = journalSummarizationEnabled
         Defaults[.meetingSummarizationEnabled] = meetingSummarizationEnabled
         Defaults[.meetingSummaryStyle] = meetingSummaryStyle.rawValue
+        Defaults[.localAIRefinementEnabled] = localAIRefinementEnabled
+        Defaults[.localAIProviderPreset] = localAIProviderPreset
+        Defaults[.localAIEndpointURL] = localAIEndpointURL
+        Defaults[.localAIModelName] = localAIModelName
+        Defaults[.aiProcessingMode] = aiProcessingMode
+        Defaults[.aiDictationCleanupEnabled] = aiDictationCleanupEnabled
+        Defaults[.aiUseCLIInAuto] = aiUseCLIInAuto
+        Defaults[.aiBYOKProvider] = aiBYOKProvider
+        Defaults[.aiBYOKModel] = aiBYOKModel
+        Defaults[.aiBYOKBaseURL] = aiBYOKBaseURL
+        Defaults[.aiPreferredCLI] = aiPreferredCLI
+        Defaults[.peopleGravatarLookupEnabled] = peopleGravatarLookupEnabled
         Defaults[.autoPasteEnabled] = autoPasteEnabled
         Defaults[.copyToClipboardEnabled] = copyToClipboardEnabled
         Defaults[.autoSendEnabled] = autoSendEnabled
@@ -905,6 +1415,7 @@ final class SettingsManager {
 
         Defaults[.notchIdleVisible] = notchIdleVisible
         Defaults[.notchHidden] = notchHidden
+        Defaults[.dictationIndicatorAtBottom] = dictationIndicatorAtBottom
         Defaults[.recoverableDictationIssueNoticesEnabled] = recoverableDictationIssueNoticesEnabled
         Defaults[.dictationOrbHue] = dictationOrbHue
         Defaults[.inputDeviceUID] = inputDeviceUID
@@ -916,7 +1427,9 @@ final class SettingsManager {
         Defaults[.dispatchTTSEnabled] = dispatchTTSEnabled
         Defaults[.dispatchCloudFallbackEnabled] = dispatchCloudFallbackEnabled
         Defaults[.lowLatencyMode] = lowLatencyMode
-        Defaults[.clamshellMicSwitchEnabled] = clamshellMicSwitchEnabled
+        Defaults[.followSystemMicrophone] = followSystemMicrophone
+        Defaults[.microphonePriorityUIDs] = microphonePriorityUIDs
+        Defaults[.microphoneDeviceNames] = microphoneDeviceNames
         Defaults[.saveAudioEnabled] = saveAudioEnabled
         Defaults[.workspaceCloudUploadEnabled] = workspaceCloudUploadEnabled
         Defaults[.historyRetentionDays] = historyRetentionDays
@@ -926,20 +1439,25 @@ final class SettingsManager {
         Defaults[.pinnedDisplayId] = pinnedDisplayId
         Defaults[.betaTesterEnabled] = betaTesterEnabled
         Defaults[.launchAtLogin] = launchAtLogin
+        Defaults[.showInDock] = showInDock
         Defaults[.crashDiagnosticsEnabled] = crashDiagnosticsEnabled
         Defaults[.analyticsEnabled] = analyticsEnabled
         Defaults[.userId] = userId
         Defaults[.userEmail] = userEmail
         Defaults[.userDisplayName] = userDisplayName?.trimmedNilIfEmpty
+        Defaults[.userAvatarURL] = userAvatarURL?.trimmedNilIfEmpty
         Defaults[.postHogSettingsURL] = postHogSettingsURL
+        Defaults[.feedBannerDismissed] = feedBannerDismissed
         Defaults[.memoBannerDismissed] = memoBannerDismissed
         Defaults[.journalBannerDismissed] = journalBannerDismissed
         Defaults[.smartLinksIntroSeen] = smartLinksIntroSeen
         Defaults[.memosIntroSeen] = memosIntroSeen
         Defaults[.journalIntroSeen] = journalIntroSeen
         Defaults[.journalRedesignEnabled] = journalRedesignEnabled
+        Defaults[.proIntroSeen] = proIntroSeen
         Defaults[.progressionIntroSeen] = progressionIntroSeen
         Defaults[.dictionaryIntroSeen] = dictionaryIntroSeen
+        Defaults[.hasUsedTrial] = hasUsedTrial
         Defaults[.archiveInfoSeen] = archiveInfoSeen
         Defaults[.meetingRecordingEnabled] = meetingRecordingEnabled
         Defaults[.meetingJoinPromptEnabled] = meetingJoinPromptEnabled
@@ -950,6 +1468,9 @@ final class SettingsManager {
         Defaults[.meetingUseSelectedMicrophone] = meetingUseSelectedMicrophone
         Defaults[.meetingProcessScopedTapsEnabled] = meetingProcessScopedTapsEnabled
         Defaults[.meetingTranscriptionBackend] = meetingTranscriptionBackend.rawValue
+        Defaults[.meetingEnhancementMode] = meetingEnhancementMode.rawValue
+        Defaults[.meetingDefaultTemplateID] = meetingDefaultTemplateID
+        Defaults[.meetingAutoOpenEnhancedNotes] = meetingAutoOpenEnhancedNotes
         Defaults[.meetingWebhookURL] = meetingWebhookURL
         Defaults[.meetingWebhookEnabled] = meetingWebhookEnabled
         Defaults[.meetingTranscriptEmailEnabled] = meetingTranscriptEmailEnabled
@@ -965,13 +1486,12 @@ final class SettingsManager {
         Defaults[.ambientExcludedBundleIds] = ambientExcludedBundleIds
     }
 
+    /// Runs at quit. The login item is not re-synced here: `launchAtLogin`'s
+    /// setter already registers every change, and the status query blocked
+    /// quit and update relaunches on smd (APPLE-IOS-35). It would also re-add
+    /// a login item the user removed in System Settings while we ran.
     func persistAll() {
         persistUserDefaultsBackedValues()
-
-        if LaunchAtLogin.isEnabled != launchAtLogin {
-            LaunchAtLogin.isEnabled = launchAtLogin
-        }
-
         persistAuthSession()
     }
 
@@ -1004,26 +1524,241 @@ final class SettingsManager {
         emailSignoffName?.trimmedNilIfEmpty ?? userDisplayName?.trimmedNilIfEmpty
     }
 
-    private func persistAuthSession() {
-        KeychainHelper.saveAuthSession(currentAuthSession())
+    @discardableResult
+    private func persistAuthSession() -> Bool {
+        guard hasHydratedPersistedAuthState else { return false }
+        let session = currentAuthSession()
+        // Never delete Keychain credentials on shutdown when empty state may reflect a denied/failed read.
+        if session == nil && !hasExplicitAuthSessionMutation {
+            return true
+        }
+        let revision = authSessionMutationRevision
+        return authSessionWriteGate.commit(revision: revision) {
+            keychainAccess.saveAuthSession(session)
+        }
+    }
+
+    /// Applies auth/cloud/refresh session fields atomically in one batched Keychain write.
+    @discardableResult
+    func applyAuthSession(
+        authToken: String?,
+        cloudAuthToken: String?,
+        refreshToken: String?,
+        rollbackOnPersistenceFailure: Bool = false
+    ) -> Bool {
+        let previousAuthToken = self.authToken
+        let previousCloudAuthToken = self.cloudAuthToken
+        let previousRefreshToken = self.refreshToken
+        let previousHasExplicit = hasExplicitAuthSessionMutation
+        let previousHasHydrated = hasHydratedPersistedAuthState
+        let previousStatus = authHydrationStatus
+
+        isApplyingHydratedAuthSession = true
+        self.authToken = authToken
+        self.cloudAuthToken = cloudAuthToken
+        self.refreshToken = refreshToken
+        isApplyingHydratedAuthSession = false
+
+        authSessionMutationRevision &+= 1
+        hasExplicitAuthSessionMutation = true
+        hasHydratedPersistedAuthState = true
+        authHydrationStatus = .authoritative
+        let persisted = persistAuthSession()
+        if !persisted && rollbackOnPersistenceFailure {
+            isApplyingHydratedAuthSession = true
+            self.authToken = previousAuthToken
+            self.cloudAuthToken = previousCloudAuthToken
+            self.refreshToken = previousRefreshToken
+            isApplyingHydratedAuthSession = false
+            hasExplicitAuthSessionMutation = previousHasExplicit
+            hasHydratedPersistedAuthState = previousHasHydrated
+            authHydrationStatus = previousStatus
+        }
+        return persisted
+    }
+
+    /// Reads persisted Keychain credentials off the main actor so a pending OS
+    /// keychain prompt cannot block primary window creation on launch.
+    func hydratePersistedAuthStateIfNeeded() async {
+        guard authHydrationStatus != .authoritative else { return }
+        if let existingTask = persistedAuthHydrationTask {
+            await existingTask.value
+            return
+        }
+
+        let startRevision = authSessionMutationRevision
+        let legacyDefaultsAuthToken = Defaults[.authToken]
+        let hasStoredIdentityHint = userId?.trimmedNilIfEmpty != nil
+            || userEmail?.trimmedNilIfEmpty != nil
+            || userDisplayName?.trimmedNilIfEmpty != nil
+            || Self.normalizedAuthValue(legacyDefaultsAuthToken) != nil
+        let readUnifiedSessionOutcome = keychainAccess.readAuthSessionOutcome
+        let readLegacyKeyOutcome = keychainAccess.readValueOutcome
+        let saveAuthSession = keychainAccess.saveAuthSession
+        let writeGate = authSessionWriteGate
+
+        let task = Task { @MainActor [weak self] in
+            let resolved = await Task.detached(priority: .utility) {
+                Self.loadPersistedAuthStateOutcome(
+                    legacyDefaultsAuthToken: legacyDefaultsAuthToken,
+                    shouldProbeLegacyKeychainKeysWhenUnifiedMissing: hasStoredIdentityHint,
+                    readUnifiedSessionOutcome: readUnifiedSessionOutcome,
+                    readLegacyKeyOutcome: readLegacyKeyOutcome
+                )
+            }.value
+            guard let self else { return }
+            defer { self.persistedAuthHydrationTask = nil }
+            guard self.authSessionMutationRevision == startRevision else {
+                self.hasHydratedPersistedAuthState = true
+                self.authHydrationStatus = .authoritative
+                return
+            }
+
+            guard resolved.isAuthoritative else {
+                self.authHydrationStatus = .unreadable
+                return
+            }
+
+            self.isApplyingHydratedAuthSession = true
+            self.authToken = resolved.authToken
+            self.cloudAuthToken = resolved.cloudAuthToken
+            self.refreshToken = resolved.refreshToken
+            self.isApplyingHydratedAuthSession = false
+            self.hasHydratedPersistedAuthState = true
+            self.authHydrationStatus = .authoritative
+
+            if resolved.shouldPersistUnifiedSessionImmediately {
+                let authToSave = resolved.authToken
+                let cloudToSave = resolved.cloudAuthToken
+                let refreshToSave = resolved.refreshToken
+                let didPersist = await Task.detached(priority: .utility) {
+                    writeGate.migrateIfUnchanged(expectedRevision: startRevision) {
+                        saveAuthSession(
+                            Self.makeAuthSession(
+                                authToken: authToSave,
+                                cloudAuthToken: cloudToSave,
+                                refreshToken: refreshToSave
+                            )
+                        )
+                    }
+                }.value
+                if didPersist,
+                   self.authSessionMutationRevision == startRevision,
+                   resolved.shouldClearLegacyDefaultsAuthToken {
+                    Defaults[.authToken] = nil
+                } else if !didPersist, self.authSessionMutationRevision == startRevision {
+                    Self.log.warning("Failed to migrate auth session to keychain")
+                }
+            } else if resolved.shouldClearLegacyDefaultsAuthToken {
+                Defaults[.authToken] = nil
+            }
+        }
+        persistedAuthHydrationTask = task
+        await task.value
+    }
+
+    func hydrateMeetingWebhookSecretIfNeeded(force: Bool = false) async {
+        guard meetingWebhookSecretHydrationStatus != .authoritative else { return }
+        if let existingTask = meetingWebhookSecretHydrationTask {
+            await existingTask.value
+            return
+        }
+
+        let legacyDefaultsValue = Defaults[.meetingWebhookSecret]
+        let hasConfiguredWebhook = meetingWebhookEnabled
+            || !meetingWebhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !legacyDefaultsValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard force || hasConfiguredWebhook else { return }
+
+        let startRevision = meetingWebhookSecretMutationRevision
+        let readValueOutcome = keychainAccess.readValueOutcome
+        let saveValue = keychainAccess.saveValue
+        let writeGate = meetingWebhookSecretWriteGate
+
+        let task = Task { @MainActor [weak self] in
+            let inspected = await Task.detached(priority: .utility) {
+                Self.inspectMeetingWebhookSecretOutcome(
+                    legacyDefaultsValue: legacyDefaultsValue,
+                    readKeychainOutcome: { readValueOutcome(Self.meetingWebhookSecretKey) }
+                )
+            }.value
+            guard let self else { return }
+            defer { self.meetingWebhookSecretHydrationTask = nil }
+            guard self.meetingWebhookSecretMutationRevision == startRevision else {
+                self.hasHydratedMeetingWebhookSecret = true
+                self.meetingWebhookSecretHydrationStatus = .authoritative
+                return
+            }
+
+            guard inspected.isAuthoritative else {
+                self.meetingWebhookSecretHydrationStatus = .unreadable
+                return
+            }
+
+            self.isNormalizingMeetingWebhookSecret = true
+            self.meetingWebhookSecret = inspected.secret
+            self.isNormalizingMeetingWebhookSecret = false
+            self.hasHydratedMeetingWebhookSecret = true
+            self.meetingWebhookSecretHydrationStatus = .authoritative
+
+            if inspected.shouldMigrateLegacyToKeychain {
+                let secretToSave = inspected.secret
+                let didPersist = await Task.detached(priority: .utility) {
+                    writeGate.migrateIfUnchanged(expectedRevision: startRevision) {
+                        saveValue(Self.meetingWebhookSecretKey, secretToSave)
+                    }
+                }.value
+                if didPersist,
+                   self.meetingWebhookSecretMutationRevision == startRevision,
+                   inspected.shouldClearLegacyDefaults {
+                    Defaults[.meetingWebhookSecret] = ""
+                } else if !didPersist, self.meetingWebhookSecretMutationRevision == startRevision {
+                    Self.log.warning("Failed to migrate meeting webhook secret to keychain")
+                }
+            } else if inspected.shouldClearLegacyDefaults {
+                Defaults[.meetingWebhookSecret] = ""
+            }
+        }
+        meetingWebhookSecretHydrationTask = task
+        await task.value
+    }
+
+    func resolveMeetingWebhookSecret() async -> MeetingWebhookSender.SecretResolution {
+        await hydrateMeetingWebhookSecretIfNeeded(force: true)
+        switch meetingWebhookSecretHydrationStatus {
+        case .authoritative:
+            return .available(meetingWebhookSecret)
+        case .unreadable, .pending:
+            return .unavailable("Webhook signing secret is currently unreadable from Keychain.")
+        }
     }
 
     private func persistMeetingWebhookSecret() {
+        guard hasHydratedMeetingWebhookSecret else { return }
         let trimmed = meetingWebhookSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed != meetingWebhookSecret {
             isNormalizingMeetingWebhookSecret = true
             defer { isNormalizingMeetingWebhookSecret = false }
             meetingWebhookSecret = trimmed
         }
+        // Never delete a Keychain webhook secret on shutdown unless explicitly cleared by a setter mutation.
+        if trimmed.isEmpty && !hasExplicitMeetingWebhookSecretMutation {
+            return
+        }
 
+        let revision = meetingWebhookSecretMutationRevision
         if trimmed.isEmpty {
-            if KeychainHelper.delete(key: Self.meetingWebhookSecretKey) {
+            if meetingWebhookSecretWriteGate.commit(revision: revision, operation: {
+                keychainAccess.deleteValue(Self.meetingWebhookSecretKey)
+            }) {
                 Defaults[.meetingWebhookSecret] = ""
             } else {
                 Self.log.warning("Failed to delete meeting webhook secret from keychain")
             }
         } else {
-            if KeychainHelper.save(key: Self.meetingWebhookSecretKey, value: trimmed) {
+            if meetingWebhookSecretWriteGate.commit(revision: revision, operation: {
+                keychainAccess.saveValue(Self.meetingWebhookSecretKey, trimmed)
+            }) {
                 Defaults[.meetingWebhookSecret] = ""
             } else {
                 Self.log.warning("Failed to save meeting webhook secret to keychain")
@@ -1031,27 +1766,259 @@ final class SettingsManager {
         }
     }
 
-    nonisolated static func resolvedMeetingWebhookSecret(legacyDefaultsValue: String?) -> String {
-        if let keychainValue = KeychainHelper.read(key: meetingWebhookSecretKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !keychainValue.isEmpty {
-            Defaults[.meetingWebhookSecret] = ""
-            return keychainValue
+    nonisolated static func inspectMeetingWebhookSecretOutcome(
+        legacyDefaultsValue: String?,
+        readKeychainOutcome: () -> KeychainReadOutcome<String>
+    ) -> InspectedMeetingWebhookSecret {
+        switch readKeychainOutcome() {
+        case .unreadable:
+            return InspectedMeetingWebhookSecret(
+                secret: "",
+                shouldMigrateLegacyToKeychain: false,
+                shouldClearLegacyDefaults: false,
+                isAuthoritative: false
+            )
+        case .found(let rawValue):
+            let keychainValue = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !keychainValue.isEmpty {
+                return InspectedMeetingWebhookSecret(
+                    secret: keychainValue,
+                    shouldMigrateLegacyToKeychain: false,
+                    shouldClearLegacyDefaults: true,
+                    isAuthoritative: true
+                )
+            }
+        case .notFound:
+            break
         }
 
         guard let legacyValue = legacyDefaultsValue?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !legacyValue.isEmpty else {
-            Defaults[.meetingWebhookSecret] = ""
-            return ""
+            return InspectedMeetingWebhookSecret(
+                secret: "",
+                shouldMigrateLegacyToKeychain: false,
+                shouldClearLegacyDefaults: true,
+                isAuthoritative: true
+            )
         }
 
-        if KeychainHelper.save(key: meetingWebhookSecretKey, value: legacyValue) {
+        return InspectedMeetingWebhookSecret(
+            secret: legacyValue,
+            shouldMigrateLegacyToKeychain: true,
+            shouldClearLegacyDefaults: true,
+            isAuthoritative: true
+        )
+    }
+
+    nonisolated static func inspectMeetingWebhookSecret(
+        legacyDefaultsValue: String?,
+        readKeychain: () -> String? = { KeychainHelper.read(key: meetingWebhookSecretKey) }
+    ) -> InspectedMeetingWebhookSecret {
+        inspectMeetingWebhookSecretOutcome(
+            legacyDefaultsValue: legacyDefaultsValue,
+            readKeychainOutcome: { readKeychain().map { .found($0) } ?? .notFound }
+        )
+    }
+
+    nonisolated static func resolvedMeetingWebhookSecret(legacyDefaultsValue: String?) -> String {
+        let inspected = inspectMeetingWebhookSecret(legacyDefaultsValue: legacyDefaultsValue)
+        if inspected.shouldMigrateLegacyToKeychain {
+            if KeychainHelper.save(key: meetingWebhookSecretKey, value: inspected.secret) {
+                Defaults[.meetingWebhookSecret] = ""
+            } else {
+                Self.log.warning("Failed to migrate meeting webhook secret to keychain")
+            }
+        } else if inspected.shouldClearLegacyDefaults {
             Defaults[.meetingWebhookSecret] = ""
-        } else {
-            Self.log.warning("Failed to migrate meeting webhook secret to keychain")
         }
-        return legacyValue
+        return inspected.secret
+    }
+
+    nonisolated static func loadPersistedAuthState(
+        legacyDefaultsAuthToken: String?,
+        shouldProbeLegacyKeychainKeysWhenUnifiedMissing: Bool,
+        readUnifiedSession: () -> KeychainAuthSession? = { KeychainHelper.readAuthSession() },
+        readLegacyKey: (String) -> String? = { KeychainHelper.read(key: $0) }
+    ) -> PersistedAuthState {
+        loadPersistedAuthStateOutcome(
+            legacyDefaultsAuthToken: legacyDefaultsAuthToken,
+            shouldProbeLegacyKeychainKeysWhenUnifiedMissing: shouldProbeLegacyKeychainKeysWhenUnifiedMissing,
+            readUnifiedSessionOutcome: { readUnifiedSession().map { .found($0) } ?? .notFound },
+            readLegacyKeyOutcome: { key in readLegacyKey(key).map { .found($0) } ?? .notFound }
+        )
+    }
+
+    nonisolated static func loadPersistedAuthStateOutcome(
+        legacyDefaultsAuthToken: String?,
+        shouldProbeLegacyKeychainKeysWhenUnifiedMissing: Bool,
+        readUnifiedSessionOutcome: () -> KeychainReadOutcome<KeychainAuthSession>,
+        readLegacyKeyOutcome: (String) -> KeychainReadOutcome<String>
+    ) -> PersistedAuthState {
+        let unauthoritative = PersistedAuthState(
+            authToken: nil,
+            cloudAuthToken: nil,
+            refreshToken: nil,
+            shouldClearLegacyDefaultsAuthToken: false,
+            shouldPersistUnifiedSessionImmediately: false,
+            isAuthoritative: false
+        )
+        let normalizedLegacyDefaultsAuthToken = normalizedAuthValue(legacyDefaultsAuthToken)
+
+        let unifiedSession: KeychainAuthSession?
+        switch readUnifiedSessionOutcome() {
+        case .unreadable:
+            return unauthoritative
+        case .found(let session):
+            unifiedSession = session
+        case .notFound:
+            unifiedSession = nil
+        }
+
+        if let unifiedSession {
+            let normalizedUnifiedAuthToken = normalizedAuthValue(unifiedSession.authToken)
+                ?? normalizedAuthValue(unifiedSession.cloudAuthToken)
+            let normalizedUnifiedCloudToken = normalizedCloudToken(
+                unifiedSession.cloudAuthToken,
+                authToken: normalizedUnifiedAuthToken
+            )
+            let normalizedUnifiedRefreshToken = normalizedAuthValue(unifiedSession.refreshToken)
+
+            let legacyAuthToken: String?
+            if normalizedUnifiedAuthToken == nil && normalizedLegacyDefaultsAuthToken == nil {
+                switch readLegacyKeyOutcome("authToken") {
+                case .unreadable: return unauthoritative
+                case .found(let value): legacyAuthToken = value
+                case .notFound: legacyAuthToken = nil
+                }
+            } else {
+                legacyAuthToken = nil
+            }
+
+            let legacyCloudAuthToken: String?
+            if normalizedUnifiedCloudToken == nil {
+                switch readLegacyKeyOutcome("cloudAuthToken") {
+                case .unreadable: return unauthoritative
+                case .found(let value): legacyCloudAuthToken = value
+                case .notFound: legacyCloudAuthToken = nil
+                }
+            } else {
+                legacyCloudAuthToken = nil
+            }
+
+            let legacyRefreshToken: String?
+            if normalizedUnifiedRefreshToken == nil {
+                switch readLegacyKeyOutcome("refreshToken") {
+                case .unreadable: return unauthoritative
+                case .found(let value): legacyRefreshToken = value
+                case .notFound: legacyRefreshToken = nil
+                }
+            } else {
+                legacyRefreshToken = nil
+            }
+
+            return resolvePersistedAuthState(
+                unifiedSession: unifiedSession,
+                legacyDefaultsAuthToken: legacyDefaultsAuthToken,
+                legacyAuthToken: legacyAuthToken,
+                legacyCloudAuthToken: legacyCloudAuthToken,
+                legacyRefreshToken: legacyRefreshToken
+            )
+        }
+
+        guard shouldProbeLegacyKeychainKeysWhenUnifiedMissing else {
+            return resolvePersistedAuthState(
+                unifiedSession: nil,
+                legacyDefaultsAuthToken: legacyDefaultsAuthToken,
+                legacyAuthToken: nil,
+                legacyCloudAuthToken: nil,
+                legacyRefreshToken: nil
+            )
+        }
+
+        let legacyAuthToken: String?
+        if normalizedLegacyDefaultsAuthToken == nil {
+            switch readLegacyKeyOutcome("authToken") {
+            case .unreadable: return unauthoritative
+            case .found(let value): legacyAuthToken = value
+            case .notFound: legacyAuthToken = nil
+            }
+        } else {
+            legacyAuthToken = nil
+        }
+
+        let legacyCloudAuthToken: String?
+        switch readLegacyKeyOutcome("cloudAuthToken") {
+        case .unreadable: return unauthoritative
+        case .found(let value): legacyCloudAuthToken = value
+        case .notFound: legacyCloudAuthToken = nil
+        }
+
+        let legacyRefreshToken: String?
+        switch readLegacyKeyOutcome("refreshToken") {
+        case .unreadable: return unauthoritative
+        case .found(let value): legacyRefreshToken = value
+        case .notFound: legacyRefreshToken = nil
+        }
+
+        return resolvePersistedAuthState(
+            unifiedSession: nil,
+            legacyDefaultsAuthToken: legacyDefaultsAuthToken,
+            legacyAuthToken: legacyAuthToken,
+            legacyCloudAuthToken: legacyCloudAuthToken,
+            legacyRefreshToken: legacyRefreshToken
+        )
+    }
+
+    private nonisolated static func readKeychainDataOutcome(key: String) -> KeychainReadOutcome<Data> {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: AppRuntime.keychainServiceName,
+            kSecAttrAccount as String: key,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return .notFound
+        }
+        guard status == errSecSuccess else {
+            return .unreadable(status)
+        }
+        guard let data = result as? Data else {
+            return .unreadable(errSecDecode)
+        }
+        return .found(data)
+    }
+
+    private nonisolated static func readAuthSessionOutcomeFromKeychain() -> KeychainReadOutcome<KeychainAuthSession> {
+        switch readKeychainDataOutcome(key: "authSession") {
+        case .notFound:
+            return .notFound
+        case .unreadable(let status):
+            return .unreadable(status)
+        case .found(let data):
+            guard let session = try? JSONDecoder().decode(KeychainAuthSession.self, from: data) else {
+                return .unreadable(errSecDecode)
+            }
+            return .found(session)
+        }
+    }
+
+    private nonisolated static func readStringOutcomeFromKeychain(key: String) -> KeychainReadOutcome<String> {
+        switch readKeychainDataOutcome(key: key) {
+        case .notFound:
+            return .notFound
+        case .unreadable(let status):
+            return .unreadable(status)
+        case .found(let data):
+            guard let value = String(data: data, encoding: .utf8) else {
+                return .unreadable(errSecDecode)
+            }
+            return .found(value)
+        }
     }
 
     nonisolated static func resolvePersistedAuthState(
@@ -1159,11 +2126,12 @@ private extension String {
 
 extension Notification.Name {
     static let betaTesterEnabledChanged = Notification.Name("betaTesterEnabledChanged")
+    static let showInDockChanged = Notification.Name("showInDockChanged")
     static let hotMicEnabledChanged = Notification.Name("hotMicEnabledChanged")
     static let dispatchEnabledChanged = Notification.Name("dispatchEnabledChanged")
     static let lowLatencyModeChanged = Notification.Name("lowLatencyModeChanged")
     static let liveTranscriptPreviewChanged = Notification.Name("liveTranscriptPreviewChanged")
-    static let clamshellMicSwitchEnabledChanged = Notification.Name("clamshellMicSwitchEnabledChanged")
+    static let memoLiveTranscriptPreviewChanged = Notification.Name("memoLiveTranscriptPreviewChanged")
     static let sentryDiagnosticsConfigurationChanged = Notification.Name("sentryDiagnosticsConfigurationChanged")
     static let meetingRecordingEnabledChanged = Notification.Name("meetingRecordingEnabledChanged")
     static let meetingJoinPromptEnabledChanged = Notification.Name("meetingJoinPromptEnabledChanged")
@@ -1176,7 +2144,6 @@ extension Notification.Name {
     static let notchIdleVisibleChanged = Notification.Name("notchIdleVisibleChanged")
     static let notchHiddenChanged = Notification.Name("notchHiddenChanged")
     static let ambientContextEnabledChanged = Notification.Name("ambientContextEnabledChanged")
-    static let historyRetentionDaysChanged = Notification.Name("historyRetentionDaysChanged")
     static let contextMetadataEnabledChanged = Notification.Name("contextMetadataEnabledChanged")
     static let cloudProcessingEnabledChanged = Notification.Name("cloudProcessingEnabledChanged")
     static let workspaceRoamingSettingsChanged = Notification.Name("workspaceRoamingSettingsChanged")

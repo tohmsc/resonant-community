@@ -213,21 +213,31 @@ final class AudioRecorderTests: XCTestCase {
     }
 
     func testStartupCancellationJoinReturnsBeforeSuspendedStartupCompletes() async {
-        let completion = Task<Void, Never> {
-            try? await Task.sleep(for: .milliseconds(180))
+        let suspended = expectation(description: "Startup suspended")
+        var releaseStartup: CheckedContinuation<Void, Never>?
+        let completion = Task<Void, Never> { @MainActor in
+            await withCheckedContinuation { continuation in
+                releaseStartup = continuation
+                suspended.fulfill()
+            }
         }
-        let clock = ContinuousClock()
-        let start = clock.now
+        await fulfillment(of: [suspended], timeout: 5)
 
-        let joined = await AudioCaptureCancellationJoin.wait(
-            for: completion,
-            timeoutNanoseconds: 15_000_000
-        )
-        let elapsed = start.duration(to: clock.now)
-
-        XCTAssertFalse(joined)
-        XCTAssertLessThan(elapsed, .milliseconds(120))
+        let returned = expectation(description: "Join returns while startup is suspended")
+        let join = Task { @MainActor in
+            let joined = await AudioCaptureCancellationJoin.wait(
+                for: completion,
+                timeoutNanoseconds: 15_000_000
+            )
+            XCTAssertFalse(joined)
+            returned.fulfill()
+        }
+        // Test ordering, not scheduler speed on a shared CI runner. Even on
+        // failure, release startup so this test cannot leave a blocked task.
+        await fulfillment(of: [returned], timeout: 5)
+        releaseStartup?.resume()
         await completion.value
+        await join.value
     }
 
     func testCancelledStartupFailureIsClassifiedAsCancellation() {
@@ -242,66 +252,6 @@ final class AudioRecorderTests: XCTestCase {
 
         XCTAssertTrue(cancelled is CancellationError)
         XCTAssertTrue(ordinary is StubOperationError)
-    }
-
-    func testCaptureStartBarrierWaitsForDelegateAcknowledgement() async {
-        let barrier = AudioCaptureStartBarrier(generation: 41)
-        let url = URL(fileURLWithPath: "/tmp/acknowledged.caf")
-        let acknowledgedAt = Date()
-        let waiter = Task {
-            await barrier.wait(timeoutNanoseconds: 500_000_000)
-        }
-
-        await Task.yield()
-        XCTAssertTrue(barrier.resolve(.started(url, acknowledgedAt)))
-        let outcome = await waiter.value
-        XCTAssertEqual(outcome, .started(url, acknowledgedAt))
-        XCTAssertFalse(barrier.resolve(.cancelled))
-        XCTAssertEqual(barrier.generation, 41)
-    }
-
-    func testCaptureStartBarrierFailsWhenRecordingFinishesBeforeStart() async {
-        let barrier = AudioCaptureStartBarrier(generation: 7)
-        XCTAssertTrue(barrier.resolve(.finishedBeforeStart("device disconnected")))
-
-        let outcome = await barrier.wait(timeoutNanoseconds: 500_000_000)
-
-        XCTAssertEqual(outcome, .finishedBeforeStart("device disconnected"))
-        XCTAssertFalse(
-            barrier.resolve(
-                .started(URL(fileURLWithPath: "/tmp/too-late.caf"), Date())
-            )
-        )
-    }
-
-    func testCaptureStartBarrierTimesOutWithoutAcknowledgement() async {
-        let barrier = AudioCaptureStartBarrier(generation: 9)
-        let clock = ContinuousClock()
-        let startedAt = clock.now
-
-        let outcome = await barrier.wait(timeoutNanoseconds: 15_000_000)
-        let elapsed = startedAt.duration(to: clock.now)
-
-        XCTAssertEqual(outcome, .timedOut)
-        XCTAssertLessThan(elapsed, .milliseconds(120))
-        XCTAssertFalse(
-            barrier.resolve(
-                .started(URL(fileURLWithPath: "/tmp/too-late.caf"), Date())
-            )
-        )
-    }
-
-    func testCaptureStartBarrierCancellationReleasesWaiter() async {
-        let barrier = AudioCaptureStartBarrier(generation: 11)
-        let waiter = Task {
-            await barrier.wait(timeoutNanoseconds: 1_000_000_000)
-        }
-
-        await Task.yield()
-        waiter.cancel()
-
-        let outcome = await waiter.value
-        XCTAssertEqual(outcome, .cancelled)
     }
 
     func testWarmPromotionResolvesMatchingInFlightBuildOnCaptureQueue() {

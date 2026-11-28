@@ -56,11 +56,33 @@ enum MeetingSpeakerAliasResolver {
             userEmail: userEmail
         )
 
-        for (speaker, name) in zip(remoteSpeakers, inferredRemoteNames) {
-            aliases[speaker.storageKey] = name
+        // Acoustic diarization slots (Speaker 1, Speaker 2, …) do not carry
+        // identity in a multi-person call. Only auto-assign when there is an
+        // unambiguous 1:1 mapping (one remote speaker, one remote attendee);
+        // otherwise keep neutral labels so we never attribute speech to the
+        // wrong person or email.
+        if remoteSpeakers.count == 1,
+           inferredRemoteNames.count == 1,
+           let onlyRemoteSpeaker = remoteSpeakers.first,
+           let onlyRemoteName = inferredRemoteNames.first {
+            aliases[onlyRemoteSpeaker.storageKey] = onlyRemoteName
         }
 
         return aliases
+    }
+
+    /// Deduplicated non-local attendee labels (names or emails) from the
+    /// calendar invite, offered as quick-assign options in the speaker editor.
+    static func candidateAttendeeLabels(
+        from captureContext: MeetingCaptureContext?,
+        userDisplayName: String?,
+        userEmail: String?
+    ) -> [String] {
+        inferredRemoteNames(
+            from: captureContext,
+            userDisplayName: userDisplayName,
+            userEmail: userEmail
+        )
     }
 
     static func storageKey(forTranscriptLabel label: String, aliases: MeetingSpeakerAliasMap) -> String? {
@@ -116,31 +138,36 @@ enum MeetingSpeakerAliasResolver {
         appendPerson(captureContext.organizerName)
         captureContext.attendeeNames.forEach(appendPerson)
 
-        let filteredByName = orderedPeople.filter { person in
-            guard let localName else { return true }
-            return person.caseInsensitiveCompare(localName) != .orderedSame
+        let filtered = orderedPeople.filter { person in
+            !isLocalUser(person, localName: localName, localEmail: localEmail)
         }
-        if !filteredByName.isEmpty {
-            return filteredByName
-        }
-
-        if let localEmail,
-           captureContext.attendeeEmails.map(normalizedEmail).contains(localEmail),
-           let organizerName = normalizedName(captureContext.organizerName) {
-            return [organizerName]
+        if !filtered.isEmpty {
+            return filtered
         }
 
-        if captureContext.attendeeNames.count == 1,
-           let onlyAttendee = normalizedName(captureContext.attendeeNames.first) {
-            return [onlyAttendee]
-        }
-
-        if captureContext.attendeeNames.isEmpty,
-           let organizerName = normalizedName(captureContext.organizerName) {
-            return [organizerName]
+        // Fall back to non-local attendee emails if attendeeNames only had the local user.
+        let remoteEmails = captureContext.attendeeEmails
+            .compactMap(normalizedName)
+            .filter { !isLocalUser($0, localName: localName, localEmail: localEmail) }
+        if !remoteEmails.isEmpty {
+            return remoteEmails
         }
 
         return []
+    }
+
+    private static func isLocalUser(
+        _ candidate: String,
+        localName: String?,
+        localEmail: String?
+    ) -> Bool {
+        if let localName, candidate.caseInsensitiveCompare(localName) == .orderedSame {
+            return true
+        }
+        if let localEmail, normalizedEmail(candidate) == localEmail {
+            return true
+        }
+        return false
     }
 
     private static func speakerSort(_ lhs: MeetingSpeaker, _ rhs: MeetingSpeaker) -> Bool {

@@ -149,19 +149,30 @@ final class WorkspaceQueryEngine {
                 let titleScore = Self.scoreTerms(terms, in: entry.displayTitle) * 4
                 let notesScore = Self.scoreTerms(terms, in: entry.userNotes) * 2
                     + Self.scoreTerms(terms, in: entry.postMeetingNotes) * 2
+                    + Self.scoreTerms(terms, in: entry.enhancedNotes) * 2
+                    + Self.scoreTerms(terms, in: entry.actionItemsJSON) * 2
                 var transcriptScore = 0
                 var transcript: String?
 
                 if titleScore + notesScore == 0 {
-                    transcript = Self.loadMeetingTranscript(markdownPath: entry.markdownPath)
-                    transcriptScore = Self.scoreTerms(terms, in: transcript)
+                    let refinedText = entry.refinedTranscriptPath.flatMap { Self.loadMeetingTranscript(markdownPath: $0) }
+                    let originalText = Self.loadMeetingTranscript(markdownPath: entry.originalTranscriptPath ?? entry.markdownPath)
+                    let refinedScore = Self.scoreTerms(terms, in: refinedText)
+                    let originalScore = Self.scoreTerms(terms, in: originalText)
+                    if refinedScore >= originalScore && refinedScore > 0 {
+                        transcript = refinedText
+                        transcriptScore = refinedScore
+                    } else if originalScore > 0 {
+                        transcript = originalText
+                        transcriptScore = originalScore
+                    }
                 }
 
                 let totalScore = titleScore + notesScore + transcriptScore
                 if totalScore > 0 {
                     let snippetSource = transcriptScore > 0
                         ? transcript
-                        : (Self.nonEmpty(entry.userNotes) ?? Self.nonEmpty(entry.postMeetingNotes) ?? entry.displayTitle)
+                        : (Self.nonEmpty(entry.enhancedNotes) ?? Self.nonEmpty(entry.userNotes) ?? Self.nonEmpty(entry.postMeetingNotes) ?? entry.displayTitle)
                     let snippet = Self.extractBestSnippet(terms: terms, from: snippetSource, maxLen: 300)
                     results.append(SearchResult(
                         type: "meeting",
@@ -487,11 +498,24 @@ final class WorkspaceQueryEngine {
         if let conferencingURL = Self.nonEmpty(entry.conferencingURL) { result["conferencingURL"] = conferencingURL }
         if let recordingOrigin = Self.nonEmpty(entry.recordingOriginRaw) { result["recordingOrigin"] = recordingOrigin }
         if let markdownPath = Self.nonEmpty(entry.markdownPath) { result["markdownPath"] = markdownPath }
+        if let originalPath = Self.nonEmpty(entry.originalTranscriptPath) { result["originalTranscriptPath"] = originalPath }
+        let hasRefined = Self.nonEmpty(entry.refinedTranscriptPath) != nil
+        result["hasRefinedTranscript"] = hasRefined
+        if let refinedPath = Self.nonEmpty(entry.refinedTranscriptPath) { result["refinedTranscriptPath"] = refinedPath }
+        if let refinedModel = Self.nonEmpty(entry.refinedTranscriptModel) { result["refinedTranscriptModel"] = refinedModel }
+        if let refinedAt = entry.refinedTranscriptUpdatedAt {
+            result["refinedTranscriptUpdatedAt"] = ISO8601DateFormatter().string(from: refinedAt)
+        }
         if let audioPath = Self.nonEmpty(entry.audioPath) { result["audioPath"] = audioPath }
         if let notes = Self.nonEmpty(entry.userNotes) { result["notes"] = notes }
         if let postNotes = Self.nonEmpty(entry.postMeetingNotes) { result["postMeetingNotes"] = postNotes }
+        if let enhancedNotes = Self.nonEmpty(entry.enhancedNotes) { result["enhancedNotes"] = enhancedNotes }
         if let summary = Self.nonEmpty(entry.summary) { result["summary"] = summary }
-        if let transcript = Self.loadMeetingTranscript(markdownPath: entry.markdownPath) {
+        if hasRefined,
+           let originalTranscript = Self.loadMeetingTranscript(markdownPath: entry.originalTranscriptPath ?? entry.markdownPath) {
+            result["originalTranscript"] = originalTranscript
+        }
+        if let transcript = Self.loadMeetingTranscript(markdownPath: entry.refinedTranscriptPath ?? entry.markdownPath) {
             result["transcript"] = transcript
         }
         return result
@@ -938,10 +962,16 @@ final class WorkspaceQueryEngine {
                 durationSeconds: entry.durationSeconds,
                 wordCount: entry.wordCount,
                 markdownPath: entry.markdownPath,
+                originalTranscriptPath: entry.originalTranscriptPath,
+                refinedTranscriptPath: entry.refinedTranscriptPath,
+                refinedTranscriptModel: entry.refinedTranscriptModel,
+                refinedTranscriptUpdatedAt: entry.refinedTranscriptUpdatedAt,
                 audioPath: entry.audioPath,
                 activeJSONLPath: entry.activeJSONLPath,
                 userNotes: entry.userNotes,
                 postMeetingNotes: entry.postMeetingNotes,
+                enhancedNotes: entry.enhancedNotes,
+                actionItemsJSON: entry.actionItemsJSON,
                 summary: entry.summary,
                 calendarEventID: entry.calendarEventID,
                 scheduledStartAt: entry.scheduledStartAt,
@@ -1147,10 +1177,16 @@ private struct MeetingSnapshot: Sendable {
     let durationSeconds: Double
     let wordCount: Int
     let markdownPath: String?
+    let originalTranscriptPath: String?
+    let refinedTranscriptPath: String?
+    let refinedTranscriptModel: String?
+    let refinedTranscriptUpdatedAt: Date?
     let audioPath: String?
     let activeJSONLPath: String?
     let userNotes: String?
     let postMeetingNotes: String?
+    let enhancedNotes: String?
+    let actionItemsJSON: String?
     let summary: String?
     let calendarEventID: String?
     let scheduledStartAt: Date?

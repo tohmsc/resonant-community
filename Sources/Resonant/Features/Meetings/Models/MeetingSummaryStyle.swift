@@ -32,11 +32,12 @@ enum MeetingSummaryStyle: String, CaseIterable, Identifiable, Sendable {
         case .standard:
             return """
             Produce a useful post-meeting artifact from this transcript.
-            Use markdown sections: Summary, Decisions, Action items, Open questions.
+            Use markdown sections: Summary, Topic breakdown, Decisions, Action items, Open questions.
             In Summary, write 4-7 concrete bullets covering substantive discussion, disagreements, outcomes, and follow-up context.
+            In Topic breakdown, group key details by the actual topics discussed in the transcript.
             In Decisions, list what was actually decided; write "None stated" if nothing landed.
             In Action items, use "Task - Owner: name or Unassigned - Due: date or Not stated".
-            Stay factual. Do not invent owners, dates, decisions, or attendee names.
+            Stay strictly grounded in the transcript. Never invent attendees, companies, organizations, owners, dates, or decisions. If a speaker label is generic (such as Speaker 1 or Speaker 2) or uncertain, keep that label or use Unassigned rather than guessing a name or email.
             """
         case .decisionsActions:
             return """
@@ -45,15 +46,15 @@ enum MeetingSummaryStyle: String, CaseIterable, Identifiable, Sendable {
             Each decision should include an owner only when stated.
             Each action item should use "Task - Owner: name or Unassigned - Due: date or Not stated".
             Skip small talk and discussion that did not land on a decision, task, risk, or blocker.
-            Stay factual. Do not invent owners, dates, decisions, or attendee names.
+            Stay strictly grounded in the transcript. Never invent attendees, companies, owners, dates, or decisions, and never guess who spoke behind generic labels like Speaker 1 or Speaker 2.
             """
         case .detailedNotes:
             return """
-            Produce detailed meeting notes from this transcript.
+            Produce a full, structured breakdown of meeting notes strictly grounded in this transcript.
             Use markdown sections: Executive summary, Topic notes, Decisions, Action items, Open questions.
-            Group Topic notes by actual topics from the meeting and capture key facts, tradeoffs, objections, and outcomes.
-            Include all decisions and concrete follow-ups with owners and due dates when stated.
-            Aim for thorough coverage rather than brevity, but stay factual. Do not invent details.
+            Group Topic notes by the actual topics discussed in the meeting and capture key facts, numbers, tradeoffs, objections, and outcomes.
+            Include all decisions and concrete follow-ups with owners and due dates only when explicitly stated.
+            Stay strictly factual. Never invent attendees, companies, organizations, or details not clearly present in the transcript. If a speaker is labeled Speaker 1 / Speaker 2, do not guess their real name or email.
             """
         }
     }

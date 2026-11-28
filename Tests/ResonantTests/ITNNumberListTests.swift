@@ -102,11 +102,11 @@ final class ITNNumberListTests: XCTestCase {
     }
 
     func testMixedListWithAndDigitizes() {
-        // NeMo's own enumeration grammar consumes the spoken "and" along
-        // with the list; the uniformity pass never sees this shape.
+        // NeMo used to swallow the spoken "and" with the list ("pick 3, 7,
+        // 11"); the connective shield keeps it.
         XCTAssertEqual(
             ITNProcessor().process("pick 3, seven, and eleven"),
-            "pick 3, 7, 11"
+            "pick 3, 7, and 11"
         )
     }
 
@@ -120,8 +120,10 @@ final class ITNNumberListTests: XCTestCase {
         )
     }
 
-    func testTwoItemMixedListUntouched() {
-        XCTAssertEqual(ITNProcessor().process("seven, 11"), "seven, 11")
+    func testTwoItemMixedListDigitizesCommaAttachedWord() {
+        // Too short for the uniformity pass, but NeMo now sees "seven" without
+        // its glued comma and converts it like any other cardinal.
+        XCTAssertEqual(ITNProcessor().process("seven, 11"), "7, 11")
     }
 
     // MARK: - Uniformity pass unit behavior (no NeMo)

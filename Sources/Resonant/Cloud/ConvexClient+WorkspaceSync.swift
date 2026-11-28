@@ -37,11 +37,23 @@ extension ConvexClient {
         options: WorkspaceCloudUploadOptions = .current,
         progress: (@MainActor (_ completed: Int, _ total: Int) -> Void)? = nil
     ) async -> Result<WorkspaceTextSyncResult, ConvexError> {
-        guard AppFeatureVisibility.cloudSync else {
+        guard isWorkspaceCloudSyncEnabled else {
             return .failure(.serverError("Workspace cloud sync is currently disabled."))
         }
+        guard hasCloudAccess else {
+            return .failure(.serverError("Workspace cloud sync requires Pro or an active trial."))
+        }
+        // Every batch goes to the account the sync started for; if the
+        // account changes, stop before sending anything to the new one.
+        guard let sessionID = authManager.activeSessionID else {
+            return .failure(.sessionExpired("Sign in again to sync your workspace."))
+        }
+
         if resolvedCloudBearerToken == nil {
-            _ = await authManager.refreshSessionIfPossible()
+            let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
+            if isAccountChange(after: outcome, from: sessionID) {
+                return .failure(Self.accountChangedError)
+            }
         }
         guard resolvedCloudBearerToken != nil else {
             return .failure(.sessionExpired("Sign in again to sync your workspace."))
@@ -71,6 +83,9 @@ extension ConvexClient {
             let batchSmartLinks = Self.workspaceChunk(smartLinkPayloads, offset: offset, size: batchSize)
             let batchDictionaryWords = Self.workspaceChunk(dictionaryPayloads, offset: offset, size: batchSize)
             guard !batchDictations.isEmpty || !batchMemos.isEmpty || !batchMeetings.isEmpty || !batchSmartLinks.isEmpty || !batchDictionaryWords.isEmpty else { continue }
+            guard authManager.activeSessionID == sessionID else {
+                return .failure(Self.accountChangedError)
+            }
 
             do {
                 var args: [String: Any] = [
@@ -89,13 +104,24 @@ extension ConvexClient {
                     path: "workspaceSync:syncBatch",
                     args: args,
                     authorizationMode: .requiredConvexBearer,
-                    timeoutMs: CloudTimeouts.workspaceSyncBatchMs
+                    timeoutMs: CloudTimeouts.workspaceSyncBatchMs,
+                    expectedSessionID: sessionID
                 )
                 insertedCount += response.inserted
                 updatedCount += response.updated
                 completedCount += batchDictations.count + batchMemos.count + batchMeetings.count + batchSmartLinks.count + batchDictionaryWords.count
+                guard authManager.activeSessionID == sessionID else {
+                    return .failure(Self.accountChangedError)
+                }
                 progress?(completedCount, totalCount)
+            } catch is CancellationError {
+                // The account changed mid-sync: nothing to report for the new one.
+                return .failure(Self.accountChangedError)
             } catch ConvexError.sessionExpired {
+                // Only this sync's own session: still current, or just signed out.
+                if authManager.activeSessionID == sessionID || authManager.activeSessionID == nil {
+                    lastStatusSyncError = "Session expired. Sign in again to sync your workspace."
+                }
                 return .failure(.sessionExpired("Session expired. Sign in again to sync your workspace."))
             } catch {
                 SentryManager.shared.cloudProcessingError(path: "workspaceSync:syncBatch", error: error)
@@ -106,9 +132,41 @@ extension ConvexClient {
         return .success(WorkspaceTextSyncResult(inserted: insertedCount, updated: updatedCount))
     }
 
+    /// Returned when the signed-in account changes while a workspace sync or
+    /// delete is running; nothing more is sent.
+    static let accountChangedError = ConvexError.accountChanged
+
+    /// Whether the preflight refresh for `sessionID` ended with a different
+    /// account (or none, after a sign-out) in place. A refresh that genuinely
+    /// failed signs this account out itself: that is an expired session, not
+    /// an account change, and is reported as "sign in again".
+    private func isAccountChange(after outcome: AuthManager.RefreshOutcome, from sessionID: UUID) -> Bool {
+        switch outcome {
+        case .superseded:
+            return true
+        case .failed:
+            return authManager.activeSessionID != nil && authManager.activeSessionID != sessionID
+        case .refreshed:
+            return authManager.activeSessionID != sessionID
+        }
+    }
+
+    /// Workspace cloud sync is on in this build (tests can switch it on).
+    var isWorkspaceCloudSyncEnabled: Bool {
+        workspaceCloudSyncEnabledOverride ?? AppFeatureVisibility.cloudSync
+    }
+
     func deleteWorkspaceCloudData() async -> Result<WorkspaceCloudDeleteResult, ConvexError> {
+        // Deletes the cloud workspace of the account that asked, never one
+        // signed in since.
+        guard let sessionID = authManager.activeSessionID else {
+            return .failure(.sessionExpired("Sign in again to delete your cloud workspace."))
+        }
         if resolvedCloudBearerToken == nil {
-            _ = await authManager.refreshSessionIfPossible()
+            let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
+            if isAccountChange(after: outcome, from: sessionID) {
+                return .failure(Self.accountChangedError)
+            }
         }
         guard resolvedCloudBearerToken != nil else {
             return .failure(.sessionExpired("Sign in again to delete your cloud workspace."))
@@ -120,14 +178,20 @@ extension ConvexClient {
                 path: "workspaceSync:deleteAll",
                 args: [:],
                 authorizationMode: .requiredConvexBearer,
-                timeoutMs: CloudTimeouts.workspaceDeleteMs
+                timeoutMs: CloudTimeouts.workspaceDeleteMs,
+                expectedSessionID: sessionID
             )
             return .success(WorkspaceCloudDeleteResult(
                 dictations: response.dictations,
                 memos: response.memos,
                 meetings: response.meetings
             ))
+        } catch is CancellationError {
+            return .failure(Self.accountChangedError)
         } catch ConvexError.sessionExpired {
+            if authManager.activeSessionID == sessionID || authManager.activeSessionID == nil {
+                lastStatusSyncError = "Session expired. Sign in again to delete your cloud workspace."
+            }
             return .failure(.sessionExpired("Session expired. Sign in again to delete your cloud workspace."))
         } catch {
             SentryManager.shared.cloudProcessingError(path: "workspaceSync:deleteAll", error: error)
@@ -372,19 +436,7 @@ extension ConvexClient {
         }
         guard let string = workspaceString(value) else { return nil }
 
-        let fractionalFormatter = ISO8601DateFormatter()
-        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractionalFormatter.date(from: string) {
-            return date.timeIntervalSince1970 * 1000
-        }
-
-        let standardFormatter = ISO8601DateFormatter()
-        standardFormatter.formatOptions = [.withInternetDateTime]
-        if let date = standardFormatter.date(from: string) {
-            return date.timeIntervalSince1970 * 1000
-        }
-
-        return nil
+        return WorkspaceTimestampParser.parse(string).map { $0.timeIntervalSince1970 * 1000 }
     }
 
     static func workspaceWordCount(_ text: String) -> Int {

@@ -46,7 +46,72 @@ enum DictationCaptureFailurePolicy {
             return .silentCancel
         }
 
+        if isShortTapWithoutSpeech(
+            error: error,
+            wallClockDurationMs: wallClockDurationMs,
+            silenceDiagnostics: silenceDiagnostics
+        ) {
+            return .silentCancel
+        }
+
         return .audioUnrecognized
+    }
+
+    /// How long the trigger was held: recording start to the moment the stop
+    /// was accepted. Callers take `stoppedAt` before awaiting transcription;
+    /// measured after it, a 340 ms tap plus 200 ms of processing would pass
+    /// for a deliberate 540 ms dictation and miss the short-tap rules below.
+    static func pressDurationMs(
+        recordingStartedAt: Date?,
+        stoppedAt: Date,
+        recordingStartedUptime: TimeInterval? = nil,
+        effectiveEndUptime: TimeInterval? = nil,
+        nowUptime: TimeInterval? = nil
+    ) -> Int? {
+        if let effectiveEndUptime {
+            if let recordingStartedUptime {
+                let clampedEnd = nowUptime.map { min(effectiveEndUptime, $0) } ?? effectiveEndUptime
+                return max(0, Int(((clampedEnd - recordingStartedUptime) * 1000).rounded()))
+            }
+            if let recordingStartedAt, let nowUptime {
+                let delta = min(0, effectiveEndUptime - nowUptime)
+                let adjustedStop = stoppedAt.addingTimeInterval(delta)
+                return max(0, Int((adjustedStop.timeIntervalSince(recordingStartedAt) * 1000).rounded()))
+            }
+        }
+        guard let recordingStartedAt else { return nil }
+        return max(0, Int((stoppedAt.timeIntervalSince(recordingStartedAt) * 1000).rounded()))
+    }
+
+    /// Defer the audible stop click only for retroactive lone-tap ends that
+    /// went through the double-tap gap, so a lone key brush never plays a
+    /// delayed stop cue if silently cancelled. Ordinary short holds play the
+    /// stop cue at capture stop as before.
+    static func shouldDeferStopCue(
+        effectiveEndUptime: TimeInterval?
+    ) -> Bool {
+        effectiveEndUptime != nil
+    }
+
+    /// A press shorter than the short wall-clock bound in which the analyzer
+    /// found no speech segment is an accidental tap whatever its level: the
+    /// key click or a breath gives a loud peak, but nobody dictated. Half of
+    /// the "No speech detected." reports were captures this short. Presses
+    /// past the bound keep the level checks above, so a spoken word that the
+    /// recognizer missed still gets visible guidance.
+    static func isShortTapWithoutSpeech(
+        error: Error,
+        wallClockDurationMs: Int?,
+        silenceDiagnostics: DictationAudioAnalyzer.Diagnostics?
+    ) -> Bool {
+        guard case DictationError.emptyTranscription = error,
+              let wallClockDurationMs,
+              wallClockDurationMs < shortWallClockThresholdMs,
+              let diagnostics = silenceDiagnostics
+        else {
+            return false
+        }
+        return diagnostics.speechSegmentCount == 0
     }
 
     static func isNearSilentShortPress(

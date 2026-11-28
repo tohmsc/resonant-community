@@ -93,6 +93,9 @@ final class DictionaryStore {
     ) -> Void
     typealias WordSuppressionObserver = @MainActor (_ spoken: String, _ written: String) -> Void
     typealias VocabularyTermsObserver = @MainActor () -> Void
+    /// Whether a trimmed written form is a proper noun. Called off the main
+    /// thread when warming the cache, so it must not touch main-actor state.
+    typealias ProperNounClassifier = @Sendable (_ written: String) -> Bool
 
     struct WorkspaceWord: Codable, Equatable, Sendable {
         let id: UUID
@@ -170,8 +173,14 @@ final class DictionaryStore {
 
     // MARK: - Thresholds
 
-    /// Auto-learned proper-noun corrections apply after a single deliberate fix.
+    /// Auto-learned proper-noun corrections apply after a single deliberate fix
+    /// when the spoken form is not a known dictionary word.
     static let tier0Threshold = 1
+
+    /// Auto-learned proper-noun corrections whose spoken form is a real word
+    /// (e.g. "labs" → "Alabs", "Purcell" → "Vercel") require repeated evidence
+    /// so a single typo or one-off name cannot hijack an everyday word.
+    static let realWordProperNounThreshold = 2
 
     /// Auto-learned non-word corrections apply after this many observations.
     static let tier1Threshold = 2
@@ -186,8 +195,8 @@ final class DictionaryStore {
     /// Minimum correction ratio for auto-learned entries to be applied silently.
     static let minimumCorrectionRatio = 0.6
 
-    /// Relaxed ratio guard for the proper-noun fast path — still blocks learning a
-    /// word the user has repeatedly left uncorrected.
+    /// Relaxed ratio guard for the non-word proper-noun fast path — still blocks
+    /// learning a word the user has repeatedly left uncorrected.
     static let fastPathMinimumCorrectionRatio = 0.5
 
     /// Notification posted when an auto-learned word first crosses its apply threshold.
@@ -195,16 +204,24 @@ final class DictionaryStore {
 
     /// Lazily-computed proper-noun-ness of written forms, keyed by written text.
     /// Not persisted on DictionaryWord, so recomputed per process from the written form.
-    private static var properNounCache: [String: Bool] = [:]
+    @ObservationIgnored private var properNounCache: [String: Bool] = [:]
+    private let properNounClassifier: ProperNounClassifier
+    /// Serial tail of off-main classification passes; see
+    /// `warmProperNounClassifications()`.
+    @ObservationIgnored private var properNounWarmUp: Task<Void, Never>?
 
     init(
         boostDecisionDecayer: BoostDecisionDecayer? = nil,
         boostCorrelationRecorder: @escaping BoostCorrelationRecorder = {
             VocabularyBoostCorrelationRecorder.record($0)
+        },
+        properNounClassifier: @escaping ProperNounClassifier = {
+            CorrectionDiffEngine.isProperNoun(spoken: "", written: $0)
         }
     ) {
         self.boostDecisionDecayer = boostDecisionDecayer
         self.boostCorrelationRecorder = boostCorrelationRecorder
+        self.properNounClassifier = properNounClassifier
     }
 
     func setup(store: DataStore) {
@@ -216,6 +233,7 @@ final class DictionaryStore {
         })
         dirtyWordIDs.removeAll()
         invalidateCaches()
+        warmProperNounClassifications()
     }
 
     // MARK: - Apply corrections
@@ -251,20 +269,44 @@ final class DictionaryStore {
         if entry.isSuppressed { return false }
         if !entry.isAutoLearned { return true }
 
-        let threshold: Int
-        let minimumRatio: Double
         if Self.isCaseDowncaseEntry(entry) {
-            threshold = Self.caseDowncaseThreshold
-            minimumRatio = Self.minimumCorrectionRatio
-        } else if Self.isProperNounWritten(entry.written) {
-            threshold = Self.tier0Threshold
-            minimumRatio = Self.fastPathMinimumCorrectionRatio
-        } else {
-            threshold = entry.spokenIsRealWord ? Self.tier2Threshold : Self.tier1Threshold
-            minimumRatio = Self.minimumCorrectionRatio
+            return Self.meetsEvidence(
+                entry,
+                threshold: Self.caseDowncaseThreshold,
+                minimumRatio: Self.minimumCorrectionRatio
+            )
         }
 
-        return Self.meetsEvidence(entry, threshold: threshold, minimumRatio: minimumRatio)
+        // The proper-noun fast path only relaxes the standard bar, so its
+        // spell-checked classification decides nothing outside the band
+        // between the two bars. Asking only there keeps most passes off
+        // NSSpellChecker (APPLE-IOS-QP).
+        if Self.meetsStandardEvidence(entry) { return true }
+        let fastPathThreshold = entry.spokenIsRealWord
+            ? Self.realWordProperNounThreshold
+            : Self.tier0Threshold
+        let fastPathRatio = entry.spokenIsRealWord
+            ? Self.minimumCorrectionRatio
+            : Self.fastPathMinimumCorrectionRatio
+        guard Self.meetsEvidence(
+            entry,
+            threshold: fastPathThreshold,
+            minimumRatio: fastPathRatio
+        ) else { return false }
+        return isProperNounWritten(entry.written)
+    }
+
+    /// The bar an auto-learned pair clears without the proper-noun fast path:
+    /// tier 1 for a non-word spoken form, tier 2 for a real word. It implies
+    /// the corresponding proper-noun fast-path bar for both shapes, because
+    /// `tier0Threshold <= tier1Threshold`, `realWordProperNounThreshold <= tier2Threshold`,
+    /// and `fastPathMinimumCorrectionRatio <= minimumCorrectionRatio`.
+    private static func meetsStandardEvidence(_ entry: DictionaryWord) -> Bool {
+        meetsEvidence(
+            entry,
+            threshold: entry.spokenIsRealWord ? tier2Threshold : tier1Threshold,
+            minimumRatio: minimumCorrectionRatio
+        )
     }
 
     /// The count-and-ratio test every tier shares: enough deliberate fixes, and
@@ -295,25 +337,68 @@ final class DictionaryStore {
     /// decode costs the standard evidence for the pair's shape — its relaxed
     /// ratio included, or a name the user half-accepts would still slip in.
     /// Case-only preferences never qualify: they carry no acoustic information.
+    ///
+    /// Equal to `shouldApply(entry)` plus the standard evidence, without
+    /// asking `shouldApply`: the standard bar implies the fast path's, so the
+    /// proper-noun classification can't change the answer. Every vocabulary
+    /// change re-runs this per entry on the main thread, and the classification
+    /// is a spell-server round trip; at launch that was one per learned word
+    /// (APPLE-IOS-QP).
     private func shouldBoostAtDecode(_ entry: DictionaryWord) -> Bool {
-        guard shouldApply(entry) else { return false }
+        if entry.isSuppressed { return false }
         guard entry.isAutoLearned else { return true }
         guard !Self.isCaseDowncaseEntry(entry) else { return false }
-        return Self.meetsEvidence(
-            entry,
-            threshold: entry.spokenIsRealWord ? Self.tier2Threshold : Self.tier1Threshold,
-            minimumRatio: Self.minimumCorrectionRatio
-        )
+        return Self.meetsStandardEvidence(entry)
     }
 
     /// Cached proper-noun classification of a written form (fast-path eligibility).
-    private static func isProperNounWritten(_ written: String) -> Bool {
+    private func isProperNounWritten(_ written: String) -> Bool {
         let trimmed = written.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if let cached = properNounCache[trimmed] { return cached }
-        let result = CorrectionDiffEngine.isProperNoun(spoken: "", written: trimmed)
+        let result = properNounClassifier(trimmed)
         properNounCache[trimmed] = result
         return result
+    }
+
+    /// Classifies the written forms the fast path may ask about off the main
+    /// thread, so the first dictation after launch or a sync reads a warm
+    /// cache instead of making a synchronous spell-server round trip per
+    /// learned word (APPLE-IOS-QP). Passes run one after another, so a later
+    /// pass skips what an earlier one classified. Results are what the lazy
+    /// path would compute, and never replace an answer cached meanwhile.
+    private func warmProperNounClassifications() {
+        let predecessor = properNounWarmUp
+        properNounWarmUp = Task { @MainActor [weak self] in
+            await predecessor?.value
+            guard let self else { return }
+            let pending = self.unclassifiedWrittenForms()
+            guard !pending.isEmpty else { return }
+            let classify = self.properNounClassifier
+            let results = await Task.detached(priority: .utility) {
+                pending.map { (written: $0, isProperNoun: classify($0)) }
+            }.value
+            for result in results where self.properNounCache[result.written] == nil {
+                self.properNounCache[result.written] = result.isProperNoun
+            }
+        }
+    }
+
+    /// Trimmed written forms of entries whose eligibility can still depend on
+    /// the proper-noun classification, minus those already classified.
+    private func unclassifiedWrittenForms() -> Set<String> {
+        Set(words.values.compactMap { entry -> String? in
+            guard entry.isAutoLearned,
+                  !entry.isSuppressed,
+                  !Self.isCaseDowncaseEntry(entry) else { return nil }
+            let written = entry.written.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !written.isEmpty, properNounCache[written] == nil else { return nil }
+            return written
+        })
+    }
+
+    func waitForProperNounWarmUpForTesting() async {
+        await properNounWarmUp?.value
     }
 
     // MARK: - Auto-learn
@@ -339,7 +424,7 @@ final class DictionaryStore {
         // Seed the fast-path cache from the caller's classification so eligibility
         // matches the diff engine's decision even for edge-case spellchecker terms.
         if writtenIsProperNoun {
-            Self.properNounCache[trimmedWritten] = true
+            properNounCache[trimmedWritten] = true
         }
 
         // Check if this reverses an existing correction. If we have
@@ -369,6 +454,9 @@ final class DictionaryStore {
             if sameDirection {
                 let wasEligible = shouldApply(existing)
                 existing.correctedCount += 1
+                if existing.isAutoLearned && spokenIsRealWord {
+                    existing.spokenIsRealWord = true
+                }
                 existing.lastSeenAt = Date()
                 markDirty(existing)
                 log.debug("Auto-correction '\(trimmedSpoken)' → '\(trimmedWritten)' count=\(existing.correctedCount)")
@@ -393,6 +481,7 @@ final class DictionaryStore {
             existing.correctedCount = 1
             existing.seenUncorrectedCount = 0
             existing.isSuppressed = false
+            existing.spokenIsRealWord = spokenIsRealWord
             existing.lastSeenAt = Date()
             markDirty(existing)
             invalidateCaches()
@@ -718,6 +807,12 @@ final class DictionaryStore {
         }
     }
 
+    /// Every active entry's written form. The word-boundary checks count
+    /// these as words: a join or split that produces one is the user's own.
+    func knownWrittenForms() -> [String] {
+        allWords.filter { !$0.isSuppressed }.map(\.written)
+    }
+
     /// Prompt-level bias for the cloud cleanup pass. A term here only nudges a
     /// model that can already see the whole transcript, so it keeps the same
     /// bar as post-processing replacement.
@@ -792,6 +887,7 @@ final class DictionaryStore {
         words = remoteWords.mapValues(Self.makeWord(from:))
         dirtyWordIDs.removeAll()
         invalidateCaches()
+        warmProperNounClassifications()
         for word in newlySuppressed {
             onWordSuppressed?(word.spoken, word.written)
         }

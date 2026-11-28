@@ -209,13 +209,8 @@ final class DictationCleanupRequestBoundaryTests: XCTestCase {
         let authManager = AuthManager()
         authManager.userId = "cloud-consent-test-user"
         authManager.cloudAuthToken = "header.payload.signature"
-        let client = ConvexClient(
-            authManager: authManager,
-            hostedServicesConfiguration: HostedServicesConfiguration(
-                convexCloudURL: URL(string: "https://operator.example.com")!,
-                authBaseURL: URL(string: "https://account.example.com")!
-            )
-        )
+        let client = ConvexClient(authManager: authManager)
+        client.hasCloudAccess = true
         return client
     }
 

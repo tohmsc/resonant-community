@@ -1,8 +1,12 @@
 import Foundation
 
-enum TransformFailure: Error {
+enum TransformFailure: Error, Equatable {
     case featureDisabled
     case signInRequired
+    /// The signed-in account changed (or signed out) during the transform;
+    /// it stopped without a fallback or a report.
+    case sessionSuperseded
+    case subscriptionSyncFailed
     case emptyInput
     case serverError(String)
     case outputRejected(String)
@@ -13,6 +17,10 @@ enum TransformFailure: Error {
             "Selection transform is turned off in settings."
         case .signInRequired:
             "Sign in to transform selected text."
+        case .sessionSuperseded:
+            "Account changed during selection transform."
+        case .subscriptionSyncFailed:
+            "Could not verify your subscription. Check your connection and try again."
         case .emptyInput:
             "No text to transform. Select text and try again."
         case .serverError(let detail):
@@ -21,6 +29,26 @@ enum TransformFailure: Error {
             "Transform produced an unexpected result (\(reason)). Try rephrasing your instruction."
         }
     }
+}
+
+/// What the server decided for a selection transform.
+enum SelectionTransformOutcome: Equatable {
+    /// Replacement text for the selection.
+    case edited(String)
+    /// Auto mode only: the speech is new wording to type over the selection.
+    case replace
+    /// Auto mode only: the model could not tell; leave the selection alone.
+    case unclear
+}
+
+/// How sure the local check is that the speech is an instruction. Either way
+/// the server model sees the selection and makes the final call.
+enum SelectionTransformIntentMode: String {
+    /// Keyword match. Falls back to the legacy rewrite endpoints when the
+    /// current endpoint is unavailable, as before.
+    case likelyEdit = "likely_edit"
+    /// No local signal. Only the endpoint that can decide is safe to call.
+    case uncertain
 }
 
 // MARK: - Selection transform
@@ -35,8 +63,11 @@ extension ConvexClient {
         browserURL: String?,
         dictionaryTerms: [String],
         recentTexts: [String],
-        routing: CloudProcessingSupport.SelectionTransformRouting? = nil
-    ) async -> Result<String, TransformFailure> {
+        allowFreeUsage: Bool = false,
+        routing: CloudProcessingSupport.SelectionTransformRouting? = nil,
+        intentMode: SelectionTransformIntentMode = .likelyEdit,
+        expectedSessionID: UUID? = nil
+    ) async -> Result<SelectionTransformOutcome, TransformFailure> {
         guard settings.selectionTransformEnabled else {
             NSLog("[TransformDebug] ConvexClient.transformSelection aborted: feature disabled")
             return .failure(.featureDisabled)
@@ -45,6 +76,16 @@ extension ConvexClient {
         guard let userID = resolvedUserID else {
             NSLog("[TransformDebug] ConvexClient.transformSelection aborted: no user id")
             return .failure(.signInRequired)
+        }
+        // Every refresh, status sync and endpoint attempt below belongs to
+        // this session; if the account changes, stop.
+        guard let sessionID = authManager.activeSessionID else {
+            NSLog("[TransformDebug] ConvexClient.transformSelection aborted: no session")
+            return .failure(.signInRequired)
+        }
+        // Asked for an account that is no longer signed in: send nothing.
+        if let expectedSessionID, sessionID != expectedSessionID {
+            return .failure(.sessionSuperseded)
         }
 
         let normalizedCommand = command.trimmedNilIfEmpty ?? ""
@@ -60,17 +101,40 @@ extension ConvexClient {
 
         // Self-heal: if token is missing, attempt a refresh before giving up
         if resolvedCloudBearerToken == nil {
-            _ = await authManager.refreshSessionIfPossible()
+            let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
+            if outcome == .superseded || authManager.activeSessionID != sessionID {
+                return .failure(.sessionSuperseded)
+            }
         }
 
-        guard canPerformCloudRequest() else {
-            NSLog("[TransformDebug] ConvexClient.transformSelection blocked: no auth token")
-            return .failure(.signInRequired)
+        // Self-heal: if subscription status is stale, re-sync before giving up
+        if !hasCloudAccess {
+            await syncStatus()
+            guard authManager.activeSessionID == sessionID else { return .failure(.sessionSuperseded) }
+        }
+
+        guard canPerformCloudRequest(allowFreeUsage: allowFreeUsage) else {
+            NSLog(
+                "[TransformDebug] ConvexClient.transformSelection blocked tokenPresent=%@ hasCloudAccess=%@ allowFreeUsage=%@",
+                (resolvedCloudBearerToken != nil).description,
+                hasCloudAccess.description,
+                allowFreeUsage.description
+            )
+            if resolvedCloudBearerToken == nil {
+                return .failure(.signInRequired)
+            }
+            if !hasCloudAccess, allowFreeUsage, isDailyFreeUsageExhausted {
+                // canPerformCloudRequest short-circuited on the server-reported
+                // daily limit — surface the quota message, not a sync failure.
+                return .failure(.serverError("Daily free cloud processing limit reached."))
+            }
+            return .failure(.subscriptionSyncFailed)
         }
 
         let lengthPolicy = CloudProcessingSupport.selectionTransformLengthPolicy(
             command: normalizedCommand,
-            selectedText: normalizedSelectedText
+            selectedText: normalizedSelectedText,
+            hasUnlimitedAccess: hasCloudAccess
         )
         let transformRouting = routing ?? CloudProcessingSupport.selectionTransformRouting(
             command: normalizedCommand,
@@ -105,13 +169,15 @@ extension ConvexClient {
             primary["command"] = normalizedCommand
             primary["selectedText"] = normalizedSelectedText
             primary["transformIntent"] = lengthPolicy.intent.rawValue
-            // Every user gets the full-length output policy; the server still
-            // expects an accessTier hint on the request.
-            primary["accessTier"] = "pro"
+            primary["accessTier"] = lengthPolicy.accessTier.rawValue
             primary["maxOutputCharacters"] = lengthPolicy.maxOutputCharacters
             primary["maxOutputTokens"] = lengthPolicy.approximateMaxOutputTokens
             if let modelRoute {
                 primary["modelRoute"] = modelRoute.rawValue
+            }
+            primary["intentMode"] = "auto"
+            if intentMode == .likelyEdit {
+                primary["intentHint"] = "edit"
             }
 
             var legacy = baseArgs
@@ -126,8 +192,12 @@ extension ConvexClient {
             var cleanup = baseArgs
             cleanup["transcript"] = transcript
 
+            let primaryAttempt = CloudTextAttempt(path: "cloudProcessing:transformSelection", args: primary, timeoutMs: requestTimeoutMs)
+            // The legacy endpoints always rewrite. Uncertain speech may be plain
+            // dictation, so only the endpoint that can decide is safe.
+            guard intentMode == .likelyEdit else { return [primaryAttempt] }
             var attempts = [
-                CloudTextAttempt(path: "cloudProcessing:transformSelection", args: primary, timeoutMs: requestTimeoutMs),
+                primaryAttempt,
                 CloudTextAttempt(path: "cloudProcessing:processTranscript", args: legacy, timeoutMs: requestTimeoutMs),
             ]
             if !transcript.isEmpty {
@@ -148,15 +218,28 @@ extension ConvexClient {
 
         let transformStartedAt = Date()
 
+        @MainActor
         func sanitize(_ response: CloudTextResponse) -> (accepted: Bool, text: String, reason: String?) {
             CloudProcessingSupport.sanitizeSelectionTransformOutput(
                 selectedText: normalizedSelectedText,
                 result: response.text,
                 command: normalizedCommand,
-                lengthPolicy: lengthPolicy
+                lengthPolicy: lengthPolicy,
+                structuredReply: response.intent != nil
             )
         }
 
+        // Current servers say whether the model edited; older ones only edit.
+        @MainActor
+        func nonEditOutcome(_ response: CloudTextResponse) -> SelectionTransformOutcome? {
+            switch response.intent {
+            case "replace": .replace
+            case "unclear": .unclear
+            default: nil
+            }
+        }
+
+        @MainActor
         func captureUsed(path: String, response: CloudTextResponse, fallbackReason: String?, includeModelRoute: Bool = true) {
             AnalyticsManager.shared.capture("cloud_processing_used", properties: cloudProcessingUsedProperties(
                 path: path,
@@ -169,6 +252,7 @@ extension ConvexClient {
             ))
         }
 
+        @MainActor
         func captureRejected(path: String, reason: String, fallbackReason: String?, includeModelRoute: Bool = true) {
             AnalyticsManager.shared.capture("cloud_processing_failed", properties: cloudProcessingFailedProperties(
                 path: path,
@@ -187,12 +271,24 @@ extension ConvexClient {
         for (i, endpoint) in endpoints.enumerated() {
             let fallbackReason: String? = i == 0 ? nil : "primary_endpoint_failed"
             do {
-                let response = try await runCloudTextAttempt(endpoint)
+                let response = try await runCloudTextAttempt(endpoint, expectedSessionID: sessionID)
+                if response.truncated == true {
+                    // The model chose to edit but ran out of room; a retry
+                    // would hit the same limit.
+                    NSLog("[TransformDebug] endpoint output truncated path=%@", endpoint.path)
+                    captureRejected(path: endpoint.path, reason: "too-long", fallbackReason: fallbackReason)
+                    return .failure(.outputRejected("too-long"))
+                }
+                if let outcome = nonEditOutcome(response) {
+                    NSLog("[TransformDebug] endpoint decided not to edit path=%@ intent=%@", endpoint.path, response.intent ?? "nil")
+                    captureUsed(path: endpoint.path, response: response, fallbackReason: fallbackReason)
+                    return .success(outcome)
+                }
                 let sanitized = sanitize(response)
                 if sanitized.accepted {
                     NSLog("[TransformDebug] endpoint success path=%@ responseLen=%ld", endpoint.path, sanitized.text.count)
                     captureUsed(path: endpoint.path, response: response, fallbackReason: fallbackReason)
-                    return .success(sanitized.text)
+                    return .success(.edited(sanitized.text))
                 }
 
                 let reason = sanitized.reason ?? "unknown"
@@ -204,6 +300,9 @@ extension ConvexClient {
                     var retryArgs = endpoint.args
                     retryArgs["retryReason"] = reason
                     retryArgs["strictReplacementOnly"] = true
+                    // The model already chose to edit; the retry only fixes the output.
+                    retryArgs.removeValue(forKey: "intentMode")
+                    retryArgs.removeValue(forKey: "intentHint")
                     retryArgs["command"] = Self.strictSelectionTransformRetryCommand(
                         command: normalizedCommand,
                         reason: reason,
@@ -214,7 +313,7 @@ extension ConvexClient {
                             path: endpoint.path,
                             args: retryArgs,
                             timeoutMs: requestTimeoutMs
-                        ))
+                        ), expectedSessionID: sessionID)
                         let retrySanitized = sanitize(retryResponse)
                         if retrySanitized.accepted {
                             NSLog(
@@ -224,7 +323,7 @@ extension ConvexClient {
                                 reason
                             )
                             captureUsed(path: endpoint.path, response: retryResponse, fallbackReason: "sanitizer_retry_\(reason)")
-                            return .success(retrySanitized.text)
+                            return .success(.edited(retrySanitized.text))
                         }
                         NSLog(
                             "[TransformDebug] endpoint retry rejected path=%@ originalReason=%@ retryReason=%@",
@@ -232,6 +331,9 @@ extension ConvexClient {
                             reason,
                             retrySanitized.reason ?? "unknown"
                         )
+                    } catch is CancellationError {
+                        // The account changed mid-transform.
+                        return .failure(.sessionSuperseded)
                     } catch {
                         NSLog(
                             "[TransformDebug] endpoint retry failed path=%@ reason=%@ error=%@",
@@ -243,6 +345,9 @@ extension ConvexClient {
                 }
                 captureRejected(path: endpoint.path, reason: reason, fallbackReason: fallbackReason)
                 return .failure(.outputRejected(reason))
+            } catch is CancellationError {
+                // The account changed mid-transform: no fallback, no report.
+                return .failure(.sessionSuperseded)
             } catch {
                 lastError = error
                 let errorText = String(describing: error)
@@ -261,7 +366,16 @@ extension ConvexClient {
                             path: endpoint.path,
                             args: retryArgs,
                             timeoutMs: requestTimeoutMs
-                        ))
+                        ), expectedSessionID: sessionID)
+                        if let outcome = nonEditOutcome(retryResponse) {
+                            captureUsed(
+                                path: endpoint.path,
+                                response: retryResponse,
+                                fallbackReason: "model_route_unsupported",
+                                includeModelRoute: false
+                            )
+                            return .success(outcome)
+                        }
                         let retrySanitized = sanitize(retryResponse)
                         if retrySanitized.accepted {
                             captureUsed(
@@ -270,7 +384,7 @@ extension ConvexClient {
                                 fallbackReason: "model_route_unsupported",
                                 includeModelRoute: false
                             )
-                            return .success(retrySanitized.text)
+                            return .success(.edited(retrySanitized.text))
                         }
                         let reason = retrySanitized.reason ?? "unknown"
                         captureRejected(
@@ -280,6 +394,8 @@ extension ConvexClient {
                             includeModelRoute: false
                         )
                         return .failure(.outputRejected(reason))
+                    } catch is CancellationError {
+                        return .failure(.sessionSuperseded)
                     } catch {
                         lastError = error
                         NSLog(
@@ -292,6 +408,8 @@ extension ConvexClient {
             }
         }
 
+        // Never report or classify failures for an account that is gone.
+        guard authManager.activeSessionID == sessionID else { return .failure(.sessionSuperseded) }
         if let lastError {
             NSLog("[TransformDebug] all endpoints failed finalError=%@", String(describing: lastError))
             let errorText = String(describing: lastError)

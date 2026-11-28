@@ -1,0 +1,23 @@
+:root { --cv-bg: #f2f2f2; --cv-dot: rgba(0,0,0,.09); --cv-ink: #0a0a0a; --cv-ink-2: #737373; --cv-bar: rgba(255,255,255,.88); --cv-line: rgba(0,0,0,.08); }
+@media (prefers-color-scheme: dark) { :root { --cv-bg: #0c0c0c; --cv-dot: rgba(255,255,255,.07); --cv-ink: #fafafa; --cv-ink-2: #8a8a8a; --cv-bar: rgba(23,23,23,.88); --cv-line: rgba(255,255,255,.09); } }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body { background: var(--cv-bg); color: var(--cv-ink); font: 13px/1.45 "Geist Variable", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; }
+.cv { position: fixed; inset: 0; overflow: hidden; touch-action: none; background-image: radial-gradient(var(--cv-dot) 1px, transparent 1.2px); background-size: 24px 24px; }
+.world { position: absolute; top: 0; left: 0; transform-origin: 0 0; padding: 120px; display: grid; gap: 120px; }
+.section-title { font: 500 44px/1 "Geist Variable"; letter-spacing: -.035em; margin: 0 0 8px; }
+.section-sub { font-size: 15px; color: var(--cv-ink-2); margin: 0 0 40px; max-width: 70ch; }
+.frames { display: flex; gap: 96px; align-items: flex-start; }
+.frame-label { display: flex; gap: 10px; align-items: baseline; font: 500 14px "Geist Variable"; color: var(--cv-ink-2); margin-bottom: 14px; white-space: nowrap; }
+.frame-label b { color: var(--cv-ink); font-weight: 500; }
+.frame-label code { font: 12px "Geist Mono Variable", monospace; }
+.frame-box { border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px var(--cv-line), 0 24px 60px -32px rgba(0,0,0,.35); background: #fff; }
+.frame-box iframe { display: block; border: 0; }
+.bar { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 12px; background: var(--cv-bar); backdrop-filter: blur(16px) saturate(1.4); box-shadow: 0 0 0 1px var(--cv-line), 0 10px 30px -12px rgba(0,0,0,.3); max-width: calc(100vw - 32px); overflow-x: auto; }
+.bar button { all: unset; height: 32px; min-width: 32px; padding: 0 10px; border-radius: 8px; display: grid; place-items: center; color: var(--cv-ink-2); font: 500 12px "Geist Variable"; white-space: nowrap; }
+.bar button:hover { background: var(--cv-line); color: var(--cv-ink); }
+.bar .z { font: 12px "Geist Mono Variable", monospace; color: var(--cv-ink-2); width: 48px; text-align: center; }
+.bar .sep { width: 1px; height: 18px; background: var(--cv-line); margin: 0 4px; flex: none; }
+.brand { position: fixed; top: 16px; left: 16px; z-index: 50; display: flex; align-items: center; gap: 10px; padding: 6px 12px 6px 8px; border-radius: 10px; background: var(--cv-bar); backdrop-filter: blur(16px); box-shadow: 0 0 0 1px var(--cv-line); font: 500 13px "Geist Variable"; }
+.brand small { color: var(--cv-ink-2); font-weight: 400; }

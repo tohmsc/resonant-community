@@ -1,12 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// Floats a tiny "⌘V" pill next to the mouse cursor after dictated text
-/// falls back to the clipboard, so the user knows the text is waiting to be
-/// pasted even if they never look at the notch.
+/// Floats a tiny pill next to the mouse cursor so delivery feedback lands
+/// where the user is looking instead of up in the notch.
 ///
-/// The panel follows the cursor and dismisses when the user pastes (Cmd+V),
-/// copies something else (the hint would be stale), or the timeout elapses.
+/// - `show()`: a "⌘V" hint after dictated text falls back to the clipboard.
+///   It follows the cursor and dismisses when the user pastes (Cmd+V), copies
+///   something else (the hint would be stale), or the timeout elapses.
+/// - `showClipboardHold(remaining:onPaste:)`: the same hint with a ring that
+///   drains while a recovery copy temporarily holds the clipboard, after
+///   which the user's previous clipboard comes back.
+/// - `showConfirmation(_:)`: a brief "✓ Pasted" flash after a successful
+///   paste or send. It follows the cursor and fades on its own.
 @MainActor
 final class CursorPasteHintController {
 
@@ -21,15 +26,47 @@ final class CursorPasteHintController {
     private var staleClipboardTimer: Timer?
     private var expectedPasteboardChangeCount: Int = -1
     private var hintSize: CGSize = .zero
+    /// Bumped per presentation. Dismissals queued by an earlier pill's
+    /// monitors carry the old value, so they can't tear down its replacement.
+    private var presentation = 0
 
     // MARK: - Show / hide
 
     func show(timeout: Duration = .seconds(6)) {
-        hide(animated: false)
-
+        present(CursorPasteHintView(countdown: nil), timeout: timeout)
         expectedPasteboardChangeCount = NSPasteboard.general.changeCount
+        installKeyMonitors(for: presentation, onPaste: nil)
+        startStaleClipboardTimer(for: presentation)
+    }
 
-        let panel = makePanel()
+    /// Shows the ⌘V hint for exactly as long as the dictated text holds the
+    /// clipboard. `onPaste` fires when the user pastes it.
+    func showClipboardHold(remaining: Duration, onPaste: @escaping @MainActor () -> Void) {
+        let seconds = Double(remaining.components.seconds)
+            + Double(remaining.components.attoseconds) / 1e18
+        let countdown = CursorPasteHintView.Countdown(
+            deadline: Date().addingTimeInterval(seconds),
+            total: seconds
+        )
+        present(CursorPasteHintView(countdown: countdown), timeout: remaining)
+        expectedPasteboardChangeCount = NSPasteboard.general.changeCount
+        installKeyMonitors(for: presentation, onPaste: onPaste)
+        startStaleClipboardTimer(for: presentation)
+    }
+
+    /// Confirms a delivery that already happened, so it replaces any ⌘V hint
+    /// still on screen and needs no paste or clipboard monitoring.
+    func showConfirmation(_ text: String, timeout: Duration = .seconds(1.2)) {
+        present(CursorConfirmationView(text: text), timeout: timeout)
+        VoiceOverAnnouncer.shared.announce(text)
+    }
+
+    private func present(_ view: some View, timeout: Duration) {
+        hide(animated: false)
+        presentation += 1
+        let current = presentation
+
+        let panel = makePanel(view)
         self.panel = panel
         positionPanel(at: NSEvent.mouseLocation)
         panel.alphaValue = 0
@@ -41,14 +78,17 @@ final class CursorPasteHintController {
         }
 
         installMouseMonitors()
-        installKeyMonitors()
-        startStaleClipboardTimer()
 
         dismissTask = Task { [weak self] in
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }
-            self?.hide(animated: true)
+            self?.hide(animated: true, ifStill: current)
         }
+    }
+
+    private func hide(animated: Bool, ifStill expected: Int) {
+        guard presentation == expected else { return }
+        hide(animated: animated)
     }
 
     func hide(animated: Bool) {
@@ -79,10 +119,12 @@ final class CursorPasteHintController {
 
     // MARK: - Panel
 
-    private func makePanel() -> NSPanel {
-        let host = NSHostingView(rootView: CursorPasteHintView())
-        host.sizingOptions = []
+    private func makePanel(_ view: some View) -> NSPanel {
+        let host = NSHostingView(rootView: view)
+        // Measure before opting out of SwiftUI-driven sizing: with no sizing
+        // options the hosting view reports a zero fitting size.
         let size = host.fittingSize
+        host.sizingOptions = []
         hintSize = size
         host.frame = NSRect(origin: .zero, size: size)
 
@@ -165,24 +207,25 @@ final class CursorPasteHintController {
     /// only deliver events when the app is trusted for Accessibility; when
     /// they stay silent (e.g. the fallback was caused by a missing permission)
     /// the timeout still tears the hint down.
-    private func installKeyMonitors() {
+    private func installKeyMonitors(for current: Int, onPaste: (@MainActor () -> Void)?) {
         let isPaste: (NSEvent) -> Bool = { event in
             event.modifierFlags.contains(.command)
                 && event.charactersIgnoringModifiers?.lowercased() == "v"
         }
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+        let pasted: @MainActor () -> Void = { [weak self] in
+            guard let self, self.presentation == current else { return }
+            self.hide(animated: true)
+            onPaste?()
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { event in
             guard isPaste(event) else { return }
-            Task { @MainActor [weak self] in
-                self?.hide(animated: true)
-            }
+            Task { @MainActor in pasted() }
         }) {
             keyMonitors.append(global)
         }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
             if isPaste(event) {
-                Task { @MainActor [weak self] in
-                    self?.hide(animated: true)
-                }
+                Task { @MainActor in pasted() }
             }
             return event
         }) {
@@ -192,12 +235,12 @@ final class CursorPasteHintController {
 
     /// If the user copies something else, the clipboard no longer holds the
     /// dictated text and the hint would be misleading.
-    private func startStaleClipboardTimer() {
+    private func startStaleClipboardTimer(for current: Int) {
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if NSPasteboard.general.changeCount != self.expectedPasteboardChangeCount {
-                    self.hide(animated: true)
+                    self.hide(animated: true, ifStill: current)
                 }
             }
         }
@@ -206,13 +249,68 @@ final class CursorPasteHintController {
     }
 }
 
-/// The pill itself: clipboard glyph + "⌘V", sized to stay unobtrusive.
+/// The pill itself: clipboard glyph + "⌘V", sized to stay unobtrusive. With a
+/// countdown, a ring around the glyph drains until the clipboard reverts.
 private struct CursorPasteHintView: View {
+    struct Countdown {
+        let deadline: Date
+        let total: TimeInterval
+    }
+
+    let countdown: Countdown?
+
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: "doc.on.clipboard")
-                .font(.system(size: 9, weight: .semibold))
+            if let countdown {
+                CountdownGlyph(countdown: countdown)
+            } else {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 9, weight: .semibold))
+            }
             Text("⌘V")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .glassPill(elevation: .raised)
+        .padding(6)  // headroom so the pill's shadow isn't clipped by the panel
+    }
+}
+
+private struct CountdownGlyph: View {
+    let countdown: CursorPasteHintView.Countdown
+
+    var body: some View {
+        TimelineView(.animation) { context in
+            let remaining = countdown.deadline.timeIntervalSince(context.date)
+            let fraction = countdown.total > 0 ? min(max(remaining / countdown.total, 0), 1) : 0
+            ZStack {
+                Circle()
+                    .stroke(.primary.opacity(0.15), lineWidth: 1.5)
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(.primary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 7, weight: .semibold))
+            }
+            .frame(width: 15, height: 15)
+        }
+        .accessibilityLabel("Clipboard reverts soon")
+    }
+}
+
+/// Brief success flash: checkmark + "Pasted"/"Sent", same pill as the hint.
+private struct CursorConfirmationView: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.green)
+            Text(text)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
         }
         .foregroundStyle(.primary)

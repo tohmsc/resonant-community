@@ -83,6 +83,17 @@ final class PerformanceExperimentsTests: XCTestCase {
     }
 
     @MainActor
+    func testLatencyMetricReportsPasteDispatchBesidePasteTotal() {
+        let analytics = AnalyticsSpy()
+        let experiments = PerformanceExperiments(analytics: analytics)
+
+        experiments.recordDictationLatency(.init(outcome: "success", pasteMs: 400, pasteDispatchMs: 12))
+
+        XCTAssertEqual(analytics.events.first?.properties["paste_ms"] as? Int, 400)
+        XCTAssertEqual(analytics.events.first?.properties["paste_dispatch_ms"] as? Int, 12)
+    }
+
+    @MainActor
     func testDecisionPointAssignmentRecordsExposureWithSource() {
         let analytics = AnalyticsSpy()
         analytics.flags[PerformanceExperiments.Experiment.pasteVerificationDelay.flagKey] = "short_80ms"

@@ -23,6 +23,9 @@ final class JournalManager {
 
     private var dataStore: DataStore?
     private var convexClient: ConvexClient?
+
+    /// The signed-in session cloud journal work would run under now.
+    var currentCloudSessionID: UUID? { convexClient?.authManager.activeSessionID }
     private var settingsManager: SettingsManager?
 
     func load(from store: DataStore, convexClient: ConvexClient, settingsManager: SettingsManager? = nil) async {
@@ -90,7 +93,20 @@ final class JournalManager {
     }
 
     @discardableResult
-    func generate(for date: Date) async -> GenerationOutcome {
+    /// - Parameters:
+    ///   - allowCloud: `false` keeps generation on-device (local summaries).
+    ///   - expectedSessionID: the account the cloud work belongs to; nothing
+    ///     is sent once another (or none) is signed in.
+    func generate(
+        for date: Date,
+        allowFreeUsage: Bool = false,
+        allowCloud: Bool = true,
+        expectedSessionID: UUID? = nil
+    ) async -> GenerationOutcome {
+        // One account for the whole refresh: the expected one, or whoever is
+        // signed in as it starts. A switch midway stops the cloud stages.
+        let pinnedSessionID = expectedSessionID ?? convexClient?.authManager.activeSessionID
+        let effectiveAllowCloud = allowCloud && pinnedSessionID != nil
         guard let dataStore else {
             return GenerationOutcome(day: nil, usedCloudFeatures: false)
         }
@@ -140,21 +156,32 @@ final class JournalManager {
         blocks.append(contentsOf: meetingBlocks)
         blocks.sort { $0.startTime < $1.startTime }
         var usedCloudFeatures = false
-        let useCloudSummaries = AppFeatureVisibility.hostedServices
-            && SettingsManager.shared.journalSummarizationEnabled
+        let useCloudSummaries = effectiveAllowCloud && SettingsManager.shared.journalSummarizationEnabled
         if useCloudSummaries, let convexClient {
-            let summarized = await summarizeBlocks(blocks, using: convexClient)
+            let summarized = await summarizeBlocks(
+                blocks,
+                using: convexClient,
+                allowFreeUsage: allowFreeUsage,
+                expectedSessionID: pinnedSessionID
+            )
             blocks = summarized.blocks
             usedCloudFeatures = usedCloudFeatures || summarized.usedCloudFeatures
 
             let classified = await classifyBlockTopics(
                 blocks,
-                using: convexClient
+                using: convexClient,
+                allowFreeUsage: allowFreeUsage,
+                expectedSessionID: pinnedSessionID
             )
             blocks = classified.blocks
             usedCloudFeatures = usedCloudFeatures || classified.usedCloudFeatures
 
-            let accomplished = await generateAccomplishments(blocks, using: convexClient)
+            let accomplished = await generateAccomplishments(
+                blocks,
+                using: convexClient,
+                allowFreeUsage: allowFreeUsage,
+                expectedSessionID: pinnedSessionID
+            )
             blocks = accomplished.blocks
             usedCloudFeatures = usedCloudFeatures || accomplished.usedCloudFeatures
         } else {
@@ -170,7 +197,9 @@ final class JournalManager {
         if useCloudSummaries,
            let cloudSummary = await convexClient?.summarizeJournalDay(
             blocks: blocks,
-            date: dayStart
+            date: dayStart,
+            allowFreeUsage: allowFreeUsage,
+            expectedSessionID: pinnedSessionID
            ) {
             summary = cloudSummary
             usedCloudFeatures = true
@@ -182,7 +211,9 @@ final class JournalManager {
         if useCloudSummaries, !blocks.isEmpty,
            let brief = await convexClient?.generateDayBrief(
             blocks: blocks,
-            date: dayStart
+            date: dayStart,
+            allowFreeUsage: allowFreeUsage,
+            expectedSessionID: pinnedSessionID
            ) {
             narrativeBrief = brief
             usedCloudFeatures = true
@@ -290,7 +321,7 @@ final class JournalManager {
 
     /// Regenerate just the narrative brief for a day (keeps blocks/summary intact).
     @discardableResult
-    func regenerateBrief(for date: Date) async -> String? {
+    func regenerateBrief(for date: Date, allowFreeUsage: Bool = false) async -> String? {
         guard let dataStore, let convexClient else { return nil }
         let dayStart = Calendar.current.startOfDay(for: date)
         guard let existing = await journalAsync(on: dayStart) else { return nil }
@@ -299,7 +330,8 @@ final class JournalManager {
 
         guard let brief = await convexClient.generateDayBrief(
             blocks: blocks,
-            date: dayStart
+            date: dayStart,
+            allowFreeUsage: allowFreeUsage
         ) else { return nil }
 
         _ = await dataStore.performBackgroundWrite { context -> UUID? in
@@ -320,7 +352,8 @@ final class JournalManager {
     func streamChatMessage(
         for date: Date,
         userMessage: String,
-        attachments: [ChatMentionAttachment] = []
+        attachments: [ChatMentionAttachment] = [],
+        allowFreeUsage: Bool = false
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             Task { @MainActor [weak self] in
@@ -377,7 +410,7 @@ final class JournalManager {
                     continuation.finish()
                     return
                 }
-                stream = convexClient.streamChat(prompt: prompt)
+                stream = convexClient.streamChat(prompt: prompt, allowFreeUsage: allowFreeUsage)
                 // }
 
                 var accumulated = ""
@@ -509,7 +542,8 @@ final class JournalManager {
     func sendChatMessage(
         for date: Date,
         userMessage: String,
-        attachments: [ChatMentionAttachment] = []
+        attachments: [ChatMentionAttachment] = [],
+        allowFreeUsage: Bool = false
     ) async -> String? {
         guard let dataStore, let convexClient else { return nil }
         let dayStart = Calendar.current.startOfDay(for: date)
@@ -523,7 +557,8 @@ final class JournalManager {
             date: dayStart,
             history: history,
             userMessage: userMessage,
-            attachments: attachments
+            attachments: attachments,
+            allowFreeUsage: allowFreeUsage
         ) else { return nil }
 
         let assistantTurn = TodayChatMessage(role: .assistant, text: reply)
@@ -581,7 +616,9 @@ final class JournalManager {
 
     private func summarizeBlocks(
         _ blocks: [JournalBlock],
-        using convexClient: ConvexClient
+        using convexClient: ConvexClient,
+        allowFreeUsage: Bool,
+        expectedSessionID: UUID?
     ) async -> (blocks: [JournalBlock], usedCloudFeatures: Bool) {
         var summarized = blocks
         var usedCloudFeatures = false
@@ -590,7 +627,9 @@ final class JournalManager {
             guard summarized[index].isMeeting != true else { continue }
             guard summarized[index].wordCount >= 20 else { continue }
             guard let summary = await convexClient.summarizeJournalBlock(
-                summarized[index]
+                summarized[index],
+                allowFreeUsage: allowFreeUsage,
+                expectedSessionID: expectedSessionID
             ) else { continue }
             summarized[index].summary = summary
             usedCloudFeatures = true
@@ -601,7 +640,9 @@ final class JournalManager {
 
     private func generateAccomplishments(
         _ blocks: [JournalBlock],
-        using convexClient: ConvexClient
+        using convexClient: ConvexClient,
+        allowFreeUsage: Bool,
+        expectedSessionID: UUID?
     ) async -> (blocks: [JournalBlock], usedCloudFeatures: Bool) {
         var updated = blocks
         var usedCloudFeatures = false
@@ -613,7 +654,9 @@ final class JournalManager {
             guard highlightIDs.contains(updated[index].id) else { continue }
             guard updated[index].accomplishment == nil else { continue }
             if let accomplishment = await convexClient.generateBlockAccomplishment(
-                updated[index]
+                updated[index],
+                allowFreeUsage: allowFreeUsage,
+                expectedSessionID: expectedSessionID
             ) {
                 updated[index].accomplishment = accomplishment
                 usedCloudFeatures = true
@@ -625,7 +668,9 @@ final class JournalManager {
 
     private func classifyBlockTopics(
         _ blocks: [JournalBlock],
-        using convexClient: ConvexClient
+        using convexClient: ConvexClient,
+        allowFreeUsage: Bool,
+        expectedSessionID: UUID?
     ) async -> (blocks: [JournalBlock], usedCloudFeatures: Bool) {
         var classified = blocks
         var usedCloudFeatures = false
@@ -634,7 +679,9 @@ final class JournalManager {
             guard classified[index].isMeeting != true else { continue }
             guard classified[index].wordCount >= 15 else { continue }
             if let topic = await convexClient.classifyJournalBlockTopic(
-                classified[index]
+                classified[index],
+                allowFreeUsage: allowFreeUsage,
+                expectedSessionID: expectedSessionID
             ) {
                 classified[index].topicLabel = topic
                 usedCloudFeatures = true

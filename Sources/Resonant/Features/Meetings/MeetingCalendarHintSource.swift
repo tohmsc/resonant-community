@@ -159,9 +159,100 @@ struct MeetingCalendarEventRefreshResult: Sendable, Equatable {
 }
 
 @MainActor
+/// What the calendar still knows about one saved meeting's event: where it
+/// was, which calendar, and how to open it there. Read on demand, so meetings
+/// recorded before locations were shown get them too.
+struct MeetingCalendarEventDetails: Sendable, Equatable {
+    let location: String?
+    let calendarTitle: String?
+    /// The account, e.g. "Google", "iCloud", "Exchange".
+    let accountTitle: String?
+    let isGoogle: Bool
+    let isRecurring: Bool
+    let startDate: Date
+    /// Opens the event in macOS Calendar.
+    let calendarAppURL: URL?
+
+    /// Finds the event by its EventKit id. Recurring events share one id, so
+    /// the occurrence nearest `near` (the scheduled start) is used.
+    nonisolated static func lookup(eventIdentifier: String, near: Date?) async -> MeetingCalendarEventDetails? {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return nil }
+        return await Task.detached(priority: .userInitiated) { () -> MeetingCalendarEventDetails? in
+            let store = EKEventStore()
+            var event: EKEvent?
+            if let near {
+                let predicate = store.predicateForEvents(
+                    withStart: near.addingTimeInterval(-36 * 3600),
+                    end: near.addingTimeInterval(36 * 3600),
+                    calendars: nil
+                )
+                event = store.events(matching: predicate)
+                    .filter { $0.eventIdentifier == eventIdentifier }
+                    .min { abs($0.startDate.timeIntervalSince(near)) < abs($1.startDate.timeIntervalSince(near)) }
+            }
+            if event == nil { event = store.event(withIdentifier: eventIdentifier) }
+            guard let event else { return nil }
+            return make(from: event)
+        }.value
+    }
+
+    nonisolated static func make(from event: EKEvent) -> MeetingCalendarEventDetails {
+        let location = [event.structuredLocation?.title, event.location]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let source = event.calendar?.source
+        let external = event.calendarItemExternalIdentifier ?? ""
+        let isGoogle = external.hasSuffix("@google.com")
+            || (source?.title.localizedCaseInsensitiveContains("google") ?? false)
+            || (source?.title.localizedCaseInsensitiveContains("gmail") ?? false)
+        let isRecurring = event.hasRecurrenceRules || event.isDetached
+        return MeetingCalendarEventDetails(
+            location: location.flatMap { isConferencingLink($0) ? nil : $0 },
+            calendarTitle: event.calendar?.title,
+            accountTitle: source?.title,
+            isGoogle: isGoogle,
+            isRecurring: isRecurring,
+            startDate: event.startDate,
+            calendarAppURL: calendarAppURL(itemIdentifier: event.calendarItemIdentifier, start: event.startDate, recurring: isRecurring)
+        )
+    }
+
+    /// `ical://ekevent/<id>` shows an event in Calendar. A recurring
+    /// occurrence needs its start (UTC) in the path, or Calendar opens the
+    /// series' first event.
+    nonisolated static func calendarAppURL(itemIdentifier: String, start: Date, recurring: Bool) -> URL? {
+        guard let id = itemIdentifier.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), !id.isEmpty else { return nil }
+        if recurring {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone(identifier: "UTC")
+            f.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+            return URL(string: "ical://ekevent/\(f.string(from: start))/\(id)?method=show&options=more")
+        }
+        return URL(string: "ical://ekevent/\(id)?method=show&options=more")
+    }
+
+    /// Google Calendar's day view for the meeting's date (its event links
+    /// need the account's internal id, which EventKit doesn't expose).
+    nonisolated var googleCalendarURL: URL? {
+        guard isGoogle else { return nil }
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: startDate)
+        guard let y = c.year, let m = c.month, let d = c.day else { return nil }
+        return URL(string: "https://calendar.google.com/calendar/r/day/\(y)/\(m)/\(d)")
+    }
+
+    /// A "location" that is only the call link isn't a place.
+    nonisolated static func isConferencingLink(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || ["zoom.us/", "meet.google.com/", "teams.microsoft.com/", "webex.com/", "whereby.com/"].contains { lower.contains($0) }
+            || lower == "microsoft teams meeting" || lower == "google meet" || lower == "zoom"
+    }
+}
+
 protocol MeetingCalendarHintSource: AnyObject {
     var authorizationStatus: MeetingCalendarAuthorizationStatus { get }
-    func requestAuthorizationIfNeeded() async -> Bool
+    func requestAuthorizationIfNeeded(userInitiated: Bool) async -> Bool
     func activeMeetingHints(now: Date) async -> [MeetingCalendarHint]
     func calendarEvents(from startDate: Date, to endDate: Date) async -> [MeetingCalendarEvent]
 }
@@ -169,7 +260,7 @@ protocol MeetingCalendarHintSource: AnyObject {
 @MainActor
 final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
 
-    private let eventStore: EKEventStore
+    private let authorization: MeetingCalendarAuthorization
     private nonisolated static let diagnosticsLog = Logger(
         subsystem: "com.resonance.resonant",
         category: "meeting.calendar"
@@ -192,20 +283,14 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
     private nonisolated static let tabLookahead: TimeInterval = 7 * 24 * 60 * 60
 
     init(eventStore: EKEventStore = EKEventStore()) {
-        self.eventStore = eventStore
+        authorization = MeetingCalendarAuthorization(
+            readStatus: Self.currentAuthorizationStatus,
+            requestAccess: { (try? await eventStore.requestFullAccessToEvents()) ?? false }
+        )
     }
 
-    func requestAuthorizationIfNeeded() async -> Bool {
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess:
-            return true
-        case .writeOnly, .restricted, .denied:
-            return false
-        case .notDetermined:
-            return (try? await eventStore.requestFullAccessToEvents()) ?? false
-        @unknown default:
-            return false
-        }
+    func requestAuthorizationIfNeeded(userInitiated: Bool = false) async -> Bool {
+        await authorization.requestIfNeeded(userInitiated: userInitiated)
     }
 
     func activeMeetingHints(now: Date = Date()) async -> [MeetingCalendarHint] {
@@ -258,6 +343,10 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
     }
 
     var authorizationStatus: MeetingCalendarAuthorizationStatus {
+        authorization.status
+    }
+
+    private static func currentAuthorizationStatus() -> MeetingCalendarAuthorizationStatus {
         switch EKEventStore.authorizationStatus(for: .event) {
         case .fullAccess:
             .authorized

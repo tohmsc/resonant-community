@@ -26,6 +26,44 @@ private enum BrowserURLObserverRegistrationResult: @unchecked Sendable {
     case failure(pid: pid_t, bundleIdentifier: String?, status: AXError)
 }
 
+/// A focused-window refresh, carried off the main thread and back.
+private struct BrowserURLObserverFocusedWindowRefresh: @unchecked Sendable {
+    let pid: pid_t
+    let observer: AXObserver
+    let appElement: AXUIElement
+    let context: BrowserURLObserverPidContext
+    /// The window whose title changes are observed: the entry's before the
+    /// refresh, the focused window after it.
+    var observedWindow: AXUIElement?
+}
+
+/// At most one refresh in flight; requests that arrive meanwhile collapse
+/// into a single follow-up, which starts when the running one finishes.
+struct CoalescedRefresh {
+    private(set) var isRunning = false
+    private var isRequestedAgain = false
+
+    /// Returns whether the caller should start a refresh now.
+    mutating func request() -> Bool {
+        guard !isRunning else {
+            isRequestedAgain = true
+            return false
+        }
+        isRunning = true
+        return true
+    }
+
+    /// Returns whether the caller should start the follow-up now.
+    mutating func finish() -> Bool {
+        guard isRequestedAgain else {
+            isRunning = false
+            return false
+        }
+        isRequestedAgain = false
+        return true
+    }
+}
+
 /// Push-based browser URL-change detection. Subscribes to AXObserver notifications
 /// on every running browser process so navigation fires an event instantly instead
 /// of waiting for a polling timer or an app activation.
@@ -43,6 +81,7 @@ final class BrowserURLChangeObserver {
         let context: BrowserURLObserverPidContext
         var focusedWindowElement: AXUIElement?
         var debounceTask: Task<Void, Never>?
+        var focusedWindowRefresh = CoalescedRefresh()
     }
 
     private var entries: [pid_t: Entry] = [:]
@@ -52,6 +91,8 @@ final class BrowserURLChangeObserver {
     private var registrationGeneration = 0
 
     private static let debounceNanos: UInt64 = 200_000_000
+    /// All AX work for the observers: registration and focused-window
+    /// refreshes. Serial, so observer mutations never interleave.
     private static let registrationQueue = DispatchQueue(
         label: "com.resonance.resonant.browser-url-observer.registration",
         qos: .utility
@@ -233,28 +274,12 @@ final class BrowserURLChangeObserver {
         log.debug("ax event pid=\(pid) notif=\(notification, privacy: .public)")
         guard var entry = entries[pid] else { return }
 
-        if let newWindow = Self.focusedWindow(of: entry.appElement) {
-            let isSameWindow: Bool = {
-                guard let current = entry.focusedWindowElement else { return false }
-                return CFEqual(current, newWindow)
-            }()
-            if !isSameWindow {
-                if let old = entry.focusedWindowElement {
-                    AXObserverRemoveNotification(
-                        entry.observer,
-                        old,
-                        kAXTitleChangedNotification as CFString
-                    )
-                }
-                let refcon = Unmanaged.passUnretained(entry.context).toOpaque()
-                _ = AXObserverAddNotification(
-                    entry.observer,
-                    newWindow,
-                    kAXTitleChangedNotification as CFString,
-                    refcon
-                )
-                entry.focusedWindowElement = newWindow
-            }
+        // Reading the focused window is a synchronous AX round trip into the
+        // browser, and on the main thread a busy browser stalled the app
+        // (APPLE-IOS-BM). The read now runs off main, and a burst of events
+        // collapses into at most one follow-up read.
+        if entry.focusedWindowRefresh.request() {
+            startFocusedWindowRefresh(for: entry)
         }
 
         entry.debounceTask?.cancel()
@@ -264,6 +289,59 @@ final class BrowserURLChangeObserver {
             await self?.fireCallback(pid: pid)
         }
         entries[pid] = entry
+    }
+
+    private func startFocusedWindowRefresh(for entry: Entry) {
+        let refresh = BrowserURLObserverFocusedWindowRefresh(
+            pid: entry.pid,
+            observer: entry.observer,
+            appElement: entry.appElement,
+            context: entry.context,
+            observedWindow: entry.focusedWindowElement
+        )
+        Self.registrationQueue.async { [weak self] in
+            let refreshed = Self.observeTitleOfFocusedWindow(refresh)
+            Task { @MainActor in
+                self?.finishFocusedWindowRefresh(refreshed)
+            }
+        }
+    }
+
+    /// Moves the title-change subscription to the app's focused window. Keeps
+    /// the current one when the focused window is unchanged or unreadable.
+    private nonisolated static func observeTitleOfFocusedWindow(
+        _ refresh: BrowserURLObserverFocusedWindowRefresh
+    ) -> BrowserURLObserverFocusedWindowRefresh {
+        guard let newWindow = focusedWindow(of: refresh.appElement) else { return refresh }
+        if let current = refresh.observedWindow, CFEqual(current, newWindow) { return refresh }
+        if let old = refresh.observedWindow {
+            AXObserverRemoveNotification(
+                refresh.observer,
+                old,
+                kAXTitleChangedNotification as CFString
+            )
+        }
+        let refcon = Unmanaged.passUnretained(refresh.context).toOpaque()
+        _ = AXObserverAddNotification(
+            refresh.observer,
+            newWindow,
+            kAXTitleChangedNotification as CFString,
+            refcon
+        )
+        var refreshed = refresh
+        refreshed.observedWindow = newWindow
+        return refreshed
+    }
+
+    private func finishFocusedWindowRefresh(_ refresh: BrowserURLObserverFocusedWindowRefresh) {
+        // The browser may have quit, or been registered again, meanwhile.
+        guard var entry = entries[refresh.pid], entry.context === refresh.context else { return }
+        entry.focusedWindowElement = refresh.observedWindow
+        let refreshesAgain = entry.focusedWindowRefresh.finish()
+        entries[refresh.pid] = entry
+        if refreshesAgain {
+            startFocusedWindowRefresh(for: entry)
+        }
     }
 
     private func fireCallback(pid: pid_t) async {

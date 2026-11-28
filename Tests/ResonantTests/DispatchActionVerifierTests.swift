@@ -339,7 +339,7 @@ final class DispatchActionVerifierTests: XCTestCase {
             action: .typeText(text: "I am on it", appHint: "Slack"),
             confidence: 0.88,
             evidence: evidence ?? [
-                "Recent notification: Slack | Alex | Can you check dispatch?",
+                "Recent notification: Slack | Thomas | Can you check dispatch?",
                 "Current app: Slack",
                 "Focused field: reply"
             ],

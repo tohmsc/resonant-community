@@ -66,7 +66,7 @@ final class CloudProcessingSupportTests: XCTestCase {
         XCTAssertTrue(instruction.contains("numeric_idiom, malformed_email_closing"))
         XCTAssertTrue(instruction.contains("Do not add new facts"))
         XCTAssertTrue(instruction.contains(#""1 last time" -> "one last time""#))
-        XCTAssertTrue(instruction.contains(#""Best regards to Alex" means "Best regards,\#nAlex""#))
+        XCTAssertTrue(instruction.contains(#""Best regards to Thomas" means "Best regards,\#nThomas""#))
     }
 
     func testQualityRepairInstructionAddsStructureGuidanceOnlyForLongTextIssue() {
@@ -94,18 +94,63 @@ final class CloudProcessingSupportTests: XCTestCase {
             bundleId: "com.apple.mail",
             windowTitle: "Compose",
             browserURL: nil,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .fullEmail)
     }
 
+    func testEmailModeDetectsWorkspaceBrandedGmailTitleWithoutURL() {
+        // Workspace Gmail in Brave: no "Gmail" in the title and no URL captured.
+        let mode = CloudProcessingSupport.emailDictationMode(
+            transcript: "Hey Sebastian, did you manage to get started? Best regards, Thomas.",
+            focusedFieldContent: nil,
+            appName: "Brave Browser",
+            bundleId: "com.brave.Browser",
+            windowTitle: "Your email - thomas@supercenter.app - anyscrape Mail - Pinned - High memory usage - 1.3 GB - Brave",
+            browserURL: nil,
+            fallbackSenderName: "Thomas"
+        )
+
+        XCTAssertEqual(mode, .fullEmail)
+        XCTAssertEqual(
+            SurfaceClassifier.classify(
+                appName: "Brave Browser",
+                bundleId: "com.brave.Browser",
+                windowTitle: "Inbox (5) - thomas@supercenter.app - anyscrape Mail",
+                browserURL: nil
+            ).kind,
+            .email
+        )
+        XCTAssertEqual(
+            SurfaceClassifier.classify(
+                appName: "Brave Browser",
+                bundleId: "com.brave.Browser",
+                windowTitle: "Inbox - user@acme.com - Acme Mail",
+                browserURL: "https://mail.acme.com/webmail/"
+            ).kind,
+            .email
+        )
+    }
+
+    func testWorkspaceGmailTitleMatchDoesNotFireOnOtherPagesWithAddresses() {
+        XCTAssertFalse(EmailContextSupport.isWebmailAccountWindowTitle(
+            "Lead - bob@acme.com - HubSpot - Brave"
+        ))
+        XCTAssertFalse(EmailContextSupport.isWebmailAccountWindowTitle(
+            "Contact bob@acme.com about the mailing list - Notion"
+        ))
+        XCTAssertTrue(EmailContextSupport.isWebmailAccountWindowTitle(
+            "Re: Partnership - thomas@supercenter.app - anyscrape Mail"
+        ))
+    }
+
     func testEmailModeTreatsSignatureOnlyFieldAsNotExistingDraft() {
         let mode = CloudProcessingSupport.emailDictationMode(
-            transcript: "Hey Alice thank you for your message kind regards Alex",
+            transcript: "Hey Alice thank you for your message kind regards Thomas",
             focusedFieldContent: """
             Kind regards,
-            Alex
+            Thomas
 
             Sent with Resonant
             """,
@@ -113,7 +158,7 @@ final class CloudProcessingSupportTests: XCTestCase {
             bundleId: "com.apple.mail",
             windowTitle: "Compose",
             browserURL: nil,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .fullEmail)
@@ -127,7 +172,7 @@ final class CloudProcessingSupportTests: XCTestCase {
             bundleId: "com.apple.Safari",
             windowTitle: "Proton Mail",
             browserURL: "https://mail.proton.me/u/0/inbox",
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .fullEmail)
@@ -141,7 +186,7 @@ final class CloudProcessingSupportTests: XCTestCase {
             bundleId: "com.readdle.smartemail",
             windowTitle: "Compose",
             browserURL: nil,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .fullEmail)
@@ -159,7 +204,7 @@ final class CloudProcessingSupportTests: XCTestCase {
             bundleId: "com.apple.Safari",
             windowTitle: "Proton Mail",
             browserURL: "https://mail.proton.me/u/0/inbox",
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .fragment)
@@ -167,13 +212,13 @@ final class CloudProcessingSupportTests: XCTestCase {
 
     func testEmailModeDetectsSignoffOnlyTranscript() {
         let mode = CloudProcessingSupport.emailDictationMode(
-            transcript: "Kind regards Alex",
+            transcript: "Kind regards Thomas",
             focusedFieldContent: "Existing draft body",
             appName: "Mail",
             bundleId: "com.apple.mail",
             windowTitle: "Compose",
             browserURL: nil,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .signoffOnly)
@@ -181,13 +226,13 @@ final class CloudProcessingSupportTests: XCTestCase {
 
     func testEmailModePreservesDictatedGreetingWithExistingDraftContent() {
         let mode = CloudProcessingSupport.emailDictationMode(
-            transcript: "Hi Alex, thank you for sending this over.",
+            transcript: "Hi Thomas, thank you for sending this over.",
             focusedFieldContent: "Existing reply text",
             appName: "Mail",
             bundleId: "com.apple.mail",
             windowTitle: "Compose",
             browserURL: nil,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .fullEmail)
@@ -210,7 +255,7 @@ final class CloudProcessingSupportTests: XCTestCase {
             bundleId: "com.apple.mail",
             windowTitle: "Compose",
             browserURL: nil,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(mode, .fragment)
@@ -763,7 +808,7 @@ final class CloudProcessingSupportTests: XCTestCase {
             Following up on the pricing.
 
             Best regards,
-            Alex
+            Thomas
             """,
             command: "make this clearer"
         )
@@ -777,7 +822,8 @@ final class CloudProcessingSupportTests: XCTestCase {
         let expanded = String(repeating: "Expanded replacement sentence with useful detail. ", count: 180)
         let policy = CloudProcessingSupport.selectionTransformLengthPolicy(
             command: "make this more detailed",
-            selectedText: selected
+            selectedText: selected,
+            hasUnlimitedAccess: true
         )
 
         let result = CloudProcessingSupport.sanitizeSelectionTransformOutput(
@@ -795,7 +841,8 @@ final class CloudProcessingSupportTests: XCTestCase {
         let expanded = String(repeating: "Runaway replacement sentence. ", count: 4_000)
         let policy = CloudProcessingSupport.selectionTransformLengthPolicy(
             command: "make this more detailed",
-            selectedText: selected
+            selectedText: selected,
+            hasUnlimitedAccess: true
         )
 
         let result = CloudProcessingSupport.sanitizeSelectionTransformOutput(
@@ -809,20 +856,29 @@ final class CloudProcessingSupportTests: XCTestCase {
         XCTAssertEqual(result.reason, "too-long")
     }
 
-    func testSelectionTransformLengthPolicyIsIntentAware() {
+    func testSelectionTransformLengthPolicyIsTierAndIntentAware() {
         let selected = String(repeating: "Draft. ", count: 100)
-        let normal = CloudProcessingSupport.selectionTransformLengthPolicy(
+        let freeNormal = CloudProcessingSupport.selectionTransformLengthPolicy(
             command: "make this better",
-            selectedText: selected
+            selectedText: selected,
+            hasUnlimitedAccess: false
         )
-        let expansive = CloudProcessingSupport.selectionTransformLengthPolicy(
+        let proNormal = CloudProcessingSupport.selectionTransformLengthPolicy(
+            command: "make this better",
+            selectedText: selected,
+            hasUnlimitedAccess: true
+        )
+        let proExpansive = CloudProcessingSupport.selectionTransformLengthPolicy(
             command: "expand this into a full proposal",
-            selectedText: selected
+            selectedText: selected,
+            hasUnlimitedAccess: true
         )
 
-        XCTAssertEqual(normal.intent, .normal)
-        XCTAssertEqual(expansive.intent, .expansive)
-        XCTAssertGreaterThan(expansive.maxOutputCharacters, normal.maxOutputCharacters)
+        XCTAssertEqual(freeNormal.accessTier, .free)
+        XCTAssertEqual(proNormal.accessTier, .pro)
+        XCTAssertEqual(proExpansive.intent, .expansive)
+        XCTAssertGreaterThan(proNormal.maxOutputCharacters, freeNormal.maxOutputCharacters)
+        XCTAssertGreaterThan(proExpansive.maxOutputCharacters, proNormal.maxOutputCharacters)
     }
 
     func testSelectionTransformCommandDetectionRequiresRewriteIntent() {
@@ -844,6 +900,48 @@ final class CloudProcessingSupportTests: XCTestCase {
         XCTAssertFalse(
             CloudProcessingSupport.looksLikeSelectionTransformCommand("I agree with the selected paragraph")
         )
+    }
+
+    func testSelectionTransformCommandDetectionRecognizesDirectStyleRequests() {
+        let commands = [
+            "make it shorter",
+            "Make it shorter.",
+            "Make this shorter and warmer",
+            "Please make the selection clearer.",
+            "Make selected text longer but keep the same facts.",
+            "Make the selected text more concise.",
+            "Make this a bit friendlier.",
+            "Make it professional.",
+            "Make it to the point.",
+            "Change this to bullet points.",
+            "Turn it to uppercase.",
+        ]
+
+        for command in commands {
+            XCTAssertTrue(
+                CloudProcessingSupport.looksLikeSelectionTransformCommand(command),
+                "Expected an edit instruction: \(command)"
+            )
+        }
+    }
+
+    func testSelectionTransformCommandDetectionPreservesOrdinaryMakeDictation() {
+        let dictations = [
+            "Make it happen.",
+            "Make it to the meeting by noon.",
+            "Make this a priority for the team.",
+            "Make the shorter version available tomorrow.",
+            "We should make it shorter.",
+            "I asked them to make it shorter.",
+            "Make it shortbread for dessert.",
+        ]
+
+        for dictation in dictations {
+            XCTAssertFalse(
+                CloudProcessingSupport.looksLikeSelectionTransformCommand(dictation),
+                "Expected ordinary dictation: \(dictation)"
+            )
+        }
     }
 
     func testSelectionTransformCommandDetectionAllowsDetailedLongPrompt() {

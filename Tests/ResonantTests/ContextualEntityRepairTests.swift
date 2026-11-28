@@ -118,9 +118,16 @@ final class ContextualEntityRepairTests: XCTestCase {
                 targetFingerprint: ContextTargetFingerprint(role: "AXTextArea")
             )
         )
+        // The looser direct-address match (any vowel change) still needs a
+        // structured recipient; a visible name only earns the stricter
+        // same-sound spelling alignment.
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Hey Hanri", using: visibleOnly).text,
+            "Hey Hanri"
+        )
         XCTAssertEqual(
             ContextualEntityRepair.repair("Hey Henry", using: visibleOnly).text,
-            "Hey Henry"
+            "Hey Henri"
         )
 
         let nonBrowser = ContextPacketBuilder.build(

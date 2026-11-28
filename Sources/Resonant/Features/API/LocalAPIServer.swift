@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import Darwin
 
 /// Lightweight HTTP API server on localhost, exposing workspace data to local tools and agents.
 /// Binds to 127.0.0.1 only — never exposed to the network.
@@ -15,7 +14,7 @@ final class LocalAPIServer {
     )
 
     nonisolated private let queryEngine: WorkspaceQueryEngine
-    nonisolated private let authTokenStore = LocalAPIAuthTokenStore()
+    nonisolated private let authToken: String?
     private var listener: NWListener?
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -26,10 +25,11 @@ final class LocalAPIServer {
     private(set) var port: UInt16 = 0
     private(set) var isRunning = false
     private(set) var startFailure: String?
-    private var activationAttempted = false
 
     init(queryEngine: WorkspaceQueryEngine) {
         self.queryEngine = queryEngine
+        self.authToken = Self.loadOrCreateToken()
+        Self.removeLegacyCLI()
     }
 
     private static let legacyCLIMigrationKey = "didRemoveLegacyResonantCLI"
@@ -38,7 +38,6 @@ final class LocalAPIServer {
     /// Gated by a UserDefaults marker so it never runs twice, and only deletes files whose
     /// contents match the old wrapper signature.
     private static func removeLegacyCLI() {
-        guard AppRuntime.distributionFlavor == .official else { return }
         let defaults = AppDefaults.suite
         guard !defaults.bool(forKey: legacyCLIMigrationKey) else { return }
         defer { defaults.set(true, forKey: legacyCLIMigrationKey) }
@@ -60,26 +59,21 @@ final class LocalAPIServer {
 
     func start(port requestedPort: UInt16 = defaultPort) {
         guard !isRunning else { return }
-        activationAttempted = true
         startFailure = nil
-        Self.removeLegacyCLI()
-        guard let authToken = Self.loadOrCreateToken() else {
+        guard authToken != nil else {
             isRunning = false
             removePortFile()
             startFailure = "Unable to persist auth token at \(Self.tokenFilePath.path)"
             return
         }
-        authTokenStore.set(authToken)
         bind(port: requestedPort, isRetry: false)
     }
 
     func stop() {
-        guard activationAttempted || listener != nil || isRunning else { return }
         listener?.cancel()
         listener = nil
         isRunning = false
         startFailure = nil
-        activationAttempted = false
         removePortFile()
     }
 
@@ -157,6 +151,7 @@ final class LocalAPIServer {
     // MARK: - Connection handling
 
     private nonisolated static let maxHeaderBytes = 65536
+    private nonisolated static let maxBodyBytes = 4 * 1024 * 1024
     private nonisolated static let headerTerminator = Data("\r\n\r\n".utf8)
 
     private nonisolated func handleConnection(_ connection: NWConnection) {
@@ -164,8 +159,8 @@ final class LocalAPIServer {
         receiveHeaders(connection: connection, accumulated: Data())
     }
 
-    /// Accumulates bytes until `\r\n\r\n` (end of HTTP headers) is seen.
-    /// GET-only API has no body, so we stop as soon as headers are complete.
+    /// Accumulates bytes until `\r\n\r\n` (end of HTTP headers) is seen, then
+    /// reads any `Content-Length` body bytes for `POST` requests.
     private nonisolated func receiveHeaders(connection: NWConnection, accumulated: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self else {
@@ -193,13 +188,65 @@ final class LocalAPIServer {
                     return
                 }
                 let headerData = buffer.subdata(in: 0..<range.lowerBound)
-                Task { [weak self] in
-                    guard let self else {
-                        connection.cancel()
+                guard let headerString = String(data: headerData, encoding: .utf8) else {
+                    self.sendResponse(connection: connection, status: 400, body: ["error": "Invalid request"])
+                    return
+                }
+                let parsed = Self.parseHTTPRequest(headerString)
+                guard parsed.method == "GET" || parsed.method == "POST" else {
+                    self.sendResponse(connection: connection, status: 405, body: ["error": "Method not allowed"])
+                    return
+                }
+
+                // Authenticate BEFORE reading any request body so unauthenticated callers
+                // cannot force the server to buffer megabytes of memory.
+                if let authFailure = self.authorizationFailure(for: parsed) {
+                    self.sendResponse(connection: connection, status: authFailure.status, body: authFailure.body)
+                    return
+                }
+
+                // GET requests (including public GET /status) carry no body — dispatch
+                // immediately so unauthenticated callers cannot buffer memory.
+                if parsed.method == "GET" {
+                    self.dispatchRequest(parsedHeader: parsed, bodyData: Data(), connection: connection)
+                    return
+                }
+
+                if parsed.method == "POST",
+                   let transferEncoding = parsed.headers["transfer-encoding"]?.lowercased(),
+                   transferEncoding.contains("chunked") {
+                    self.sendResponse(connection: connection, status: 411, body: ["error": "Chunked transfer encoding is not supported. Send a Content-Length header."])
+                    return
+                }
+
+                let initialBody = buffer.subdata(in: range.upperBound..<buffer.count)
+                let contentLength = Self.parseContentLength(from: parsed.headers)
+
+                if contentLength < 0 {
+                    self.sendResponse(connection: connection, status: 400, body: ["error": "Invalid Content-Length header"])
+                    return
+                }
+                if contentLength > Self.maxBodyBytes {
+                    self.sendResponse(connection: connection, status: 413, body: ["error": "Request body too large"])
+                    return
+                }
+
+                if contentLength > 0 && initialBody.count < contentLength {
+                    if isComplete {
+                        self.sendResponse(connection: connection, status: 400, body: ["error": "Incomplete request body"])
                         return
                     }
-                    await self.handleRequest(headerData: headerData, connection: connection)
+                    self.receiveBody(
+                        connection: connection,
+                        parsedHeader: parsed,
+                        accumulatedBody: initialBody,
+                        expectedLength: contentLength
+                    )
+                    return
                 }
+
+                let bodyData = contentLength > 0 ? Data(initialBody.prefix(contentLength)) : Data()
+                self.dispatchRequest(parsedHeader: parsed, bodyData: bodyData, connection: connection)
                 return
             }
 
@@ -217,43 +264,155 @@ final class LocalAPIServer {
         }
     }
 
-    private nonisolated func handleRequest(headerData: Data, connection: NWConnection) async {
-        guard let requestString = String(data: headerData, encoding: .utf8) else {
-            sendResponse(connection: connection, status: 400, body: ["error": "Invalid request"])
+    private struct ParsedHTTPHeader: Sendable {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+    }
+
+    private nonisolated func receiveBody(
+        connection: NWConnection,
+        parsedHeader: ParsedHTTPHeader,
+        accumulatedBody: Data,
+        expectedLength: Int
+    ) {
+        let remaining = expectedLength - accumulatedBody.count
+        guard remaining > 0 else {
+            dispatchRequest(
+                parsedHeader: parsedHeader,
+                bodyData: Data(accumulatedBody.prefix(expectedLength)),
+                connection: connection
+            )
             return
         }
 
-        let parsed = Self.parseHTTPRequest(requestString)
-        guard parsed.method == "GET" else {
-            sendResponse(connection: connection, status: 405, body: ["error": "Method not allowed"])
-            return
-        }
-
-        let cleanPath = parsed.path.hasPrefix("/v1/") ? String(parsed.path.dropFirst(3)) : parsed.path
-        if cleanPath != "/status" {
-            guard let authToken = authTokenStore.value() else {
-                sendResponse(connection: connection, status: 503, body: [
-                    "error": "Auth unavailable. Unable to persist the API token at \(Self.tokenFilePath.path)."
-                ])
+        connection.receive(minimumIncompleteLength: 1, maximumLength: min(remaining, 65536)) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                connection.cancel()
                 return
             }
-            let provided = parsed.headers["authorization"] ?? ""
-            let presented: String
-            if provided.lowercased().hasPrefix("bearer ") {
-                presented = String(provided.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespaces)
+            if let error {
+                self.sendResponse(
+                    connection: connection,
+                    status: 500,
+                    body: ["error": "Connection failed: \(error.localizedDescription)"]
+                )
+                return
+            }
+
+            var buffer = accumulatedBody
+            if let data, !data.isEmpty {
+                buffer.append(data)
+            }
+
+            if buffer.count >= expectedLength {
+                self.dispatchRequest(
+                    parsedHeader: parsedHeader,
+                    bodyData: Data(buffer.prefix(expectedLength)),
+                    connection: connection
+                )
+                return
+            }
+
+            if isComplete {
+                self.sendResponse(connection: connection, status: 400, body: ["error": "Incomplete request body"])
+                return
+            }
+
+            self.receiveBody(
+                connection: connection,
+                parsedHeader: parsedHeader,
+                accumulatedBody: buffer,
+                expectedLength: expectedLength
+            )
+        }
+    }
+
+    private nonisolated func dispatchRequest(parsedHeader: ParsedHTTPHeader, bodyData: Data, connection: NWConnection) {
+        Task { [weak self] in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            let response: RouteResponse
+            if parsedHeader.method == "POST" {
+                response = await self.routePost(path: parsedHeader.path, query: parsedHeader.query, bodyData: bodyData)
             } else {
-                presented = provided.trimmingCharacters(in: .whitespaces)
+                response = await self.route(path: parsedHeader.path, query: parsedHeader.query)
             }
-            if presented != authToken {
-                sendResponse(connection: connection, status: 401, body: [
-                    "error": "Unauthorized. Pass the token from \(Self.tokenFilePath.path) as 'Authorization: Bearer <token>'."
-                ])
-                return
+            self.sendResponse(connection: connection, status: response.status, body: response.body)
+        }
+    }
+
+    private nonisolated static func parseContentLength(from headers: [String: String]) -> Int {
+        guard let raw = headers["content-length"] else { return 0 }
+        guard let value = Int(raw), value >= 0 else { return -1 }
+        return value
+    }
+
+    private nonisolated func authorizationFailure(for parsed: ParsedHTTPHeader) -> RouteResponse? {
+        let cleanPath = parsed.path.hasPrefix("/v1/") ? String(parsed.path.dropFirst(3)) : parsed.path
+        if parsed.method == "GET" && cleanPath == "/status" {
+            return nil
+        }
+        guard let authToken else {
+            return RouteResponse(status: 503, body: [
+                "error": "Auth unavailable. Unable to persist the API token at ~/.resonant/api.token."
+            ])
+        }
+        let provided = parsed.headers["authorization"] ?? ""
+        let presented: String
+        if provided.lowercased().hasPrefix("bearer ") {
+            presented = String(provided.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespaces)
+        } else {
+            presented = provided.trimmingCharacters(in: .whitespaces)
+        }
+        if presented != authToken {
+            return RouteResponse(status: 401, body: [
+                "error": "Unauthorized. Pass the token from ~/.resonant/api.token as 'Authorization: Bearer <token>'."
+            ])
+        }
+        return nil
+    }
+
+    private nonisolated func routePost(
+        path: String,
+        query: [String: String],
+        bodyData: Data
+    ) async -> RouteResponse {
+        let cleanPath = path.hasPrefix("/v1/") ? String(path.dropFirst(3)) : path
+
+        if cleanPath == "/tools/call" {
+            guard let bodyObject = Self.parseJSONArguments(from: bodyData) else {
+                return RouteResponse(status: 400, body: ["error": "Invalid JSON body."])
             }
+            let toolName = bodyObject["name"]?.stringValue ?? query["name"] ?? ""
+            guard !toolName.isEmpty else {
+                return RouteResponse(status: 400, body: ["error": "Missing required parameter: name"])
+            }
+            let toolArgs: [String: JSONValue]
+            if let nested = bodyObject["arguments"]?.objectValue {
+                toolArgs = nested
+            } else {
+                var flattened = bodyObject
+                flattened.removeValue(forKey: "name")
+                toolArgs = flattened
+            }
+            let result = await callWorkspaceTool(toolName, arguments: toolArgs)
+            return toolRouteResponse(result)
         }
 
-        let response = await route(path: parsed.path, query: parsed.query)
-        sendResponse(connection: connection, status: response.status, body: response.body)
+        if let meetingID = Self.extractMeetingRefinementId(from: cleanPath) {
+            guard var args = Self.parseJSONArguments(from: bodyData) else {
+                return RouteResponse(status: 400, body: ["error": "Invalid JSON body."])
+            }
+            args["id"] = .string(meetingID.uuidString)
+            let result = await callWorkspaceTool("save_meeting_refinement", arguments: args)
+            return toolRouteResponse(result)
+        }
+
+        return RouteResponse(status: 405, body: ["error": "POST is supported on /v1/tools/call and /v1/meetings/:id/refinement."])
     }
 
     // MARK: - Routing
@@ -288,6 +447,9 @@ final class LocalAPIServer {
         case "/tools/call":
             guard let name = query["name"], !name.isEmpty else {
                 return RouteResponse(status: 400, body: ["error": "Missing required parameter: name"])
+            }
+            if name == "save_meeting_refinement" {
+                return RouteResponse(status: 405, body: ["error": "Use POST /v1/tools/call or POST /v1/meetings/:id/refinement for write tools."])
             }
             let result = await callWorkspaceTool(name, arguments: Self.toolArguments(from: query, dropping: ["name"]))
             return toolRouteResponse(result)
@@ -352,7 +514,7 @@ final class LocalAPIServer {
             return RouteResponse(status: 200, body: [
                 "server": "resonant",
                 "version": "1.0.0",
-                "auth": "Bearer token required on all endpoints except /status. Token lives at \(Self.tokenFilePath.path).",
+                "auth": "Bearer token required on all endpoints except /status. Token lives at ~/.resonant/api.token.",
                 "endpoints": [
                     "/search",
                     "/recent",
@@ -362,6 +524,8 @@ final class LocalAPIServer {
                     "/journal",
                     "/tools",
                     "/tools/call",
+                    "POST /tools/call",
+                    "POST /meetings/:id/refinement",
                     "/ambient/timeline",
                     "/ambient/usage",
                     "/ambient/search"
@@ -445,15 +609,35 @@ final class LocalAPIServer {
         return UUID(uuidString: idString)
     }
 
+    nonisolated static func extractMeetingRefinementId(from path: String) -> UUID? {
+        let cleanPath = path.hasPrefix("/v1/") ? String(path.dropFirst(3)) : path
+        let prefix = "/meetings/"
+        let suffix = "/refinement"
+        guard cleanPath.hasPrefix(prefix), cleanPath.hasSuffix(suffix) else { return nil }
+        let idStart = cleanPath.index(cleanPath.startIndex, offsetBy: prefix.count)
+        let idEnd = cleanPath.index(cleanPath.endIndex, offsetBy: -suffix.count)
+        guard idStart < idEnd else { return nil }
+        return UUID(uuidString: String(cleanPath[idStart..<idEnd]))
+    }
+
+    nonisolated static func parseJSONArguments(from bodyData: Data) -> [String: JSONValue]? {
+        guard !bodyData.isEmpty else { return [:] }
+        return try? JSONDecoder().decode([String: JSONValue].self, from: bodyData)
+    }
+
     // MARK: - HTTP helpers
 
     private nonisolated static func parseHTTPRequest(
         _ raw: String
-    ) -> (method: String, path: String, query: [String: String], headers: [String: String]) {
+    ) -> ParsedHTTPHeader {
         let lines = raw.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return ("", "/", [:], [:]) }
+        guard let requestLine = lines.first else {
+            return ParsedHTTPHeader(method: "", path: "/", query: [:], headers: [:])
+        }
         let parts = requestLine.split(separator: " ", maxSplits: 2)
-        guard parts.count >= 2 else { return ("", "/", [:], [:]) }
+        guard parts.count >= 2 else {
+            return ParsedHTTPHeader(method: "", path: "/", query: [:], headers: [:])
+        }
 
         let method = String(parts[0])
         let fullPath = String(parts[1])
@@ -483,7 +667,7 @@ final class LocalAPIServer {
             headers[name] = value
         }
 
-        return (method, path, queryParams, headers)
+        return ParsedHTTPHeader(method: method, path: path, query: queryParams, headers: headers)
     }
 
     private nonisolated func sendResponse(connection: NWConnection, status: Int, body: Any) {
@@ -494,6 +678,8 @@ final class LocalAPIServer {
         case 401: statusText = "Unauthorized"
         case 404: statusText = "Not Found"
         case 405: statusText = "Method Not Allowed"
+        case 411: statusText = "Length Required"
+        case 413: statusText = "Payload Too Large"
         case 431: statusText = "Request Header Fields Too Large"
         case 503: statusText = "Service Unavailable"
         case 500: statusText = "Internal Server Error"
@@ -526,13 +712,9 @@ final class LocalAPIServer {
 
     // MARK: - Port file
 
-    nonisolated static var runtimeDirectoryPath: URL {
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".\(AppRuntime.localIdentitySlug)", isDirectory: true)
-    }
-
-    nonisolated static var portFilePath: URL {
-        runtimeDirectoryPath.appendingPathComponent("api.port")
+    private static var portFilePath: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".resonant/api.port")
     }
 
     private func writePortFile() {
@@ -550,114 +732,54 @@ final class LocalAPIServer {
 
     // MARK: - Auth token
 
-    nonisolated static var tokenFilePath: URL {
-        runtimeDirectoryPath.appendingPathComponent("api.token")
+    private static var tokenFilePath: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".resonant/api.token")
     }
 
     private static func loadOrCreateToken() -> String? {
         let url = tokenFilePath
-        guard secureRuntimeDirectory() else { return nil }
-
-        if FileManager.default.fileExists(atPath: url.path) {
-            guard enforceTokenFilePermissions(at: url),
-                  let data = try? Data(contentsOf: url),
-                  let existing = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !existing.isEmpty else {
-                return nil
-            }
+        let fm = FileManager.default
+        if let data = try? Data(contentsOf: url),
+           let existing = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            enforceTokenFilePermissions(at: url)
             return existing
         }
-
         let token = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
-        let data = Data(token.utf8)
-        let descriptor = url.path.withCString {
-            Darwin.open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
-        }
-        guard descriptor >= 0 else {
-            print("[LocalAPI] Refusing to create auth token: \(String(cString: strerror(errno)))")
+        do {
+            try fm.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if fm.fileExists(atPath: url.path) {
+                try token.write(to: url, atomically: true, encoding: .utf8)
+            } else {
+                let data = Data(token.utf8)
+                guard fm.createFile(
+                    atPath: url.path,
+                    contents: data,
+                    attributes: [.posixPermissions: 0o600]
+                ) else {
+                    return nil
+                }
+            }
+        } catch {
+            print("[LocalAPI] Failed to persist auth token: \(error)")
             return nil
         }
-        defer { Darwin.close(descriptor) }
 
-        let written = data.withUnsafeBytes { bytes in
-            guard let baseAddress = bytes.baseAddress else { return 0 }
-            return Darwin.write(descriptor, baseAddress, bytes.count)
-        }
-        guard written == data.count,
-              Darwin.fsync(descriptor) == 0,
-              enforceTokenFilePermissions(at: url) else {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
+        enforceTokenFilePermissions(at: url)
         return token
     }
 
-    private static func secureRuntimeDirectory() -> Bool {
-        let directory = runtimeDirectoryPath
-        let fm = FileManager.default
+    nonisolated static func enforceTokenFilePermissions(at url: URL) {
         do {
-            try fm.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         } catch {
-            print("[LocalAPI] Failed to create private runtime directory: \(error)")
-            return false
+            print("[LocalAPI] Failed to restrict auth token permissions: \(error)")
         }
-
-        guard var status = fileStatus(at: directory),
-              status.st_uid == geteuid(),
-              (status.st_mode & S_IFMT) == S_IFDIR,
-              chmod(directory.path, S_IRWXU) == 0,
-              let verified = fileStatus(at: directory) else {
-            print("[LocalAPI] Runtime directory is not a private, owned directory.")
-            return false
-        }
-        status = verified
-        return status.st_uid == geteuid()
-            && (status.st_mode & S_IFMT) == S_IFDIR
-            && (status.st_mode & 0o077) == 0
-    }
-
-    private nonisolated static func fileStatus(at url: URL) -> stat? {
-        var status = stat()
-        let result = url.path.withCString { lstat($0, &status) }
-        return result == 0 ? status : nil
-    }
-
-    @discardableResult
-    nonisolated static func enforceTokenFilePermissions(at url: URL) -> Bool {
-        guard let initial = fileStatus(at: url),
-              initial.st_uid == geteuid(),
-              (initial.st_mode & S_IFMT) == S_IFREG else {
-            print("[LocalAPI] Refusing an unowned, non-regular, or symlinked auth token file.")
-            return false
-        }
-
-        guard chmod(url.path, S_IRUSR | S_IWUSR) == 0,
-              let verified = fileStatus(at: url),
-              verified.st_uid == geteuid(),
-              (verified.st_mode & S_IFMT) == S_IFREG,
-              (verified.st_mode & 0o077) == 0 else {
-            print("[LocalAPI] Failed to verify private auth token permissions.")
-            return false
-        }
-        return true
-    }
-}
-
-private final class LocalAPIAuthTokenStore: @unchecked Sendable {
-    private let lock = NSLock()
-    private var token: String?
-
-    func set(_ token: String?) {
-        lock.withLock { self.token = token }
-    }
-
-    func value() -> String? {
-        lock.withLock { token }
     }
 }
 

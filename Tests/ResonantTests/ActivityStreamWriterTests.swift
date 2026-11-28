@@ -22,6 +22,59 @@ final class ActivityStreamWriterTests: XCTestCase {
         super.tearDown()
     }
 
+    func testDictationDeliveryMetadataRespectsContextSetting() async throws {
+        try await assertDeliveryContextExport(recovered: false)
+    }
+
+    func testRecoveredDictationDeliveryMetadataRespectsContextSetting() async throws {
+        try await assertDeliveryContextExport(recovered: true)
+    }
+
+    private func assertDeliveryContextExport(recovered: Bool) async throws {
+        let timestamp = Date(timeIntervalSince1970: 1_711_793_600)
+        let result = TranscriptionResult(
+            text: "Saved words", rawTranscript: "Saved words", duration: 1,
+            captureDiagnostics: nil, recordingURL: nil, selectedText: nil, selectedRange: nil,
+            targetApp: "Source App", targetBundleId: "com.example.source",
+            windowTitle: "Private window", browserURL: "https://example.com/private",
+            codeFileName: nil, slackRecipient: nil, focusedFieldContent: nil, visibleTextSnippets: nil
+        )
+        for includeContextMetadata in [false, true] {
+            // Existing rows can carry metadata from before context was disabled.
+            // Both export paths must honor the current boundary independently.
+            let entry = DictationEntry.make(
+                id: UUID(), text: result.text, context: result.capturedContext,
+                wordCount: 2, duration: 1, mode: .dictation, date: timestamp
+            )
+            entry.deliveryVerification = "unverified"
+            entry.deliveryTargetBundleId = "com.example.destination"
+            let committed: Bool
+            if recovered {
+                committed = await writer.writeRecoveredDictationEvent(
+                    entry: entry, includeContextMetadata: includeContextMetadata
+                )
+            } else {
+                committed = await writer.writeDictationEvent(
+                    result: result, resolvedText: result.text, entry: entry,
+                    autoPasted: false, autoSent: false, copiedToClipboard: true,
+                    saveAudioEnabled: false, includeContextMetadata: includeContextMetadata
+                )
+            }
+            XCTAssertTrue(committed)
+            let lines = try Data(contentsOf: eventsFileURL(for: timestamp)).split(separator: 0x0A)
+            let line = try XCTUnwrap(lines.last)
+            let event = try JSONDecoder().decode(ActivityStreamEvent.self, from: Data(line))
+            XCTAssertEqual(event.id, entry.id.uuidString)
+            XCTAssertEqual(event.text, result.text)
+            XCTAssertEqual(event.delivery?.verification, "unverified")
+            XCTAssertEqual(event.bundleId, includeContextMetadata ? "com.example.source" : nil)
+            XCTAssertEqual(event.windowTitle, includeContextMetadata ? "Private window" : nil)
+            XCTAssertEqual(event.browserURL, includeContextMetadata ? "https://example.com/private" : nil)
+            XCTAssertEqual(event.delivery?.targetBundleId, includeContextMetadata ? "com.example.destination" : nil)
+        }
+        await writer.quiesceForWorkspaceClear()
+    }
+
     func testWriteAmbientSnapshotCreatesDailyJSONL() async throws {
         let timestamp = Date(timeIntervalSince1970: 1_711_793_600) // 2024-03-30T00:00:00Z
         let snapshot = AmbientContextSnapshot(
@@ -109,7 +162,13 @@ final class ActivityStreamWriterTests: XCTestCase {
             )
         ]
 
-        await writer.bootstrapAmbientFiles(from: snapshots)
+        let store = DataStore(storeURLOverride: rootURL.appendingPathComponent("test.store"))
+        await store.setup()
+        for snapshot in snapshots {
+            let saved = await store.save(snapshot)
+            XCTAssertTrue(saved)
+        }
+        await writer.bootstrapAmbientFiles(using: store)
 
         let historyData = try Data(contentsOf: ambientFileURL(for: earlier))
         let historyLines = historyData.split(separator: 0x0A)

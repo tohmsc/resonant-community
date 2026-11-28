@@ -101,6 +101,8 @@ enum NotchSizes {
     static let idleOpenWidth: CGFloat = 480
     static let idleOpenHeight: CGFloat = 140
     static let minimalTextRowHeight: CGFloat = 44
+    /// The "Holding FN · MacBook Pro Microphone" line under live dictation text.
+    static let recordingMetaLineHeight: CGFloat = 16
     static let closedTopCornerRadius: CGFloat = 6
     static let closedBottomCornerRadius: CGFloat = 14
     static let openTopCornerRadius: CGFloat = 19
@@ -161,6 +163,12 @@ enum NotchMotion {
             : .spring(response: 0.45, dampingFraction: 1.0, blendDuration: 0)
     }
 
+    /// Poof dismissal: the dissolving ghost covers the notch, so the real
+    /// shape just gets out of the way quickly instead of visibly shrinking.
+    static var poofCollapseAnimation: Animation {
+        reduceMotion ? closeAnimation : .easeOut(duration: 0.12)
+    }
+
     /// Default animation used for content transitions (uses the open spring).
     static var animation: Animation {
         openAnimation
@@ -208,8 +216,56 @@ extension AnyTransition {
     }
 }
 
+/// The closed-notch size on the screen `NSScreen.main` points at, measured
+/// once per screen change instead of on every read.
+///
+/// `NSScreen.main` and the notch insets are window-server round trips. The
+/// notch view reads this size several times per body evaluation and the
+/// coordinator twice per `preferredSize`, both of which run about 20 times a
+/// second while audio levels arrive. A busy window server then blocked the
+/// main thread inside the notch body (APPLE-IOS-12J).
 @MainActor
-func currentClosedNotchSize(screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) -> CGSize {
+final class MainScreenClosedNotchSize {
+    static var shared = MainScreenClosedNotchSize()
+
+    private let cache: NotchScreenCache<Bool, CGSize>
+    private var isObserving = false
+
+    /// The defaults measure `NSScreen.main` and watch everything that can
+    /// move it or change its geometry.
+    init(
+        invalidatingOn triggers: [NotchScreenCache<Bool, CGSize>.Trigger]? = nil,
+        measure: (@MainActor () -> CGSize)? = nil
+    ) {
+        let measure = measure ?? {
+            currentClosedNotchSize(screen: NSScreen.main ?? NSScreen.screens.first)
+        }
+        cache = NotchScreenCache(
+            invalidatingOn: triggers ?? NotchWindowManager.targetScreenInvalidationTriggers
+        ) { _ in measure() }
+    }
+
+    var value: CGSize {
+        if !isObserving {
+            // Observers start with the first read, so a value is never kept
+            // without something watching for the change that outdates it.
+            cache.startObserving()
+            isObserving = true
+        }
+        return cache.value(for: true)
+    }
+}
+
+/// The closed-notch size on the main screen. Cached; see
+/// `MainScreenClosedNotchSize`.
+@MainActor
+func currentClosedNotchSize() -> CGSize {
+    MainScreenClosedNotchSize.shared.value
+}
+
+/// Measures the closed notch on `screen`. Every call asks the window server.
+@MainActor
+func currentClosedNotchSize(screen: NSScreen?) -> CGSize {
     guard let screen else {
         return CGSize(width: NotchSizes.fallbackClosedWidth, height: NotchSizes.fallbackClosedHeight)
     }

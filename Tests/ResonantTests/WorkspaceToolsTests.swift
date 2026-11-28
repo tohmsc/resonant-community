@@ -45,6 +45,7 @@ final class WorkspaceToolsTests: XCTestCase {
                 "search",
                 "recent_activity",
                 "get_meeting",
+                "save_meeting_refinement",
                 "get_journal",
                 "list_meetings",
                 "list_dictations",
@@ -93,6 +94,23 @@ final class WorkspaceToolsTests: XCTestCase {
         XCTAssertEqual(entry["local_capability"], JSONValue.string("degraded"))
         XCTAssertEqual(entry["requires_api"], JSONValue.bool(true))
         XCTAssertEqual(entry["fallback"], JSONValue.string("clipboard ticket draft"))
+    }
+
+    @MainActor
+    func testSaveMeetingRefinementRejectsInvalidOrMissingArguments() async {
+        let missingID = await WorkspaceTools.handle(
+            tool: "save_meeting_refinement",
+            arguments: ["refined_transcript": .string("**You** (00:00:01)\nHello")],
+            dataStore: DataStore()
+        )
+        XCTAssertTrue(missingID.isError)
+
+        let missingTranscript = await WorkspaceTools.handle(
+            tool: "save_meeting_refinement",
+            arguments: ["id": .string(UUID().uuidString)],
+            dataStore: DataStore()
+        )
+        XCTAssertTrue(missingTranscript.isError)
     }
 
     private func date(_ string: String) -> Date {

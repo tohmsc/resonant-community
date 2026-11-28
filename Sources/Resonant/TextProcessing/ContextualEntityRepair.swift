@@ -45,13 +45,19 @@ enum ContextualEntityRepair {
     static func repair(
         _ text: String,
         using packet: ContextPacket?,
-        suppressedDomainHosts: Set<String> = []
+        suppressedDomainHosts: Set<String> = [],
+        dictionaryWrittenForms: [String] = []
     ) -> ContextualEntityRepairResult {
         guard let packet, !text.isEmpty, packet.intent.allowsBiasTerms else {
             return ContextualEntityRepairResult(text: text, personalization: .none)
         }
 
         var result = repairActiveRecipientDirectAddress(text, using: packet)
+        // The pipeline supplies the full active dictionary, even when the
+        // bounded context packet omits an entry. These values only veto
+        // spelling swaps; they never seed screen-name replacements.
+        var protectedValues = dictionaryWrittenForms
+            + packet.entities.filter { $0.source == .dictionary }.map(\.value)
         var replacementCount = 0
         var learnedMatchedCount = 0
         var learnedAppliedCount = 0
@@ -95,6 +101,7 @@ enum ContextualEntityRepair {
                     let changed = updated != result
                     result = updated
                     replacementCount += count
+                    protectedValues.append(entity.value)
                     if isLearnedExperimentValue, changed {
                         learnedAppliedCount += 1
                     }
@@ -102,6 +109,15 @@ enum ContextualEntityRepair {
                 }
             }
         }
+
+        // Explicit spoken forms win first; the remaining budget aligns
+        // sound-alike name spellings ("Nick" → "Nik") with the screen.
+        result = ScreenNameSpellingRepair.repair(
+            result,
+            using: packet,
+            maxReplacements: maxReplacements - replacementCount,
+            protectedValues: protectedValues
+        ).text
 
         return ContextualEntityRepairResult(
             text: result,

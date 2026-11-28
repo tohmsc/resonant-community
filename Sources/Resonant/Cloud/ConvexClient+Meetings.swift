@@ -70,13 +70,23 @@ extension ConvexClient {
 
     /// Typed meeting summarization. Falls back to the legacy memo endpoint
     /// when the dedicated summary function is missing on the backend.
+    /// - Parameter expectedSessionID: the session the meeting belongs to;
+    ///   if another (or none) is signed in now, nothing is sent.
     func summarizeMeetingDetailed(
         transcript: String,
         appName: String?,
         durationSeconds: Double,
-        style: MeetingSummaryStyle = .standard
+        style: MeetingSummaryStyle = .standard,
+        expectedSessionID: UUID? = nil
     ) async -> Result<String, CloudProcessingFailure> {
-        guard canPerformCloudRequest() else {
+        // Both attempts (and the fallback) belong to this session.
+        guard let sessionID = authManager.activeSessionID else {
+            return .failure(.signInRequired)
+        }
+        if let expectedSessionID, sessionID != expectedSessionID {
+            return .failure(.signInRequired)
+        }
+        guard canPerformCloudRequest(allowFreeUsage: false) else {
             return .failure(resolvedCloudBearerToken == nil ? .signInRequired : .cloudUnavailable)
         }
         guard let userID = resolvedUserID else {
@@ -100,6 +110,7 @@ extension ConvexClient {
         let legacyLabel = "cloudProcessing:processMemo(meeting-summary)"
         let startedAt = Date()
 
+        @MainActor
         func deliver(_ response: CloudTextResponse, path: String, fallbackReason: String? = nil) -> Result<String, CloudProcessingFailure> {
             AnalyticsManager.shared.capture("cloud_processing_used", properties: cloudProcessingUsedProperties(
                 path: path,
@@ -114,6 +125,7 @@ extension ConvexClient {
             return .success(text)
         }
 
+        @MainActor
         func failed(_ error: Error, path: String, fallbackReason: String?) -> Result<String, CloudProcessingFailure> {
             AnalyticsManager.shared.capture("cloud_processing_failed", properties: cloudProcessingFailedProperties(
                 path: path,
@@ -137,8 +149,11 @@ extension ConvexClient {
                     "style": style.rawValue
                 ],
                 timeoutMs: CloudTimeouts.meetingSummaryMs
-            ))
+            ), expectedSessionID: sessionID)
             return deliver(response, path: dedicatedPath)
+        } catch is CancellationError {
+            // The account changed mid-request: nothing to report for it.
+            return .failure(.signInRequired)
         } catch {
             guard CloudErrorClassifier.isFunctionNotFound(String(describing: error), path: dedicatedPath) else {
                 return failed(error, path: dedicatedPath, fallbackReason: nil)
@@ -152,8 +167,10 @@ extension ConvexClient {
                         "transcript": legacyPrompt
                     ],
                     timeoutMs: CloudTimeouts.meetingSummaryLegacyMs
-                ))
+                ), expectedSessionID: sessionID)
                 return deliver(response, path: legacyLabel, fallbackReason: "meeting_summary_endpoint_unavailable")
+            } catch is CancellationError {
+                return .failure(.signInRequired)
             } catch {
                 return failed(error, path: legacyLabel, fallbackReason: "meeting_summary_endpoint_unavailable")
             }
@@ -164,13 +181,15 @@ extension ConvexClient {
         transcript: String,
         appName: String?,
         durationSeconds: Double,
-        style: MeetingSummaryStyle = .standard
+        style: MeetingSummaryStyle = .standard,
+        expectedSessionID: UUID? = nil
     ) async -> String? {
         try? await summarizeMeetingDetailed(
             transcript: transcript,
             appName: appName,
             durationSeconds: durationSeconds,
-            style: style
+            style: style,
+            expectedSessionID: expectedSessionID
         ).get()
     }
 
@@ -178,8 +197,15 @@ extension ConvexClient {
         payload: MeetingRecapPayload,
         expiresInDays: Int = MeetingRecapSharePolicy.defaultExpirationDays
     ) async throws -> MeetingRecapShareResult {
+        // The recap and its share link are created for one account.
+        guard let sessionID = authManager.activeSessionID else {
+            throw ConvexError.sessionExpired("Sign in again.")
+        }
         if resolvedCloudBearerToken == nil {
-            _ = await authManager.refreshSessionIfPossible()
+            let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
+            if outcome == .superseded || authManager.activeSessionID != sessionID {
+                throw CancellationError()
+            }
         }
 
         let expirationDays = MeetingRecapSharePolicy.normalizedExpirationDays(expiresInDays)
@@ -187,7 +213,8 @@ extension ConvexClient {
             type: .mutation,
             path: "growth:createMeetingRecap",
             args: Self.meetingRecapArgs(from: payload),
-            authorizationMode: .requiredConvexBearer
+            authorizationMode: .requiredConvexBearer,
+            expectedSessionID: sessionID
         )
 
         let share: RecapShareResponse = try await request(
@@ -199,28 +226,39 @@ extension ConvexClient {
                 "expiresInDays": expirationDays,
                 "includeTranscriptExcerpt": payload.transcriptExcerpt?.trimmedNilIfEmpty != nil
             ],
-            authorizationMode: .requiredConvexBearer
+            authorizationMode: .requiredConvexBearer,
+            expectedSessionID: sessionID
         )
 
         return MeetingRecapShareResult(
             recapId: recapId,
             shareId: share.shareId,
             url: URL(string: share.url)
-                ?? Self.meetingRecapShareURL(
-                    forToken: share.token,
-                    baseURL: hostedServicesConfiguration?.authBaseURL
-                        ?? AppEnvironment.unavailableAuthBaseURL
-                )
-            ?? AppEnvironment.unavailableAuthBaseURL
+                ?? Self.meetingRecapShareURL(forToken: share.token)
+            ?? AppEnvironment.productionAuthBaseURL
         )
     }
 
+    /// - Parameter expectedSessionID: the session that recorded the meeting;
+    ///   `nil` means the one signed in now. If it has ended, nothing is sent.
     func sendMeetingCompletionEmail(
-        payload: MeetingCompletionEmailPayload
+        payload: MeetingCompletionEmailPayload,
+        expectedSessionID: UUID? = nil
     ) async throws -> MeetingCompletionEmailResult {
-        if resolvedCloudBearerToken == nil {
-            _ = await authManager.refreshSessionIfPossible()
+        // Sent to the account that recorded the meeting, never a newer one.
+        guard let sessionID = expectedSessionID ?? authManager.activeSessionID else {
+            throw ConvexError.sessionExpired("Sign in again.")
         }
+        guard authManager.activeSessionID == sessionID else {
+            throw CancellationError()
+        }
+        if resolvedCloudBearerToken == nil {
+            let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
+            if outcome == .superseded || authManager.activeSessionID != sessionID {
+                throw CancellationError()
+            }
+        }
+        guard authManager.activeSessionID == sessionID else { throw CancellationError() }
         guard authManager.userEmail?.trimmedNilIfEmpty != nil else {
             throw ConvexError.serverError("Signed-in account has no email address.")
         }
@@ -230,14 +268,15 @@ extension ConvexClient {
             path: "growth:sendMeetingCompletionEmail",
             args: Self.meetingCompletionEmailArgs(from: payload),
             authorizationMode: .requiredConvexBearer,
-            timeoutMs: CloudTimeouts.meetingCompletionEmailMs
+            timeoutMs: CloudTimeouts.meetingCompletionEmailMs,
+            expectedSessionID: sessionID
         )
         return MeetingCompletionEmailResult(deliveredTo: response.deliveredTo)
     }
 
     nonisolated static func meetingRecapShareURL(
         forToken token: String,
-        baseURL: URL = AppEnvironment.unavailableAuthBaseURL
+        baseURL: URL = AppEnvironment.productionAuthBaseURL
     ) -> URL? {
         var components = URLComponents(
             url: baseURL.appending(path: "recap").appending(path: token),
@@ -249,6 +288,37 @@ extension ConvexClient {
             URLQueryItem(name: "utm_campaign", value: "meeting_recap")
         ]
         return components?.url
+    }
+
+    /// Formats a meeting transcript with strict grounding notes (preventing the
+    /// summarizer from guessing names behind generic Speaker 1 / Speaker 2 slots
+    /// or hallucinating unmentioned attendees/companies) and optional live notes.
+    nonisolated static func groundedMeetingSummaryInput(
+        transcript: String,
+        liveNotes: String? = nil,
+        hasUnattributedSpeakers: Bool = false
+    ) -> String {
+        let cleanedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTranscript.isEmpty else { return "" }
+
+        var sections: [String] = []
+        var groundingLines: [String] = [
+            "Grounding rules: Only include facts, topics, people, and companies clearly supported by the transcript or user notes below. Never invent attendees or organizations."
+        ]
+        if hasUnattributedSpeakers {
+            groundingLines.append(
+                "Speaker attribution note: Remote speakers are labeled with generic diarization IDs (such as Speaker 1, Speaker 2). Keep those speaker labels or use Unassigned — do not guess which attendee spoke."
+            )
+        }
+        sections.append(groundingLines.joined(separator: "\n"))
+
+        if let cleanedNotes = liveNotes?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cleanedNotes.isEmpty {
+            sections.append("User's live notes (written during the meeting):\n\(cleanedNotes)")
+        }
+
+        sections.append("Transcript:\n\(cleanedTranscript)")
+        return sections.joined(separator: "\n\n")
     }
 
     /// Windows very long transcripts down to evenly-spaced excerpts so the

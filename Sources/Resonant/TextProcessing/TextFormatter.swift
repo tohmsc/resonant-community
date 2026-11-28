@@ -8,13 +8,18 @@ enum TextFormatter {
         case inapplicable
     }
 
+    /// - Parameter language: The dictation language. French keeps the space
+    ///   the model wrote before `? ! : ;` ("Pourquoi ?"); every other
+    ///   language closes it up.
     static func finalize(
         _ text: String,
         bulletPointsEnabled: Bool = false,
         ensureTrailingPunctuation: Bool = false,
-        capitalizeLeadingLetters: Bool = true
+        capitalizeLeadingLetters: Bool = true,
+        language: String? = nil
     ) -> String {
-        let normalized = normalizedSpacing(text)
+        let spacing = PunctuationSpacing(language: language)
+        let normalized = normalizedSpacing(text, spacing: spacing)
         guard !normalized.isEmpty else {
             return normalized
         }
@@ -29,7 +34,7 @@ enum TextFormatter {
             return result
         }
 
-        if bulletPointsEnabled, let list = smartBulletList(from: normalized) {
+        if bulletPointsEnabled, let list = smartBulletList(from: normalized, spacing: spacing) {
             return list
         }
 
@@ -44,16 +49,16 @@ enum TextFormatter {
 
     // MARK: - Smart bullet detection
 
-    private static func smartBulletList(from text: String) -> String? {
+    private static func smartBulletList(from text: String, spacing: PunctuationSpacing) -> String? {
         guard let detection = smartListItems(from: text) else { return nil }
         let lines: [String]
         if let numbers = detection.numbers {
             lines = zip(numbers, detection.items).map { number, item in
-                "\(number). " + capitalizedLeadingLetter(in: normalizedSpacing(item))
+                "\(number). " + capitalizedLeadingLetter(in: normalizedSpacing(item, spacing: spacing))
             }
         } else {
             lines = detection.items.map {
-                "- " + capitalizedLeadingLetter(in: normalizedSpacing($0))
+                "- " + capitalizedLeadingLetter(in: normalizedSpacing($0, spacing: spacing))
             }
         }
         let body = lines.joined(separator: "\n")
@@ -322,15 +327,44 @@ enum TextFormatter {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// How a language spaces punctuation.
+    private enum PunctuationSpacing {
+        /// No space before any punctuation mark.
+        case closed
+        /// French typography: a space before the two-part marks `? ! : ;`,
+        /// none before `,` and `.`.
+        case french
+
+        init(language: String?) {
+            let code = language.map { String($0.lowercased().prefix(2)) }
+            self = code == "fr" ? .french : .closed
+        }
+    }
+
     /// Collapses horizontal whitespace while preserving line structure
     /// (newlines come from spoken commands or cloud formatting).
-    private static func normalizedSpacing(_ text: String) -> String {
+    private static func normalizedSpacing(_ text: String, spacing: PunctuationSpacing = .closed) -> String {
         var result = text
-        result = result.replacingOccurrences(
-            of: #"[ \t]+([,.;:!?])"#,
-            with: "$1",
-            options: .regularExpression
-        )
+        switch spacing {
+        case .closed:
+            result = result.replacingOccurrences(
+                of: #"[ \t]+([,.;:!?])"#,
+                with: "$1",
+                options: .regularExpression
+            )
+        case .french:
+            result = result.replacingOccurrences(
+                of: #"[ \t]+([,.])"#,
+                with: "$1",
+                options: .regularExpression
+            )
+            // The space the model wrote stays, collapsed to one.
+            result = result.replacingOccurrences(
+                of: #"[ \t]+([;:!?])"#,
+                with: " $1",
+                options: .regularExpression
+            )
+        }
         result = result.replacingOccurrences(
             of: #"([(\[{])[ \t]+"#,
             with: "$1",
@@ -386,6 +420,11 @@ enum TextFormatter {
         // Common mid-sentence modifiers
         "not", "also", "just", "very", "really", "then", "than",
     ]
+
+    /// True when a sentence ending in `word` reads as unfinished.
+    static func isContinuationWord(_ word: String) -> Bool {
+        continuationWords.contains(word.lowercased())
+    }
 
     /// Classifies the ordinary declarative-period opportunity shared by local
     /// provenance and final-delivery validation. Questions, exclamations,

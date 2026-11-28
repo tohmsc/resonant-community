@@ -39,6 +39,10 @@ final class DataStore {
     /// Non-nil when setup failed — callers can surface this to the user.
     private(set) var setupError: Error?
 
+    /// Where this launch moved an unopenable store. History looks empty after
+    /// a quarantine, so launch tells the user instead of leaving it a mystery.
+    private(set) var quarantinedStoreBackupURL: URL?
+
     /// Tests inject an isolated URL so persistence behavior can be exercised
     /// without sharing the user's application-support store.
     private let storeURLOverride: URL?
@@ -77,6 +81,20 @@ final class DataStore {
             URL(fileURLWithPath: storeURL.path + "-shm"),
             URL(fileURLWithPath: storeURL.path + "-wal"),
         ]
+    }
+
+    /// SQLite needs headroom for its journal; below this an open fails for
+    /// reasons that have nothing to do with the store's integrity.
+    nonisolated static let minimumFreeBytesForStoreOpen: Int64 = 20 * 1024 * 1024
+
+    nonisolated static func volumeIsOutOfSpace(for storeURL: URL) -> Bool {
+        let directory = storeURL.deletingLastPathComponent()
+        guard let values = try? directory.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+        ), let available = values.volumeAvailableCapacityForImportantUsage else {
+            return false
+        }
+        return available < minimumFreeBytesForStoreOpen
     }
 
     @discardableResult
@@ -193,10 +211,33 @@ final class DataStore {
             print("[DataStore] Failed to create container: \(error)")
             setupError = error
 
+            // Quarantine hides the user's whole history, so it is reserved for
+            // a store that stays unopenable. A full disk or a momentary file
+            // lock fails the same way and must leave the store where it is.
+            let store = storeURL()
+            guard !Self.volumeIsOutOfSpace(for: store) else {
+                print("[DataStore] Volume is out of space — leaving store in place")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+            do {
+                let config = ModelConfiguration(
+                    schema: Self.storeSchema,
+                    url: store,
+                    allowsSave: true
+                )
+                container = try ModelContainer(for: Self.storeSchema, configurations: config)
+                isReady = true
+                setupError = nil
+                retireObsoletePunctuationPreferences()
+                return
+            } catch {
+                container = nil
+            }
+
             // Attempt recovery: quarantine the main SQLite file plus WAL/SHM sidecars
             // before retrying with a fresh container.
-            let store = storeURL()
-            _ = Self.quarantineCorruptStoreFamily(at: store)
+            quarantinedStoreBackupURL = Self.quarantineCorruptStoreFamily(at: store)
 
             do {
                 let config = ModelConfiguration(
@@ -459,13 +500,6 @@ final class DataStore {
         return fetch(descriptor).first
     }
 
-    func ambientSnapshot(id: UUID) -> AmbientContextSnapshot? {
-        let descriptor = FetchDescriptor<AmbientContextSnapshot>(
-            predicate: #Predicate { $0.id == id }
-        )
-        return fetch(descriptor).first
-    }
-
     func journalDay(on date: Date) -> JournalDay? {
         let start = Calendar.current.startOfDay(for: date)
         let end = Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start
@@ -518,17 +552,15 @@ final class DataStore {
 
     // MARK: - Retention cleanup
 
-    @discardableResult
-    func purgeOldEntries(olderThan days: Int) async -> [UUID] {
-        guard let container, days > 0, days < 36500 else { return [] }
+    func purgeOldEntries(olderThan days: Int) async {
+        guard let container, days > 0, days < 36500 else { return }
         let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? Date()
 
         do {
-            return try await Task.detached(priority: .utility) {
+            try await Task.detached(priority: .utility) {
                 let ctx = ModelContext(container)
                 ctx.autosaveEnabled = false
                 var purgedMemoAudioPaths: [String] = []
-                var purgedMeetingIDs: [UUID] = []
 
                 let dictDescriptor = FetchDescriptor<DictationEntry>(
                     predicate: #Predicate { $0.date < cutoff }
@@ -554,13 +586,6 @@ final class DataStore {
                     ctx.delete(entry)
                 }
 
-                let journalDescriptor = FetchDescriptor<JournalDay>(
-                    predicate: #Predicate { $0.date < cutoff }
-                )
-                for journal in (try? ctx.fetch(journalDescriptor)) ?? [] {
-                    ctx.delete(journal)
-                }
-
                 let correctionEventDescriptor = FetchDescriptor<DictationCorrectionEvent>(
                     predicate: #Predicate { $0.timestamp < cutoff }
                 )
@@ -579,9 +604,10 @@ final class DataStore {
                     predicate: #Predicate { $0.startedAt < cutoff }
                 )
                 for entry in (try? ctx.fetch(meetingDescriptor)) ?? [] {
-                    purgedMeetingIDs.append(entry.id)
                     Self.removeMeetingFiles(
                         markdownPath: entry.markdownPath,
+                        originalTranscriptPath: entry.originalTranscriptPath,
+                        refinedTranscriptPath: entry.refinedTranscriptPath,
                         audioPath: entry.audioPath,
                         activeJSONLPath: entry.activeJSONLPath
                     )
@@ -592,7 +618,6 @@ final class DataStore {
                 for audioPath in purgedMemoAudioPaths {
                     Self.removeAppSupportFile(path: audioPath)
                 }
-                return purgedMeetingIDs
             }.value
         } catch {
             reportPersistenceFailure(
@@ -601,7 +626,6 @@ final class DataStore {
                 logMessage: "purgeOldEntries save failed",
                 operation: "purge_old_entries_save"
             )
-            return []
         }
     }
 
@@ -615,14 +639,14 @@ final class DataStore {
         let empty = ((try? ctx.fetch(allEmpty)) ?? [])
             .filter { $0.activeJSONLPath == nil }
         let ids = empty.map(\.id)
-        let root = AppSupportPaths.resonantRoot()
         for meeting in empty {
-            if let path = meeting.markdownPath {
-                try? FileManager.default.removeItem(at: root.appendingPathComponent(path))
-            }
-            if let path = meeting.audioPath {
-                try? FileManager.default.removeItem(at: root.appendingPathComponent(path))
-            }
+            Self.removeMeetingFiles(
+                markdownPath: meeting.markdownPath,
+                originalTranscriptPath: meeting.originalTranscriptPath,
+                refinedTranscriptPath: meeting.refinedTranscriptPath,
+                audioPath: meeting.audioPath,
+                activeJSONLPath: meeting.activeJSONLPath
+            )
             ctx.delete(meeting)
         }
         if !empty.isEmpty {
@@ -715,26 +739,47 @@ final class DataStore {
 
     private func storeURL() -> URL {
         if let storeURLOverride { return storeURLOverride }
-        return AppSupportPaths.resonantRoot().appendingPathComponent("Resonant.store")
+        guard let support = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first
+        else {
+            // Fallback to temp directory — should never happen on macOS
+            return FileManager.default.temporaryDirectory.appendingPathComponent("Resonant.store")
+        }
+        let dir = support.appendingPathComponent("Resonant")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("Resonant.store")
     }
 
     private func removeMeetingFiles(for meeting: MeetingEntry) {
         Self.removeMeetingFiles(
             markdownPath: meeting.markdownPath,
+            originalTranscriptPath: meeting.originalTranscriptPath,
+            refinedTranscriptPath: meeting.refinedTranscriptPath,
             audioPath: meeting.audioPath,
             activeJSONLPath: meeting.activeJSONLPath
         )
     }
 
-    private nonisolated static func removeMeetingFiles(
+    nonisolated static func removeMeetingFiles(
         markdownPath: String?,
+        originalTranscriptPath: String? = nil,
+        refinedTranscriptPath: String? = nil,
         audioPath: String?,
         activeJSONLPath: String?
     ) {
         let root = AppSupportPaths.resonantRoot()
-        for relativePath in [markdownPath, audioPath, activeJSONLPath] {
-            guard let relativePath else { continue }
-            try? FileManager.default.removeItem(at: root.appendingPathComponent(relativePath))
+        let derivedOriginal = markdownPath.map { ArchiveWriter.originalTranscriptRelativePath(for: $0) }
+        let derivedRefined = markdownPath.map { ArchiveWriter.refinedTranscriptRelativePath(for: $0) }
+        let uniquePaths = Set(
+            [markdownPath, originalTranscriptPath, derivedOriginal, refinedTranscriptPath, derivedRefined, audioPath, activeJSONLPath]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+        )
+        for relativePath in uniquePaths {
+            let url = root.appendingPathComponent(relativePath)
+            ArchiveWriter.restoreWritePermissionsIfNeeded(at: url)
+            try? FileManager.default.removeItem(at: url)
         }
     }
 

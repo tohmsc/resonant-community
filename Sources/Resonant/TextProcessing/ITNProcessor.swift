@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 /// Inverse Text Normalization backed by the vendored Rust text formatter.
 struct ITNProcessor {
@@ -15,18 +16,42 @@ struct ITNProcessor {
         var text = input
         var allReplacements: [String: String] = [:]
 
-        // 0. Assemble + protect spoken email addresses ("alex at example
-        //    dot com" -> "alex@example.com") before anything else touches the
+        // 0. Assemble + protect spoken email addresses ("asa at growthfarm
+        //    dot com" -> "asa@growthfarm.com") before anything else touches the
         //    "at"/"dot" tokens. NeMo's electronic grammar otherwise classifies
         //    the whole surrounding clause as one email token and strips every
         //    interior space, fusing "...welcome email to asa at growthfarm dot
-        //    com" into "...welcomeemailtoalex@example.com". Running first —
+        //    com" into "...welcomeemailtoasa@growthfarm.com". Running first —
         //    before spoken-punctuation protection (which would hide a standalone
         //    "dot") and before NeMo — keeps the local part bounded to the spoken
         //    handle and preserves the spacing of the surrounding prose.
         let emailProtection = protectingSpokenEmailAddresses(in: text)
         text = emailProtection.text
         allReplacements.merge(emailProtection.replacements) { _, new in new }
+
+        // 0.1. Assemble spoken web addresses and file names ("boat dot dev"
+        //      -> "boat.dev", "node dot js" -> "node.js") from just the word
+        //      before the first "dot", then shield every other prose "dot".
+        //      NeMo's electronic grammar otherwise folds the words before a
+        //      spoken "dot" into the address ("use this T three plus boat dot
+        //      dev setup" -> "use this tthreeplusboat.dev setup") or drops the
+        //      word ("the red dot in the corner" -> "the red. in the corner").
+        //      Spoken decimals ("two dot five") and "dot dot dot" still reach
+        //      NeMo. Skipped when spoken punctuation is kept as words.
+        if autoPunctuationEnabled {
+            let addresses = protectingSpokenAddresses(in: text)
+            text = addresses.text
+            allReplacements.merge(addresses.replacements) { _, new in new }
+            let decimals = protectingSpokenDecimals(in: text)
+            text = decimals.text
+            allReplacements.merge(decimals.replacements) { _, new in new }
+            let dots = protectingProseDot(in: text)
+            text = dots.text
+            allReplacements.merge(dots.replacements) { _, new in new }
+            let periods = protectingProsePeriod(in: text)
+            text = periods.text
+            allReplacements.merge(periods.replacements) { _, new in new }
+        }
 
         // 0.25. Shield any remaining bare "at" from NeMo. Real emails were just
         //       extracted above, so every surviving "at" is prose — yet NeMo's
@@ -44,11 +69,27 @@ struct ITNProcessor {
             allReplacements.merge(pp.replacements) { _, new in new }
         }
 
+        // 0.6. Unhyphenate compound cardinals ("twenty-five" → "twenty five")
+        //      and fold "per cent" into "percent" so NeMo and the connector
+        //      rule see whole numbers, then hide the "one to one" / "one by
+        //      one" idioms before the connector pass reads them as ranges.
+        text = normalizingHyphenatedCardinals(in: text)
+        let oneIdioms = protectingOneIdioms(in: text)
+        text = oneIdioms.text
+        allReplacements.merge(oneIdioms.replacements) { _, new in new }
+
         // 0.75. Rewrite enumerated number lists ("pages like number seven
         //       eleven seventeen nineteen twenty three") as comma-separated
         //       digits before the time/year protections below can pair
         //       adjacent items into "7:11" or "1719".
         text = normalizingEnumeratedNumberLists(in: text)
+
+        // 0.8. Claim whole spoken cardinals ("seven thousand five hundred",
+        //      "eight hundred and twenty six") before the passes below can
+        //      each grab a slice and split one number into "7,000 500".
+        let cardinals = protectingSpokenCardinals(in: text)
+        text = cardinals.text
+        allReplacements.merge(cardinals.replacements) { _, new in new }
 
         // 1. Protect time patterns from NeMo incorrectly adding adjacent numbers
         //    e.g. "ten fifteen" would become 25 (10+15) without this
@@ -104,7 +145,9 @@ struct ITNProcessor {
         // 7.5. Convert spoken fractions and "N and a half" before NeMo can
         //      mangle the word forms (e.g. "two thirds" → "2/3",
         //      "two and a half hours" → "2.5 hours").
-        text = normalizingSpokenFractions(in: text)
+        let spokenFractions = normalizingSpokenFractions(in: text)
+        text = spokenFractions.text
+        allReplacements.merge(spokenFractions.replacements) { _, new in new }
         text = normalizingAndAHalf(in: text)
         text = normalizingHalfAPercent(in: text)
 
@@ -122,8 +165,36 @@ struct ITNProcessor {
         // 10. Handle spoken digit sequences ("one two three" → "123")
         text = preservingSpokenDigitSequences(in: text)
 
-        // 11. NeMo normalization
+        // 10.5. Shield prose NeMo would damage: "for example" (→ "e.g."),
+        //       "and"/"a" next to a number (deleted), unit words ("hours" →
+        //       "h"), pronoun "one" (→ "1"), and punctuation glued to a
+        //       number's last word (which makes NeMo skip the number).
+        let forExample = protectingForExample(in: text)
+        text = forExample.text
+        allReplacements.merge(forExample.replacements) { _, new in new }
+        let connectives = protectingNumberConnectives(in: text, placeholders: allReplacements)
+        text = connectives.text
+        allReplacements.merge(connectives.replacements) { _, new in new }
+        let units = protectingUnitWords(in: text, placeholders: allReplacements)
+        text = units.text
+        allReplacements.merge(units.replacements) { _, new in new }
+        let proseOne = protectingProseOne(in: text, placeholders: allReplacements)
+        text = proseOne.text
+        allReplacements.merge(proseOne.replacements) { _, new in new }
+        let numberPunctuation = detachingNumberPunctuation(in: text)
+        text = numberPunctuation.text
+
+        // 11. NeMo normalization. Its electronic grammar can fold prose words
+        //     into one token wherever a trigger it recognises survives the
+        //     shields above ("I then go" -> "ithengo" in a sentence with a
+        //     spoken "dot", "check sentry dot io" -> "checksentry.io"). Every
+        //     legitimate join of spoken words (emails, addresses, file names)
+        //     was assembled and shielded before this point, so any token
+        //     that joins two words is put back as NeMo's input had it.
+        let nemoInput = text
         text = NemoTextProcessing.normalizeSentence(text)
+        text = WordBoundaryGuard.restore(before: nemoInput, after: text, policy: .nemo).text
+        text = reattachingNumberPunctuation(in: text, marks: numberPunctuation.replacements)
 
         // 12. Restore all protected text
         text = restoringProtectedPunctuation(in: text, replacements: allReplacements)
@@ -1012,6 +1083,434 @@ struct ITNProcessor {
         return ProtectedPunctuation(text: result, replacements: replacements)
     }
 
+    // MARK: - Spoken address and prose "dot" protection
+
+    /// Replaces each spoken web address or file name with a placeholder that
+    /// holds its written form. Only the single word before the first "dot"
+    /// becomes the main label, so the prose in front of it keeps its spaces.
+    private func protectingSpokenAddresses(in text: String) -> ProtectedPunctuation {
+        let matches = Self.spokenAddressPattern.matches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text)
+        )
+        guard !matches.isEmpty else {
+            return ProtectedPunctuation(text: text, replacements: [:])
+        }
+
+        var result = text
+        var replacements: [String: String] = [:]
+        var index = 0
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: result),
+                  let address = Self.assembleSpokenAddress(String(result[fullRange]))
+            else { continue }
+            let placeholder = "__resonantaddress\(index)__"
+            replacements[placeholder] = address
+            result.replaceSubrange(fullRange, with: placeholder)
+            index += 1
+        }
+        return ProtectedPunctuation(text: result, replacements: replacements)
+    }
+
+    /// Builds "label.label.tld[/path]" from a spoken match, or returns nil when
+    /// the last label is not a known web domain or file extension, or the main
+    /// label is a determiner ("a dot com bubble", "this dot com").
+    private static func assembleSpokenAddress(_ spoken: String) -> String? {
+        let tokens = spoken.split(whereSeparator: \.isWhitespace).map(String.init)
+        var labels: [String] = []
+        var pathSegments: [String] = []
+        var previousConnector = "dot"
+        for token in tokens {
+            let lowered = token.lowercased()
+            if lowered == "dot" || lowered == "slash" {
+                previousConnector = lowered
+                continue
+            }
+            if previousConnector == "slash" {
+                pathSegments.append(token)
+            } else if let last = pathSegments.popLast() {
+                // A dot inside a path segment stays inside it ("index.html").
+                pathSegments.append(last + "." + token)
+            } else {
+                labels.append(token)
+            }
+        }
+
+        guard labels.count >= 2,
+              let mainLabel = labels.first?.lowercased(),
+              !Self.nonAddressMainLabels.contains(mainLabel),
+              mainLabel.contains(where: \.isLetter),
+              let suffix = labels.last?.lowercased()
+        else { return nil }
+
+        if Self.webTopLevelDomains.contains(suffix) {
+            let path = pathSegments.isEmpty ? "" : "/" + pathSegments.joined(separator: "/")
+            return labels.joined(separator: ".").lowercased() + path
+        }
+        if Self.spokenFileExtensions.contains(suffix), labels.count == 2, pathSegments.isEmpty {
+            return labels[0] + "." + suffix
+        }
+        return nil
+    }
+
+    /// Writes "<integer> dot <digits>" decimals ourselves ("12 dot five" ->
+    /// "12.5", "2 dot zero five" -> "2.05"). NeMo splits multi-digit integers
+    /// from the point and drops a leading zero after it, which changes the value.
+    /// The integer part is digits or one number word up to ninety-nine; the
+    /// fraction is a run of single digits ("zero", "oh", "five", "6").
+    private func protectingSpokenDecimals(in text: String) -> ProtectedPunctuation {
+        let matches = Self.spokenDecimalPattern.matches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text)
+        )
+        guard !matches.isEmpty else {
+            return ProtectedPunctuation(text: text, replacements: [:])
+        }
+        var result = text
+        var replacements: [String: String] = [:]
+        var index = 0
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: result),
+                  let integerRange = Range(match.range(at: 1), in: result),
+                  let fractionRange = Range(match.range(at: 2), in: result)
+            else { continue }
+            // Chained dots are a version ("two dot three dot four" -> 2.3.4) and
+            // a multi-word integer ("twenty five dot five") needs NeMo's cardinal
+            // grammar; both are left to NeMo as before.
+            let before = Self.token(before: fullRange.lowerBound, in: result)?.lowercased()
+            let after = Self.word(after: fullRange.upperBound, in: result)?.lowercased()
+            if before == "dot" || after == "dot" || Self.isNumberToken(before) { continue }
+            let integerToken = String(result[integerRange]).lowercased()
+            let integer: String
+            if integerToken.allSatisfy(\.isNumber) {
+                integer = integerToken
+            } else if let value = Self.cardinalWordValues[integerToken] ?? NumberWords.zero[integerToken], value < 100 {
+                integer = String(value)
+            } else {
+                continue
+            }
+            var fraction = ""
+            for token in result[fractionRange].split(whereSeparator: \.isWhitespace) {
+                let lowered = token.lowercased()
+                if lowered.allSatisfy(\.isNumber) {
+                    fraction += lowered
+                } else if let digit = Self.singleDigitIntValues[lowered] ?? NumberWords.zero[lowered] {
+                    fraction += String(digit)
+                } else {
+                    fraction = ""
+                    break
+                }
+            }
+            guard !fraction.isEmpty else { continue }
+            let placeholder = "__resonantdecimal\(index)__"
+            replacements[placeholder] = "\(integer).\(fraction)"
+            result.replaceSubrange(fullRange, with: placeholder)
+            index += 1
+        }
+        return ProtectedPunctuation(text: result, replacements: replacements)
+    }
+
+    /// Shields a "dot" that is prose rather than a decimal point or part of a
+    /// spoken ellipsis. Addresses were already assembled above.
+    private func protectingProseDot(in text: String) -> ProtectedPunctuation {
+        let matches = Self.bareDotPattern.matches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text)
+        )
+        guard !matches.isEmpty else {
+            return ProtectedPunctuation(text: text, replacements: [:])
+        }
+
+        var result = text
+        var replacements: [String: String] = [:]
+        var index = 0
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: result) else { continue }
+            let previous = Self.token(before: range.lowerBound, in: result)?.lowercased()
+            let next = Self.word(after: range.upperBound, in: result)?.lowercased()
+            if previous == "dot" || next == "dot" { continue }
+            if Self.isNumberToken(previous) && Self.isNumberToken(next) { continue }
+            let placeholder = "__resonantdot\(index)__"
+            replacements[placeholder] = String(result[range])
+            result.replaceSubrange(range, with: placeholder)
+            index += 1
+        }
+        return ProtectedPunctuation(text: result, replacements: replacements)
+    }
+
+    /// Shields "period" when it is used as a prose noun ("during that period
+    /// when", "in a compressed time period", "a period of time", "We're done.
+    /// Period") rather than a spoken punctuation command ("fifty cents period").
+    private func protectingProsePeriod(in text: String) -> ProtectedPunctuation {
+        let matches = Self.barePeriodPattern.matches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text)
+        )
+        guard !matches.isEmpty else {
+            return ProtectedPunctuation(text: text, replacements: [:])
+        }
+
+        var result = text
+        var replacements: [String: String] = [:]
+        var index = 0
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: result) else { continue }
+            guard Self.isProsePeriod(at: range, in: result) else { continue }
+            var placeholder = "__resonantperiod\(index)__"
+            while result.contains(placeholder) {
+                index += 1
+                placeholder = "__resonantperiod\(index)__"
+            }
+            replacements[placeholder] = String(result[range])
+            result.replaceSubrange(range, with: placeholder)
+            index += 1
+        }
+        return ProtectedPunctuation(text: result, replacements: replacements)
+    }
+
+    private static func isProsePeriod(at range: Range<String.Index>, in text: String) -> Bool {
+        // Attached punctuation or hyphenation ("period.", "period's",
+        // "multi-period", "(period)") is never a bare punctuation command.
+        if range.lowerBound > text.startIndex {
+            let charBefore = text[text.index(before: range.lowerBound)]
+            if !charBefore.isWhitespace { return true }
+        }
+        if range.upperBound < text.endIndex {
+            let charAfter = text[range.upperBound]
+            if !charAfter.isWhitespace { return true }
+        }
+
+        // Immediately after sentence-ending punctuation ("We are done. Period")
+        // is emphatic prose, not a second period.
+        let precedingNonSpace = text[..<range.lowerBound].reversed().first { !$0.isWhitespace }
+        if let precedingNonSpace, ".!?".contains(precedingNonSpace) {
+            return true
+        }
+
+        // Same-clause preceding token (separated only by horizontal spaces).
+        if let prev = adjacentTokenBefore(range.lowerBound, in: text) {
+            let prevLower = prev.text.lowercased()
+            // "during that period period" -> the second "period" is the command.
+            if prevLower == "period" {
+                return false
+            }
+            if prosePeriodDeterminers.contains(prevLower) {
+                return true
+            }
+            if prosePeriodOrdinals.contains(prevLower),
+               let prevPrev = adjacentTokenBefore(prev.start, in: text)?.text.lowercased(),
+               prosePeriodOrdinalPrepositions.contains(prevPrev) {
+                return true
+            }
+            if prevLower == "one", isQuantifyingOne(at: prev.start, in: text) {
+                return true
+            }
+            if isHyphenatedPeriodModifier(prevLower) {
+                return true
+            }
+            // Determiner-anchored noun phrase ("in a compressed time period",
+            // "a very long period", "a long, difficult period", "for a 4 month
+            // period", "the Victorian period", "the exam period"), while keeping
+            // bare clauses ("I need more time period", "we are waiting period",
+            // "I will be there in one minute period", "this is hard period",
+            // "Open the door period") as spoken punctuation commands.
+            if hasDeterminerAnchoredPeriodModifier(prev: prev, in: text) {
+                return true
+            }
+            // "during the <Era> period" fallback for capitalized/unlisted era nouns.
+            if let det = adjacentTokenBefore(prev.start, in: text),
+               prosePeriodDeterminers.contains(det.text.lowercased()),
+               let prep = adjacentTokenBefore(det.start, in: text),
+               prosePeriodLeadingPrepositions.contains(prep.text.lowercased()) {
+                return true
+            }
+        }
+
+        // Unambiguous post-nominal continuation ("period of rapid growth",
+        // "period piece", "period drama"), excluding "of course" and verbs like
+        // "leave" that can start a new sentence after a command.
+        if let next = adjacentTokenAfter(range.upperBound, in: text),
+           next.text.first?.isLowercase == true {
+            if next.text == "of" {
+                let afterOf = adjacentTokenAfter(next.end, in: text)?.text.lowercased()
+                if afterOf != "course" {
+                    return true
+                }
+            } else if prosePeriodUnambiguousFollowers.contains(next.text) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func hasDeterminerAnchoredPeriodModifier(
+        prev: (text: String, start: String.Index),
+        in text: String
+    ) -> Bool {
+        let prevLower = prev.text.lowercased()
+        var walkStart = prev.start
+        if prosePeriodSingularDurationUnits.contains(prevLower) {
+            guard let numToken = adjacentTokenBefore(prev.start, in: text),
+                  isNumberToken(numToken.text.lowercased()) else {
+                return false
+            }
+            walkStart = numToken.start
+        } else if !prosePeriodDeterminerModifiers.contains(prevLower)
+                    && lexicalClass(at: prev.start, in: text) != .adjective {
+            return false
+        }
+
+        // Walk back up to 4 modifier/conjunction/adverb tokens (allowing commas
+        // between stacked adjectives like "a long, difficult period") looking
+        // for a determiner anchoring the noun phrase.
+        var cursor = walkStart
+        for step in 0..<4 {
+            guard let token = adjacentTokenBefore(cursor, in: text, allowComma: true) else {
+                return false
+            }
+            let lower = token.text.lowercased()
+            if prosePeriodDeterminers.contains(lower) {
+                // Possessive + nominalized superlative ("do my best", "on my own")
+                // completes a clause rather than opening "<det> <adj> period".
+                if step == 0,
+                   prosePeriodPossessives.contains(lower),
+                   prosePeriodPossessivePhraseHeads.contains(prevLower) {
+                    return false
+                }
+                return true
+            }
+            if lower == "one", isQuantifyingOne(at: token.start, in: text) {
+                return true
+            }
+            let tag = lexicalClass(at: token.start, in: text)
+            let isBridgingModifier = prosePeriodDeterminerModifiers.contains(lower)
+                || prosePeriodBridgeConjunctions.contains(lower)
+                || isHyphenatedPeriodModifier(lower)
+                || isNumberToken(lower)
+                || tag == .adjective
+                || tag == .adverb
+            guard isBridgingModifier else {
+                return false
+            }
+            cursor = token.start
+        }
+        return false
+    }
+
+    /// True when "one" quantifies a following noun ("for one period") rather than
+    /// closing a number ("twenty one"), a label ("version one", "phase one"), or
+    /// a pronoun ("that one").
+    private static func isQuantifyingOne(at start: String.Index, in text: String) -> Bool {
+        guard let before = adjacentTokenBefore(start, in: text)?.text.lowercased() else {
+            return true
+        }
+        if isNumberToken(before) { return false }
+        if strongLabels.contains(before) || weakLabels.contains(before) { return false }
+        if prosePeriodDeterminers.contains(before) { return false }
+        return true
+    }
+
+    private static func isHyphenatedPeriodModifier(_ lower: String) -> Bool {
+        guard lower.contains("-"),
+              let suffix = lower.split(separator: "-").last.map(String.init) else {
+            return false
+        }
+        return prosePeriodHyphenSuffixes.contains(suffix)
+    }
+
+    private static func lexicalClass(at start: String.Index, in text: String) -> NLTag? {
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = text
+        return tagger.tag(at: start, unit: .word, scheme: .lexicalClass).0
+    }
+
+    private static func adjacentTokenBefore(
+        _ index: String.Index,
+        in text: String,
+        allowComma: Bool = false
+    ) -> (text: String, start: String.Index)? {
+        var cursor = index
+        var sawSpace = false
+        var sawComma = false
+        while cursor > text.startIndex {
+            let prev = text.index(before: cursor)
+            let ch = text[prev]
+            if ch.isWhitespace && !ch.isNewline {
+                sawSpace = true
+                cursor = prev
+            } else if allowComma, !sawComma, ch == "," {
+                sawComma = true
+                cursor = prev
+            } else {
+                break
+            }
+        }
+        guard sawSpace, cursor > text.startIndex else { return nil }
+        let tokenEnd = cursor
+        while cursor > text.startIndex {
+            let prev = text.index(before: cursor)
+            let ch = text[prev]
+            if ch.isLetter || ch.isNumber || ch == "-" || ch == "'" || ch == "’" {
+                cursor = prev
+            } else {
+                break
+            }
+        }
+        guard cursor < tokenEnd else { return nil }
+        return (String(text[cursor..<tokenEnd]), cursor)
+    }
+
+    private static func adjacentTokenAfter(
+        _ index: String.Index,
+        in text: String
+    ) -> (text: String, end: String.Index)? {
+        var cursor = index
+        var sawSpace = false
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if ch.isWhitespace && !ch.isNewline {
+                sawSpace = true
+                cursor = text.index(after: cursor)
+            } else {
+                break
+            }
+        }
+        guard sawSpace, cursor < text.endIndex else { return nil }
+        let tokenStart = cursor
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if ch.isLetter || ch.isNumber {
+                cursor = text.index(after: cursor)
+            } else {
+                break
+            }
+        }
+        guard tokenStart < cursor else { return nil }
+        return (String(text[tokenStart..<cursor]), cursor)
+    }
+
+    /// The letters-and-digits token right before `index`, so "2 dot five"
+    /// sees "2" (unlike `word(before:)`, which skips digits).
+    private static func token(before index: String.Index, in text: String) -> String? {
+        let preceding = text[..<index].reversed()
+            .drop(while: { $0.isWhitespace })
+            .prefix(while: { $0.isLetter || $0.isNumber })
+        return preceding.isEmpty ? nil : String(preceding.reversed())
+    }
+
+    private static func word(after index: String.Index, in text: String) -> String? {
+        let rest = text[index...].drop(while: { $0.isWhitespace })
+        let token = rest.prefix(while: { $0.isLetter || $0.isNumber })
+        return token.isEmpty ? nil : String(token)
+    }
+
+    private static func isNumberToken(_ token: String?) -> Bool {
+        guard let token, !token.isEmpty else { return false }
+        if token.allSatisfy(\.isNumber) { return true }
+        return cardinalWordValues[token] != nil || NumberWords.zero[token] != nil
+    }
+
     // MARK: - Spoken punctuation protection
 
     private func protectingSpokenPunctuation(in text: String) -> ProtectedPunctuation {
@@ -1076,6 +1575,133 @@ struct ITNProcessor {
         "fi", "dk", "ie", "ch", "at", "be", "pl", "pt", "cz", "eu", "jp",
         "cn", "in", "br", "mx", "ru", "za", "nz", "kr", "tv", "fm", "gg",
         "ly", "sh", "so", "to", "cc", "ws", "id", "ai",
+    ]
+
+    /// One word, then one or more spoken "dot <label>" segments, then an
+    /// optional spoken path ("slash <segment>"), where a path segment may end in
+    /// a file extension ("slash index dot html"); any other "dot" after a path
+    /// is prose ("slash status dot in the corner"). "dot" is never a label, so a
+    /// spoken ellipsis ("dot dot dot") always ends a match.
+    /// `assembleSpokenAddress` decides whether the last label makes it a real
+    /// address.
+    private static let spokenAddressPattern = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9._%+\-@])(?!dot(?![A-Za-z0-9\-]))[A-Za-z0-9][A-Za-z0-9\-]*(?:\s+dot\s+(?!dot(?![A-Za-z0-9\-]))[A-Za-z0-9\-]+)+(?:\s+slash\s+(?!dot(?![A-Za-z0-9\-]))[A-Za-z0-9\-]+(?:\s+dot\s+(?:js|ts|jsx|tsx|json|html?|css|md|py|swift|txt|pdf|png|jpe?g|csv|ya?ml|sh|php|xml|zip)(?![A-Za-z0-9\-]))?)*\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let spokenDecimalPattern: NSRegularExpression = {
+        let digit = "zero|oh|one|two|three|four|five|six|seven|eight|nine|[0-9]"
+        let integer = "[0-9]+|[A-Za-z]+"
+        return try! NSRegularExpression(
+            pattern: "(?<![A-Za-z0-9.])(\(integer))\\s+dot\\s+((?:\(digit))(?:\\s+(?:\(digit)))*)(?![A-Za-z0-9])",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let bareDotPattern = try! NSRegularExpression(
+        pattern: #"\bdot\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let barePeriodPattern = try! NSRegularExpression(
+        pattern: #"\bperiod\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let prosePeriodDeterminers: Set<String> = [
+        "a", "an", "the", "this", "that", "each", "every", "any", "some", "no",
+        "another", "my", "your", "his", "her", "its", "our", "their", "what",
+        "which", "whose", "per",
+    ]
+
+    private static let prosePeriodPossessives: Set<String> = [
+        "my", "your", "his", "her", "its", "our", "their",
+    ]
+
+    private static let prosePeriodPossessivePhraseHeads: Set<String> = [
+        "best", "worst", "own", "all", "most", "least",
+    ]
+
+    private static let prosePeriodOrdinals: Set<String> = [
+        "first", "second", "third", "fourth", "fifth",
+        "sixth", "seventh", "eighth", "ninth", "tenth",
+    ]
+
+    /// Adjectives, era names, and compound modifiers that form a period noun
+    /// phrase when anchored by an earlier determiner ("a shorter period",
+    /// "in a compressed time period", "the exam period", "the renaissance period").
+    private static let prosePeriodDeterminerModifiers: Set<String> = prosePeriodOrdinals.union([
+        "time", "trial", "grace", "waiting", "notice", "billing", "probation",
+        "probationary", "lockup", "vesting", "retention", "lookback",
+        "blackout", "incubation", "gestation", "warranty", "refractory",
+        "onboarding", "warmup", "cooling", "exam", "school", "holiday",
+        "winter", "summer", "spring", "fall", "autumn", "election", "campaign",
+        "recession", "pandemic", "lockdown", "quarantine", "renaissance",
+        "baroque", "victorian", "colonial", "jurassic", "cretaceous", "glacial",
+        "short", "shorter", "shortest", "long", "longer", "longest", "brief",
+        "briefer", "extended", "prolonged", "compressed", "limited", "certain",
+        "given", "specific", "fixed", "initial", "final", "current", "previous",
+        "past", "recent", "last", "next", "following", "preceding", "early",
+        "earlier", "earliest", "late", "later", "latest", "modern", "ancient",
+        "medieval", "classical", "historic", "historical", "quiet", "quieter",
+        "busy", "busier", "busiest", "slow", "slower", "hard", "harder",
+        "hardest", "tough", "tougher", "rough", "rougher", "difficult",
+        "challenging", "dark", "golden", "dry", "wet", "cold", "warm", "free",
+        "entire", "whole", "full", "same", "new", "old", "weird", "strange",
+        "crazy", "different", "similar", "good", "better", "best", "bad",
+        "worse", "worst", "pay", "tax", "fiscal", "lunch", "class", "rest",
+        "sleep", "work", "growth", "peak", "study", "training", "testing",
+        "reporting", "accounting", "recovery", "holding", "evaluation",
+        "transition", "return", "refund", "cancellation", "subscription",
+        "contract", "lease", "rental", "loan", "repayment",
+    ])
+
+    private static let prosePeriodBridgeConjunctions: Set<String> = [
+        "and", "but", "or",
+    ]
+
+    private static let prosePeriodSingularDurationUnits: Set<String> = [
+        "day", "week", "month", "year", "hour", "minute",
+    ]
+
+    private static let prosePeriodHyphenSuffixes: Set<String> = [
+        "day", "week", "month", "year", "hour", "minute", "term", "peak",
+        "up", "off",
+    ]
+
+    private static let prosePeriodLeadingPrepositions: Set<String> = [
+        "during", "throughout", "within",
+    ]
+
+    private static let prosePeriodOrdinalPrepositions: Set<String> = [
+        "in", "during", "after", "before", "until", "for", "from", "to", "through",
+    ]
+
+    private static let prosePeriodUnambiguousFollowers: Set<String> = [
+        "piece", "pieces", "drama", "dramas", "cramps", "pain",
+        "symptoms", "tracker", "tracking", "products",
+    ]
+
+    /// Top-level domains that are not also everyday English words, so a
+    /// spoken "dot" followed by one is an address ("dot com", "dot dev"),
+    /// never prose like "the dot in the corner" or "each dot to the next".
+    private static let webTopLevelDomains: Set<String> = [
+        "com", "org", "net", "edu", "gov", "io", "ai", "app", "dev", "co",
+        "xyz", "ly", "fm", "gg", "tv", "uk", "de", "fr", "nl", "ch", "eu",
+        "ca", "au", "es", "se", "dk", "fi", "ie", "pl", "pt", "cz", "jp",
+        "nz", "br", "mx", "biz",
+    ]
+
+    /// File extensions joined to the single word before them ("node dot js").
+    private static let spokenFileExtensions: Set<String> = [
+        "js", "ts", "jsx", "tsx", "json", "html", "css", "md", "py", "swift",
+        "txt", "pdf", "png", "jpg", "csv", "yml", "yaml", "sh", "env",
+    ]
+
+    /// Words that are never the name part of an address.
+    private static let nonAddressMainLabels: Set<String> = [
+        "a", "an", "the", "this", "that", "these", "those", "here", "there",
+        "it", "each", "every", "my", "your", "our", "their", "his", "her", "its",
     ]
 
     /// Domain main-labels that signal "at <word> dot <tld>" is prose, not an
@@ -1354,7 +1980,7 @@ struct ITNProcessor {
         "billion": 1_000_000_000,
     ]
 
-    private static let decimalIntegerFormatter: NumberFormatter = {
+    static let decimalIntegerFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         formatter.maximumFractionDigits = 0
@@ -1365,7 +1991,7 @@ struct ITNProcessor {
         return formatter
     }()
 
-    private struct ProtectedPunctuation {
+    struct ProtectedPunctuation {
         let text: String
         let replacements: [String: String]
     }

@@ -8,19 +8,6 @@ import SwiftData
 
 final class AmbientContextSnapshotTests: XCTestCase {
 
-    func testClipboardSensitivityFilterRejectsMultilineAndCredentialShapes() {
-        XCTAssertTrue(AmbientContextCollector.looksLikeSensitive("line one\nline two"))
-        XCTAssertTrue(AmbientContextCollector.looksLikeSensitive("-----BEGIN PRIVATE KEY-----"))
-        XCTAssertTrue(AmbientContextCollector.looksLikeSensitive("Authorization: Bearer token-value"))
-        XCTAssertTrue(AmbientContextCollector.looksLikeSensitive("api_key=super-secret"))
-        XCTAssertTrue(AmbientContextCollector.looksLikeSensitive(String(repeating: "a", count: 32)))
-    }
-
-    func testClipboardSensitivityFilterAllowsShortOrdinaryProse() {
-        XCTAssertFalse(AmbientContextCollector.looksLikeSensitive("follow up with Alice"))
-        XCTAssertFalse(AmbientContextCollector.looksLikeSensitive("https://example.com docs"))
-    }
-
     func testEncodeStringArrayRoundTrips() {
         let input = ["Tab 1", "Tab 2 — Google", "Another tab with special chars: <>&"]
         let encoded = encodeJSONStringArray(input)

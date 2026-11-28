@@ -4,31 +4,31 @@ import FluidAudio
 import Foundation
 import os
 
-/// Local text-to-speech feedback using Kokoro ANE TTS.
+/// Local text-to-speech feedback using Paradee-8M v1.3 (distilled Kokoro TTS, ~12 MB int8).
 @MainActor
 final class VoiceFeedback {
 
     private static let log = Logger.resonant("VoiceFeedback")
 
-    private var ttsManager: KokoroAneManager?
+    private var ttsManager: ParadeeManager?
     private var audioPlayer: AVAudioPlayer?
     private var onSpeechFinished: (() -> Void)?
     private var currentSynthesisTask: Task<Void, Never>?
     private(set) var isSpeaking = false
 
-    private let voiceName = "af_heart"
+    private let voice: ParadeeVoice = .afHeart
     var volume: Float = 0.8
     var enabled = true
 
-    /// Initialize the Kokoro TTS engine. Call once during app setup.
+    /// Initialize the Paradee-8M v1.3 TTS engine. Call once during app setup.
     func initialize() async {
         do {
-            let manager = KokoroAneManager(defaultVoice: voiceName)
-            try await manager.initialize(preloadVoices: Set([voiceName]))
+            let manager = ParadeeManager(version: .v13, variant: .int8)
+            try await manager.initialize(voices: Set([voice]))
             ttsManager = manager
-            Self.log.info("Kokoro TTS initialized")
+            Self.log.info("Paradee-8M v1.3 TTS initialized")
         } catch {
-            Self.log.error("Kokoro TTS init failed: \(error.localizedDescription, privacy: .public)")
+            Self.log.error("Paradee-8M v1.3 TTS init failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -54,17 +54,18 @@ final class VoiceFeedback {
             guard let self else { return }
             do {
                 guard let manager = self.ttsManager else {
-                    Self.log.warning("Kokoro TTS not initialized, skipping speech")
+                    Self.log.warning("Paradee-8M TTS not initialized, skipping speech")
                     self.finishSpeaking(completedPlayback: false)
                     return
                 }
 
-                let audioData = try await manager.synthesize(text: text, voice: self.voiceName)
+                let samples = try await manager.synthesize(text: text, voice: self.voice)
                 guard !Task.isCancelled else {
                     self.finishSpeaking(completedPlayback: false)
                     return
                 }
 
+                let audioData = Self.encodeWAV(samples: samples, sampleRate: manager.sampleRate)
                 let player = try AVAudioPlayer(data: audioData)
                 player.volume = self.volume
                 self.audioPlayer = player
@@ -86,6 +87,45 @@ final class VoiceFeedback {
                 self.finishSpeaking(completedPlayback: false)
             }
         }
+    }
+
+    /// Encodes mono Float32 PCM samples (`[-1, 1]`) into a 16-bit PCM WAV buffer
+    /// suitable for `AVAudioPlayer(data:)`.
+    nonisolated static func encodeWAV(samples: [Float], sampleRate: Int) -> Data {
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate = UInt32(sampleRate) * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+        let dataSize = UInt32(samples.count * MemoryLayout<Int16>.size)
+        let riffSize = UInt32(36) + dataSize
+
+        var data = Data(capacity: 44 + Int(dataSize))
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendLE(riffSize)
+        data.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        data.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendLE(UInt32(16))
+        appendLE(UInt16(1)) // PCM
+        appendLE(channels)
+        appendLE(UInt32(sampleRate))
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        data.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendLE(dataSize)
+
+        for sample in samples {
+            let finite = sample.isFinite ? sample : 0
+            let clamped = max(-1.0 as Float, min(1.0 as Float, finite))
+            let scaled = Int16((clamped * Float(Int16.max)).rounded())
+            appendLE(scaled)
+        }
+        return data
     }
 
     func stop() {

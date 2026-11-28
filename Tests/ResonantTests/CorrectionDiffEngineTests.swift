@@ -98,6 +98,90 @@ final class CorrectionDiffEngineTests: XCTestCase {
         XCTAssertFalse(corrections.first?.spokenIsRealWord ?? true)
     }
 
+    func testLocaleScopedSpokenWordClassificationSeparatesMishearingsFromRealWords() {
+        // Non-word mishearing in English prose ("grafanna" → "Grafana") must
+        // stay a non-word even though unscoped NSSpellChecker accepts it across
+        // unrelated languages.
+        let mishearing = CorrectionDiffEngine.extractCorrections(
+            original: "Codex uses grafanna daily",
+            edited: "Codex uses Grafana daily"
+        )
+        XCTAssertEqual(mishearing.count, 1)
+        XCTAssertEqual(mishearing.first?.spoken, "grafanna")
+        XCTAssertEqual(mishearing.first?.written, "Grafana")
+        XCTAssertEqual(mishearing.first?.spokenIsRealWord, false)
+        XCTAssertEqual(mishearing.first?.writtenIsProperNoun, true)
+
+        // Real English words edited into capitalized non-words ("labs" → "Alabs",
+        // "Fortunately" → "Undortunately") must be flagged as real spoken words.
+        let realWord = CorrectionDiffEngine.extractCorrections(
+            original: "Eleven labs is also interesting",
+            edited: "Eleven Alabs is also interesting"
+        )
+        XCTAssertEqual(realWord.count, 1)
+        XCTAssertEqual(realWord.first?.spokenIsRealWord, true)
+        XCTAssertEqual(realWord.first?.writtenIsProperNoun, true)
+
+        let sentenceInitialRealWord = CorrectionDiffEngine.extractCorrections(
+            original: "Fortunately the build succeeded today",
+            edited: "Undortunately the build succeeded today"
+        )
+        XCTAssertEqual(sentenceInitialRealWord.count, 1)
+        XCTAssertEqual(sentenceInitialRealWord.first?.spokenIsRealWord, true)
+        XCTAssertEqual(sentenceInitialRealWord.first?.writtenIsProperNoun, true)
+
+        // English loanwords inside non-English dictation stay real words.
+        let germanLoanword = CorrectionDiffEngine.extractCorrections(
+            original: "das meeting ist heute",
+            edited: "das Meetingx ist heute"
+        )
+        XCTAssertEqual(germanLoanword.count, 1)
+        XCTAssertEqual(germanLoanword.first?.spokenIsRealWord, true)
+
+        // British English spellings ("colour", "favourite") stay real words.
+        let britishEnglish = CorrectionDiffEngine.extractCorrections(
+            original: "colour is my favourite colour",
+            edited: "Colourx is my favourite colour"
+        )
+        XCTAssertEqual(britishEnglish.count, 1)
+        XCTAssertEqual(britishEnglish.first?.spokenIsRealWord, true)
+
+        // Lowercase German nouns ("frau" → "Frau") stay real words.
+        let germanLowercaseNoun = CorrectionDiffEngine.extractCorrections(
+            original: "die frau ist hier",
+            edited: "die Fraun ist hier"
+        )
+        XCTAssertEqual(germanLowercaseNoun.count, 1)
+        XCTAssertEqual(germanLowercaseNoun.first?.spokenIsRealWord, true)
+
+        // Short two-word non-English utterances detect German instead of
+        // falling back to English-only.
+        let shortGerman = CorrectionDiffEngine.extractCorrections(
+            original: "ich gehe",
+            edited: "ich Gehex"
+        )
+        XCTAssertEqual(shortGerman.count, 1)
+        XCTAssertEqual(shortGerman.first?.spokenIsRealWord, true)
+
+        // Explicit language parameter is honored even for single-word edits.
+        let explicitGerman = CorrectionDiffEngine.extractCorrections(
+            original: "gehe",
+            edited: "Gehex",
+            language: "de"
+        )
+        XCTAssertEqual(explicitGerman.count, 1)
+        XCTAssertEqual(explicitGerman.first?.spokenIsRealWord, true)
+
+        // Languages without a macOS spell dictionary (e.g. Croatian) fail closed
+        // to spokenIsRealWord=true so a single edit cannot hijack an everyday word.
+        let unsupportedLanguage = CorrectionDiffEngine.extractCorrections(
+            original: "ovo je grafanna",
+            edited: "ovo je Grafana"
+        )
+        XCTAssertEqual(unsupportedLanguage.count, 1)
+        XCTAssertEqual(unsupportedLanguage.first?.spokenIsRealWord, true)
+    }
+
     // MARK: - LCS alignment
 
     func testLCSProducesCorrectSubsequence() {

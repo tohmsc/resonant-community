@@ -151,10 +151,10 @@ enum MeetingTimelineBuilder {
             if isBoundToActiveRecording {
                 status = .recording
                 section = .now
-            } else if event.isInProgress {
+            } else if now >= event.startDate && now <= event.endDate {
                 status = .now
                 section = .now
-            } else if event.isUpcoming {
+            } else if now < event.startDate {
                 status = .upcoming
                 section = .upcoming
             } else if event.endDate >= now.addingTimeInterval(-recentWindow) {
@@ -247,6 +247,41 @@ enum MeetingTimelineBuilder {
         }
         return recordedMeetings.first { meeting in
             meeting.startedAt == event.startDate && meeting.displayTitle == event.title
+        }
+    }
+}
+
+enum HomeUpcomingMeetingsFilter {
+    /// Returns calendar meetings happening now or still upcoming today,
+    /// excluding hidden events and events that already have a completed recording.
+    static func todayUpcoming(
+        calendarEvents: [MeetingCalendarEvent],
+        recordedMeetings: [MeetingEntry],
+        activeSession: MeetingSessionInfo?,
+        hiddenCalendarEventIDs: Set<String>,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [MeetingTimelineItem] {
+        let timeline = MeetingTimelineBuilder.build(
+            calendarEvents: calendarEvents,
+            meetings: recordedMeetings.filter { !$0.isPrepEligible },
+            activeSession: activeSession,
+            hiddenCalendarEventIDs: hiddenCalendarEventIDs,
+            ignoredCalendarEventIDs: [],
+            now: now
+        )
+
+        return timeline.filter { item in
+            guard item.calendarEvent != nil else { return false }
+            switch item.section {
+            case .now:
+                return true
+            case .upcoming:
+                return calendar.isDate(item.startedAt, inSameDayAs: now)
+                    && (item.endedAt.map { $0 > now } ?? true)
+            case .recent, .earlier, .recorded:
+                return false
+            }
         }
     }
 }

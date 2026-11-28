@@ -21,15 +21,15 @@ final class ITNProcessorTests: XCTestCase {
 
     func testAssemblesSpokenEmailWithoutCollapsingSurroundingClause() {
         // Regression: NeMo's electronic grammar used to fuse the whole clause
-        // around the address into "...welcomeemailtoAlex@Example.com".
+        // around the address into "...welcomeemailtoAsa@GrowthFarm.com".
         // The assembled address itself is lowercased (ASR capitalization of
         // spoken names reads as noise in an email address); the prose around
         // it keeps its casing.
         XCTAssertEqual(
             ITNProcessor().process(
-                "Frida, send the same welcome email to Alex at Example dot com who signed up."
+                "Frida, send the same welcome email to Asa at GrowthFarm dot com who signed up."
             ),
-            "Frida, send the same welcome email to alex@example.com who signed up."
+            "Frida, send the same welcome email to asa@growthfarm.com who signed up."
         )
     }
 
@@ -39,8 +39,8 @@ final class ITNProcessorTests: XCTestCase {
             "send the update to person@example.com"
         )
         XCTAssertEqual(
-            ITNProcessor().process("Frida, send the same email to alex at example dot com."),
-            "Frida, send the same email to alex@example.com."
+            ITNProcessor().process("Frida, send the same email to asa at growthfarm dot com."),
+            "Frida, send the same email to asa@growthfarm.com."
         )
     }
 
@@ -52,6 +52,103 @@ final class ITNProcessorTests: XCTestCase {
         XCTAssertEqual(
             ITNProcessor().process("contact at example dot co dot uk"),
             "contact@example.co.uk"
+        )
+    }
+
+    func testSpokenWebAddressKeepsTheWordsBeforeItSeparate() {
+        // NeMo's electronic grammar used to fold every word before a spoken
+        // "dot <tld>" into the address ("tthreeplusboat.dev").
+        XCTAssertEqual(
+            ITNProcessor().process("And how do I use this T three plus boat dot dev setup?"),
+            "And how do I use this T 3 + boat.dev setup?"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("go to the website google dot com and sign up"),
+            "go to the website google.com and sign up"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("I signed up on resonant dot app yesterday"),
+            "I signed up on resonant.app yesterday"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("we use cursor dot com and linear dot app daily"),
+            "we use cursor.com and linear.app daily"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("visit www dot google dot com"),
+            "visit www.google.com"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("go to github dot com slash resonant"),
+            "go to github.com/resonant"
+        )
+    }
+
+    func testSpokenFileNameKeepsTheWordsBeforeItSeparate() {
+        XCTAssertEqual(ITNProcessor().process("use node dot js here"), "use node.js here")
+        XCTAssertEqual(ITNProcessor().process("open index dot html"), "open index.html")
+    }
+
+    func testProseDotStaysAWord() {
+        XCTAssertEqual(ITNProcessor().process("the red dot in the corner"), "the red dot in the corner")
+        XCTAssertEqual(ITNProcessor().process("connect each dot to the next one"), "connect each dot to the next one")
+        XCTAssertEqual(ITNProcessor().process("a dot com bubble"), "a dot com bubble")
+    }
+
+    func testSpokenDecimalAndEllipsisDotStillConvert() {
+        XCTAssertEqual(ITNProcessor().process("two dot five"), "2.5")
+        XCTAssertEqual(ITNProcessor().process("and then dot dot dot"), "and then...")
+    }
+
+    func testSpokenEllipsisIsNotPulledIntoAnAddress() {
+        XCTAssertEqual(ITNProcessor().process("wait dot dot dot google dot com"), "wait... google.com")
+    }
+
+    func testHyphenatedLabelStartingWithDotStaysInTheAddress() {
+        XCTAssertEqual(
+            ITNProcessor().process("clone dot-files dot dev today"),
+            "clone dot-files.dev today"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("open example dot com slash dot-files now"),
+            "open example.com/dot-files now"
+        )
+    }
+
+    func testProseDotAfterSpokenPathStaysOutOfTheLink() {
+        XCTAssertEqual(
+            ITNProcessor().process("click the example dot com slash status dot in the corner"),
+            "click the example.com/status dot in the corner"
+        )
+    }
+
+    func testDigitFormSpokenDecimalStillConverts() {
+        XCTAssertEqual(ITNProcessor().process("2 dot five"), "2.5")
+        XCTAssertEqual(ITNProcessor().process("two dot 5"), "2.5")
+        XCTAssertEqual(ITNProcessor().process("12 dot five"), "12.5")
+        XCTAssertEqual(ITNProcessor().process("2 dot zero five"), "2.05")
+        XCTAssertEqual(ITNProcessor().process("2 dot five six"), "2.56")
+        XCTAssertEqual(ITNProcessor().process("two dot zero five"), "2.05")
+        XCTAssertEqual(ITNProcessor().process("it grew 3 dot five percent"), "it grew 3.5%")
+        XCTAssertEqual(ITNProcessor().process("two dot three dot four"), "2.3.4")
+        XCTAssertEqual(ITNProcessor().process("two dot five dot zero"), "2.5.0")
+    }
+
+    func testSpokenPathKeepsDotsInsideItsSegments() {
+        XCTAssertEqual(
+            ITNProcessor().process("download example dot com slash index dot html"),
+            "download example.com/index.html"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("open example dot com slash docs slash intro dot md now"),
+            "open example.com/docs/intro.md now"
+        )
+    }
+
+    func testSpokenDotLeftAsWordWhenSpokenPunctuationIsKept() {
+        XCTAssertEqual(
+            ITNProcessor().process("go to google dot com", autoPunctuationEnabled: false),
+            "go to google dot com"
         )
     }
 
@@ -95,10 +192,10 @@ final class ITNProcessorTests: XCTestCase {
 
     func testProseAtBeforeRealEmailIsPreservedAndEmailAssembled() {
         let output = ITNProcessor().process(
-            "email me at the address alex at example dot com"
+            "email me at the address asa at growthfarm dot com"
         )
         XCTAssertTrue(output.contains("at the address"), output)
-        XCTAssertTrue(output.contains("alex@example.com"), output)
+        XCTAssertTrue(output.contains("asa@growthfarm.com"), output)
     }
 
     func testLowercasesAssembledEmail() {
@@ -108,8 +205,8 @@ final class ITNProcessorTests: XCTestCase {
         )
         // Surrounding prose keeps its original casing.
         XCTAssertEqual(
-            ITNProcessor().process("Email to Alex at Example dot com please"),
-            "Email to alex@example.com please"
+            ITNProcessor().process("Email to Asa at GrowthFarm dot com please"),
+            "Email to asa@growthfarm.com please"
         )
     }
 
@@ -141,10 +238,10 @@ final class ITNProcessorTests: XCTestCase {
         )
     }
 
-    func testExistingEmailToAlexStillAssembles() {
+    func testExistingEmailToAsaStillAssembles() {
         XCTAssertEqual(
-            ITNProcessor().process("email to Alex at example dot com"),
-            "email to alex@example.com"
+            ITNProcessor().process("email to Asa at growthfarm dot com"),
+            "email to asa@growthfarm.com"
         )
     }
 
@@ -224,6 +321,212 @@ final class ITNProcessorTests: XCTestCase {
         XCTAssertEqual(
             ITNProcessor().process("it costs five dollars and fifty cents period"),
             "it costs $5.50 ."
+        )
+    }
+
+    func testProsePeriodStaysAWord() {
+        let cases: [(String, String)] = [
+            (
+                "could be an opportunity for them to be featured during that period when people have free time",
+                "could be an opportunity for them to be featured during that period when people have free time"
+            ),
+            (
+                "in a compressed time period with building and prototypes",
+                "in a compressed time period with building and prototypes"
+            ),
+            (
+                "so that it's either a period and then a capital placed in the right spot",
+                "so that it's either a period and then a capital placed in the right spot"
+            ),
+            (
+                "public organizations with a period and make a way",
+                "public organizations with a period and make a way"
+            ),
+            (
+                "we have a 30-day notice period before renewal",
+                "we have a 30-day notice period before renewal"
+            ),
+            (
+                "they gave us a two-week period to decide",
+                "they gave us a two-week period to decide"
+            ),
+            (
+                "during the Renaissance period art flourished",
+                "during the Renaissance period art flourished"
+            ),
+            (
+                "period of rapid growth",
+                "period of rapid growth"
+            ),
+            (
+                "We are not doing that. Period",
+                "We are not doing that. Period"
+            ),
+            (
+                "the period's end is Friday",
+                "the period's end is Friday"
+            ),
+            (
+                "a multi-period forecast",
+                "a multi-period forecast"
+            ),
+            (
+                "in a compressed period",
+                "in a compressed period"
+            ),
+            (
+                "the end of the onboarding period",
+                "the end of the onboarding period"
+            ),
+            (
+                "the Victorian period",
+                "the Victorian period"
+            ),
+            (
+                "a shorter period",
+                "a shorter period"
+            ),
+            (
+                "for a 4 month period",
+                "for a 4 month period"
+            ),
+            (
+                "a very long period",
+                "a very long period"
+            ),
+            (
+                "a long and difficult period",
+                "a long and difficult period"
+            ),
+            (
+                "a relatively short period",
+                "a relatively short period"
+            ),
+            (
+                "a long, difficult period",
+                "a long, difficult period"
+            ),
+            (
+                "a short but intense period",
+                "a short but intense period"
+            ),
+            (
+                "the exam period",
+                "the exam period"
+            ),
+            (
+                "the end of the school period",
+                "the end of the school period"
+            ),
+            (
+                "the renaissance period",
+                "the renaissance period"
+            ),
+            (
+                "a period __resonantperiod0__",
+                "a period __resonantperiod0__"
+            ),
+        ]
+
+        for (input, expected) in cases {
+            XCTAssertEqual(ITNProcessor().process(input), expected, input)
+        }
+    }
+
+    func testSpokenPeriodPunctuationCommandStillConverts() {
+        XCTAssertEqual(ITNProcessor().process("period"), ".")
+        XCTAssertEqual(ITNProcessor().process("I am done period"), "I am done .")
+        XCTAssertEqual(ITNProcessor().process("Send the email period"), "Send the email .")
+        XCTAssertEqual(ITNProcessor().process("Open the door period"), "Open the door .")
+        XCTAssertEqual(ITNProcessor().process("I need more time period"), "I need more time .")
+        XCTAssertEqual(ITNProcessor().process("we are waiting period"), "we are waiting .")
+        XCTAssertEqual(
+            ITNProcessor().process("I will be there in one minute period"),
+            "I will be there in 1 minute ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("I am done period of course we can talk"),
+            "I am done . of course we can talk"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("I am done period leave it there"),
+            "I am done . leave it there"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("Hello world period When I arrived it was ready"),
+            "Hello world . When I arrived it was ready"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("we are leaving period are you coming"),
+            "we are leaving . are you coming"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("I am done period is that clear"),
+            "I am done . is that clear"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("finish it period can you handle the rest"),
+            "finish it . can you handle the rest"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("send it period will you confirm"),
+            "send it . will you confirm"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("I will be there in five minutes period"),
+            "I will be there in 5 minutes ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("the meeting ended late period"),
+            "the meeting ended late ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("Send the report first period"),
+            "Send the report first ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("Ship version one period"),
+            "Ship version 1 ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("Send me that one period"),
+            "Send me that one ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("I'll do my best period"),
+            "I'll do my best ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("in first period we took a quiz"),
+            "in first period we took a quiz"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("the first period ended early"),
+            "the first period ended early"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("it was the best period of the year"),
+            "it was the best period of the year"
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("this is hard period"),
+            "this is hard ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("the deadline is two days period"),
+            "the deadline is 2 days ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("you owe me twenty one period"),
+            "you owe me 21 ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("during that period period"),
+            "during that period ."
+        )
+        XCTAssertEqual(
+            ITNProcessor().process("during a period period"),
+            "during a period ."
         )
     }
 
@@ -467,7 +770,7 @@ final class ITNProcessorTests: XCTestCase {
     func testDigitHundredPhraseUsesCompactNumber() {
         XCTAssertEqual(
             ITNProcessor().process("one video is 1200 and three videos is 25 hundred"),
-            "1 video is 1200 3 videos is 2500"
+            "one video is 1200 and 3 videos is 2500"
         )
     }
 

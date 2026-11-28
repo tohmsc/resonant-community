@@ -2,23 +2,12 @@ import Foundation
 
 enum ModelPreparationSource: String, CaseIterable {
     case appLaunch = "app_launch"
+    case onboardingPrefetch = "onboarding_prefetch"
     case onboardingDownload = "onboarding_download"
     case hotkeyRecovery = "hotkey_recovery"
     case dictationStart = "dictation_start"
     case settings
     case unknown
-
-    /// Only a visible Download/Retry action may authorize network acquisition.
-    /// Background preparation paths may load an existing local cache, but must
-    /// never turn into an implicit model download.
-    var permitsModelDownload: Bool {
-        switch self {
-        case .onboardingDownload, .settings:
-            return true
-        case .appLaunch, .hotkeyRecovery, .dictationStart, .unknown:
-            return false
-        }
-    }
 }
 
 enum ModelPreparationTelemetry {
@@ -84,8 +73,6 @@ enum ModelPreparationTelemetry {
             return "insufficient_disk"
         case is ModelIncompleteDownloadError:
             return "incomplete_download"
-        case is ModelDownloadConsentRequiredError:
-            return "download_consent_required"
         case let urlError as URLError:
             switch urlError.code {
             case .timedOut:

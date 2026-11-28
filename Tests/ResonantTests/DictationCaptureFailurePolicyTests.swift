@@ -259,3 +259,209 @@ extension DictationCaptureFailurePolicyTests {
         XCTAssertEqual(disposition, .audioUnrecognized)
     }
 }
+
+// MARK: - Retroactive lone-tap effective end timing
+
+extension DictationCaptureFailurePolicyTests {
+
+    func testLoneQuickTapEffectiveEndUptimeClassifiesAsSilentCancelAndDefersStopCue() throws {
+        let startedAt = Date(timeIntervalSinceReferenceDate: 1_000)
+        let now = startedAt.addingTimeInterval(0.53)
+        let timing = AppState.resolveDictationEndTiming(
+            recordingStartedAt: startedAt,
+            recordingStartedUptime: 100.00,
+            triggerUptime: 100.18,
+            effectiveEndUptime: 100.18,
+            pendingStopUptime: nil,
+            pendingEffectiveEndUptime: nil,
+            now: now,
+            nowUptime: 100.53
+        )
+
+        XCTAssertEqual(timing.pressDurationMs, 180)
+        XCTAssertEqual(timing.stopUptime, 100.18, accuracy: 1e-6)
+        XCTAssertTrue(timing.deferStopCue)
+        XCTAssertEqual(try XCTUnwrap(timing.effectiveDuration), 0.18, accuracy: 1e-6)
+
+        let loudKeyClickDiagnostics = DictationAudioAnalyzer.Diagnostics(
+            audioDurationSeconds: 0.18,
+            peakRMS: 0.1,
+            truePeak: 0.2,
+            clipRatio: 0,
+            meanRMS: 0.05,
+            noiseFloorRMS: 0.0002,
+            thresholdRMS: 0.0009,
+            frameCount: 18,
+            speechSegmentCount: 0,
+            voicedDurationSeconds: 0,
+            segmenterSource: .energyFallback
+        )
+
+        let disposition = DictationCaptureFailurePolicy.disposition(
+            for: DictationError.emptyTranscription,
+            wallClockDurationMs: timing.pressDurationMs,
+            captureDiagnostics: DictationCaptureDiagnostics(sampleCount: 2_880),
+            silenceDiagnostics: loudKeyClickDiagnostics
+        )
+        XCTAssertEqual(disposition, .silentCancel)
+
+        let untrimmedTiming = AppState.resolveDictationEndTiming(
+            recordingStartedAt: startedAt,
+            recordingStartedUptime: 100.00,
+            triggerUptime: 100.53,
+            effectiveEndUptime: nil,
+            pendingStopUptime: nil,
+            pendingEffectiveEndUptime: nil,
+            now: now,
+            nowUptime: 100.53
+        )
+        XCTAssertEqual(untrimmedTiming.pressDurationMs, 530)
+        XCTAssertFalse(untrimmedTiming.deferStopCue)
+        XCTAssertNil(untrimmedTiming.effectiveDuration)
+
+        let untrimmedDisposition = DictationCaptureFailurePolicy.disposition(
+            for: DictationError.emptyTranscription,
+            wallClockDurationMs: untrimmedTiming.pressDurationMs,
+            captureDiagnostics: DictationCaptureDiagnostics(sampleCount: 8_480),
+            silenceDiagnostics: loudKeyClickDiagnostics
+        )
+        XCTAssertEqual(untrimmedDisposition, .audioUnrecognized)
+
+        // Exact 500 ms press rounds accurately across all branches instead of truncating to 499 ms.
+        let exact500At = startedAt.addingTimeInterval(0.50)
+        let exact500ViaUptime = AppState.resolveDictationEndTiming(
+            recordingStartedAt: startedAt,
+            recordingStartedUptime: 100.00,
+            triggerUptime: 100.50,
+            effectiveEndUptime: 100.50,
+            pendingStopUptime: nil,
+            pendingEffectiveEndUptime: nil,
+            now: exact500At,
+            nowUptime: 100.60
+        )
+        XCTAssertEqual(exact500ViaUptime.pressDurationMs, 500)
+
+        let exact500ViaDateFallback = DictationCaptureFailurePolicy.pressDurationMs(
+            recordingStartedAt: startedAt,
+            stoppedAt: startedAt.addingTimeInterval(0.60),
+            recordingStartedUptime: nil,
+            effectiveEndUptime: 100.50,
+            nowUptime: 100.60
+        )
+        XCTAssertEqual(exact500ViaDateFallback, 500)
+
+        let exact500PlainHold = AppState.resolveDictationEndTiming(
+            recordingStartedAt: startedAt,
+            recordingStartedUptime: 100.00,
+            triggerUptime: 100.50,
+            effectiveEndUptime: nil,
+            pendingStopUptime: nil,
+            pendingEffectiveEndUptime: nil,
+            now: exact500At,
+            nowUptime: 100.50
+        )
+        XCTAssertEqual(exact500PlainHold.pressDurationMs, 500)
+        XCTAssertFalse(exact500PlainHold.deferStopCue)
+
+        // Ordinary short hold (< 500 ms) without effectiveEndUptime plays stop cue immediately.
+        let ordinaryShortHold = AppState.resolveDictationEndTiming(
+            recordingStartedAt: startedAt,
+            recordingStartedUptime: 100.00,
+            triggerUptime: 100.18,
+            effectiveEndUptime: nil,
+            pendingStopUptime: nil,
+            pendingEffectiveEndUptime: nil,
+            now: startedAt.addingTimeInterval(0.18),
+            nowUptime: 100.18
+        )
+        XCTAssertEqual(ordinaryShortHold.pressDurationMs, 180)
+        XCTAssertFalse(ordinaryShortHold.deferStopCue)
+    }
+
+    func testLockedDoubleTapAndDeliberateHoldDoNotDeferStopCueOrInflateStopUptime() {
+        let startedAt = Date(timeIntervalSinceReferenceDate: 1_000)
+        let now = startedAt.addingTimeInterval(5.0)
+        let timing = AppState.resolveDictationEndTiming(
+            recordingStartedAt: startedAt,
+            recordingStartedUptime: 100.00,
+            triggerUptime: 105.00,
+            effectiveEndUptime: nil,
+            pendingStopUptime: nil,
+            pendingEffectiveEndUptime: nil,
+            now: now,
+            nowUptime: 105.00
+        )
+
+        XCTAssertEqual(timing.stopUptime, 105.00, accuracy: 1e-6)
+        XCTAssertEqual(timing.pressDurationMs, 5_000)
+        XCTAssertFalse(timing.deferStopCue)
+        XCTAssertNil(timing.effectiveDuration)
+    }
+
+    @MainActor
+    func testEffectiveCapturedDurationMsClampsUntrimmedFallbackToPressDuration() {
+        let capturedDurationMs = AppState.effectiveCapturedDurationMs(
+            captureDiagnostics: DictationCaptureDiagnostics(sampleCount: 8_480),
+            preRollRecoveredMilliseconds: 50,
+            pressDurationMs: 180,
+            effectiveEndUptime: 100.18
+        )
+        XCTAssertEqual(capturedDurationMs, 180)
+        XCTAssertTrue(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.emptyTranscription,
+                capturedDurationMs: capturedDurationMs,
+                peakDb: -50
+            )
+        )
+    }
+
+    @MainActor
+    func testLoneTapAccidentalTapSuppressionOnFallbackCoversEmptyAndSpeechDetectedButNotFinishFailed() {
+        XCTAssertTrue(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 530,
+                peakDb: -10,
+                pressDurationMs: 250,
+                effectiveEndUptime: 100.25
+            )
+        )
+        XCTAssertTrue(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.emptyTranscription,
+                capturedDurationMs: 530,
+                peakDb: -15,
+                pressDurationMs: 180,
+                effectiveEndUptime: 100.18
+            )
+        )
+        XCTAssertFalse(
+            AppState.isLikelyAccidentalTap(
+                error: AudioRecorderError.finishFailed("device disconnected"),
+                capturedDurationMs: 180,
+                peakDb: -60,
+                pressDurationMs: 180,
+                effectiveEndUptime: 100.18
+            )
+        )
+        XCTAssertFalse(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 180,
+                peakDb: -55,
+                pressDurationMs: 180,
+                effectiveEndUptime: nil
+            )
+        )
+        XCTAssertFalse(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 260,
+                peakDb: -10,
+                pressDurationMs: 260,
+                effectiveEndUptime: 100.26
+            )
+        )
+    }
+}

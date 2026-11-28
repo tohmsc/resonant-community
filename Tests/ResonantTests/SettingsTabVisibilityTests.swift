@@ -6,6 +6,7 @@ final class SettingsTabVisibilityTests: XCTestCase {
         let visibleTabs = SettingsTab.settingsSections.flatMap(\.tabs)
 
         XCTAssertTrue(visibleTabs.contains(.account))
+        XCTAssertTrue(visibleTabs.contains(.pro))
         XCTAssertTrue(visibleTabs.contains(.dictation))
         XCTAssertTrue(visibleTabs.contains(.writing))
         XCTAssertTrue(visibleTabs.contains(.dictionary))
@@ -34,7 +35,7 @@ final class SettingsTabVisibilityTests: XCTestCase {
             section.label.map { ($0, section.tabs.map(\.displayName)) }
         })
 
-        XCTAssertEqual(sections["General"], ["General", "Appearance"])
+        XCTAssertEqual(sections["General"], ["Account", "Appearance", "Subscription"])
         XCTAssertEqual(
             sections["Use"],
             ["Dictation", "Dictionary", "Meetings", "Personalization", "Smart Links", "Writing"]
@@ -60,6 +61,7 @@ final class SettingsTabVisibilityTests: XCTestCase {
 
     func testCloudSyncSettingsAreHiddenWhenFeatureIsNotVisible() {
         XCTAssertFalse(AppFeatureVisibility.cloudSync)
+        XCTAssertFalse(ProFeature.all.map(\.id).contains("cloud_sync"))
         XCTAssertFalse(SettingsSearchIndex.entries.contains { $0.title == "Cloud Sync" })
     }
 

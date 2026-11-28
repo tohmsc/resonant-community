@@ -1,8 +1,29 @@
+import AppKit
 import Foundation
 import UserNotifications
 
 @MainActor
 final class MeetingPromptNotifier {
+
+    /// Whether the detected-meeting prompt can still be pending or shown, so
+    /// a clear that has nothing to remove skips the round trip.
+    struct PromptPresence {
+        /// Starts true: a prompt can outlive the launch that posted it.
+        private(set) var mayBePresent = true
+        /// Lets a delivery notice a clear that arrived while it was suspended.
+        private(set) var clearCount = 0
+
+        mutating func posted() {
+            mayBePresent = true
+        }
+
+        /// Returns whether there may be a prompt to remove.
+        mutating func clear() -> Bool {
+            clearCount += 1
+            defer { mayBePresent = false }
+            return mayBePresent
+        }
+    }
 
     nonisolated static let categoryIdentifier = "meeting_detected_prompt"
     nonisolated static let requestIdentifier = "meeting_detected_prompt_request"
@@ -31,8 +52,21 @@ final class MeetingPromptNotifier {
     nonisolated private static let calendarPromptMinimumDelay: TimeInterval = 5
     nonisolated private static let maxScheduledCalendarPrompts = 24
 
+    /// Removing notifications is a synchronous XPC round trip to the
+    /// notification server, and on the main thread it stalled launch
+    /// (APPLE-IOS-B6). The center is thread-safe, so removals run here, in
+    /// the order they were requested.
+    nonisolated private static let removalQueue = DispatchQueue(
+        label: "com.resonance.resonant.meeting-prompt-notifier.removal",
+        qos: .utility
+    )
+
+    private var promptPresence = PromptPresence()
+    private var terminationObserver: NSObjectProtocol?
+
     func configure() {
         guard AppRuntime.supportsUserNotifications else { return }
+        observeTermination()
 
         let startAction = UNNotificationAction(
             identifier: Self.startRecordingActionIdentifier,
@@ -123,7 +157,13 @@ final class MeetingPromptNotifier {
         )
 
         let center = UNUserNotificationCenter.current()
-        Self.removePromptNotifications(from: center)
+        let clearCount = promptPresence.clearCount
+        await Self.removeNotificationsAndWait(withIdentifiers: [Self.requestIdentifier])
+        // The removal used to run synchronously right before the add, so a
+        // clear could only arrive after the add, and won. Keep that: a clear
+        // during the removal cancels this prompt.
+        guard promptPresence.clearCount == clearCount else { return }
+        promptPresence.posted()
         try? await center.add(request)
     }
 
@@ -153,7 +193,7 @@ final class MeetingPromptNotifier {
             .filter { !desiredIdentifiers.contains($0) }
 
         if !staleIdentifiers.isEmpty {
-            Self.removeCalendarPromptNotifications(withIdentifiers: staleIdentifiers, from: center)
+            await Self.removeNotificationsAndWait(withIdentifiers: staleIdentifiers)
         }
 
         guard !requests.isEmpty else { return }
@@ -163,11 +203,12 @@ final class MeetingPromptNotifier {
         }
     }
 
+    /// Launch and every meeting-detection sync call this; only the first call
+    /// after a prompt went out has anything to remove.
     func clearPrompt() {
         guard AppRuntime.supportsUserNotifications else { return }
-
-        let center = UNUserNotificationCenter.current()
-        Self.removePromptNotifications(from: center)
+        guard promptPresence.clear() else { return }
+        Self.removeNotifications(withIdentifiers: [Self.requestIdentifier])
     }
 
     func clearCalendarPrompt(for meeting: MeetingContextDetector.DetectedMeeting) {
@@ -178,7 +219,7 @@ final class MeetingPromptNotifier {
             calendarEventID: hint.id,
             startDate: hint.startDate
         )
-        Self.removeCalendarPromptNotifications(withIdentifiers: [identifier], from: UNUserNotificationCenter.current())
+        Self.removeNotifications(withIdentifiers: [identifier])
     }
 
     func clearCalendarPrompts() {
@@ -191,7 +232,7 @@ final class MeetingPromptNotifier {
             let delivered = await self.deliveredNotifications(from: center)
             let identifiers = (requests.map(\.identifier) + delivered.map(\.request.identifier))
                 .filter(Self.isCalendarPromptIdentifier)
-            Self.removeCalendarPromptNotifications(withIdentifiers: identifiers, from: center)
+            Self.removeNotifications(withIdentifiers: identifiers)
         }
     }
 
@@ -217,18 +258,49 @@ final class MeetingPromptNotifier {
         return max(desiredTriggerDate, minimumTriggerDate)
     }
 
-    private nonisolated static func removePromptNotifications(from center: UNUserNotificationCenter) {
-        center.removePendingNotificationRequests(withIdentifiers: [requestIdentifier])
-        center.removeDeliveredNotifications(withIdentifiers: [requestIdentifier])
+    /// Queues removal of these notifications, pending and delivered.
+    private nonisolated static func removeNotifications(
+        withIdentifiers identifiers: [String],
+        completion: (@Sendable () -> Void)? = nil
+    ) {
+        removalQueue.async {
+            if !identifiers.isEmpty {
+                let center = UNUserNotificationCenter.current()
+                center.removePendingNotificationRequests(withIdentifiers: identifiers)
+                center.removeDeliveredNotifications(withIdentifiers: identifiers)
+            }
+            completion?()
+        }
     }
 
-    private nonisolated static func removeCalendarPromptNotifications(
-        withIdentifiers identifiers: [String],
-        from center: UNUserNotificationCenter
-    ) {
-        guard !identifiers.isEmpty else { return }
-        center.removePendingNotificationRequests(withIdentifiers: identifiers)
-        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    private nonisolated static func removeNotificationsAndWait(withIdentifiers identifiers: [String]) async {
+        await withCheckedContinuation { continuation in
+            removeNotifications(withIdentifiers: identifiers) { continuation.resume() }
+        }
+    }
+
+    /// Quit calls `clearPrompt()` from `applicationWillTerminate`, and the
+    /// process exits as soon as that returns. Finish queued removals first so
+    /// a stale prompt can't outlive the app, whichever observer runs first.
+    private func observeTermination() {
+        guard terminationObserver == nil else { return }
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            // NSApplication posts this on the main thread, from `terminate(_:)`.
+            MainActor.assumeIsolated {
+                self?.finishRemovalsBeforeExit()
+            }
+        }
+    }
+
+    private func finishRemovalsBeforeExit() {
+        if promptPresence.clear() {
+            Self.removeNotifications(withIdentifiers: [Self.requestIdentifier])
+        }
+        Self.removalQueue.sync {}
     }
 
     private nonisolated static func calendarPromptRequestIdentifier(

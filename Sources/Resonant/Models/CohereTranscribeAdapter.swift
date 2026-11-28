@@ -58,13 +58,13 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
     ) async throws {
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
-            // FluidAudio's downloadRepo walks only the `q8/` subPath and then
+            // FluidAudio's ModelHub.download walks only the `q8/` subPath and then
             // verifies every entry in `requiredModels` is on disk — including
             // `vocab.json`, which lives at the repo root. Stage it first so
             // the post-download check passes.
             try await ensureVocabPresent()
             let parent = parentDirectory()
-            try await DownloadUtils.downloadRepo(.cohereTranscribeCoreml, to: parent) { progress in
+            try await ModelHub.download(.cohereTranscribeCoreml, to: parent) { progress in
                 onProgress(ModelDownloadProgress(progress))
             }
         }
@@ -155,11 +155,13 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
         let dest = dir.appendingPathComponent(ModelNames.CohereTranscribe.vocab)
         if FileManager.default.fileExists(atPath: dest.path) { return }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        ModelCacheBackupExclusion.excludeDirectory(parentDirectory())
+        ModelCacheBackupExclusion.excludeDirectory(dir)
         // URL components are compile-time constants; force-unwrap is safe.
         let url = URL(
             string: "https://huggingface.co/FluidInference/cohere-transcribe-03-2026-coreml/resolve/main/\(ModelNames.CohereTranscribe.vocab)"
         )!
-        let data = try await DownloadUtils.fetchHuggingFaceFile(from: url, description: ModelNames.CohereTranscribe.vocab)
+        let data = try await ModelHub.fetchFile(from: url, description: ModelNames.CohereTranscribe.vocab)
         try data.write(to: dest, options: .atomic)
     }
 }

@@ -40,7 +40,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         anchor: String,
         icon: String? = nil
     ) {
-        self.id = "item:\(tab.rawValue):\(anchor)"
+        self.id = "item:\(tab.rawValue):\(anchor):\(title)"
         self.title = title
         self.keywords = keywords
         self.tab = tab
@@ -68,6 +68,7 @@ enum SettingsAnchor {
     static let meetingSpeakerModel       = "meeting.speakerModel"
     static let meetingAutomation         = "meeting.automation"
     static let meetingAIFeatures         = "meeting.aiFeatures"
+    static let meetingLocalAI            = "meeting.localAI"
     static let meetingPrivacy            = "meeting.privacy"
     static let meetingWebhooks           = "meeting.webhooks"
 
@@ -88,6 +89,7 @@ enum SettingsAnchor {
 
     // DictationTabView
     static let dictationHotkey         = "dictation.hotkey"
+    static let dictationIndicator      = "dictation.indicator"
     static let dictationTextProcessing = "dictation.textProcessing"
     static let dictationOutput         = "dictation.output"
     static let dictationAudio          = "dictation.audio"
@@ -95,6 +97,7 @@ enum SettingsAnchor {
 
     // WritingTabView
     static let writingCleanup = "writing.cleanup"
+    static let writingPolish = "writing.polish"
     static let writingEmail   = "writing.email"
     static let writingAids    = "writing.aids"
 
@@ -113,6 +116,14 @@ enum SettingsAnchor {
     // AppearanceTabView
     static let appearanceNotch = "appearance.notch"
     static let appearanceSound = "appearance.sound"
+
+    // ProTabView
+    static let proHero     = "pro.hero"
+    static let proFeatures = "pro.features"
+    // static let proBYOK     = "pro.byok"
+
+    // SupportTabView
+    static let supportDiagnostics = "support.diagnostics"
 }
 
 // MARK: - Index
@@ -121,28 +132,20 @@ enum SettingsSearchIndex {
     /// All searchable entries across the settings UI. Order is the default
     /// ordering for results when the query is empty (used for ranking ties).
     static var entries: [SettingsSearchEntry] {
-        baseEntries.filter { entry in
-            guard entry.tab.isAvailable else { return false }
-            if !AppFeatureVisibility.hostedServices {
-                let hostedAnchors = [
-                    SettingsAnchor.accountIdentity,
-                    SettingsAnchor.accountSignOut,
-                    SettingsAnchor.meetingAIFeatures
-                ]
-                if let anchor = entry.anchor, hostedAnchors.contains(anchor) {
-                    return false
-                }
-            }
-            return true
-        }
+        baseEntries.filter { $0.tab.isAvailable }
     }
 
     private static let baseEntries: [SettingsSearchEntry] = [
         // MARK: Pages
         SettingsSearchEntry(
-            title: "General",
+            title: "Account",
             keywords: ["sign in", "sign out", "log out", "email", "profile", "user"],
             tab: .account
+        ),
+        SettingsSearchEntry(
+            title: "Subscription",
+            keywords: ["subscription", "billing", "upgrade", "plan", "trial", "pricing"],
+            tab: .pro
         ),
         SettingsSearchEntry(
             title: "Privacy",
@@ -161,7 +164,7 @@ enum SettingsSearchIndex {
         ),
         SettingsSearchEntry(
             title: "Models & Language",
-            keywords: ["model", "language", "parakeet", "qwen", "cohere", "transcription", "locale"],
+            keywords: ["model", "language", "parakeet", "ultra", "unified", "bark", "nemotron", "qwen", "cohere", "transcription", "locale"],
             tab: .models
         ),
         SettingsSearchEntry(
@@ -205,13 +208,23 @@ enum SettingsSearchIndex {
             tab: .appearance
         ),
         SettingsSearchEntry(
+            title: "Insights",
+            keywords: ["stats", "analytics", "dictations", "time talking", "apps", "meetings", "usage", "wpm", "breakdown"],
+            tab: .insights
+        ),
+        SettingsSearchEntry(
+            title: "People",
+            keywords: ["contacts", "attendees", "emails", "avatars", "photos", "meetings with"],
+            tab: .people
+        ),
+        SettingsSearchEntry(
             title: "Progression",
             keywords: ["streaks", "trophy", "stats", "achievements", "goals"],
             tab: .progression
         ),
         SettingsSearchEntry(
-            title: "Help & Support",
-            keywords: ["contact", "feedback", "bug", "support", "documentation", "docs"],
+            title: "Prompts & Help",
+            keywords: ["prompt", "submit", "idea", "feature request", "contact", "feedback", "bug", "support", "documentation", "docs", "help"],
             tab: .support
         ),
 
@@ -232,14 +245,14 @@ enum SettingsSearchIndex {
         ),
         SettingsSearchEntry(
             title: "Transcription model",
-            keywords: ["parakeet", "qwen", "qwen3", "cohere", "backend", "engine", "stt"],
+            keywords: ["parakeet", "ultra", "nemotron", "qwen", "qwen3", "cohere", "backend", "engine", "stt"],
             tab: .meetingAdvanced,
             anchor: SettingsAnchor.meetingTranscriptionModel,
             icon: "cpu"
         ),
         SettingsSearchEntry(
-            title: "Room speaker model",
-            keywords: ["speaker", "speakers", "room mode", "diarization", "sortformer", "separation"],
+            title: "Speaker models",
+            keywords: ["speaker", "speakers", "room mode", "diarization", "sortformer", "nemotron", "separation", "import", "recording"],
             tab: .meetingAdvanced,
             anchor: SettingsAnchor.meetingSpeakerModel,
             icon: "person.2.wave.2.fill"
@@ -266,6 +279,13 @@ enum SettingsSearchIndex {
             icon: "envelope"
         ),
         SettingsSearchEntry(
+            title: "Local / On-Device AI",
+            keywords: ["ollama", "lm studio", "local ai", "on-device", "refine transcript", "immutable original", "vault", "mlx", "llama"],
+            tab: .meetingSettings,
+            anchor: SettingsAnchor.meetingLocalAI,
+            icon: "cpu"
+        ),
+        SettingsSearchEntry(
             title: "Meeting privacy",
             keywords: ["data", "on-device", "local", "encryption", "save meeting audio"],
             tab: .meetingSettings,
@@ -281,7 +301,7 @@ enum SettingsSearchIndex {
         ),
         SettingsSearchEntry(
             title: "Meeting transcription model",
-            keywords: ["deepgram", "cohere", "nova", "parakeet", "qwen", "cloud transcription", "meeting model"],
+            keywords: ["deepgram", "cohere", "nova", "parakeet", "ultra", "nemotron", "qwen", "cloud transcription", "meeting model"],
             tab: .meetingAdvanced,
             anchor: SettingsAnchor.meetingTranscriptionModel,
             icon: "waveform"
@@ -352,10 +372,17 @@ enum SettingsSearchIndex {
         // MARK: Dictation items
         SettingsSearchEntry(
             title: "Hotkey & start mode",
-            keywords: ["push to talk", "hold", "toggle", "key", "fn", "right option", "shortcut", "lock", "spacebar"],
+            keywords: ["push to talk", "hold", "toggle", "key", "fn", "right option", "shortcut", "shortcuts", "lock", "spacebar", "double-tap", "hands-free"],
             tab: .dictation,
             anchor: SettingsAnchor.dictationHotkey,
             icon: "keyboard"
+        ),
+        SettingsSearchEntry(
+            title: "Dictation indicator",
+            keywords: ["bottom", "pill", "indicator", "notch", "top"],
+            tab: .dictation,
+            anchor: SettingsAnchor.dictationIndicator,
+            icon: "rectangle.bottomthird.inset.filled"
         ),
         SettingsSearchEntry(
             title: "Text processing",
@@ -366,9 +393,9 @@ enum SettingsSearchIndex {
         ),
         SettingsSearchEntry(
             title: "Polish level",
-            keywords: ["polish", "verbatim", "clean", "polished", "rewrite", "rephrase", "tone", "style", "cleanup strength"],
+            keywords: ["polish", "verbatim", "clean", "polished", "rewrite", "rephrase", "tone", "style", "cleanup strength", "finishing speed", "fast", "balanced", "thorough"],
             tab: .writing,
-            anchor: SettingsAnchor.writingCleanup,
+            anchor: SettingsAnchor.writingPolish,
             icon: "wand.and.stars"
         ),
         SettingsSearchEntry(
@@ -401,7 +428,7 @@ enum SettingsSearchIndex {
         ),
         SettingsSearchEntry(
             title: "Transcription model",
-            keywords: ["parakeet", "qwen", "cohere", "stt", "backend", "engine"],
+            keywords: ["parakeet", "ultra", "unified", "bark", "qwen", "cohere", "nemotron", "streaming", "stt", "backend", "engine"],
             tab: .models,
             anchor: SettingsAnchor.advancedModel,
             icon: "cpu"
@@ -416,8 +443,15 @@ enum SettingsSearchIndex {
 
         // MARK: Account items
         SettingsSearchEntry(
-            title: "Email",
-            keywords: ["account", "profile", "user", "sign in"],
+            title: "Profile photo",
+            keywords: ["avatar", "picture", "photo", "upload", "image", "profile", "icon", "size"],
+            tab: .account,
+            anchor: SettingsAnchor.accountIdentity,
+            icon: "person.crop.circle.badge.plus"
+        ),
+        SettingsSearchEntry(
+            title: "Email & plan",
+            keywords: ["account", "profile", "user", "subscription tier"],
             tab: .account,
             anchor: SettingsAnchor.accountIdentity,
             icon: "person.crop.circle"
@@ -428,6 +462,20 @@ enum SettingsSearchIndex {
             tab: .account,
             anchor: SettingsAnchor.accountGeneral,
             icon: "power"
+        ),
+        SettingsSearchEntry(
+            title: "Show in Dock",
+            keywords: ["dock", "hide dock icon", "menu bar only", "app switcher"],
+            tab: .account,
+            anchor: SettingsAnchor.accountGeneral,
+            icon: "dock.rectangle"
+        ),
+        SettingsSearchEntry(
+            title: "Export diagnostic report",
+            keywords: ["logs", "oslog", "diagnostics", "troubleshoot", "support", "export"],
+            tab: .support,
+            anchor: SettingsAnchor.supportDiagnostics,
+            icon: "doc.text.magnifyingglass"
         ),
         SettingsSearchEntry(
             title: "Beta program",
@@ -461,7 +509,7 @@ enum SettingsSearchIndex {
         // MARK: Appearance items
         SettingsSearchEntry(
             title: "Notch & overlay",
-            keywords: ["menu bar", "hide notch", "idle", "minimal", "expanded", "overlay", "popups", "warnings", "no speech", "clipboard"],
+            keywords: ["menu bar", "hide notch", "idle", "minimal", "expanded", "overlay", "popups", "warnings", "no speech", "clipboard", "bottom", "pill", "indicator"],
             tab: .appearance,
             anchor: SettingsAnchor.appearanceNotch,
             icon: "rectangle.topthird.inset.filled"
@@ -474,6 +522,30 @@ enum SettingsSearchIndex {
             icon: "speaker.wave.2.fill"
         ),
 
+        // MARK: Pro items
+        SettingsSearchEntry(
+            title: "Subscription plan",
+            keywords: ["upgrade", "plan", "subscribe", "trial", "pricing"],
+            tab: .pro,
+            anchor: SettingsAnchor.proHero,
+            icon: "bolt.fill"
+        ),
+        SettingsSearchEntry(
+            title: "Pro features",
+            keywords: ["cloud cleanup", "selection transform", "summaries", "memo distillation", "meeting summary", "cohere", "transcription model", "meeting webhook", "webhook"],
+            tab: .pro,
+            anchor: SettingsAnchor.proFeatures,
+            icon: "sparkles"
+        ),
+        /*
+        SettingsSearchEntry(
+            title: "Bring your own key (BYOK)",
+            keywords: ["openai", "anthropic", "byok", "api key", "custom key"],
+            tab: .pro,
+            anchor: SettingsAnchor.proBYOK,
+            icon: "key.fill"
+        ),
+        */
     ]
 
     /// Filter and rank entries against a query. Empty query returns [].

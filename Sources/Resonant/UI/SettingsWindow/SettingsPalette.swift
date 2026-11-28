@@ -3,35 +3,41 @@ import SwiftUI
 
 enum SettingsPalette {
     static let windowBackground = adaptiveColor(
-        light: NSColor(calibratedRed: 0.985, green: 0.988, blue: 0.992, alpha: 1),
-        dark: NSColor.windowBackgroundColor
+        light: NSColor(srgbRed: 1.0000, green: 1.0000, blue: 1.0000, alpha: 1),
+        dark: NSColor(srgbRed: 0.0392, green: 0.0392, blue: 0.0392, alpha: 1)
     )
     static let sidebarBackground = adaptiveColor(
-        light: NSColor(calibratedWhite: 0.955, alpha: 1),
-        dark: NSColor.underPageBackgroundColor
+        light: NSColor(srgbRed: 0.9804, green: 0.9804, blue: 0.9804, alpha: 1),
+        dark: NSColor(srgbRed: 0.0667, green: 0.0667, blue: 0.0667, alpha: 1)
     )
     static let modalSidebarBackground = adaptiveColor(
-        light: NSColor(calibratedRed: 0.975, green: 0.969, blue: 0.955, alpha: 1),
-        dark: NSColor.windowBackgroundColor
+        light: NSColor(srgbRed: 0.9804, green: 0.9804, blue: 0.9804, alpha: 1),
+        dark: NSColor(srgbRed: 0.0667, green: 0.0667, blue: 0.0667, alpha: 1)
     )
     static let cardBackground = adaptiveColor(
-        light: NSColor(calibratedWhite: 1.0, alpha: 1),
-        dark: NSColor.controlBackgroundColor
+        light: NSColor(srgbRed: 1.0000, green: 1.0000, blue: 1.0000, alpha: 1),
+        dark: NSColor(srgbRed: 0.0588, green: 0.0588, blue: 0.0588, alpha: 1)
     )
     static let border = adaptiveColor(
-        light: NSColor(calibratedWhite: 0.0, alpha: 0.10),
-        dark: NSColor(calibratedWhite: 1.0, alpha: 0.14)
+        light: NSColor(calibratedWhite: 0.0, alpha: 0.08),
+        dark: NSColor(calibratedWhite: 1.0, alpha: 0.09)
     )
-    static let accent = Color(nsColor: .controlAccentColor)
+    /// Monochrome: emphasis is ink (black on light, white on dark), matching
+    /// the web UI. The only colour left is semantic (recording red, status).
+    static let ink = adaptiveColor(
+        light: NSColor(srgbRed: 0.0392, green: 0.0392, blue: 0.0392, alpha: 1),
+        dark: NSColor(srgbRed: 0.9804, green: 0.9804, blue: 0.9804, alpha: 1)
+    )
+    static let accent = ink
 
     static let modalBorder = adaptiveColor(
         light: NSColor(calibratedWhite: 0.0, alpha: 0.12),
-        dark: NSColor(calibratedWhite: 1.0, alpha: 0.18)
+        dark: NSColor(calibratedWhite: 1.0, alpha: 0.13)
     )
 
     static let elevatedBackground = adaptiveColor(
-        light: NSColor(calibratedWhite: 0.97, alpha: 1),
-        dark: NSColor.controlBackgroundColor
+        light: NSColor(srgbRed: 0.9804, green: 0.9804, blue: 0.9804, alpha: 1),
+        dark: NSColor(srgbRed: 0.0784, green: 0.0784, blue: 0.0784, alpha: 1)
     )
 
     static let mutedCardBackground = adaptiveColor(
@@ -40,28 +46,28 @@ enum SettingsPalette {
     )
 
     static let accentFill = adaptiveColor(
-        light: NSColor.controlAccentColor.withAlphaComponent(0.10),
-        dark: NSColor.controlAccentColor.withAlphaComponent(0.20)
+        light: NSColor(calibratedWhite: 0.0, alpha: 0.06),
+        dark: NSColor(calibratedWhite: 1.0, alpha: 0.10)
     )
 
     static let accentBorder = adaptiveColor(
-        light: NSColor.controlAccentColor.withAlphaComponent(0.14),
-        dark: NSColor.controlAccentColor.withAlphaComponent(0.28)
+        light: NSColor(calibratedWhite: 0.0, alpha: 0.14),
+        dark: NSColor(calibratedWhite: 1.0, alpha: 0.20)
     )
 
     static let infoFill = adaptiveColor(
-        light: NSColor.systemBlue.withAlphaComponent(0.10),
-        dark: NSColor.systemBlue.withAlphaComponent(0.18)
+        light: NSColor(calibratedWhite: 0.0, alpha: 0.04),
+        dark: NSColor(calibratedWhite: 1.0, alpha: 0.06)
     )
 
     static let infoBorder = adaptiveColor(
-        light: NSColor.systemBlue.withAlphaComponent(0.16),
-        dark: NSColor.systemBlue.withAlphaComponent(0.28)
+        light: NSColor(calibratedWhite: 0.0, alpha: 0.08),
+        dark: NSColor(calibratedWhite: 1.0, alpha: 0.10)
     )
 
     static let infoText = adaptiveColor(
-        light: NSColor(calibratedRed: 0.19, green: 0.38, blue: 0.66, alpha: 1),
-        dark: NSColor(calibratedRed: 0.58, green: 0.75, blue: 0.98, alpha: 1)
+        light: NSColor(srgbRed: 0.3216, green: 0.3216, blue: 0.3216, alpha: 1),
+        dark: NSColor(srgbRed: 0.6392, green: 0.6392, blue: 0.6392, alpha: 1)
     )
 
     static let destructiveFill = adaptiveColor(
@@ -80,8 +86,8 @@ enum SettingsPalette {
     )
 
     static let warmBackdrop = adaptiveColor(
-        light: NSColor(calibratedWhite: 1.0, alpha: 1),
-        dark: NSColor.windowBackgroundColor
+        light: NSColor(srgbRed: 1.0000, green: 1.0000, blue: 1.0000, alpha: 1),
+        dark: NSColor(srgbRed: 0.0392, green: 0.0392, blue: 0.0392, alpha: 1)
     )
 
     static let shadow = Color.black.opacity(0.05)

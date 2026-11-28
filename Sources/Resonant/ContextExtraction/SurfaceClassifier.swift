@@ -44,6 +44,7 @@ enum SurfaceClassifier {
         let kind = surfaceKind(
             appName: normalizedAppName,
             bundleId: normalizedBundleId,
+            windowTitle: normalizedWindowTitle,
             host: normalizedHost,
             combined: combined
         )
@@ -77,6 +78,7 @@ enum SurfaceClassifier {
     private static func surfaceKind(
         appName: String,
         bundleId: String,
+        windowTitle: String,
         host: String,
         combined: String
     ) -> SurfaceKind {
@@ -89,7 +91,8 @@ enum SurfaceClassifier {
         if terminalBundles.contains(bundleId) || terminalApps.contains(appName) {
             return .terminal
         }
-        if emailBundles.contains(bundleId) || emailHosts.contains(host) || containsAny(combined, emailNeedles) {
+        if emailBundles.contains(bundleId) || emailHosts.contains(host) || containsAny(combined, emailNeedles)
+            || EmailContextSupport.isWebmailAccountWindowTitle(windowTitle) {
             return .email
         }
         if chatBundles.contains(bundleId) || chatHosts.contains(host) || containsAny(combined, chatNeedles) {

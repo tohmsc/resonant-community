@@ -872,6 +872,189 @@ final class CorrectionReadbackAttributionTests: XCTestCase {
         XCTAssertEqual(PersonalizationEditDistanceBucket.classify(0.500_001), .overHalf)
     }
 
+    func testExactReceiptWithUnlabelledFieldLearnsOnlyTheAnchoredCorrection() async throws {
+        let element = correctionElement()
+        let fixture = try makeReceiptDelivery(
+            effectiveText: "ask jon smythe", deliveryFingerprint: unlabelledFingerprint,
+            elementIdentity: element
+        )
+        let learning = RecordingLearningEngine()
+        var outcomes: [CorrectionObservationOutcome] = []
+        let observer = CorrectionObserver(
+            dictionaryStore: DictionaryStore(), pasteManager: PasteManager(),
+            personalizationLearningEngine: learning,
+            receiptReadback: { _ in
+                CorrectionReceiptSnapshot(
+                    fullFieldContent: "prefix ask John Smythe suffix", processIdentifier: 42,
+                    bundleIdentifier: "com.example.editor", isSensitiveInput: false,
+                    targetFingerprint: self.unlabelledFingerprint, elementIdentity: element
+                )
+            },
+            outcomeRecorder: { outcomes.append($0); return .finalized }
+        )
+        await observer.observe(
+            deliveryReceipt: fixture.receipt, deliveryAttribution: fixture.attribution,
+            deliveryAttemptID: UUID(), capabilities: .correctionDerivedMutations,
+            appliedStylePolicy: .none
+        )
+        await observer.flushBeforeDictation()
+        XCTAssertEqual(outcomes.map(\.status), [.corrected])
+        XCTAssertEqual(learning.events.map(\.editedText), ["ask John Smythe"])
+    }
+
+    func testMetadataOnlyReceiptLearnsWhenWindowLookupRecovers() async throws {
+        let fixture = try makeReceiptDelivery(
+            effectiveText: "ask jon smythe", deliveryFingerprint: fingerprint()
+        )
+        let learning = RecordingLearningEngine()
+        var outcomes: [CorrectionObservationOutcome] = []
+        let observer = CorrectionObserver(
+            dictionaryStore: DictionaryStore(), pasteManager: PasteManager(),
+            personalizationLearningEngine: learning,
+            receiptReadback: { _ in
+                CorrectionReceiptSnapshot(
+                    fullFieldContent: "prefix ask John Smythe suffix", processIdentifier: 42,
+                    bundleIdentifier: "com.example.editor", isSensitiveInput: false,
+                    targetFingerprint: self.fingerprint(), elementIdentity: self.correctionElement()
+                )
+            },
+            outcomeRecorder: { outcomes.append($0); return .finalized }
+        )
+        await observer.observe(
+            deliveryReceipt: fixture.receipt, deliveryAttribution: fixture.attribution,
+            deliveryAttemptID: UUID(), capabilities: .correctionDerivedMutations,
+            appliedStylePolicy: .none
+        )
+        await observer.flushBeforeDictation()
+        XCTAssertEqual(outcomes.map(\.status), [.corrected])
+        XCTAssertEqual(learning.events.map(\.editedText), ["ask John Smythe"])
+    }
+
+    func testExactReceiptStillRejectsChangedFieldWindowSensitivityAndMissingReference() async throws {
+        let element = correctionElement()
+        let fixture = try makeReceiptDelivery(
+            effectiveText: "ask jon smythe", deliveryFingerprint: unlabelledFingerprint,
+            elementIdentity: element
+        )
+        let cases: [(CorrectionElementIdentity?, Bool?, CorrectionObservationStatus)] = [
+            (correctionElement(field: 101), false, .targetMismatch),
+            (correctionElement(window: 201), false, .targetMismatch),
+            (element, true, .sensitiveTarget),
+            (nil, false, .insufficientIdentity),
+        ]
+        for (observedElement, sensitive, status) in cases {
+            let learning = RecordingLearningEngine()
+            let dictionary = DictionaryStore()
+            var outcomes: [CorrectionObservationOutcome] = []
+            var formatCount = 0
+            let observer = CorrectionObserver(
+                dictionaryStore: dictionary, pasteManager: PasteManager(),
+                personalizationLearningEngine: learning,
+                receiptReadback: { _ in
+                    CorrectionReceiptSnapshot(
+                        fullFieldContent: "prefix ask John Smythe suffix", processIdentifier: 42,
+                        bundleIdentifier: "com.example.editor", isSensitiveInput: sensitive,
+                        targetFingerprint: self.unlabelledFingerprint, elementIdentity: observedElement
+                    )
+                },
+                outcomeRecorder: { outcomes.append($0); return .finalized }
+            )
+            observer.formatCorrectionSink = { _, _, _ in formatCount += 1 }
+            await observer.observe(
+                deliveryReceipt: fixture.receipt, deliveryAttribution: fixture.attribution,
+                deliveryAttemptID: UUID(), capabilities: .correctionDerivedMutations,
+                appliedStylePolicy: .none
+            )
+            await observer.flushBeforeDictation()
+            XCTAssertEqual(outcomes.map(\.status), [status])
+            XCTAssertTrue(learning.events.isEmpty)
+            XCTAssertTrue(dictionary.correctionSnapshot().isEmpty)
+            XCTAssertEqual(formatCount, 0)
+        }
+    }
+
+    func testUnlabelledHotSnapshotNeedsTheSameElementForAdmissionAndFinalReadback() async throws {
+        let element = correctionElement()
+        let fixture = try makeDelivery(
+            baseline: "", selectedRange: nil, effectiveText: "ask jon smythe",
+            postDeliveryField: "ask jon smythe", targetObservedSettledText: "ask jon smythe",
+            deliveryFingerprint: unlabelledFingerprint, elementIdentity: element
+        )
+        for sameField in [true, false] {
+            let provider = SnapshotProvider(snapshot: CorrectionHotSnapshot(
+                fullFieldContent: fixture.postDeliveryField, processIdentifier: 42,
+                bundleIdentifier: "com.example.editor", isSensitiveInput: false,
+                targetFingerprint: unlabelledFingerprint, elementIdentity: element
+            ))
+            let learning = RecordingLearningEngine()
+            var outcomes: [CorrectionObservationOutcome] = []
+            let observer = CorrectionObserver(
+                dictionaryStore: DictionaryStore(), pasteManager: PasteManager(),
+                personalizationLearningEngine: learning,
+                outcomeRecorder: { outcomes.append($0); return .finalized }
+            )
+            observer.ambientFieldContentProvider = provider
+            let started = await observer.observe(
+                deliveryOutcome: fixture.outcome, targetApp: nil,
+                capabilities: .correctionDerivedMutations, appliedStylePolicy: .none
+            )
+            XCTAssertTrue(started)
+            provider.snapshot = CorrectionHotSnapshot(
+                fullFieldContent: "ask John Smythe", processIdentifier: 42,
+                bundleIdentifier: "com.example.editor", isSensitiveInput: false,
+                targetFingerprint: unlabelledFingerprint,
+                elementIdentity: sameField ? element : correctionElement(window: 201)
+            )
+            await observer.flushBeforeDictation()
+            XCTAssertEqual(outcomes.map(\.status), [sameField ? .corrected : .targetMismatch])
+            XCTAssertEqual(learning.events.count, sameField ? 1 : 0)
+        }
+    }
+
+    func testRetainedElementDoesNotHideConflictingContextMetadata() async throws {
+        let fixture = try makeDelivery(
+            baseline: "", selectedRange: nil, effectiveText: "hello",
+            postDeliveryField: "hello", targetObservedSettledText: "hello",
+            deliveryFingerprint: unlabelledFingerprint, elementIdentity: correctionElement()
+        )
+        var conflictingFingerprint = unlabelledFingerprint
+        conflictingFingerprint.role = "AXTextField"
+        let context = ContextPacket(
+            id: UUID(), capturedAt: Date(),
+            surface: SurfaceDescriptor(kind: .chat, fieldKind: .compose),
+            intent: DictationIntent(
+                kind: .plainDictation, confidence: 1, allowsBiasTerms: true,
+                allowsStyleHint: true, allowsSelectedTextGrounding: true,
+                allowsVisibleContextGrounding: true, allowsMemoryGrounding: true, evidence: []
+            ),
+            entities: [], targetFingerprint: conflictingFingerprint,
+            visibleGroundingSnippets: [], safetyFlags: [], latency: .empty
+        )
+        let provider = SnapshotProvider(snapshot: nil)
+        var outcomes: [CorrectionObservationOutcome] = []
+        let observer = makeObserver { outcomes.append($0); return .finalized }
+        observer.ambientFieldContentProvider = provider
+        let started = await observer.observe(
+            deliveryOutcome: fixture.outcome, targetApp: nil, contextPacket: context,
+            capabilities: .correctionDerivedMutations, appliedStylePolicy: .none
+        )
+        XCTAssertFalse(started)
+        XCTAssertEqual(outcomes.map(\.status), [.targetMismatch])
+        XCTAssertEqual(provider.requestCount, 0)
+    }
+
+    private var unlabelledFingerprint: ContextTargetFingerprint {
+        ContextTargetFingerprint(
+            role: "AXTextArea", subrole: nil, isSensitiveInput: false,
+            identifierToken: nil, titleToken: nil, descriptionToken: nil,
+            placeholderToken: nil, helpToken: nil, frameBucket: nil, selectedRangeBucket: nil
+        )
+    }
+
+    private func correctionElement(field: pid_t = 100, window: pid_t = 200) -> CorrectionElementIdentity {
+        CorrectionElementIdentity(element: AXUIElementCreateApplication(field), window: AXUIElementCreateApplication(window))
+    }
+
     private func makeObserver(
         outcomeRecorder: @escaping CorrectionObserver.OutcomeRecorder
     ) -> CorrectionObserver {
@@ -921,7 +1104,8 @@ final class CorrectionReadbackAttributionTests: XCTestCase {
         effectiveText: String,
         deliveryFingerprint: ContextTargetFingerprint?,
         receiptBundleIdentifier: String? = "com.example.editor",
-        receiptProcessIdentifier: pid_t = 42
+        receiptProcessIdentifier: pid_t = 42,
+        elementIdentity: CorrectionElementIdentity? = nil
     ) throws -> ReceiptFixture {
         let baseline = "prefix old suffix"
         let range = (baseline as NSString).range(of: "old")
@@ -939,7 +1123,8 @@ final class CorrectionReadbackAttributionTests: XCTestCase {
             targetBundleIdentifier: "com.example.editor",
             targetFingerprint: deliveryFingerprint,
             anchor: insertion.anchor,
-            preDeliveryFieldUTF16Length: (baseline as NSString).length
+            preDeliveryFieldUTF16Length: (baseline as NSString).length,
+            elementIdentity: elementIdentity
         ))
         let receipt = PasteManager.DeliveryReceipt(
             targetProcessIdentifier: receiptProcessIdentifier,
@@ -948,7 +1133,8 @@ final class CorrectionReadbackAttributionTests: XCTestCase {
             anchor: insertion.anchor,
             element: AXUIElementCreateSystemWide(),
             windowTitle: nil,
-            browserURL: nil
+            browserURL: nil,
+            elementIdentity: elementIdentity
         )
         return ReceiptFixture(
             receipt: receipt,
@@ -1035,7 +1221,9 @@ final class CorrectionReadbackAttributionTests: XCTestCase {
         selectedRange: SelectionRange?,
         effectiveText: String,
         postDeliveryField: String,
-        targetObservedSettledText: String?
+        targetObservedSettledText: String?,
+        deliveryFingerprint: ContextTargetFingerprint? = nil,
+        elementIdentity: CorrectionElementIdentity? = nil
     ) throws -> DeliveryFixture {
         let insertion = try XCTUnwrap(PasteManager.makeUTF16InsertionAnchor(
             baselineValue: baseline,
@@ -1045,9 +1233,10 @@ final class CorrectionReadbackAttributionTests: XCTestCase {
         let attribution = try XCTUnwrap(PasteManager.makeDeliveryAttribution(
             targetProcessIdentifier: 42,
             targetBundleIdentifier: "com.example.editor",
-            targetFingerprint: fingerprint(),
+            targetFingerprint: deliveryFingerprint ?? fingerprint(),
             anchor: insertion.anchor,
-            preDeliveryFieldUTF16Length: (baseline as NSString).length
+            preDeliveryFieldUTF16Length: (baseline as NSString).length,
+            elementIdentity: elementIdentity
         ))
         let outcome = PasteManager.DeliveryOutcome(
             delivered: true,

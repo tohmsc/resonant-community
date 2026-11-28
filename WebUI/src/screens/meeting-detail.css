@@ -1,0 +1,245 @@
+/* The meeting page. A document: one 720px column, prose at reading width,
+   quiet chrome. Rhythm: 8 inside a group, 16–24 between parts, 32 between sections.
+   Tokens from styles.css.
+
+   Shell: the page fills .content.is-meeting as a column. The document scrolls in
+   .md-scroll; the chat dock sits under it, outside the scroll, so it never moves
+   and never covers the last lines. Both reserve the same gutters and padding,
+   so the dock's column lines up with the document's. */
+
+.md-shell { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; }
+.md-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: var(--s-2) var(--gutter) var(--s-10); }
+.md-page { max-width: var(--doc-max); margin-inline: auto; width: 100%; }
+
+/* back link left, secondary actions right, on one line above the title */
+.md-top { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); margin-bottom: var(--s-4); min-height: 28px; }
+.md-top .scr-back { margin: 0 0 0 calc(-1 * var(--s-1)); }
+/* The last icon's ink (the gear) ends on the 720px column's right edge, like the feed's gear. */
+.md-acts { display: inline-flex; align-items: center; gap: 2px; margin-right: -8px; }
+.md-ia, .md-acts .row-act { all: unset; box-sizing: border-box; width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--ink-3); background: none; box-shadow: none; }
+.md-ia:hover, .md-acts .row-act:hover, .md-acts .row-act[data-popup-open] { color: var(--ink); background: var(--line); }
+.md-ia.danger:hover { color: var(--live-text); }
+.md-ia:focus-visible, .md-acts .row-act:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+/* Per-meeting actions, a hairline, then the app-level Meeting settings. */
+.md-acts-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--line-2); }
+
+/* ── header: title, one line of facts, the people ───────────────────── */
+.md-title { margin: 0; text-wrap: balance; }
+
+.md-meta { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--s-2); row-gap: var(--s-h); margin: var(--s-2) 0 0; font-size: 13px; line-height: 24px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.md-meta > span { white-space: nowrap; }
+.md-sep { color: var(--ink-3); }
+.md-on { display: inline-flex; align-items: center; gap: var(--s-2); }
+.md-on .mark, .md-on .ico { flex: none; }
+/* A quiet disclosure for the rest of the facts. */
+.md-more { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 3px; height: var(--chip); margin-left: var(--s-h); padding: 0 6px 0 var(--s-2); border-radius: 6px; color: var(--ink-3); font-size: 12.5px; font-weight: 500; }
+.md-more .ico { transition: rotate .15s ease-out; }
+.md-more[aria-expanded="true"] .ico { rotate: 180deg; }
+@media (hover: hover) { .md-more:hover { color: var(--ink); background: var(--line); } }
+.md-more[aria-expanded="true"] { color: var(--ink-2); }
+.md-more:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .md-more .ico { transition: none; } }
+
+.md-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: var(--s-5); row-gap: var(--s-1); margin: var(--s-2) 0 0; padding: var(--s-3) var(--s-4); border-radius: 10px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; line-height: 20px; }
+.md-details[hidden] { display: none; }
+.md-details > div { display: contents; }
+.md-details dt { color: var(--ink-3); }
+.md-details dd { margin: 0; min-width: 0; color: var(--ink); display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--s-4); row-gap: var(--s-h); }
+.md-details dd .ico { margin-right: calc(-1 * var(--s-2)); color: var(--ink-3); }
+.md-link { all: unset; display: inline-flex; align-items: center; gap: var(--s-1); color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; border-radius: 3px; cursor: default; }
+.md-link:hover { color: var(--ink); text-decoration-color: var(--ink-3); }
+.md-link:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.md-link .ico { color: var(--ink-3); }
+.md-err { margin: 8px 0 0; font-size: 12px; color: var(--live-text); }
+
+/* people: quiet pills, face + name; the email is in the tooltip and the name read aloud */
+.md-people { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.md-people li { min-width: 0; max-width: 100%; }
+.md-pill { all: unset; box-sizing: border-box; max-width: 100%; display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 10px 3px 4px; border-radius: 14px; font-size: 12.5px; line-height: 18px; color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2); transition: background-color .12s; }
+@media (hover: hover) { .md-pill:hover { background: var(--bg-2); } }
+.md-pill:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.md-pill-n { min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+.md-pill-tag { color: var(--ink-3); font-size: 11.5px; white-space: nowrap; }
+.md-pill-tag::before { content: "·"; margin-right: 5px; }
+.face.md-face { width: 20px; height: 20px; font-size: 8.5px; flex: none; box-shadow: none; }
+
+/* section labels: sentence case, quiet; content carries the weight */
+.md-h { margin: 0 0 var(--s-2); font: 500 12.5px/1.3 var(--sans); color: var(--ink-3); }
+.md-dim { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+
+/* tabs: the rule runs the full width, tools sit on it */
+.md-tabs { margin-top: var(--s-6); }
+.md-tabbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); box-shadow: inset 0 -1px 0 var(--line); }
+.md-tabbar .tabs { margin-top: 0; box-shadow: none; }
+.md-tools { display: inline-flex; align-items: center; gap: var(--s-1); }
+.tab-c { margin-left: var(--s-2); font: 500 11px var(--mono); color: var(--ink-3); }
+
+.md-search { display: flex; align-items: center; gap: var(--s-2); height: 28px; padding: 0 var(--s-2); border-radius: 7px; color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--line-2); }
+.md-search:focus-within { box-shadow: inset 0 0 0 1px var(--ink-3); }
+.md-search input { all: unset; width: 150px; font-size: 12.5px; color: var(--ink); -webkit-user-select: text; user-select: text; }
+.md-search input::placeholder { color: var(--ink-3); }
+.md-search input::-webkit-search-cancel-button { display: none; }
+.md-count { font: 500 11px var(--mono); color: var(--ink-3); }
+
+.md-panel { padding-top: var(--s-6); }
+.md-panel .empty { padding: var(--s-6) 0; }
+.md-sec + .md-sec { margin-top: var(--s-8); }
+
+/* prose at reading width */
+.md { font-size: 14px; line-height: 1.6; color: var(--ink); max-width: 64ch; -webkit-user-select: text; user-select: text; }
+.md p { margin: 0 0 var(--s-2); }
+.md h3 { margin: var(--s-5) 0 var(--s-1); font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+.md h3:first-child { margin-top: 0; }
+.md ul { margin: 0 0 var(--s-2); padding-left: var(--s-4); }
+.md li { margin: var(--s-h) 0; padding-left: var(--s-h); }
+.md li::marker { color: var(--ink-3); }
+.md li.md-check { list-style: none; margin-left: calc(-1 * var(--s-4)); display: flex; gap: var(--s-2); }
+.md li.md-check.done > span:last-child { color: var(--ink-3); text-decoration: line-through; }
+
+.md-box { flex: none; width: 14px; height: 14px; margin-top: 3px; border-radius: 4px; box-shadow: inset 0 0 0 1.25px var(--ink-3); display: grid; place-items: center; }
+.md-box .ico { width: 11px; height: 11px; }
+
+.md-todos { list-style: none; margin: 0; padding: 0; display: grid; }
+.md-todos li { display: flex; align-items: flex-start; gap: var(--s-2); padding: var(--s-2) 0; font-size: 14px; line-height: 1.45; }
+.md-todos li + li { box-shadow: inset 0 1px 0 var(--line); }
+.md-todos li.done .md-todo-w { color: var(--ink-3); }
+.md-todos li.done .md-todo-t { text-decoration: line-through; text-decoration-color: var(--ink-3); }
+.md-todo-w { flex: 1; min-width: 0; display: grid; -webkit-user-select: text; user-select: text; }
+.md-todo-w small { font-size: 12px; color: var(--ink-3); text-decoration: none; }
+
+.md-ts { all: unset; font: 500 11.5px/20px var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; border-radius: 3px; }
+button.md-ts:hover { color: var(--ink); }
+button.md-ts:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+.md-marks { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-2); font-size: 14px; }
+.md-marks li { display: flex; gap: var(--s-3); align-items: baseline; }
+
+/* transcript as a script, read like the feed: time, who, words on one baseline.
+   A speaker's follow-on turns leave the name blank so changes of voice stand out.
+   Each turn bleeds 8px either side (and back) so a jump's highlight has room. */
+.md-turns { list-style: none; margin: 0 calc(-1 * var(--s-2)); padding: 0; display: grid; }
+.md-turn { display: grid; grid-template-columns: 44px 96px minmax(0, 1fr); column-gap: var(--s-4); align-items: baseline; padding: var(--s-2) var(--s-2) var(--s-1); margin-top: var(--s-1); border-radius: 6px; transition: background-color .6s ease; }
+.md-turn.cont { padding-top: var(--s-h); margin-top: 0; }
+.md-turn:first-child { margin-top: 0; padding-top: var(--s-h); }
+.md-turn .md-ts { line-height: 22px; }
+.md-who { font-size: 13px; line-height: 22px; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-turn.me .md-who { color: var(--ink-2); }
+.md-turn p { margin: 0; max-width: 64ch; font-size: 14px; line-height: 1.57; color: var(--ink); -webkit-user-select: text; user-select: text; }
+.md-turn mark { background: color-mix(in oklab, var(--ink) 16%, transparent); color: var(--ink); border-radius: 3px; padding: 0 1px; }
+/* The turn an action item, bookmark or answer points at, briefly marked. */
+.md-turn.flash { background: color-mix(in oklab, var(--ink) 7%, transparent); transition-duration: .15s; }
+
+/* A person's face beside their name in the list header. */
+.face.h1-face { width: 30px; height: 30px; font-size: 11.5px; vertical-align: -5px; margin-right: 10px; box-shadow: none; }
+
+/* The person page: email under the name, aligned with the name past the face. */
+.person-email { margin: 4px 0 0 40px; font-size: 13px; color: var(--ink-3); }
+
+/* ── chat dock ──────────────────────────────────────────────────────────
+   Pinned under the document: answers (when there are any) in a bounded,
+   collapsible panel, quick asks when idle, then the field. */
+.md-chat-dock { flex: none; overflow: hidden; scrollbar-gutter: stable both-edges; padding: var(--s-3) var(--gutter) var(--s-4); background: var(--bg); box-shadow: inset 0 1px 0 var(--line); }
+.md-chat-inner { max-width: var(--doc-max); width: 100%; margin-inline: auto; }
+.md-ask { display: grid; gap: 8px; }
+
+.md-chat-panel { min-width: 0; border-radius: 12px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
+.md-chat-bar { display: flex; align-items: center; gap: 4px; min-height: 36px; padding: 4px 6px 4px 14px; }
+.md-chat-panel.open .md-chat-bar { box-shadow: inset 0 -1px 0 var(--line); }
+.md-chat-h { flex: 1; min-width: 0; margin: 0; font: 500 12.5px/1.3 var(--sans); color: var(--ink); }
+.md-chat-n { color: var(--ink-2); font-weight: 400; font-variant-numeric: tabular-nums; }
+.md-chat-toggle .ico { transition: rotate .15s ease-out; }
+.md-chat-toggle[aria-expanded="false"] .ico { rotate: 180deg; }
+@media (prefers-reduced-motion: reduce) { .md-chat-toggle .ico { transition: none; } }
+
+.md-chat-thread { position: relative; max-height: min(38vh, 340px); overflow-y: auto; overscroll-behavior: contain; padding: 4px 16px 16px; border-radius: 0 0 12px 12px; }
+.md-chat-thread[hidden] { display: none; }
+.md-chat-thread:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+@media (max-height: 680px) { .md-chat-thread { max-height: min(30vh, 200px); } }
+
+/* One exchange: the ask as a quiet right-hand bubble, the answer below it in the column. */
+.md-ans { display: grid; gap: 8px; padding-top: 12px; }
+.md-ans + .md-ans { margin-top: 8px; padding-top: 20px; box-shadow: inset 0 1px 0 var(--line); }
+.md-q { justify-self: end; max-width: min(85%, 52ch); margin: 0; padding: 5px 12px; border-radius: 14px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); font: 500 13px/1.45 var(--sans); color: var(--ink); overflow-wrap: anywhere; }
+.md-ans .md { font-size: 14px; }
+.md-ans .md p:last-child, .md-ans .md ul:last-child { margin-bottom: 0; }
+.md-cite { padding: 0 3px; margin: 0 1px; border-radius: 4px; color: var(--ink-2); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line); line-height: 18px; display: inline-block; vertical-align: 1px; }
+button.md-cite:hover { color: var(--ink); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
+
+.md-ans-src { padding-top: 8px; box-shadow: inset 0 1px 0 var(--line); }
+.md-ans-src-h { margin: 0 0 6px; font: 500 11px/1 var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
+.md-ans-src ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.md-ans-src li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); column-gap: 10px; align-items: baseline; font-size: 12.5px; line-height: 1.45; }
+.md-ans-src li b { font-weight: 500; color: var(--ink); white-space: nowrap; }
+.md-ans-src q { color: var(--ink-2); -webkit-user-select: text; user-select: text; }
+.md-ans-src .md-cite { margin: 0; line-height: 22px; }
+
+/* Engine and Copy trail the answer. Never truncated: a long model name wraps inside the pill. */
+.md-ans-f { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-right: -6px; }
+.md-engine { display: inline-flex; align-items: center; min-height: 20px; max-width: 100%; padding: 3px 8px; border-radius: 10px; font: 500 10.5px/1.3 var(--mono); color: var(--ink-2); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); overflow-wrap: anywhere; margin-right: auto; }
+.md-ans-f .md-ia { margin-left: auto; }
+
+.md-ans-wait { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: var(--ink-2); }
+.md-ans-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
+@media (prefers-reduced-motion: no-preference) {
+  .md-ans-dot { animation: md-ans-pulse 1.1s ease-in-out infinite alternate; }
+}
+@keyframes md-ans-pulse { from { opacity: .35; } to { opacity: 1; } }
+.md-ask-err { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0; font-size: 12.5px; color: var(--live-text); }
+
+.md-ask-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.md-ask-chip { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; height: 28px; padding: 0 11px; border-radius: 14px; font: 500 12px var(--sans); color: var(--ink-2); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); transition: background-color .12s, color .12s; white-space: nowrap; }
+@media (hover: hover) { .md-ask-chip:hover:not(:disabled) { background: var(--bg-2); color: var(--ink); } }
+.md-ask-chip:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.md-ask-chip:not(:disabled):active { scale: .96; }
+@media (prefers-reduced-motion: no-preference) { .md-ask-chip { transition-property: background-color, color, scale; transition-duration: .12s, .12s, .15s; transition-timing-function: ease-out; } }
+
+.md-ask-hint { margin: 0; }
+
+/* The field: one rounded line, the send button inside it on the trailing edge. */
+.md-compose { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 5px 6px 5px 14px; border-radius: 12px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2), 0 1px 2px rgb(0 0 0 / .04); }
+.md-compose:has(input:focus-visible) { box-shadow: inset 0 0 0 1px var(--ink-3); outline: 2px solid var(--ink); outline-offset: 2px; }
+.md-compose:has(input[aria-invalid="true"]) { box-shadow: inset 0 0 0 1px var(--live-text); }
+.md-compose input { all: unset; flex: 1; min-width: 0; font-size: 14px; line-height: 20px; color: var(--ink); -webkit-user-select: text; user-select: text; }
+.md-compose input::placeholder { color: var(--ink-3); }
+.md-send { all: unset; box-sizing: border-box; flex: none; width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: var(--fill); color: var(--on-fill); transition: scale .15s ease-out, opacity .15s; }
+.md-send:not(:disabled):active { scale: .96; }
+.md-send:disabled { opacity: .55; }
+.md-send:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+@media (max-width: 760px) {
+  .md-scroll { padding: var(--s-2) var(--gutter) var(--s-8); }
+  .md-chat-dock { padding: var(--s-3) var(--gutter) var(--s-3); }
+}
+
+@media (max-width: 560px) {
+  .md-scroll { padding: var(--s-2) var(--gutter) var(--s-7); }
+  .md-chat-dock { padding: var(--s-3) var(--gutter) var(--s-3); }
+  /* The toggle usually wraps to its own line here; pull its hover pad back so its text sits on the column edge. */
+  .md-more { margin-left: calc(-1 * var(--s-2)); }
+  .md-details { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
+  .md-details dt { margin-top: var(--s-2); font-size: 12px; line-height: 18px; }
+  .md-details > div:first-child dt { margin-top: 0; }
+  .md-tabbar:has(.md-tools) { flex-wrap: wrap; row-gap: var(--s-2); padding-bottom: var(--s-2); box-shadow: none; }
+  .md-tabbar:has(.md-tools) .tabs { flex-basis: 100%; box-shadow: inset 0 -1px 0 var(--line); }
+  .md-tools { flex: 1; }
+  .md-search { flex: 1; }
+  .md-search input { width: 100%; }
+  .md-turn { grid-template-columns: auto minmax(0, 1fr); column-gap: var(--s-2); }
+  .md-turn .md-ts { grid-row: 1; grid-column: 2; }
+  .md-turn .md-who { grid-row: 1; grid-column: 1; }
+  .md-turn.cont .md-who { display: none; }
+  .md-turn.cont .md-ts { grid-column: 1 / -1; }
+  .md-turn p { grid-column: 1 / -1; }
+  .md-chat-thread { padding-inline: var(--s-3); }
+  .md-ans-src li { grid-template-columns: auto minmax(0, 1fr); }
+  .md-ans-src q { grid-column: 1 / -1; }
+}
+
+/* ink-3 on the flash tint drops under 4.5:1; the stamp steps up to ink-2 while marked. */
+.md-turn.flash .md-ts { color: var(--ink-2); }
+
+/* A person's face beside their name in the list header. */
+.face.h1-face { width: var(--ctl-sm); height: var(--ctl-sm); font-size: 11px; vertical-align: top; margin: var(--s-h) var(--s-3) 0 0; box-shadow: none; } /* top-aligned: a letter mark's own baseline would drop it below the caps */
+
+/* The person page: email under the name, aligned with the name past the face. */
+.person-email { margin: var(--s-1) 0 0 calc(var(--ctl-sm) + var(--s-3)); font-size: 13px; color: var(--ink-3); }

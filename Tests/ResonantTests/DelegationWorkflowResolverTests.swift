@@ -39,7 +39,7 @@ final class DelegationWorkflowResolverTests: XCTestCase {
                 windowTitle: "Conductor - Devin",
                 browserURL: nil,
                 codeFileName: nil,
-                focusedFieldContent: "cd /Users/dev/conductor/workspaces/example-project/feature-branch",
+                focusedFieldContent: "cd /Users/example/conductor/workspaces/parakeet-swift/rabat",
                 visibleTextSnippets: ["devin task in conductor"],
                 browserTabs: []
             )
@@ -53,7 +53,7 @@ final class DelegationWorkflowResolverTests: XCTestCase {
         )
 
         XCTAssertEqual(plan.surface, .conductorTerminal)
-        XCTAssertEqual(plan.projectHint, "example-project")
-        XCTAssertEqual(plan.workspacePath, "/Users/dev/conductor/workspaces/example-project/feature-branch")
+        XCTAssertEqual(plan.projectHint, "parakeet-swift")
+        XCTAssertEqual(plan.workspacePath, "/Users/example/conductor/workspaces/parakeet-swift/rabat")
     }
 }

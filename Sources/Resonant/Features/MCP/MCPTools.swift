@@ -30,6 +30,8 @@ enum MCPTools {
             return formatRecentActivity(result)
         case "get_meeting":
             return formatMeeting(result.payload.objectValue?["meeting"]?.objectValue)
+        case "save_meeting_refinement":
+            return formatMeetingRefinement(result.payload.objectValue)
         case "get_journal":
             return formatJournal(result)
         case "list_meetings":
@@ -107,13 +109,32 @@ enum MCPTools {
         if let conferencingURL = meeting.nonEmptyString("conferencingURL") { parts.append("**Call link:** \(conferencingURL)") }
         if let recordingOrigin = meeting.nonEmptyString("recordingOrigin") { parts.append("**Recording origin:** \(recordingOrigin)") }
         if let markdownPath = meeting.nonEmptyString("markdownPath") { parts.append("**Archive markdown:** \(markdownPath)") }
+        if let originalPath = meeting.nonEmptyString("originalTranscriptPath") { parts.append("**Immutable original:** \(originalPath)") }
+        if let refinedPath = meeting.nonEmptyString("refinedTranscriptPath") { parts.append("**Refined transcript:** \(refinedPath)") }
+        if let refinedModel = meeting.nonEmptyString("refinedTranscriptModel") { parts.append("**Refined by:** \(refinedModel)") }
         if let audioPath = meeting.nonEmptyString("audioPath") { parts.append("**Archive audio:** \(audioPath)") }
         if let notes = meeting.nonEmptyString("notes") { parts.append("\n## Notes (during meeting)\n\(notes)") }
         if let postNotes = meeting.nonEmptyString("postMeetingNotes") { parts.append("\n## Notes (post-meeting)\n\(postNotes)") }
         if let summary = meeting.nonEmptyString("summary") { parts.append("\n## Summary\n\(summary)") }
         if let transcript = meeting.nonEmptyString("transcript") { parts.append("\n## Transcript\n\(transcript)") }
+        if let originalTranscript = meeting.nonEmptyString("originalTranscript") {
+            parts.append("\n## Original Transcript (Immutable)\n\(originalTranscript)")
+        }
 
         return parts.joined(separator: "\n")
+    }
+
+    private static func formatMeetingRefinement(_ payload: [String: JSONValue]?) -> String {
+        guard let payload else { return "Saved meeting refinement." }
+        var lines: [String] = [
+            "Saved refined meeting transcript for `\(payload.string("id"))`.",
+            "**Model:** \(payload.string("model", default: "Local AI"))",
+            "**Refined file:** \(payload.string("refinedTranscriptPath"))"
+        ]
+        if let originalPath = payload.nonEmptyString("originalTranscriptPath") {
+            lines.append("**Immutable original preserved at:** \(originalPath)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func formatJournal(_ result: WorkspaceToolCallResult) -> String {

@@ -66,6 +66,9 @@ final class MeetingNoteAutosaver {
         if entry.postMeetingNotes != normalizedPostMeetingNotes {
             entry.postMeetingNotes = normalizedPostMeetingNotes
         }
+        if entry.bookmarks != snapshot.bookmarks {
+            entry.bookmarks = snapshot.bookmarks
+        }
         dataStore.saveChanges()
     }
 
@@ -102,6 +105,9 @@ final class MeetingNoteAutosaver {
             }
             if entry.postMeetingNotes != normalizedPostMeetingNotes {
                 entry.postMeetingNotes = normalizedPostMeetingNotes
+            }
+            if entry.bookmarks != snapshot.bookmarks {
+                entry.bookmarks = snapshot.bookmarks
             }
         }
     }

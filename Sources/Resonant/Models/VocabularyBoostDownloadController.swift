@@ -14,6 +14,11 @@ final class VocabularyBoostDownloadController {
     typealias DownloadOperation = @Sendable () async throws -> Void
     typealias AvailabilityCheck = @Sendable () -> Bool
 
+    private enum Trigger: Sendable {
+        case automatic
+        case manual
+    }
+
     private(set) var state: VocabularyBoostHelperDownloadState
 
     /// Compatibility accessor for surfaces that need a sentence. The value is
@@ -27,6 +32,7 @@ final class VocabularyBoostDownloadController {
     @ObservationIgnored private let download: DownloadOperation
     @ObservationIgnored private var activeTask: Task<Result<Void, Error>, Never>?
     @ObservationIgnored private var activeRunID: UUID?
+    @ObservationIgnored private var activeTrigger: Trigger?
 
     init(
         isDownloaded: @escaping AvailabilityCheck,
@@ -37,23 +43,35 @@ final class VocabularyBoostDownloadController {
         state = isDownloaded() ? .ready : .absent
     }
 
-    /// Refreshes installed state without starting network work. Helper assets
-    /// are acquired only from the visible Download/Retry controls.
+    /// Reconciles automatic work with all current applicability prerequisites.
+    /// A failed automatic run stays visible until an explicit retry. Losing
+    /// eligibility cancels only automatic work; a deliberate prefetch remains
+    /// user-owned and visible even if applicability changes underneath it.
+    ///
+    /// `cancelInFlightOnLoss: false` marks a soft loss (screen-term counts
+    /// flap to zero between captures): new starts are blocked but an in-flight
+    /// transfer runs to completion. Cancelling the 98 MB download on every dip
+    /// restarts it from zero once per dictation — it would never finish.
     func reconcileAutomaticDownload(isEligible: Bool, cancelInFlightOnLoss: Bool = true) async {
-        _ = isEligible
-        _ = cancelInFlightOnLoss
-        _ = publishReadyIfInstalledAndIdle()
+        guard isEligible else {
+            if cancelInFlightOnLoss {
+                cancelAutomaticDownload()
+            }
+            return
+        }
+        if case .failed = state { return }
+        await startIfNeeded(trigger: .automatic)
     }
 
     /// Explicit, user-visible prefetch. It is intentionally independent of
     /// applicability and still uses the same single-flight operation.
     func startManualDownload() async {
-        await startIfNeeded()
+        await startIfNeeded(trigger: .manual)
     }
 
     /// Starts or joins the current download. Concurrent callers await one
     /// operation; a failed run leaves no task behind, so manual retry is clean.
-    private func startIfNeeded() async {
+    private func startIfNeeded(trigger: Trigger) async {
         if let activeTask {
             _ = await activeTask.value
             return
@@ -65,6 +83,7 @@ final class VocabularyBoostDownloadController {
 
         let runID = UUID()
         activeRunID = runID
+        activeTrigger = trigger
         state = .downloading
 
         let operation = download
@@ -83,6 +102,7 @@ final class VocabularyBoostDownloadController {
         }
         activeTask = nil
         activeRunID = nil
+        activeTrigger = nil
 
         if publishReadyIfInstalledAndIdle() {
             return
@@ -99,6 +119,11 @@ final class VocabularyBoostDownloadController {
         }
     }
 
+    private func cancelAutomaticDownload() {
+        guard activeTrigger == .automatic else { return }
+        invalidateActiveRun()
+    }
+
     /// Invalidates publication synchronously before cancellation reaches the
     /// operation. A late result remains operationally stale, but its waiter may
     /// reconcile a fresh positive disk fact after every newer run is idle.
@@ -110,6 +135,7 @@ final class VocabularyBoostDownloadController {
         activeRunID = nil
         let task = activeTask
         activeTask = nil
+        activeTrigger = nil
         task?.cancel()
         state = .absent
     }
@@ -126,6 +152,7 @@ final class VocabularyBoostDownloadController {
         guard activeTask == nil, activeRunID == nil, isDownloaded() else {
             return false
         }
+        activeTrigger = nil
         state = .ready
         return true
     }

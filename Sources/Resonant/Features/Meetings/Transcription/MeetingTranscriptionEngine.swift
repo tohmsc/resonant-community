@@ -30,8 +30,25 @@ final class MeetingTranscriptionEngine {
     /// denied by TCC). The meeting continues in a degraded mode — mic-only.
     var onWarning: ((String) -> Void)?
 
-    /// Called when the mic route is chosen or changed by fallback.
-    var onMicrophoneInputChanged: ((String, Bool) -> Void)?
+    /// Called when the mic route is chosen or changed by fallback: `(deviceUID, displayName, usesSystemDefault)`.
+    var onMicrophoneInputChanged: ((String?, String, Bool) -> Void)?
+
+    /// The meeting's Nemotron 3 timeline, completed by `teardown()`.
+    struct FinishedSpeakerTimeline {
+        let channel: MeetingAudioRecorder.Channel
+        let diarizer: MeetingNemotronDiarizer
+        /// Room Mode: live Voice ID decides which slot is "You".
+        let keepsYou: Bool
+    }
+
+    /// Channel and timeline span of every utterance this engine emitted, in
+    /// emission order. With `finishedSpeakerTimeline`, lets the caller
+    /// relabel speakers once the whole meeting is known (`MeetingSpeakerRelabeler`).
+    private(set) var utteranceSpans: [MeetingUtteranceSpan] = []
+
+    /// Set by `teardown()` when a Nemotron 3 diarizer ran. The caller owns it
+    /// from then on and calls `cleanup()` when done.
+    private(set) var finishedSpeakerTimeline: FinishedSpeakerTimeline?
 
     private(set) var micLevel: Float = 0
     private(set) var systemLevel: Float = 0
@@ -45,16 +62,26 @@ final class MeetingTranscriptionEngine {
     private var systemCapture: Any?
     private var micTranscriberTask: Task<Void, Never>?
     private var systemTranscriberTask: Task<Void, Never>?
+    private var drainingSystemTranscriberTask: Task<Void, Never>?
     private var micTranscriber: MeetingStreamingTranscriber?
     private var systemTranscriber: MeetingStreamingTranscriber?
-    private var micLevelPollingTask: Task<Void, Never>?
-    private var systemLevelPollingTask: Task<Void, Never>?
+    private var levelPollingTask: Task<Void, Never>?
+    private var attachedLiveAudioMeter: MeetingLiveAudioMeter?
     private var systemSilenceWatchdogTask: Task<Void, Never>?
     private var systemSilenceStart: Date?
     private var systemSilenceWatchdogTripped = false
     private var micBackend: (any MeetingTranscriptionBackend)?
     private var systemBackend: (any MeetingTranscriptionBackend)?
+    private var heldSharedVad = false
+    private(set) var isPaused = false
+    private var channelTimelineTracker: MeetingChannelTimelineTracker?
     private var roomDiarizer: MeetingSpeakerDiarizer?
+    /// Nemotron 3 over the channel that carries several speakers: system audio
+    /// on online calls (also the live labels), the room microphone in Room Mode
+    /// (fed alongside Sortformer, used only at the end). One instance spans
+    /// capture restarts, so speaker slots stay stable for the whole meeting.
+    private var nemotronDiarizer: MeetingNemotronDiarizer?
+    private var nemotronChannel: MeetingAudioRecorder.Channel = .system
 
     /// Cached state used to rebuild the system-audio pipeline on device-switch restart
     /// without reloading backends or VAD models. Set in `start()`, cleared in `teardown()`.
@@ -62,6 +89,7 @@ final class MeetingTranscriptionEngine {
     private weak var storedAudioRecorder: MeetingAudioRecorder?
     private var storedLocale: Locale?
     private var isSystemCaptureRestarting = false
+    private var systemRestartGeneration: UInt64 = 0
 
     /// Resolver for process-scoped taps. Nil when `meetingProcessScopedTapsEnabled`
     /// is off or on macOS 26+ (which handles bundle IDs via `CATapDescription.bundleIDs`).
@@ -79,11 +107,13 @@ final class MeetingTranscriptionEngine {
 
     /// Stored for mic engine restart after audio configuration changes.
     private var storedInputDeviceUID: String?
-    private var storedMicContinuation: AsyncStream<AVAudioPCMBuffer>.Continuation?
+    private var storedMicPauseGate: MeetingAudioPauseGate?
+    private var storedSystemPauseGate: MeetingAudioPauseGate?
     private var storedMicLevelRef: OSAllocatedUnfairLock<Float>?
     private var transcriptionReferenceDate: Date?
     private var isRestarting = OSAllocatedUnfairLock(initialState: false)
     private var retriedMicWithSystemDefault = false
+    private var failedMicrophoneUIDs: Set<String> = []
 
     /// Wallclock of the most recent successful mic engine start. Used to debounce the
     /// AVAudioEngine configuration-change notification that fires ~100ms after every
@@ -132,13 +162,40 @@ final class MeetingTranscriptionEngine {
         inputDeviceUID: String?,
         audioRecorder: MeetingAudioRecorder? = nil,
         captureMode: MeetingCaptureMode,
-        sessionStartedAt: Date = Date()
+        sessionStartedAt: Date = Date(),
+        sessionStartedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        initiallyPaused: Bool = false,
+        initialPauseStartedUptime: TimeInterval? = nil,
+        completedInitialPauseIntervals: [(start: TimeInterval, end: TimeInterval)] = [],
+        liveAudioMeter: MeetingLiveAudioMeter? = nil,
+        deepgramCredentialsProvider: MeetingDeepgramBackend.CredentialsProvider? = nil
     ) async throws {
         guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
         log.info("Starting meeting transcription engine capture_mode=\(captureMode.rawValue, privacy: .public)")
         storedInputDeviceUID = inputDeviceUID
+        storedAudioRecorder = audioRecorder
         retriedMicWithSystemDefault = false
         transcriptionReferenceDate = sessionStartedAt
+        attachedLiveAudioMeter = liveAudioMeter
+        liveAudioMeter?.reset()
+        let effectivePaused = initiallyPaused || isPaused
+        isPaused = effectivePaused
+        systemRestartGeneration = 0
+        drainingSystemTranscriberTask = nil
+        let timelineTracker = MeetingChannelTimelineTracker(startedUptime: sessionStartedUptime)
+        for interval in completedInitialPauseIntervals {
+            timelineTracker.setPaused(true, uptime: interval.start)
+            timelineTracker.setPaused(false, uptime: interval.end)
+            audioRecorder?.setPaused(true, uptime: interval.start)
+            audioRecorder?.setPaused(false, uptime: interval.end)
+        }
+        if effectivePaused {
+            let pauseUptime = initialPauseStartedUptime ?? ProcessInfo.processInfo.systemUptime
+            timelineTracker.setPaused(true, uptime: pauseUptime)
+            audioRecorder?.setPaused(true, uptime: pauseUptime)
+            liveAudioMeter?.setPaused(true)
+        }
+        channelTimelineTracker = timelineTracker
 
         // Online calls use separate ASR instances for mic and system audio.
         // Room mode is mic-only mixed-room audio, so it avoids grabbing system
@@ -147,10 +204,15 @@ final class MeetingTranscriptionEngine {
         guard MeetingBackendDownloader.isDownloaded(backendKind) else {
             throw MeetingTranscriptionBackendError.modelNotDownloaded(backendKind)
         }
-        let mic = MeetingBackendFactory.make(backendKind)
-        let sys = captureMode == .onlineCall ? MeetingBackendFactory.make(backendKind) : nil
+        let mic = MeetingBackendFactory.make(backendKind, deepgramCredentialsProvider: deepgramCredentialsProvider)
+        let sys = captureMode == .onlineCall
+            ? MeetingBackendFactory.make(backendKind, deepgramCredentialsProvider: deepgramCredentialsProvider)
+            : nil
+        // Loads alongside the ASR backends; awaited just before its channel starts.
+        let nemotronLoad = Task { await Self.loadNemotronDiarizer() }
         micBackend = mic
         systemBackend = sys
+        nemotronChannel = captureMode.usesRoomMicrophoneDiarization ? .mic : .system
         try await mic.prepare { [weak self] status in
             self?.log.info("Mic backend: \(status)")
         }
@@ -160,17 +222,10 @@ final class MeetingTranscriptionEngine {
             }
         }
 
-        let micVad = try await Task.detached(priority: .userInitiated) {
-            try DictationVADSegmenter.makeCachedManager()
-        }.value
-        let sysVad: VadManager?
-        if sys != nil {
-            sysVad = try await Task.detached(priority: .userInitiated) {
-                try DictationVADSegmenter.makeCachedManager()
-            }.value
-        } else {
-            sysVad = nil
-        }
+        let sharedVad = try await MeetingSharedModelStore.shared.acquireVadManager()
+        heldSharedVad = true
+        let micVad = sharedVad
+        let sysVad: VadManager? = sys != nil ? sharedVad : nil
 
         let locale = Self.locale(forTranscriptionLanguage: SettingsManager.shared.transcriptionLanguage)
         storedLocale = locale
@@ -178,8 +233,16 @@ final class MeetingTranscriptionEngine {
         // --- Mic channel ---
         let micLevelRef = OSAllocatedUnfairLock(initialState: Float(0))
         storedMicLevelRef = micLevelRef
-        let (micStream, micContinuation) = AsyncStream<AVAudioPCMBuffer>.makeStream()
-        storedMicContinuation = micContinuation
+        let (micStream, micContinuation) = AsyncStream<MeetingAudioStreamEvent>.makeStream(
+            bufferingPolicy: MeetingAudioStreamBackpressure.eventBufferingPolicy
+        )
+        let initialMicGeneration = timelineTracker.currentPauseGeneration
+        let micPauseGate = MeetingAudioPauseGate(
+            initiallyPaused: isPaused,
+            initialGeneration: initialMicGeneration,
+            continuation: micContinuation
+        )
+        storedMicPauseGate = micPauseGate
 
         let micDiarizer: MeetingSpeakerDiarizer?
         if captureMode.usesRoomMicrophoneDiarization {
@@ -201,6 +264,13 @@ final class MeetingTranscriptionEngine {
             roomDiarizer = nil
         }
 
+        let roomNemotron: MeetingNemotronDiarizer?
+        if captureMode.usesRoomMicrophoneDiarization {
+            roomNemotron = await adoptNemotronDiarizer(from: nemotronLoad)
+        } else {
+            roomNemotron = nil
+        }
+
         let micSpeaker: MeetingSpeaker = captureMode.usesRoomMicrophoneDiarization
             ? .participant(id: "SPEAKER_0")
             : .you
@@ -209,32 +279,27 @@ final class MeetingTranscriptionEngine {
         let micTranscriber = MeetingStreamingTranscriber(
             backend: mic,
             locale: locale,
+            language: SettingsManager.shared.transcriptionLanguage,
             vadManager: micVad,
             speaker: micSpeaker,
             channelLabel: micChannelLabel,
             diarizer: micDiarizer,
+            initialPauseGeneration: initialMicGeneration,
             onAudioSamples: { samples, uptime in
+                timelineTracker.recordFirstAudioIfNeeded(channel: .mic, captureUptime: uptime)
                 audioRecorder?.append(samples, channel: .mic, uptime: uptime)
-            }
-        ) { [weak self] (text: String, speaker: MeetingSpeaker, segmentStartOffset: TimeInterval) in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let referenceDate = self.transcriptionReferenceDate ?? Date()
-                let utterance = MeetingUtterance(
-                    text: text,
-                    speaker: speaker,
-                    timestamp: referenceDate.addingTimeInterval(segmentStartOffset)
-                )
-                self.onUtterance?(utterance)
-            }
-        }
+                roomNemotron?.feedAudio(samples)
+            },
+            onFinal: makeUtteranceHandler(channel: .mic)
+        )
         self.micTranscriber = micTranscriber
 
         try await setupMicEngine(
             inputDeviceUID: inputDeviceUID,
-            continuation: micContinuation,
+            pauseGate: micPauseGate,
             levelRef: micLevelRef
         )
+        micPauseGate.setPaused(isPaused, generation: timelineTracker.currentPauseGeneration)
         guard !isTornDown, !Task.isCancelled else {
             stopMicCaptureSource()
             throw CancellationError()
@@ -242,20 +307,11 @@ final class MeetingTranscriptionEngine {
         lastMicEngineStartAt = Date()
         micBufferTimestamp.withLock { $0 = Date() }
 
-        micTranscriberTask = Task.detached { [micTranscriber] in
-            await micTranscriber.run(stream: micStream)
+        micTranscriberTask = Task.detached(priority: .userInitiated) { [micTranscriber] in
+            await micTranscriber.run(eventStream: micStream)
         }
 
-        micLevelPollingTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(50))
-                guard let self else { break }
-                let level = micLevelRef.withLock { $0 }
-                if self.micLevel != level {
-                    self.micLevel = level
-                }
-            }
-        }
+        startLevelPolling(micLevelRef: micLevelRef)
 
         // --- Audio configuration change observer ---
         observeAudioConfigurationChanges()
@@ -286,11 +342,29 @@ final class MeetingTranscriptionEngine {
         systemCapture = capture
 
         let initialScope = resolveInitialCaptureScope()
-        let captureStreams: SystemAudioCapture.CaptureStreams
+        let initialGeneration = timelineTracker.currentPauseGeneration
+        let (sysStream, sysContinuation) = AsyncStream<MeetingAudioStreamEvent>.makeStream(
+            bufferingPolicy: MeetingAudioStreamBackpressure.eventBufferingPolicy
+        )
+        let systemPauseGate = MeetingAudioPauseGate(
+            initiallyPaused: isPaused,
+            initialGeneration: initialGeneration,
+            continuation: sysContinuation
+        )
+        storedSystemPauseGate = systemPauseGate
+        let captureStreams: SystemAudioCapture.EventCaptureStreams
         do {
-            captureStreams = try await capture.bufferStream(scope: initialScope)
+            captureStreams = try await capture.bufferEventStream(
+                scope: initialScope,
+                pauseGate: systemPauseGate,
+                eventStream: sysStream
+            )
         } catch {
             log.error("System audio capture failed, continuing mic-only: \(error.localizedDescription)")
+            systemPauseGate.finish()
+            if storedSystemPauseGate === systemPauseGate {
+                storedSystemPauseGate = nil
+            }
             systemCapture = nil
             systemTransport = nil
             usingProcessScope = false
@@ -302,11 +376,65 @@ final class MeetingTranscriptionEngine {
             onWarning?(error.localizedDescription)
             return
         }
+        guard !isTornDown, !Task.isCancelled else {
+            await capture.stop()
+            systemPauseGate.finish()
+            if (systemCapture as? SystemAudioCapture) === capture {
+                systemCapture = nil
+            }
+            if storedSystemPauseGate === systemPauseGate {
+                storedSystemPauseGate = nil
+            }
+            return
+        }
+        let syncedStartGeneration = timelineTracker.currentPauseGeneration
+        systemPauseGate.setPaused(isPaused, generation: syncedStartGeneration)
         systemTransport = captureStreams.resolvedDeviceTransport
         usingProcessScope = !captureStreams.isDeviceScoped
 
-        // Device-switch resilience only matters for device-scoped taps. Process-scoped
-        // taps read pre-routing and are already immune to output changes.
+        let systemDiarizer = await adoptNemotronDiarizer(from: nemotronLoad)
+        guard !isTornDown, !Task.isCancelled, (systemCapture as? SystemAudioCapture) === capture else {
+            await capture.stop()
+            systemPauseGate.finish()
+            if (systemCapture as? SystemAudioCapture) === capture {
+                systemCapture = nil
+            }
+            if storedSystemPauseGate === systemPauseGate {
+                storedSystemPauseGate = nil
+            }
+            systemDiarizer?.cleanup()
+            if finishedSpeakerTimeline?.diarizer === systemDiarizer {
+                finishedSpeakerTimeline = nil
+            }
+            return
+        }
+
+        let postDiarizerGeneration = timelineTracker.currentPauseGeneration
+        systemPauseGate.setPaused(isPaused, generation: postDiarizerGeneration)
+
+        let systemTranscriber = MeetingStreamingTranscriber(
+            backend: sys,
+            locale: locale,
+            language: SettingsManager.shared.transcriptionLanguage,
+            vadManager: sysVad,
+            speaker: MeetingSpeaker.them,
+            channelLabel: "system",
+            diarizer: systemDiarizer,
+            initialPauseGeneration: initialGeneration,
+            onAudioSamples: { samples, uptime in
+                timelineTracker.recordFirstAudioIfNeeded(channel: .system, captureUptime: uptime)
+                audioRecorder?.append(samples, channel: .system, uptime: uptime)
+            },
+            onFinal: makeUtteranceHandler(channel: .system)
+        )
+        self.systemTranscriber = systemTranscriber
+
+        systemTranscriberTask = Task.detached(priority: .userInitiated) { [systemTranscriber] in
+            await systemTranscriber.run(eventStream: captureStreams.systemAudio)
+        }
+
+        // Device-switch and process-scope listeners run only after the initial consumer
+        // is published so a concurrent restart can never be overwritten during startup.
         if captureStreams.isDeviceScoped {
             capture.startObservingDefaultOutputChanges { [weak self] in
                 Task { @MainActor [weak self] in
@@ -321,59 +449,142 @@ final class MeetingTranscriptionEngine {
             }
         }
 
-        // If process scope was requested but no meeting app was running, watch for
-        // one to launch and upgrade the tap when it does.
         if SettingsManager.shared.meetingProcessScopedTapsEnabled,
            !usingProcessScope,
            processResolver != nil {
             startProcessScopeBringUpWatcher()
         }
 
-        let systemTranscriber = MeetingStreamingTranscriber(
-            backend: sys,
-            locale: locale,
-            vadManager: sysVad,
-            speaker: MeetingSpeaker.them,
-            channelLabel: "system",
-            onAudioSamples: { samples, uptime in
-                audioRecorder?.append(samples, channel: .system, uptime: uptime)
-            }
-        ) { [weak self] (text: String, speaker: MeetingSpeaker, segmentStartOffset: TimeInterval) in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let referenceDate = self.transcriptionReferenceDate ?? Date()
-                let utterance = MeetingUtterance(
-                    text: text,
-                    speaker: speaker,
-                    timestamp: referenceDate.addingTimeInterval(segmentStartOffset)
-                )
-                self.onUtterance?(utterance)
-            }
-        }
-        self.systemTranscriber = systemTranscriber
-
-        systemTranscriberTask = Task.detached { [systemTranscriber] in
-            await systemTranscriber.run(stream: captureStreams.systemAudio)
-        }
-
-        systemLevelPollingTask = Task { [weak self, weak capture] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(50))
-                guard let self, let capture else { break }
-                let level = capture.audioLevel
-                if self.systemLevel != level {
-                    self.systemLevel = level
-                }
-            }
-        }
-
         startSystemSilenceWatchdog()
+
+        // Reconcile if default output switched while awaiting Nemotron diarizer load.
+        if captureStreams.isDeviceScoped,
+           let boundUID = captureStreams.boundDeviceUID,
+           let currentDefaultUID = SystemAudioCapture.currentDefaultOutputDeviceUID(),
+           currentDefaultUID != boundUID {
+            log.warning("Default output device changed during startup — restarting system audio tap")
+            await restartSystemCapture(scope: .device(nil))
+        }
 
         log.info("Meeting transcription engine started — mic + system channels active")
     }
 
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        isPaused = paused
+        let generation = channelTimelineTracker?.setPaused(paused, uptime: nowUptime) ?? 0
+        if paused {
+            systemSilenceStart = nil
+            storedMicPauseGate?.setPaused(true, generation: generation)
+            storedSystemPauseGate?.setPaused(true, generation: generation)
+            storedAudioRecorder?.setPaused(true, uptime: nowUptime)
+            attachedLiveAudioMeter?.setPaused(true)
+            micLevel = 0
+            systemLevel = 0
+        } else {
+            storedMicPauseGate?.setPaused(false, generation: generation)
+            storedSystemPauseGate?.setPaused(false, generation: generation)
+            storedAudioRecorder?.setPaused(false, uptime: nowUptime)
+            attachedLiveAudioMeter?.setPaused(false)
+            micBufferTimestamp.withLock { $0 = Date() }
+        }
+    }
+
+    private func startLevelPolling(micLevelRef: OSAllocatedUnfairLock<Float>) {
+        levelPollingTask?.cancel()
+        levelPollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let interval = MeetingLiveAudioMeter.pollingInterval(for: SystemLoadMonitor.shared.level)
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled else { break }
+                if self.isPaused {
+                    if self.micLevel != 0 { self.micLevel = 0 }
+                    if self.systemLevel != 0 { self.systemLevel = 0 }
+                    self.attachedLiveAudioMeter?.setPaused(true)
+                    continue
+                }
+                let rawMic = micLevelRef.withLock { $0 }
+                let rawSys: Float
+                if #available(macOS 14.2, *), let capture = self.systemCapture as? SystemAudioCapture {
+                    rawSys = capture.audioLevel
+                } else {
+                    rawSys = 0
+                }
+                if abs(self.micLevel - rawMic) > 0.008 || (rawMic == 0 && self.micLevel != 0) {
+                    self.micLevel = rawMic
+                }
+                if abs(self.systemLevel - rawSys) > 0.008 || (rawSys == 0 && self.systemLevel != 0) {
+                    self.systemLevel = rawSys
+                }
+                self.attachedLiveAudioMeter?.update(micLevel: rawMic, systemLevel: rawSys)
+            }
+        }
+    }
+
     nonisolated static func locale(forTranscriptionLanguage language: String) -> Locale {
         language == "auto" ? Locale.current : Locale(identifier: language)
+    }
+
+    private func makeUtteranceHandler(
+        channel: MeetingAudioRecorder.Channel
+    ) -> @Sendable (MeetingTranscribedSegment) async -> Void {
+        { [weak self] segment in
+            await self?.emitUtterance(segment, channel: channel)
+        }
+    }
+
+    private func emitUtterance(_ segment: MeetingTranscribedSegment, channel: MeetingAudioRecorder.Channel) {
+        let referenceDate = transcriptionReferenceDate ?? Date()
+        let leadingSilence = storedAudioRecorder?.leadingSilenceSeconds(for: channel)
+            ?? channelTimelineTracker?.leadingSilenceSeconds(for: channel)
+            ?? 0
+        let mediaOffset = max(0, leadingSilence + segment.start)
+        let pauseOffsetAdjustment = channelTimelineTracker?.wallClockPauseOffset(
+            forPauseGeneration: segment.pauseGeneration
+        ) ?? 0
+        let utterance = MeetingUtterance(
+            text: segment.text,
+            speaker: segment.speaker,
+            timestamp: referenceDate.addingTimeInterval(mediaOffset + pauseOffsetAdjustment),
+            mediaOffsetSeconds: mediaOffset
+        )
+        utteranceSpans.append(MeetingUtteranceSpan(
+            channel: channel,
+            text: segment.text,
+            timestamp: utterance.timestamp,
+            start: segment.start,
+            end: segment.end
+        ))
+        onUtterance?(utterance)
+    }
+
+    /// Optional: without the model, calls keep the plain "Them" label and
+    /// Room Mode keeps its live Sortformer labels.
+    private static func loadNemotronDiarizer() async -> MeetingNemotronDiarizer? {
+        guard MeetingNemotronDiarizer.isDownloaded() else { return nil }
+        let diarizer = MeetingNemotronDiarizer()
+        do {
+            try await diarizer.prepare()
+            return diarizer
+        } catch {
+            diarizer.cleanup()
+            Logger.resonant("MeetingTranscriptionEngine")
+                .warning("Nemotron 3 speaker diarization unavailable: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func adoptNemotronDiarizer(
+        from load: Task<MeetingNemotronDiarizer?, Never>
+    ) async -> MeetingNemotronDiarizer? {
+        let diarizer = await load.value
+        guard !isTornDown else {
+            diarizer?.cleanup()
+            return nil
+        }
+        nemotronDiarizer = diarizer
+        return diarizer
     }
 
     private func enrollRoomVoiceProfileIfAvailable(on diarizer: MeetingSpeakerDiarizer) async {
@@ -420,6 +631,10 @@ final class MeetingTranscriptionEngine {
     }
 
     private func tickSystemSilenceWatchdog() {
+        guard !isPaused else {
+            systemSilenceStart = nil
+            return
+        }
         guard let sessionStart = transcriptionReferenceDate else { return }
         guard Date().timeIntervalSince(sessionStart) > Self.systemSilenceStartGraceSeconds else { return }
 
@@ -551,7 +766,7 @@ final class MeetingTranscriptionEngine {
     /// requested scope without touching the mic, backend, or VAD.
     @available(macOS 14.2, *)
     private func restartSystemCapture(scope: SystemAudioCapture.CaptureScope) async {
-        guard !isSystemCaptureRestarting else { return }
+        guard !isTornDown, !isSystemCaptureRestarting else { return }
         guard let sys = systemBackend,
               let sysVad = storedSystemVadManager
         else {
@@ -561,29 +776,79 @@ final class MeetingTranscriptionEngine {
 
         isSystemCaptureRestarting = true
         defer { isSystemCaptureRestarting = false }
+        let restartGeneration = systemRestartGeneration
 
-        systemTranscriberTask?.cancel()
-        systemTranscriberTask = nil
-        systemLevelPollingTask?.cancel()
-        systemLevelPollingTask = nil
-
-        if let oldCapture = systemCapture as? SystemAudioCapture {
+        let oldCapture = systemCapture as? SystemAudioCapture
+        systemCapture = nil
+        storedSystemPauseGate?.finish()
+        storedSystemPauseGate = nil
+        if let oldCapture {
             await oldCapture.stop()
         }
-        systemCapture = nil
+
+        // Keep the outgoing consumer visible to `teardown` while draining so
+        // Stop never finalizes the diarizer or tears down backends mid-drain.
+        let previousTask = systemTranscriberTask
+        systemTranscriberTask = nil
+        drainingSystemTranscriberTask = previousTask
+        await previousTask?.value
+        if systemRestartGeneration == restartGeneration {
+            drainingSystemTranscriberTask = nil
+        }
+
+        guard !isTornDown, systemRestartGeneration == restartGeneration, !Task.isCancelled else {
+            return
+        }
 
         let newCapture = SystemAudioCapture()
         systemCapture = newCapture
 
-        let newStreams: SystemAudioCapture.CaptureStreams
+        let startGeneration = channelTimelineTracker?.currentPauseGeneration ?? 0
+        let (sysStream, sysContinuation) = AsyncStream<MeetingAudioStreamEvent>.makeStream(
+            bufferingPolicy: MeetingAudioStreamBackpressure.eventBufferingPolicy
+        )
+        let systemPauseGate = MeetingAudioPauseGate(
+            initiallyPaused: isPaused,
+            initialGeneration: startGeneration,
+            continuation: sysContinuation
+        )
+        storedSystemPauseGate = systemPauseGate
+        let newStreams: SystemAudioCapture.EventCaptureStreams
         do {
-            newStreams = try await newCapture.bufferStream(scope: scope)
+            newStreams = try await newCapture.bufferEventStream(
+                scope: scope,
+                pauseGate: systemPauseGate,
+                eventStream: sysStream
+            )
         } catch {
             log.error("Scope restart failed: \(error.localizedDescription)")
-            systemCapture = nil
-            onSystemAudioSilent?()
+            systemPauseGate.finish()
+            if storedSystemPauseGate === systemPauseGate {
+                storedSystemPauseGate = nil
+            }
+            if (systemCapture as? SystemAudioCapture) === newCapture {
+                systemCapture = nil
+            }
+            if !isTornDown {
+                onSystemAudioSilent?()
+            }
             return
         }
+
+        guard !isTornDown, systemRestartGeneration == restartGeneration, !Task.isCancelled else {
+            await newCapture.stop()
+            systemPauseGate.finish()
+            if storedSystemPauseGate === systemPauseGate {
+                storedSystemPauseGate = nil
+            }
+            if (systemCapture as? SystemAudioCapture) === newCapture {
+                systemCapture = nil
+            }
+            return
+        }
+
+        let syncedGeneration = channelTimelineTracker?.currentPauseGeneration ?? startGeneration
+        systemPauseGate.setPaused(isPaused, generation: syncedGeneration)
 
         systemTransport = newStreams.resolvedDeviceTransport
         usingProcessScope = !newStreams.isDeviceScoped
@@ -597,47 +862,43 @@ final class MeetingTranscriptionEngine {
         }
 
         let audioRecorder = storedAudioRecorder
+        let timelineTracker = channelTimelineTracker
         let locale = storedLocale ?? Self.locale(forTranscriptionLanguage: SettingsManager.shared.transcriptionLanguage)
+        // Continue the channel timeline where the old transcriber stopped, so
+        // timestamps keep moving forward and the shared diarizer stays aligned.
         let systemTranscriber = MeetingStreamingTranscriber(
             backend: sys,
             locale: locale,
+            language: SettingsManager.shared.transcriptionLanguage,
             vadManager: sysVad,
             speaker: MeetingSpeaker.them,
             channelLabel: "system-restart",
+            diarizer: nemotronDiarizer,
+            initialSampleOffset: self.systemTranscriber?.ingestedSampleCount ?? 0,
+            initialPauseGeneration: startGeneration,
             onAudioSamples: { samples, uptime in
+                timelineTracker?.recordFirstAudioIfNeeded(channel: .system, captureUptime: uptime)
                 audioRecorder?.append(samples, channel: .system, uptime: uptime)
-            }
-        ) { [weak self] (text: String, speaker: MeetingSpeaker, segmentStartOffset: TimeInterval) in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let referenceDate = self.transcriptionReferenceDate ?? Date()
-                let utterance = MeetingUtterance(
-                    text: text,
-                    speaker: speaker,
-                    timestamp: referenceDate.addingTimeInterval(segmentStartOffset)
-                )
-                self.onUtterance?(utterance)
-            }
-        }
+            },
+            onFinal: makeUtteranceHandler(channel: .system)
+        )
         self.systemTranscriber = systemTranscriber
 
-        systemTranscriberTask = Task.detached { [systemTranscriber] in
-            await systemTranscriber.run(stream: newStreams.systemAudio)
-        }
-
-        systemLevelPollingTask = Task { [weak self, weak newCapture] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(50))
-                guard let self, let newCapture else { break }
-                let level = newCapture.audioLevel
-                if self.systemLevel != level {
-                    self.systemLevel = level
-                }
-            }
+        systemTranscriberTask = Task.detached(priority: .userInitiated) { [systemTranscriber] in
+            await systemTranscriber.run(eventStream: newStreams.systemAudio)
         }
 
         systemSilenceStart = nil
         systemSilenceWatchdogTripped = false
+
+        if newStreams.isDeviceScoped,
+           let boundUID = newStreams.boundDeviceUID,
+           let currentDefaultUID = SystemAudioCapture.currentDefaultOutputDeviceUID(),
+           currentDefaultUID != boundUID {
+            Task { @MainActor [weak self] in
+                await self?.handleSystemAudioDeviceChanged()
+            }
+        }
 
         let scopeLabel = newStreams.isDeviceScoped ? "device" : "process"
         log.info("System capture scope restart complete (scope: \(scopeLabel, privacy: .public))")
@@ -647,6 +908,7 @@ final class MeetingTranscriptionEngine {
 
     func switchMicrophoneInput(to inputDeviceUID: String?) {
         storedInputDeviceUID = inputDeviceUID
+        failedMicrophoneUIDs.removeAll()
         retriedMicWithSystemDefault = false
         let routeLabel = inputDeviceUID == nil ? "system default" : "selected input"
         log.notice("Switching meeting microphone route to \(routeLabel, privacy: .public)")
@@ -688,9 +950,9 @@ final class MeetingTranscriptionEngine {
     private func restartMicEngine(attempt: Int = 1) {
         guard !isTornDown else { return }
         guard isRestarting.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
-        guard let continuation = storedMicContinuation,
+        guard let pauseGate = storedMicPauseGate,
               let levelRef = storedMicLevelRef else {
-            log.error("Cannot restart mic engine — missing continuation or level ref")
+            log.error("Cannot restart mic engine — missing pause gate or level ref")
             isRestarting.withLock { $0 = false }
             return
         }
@@ -715,7 +977,7 @@ final class MeetingTranscriptionEngine {
             do {
                 try await self.setupMicEngine(
                     inputDeviceUID: self.storedInputDeviceUID,
-                    continuation: continuation,
+                    pauseGate: pauseGate,
                     levelRef: levelRef
                 )
                 guard !self.isTornDown else {
@@ -756,13 +1018,18 @@ final class MeetingTranscriptionEngine {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled else { break }
+                if self.isPaused {
+                    self.micBufferTimestamp.withLock { $0 = Date() }
+                    continue
+                }
 
                 let lastBuffer = self.micBufferTimestamp.withLock { $0 }
                 let elapsed = Date().timeIntervalSince(lastBuffer)
 
                 if elapsed > Self.healthTimeoutSeconds && !self.isRestarting.withLock({ $0 }) {
-                    if self.storedInputDeviceUID != nil,
+                    if let failedUID = self.storedInputDeviceUID,
                        !self.retriedMicWithSystemDefault {
+                        self.failedMicrophoneUIDs.insert(failedUID)
                         self.retriedMicWithSystemDefault = true
                         self.storedInputDeviceUID = nil
                         self.log.error("No mic buffer for \(Int(elapsed))s from selected input — retrying with system default microphone")
@@ -778,11 +1045,15 @@ final class MeetingTranscriptionEngine {
 
     // MARK: - Teardown
 
-    /// Strict teardown order: cancel consumers → stop audio sources → release backends.
-    func teardown() async {
-        log.info("Tearing down meeting transcription engine")
+    /// Teardown sequence:
+    /// - Normal stop (`discard == false`): stop producers, finish input streams, await full drain
+    ///   of trailing speech + queued ASR segments + `onFinal` delivery, then release backends.
+    /// - Discard (`discard == true`): stop producers and cancel consumer tasks immediately.
+    func teardown(discard: Bool = false) async {
+        log.info("Tearing down meeting transcription engine discard=\(discard, privacy: .public)")
         // Set first so any in-flight restart task aborts before touching audio.
         isTornDown = true
+        systemRestartGeneration &+= 1
 
         // Remove config change observer
         if let observer = configChangeObserver {
@@ -790,27 +1061,15 @@ final class MeetingTranscriptionEngine {
             configChangeObserver = nil
         }
 
-        // Cancel any pending mic-engine restart so it can't reopen the mic
-        // after we've torn down. Without this, a 500ms restart delay scheduled
-        // moments before stop can race ahead and reactivate the microphone.
+        // Cancel watchdogs, timers, and pending restarts
         pendingMicRestartTask?.cancel()
         pendingMicRestartTask = nil
-
-        // Cancel health watchdog
         healthWatchdogTask?.cancel()
         healthWatchdogTask = nil
-
-        // 1. Cancel consumer tasks
-        micTranscriberTask?.cancel()
-        micTranscriberTask = nil
-        systemTranscriberTask?.cancel()
-        systemTranscriberTask = nil
-        micTranscriber = nil
-        systemTranscriber = nil
-        micLevelPollingTask?.cancel()
-        micLevelPollingTask = nil
-        systemLevelPollingTask?.cancel()
-        systemLevelPollingTask = nil
+        levelPollingTask?.cancel()
+        levelPollingTask = nil
+        attachedLiveAudioMeter?.reset()
+        attachedLiveAudioMeter = nil
         systemSilenceWatchdogTask?.cancel()
         systemSilenceWatchdogTask = nil
         processScopeBringUpTask?.cancel()
@@ -818,32 +1077,72 @@ final class MeetingTranscriptionEngine {
         processResolver?.stop()
         processResolver = nil
 
-        // 2. Stop mic source (removeTap/stop session → nil)
+        // 1. Stop producers and close input streams
         stopMicCaptureSource()
+        storedMicPauseGate?.finish()
+        storedMicPauseGate = nil
 
-        // 3. Stop system capture (finishes stream continuation)
         if #available(macOS 14.2, *), let capture = systemCapture as? SystemAudioCapture {
             await capture.stop()
         }
+        storedSystemPauseGate?.finish()
+        storedSystemPauseGate = nil
         systemCapture = nil
 
-        // 4. Release backends after capture is already stopped. Shared-model
-        // release can take a moment, so keep it off the user-visible stop path.
+        // 2. Drain or cancel consumer tasks BEFORE releasing backends or VAD weights
+        let micTask = micTranscriberTask
+        let sysTask = systemTranscriberTask
+        let drainingSysTask = drainingSystemTranscriberTask
+        micTranscriberTask = nil
+        systemTranscriberTask = nil
+        drainingSystemTranscriberTask = nil
+        micTranscriber = nil
+        systemTranscriber = nil
+
+        if discard {
+            micTask?.cancel()
+            sysTask?.cancel()
+            drainingSysTask?.cancel()
+        }
+        await micTask?.value
+        await drainingSysTask?.value
+        await sysTask?.value
+
+        isPaused = false
+        channelTimelineTracker = nil
+
+        // 3. Finalize diarization & release shared models safely off-main
         let mic = micBackend
         let sys = systemBackend
         roomDiarizer?.cleanup()
         roomDiarizer = nil
+        if let nemotronDiarizer {
+            do {
+                try nemotronDiarizer.finish()
+                finishedSpeakerTimeline = FinishedSpeakerTimeline(
+                    channel: nemotronChannel,
+                    diarizer: nemotronDiarizer,
+                    keepsYou: nemotronChannel == .mic
+                )
+            } catch {
+                nemotronDiarizer.cleanup()
+                log.warning("Nemotron 3 timeline could not be finished: \(error.localizedDescription)")
+            }
+            self.nemotronDiarizer = nil
+        }
         micBackend = nil
         systemBackend = nil
-        if mic != nil || sys != nil {
+        let releaseVad = heldSharedVad
+        heldSharedVad = false
+        if mic != nil || sys != nil || releaseVad {
             Task.detached(priority: .utility) {
                 if let mic { await mic.tearDown() }
                 if let sys { await sys.tearDown() }
+                if releaseVad { await MeetingSharedModelStore.shared.releaseVadManager() }
             }
         }
 
-        // 5. Clear stored state
-        storedMicContinuation = nil
+        // 4. Clear stored state
         storedMicLevelRef = nil
         transcriptionReferenceDate = nil
         storedSystemVadManager = nil
@@ -852,6 +1151,7 @@ final class MeetingTranscriptionEngine {
         isSystemCaptureRestarting = false
         usingProcessScope = false
         retriedMicWithSystemDefault = false
+        failedMicrophoneUIDs.removeAll()
 
         micLevel = 0
         systemLevel = 0
@@ -866,7 +1166,7 @@ final class MeetingTranscriptionEngine {
     /// orchestration; the source owns hardware-specific capture details.
     private func setupMicEngine(
         inputDeviceUID: String?,
-        continuation: AsyncStream<AVAudioPCMBuffer>.Continuation,
+        pauseGate: MeetingAudioPauseGate,
         levelRef: OSAllocatedUnfairLock<Float>
     ) async throws {
         let permissionStatus = MeetingMicrophoneCapturePermission.statusDescription()
@@ -884,39 +1184,84 @@ final class MeetingTranscriptionEngine {
             isTaskCancelled: Task.isCancelled
         ) else { throw CancellationError() }
 
+        let (_, unusedLegacyContinuation) = AsyncStream<AVAudioPCMBuffer>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let context = MeetingMicrophoneCaptureContext(
-            continuation: continuation,
+            continuation: unusedLegacyContinuation,
+            pauseGate: pauseGate,
             levelRef: levelRef,
             bufferTimestamp: micBufferTimestamp,
             log: log
         )
-        let route = MeetingMicrophoneCaptureRoute.resolve(inputDeviceUID: inputDeviceUID)
-        let source = MeetingMicrophoneCaptureSourceFactory.make(
-            inputDeviceUID: inputDeviceUID,
-            context: context
-        )
+        let selection: MicrophoneSelection
+        let resolvedAutoDevice: AudioInputDevice?
+        if let inputDeviceUID {
+            selection = .device(inputDeviceUID)
+            resolvedAutoDevice = nil
+        } else if retriedMicWithSystemDefault {
+            // Health-watchdog recovery explicitly requested system default; never auto-pick a failed running mic.
+            selection = .systemDefault
+            resolvedAutoDevice = nil
+        } else if !SettingsManager.shared.meetingUseSelectedMicrophone {
+            let runningUIDs = await Task.detached(priority: .userInitiated) {
+                CoreAudioMeetingAudioSignalSource.runningInputDeviceUIDs()
+            }.value
+            guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
+            resolvedAutoDevice = await AudioInputDeviceManager.resolveMeetingMicrophone(
+                using: SettingsManager.shared,
+                runningDeviceUIDs: runningUIDs,
+                excluding: failedMicrophoneUIDs
+            )
+            selection = resolvedAutoDevice.map { .device($0.id) } ?? .systemDefault
+        } else {
+            selection = .systemDefault
+            resolvedAutoDevice = nil
+        }
+
+        let candidates: [AudioInputDevice]
+        if let resolvedAutoDevice {
+            candidates = [resolvedAutoDevice]
+        } else {
+            let primary = await AudioInputDeviceManager.configuredCandidates(
+                using: SettingsManager.shared,
+                selection: selection,
+                excluding: failedMicrophoneUIDs
+            )
+            if primary.isEmpty && !failedMicrophoneUIDs.isEmpty {
+                candidates = await AudioInputDeviceManager.configuredCandidates(
+                    using: SettingsManager.shared,
+                    selection: selection
+                )
+            } else {
+                candidates = primary
+            }
+        }
+        guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
+        guard let device = candidates.first else { throw MeetingAudioCaptureError.noInputDevice }
+        let source = MeetingMicrophoneCaptureSourceFactory.make(inputDeviceUID: device.id, context: context)
 
         do {
             try await startMicCaptureSource(source)
-            onMicrophoneInputChanged?(source.displayName, source.usesSystemDefault)
-            log.notice("Mic capture source started system_default=\(source.usesSystemDefault, privacy: .public)")
+            let resolvedUID = source.resolvedDeviceUID ?? device.id
+            storedInputDeviceUID = resolvedUID
+            onMicrophoneInputChanged?(resolvedUID, source.displayName, source.usesSystemDefault)
             return
         } catch {
             guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
-            guard !route.usesSystemDefault else { throw error }
-            retriedMicWithSystemDefault = true
-            storedInputDeviceUID = nil
-            onWarning?("Selected microphone could not start. Using the system default microphone.")
-            log.error("Selected mic capture source failed: \(error.localizedDescription)")
+            let fallbackCandidates = await AudioInputDeviceManager.configuredCandidates(
+                using: SettingsManager.shared,
+                selection: selection,
+                excluding: failedMicrophoneUIDs.union([device.id])
+            )
+            guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
+            guard let fallbackDevice = fallbackCandidates.first else { throw error }
+            let fallback = MeetingMicrophoneCaptureSourceFactory.make(inputDeviceUID: fallbackDevice.id, context: context)
+            try await startMicCaptureSource(fallback)
+            let resolvedUID = fallback.resolvedDeviceUID ?? fallbackDevice.id
+            storedInputDeviceUID = resolvedUID
+            retriedMicWithSystemDefault = fallback.usesSystemDefault
+            onWarning?("Microphone unavailable. Using \(fallbackDevice.name). Your preference is saved.")
+            onMicrophoneInputChanged?(resolvedUID, fallback.displayName, fallback.usesSystemDefault)
         }
-
-        let fallback = MeetingMicrophoneCaptureSourceFactory.make(
-            inputDeviceUID: nil,
-            context: context
-        )
-        try await startMicCaptureSource(fallback)
-        onMicrophoneInputChanged?(fallback.displayName, fallback.usesSystemDefault)
-        log.notice("Mic capture source started system_default=true")
     }
 
     /// Installs ownership before suspension so teardown can always enqueue a

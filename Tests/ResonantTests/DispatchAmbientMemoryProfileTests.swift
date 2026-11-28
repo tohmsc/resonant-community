@@ -161,7 +161,7 @@ final class DispatchAmbientMemoryProfileTests: XCTestCase {
             bundleId: "com.apple.Terminal",
             kind: .terminal,
             fieldKind: .terminal,
-            windowTitle: "Conductor - feature-branch"
+            windowTitle: "Conductor - rabat"
         )
         let log = dispatchLog(
             command: "ask Devin to fix dispatch commands",
@@ -169,7 +169,7 @@ final class DispatchAmbientMemoryProfileTests: XCTestCase {
             action: .delegateToAgent(
                 agent: .devin,
                 prompt: "ask Devin to fix dispatch commands",
-                context: "Workspace: /Users/dev/conductor/workspaces/example-project/feature-branch"
+                context: "Workspace: /Users/example/conductor/workspaces/parakeet-swift/rabat"
             ),
             routeCard: agentCard(),
             timestamp: now.addingTimeInterval(-120)
@@ -192,7 +192,7 @@ final class DispatchAmbientMemoryProfileTests: XCTestCase {
         }
         XCTAssertEqual(agent, .devin)
         XCTAssertEqual(prompt, "clean this up")
-        XCTAssertTrue(explicitContext?.contains("feature-branch") == true)
+        XCTAssertTrue(explicitContext?.contains("rabat") == true)
     }
 
     private func dispatchLog(

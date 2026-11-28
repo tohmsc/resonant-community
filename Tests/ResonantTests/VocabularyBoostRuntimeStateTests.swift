@@ -20,7 +20,7 @@ final class VocabularyBoostRuntimeStateTests: XCTestCase {
                 liveAdapterSupportsBoosting: false,
                 expected: .unsupportedModel
             ),
-            Scenario(name: "low latency", lowLatencyMode: true, expected: .lowLatencyPaused),
+            Scenario(name: "instant on preserves recognition", lowLatencyMode: true, expected: .eligible),
             Scenario(
                 name: "explicit non-English",
                 selectedLanguage: "de",
@@ -68,7 +68,7 @@ final class VocabularyBoostRuntimeStateTests: XCTestCase {
         )] = [
             ("no terms", true, false, "en", 0, .noEligibleTerms),
             ("unsupported adapter", false, false, "en", 1, .unsupportedModel),
-            ("low latency", true, true, "en", 1, .lowLatencyPaused),
+            ("instant on", true, true, "en", 1, .eligible),
             ("non-English", true, false, "fr", 1, .unsupportedLanguage),
         ]
 
@@ -122,7 +122,7 @@ final class VocabularyBoostRuntimeStateTests: XCTestCase {
         XCTAssertEqual(off.applicability, .off)
         XCTAssertEqual(off.helper.recoveryAction, .download)
         XCTAssertTrue(off.helper.detail.contains("98 MB"))
-        XCTAssertTrue(off.helper.detail.contains("Choose Download"))
+        XCTAssertTrue(off.helper.detail.contains("Automatic download waits"))
     }
 
     // Removed: testUsesLiveActiveAdapterNotStaleSavedSelection. Its

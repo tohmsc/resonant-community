@@ -460,6 +460,8 @@ final class DictationCorrectionEvent {
     var editedTextPreview: String
     var correctionsJSON: String?
     var hadCorrection: Bool
+    /// Optional for lightweight migration of existing correction logs.
+    var jevReviewJSON: String? = nil
 
     init(
         id: UUID = UUID(),

@@ -9,6 +9,8 @@ struct BulletTextView: NSViewRepresentable {
     @Binding var text: String
     var minHeight: CGFloat = 100
     var maintainsBulletList = false
+    var fontSize: CGFloat = 13.5
+    var onBookmarkShortcut: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
@@ -19,6 +21,11 @@ struct BulletTextView: NSViewRepresentable {
         scrollView.backgroundColor = .clear
         scrollView.borderType = .noBorder
 
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 4
+        paragraphStyle.paragraphSpacing = 3
+        let font = NSFont.systemFont(ofSize: fontSize)
+
         let textView = BulletAwareTextView()
         textView.delegate = context.coordinator
         textView.allowsUndo = true
@@ -27,8 +34,14 @@ struct BulletTextView: NSViewRepresentable {
         textView.isSelectable = true
         textView.drawsBackground = false
         textView.backgroundColor = .clear
-        textView.font = .systemFont(ofSize: 13)
-        textView.textContainerInset = NSSize(width: 4, height: 4)
+        textView.font = font
+        textView.defaultParagraphStyle = paragraphStyle
+        textView.typingAttributes = [
+            .font: font,
+            .paragraphStyle: paragraphStyle,
+            .foregroundColor: NSColor.labelColor,
+        ]
+        textView.textContainerInset = NSSize(width: 4, height: 6)
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.isVerticallyResizable = true
@@ -36,6 +49,9 @@ struct BulletTextView: NSViewRepresentable {
         textView.minSize = NSSize(width: 0, height: minHeight)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.string = text
+        textView.onCommandShortcut = { [weak coordinator = context.coordinator] event, tv in
+            coordinator?.handleKeyEquivalent(event, in: tv) ?? false
+        }
 
         scrollView.documentView = textView
         context.coordinator.textView = textView
@@ -44,12 +60,16 @@ struct BulletTextView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
-        guard let textView = scrollView.documentView as? NSTextView else { return }
+        guard let textView = scrollView.documentView as? BulletAwareTextView else { return }
         if textView.string != text {
             let selection = textView.selectedRange()
             textView.string = text
             let clamped = min(selection.location, textView.string.count)
             textView.setSelectedRange(NSRange(location: clamped, length: 0))
+        }
+        let targetFont = NSFont.systemFont(ofSize: fontSize)
+        if textView.font != targetFont {
+            textView.font = targetFont
         }
     }
 
@@ -121,7 +141,9 @@ struct BulletTextView: NSViewRepresentable {
             ) else { return false }
 
             let indent = (linePrefix as NSString).substring(with: match.range(at: 1))
-            let bullet = (linePrefix as NSString).substring(with: match.range(at: 2))
+            let checklistPrefix = match.range(at: 2).location != NSNotFound
+                ? "- [ ] "
+                : "\((linePrefix as NSString).substring(with: match.range(at: 3))) "
             let afterBullet = (linePrefix as NSString).substring(from: match.range.length)
             let isEmptyBullet = afterBullet.trimmingCharacters(in: .whitespaces).isEmpty
                 && Self.restOfLineIsEmpty(ns: ns, lineRange: lineRange, caret: selection.location)
@@ -134,11 +156,64 @@ struct BulletTextView: NSViewRepresentable {
                 return true
             }
 
-            let continuation = "\n\(indent)\(bullet) "
+            let continuation = "\n\(indent)\(checklistPrefix)"
             guard tv.shouldChangeText(in: selection, replacementString: continuation) else { return false }
             tv.replaceCharacters(in: selection, with: continuation)
             tv.didChangeText()
             return true
+        }
+
+        func handleKeyEquivalent(_ event: NSEvent, in tv: NSTextView) -> Bool {
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return false }
+
+            if modifiers == [.command], chars == "b" {
+                if let onBookmarkShortcut = parent.onBookmarkShortcut {
+                    onBookmarkShortcut()
+                } else {
+                    wrapSelectionWithBold(in: tv)
+                }
+                return true
+            }
+
+            if modifiers == [.command, .shift], chars == "l" {
+                toggleChecklistAtCurrentLine(in: tv)
+                return true
+            }
+
+            return false
+        }
+
+        private func wrapSelectionWithBold(in tv: NSTextView) {
+            let range = tv.selectedRange()
+            let ns = tv.string as NSString
+            let selected = ns.substring(with: range)
+            let wrapped = selected.isEmpty ? "****" : "**\(selected)**"
+            guard tv.shouldChangeText(in: range, replacementString: wrapped) else { return }
+            tv.replaceCharacters(in: range, with: wrapped)
+            let cursor = selected.isEmpty ? range.location + 2 : range.location + (wrapped as NSString).length
+            tv.setSelectedRange(NSRange(location: cursor, length: 0))
+            tv.didChangeText()
+        }
+
+        private func toggleChecklistAtCurrentLine(in tv: NSTextView) {
+            let selection = tv.selectedRange()
+            let ns = tv.string as NSString
+            let lineRange = ns.lineRange(for: NSRange(location: selection.location, length: 0))
+            let line = ns.substring(with: lineRange)
+            let updated: String
+            if line.hasPrefix("- [ ] ") {
+                updated = "- [x] " + line.dropFirst(6)
+            } else if line.hasPrefix("- [x] ") || line.hasPrefix("- [X] ") {
+                updated = "- " + line.dropFirst(6)
+            } else if line.hasPrefix("- ") {
+                updated = "- [ ] " + line.dropFirst(2)
+            } else {
+                updated = "- [ ] " + line
+            }
+            guard tv.shouldChangeText(in: lineRange, replacementString: updated) else { return }
+            tv.replaceCharacters(in: lineRange, with: updated)
+            tv.didChangeText()
         }
 
         private func insertInitialBullet(in tv: NSTextView) {
@@ -178,14 +253,14 @@ struct BulletTextView: NSViewRepresentable {
         }
 
         private static let bulletRegex: NSRegularExpression = {
-            try! NSRegularExpression(pattern: "^([ \\t]*)([-•*])[ \\t]")
+            try! NSRegularExpression(pattern: "^([ \\t]*)(?:(- \\[[ xX]\\])|([-•*]))[ \\t]")
         }()
 
         private static func bulletizedReplacement(_ replacement: String) -> String {
             let lines = replacement.components(separatedBy: .newlines)
             let bulletized = lines.map { line -> String in
                 if line.isEmpty { return "- " }
-                if line.range(of: #"^[ \t]*[-•*][ \t]"#, options: .regularExpression) != nil {
+                if line.range(of: #"^[ \t]*(?:- \[[ xX]\]|[-•*])[ \t]"#, options: .regularExpression) != nil {
                     return line
                 }
                 return "- \(line)"
@@ -203,7 +278,17 @@ struct BulletTextView: NSViewRepresentable {
 }
 
 private final class BulletAwareTextView: NSTextView {
+    var onCommandShortcut: ((NSEvent, NSTextView) -> Bool)?
+
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self,
+           onCommandShortcut?(event, self) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }

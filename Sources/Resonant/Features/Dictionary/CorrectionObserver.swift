@@ -142,6 +142,7 @@ final class CorrectionObserver {
         let boostAudit: VocabularyBoostAudit?
         let capabilities: LearningCapabilities
         let appliedStylePolicy: AppliedStylePolicy
+        let transcriptionLanguage: String?
         let readbackMethod: CorrectionReadbackMethod
         /// Legacy synchronous observations have no registered persisted attempt
         /// and are quality-only. Every delivery-backed async observation must
@@ -168,6 +169,7 @@ final class CorrectionObserver {
             boostAudit: VocabularyBoostAudit? = nil,
             capabilities: LearningCapabilities,
             appliedStylePolicy: AppliedStylePolicy,
+            transcriptionLanguage: String? = nil,
             readbackMethod: CorrectionReadbackMethod,
             requiresPersistedOutcomeFinalization: Bool = true,
             timestamp: Date
@@ -188,6 +190,7 @@ final class CorrectionObserver {
             self.boostAudit = boostAudit
             self.capabilities = capabilities
             self.appliedStylePolicy = appliedStylePolicy
+            self.transcriptionLanguage = transcriptionLanguage
             self.readbackMethod = readbackMethod
             self.requiresPersistedOutcomeFinalization = requiresPersistedOutcomeFinalization
             self.timestamp = timestamp
@@ -314,7 +317,8 @@ final class CorrectionObserver {
         contextPacket: ContextPacket? = nil,
         qualityTrace: DictationQualityTrace? = nil,
         boostAudit: VocabularyBoostAudit? = nil,
-        appliedStylePolicy: AppliedStylePolicy
+        appliedStylePolicy: AppliedStylePolicy,
+        transcriptionLanguage: String? = nil
     ) async {
         let admissionGeneration = beginTrackedObservationAdmission()
         defer { endTrackedObservationAdmission() }
@@ -341,6 +345,7 @@ final class CorrectionObserver {
             boostAudit: boostAudit,
             capabilities: admissionFailure == nil ? capabilities : .none,
             appliedStylePolicy: appliedStylePolicy,
+            transcriptionLanguage: transcriptionLanguage,
             readbackMethod: .receipt,
             timestamp: Date()
         )
@@ -423,7 +428,8 @@ final class CorrectionObserver {
         qualityTrace: DictationQualityTrace? = nil,
         boostAudit: VocabularyBoostAudit? = nil,
         capabilities: LearningCapabilities,
-        appliedStylePolicy: AppliedStylePolicy
+        appliedStylePolicy: AppliedStylePolicy,
+        transcriptionLanguage: String? = nil
     ) async -> Bool {
         let admissionGeneration = beginTrackedObservationAdmission()
         defer { endTrackedObservationAdmission() }
@@ -448,6 +454,7 @@ final class CorrectionObserver {
             boostAudit: boostAudit,
             capabilities: capabilities,
             appliedStylePolicy: appliedStylePolicy,
+            transcriptionLanguage: transcriptionLanguage,
             readbackMethod: .correctionHotSnapshot,
             timestamp: Date()
         )
@@ -471,6 +478,7 @@ final class CorrectionObserver {
             return false
         }
         guard let attribution = deliveryOutcome.deliveryAttribution else {
+            Self.logIdentityFailure(.missingAttribution)
             await recordObservation(
                 candidate,
                 status: .insufficientIdentity,
@@ -584,6 +592,7 @@ final class CorrectionObserver {
             boostAudit: candidate.boostAudit,
             capabilities: candidate.capabilities,
             appliedStylePolicy: candidate.appliedStylePolicy,
+            transcriptionLanguage: candidate.transcriptionLanguage,
             readbackMethod: .correctionHotSnapshot,
             timestamp: candidate.timestamp
         )
@@ -750,6 +759,11 @@ final class CorrectionObserver {
     func captureProvisionalSampleForTesting() async {
         guard let observationID = pendingObservation?.id else { return }
         _ = await recordProvisionalSample(observationID: observationID)
+    }
+
+    func expirePendingObservationForTesting() async {
+        guard let observationID = pendingObservation?.id else { return }
+        await expireObservation(id: observationID)
     }
 
     var activeObservationAdmissionCountForTesting: Int {
@@ -1268,6 +1282,7 @@ final class CorrectionObserver {
     private func readback(for observation: PendingObservation) async -> ReadbackResult {
         if let receipt = observation.deliveryReceipt {
             guard let attribution = observation.deliveryAttribution else {
+                Self.logIdentityFailure(.missingAttribution)
                 return ReadbackResult(
                     fieldContent: nil,
                     failureStatus: .insufficientIdentity
@@ -1373,7 +1388,8 @@ final class CorrectionObserver {
 
         let extraction = CorrectionDiffEngine.extractWithSuggestions(
             original: original,
-            edited: pastedRegion
+            edited: pastedRegion,
+            language: observation.transcriptionLanguage
         )
         let corrections = extraction.corrections
         let finalizationResult = await recordObservation(
@@ -1438,7 +1454,23 @@ final class CorrectionObserver {
         }
 
         log.info("Auto-learn: detected \(corrections.count) correction(s)")
-        let storedCorrectionPairs = corrections.map {
+        // Deduplicate identical correction pairs within a single dictation edit
+        // so repeating the same fix in one utterance ("labs labs labs" →
+        // "Alabs Alabs Alabs") counts as one piece of evidence in both
+        // DictionaryStore and PersonalizationMemoryStore.
+        var seenPairs: Set<String> = []
+        var uniqueCorrections: [CorrectionDiffEngine.Candidate] = []
+        for candidate in corrections {
+            let spokenKey = CorrectionDiffEngine.normalize(candidate.spoken).lowercased()
+            let normalizedWritten = CorrectionDiffEngine.normalize(candidate.written)
+            let writtenKey = normalizedWritten.lowercased() == spokenKey
+                ? normalizedWritten
+                : normalizedWritten.lowercased()
+            let pairKey = "\(spokenKey)\u{0}\(writtenKey)"
+            guard seenPairs.insert(pairKey).inserted else { continue }
+            uniqueCorrections.append(candidate)
+        }
+        let storedCorrectionPairs = uniqueCorrections.map {
             StoredCorrectionPair(
                 spoken: $0.spoken,
                 written: $0.written,
@@ -1446,7 +1478,7 @@ final class CorrectionObserver {
             )
         }
 
-        for candidate in corrections {
+        for candidate in uniqueCorrections {
             dictionaryStore.recordAutoCorrection(
                 spoken: candidate.spoken,
                 written: candidate.written,
@@ -1466,13 +1498,13 @@ final class CorrectionObserver {
             ctcAppliedTerms: observation.boostAudit?.appliedTerms ?? []
         ))
 
-        // Words not corrected get an uncorrected bump — batch save after the loop
-        let correctedSpoken = Set(corrections.map { CorrectionDiffEngine.normalize($0.spoken).lowercased() })
-        for word in CorrectionDiffEngine.tokenize(original) {
-            let norm = CorrectionDiffEngine.normalize(word).lowercased()
-            if !correctedSpoken.contains(norm) {
-                dictionaryStore.recordUncorrected(spoken: word)
-            }
+        // Words left untouched get an uncorrected bump — batch save after the loop.
+        // Use the alignment's exact unchanged token indices so neither a learned
+        // correction nor an unlearned rewrite ("labs" → "facilities") is mistaken
+        // for leaving the original token alone.
+        for (index, word) in CorrectionDiffEngine.tokenize(original).enumerated()
+        where extraction.unchangedOriginalTokenIndices.contains(index) {
+            dictionaryStore.recordUncorrected(spoken: word)
         }
         await dictionaryStore.saveChanges()
     }
@@ -1622,7 +1654,10 @@ final class CorrectionObserver {
         receipt: PasteManager.DeliveryReceipt,
         attribution: PasteManager.DeliveryAttribution?
     ) -> CorrectionObservationStatus? {
-        guard let attribution else { return .insufficientIdentity }
+        guard let attribution else {
+            logIdentityFailure(.missingAttribution)
+            return .insufficientIdentity
+        }
 
         let sensitivityValues = [
             attribution.isSensitiveInput,
@@ -1640,6 +1675,7 @@ final class CorrectionObserver {
               attribution.isSensitiveInput == false,
               fingerprint.isSensitiveInput == false,
               receipt.anchor == attribution.anchor else {
+            logIdentityFailure(.incompleteReceipt)
             return .insufficientIdentity
         }
         guard receipt.targetProcessIdentifier == attribution.targetProcessIdentifier else {
@@ -1653,7 +1689,8 @@ final class CorrectionObserver {
             processIdentifier: receipt.targetProcessIdentifier,
             bundleIdentifier: receiptBundleIdentifier,
             isSensitiveInput: attribution.isSensitiveInput,
-            fingerprint: fingerprint
+            fingerprint: fingerprint,
+            elementIdentity: receipt.elementIdentity
         )
         switch CorrectionTargetMatcher.match(
             delivery: attribution.targetIdentity,
@@ -1664,6 +1701,9 @@ final class CorrectionObserver {
         case .mismatch:
             return .targetMismatch
         case .insufficientEvidence:
+            logIdentityFailure(CorrectionTargetMatcher.insufficientEvidenceReason(
+                delivery: attribution.targetIdentity, observed: receiptIdentity
+            ))
             return .insufficientIdentity
         }
     }
@@ -1703,14 +1743,30 @@ final class CorrectionObserver {
         case .mismatch:
             return .targetMismatch
         case .insufficientEvidence:
+            logIdentityFailure(CorrectionTargetMatcher.insufficientEvidenceReason(
+                delivery: delivery, observed: observed
+            ))
             return .insufficientIdentity
         }
+    }
+
+    private static func logIdentityFailure(_ reason: CorrectionIdentityFailureReason?) {
+        guard let reason else { return }
+        Logger.resonant("CorrectionObserver").notice("Correction identity unavailable reason=\(reason.rawValue, privacy: .public)")
     }
 
     private static func contextTargetFailure(
         attribution: PasteManager.DeliveryAttribution,
         contextFingerprint: ContextTargetFingerprint
     ) -> CorrectionObservationStatus? {
+        // ContextPacket intentionally never holds AX references. Compare its
+        // metadata for conflicts without requiring ephemeral identity.
+        let deliveryIdentity = CorrectionTargetIdentity(
+            processIdentifier: attribution.targetProcessIdentifier,
+            bundleIdentifier: attribution.targetBundleIdentifier,
+            isSensitiveInput: attribution.isSensitiveInput,
+            fingerprint: attribution.targetFingerprint
+        )
         let contextIdentity = CorrectionTargetIdentity(
             processIdentifier: attribution.targetProcessIdentifier,
             bundleIdentifier: attribution.targetBundleIdentifier,
@@ -1718,14 +1774,14 @@ final class CorrectionObserver {
             fingerprint: contextFingerprint
         )
         switch CorrectionTargetMatcher.match(
-            delivery: attribution.targetIdentity,
+            delivery: deliveryIdentity,
             observed: contextIdentity
         ) {
         case .match, .insufficientEvidence:
             return nil
         case .mismatch:
             return targetFailure(
-                delivery: attribution.targetIdentity,
+                delivery: deliveryIdentity,
                 observed: contextIdentity
             ) ?? .targetMismatch
         }

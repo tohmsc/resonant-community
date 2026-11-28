@@ -7,38 +7,6 @@ final class SettingsManagerTests: XCTestCase {
 
     private let jwtToken = "header.payload.signature"
 
-    func testPrivacyConsentMigrationFailsClosedOnceAndPreservesLaterChoices() throws {
-        let suiteName = "SettingsManagerTests.privacy.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let sensitiveKeys = [
-            "emailSignatureEnabled",
-            "meetingSaveAudio",
-            "saveAudioEnabled",
-            "contextMetadataEnabled",
-            "ambientContextEnabled",
-            "crashDiagnosticsEnabled",
-            "analyticsEnabled",
-            "mcpServerEnabled",
-            "localAPIEnabled",
-        ]
-        sensitiveKeys.forEach { defaults.set(true, forKey: $0) }
-
-        XCTAssertTrue(SettingsManager.applyPrivacyConsentMigration(to: defaults))
-        XCTAssertEqual(
-            defaults.integer(forKey: "privacyConsentSchemaVersion"),
-            SettingsManager.currentPrivacyConsentSchemaVersion
-        )
-        for key in sensitiveKeys {
-            XCTAssertFalse(defaults.bool(forKey: key), "Expected \(key) to fail closed")
-        }
-
-        defaults.set(true, forKey: "ambientContextEnabled")
-        XCTAssertFalse(SettingsManager.applyPrivacyConsentMigration(to: defaults))
-        XCTAssertTrue(defaults.bool(forKey: "ambientContextEnabled"))
-    }
-
     func testResolvePersistedAuthStatePrefersUnifiedSession() {
         let resolved = SettingsManager.resolvePersistedAuthState(
             unifiedSession: KeychainAuthSession(
@@ -254,6 +222,31 @@ final class SettingsManagerTests: XCTestCase {
         XCTAssertFalse(suite.bool(forKey: "hotkeyHoldLockEnabled"))
     }
 
+    func testHotkeyDoubleTapLockDefaultsFalseAndPersistsSelection() {
+        let settings = SettingsManager.shared
+        let suite = AppDefaults.suite
+        let originalValue = settings.hotkeyDoubleTapLockEnabled
+
+        defer {
+            settings.hotkeyDoubleTapLockEnabled = originalValue
+        }
+
+        XCTAssertFalse(Defaults.Keys.hotkeyDoubleTapLockEnabled.defaultValue)
+        XCTAssertTrue(SettingsManager.defaultsBackedKeys.contains("hotkeyDoubleTapLockEnabled"))
+        XCTAssertTrue(AppDefaults.managedKeys.contains("hotkeyDoubleTapLockEnabled"))
+
+        settings.hotkeyDoubleTapLockEnabled = true
+
+        XCTAssertTrue(settings.hotkeyDoubleTapLockEnabled)
+        XCTAssertTrue(Defaults[.hotkeyDoubleTapLockEnabled])
+        XCTAssertTrue(suite.bool(forKey: "hotkeyDoubleTapLockEnabled"))
+
+        suite.set(false, forKey: "hotkeyDoubleTapLockEnabled")
+        settings.persistUserDefaultsBackedValues()
+
+        XCTAssertTrue(suite.bool(forKey: "hotkeyDoubleTapLockEnabled"))
+    }
+
     func testPasteDeliveryModePersistsSelection() {
         let settings = SettingsManager.shared
         let suite = AppDefaults.suite
@@ -304,6 +297,8 @@ final class SettingsManagerTests: XCTestCase {
         let originalHotWord = settings.hotWord
         let originalHotkeyTrigger = settings.hotkeyTrigger
         let originalHotkeyAlternateTriggers = settings.hotkeyAlternateTriggers
+        let originalHotkeyDoubleTapLockEnabled = settings.hotkeyDoubleTapLockEnabled
+        let originalDictationIndicatorAtBottom = settings.dictationIndicatorAtBottom
         let originalInputDeviceUID = settings.inputDeviceUID
         let originalOverlayMode = settings.overlayMode
         let originalPinnedDisplayId = settings.pinnedDisplayId
@@ -328,6 +323,8 @@ final class SettingsManagerTests: XCTestCase {
             settings.contextMetadataEnabled = originalContextMetadataEnabled
             settings.hotWord = originalHotWord
             settings.setHotkeyBindings(primary: originalHotkeyTrigger, alternates: originalHotkeyAlternateTriggers)
+            settings.hotkeyDoubleTapLockEnabled = originalHotkeyDoubleTapLockEnabled
+            settings.dictationIndicatorAtBottom = originalDictationIndicatorAtBottom
             settings.inputDeviceUID = originalInputDeviceUID
             settings.overlayMode = originalOverlayMode
             settings.pinnedDisplayId = originalPinnedDisplayId
@@ -355,6 +352,8 @@ final class SettingsManagerTests: XCTestCase {
             primary: .rightOption,
             alternates: [.custom(keyCode: 122)]
         )
+        settings.hotkeyDoubleTapLockEnabled = true
+        settings.dictationIndicatorAtBottom = true
         settings.inputDeviceUID = "test-input-device"
         settings.overlayMode = .panel
         settings.pinnedDisplayId = 42
@@ -366,8 +365,8 @@ final class SettingsManagerTests: XCTestCase {
         settings.meetingUseCalendarHints = true
         settings.meetingUseSelectedMicrophone = true
         settings.emailSignatureEnabled = true
-        settings.emailSignoffName = "Alex"
-        settings.userDisplayName = "Alex Example"
+        settings.emailSignoffName = "Thomas"
+        settings.userDisplayName = "Thomas Schlossmacher"
         settings.pasteDeliveryMode = .clipboard
 
         suite.set(true, forKey: "saveAudioEnabled")
@@ -379,6 +378,8 @@ final class SettingsManagerTests: XCTestCase {
         suite.set("stale hotword", forKey: "hotWord")
         suite.set(HotkeyTrigger.fn.rawValue, forKey: "hotkeyTrigger")
         suite.set([], forKey: "hotkeyAlternateTriggers")
+        suite.set(false, forKey: "hotkeyDoubleTapLockEnabled")
+        suite.set(false, forKey: "dictationIndicatorAtBottom")
         suite.set("stale-input-device", forKey: "inputDeviceUID")
         suite.set(OverlayMode.notch.rawValue, forKey: "overlayMode")
         suite.set(7, forKey: "pinnedDisplayId")
@@ -408,6 +409,8 @@ final class SettingsManagerTests: XCTestCase {
             suite.array(forKey: "hotkeyAlternateTriggers") as? [String],
             [HotkeyTrigger.custom(keyCode: 122).rawValue]
         )
+        XCTAssertTrue(suite.bool(forKey: "hotkeyDoubleTapLockEnabled"))
+        XCTAssertTrue(suite.bool(forKey: "dictationIndicatorAtBottom"))
         XCTAssertEqual(suite.string(forKey: "inputDeviceUID"), "test-input-device")
         XCTAssertEqual(suite.string(forKey: "overlayMode"), OverlayMode.panel.rawValue)
         XCTAssertEqual(suite.object(forKey: "pinnedDisplayId") as? Int, 42)
@@ -419,8 +422,8 @@ final class SettingsManagerTests: XCTestCase {
         XCTAssertTrue(suite.bool(forKey: "meetingUseCalendarHints"))
         XCTAssertTrue(suite.bool(forKey: "meetingUseSelectedMicrophone"))
         XCTAssertTrue(suite.bool(forKey: "emailSignatureEnabled"))
-        XCTAssertEqual(suite.string(forKey: "emailSignoffName"), "Alex")
-        XCTAssertEqual(suite.string(forKey: "userDisplayName"), "Alex Example")
+        XCTAssertEqual(suite.string(forKey: "emailSignoffName"), "Thomas")
+        XCTAssertEqual(suite.string(forKey: "userDisplayName"), "Thomas Schlossmacher")
         XCTAssertEqual(suite.string(forKey: "pasteDeliveryMode"), PasteDeliveryMode.clipboard.rawValue)
     }
 

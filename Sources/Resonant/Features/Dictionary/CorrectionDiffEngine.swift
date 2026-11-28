@@ -1,9 +1,11 @@
 import AppKit
 import Foundation
+import os
 
 /// Extracts word-level corrections by diffing pasted text against user-edited text.
 /// Only returns corrections that pass validation (normalization, edit distance, phonetic plausibility).
-/// `@MainActor` because `isKnownWord` uses `NSSpellChecker.shared`.
+/// `isKnownWord` and `isProperNoun` are nonisolated so the dictionary can
+/// classify its written forms off the main thread.
 @MainActor
 struct CorrectionDiffEngine {
 
@@ -18,6 +20,27 @@ struct CorrectionDiffEngine {
         /// The pair only lowercases the spoken form ("Vibe" → "vibe") — a style
         /// preference that must never be applied at sentence starts.
         let isCaseDowncase: Bool
+        /// Span in `tokenize(original)` that produced this candidate, when
+        /// extracted from an alignment gap. Used for positional uncorrected
+        /// accounting so a corrected occurrence never consumes a different
+        /// occurrence of the same word.
+        let originalTokenRange: Range<Int>?
+
+        init(
+            spoken: String,
+            written: String,
+            spokenIsRealWord: Bool,
+            writtenIsProperNoun: Bool,
+            isCaseDowncase: Bool,
+            originalTokenRange: Range<Int>? = nil
+        ) {
+            self.spoken = spoken
+            self.written = written
+            self.spokenIsRealWord = spokenIsRealWord
+            self.writtenIsProperNoun = writtenIsProperNoun
+            self.isCaseDowncase = isCaseDowncase
+            self.originalTokenRange = originalTokenRange
+        }
     }
 
     /// How a validated pair should be handled: learned silently, or offered to
@@ -30,8 +53,16 @@ struct CorrectionDiffEngine {
     struct ExtractionResult {
         let corrections: [Candidate]
         let suggestions: [Candidate]
+        /// Indices in `tokenize(original)` that matched LCS anchors verbatim
+        /// (genuinely left untouched by the user), excluding all gap tokens
+        /// whether or not their edit produced a learnable candidate.
+        let unchangedOriginalTokenIndices: Set<Int>
 
-        static let empty = ExtractionResult(corrections: [], suggestions: [])
+        static let empty = ExtractionResult(
+            corrections: [],
+            suggestions: [],
+            unchangedOriginalTokenIndices: []
+        )
     }
 
     // MARK: - Configuration
@@ -50,11 +81,19 @@ struct CorrectionDiffEngine {
 
     // MARK: - Public API
 
-    static func extractCorrections(original: String, edited: String) -> [Candidate] {
-        extractWithSuggestions(original: original, edited: edited).corrections
+    static func extractCorrections(
+        original: String,
+        edited: String,
+        language: String? = nil
+    ) -> [Candidate] {
+        extractWithSuggestions(original: original, edited: edited, language: language).corrections
     }
 
-    static func extractWithSuggestions(original: String, edited: String) -> ExtractionResult {
+    static func extractWithSuggestions(
+        original: String,
+        edited: String,
+        language: String? = nil
+    ) -> ExtractionResult {
         let originalTokens = tokenize(original)
         let editedTokens = tokenize(edited)
 
@@ -63,18 +102,28 @@ struct CorrectionDiffEngine {
         let similarity = fuzzyOverlapRatio(originalTokens, editedTokens)
         guard similarity >= minimumSimilarityRatio else { return .empty }
 
+        let spokenWordCheck = spokenWordCheck(for: original, language: language)
         var corrections: [Candidate] = []
         var suggestions: [Candidate] = []
+        var changedOriginalTokenIndices: Set<Int> = []
         for gap in alignmentGaps(from: originalTokens, to: editedTokens) {
+            if !gap.originalWords.isEmpty {
+                changedOriginalTokenIndices.formUnion(
+                    gap.originalStartIndex..<(gap.originalStartIndex + gap.originalWords.count)
+                )
+            }
             if gap.originalWords.count == gap.editedWords.count {
                 for (offset, pair) in zip(gap.originalWords, gap.editedWords).enumerated() {
+                    let tokenIndex = gap.originalStartIndex + offset
                     let classification = classify(
                         spoken: pair.0,
                         written: pair.1,
                         isSentenceInitial: isSentenceInitial(
-                            tokenIndex: gap.originalStartIndex + offset,
+                            tokenIndex: tokenIndex,
                             in: originalTokens
-                        )
+                        ),
+                        spokenWordCheck: spokenWordCheck,
+                        originalTokenRange: tokenIndex..<(tokenIndex + 1)
                     )
                     switch classification {
                     case .learn(let candidate): corrections.append(candidate)
@@ -84,14 +133,25 @@ struct CorrectionDiffEngine {
                 }
             } else if gap.editedWords.count == 1,
                       (2...maximumMergedTokens).contains(gap.originalWords.count) {
-                switch classifyMerge(spokenWords: gap.originalWords, written: gap.editedWords[0]) {
+                let tokenRange = gap.originalStartIndex..<(gap.originalStartIndex + gap.originalWords.count)
+                switch classifyMerge(
+                    spokenWords: gap.originalWords,
+                    written: gap.editedWords[0],
+                    originalTokenRange: tokenRange
+                ) {
                 case .learn(let candidate): corrections.append(candidate)
                 case .suggest(let candidate): suggestions.append(candidate)
                 case nil: break
                 }
             }
         }
-        return ExtractionResult(corrections: corrections, suggestions: suggestions)
+        let unchangedOriginalTokenIndices = Set(originalTokens.indices)
+            .subtracting(changedOriginalTokenIndices)
+        return ExtractionResult(
+            corrections: corrections,
+            suggestions: suggestions,
+            unchangedOriginalTokenIndices: unchangedOriginalTokenIndices
+        )
     }
 
     // MARK: - Tokenization
@@ -251,7 +311,28 @@ struct CorrectionDiffEngine {
     static func classify(
         spoken: String,
         written: String,
-        isSentenceInitial: Bool
+        isSentenceInitial: Bool,
+        spokenLocales: [String]? = nil
+    ) -> Classification? {
+        classify(
+            spoken: spoken,
+            written: written,
+            isSentenceInitial: isSentenceInitial,
+            spokenWordCheck: .locales(spokenLocales ?? defaultSpokenWordLocales())
+        )
+    }
+
+    private enum SpokenWordCheck {
+        case locales([String])
+        case withoutDictionary
+    }
+
+    private static func classify(
+        spoken: String,
+        written: String,
+        isSentenceInitial: Bool,
+        spokenWordCheck: SpokenWordCheck,
+        originalTokenRange: Range<Int>? = nil
     ) -> Classification? {
         let normSpoken = normalize(spoken)
         let normWritten = normalize(written)
@@ -271,9 +352,10 @@ struct CorrectionDiffEngine {
                 return .learn(Candidate(
                     spoken: spoken,
                     written: written,
-                    spokenIsRealWord: isKnownWord(normSpoken),
+                    spokenIsRealWord: isKnownSpokenWord(normSpoken, check: spokenWordCheck),
                     writtenIsProperNoun: false,
-                    isCaseDowncase: true
+                    isCaseDowncase: true,
+                    originalTokenRange: originalTokenRange
                 ))
             }
         }
@@ -286,9 +368,10 @@ struct CorrectionDiffEngine {
         let candidate = Candidate(
             spoken: spoken,
             written: written,
-            spokenIsRealWord: isKnownWord(normSpoken),
+            spokenIsRealWord: isKnownSpokenWord(normSpoken, check: spokenWordCheck),
             writtenIsProperNoun: isProperNoun(spoken: normSpoken, written: normWritten),
-            isCaseDowncase: false
+            isCaseDowncase: false,
+            originalTokenRange: originalTokenRange
         )
 
         if dist <= maximumWordEditDistance {
@@ -310,7 +393,11 @@ struct CorrectionDiffEngine {
     /// A multi-word gap replaced by a single word ("tie s" → "Thijs"), compared
     /// on concatenated letters. Exact concatenations auto-learn; phonetically
     /// close proper nouns become suggestions.
-    static func classifyMerge(spokenWords: [String], written: String) -> Classification? {
+    static func classifyMerge(
+        spokenWords: [String],
+        written: String,
+        originalTokenRange: Range<Int>? = nil
+    ) -> Classification? {
         let normalizedWords = spokenWords.map { normalize($0) }.filter { !$0.isEmpty }
         guard normalizedWords.count > 1 else { return nil }
         let spokenPhrase = normalizedWords.joined(separator: " ")
@@ -324,7 +411,8 @@ struct CorrectionDiffEngine {
             written: normWritten,
             spokenIsRealWord: false,
             writtenIsProperNoun: isProperNoun(spoken: concatenated, written: normWritten),
-            isCaseDowncase: false
+            isCaseDowncase: false,
+            originalTokenRange: originalTokenRange
         )
 
         let dist = levenshtein(concatenated, normWritten.lowercased())
@@ -406,7 +494,7 @@ struct CorrectionDiffEngine {
     /// A written form qualifies as a proper noun when it is a single capitalized
     /// token, is not merely a case variant of the spoken form, and its lowercased
     /// form is not a common dictionary word. Used to fast-path learning of names.
-    static func isProperNoun(spoken: String, written: String) -> Bool {
+    nonisolated static func isProperNoun(spoken: String, written: String) -> Bool {
         guard written.first?.isUppercase == true else { return false }
         // Single token only — no embedded whitespace.
         guard !written.contains(where: { $0.isWhitespace }) else { return false }
@@ -448,10 +536,154 @@ struct CorrectionDiffEngine {
 
     // MARK: - Dictionary check
 
+    /// Spell-server answers by exact word. Each lookup is a synchronous XPC
+    /// round trip, and the dictionary and the correction diff ask about the
+    /// same words again and again (APPLE-IOS-QP). Like the dictionary's
+    /// proper-noun cache, an answer holds for the process lifetime. Keyed by
+    /// UTF-8 bytes: `String` equality would merge canonically equivalent
+    /// spellings that the spell server may judge differently. Cleared when
+    /// full, which costs one more lookup per word.
+    private nonisolated static let knownWordMemo = OSAllocatedUnfairLock(initialState: [[UInt8]: Bool]())
+    nonisolated static let knownWordMemoCapacity = 1_024
+
+    /// Resolves the spell-check locales for judging whether a spoken token is
+    /// already a real word. Scoping to the utterance's language (plus English
+    /// for cross-language technical loanwords and UK/US variants) avoids unscoped
+    /// `NSSpellChecker.checkSpelling(of:startingAt:)`, which auto-identifies
+    /// across all ~34 installed dictionaries and accepts non-words like
+    /// "grafanna" or "teece".
+    private static func spokenWordCheck(for text: String, language: String? = nil) -> SpokenWordCheck {
+        let available = availableSpellLanguages()
+        if FragmentedWordRepair.isExplicitLanguage(language), let language {
+            guard let resolved = resolveAvailableLocale(language, available: available) else {
+                return .withoutDictionary
+            }
+            return .locales(withEnglishLoanwordLocales(resolved, available: available))
+        }
+
+        let tokenCount = text.split(whereSeparator: \.isWhitespace).count
+        if tokenCount >= 2,
+           let dominant = SpellCheckSerialization.dominantLanguage(of: text) {
+            let minimumConfidence = tokenCount >= 3 ? 0.5 : 0.8
+            if dominant.confidence >= minimumConfidence {
+                guard let resolved = resolveAvailableLocale(dominant.language.rawValue, available: available) else {
+                    // No dictionary for this language: treat spoken tokens conservatively
+                    // as real words so a single edit cannot hijack an everyday word.
+                    return .withoutDictionary
+                }
+                return .locales(withEnglishLoanwordLocales(resolved, available: available))
+            }
+        }
+        // If the utterance was too short for detection and the user's primary
+        // OS language has no macOS spell dictionary (e.g. Croatian), fail closed
+        // instead of falling back to English-only.
+        if let primaryPreferred = Locale.preferredLanguages.first,
+           resolveAvailableLocale(primaryPreferred, available: available) == nil {
+            return .withoutDictionary
+        }
+        return .locales(defaultSpokenWordLocales(available: available))
+    }
+
+    private static func availableSpellLanguages() -> Set<String> {
+        SpellCheckSerialization.lock.withLock {
+            Set(NSSpellChecker.shared.availableLanguages)
+        }
+    }
+
+    private static func resolveAvailableLocale(_ identifier: String, available: Set<String>) -> String? {
+        let normalized = identifier.replacingOccurrences(of: "-", with: "_")
+        if available.contains(normalized) { return normalized }
+        let twoLetter = String(normalized.lowercased().prefix(2))
+        let mapped = twoLetter == "no" ? "nb" : twoLetter
+        if available.contains(mapped) { return mapped }
+        return available
+            .filter { $0.lowercased().hasPrefix("\(mapped)_") }
+            .sorted()
+            .first
+    }
+
+    private static func appendUnique(
+        _ locale: String,
+        to list: inout [String],
+        available: Set<String>
+    ) {
+        guard let resolved = resolveAvailableLocale(locale, available: available),
+              !list.contains(resolved) else { return }
+        list.append(resolved)
+    }
+
+    private static func withEnglishLoanwordLocales(
+        _ primary: String,
+        available: Set<String>
+    ) -> [String] {
+        var locales = [primary]
+        appendUnique("en", to: &locales, available: available)
+        appendUnique("en_GB", to: &locales, available: available)
+        return locales
+    }
+
+    private static func defaultSpokenWordLocales(
+        available: Set<String>? = nil
+    ) -> [String] {
+        let available = available ?? availableSpellLanguages()
+        var locales: [String] = []
+        for preferred in Locale.preferredLanguages {
+            appendUnique(preferred, to: &locales, available: available)
+        }
+        appendUnique("en", to: &locales, available: available)
+        appendUnique("en_GB", to: &locales, available: available)
+        return locales.isEmpty ? ["en"] : locales
+    }
+
+    private static func isKnownSpokenWord(_ word: String, check: SpokenWordCheck) -> Bool {
+        switch check {
+        case .withoutDictionary:
+            return true
+        case .locales(let locales):
+            return isKnownWord(word, locales: locales)
+        }
+    }
+
+    /// Locale-scoped spelling check used for `spokenIsRealWord`. Checks the
+    /// word as written, lowercased (sentence-initial English words), and
+    /// first-letter-capitalized (lowercased German nouns like "frau" → "Frau").
+    nonisolated static func isKnownWord(_ word: String, locales: [String]) -> Bool {
+        guard !SpellCheckSerialization.exceedsCheckableLength(word) else { return false }
+        let nfc = word.precomposedStringWithCanonicalMapping
+        var variants = [nfc]
+        let lowered = nfc.lowercased()
+        if lowered != nfc { variants.append(lowered) }
+        if let first = nfc.first, first.isLowercase {
+            let capitalized = String(first).uppercased() + nfc.dropFirst()
+            if capitalized != nfc { variants.append(capitalized) }
+        }
+        return locales.contains { language in
+            variants.contains { variant in
+                SpellCheckSerialization.isSpelledCorrectly(variant, language: language)
+            }
+        }
+    }
+
     /// Returns true if the system spellchecker considers this a known word.
-    static func isKnownWord(_ word: String) -> Bool {
-        let checker = NSSpellChecker.shared
-        let range = checker.checkSpelling(of: word, startingAt: 0)
-        return range.location == NSNotFound
+    /// Safe off the main thread: access to the shared checker is serialized
+    /// with the text repairs that already call it from background threads.
+    nonisolated static func isKnownWord(_ word: String) -> Bool {
+        // The spell server calls any string of 73+ letters a word; see
+        // `SpellCheckSerialization.maximumCheckableWordLength`.
+        guard !SpellCheckSerialization.exceedsCheckableLength(word) else { return false }
+        let key = Array(word.utf8)
+        if let known = knownWordMemo.withLock({ $0[key] }) { return known }
+        let known = SpellCheckSerialization.lock.withLock {
+            NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0).location == NSNotFound
+        }
+        knownWordMemo.withLock { memo in
+            if memo.count >= knownWordMemoCapacity { memo.removeAll(keepingCapacity: true) }
+            memo[key] = known
+        }
+        return known
+    }
+
+    nonisolated static func isKnownWordMemoizedForTesting(_ word: String) -> Bool {
+        knownWordMemo.withLock { $0[Array(word.utf8)] != nil }
     }
 }

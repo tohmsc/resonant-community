@@ -16,6 +16,10 @@ final class MemoManager {
     private(set) var pendingDeletedExternalIDs: Set<String> = []
     private(set) var hasVerifiedMemoLoad = false
     private var dataStore: DataStore?
+    /// Tests keep persisted memo audio inside a temporary folder.
+    @ObservationIgnored var supportRootOverrideForTesting: URL?
+    /// Runs after a save copied its audio, before the memo is inserted.
+    @ObservationIgnored var afterPersistAudioForTesting: (@MainActor () async -> Void)?
 
     init(dataStore: DataStore? = nil) {
         self.dataStore = dataStore
@@ -48,14 +52,27 @@ final class MemoManager {
         text: String,
         duration: TimeInterval,
         recordingURL: URL? = nil,
-        shouldPersistAudio: Bool = false
+        shouldPersistAudio: Bool = false,
+        shouldAbortBeforeCommit: (@MainActor @Sendable () -> Bool)? = nil
     ) async -> SaveResult {
         let title = autoTitle(from: text)
+        // The caller's work was called off (a workspace clear, an account
+        // change): nothing is copied, listed or stored.
+        if shouldAbortBeforeCommit?() == true {
+            return SaveResult(
+                memo: MemoEntry(id: id, text: text, title: title, duration: duration, date: date, audioPath: nil),
+                dataStoreCommitted: false,
+                didPersistRequestedAudio: false
+            )
+        }
         let audioPath = await persistAudioIfNeeded(
             from: recordingURL,
             memoID: id,
             shouldPersistAudio: shouldPersistAudio
         )
+        if let hook = afterPersistAudioForTesting {
+            await hook()
+        }
         let memo = MemoEntry(
             id: id,
             text: text,
@@ -64,6 +81,15 @@ final class MemoManager {
             date: date,
             audioPath: audioPath
         )
+        // Called off while the audio was copied: the copy is left for the
+        // caller's cleanup; the memo is neither listed nor stored.
+        if shouldAbortBeforeCommit?() == true {
+            return SaveResult(
+                memo: memo,
+                dataStoreCommitted: false,
+                didPersistRequestedAudio: !shouldPersistAudio || audioPath != nil
+            )
+        }
         memos.insert(memo, at: 0)
         let dataStoreCommitted: Bool
         if let dataStore {
@@ -101,14 +127,21 @@ final class MemoManager {
     /// row deletion; callers retain their recovery marker/source until this
     /// returns true.
     @discardableResult
-    func rollback(_ memo: MemoEntry) async -> Bool {
+    func rollback(
+        _ memo: MemoEntry,
+        isLifecycleAborted: (@MainActor @Sendable () -> Bool)? = nil
+    ) async -> Bool {
         guard let dataStore else { return false }
+        // Called off (a workspace clear began): leave the rest to it.
+        if isLifecycleAborted?() == true { return false }
         let persistedAudioURL = audioURL(for: memo.audioPath)
         if let persistedAudioURL,
            !(await Self.removeFileOffMain(persistedAudioURL)) {
             return false
         }
+        if isLifecycleAborted?() == true { return false }
         guard await dataStore.delete(memo) else { return false }
+        if isLifecycleAborted?() == true { return false }
 
         memos.removeAll { $0.id == memo.id }
         return true
@@ -265,7 +298,7 @@ final class MemoManager {
         return String(first.prefix(60))
     }
 
-    func generateAITitle(for memo: MemoEntry, using convexClient: ConvexClient) async {
+    func generateAITitle(for memo: MemoEntry, using convexClient: ConvexClient, expectedSessionID: UUID? = nil) async {
         let currentTitle = memo.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackTitle = autoTitle(from: memo.text)
 
@@ -277,7 +310,11 @@ final class MemoManager {
         let snippet = String(memo.text.prefix(500))
         let prompt = "Generate a short title (max 8 words) for this voice memo. Return ONLY the title.\n\n\(snippet)"
 
-        guard let result = await convexClient.processMemo(text: prompt, modelRoute: .meetingSummary)?
+        guard let result = await convexClient.processMemo(
+            text: prompt,
+            modelRoute: .meetingSummary,
+            expectedSessionID: expectedSessionID
+        )?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         else { return }
 
@@ -358,8 +395,11 @@ final class MemoManager {
         }
     }
 
+    /// Where persisted memo audio lives.
+    var supportRoot: URL { appSupportDirectory() }
+
     private func appSupportDirectory() -> URL {
-        AppSupportPaths.resonantRoot()
+        supportRootOverrideForTesting ?? AppSupportPaths.resonantRoot()
     }
 
     private func refreshObservation() {

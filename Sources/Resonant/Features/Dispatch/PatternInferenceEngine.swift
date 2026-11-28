@@ -66,7 +66,8 @@ final class PatternInferenceEngine {
     // MARK: - Init
 
     init() {
-        let resonantDir = AppSupportPaths.resonantRoot()
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let resonantDir = appSupport.appendingPathComponent("Resonant", isDirectory: true)
         try? FileManager.default.createDirectory(at: resonantDir, withIntermediateDirectories: true)
         storageURL = resonantDir.appendingPathComponent("dispatch_patterns.json")
         loadPatterns()

@@ -7,23 +7,22 @@ project and dependency artifact.
 
 Direct Swift package dependencies include:
 
-- FluidAudio 0.14.8: Apache License 2.0
+- FluidAudio 0.18.4: Apache License 2.0
   https://github.com/FluidInference/FluidAudio
-- Defaults 7.3.1: MIT License
+- Defaults 9.0.9: MIT License
   https://github.com/sindresorhus/Defaults
-- KeyboardShortcuts 2.4.0: MIT License
+- KeyboardShortcuts 3.1.0 (vendored): MIT License
   https://github.com/sindresorhus/KeyboardShortcuts
 - LaunchAtLogin 5.0.2: MIT License
   https://github.com/sindresorhus/LaunchAtLogin
-- PostHog iOS SDK 3.47.0: MIT License
+- PostHog iOS SDK 4.1.1: MIT License
   https://github.com/PostHog/posthog-ios
-- Sentry Cocoa 8.58.0: MIT License
+- Sentry Cocoa 9.36.0: MIT License
   https://github.com/getsentry/sentry-cocoa
-- Sparkle 2.9.0: MIT-style License
+- Sparkle 2.10.1: MIT-style License
   https://github.com/sparkle-project/Sparkle
-- PLCrashReporter 1.12.2 (transitive through Sentry): MIT-style license with
-  bundled component notices
-  https://github.com/microsoft/plcrashreporter
+- Swift Syntax 604.0.0 (transitive through FluidAudio): Apache License 2.0
+  https://github.com/swiftlang/swift-syntax
 
 The repository also contains a compiled NemoTextProcessing.xcframework derived
 from FluidInference/text-processing-rs and NVIDIA NeMo text-processing grammars.
@@ -34,9 +33,9 @@ Vendor/LICENSE-text-processing-rs, and Vendor/LICENSE-lazy_static-MIT.
 
 Current vendored artifact provenance:
 
-- Upstream commit: 1b90efaef7585d9f07d0074eb4dd7b5232eb3c3d
+- Upstream commit: 2e0856474b82fd0a8b6f8d1820639b999331c7fe
 - macos-arm64_x86_64/libtext_processing_rs.a SHA-256:
-  a0f51199640e27584c882dc53099956ebc85de4e9b162460bf86cf0f1cf8f23b
+  5e9a74442cc47d0624f261b0d43b8d924480062be66dec3c51212d534720b5b7
 - Rebuild command: scripts/build_nemo_text_processing.sh
 
 The checked-in archive has had the original maintainer home prefix replaced with

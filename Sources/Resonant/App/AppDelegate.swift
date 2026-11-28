@@ -2,13 +2,42 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import LaunchAtLogin
+import KeyboardShortcuts
+import os
 import Sparkle
 import UserNotifications
 
+/// Resolves which optional Sparkle update channels this install opts into.
+enum UpdateChannelPolicy {
+    static let betaChannel = "beta"
+
+    static func allowedChannels(betaTesterEnabled: Bool) -> Set<String> {
+        betaTesterEnabled ? [betaChannel] : []
+    }
+
+    /// Whether Sparkle may download updates in the background and stage them
+    /// to install on quit.
+    ///
+    /// Off for beta testers: Sparkle cannot cancel an update once it is staged
+    /// for install-on-quit, so a silently staged beta would still install
+    /// after the user leaves the beta program. Beta testers get the standard
+    /// update prompt instead and install only when they choose to. Stable
+    /// installs keep silent downloads.
+    static func automaticallyDownloadsUpdates(
+        betaTesterEnabled: Bool,
+        allowsAutomaticUpdates: Bool
+    ) -> Bool {
+        allowsAutomaticUpdates && !betaTesterEnabled
+    }
+}
+
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
+
+    private static let log = Logger.resonant("AppDelegate")
 
     let appState = AppState()
+    private let devHarnessSupervisor = DevHarnessSupervisor()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var updaterController: SPUStandardUpdaterController?
@@ -16,11 +45,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var pendingAutomaticUpdateInstall: (() -> Void)?
     private var didStartUpdater = false
     private var didPresentInstallLocationAlert = false
-    private let idleStatusImage = AppDelegate.makeStatusImage(resourceBaseName: "trayIconTemplate", filledFallback: false)
-    private let recordingStatusImage = AppDelegate.makeStatusImage(resourceBaseName: "trayIconRecordingTemplate", filledFallback: true)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApplication.shared.setActivationPolicy(.regular)
+        applyDockVisibility(showInDock: appState.settingsManager.showInDock, preserveKeyWindow: false)
         NSWindow.allowsAutomaticWindowTabbing = false
         // Cap all AX calls at 150ms process-wide. Default is 6 seconds, which
         // lets a wedged target (Electron apps especially) stall dictation and
@@ -34,9 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             NSApp.terminate(nil)
             return
         }
-        if AppFeatureVisibility.hostedServices {
-            AuthManager.registerPreferredURLSchemeHandler()
-        }
+        AuthManager.registerPreferredURLSchemeHandler()
         LaunchAtLogin.migrateIfNeeded()
         appState.settingsManager.synchronizeLaunchAtLoginState()
         installMainMenu()
@@ -45,9 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             appState.meetingPromptNotifier.configure()
         }
 
-        let sparkleFeedURL = (Bundle.main.infoDictionary?["SUFeedURL"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if AppRuntime.hasValidMainBundle, !sparkleFeedURL.isEmpty {
+        if AppRuntime.hasValidMainBundle {
             // Defer automatic update checks during onboarding so fresh installs
             // don't immediately show an "update available" prompt.
             let shouldStartImmediately = appState.settingsManager.onboardingCompleted
@@ -57,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 updaterDelegate: self,
                 userDriverDelegate: self
             )
-            enableAutomaticUpdateDownloadsIfAllowed()
+            syncAutomaticUpdateDownloads()
             appState.onRelaunchForUpdate = { [weak self] in
                 guard let self else { return }
                 if let pendingAutomaticUpdateInstall {
@@ -72,6 +95,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             self?.updateStatusItemIcon(isRecording: isRecording)
             self?.rebuildMenu()
         }
+        appState.onDeliveryRecoveryChange = { [weak self] in
+            guard let self else { return }
+            updateStatusItemIcon(isRecording: appState.isRecording || appState.settingsManager.lowLatencyMode)
+            rebuildMenu()
+        }
 
         if !didStartUpdater {
             NotificationCenter.default.addObserver(
@@ -85,19 +113,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
         }
 
+        NotificationCenter.default.addObserver(
+            forName: .showInDockChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.applyDockVisibility(
+                    showInDock: self.appState.settingsManager.showInDock,
+                    preserveKeyWindow: true
+                )
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .betaTesterEnabledChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                // Before the update cycle restarts with the new channel set:
+                // a beta must never be downloaded and staged silently.
+                self.syncAutomaticUpdateDownloads()
+                if !self.appState.settingsManager.betaTesterEnabled {
+                    // Drop the restart card for a beta offered before the user opted out.
+                    self.pendingAutomaticUpdateInstall = nil
+                    self.refreshAvailableUpdateState(nil)
+                }
+                if self.didStartUpdater {
+                    self.updaterController?.updater.resetUpdateCycleAfterShortDelay()
+                }
+            }
+        }
+
         setupStatusItem()
+        devHarnessSupervisor.onStateChange = { [weak self] in
+            self?.rebuildMenu()
+        }
+        devHarnessSupervisor.startIfEligible()
         Task { await appState.launch() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         MainThreadStallMonitor.shared.stop()
+        devHarnessSupervisor.stop()
         appState.shutdown()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         appState.refreshRuntimePermissions()
         startUpdaterIfReady()
-        if AppFeatureVisibility.hostedServices {
+        if appState.hasPresentedPrimaryWindow {
             Task { await appState.refreshAuthenticationStateFromPersistence() }
         }
         rebuildMenu()
@@ -111,7 +179,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard AppFeatureVisibility.hostedServices else { return }
         for url in urls where AuthManager.isAppScheme(url) {
             Task { await appState.handleIncomingURL(url) }
         }
@@ -134,8 +201,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         rebuildMenu()
     }
 
-    func rebuildMenu() {
-        appState.refreshAudioInputStatus()
+    /// Re-reading CoreAudio here ran on every recording-activity change, i.e.
+    /// exactly while the HAL is busy reconfiguring input (APPLE-IOS-R1/X7 hangs).
+    /// Hardware listeners keep the device list current; only an opened menu
+    /// rescans it.
+    func rebuildMenu(rescanAudioHardware: Bool = false) {
+        appState.refreshAudioInputStatus(rescanHardware: rescanAudioHardware)
 
         let menu = statusMenu ?? NSMenu()
         menu.removeAllItems()
@@ -155,6 +226,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             menu.addItem(.separator())
         }
 
+        // The last dictation problem (the notch card has already gone), or no
+        // microphone at all: lead with it and its fix, so it can be repaired here.
+        let problemItems = buildProblemItems()
+        if !problemItems.isEmpty {
+            problemItems.forEach(menu.addItem)
+            menu.addItem(.separator())
+        }
+
         let homeItem = NSMenuItem(title: "Home", action: #selector(openHome), keyEquivalent: "")
         homeItem.target = self
         homeItem.image = NSImage(systemSymbolName: "house", accessibilityDescription: "Home")
@@ -171,11 +250,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             keyEquivalent: "v"
         )
         pasteLastTranscriptItem.target = self
-        pasteLastTranscriptItem.keyEquivalentModifierMask = [.control, .command]
+        pasteLastTranscriptItem.setShortcut(for: .pasteLastDictation)
         pasteLastTranscriptItem.isEnabled = appState.canReuseLastDictation
         pasteLastTranscriptItem.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "Paste")
         pasteLastTranscriptItem.image?.size = NSSize(width: 14, height: 14)
         menu.addItem(pasteLastTranscriptItem)
+
+        if appState.pendingDeliveryRecoveryID != nil {
+            let recoveryItem = NSMenuItem(title: "Dictation saved — copy again", action: #selector(copyPendingDictation), keyEquivalent: "")
+            recoveryItem.target = self
+            menu.addItem(recoveryItem)
+            let openRecoveryItem = NSMenuItem(title: "Open saved dictation", action: #selector(openPendingDictation), keyEquivalent: "")
+            openRecoveryItem.target = self
+            menu.addItem(openRecoveryItem)
+            let dismissRecoveryItem = NSMenuItem(title: "Dismiss dictation reminder", action: #selector(dismissPendingDictationRecovery), keyEquivalent: "")
+            dismissRecoveryItem.target = self
+            menu.addItem(dismissRecoveryItem)
+        }
 
         // Meeting recording
         if let manager = appState.meetingRecorderManager {
@@ -193,6 +284,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 meetingItem.image = dot
             }
             menu.addItem(meetingItem)
+
+            if manager.isRecording {
+                let pauseItem = NSMenuItem(
+                    title: manager.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording",
+                    action: #selector(toggleMeetingPause),
+                    keyEquivalent: ""
+                )
+                pauseItem.target = self
+                pauseItem.image = NSImage(
+                    systemSymbolName: manager.isPaused ? "play.fill" : "pause.fill",
+                    accessibilityDescription: nil
+                )
+                pauseItem.image?.size = NSSize(width: 13, height: 13)
+                menu.addItem(pauseItem)
+
+                let bookmarkItem = NSMenuItem(
+                    title: "Bookmark Moment",
+                    action: #selector(addMeetingBookmarkFromMenuBar),
+                    keyEquivalent: ""
+                )
+                bookmarkItem.target = self
+                bookmarkItem.image = NSImage(systemSymbolName: "bookmark.fill", accessibilityDescription: nil)
+                bookmarkItem.image?.size = NSSize(width: 13, height: 13)
+                menu.addItem(bookmarkItem)
+
+                let companionItem = NSMenuItem(
+                    title: "Open Companion Notepad",
+                    action: #selector(openActiveMeetingCompanion),
+                    keyEquivalent: ""
+                )
+                companionItem.target = self
+                menu.addItem(companionItem)
+            } else {
+                let openMeetingsItem = NSMenuItem(
+                    title: "Open Meetings & Notes",
+                    action: #selector(openMeetingsTabFromMenuBar),
+                    keyEquivalent: ""
+                )
+                openMeetingsItem.target = self
+                menu.addItem(openMeetingsItem)
+            }
         }
         menu.addItem(.separator())
 
@@ -200,14 +332,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         hotkeyItem.image = NSImage(systemSymbolName: "command.key", accessibilityDescription: "Hotkey")
         hotkeyItem.image?.size = NSSize(width: 14, height: 14)
         hotkeyItem.submenu = buildTriggerMenu()
+        // Current values at a glance: which key, held or tapped, and which mic.
+        let trigger = appState.settingsManager.hotkeyTrigger
+        let keyName = trigger == .fn ? "fn" : trigger.shortName
+        hotkeyItem.badge = NSMenuItemBadge(string: appState.settingsManager.hotkeyMode == .toggle ? "Tap \(keyName)" : "Hold \(keyName)")
         menu.addItem(hotkeyItem)
 
         let microphoneItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
         microphoneItem.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "Microphone")
         microphoneItem.image?.size = NSSize(width: 14, height: 14)
         microphoneItem.submenu = buildMicrophoneMenu()
+        if let micName = appState.resolvedInputDevice?.name {
+            microphoneItem.badge = NSMenuItemBadge(string: micName)
+        }
         menu.addItem(microphoneItem)
+
+        let bottomItem = NSMenuItem(title: "Show Dictation at Bottom", action: #selector(toggleDictationAtBottom), keyEquivalent: "")
+        bottomItem.target = self
+        bottomItem.state = appState.settingsManager.dictationIndicatorAtBottom ? .on : .off
+        menu.addItem(bottomItem)
         menu.addItem(.separator())
+
+        if AppRuntime.appEnvironment == .development {
+            let harnessItem = NSMenuItem(
+                title: "Open Test Harness",
+                action: #selector(openDevTestHarness),
+                keyEquivalent: ""
+            )
+            harnessItem.target = self
+            harnessItem.image = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Test Harness")
+            harnessItem.image?.size = NSSize(width: 14, height: 14)
+            harnessItem.badge = NSMenuItemBadge(string: devHarnessSupervisor.menuBadge)
+            menu.addItem(harnessItem)
+        }
 
         let contactSupportItem = NSMenuItem(title: "Contact support", action: #selector(openSupport), keyEquivalent: "")
         contactSupportItem.target = self
@@ -221,7 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             keyEquivalent: ""
         )
         checkForUpdatesItem.target = self
-        checkForUpdatesItem.isEnabled = updaterController != nil
+        checkForUpdatesItem.isEnabled = updaterController?.updater.canCheckForUpdates ?? false
         menu.addItem(checkForUpdatesItem)
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
@@ -242,94 +399,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusItem?.menu = menu
     }
 
+    /// Recording-activity changes call this repeatedly with the same state.
+    /// Each image is made once, and unchanged fields are not re-assigned
+    /// (APPLE-IOS-R3/10S).
     private func updateStatusItemIcon(isRecording: Bool) {
         guard let button = statusItem?.button else { return }
-        let image = (isRecording ? recordingStatusImage : idleStatusImage) ?? idleStatusImage
-        image?.isTemplate = true
-        image?.size = NSSize(width: 16, height: 16)
-        button.image = image.map { AppDelegate.shiftedDownStatusImage($0, by: 0.5) } ?? image
+        let hasPendingRecovery = appState.pendingDeliveryRecoveryID != nil
+        // A dictation waiting to be copied again adds no text beside the
+        // icon; the tooltip and the menu's recovery items still offer it.
+        StatusItemAppearance(
+            image: isRecording ? recordingStatusItemImage : idleStatusItemImage,
+            title: "",
+            toolTip: hasPendingRecovery ? "Dictation saved — open to copy or review" : "Resonant"
+        ).apply(to: button)
     }
 
-    // The system centers status item images vertically. To nudge the logo
-    // down by N points, render it onto a canvas that is 2N points taller
-    // and draw the logo at the bottom edge — centering then places the
-    // logo N points below its original position.
-    private static func shiftedDownStatusImage(_ source: NSImage, by offset: CGFloat) -> NSImage {
-        let canvasSize = NSSize(width: source.size.width, height: source.size.height + offset * 2)
-        let shifted = NSImage(size: canvasSize)
-        shifted.lockFocus()
-        source.draw(
-            in: NSRect(origin: .zero, size: source.size),
-            from: .zero,
-            operation: .sourceOver,
-            fraction: 1.0
-        )
-        shifted.unlockFocus()
-        shifted.isTemplate = true
-        return shifted
-    }
-
-    private static func makeStatusImage(resourceBaseName: String, filledFallback: Bool) -> NSImage? {
-        if let image = loadStatusImageFromResources(resourceBaseName: resourceBaseName) {
-            return image
-        }
-
-        return makeFallbackStatusImage(filled: filledFallback)
-    }
-
-    private static func loadStatusImageFromResources(resourceBaseName: String) -> NSImage? {
-        guard let resourceBundle = AppResources.bundle(named: AppResources.appBundleName) else {
-            return nil
-        }
-
-        let image = NSImage(size: NSSize(width: 16, height: 16))
-        for resourceName in [resourceBaseName, "\(resourceBaseName)@2x"] {
-            guard let url = resourceBundle.url(forResource: resourceName, withExtension: "png"),
-                  let loadedImage = NSImage(contentsOf: url) else {
-                continue
-            }
-            for representation in loadedImage.representations {
-                image.addRepresentation(representation)
-            }
-        }
-
-        guard !image.representations.isEmpty else { return nil }
-        image.isTemplate = true
-        return image
-    }
-
-    private static func makeFallbackStatusImage(filled: Bool) -> NSImage {
-        let size = NSSize(width: 16, height: 16)
-        let image = NSImage(size: size)
-        image.lockFocus()
-
-        let path = NSBezierPath(
-            roundedRect: NSRect(x: 3.5, y: 3.5, width: 9, height: 9),
-            xRadius: 1.5,
-            yRadius: 1.5
-        )
-        var transform = AffineTransform(translationByX: 8, byY: 8)
-        transform.rotate(byDegrees: 45)
-        transform.translate(x: -8, y: -8)
-        path.transform(using: transform)
-
-        NSColor.black.setFill()
-        NSColor.black.setStroke()
-        if filled {
-            path.fill()
-        } else {
-            path.lineWidth = 1.5
-            path.stroke()
-        }
-
-        image.unlockFocus()
-        image.isTemplate = true
-        return image
-    }
+    /// Made once: re-assigning a new image re-renders the item (APPLE-IOS-R3/10S).
+    private let idleStatusItemImage = StatusItemGlyph.image(filled: false)
+    private let recordingStatusItemImage = StatusItemGlyph.image(filled: true)
 
     func menuWillOpen(_ menu: NSMenu) {
+        // The menu owns this chord while tracking. Otherwise Carbon can
+        // replay the global handler when the menu closes and paste twice.
+        KeyboardShortcuts.disable(.pasteLastDictation)
         appState.refreshRuntimePermissions()
-        rebuildMenu()
+        rebuildMenu(rescanAudioHardware: true)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        KeyboardShortcuts.enable(.pasteLastDictation)
     }
 
     /// A system permission dictation needs that the user has not granted.
@@ -392,6 +490,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return menu
     }
 
+    /// "Last dictation failed" style items with their fix, or "No microphone".
+    private func buildProblemItems() -> [NSMenuItem] {
+        if let issue = appState.notchCoordinator.recentIssue() {
+            let presentation = notchIssuePresentation(
+                message: issue.message,
+                subtype: issue.subtype,
+                offersRetry: appState.canRetryLastFailedDictation
+            )
+            let item = NSMenuItem(title: presentation.title, action: nil, keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: presentation.icon, accessibilityDescription: "Problem")
+            item.image?.size = NSSize(width: 14, height: 14)
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            let detail = presentation.detail ?? issue.message
+            if detail != presentation.title {
+                let detailItem = NSMenuItem(title: detail, action: nil, keyEquivalent: "")
+                detailItem.isEnabled = false
+                submenu.addItem(detailItem)
+                submenu.addItem(.separator())
+            }
+            if let actionLabel = presentation.actionLabel {
+                let fix = NSMenuItem(
+                    title: presentation.performsRetry ? "Retry last dictation" : actionLabel,
+                    action: presentation.performsRetry ? #selector(retryLastDictationFromMenu) : #selector(fixLastIssueFromMenu),
+                    keyEquivalent: ""
+                )
+                fix.target = self
+                submenu.addItem(fix)
+            }
+            if issue.subtype == .microphone {
+                let mics = NSMenuItem(title: "Choose microphone", action: nil, keyEquivalent: "")
+                mics.submenu = buildMicrophoneMenu()
+                submenu.addItem(mics)
+            }
+            if appState.pendingDeliveryRecoveryID == nil, issue.subtype == .paste, appState.canReuseLastDictation {
+                let paste = NSMenuItem(title: "Paste last transcript", action: #selector(pasteLastTranscript), keyEquivalent: "")
+                paste.target = self
+                submenu.addItem(paste)
+            }
+            let dismiss = NSMenuItem(title: "Dismiss", action: #selector(dismissLastIssueFromMenu), keyEquivalent: "")
+            dismiss.target = self
+            submenu.addItem(dismiss)
+            item.submenu = submenu
+            return [item]
+        }
+        if appState.audioInputDeviceManager.hasRefreshed, appState.resolvedInputDevice == nil {
+            let item = NSMenuItem(title: "No microphone available", action: nil, keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: "mic.slash.fill", accessibilityDescription: "Microphone")
+            item.image?.size = NSSize(width: 14, height: 14)
+            item.submenu = buildMicrophoneMenu()
+            return [item]
+        }
+        return []
+    }
+
+    @objc private func toggleDictationAtBottom() {
+        appState.settingsManager.dictationIndicatorAtBottom.toggle()
+        rebuildMenu()
+    }
+
+    @objc private func fixLastIssueFromMenu() {
+        guard let issue = appState.notchCoordinator.recentIssue() else { return }
+        appState.performNotchIssueFix(message: issue.message, subtype: issue.subtype)
+    }
+
+    @objc private func retryLastDictationFromMenu() {
+        appState.notchCoordinator.clearLastIssue()
+        Task { @MainActor [appState] in await appState.retryLastFailedDictation() }
+    }
+
+    @objc private func dismissLastIssueFromMenu() {
+        appState.notchCoordinator.clearLastIssue()
+        rebuildMenu()
+    }
+
     private func buildTriggerMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -430,12 +603,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         menu.autoenablesItems = false
 
         let selectedInputUID = appState.settingsManager.inputDeviceUID
+        let automaticItem = NSMenuItem(title: "Automatic (Priority Order)", action: #selector(selectAutomaticMicrophone), keyEquivalent: "")
+        automaticItem.target = self
+        automaticItem.state = appState.settingsManager.microphoneSelection == .automatic ? .on : .off
+        menu.addItem(automaticItem)
 
-        let systemDefaultName = appState.audioInputDeviceManager.devices.first(where: \.isSystemDefault)?.name
+        let systemDefaultName = appState.audioInputDeviceManager.devices
+            .first { $0.isSystemDefault && !$0.requiresExplicitSelection }?.name
         let systemDefaultTitle = if let systemDefaultName {
-            "System Default (\(systemDefaultName))"
+            "Follow macOS (\(systemDefaultName))"
         } else {
-            "System Default"
+            "Follow macOS"
         }
         let systemDefaultItem = NSMenuItem(
             title: systemDefaultTitle,
@@ -443,7 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             keyEquivalent: ""
         )
         systemDefaultItem.target = self
-        systemDefaultItem.state = selectedInputUID == nil ? .on : .off
+        systemDefaultItem.state = appState.settingsManager.microphoneSelection == .systemDefault ? .on : .off
         menu.addItem(systemDefaultItem)
 
         if appState.audioInputDeviceManager.devices.isEmpty {
@@ -480,6 +658,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
             rebuildMenu()
         }
+    }
+
+    @objc private func toggleMeetingPause() {
+        appState.toggleMeetingPause()
+        rebuildMenu()
+    }
+
+    @objc private func addMeetingBookmarkFromMenuBar() {
+        _ = appState.addMeetingBookmark()
+        rebuildMenu()
+    }
+
+    @objc private func openActiveMeetingCompanion() {
+        appState.showActiveMeetingCompanion()
+    }
+
+    @objc private func openMeetingsTabFromMenuBar() {
+        appState.showPrimaryWindow(selectedTab: .meetings)
     }
 
     nonisolated func userNotificationCenter(
@@ -694,20 +890,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc private func openSettings() {
-        appState.showPrimaryWindow()
-        appState.openSettingsAtPreferredTab()
+        appState.showSettingsFromCommand()
     }
 
     @objc private func openSupport() {
-        appState.showPrimaryWindow(selectedTab: .support)
+        appState.openHelpAndSupport()
     }
 
     @objc private func pasteLastTranscript() {
         Task {
-            await appState.retryLastDictation()
+            await appState.pasteLastDictationForRecovery()
             rebuildMenu()
         }
     }
+
+    @objc private func copyPendingDictation() { appState.copyPendingDictation() }
+    @objc private func openPendingDictation() { appState.openPendingDictation() }
+    @objc private func dismissPendingDictationRecovery() { appState.dismissPendingDictationRecovery() }
 
     @objc private func toggleHotMic() {
         appState.settingsManager.hotMicEnabled.toggle()
@@ -726,12 +925,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard !didStartUpdater, appState.settingsManager.onboardingCompleted else { return }
         didStartUpdater = true
         try? updaterController?.updater.start()
-        enableAutomaticUpdateDownloadsIfAllowed()
+        syncAutomaticUpdateDownloads()
     }
 
-    private func enableAutomaticUpdateDownloadsIfAllowed() {
-        guard let updater = updaterController?.updater, updater.allowsAutomaticUpdates else { return }
-        updater.automaticallyDownloadsUpdates = true
+    /// Applies `UpdateChannelPolicy.automaticallyDownloadsUpdates`. Called at
+    /// launch, when the updater starts, and whenever the beta opt-in changes.
+    private func syncAutomaticUpdateDownloads() {
+        guard let updater = updaterController?.updater else { return }
+        let shouldDownloadAutomatically = UpdateChannelPolicy.automaticallyDownloadsUpdates(
+            betaTesterEnabled: appState.settingsManager.betaTesterEnabled,
+            allowsAutomaticUpdates: updater.allowsAutomaticUpdates
+        )
+        // Sparkle persists this flag, so a beta tester's `false` must be
+        // written explicitly; leaving it alone would keep an earlier `true`.
+        if updater.automaticallyDownloadsUpdates != shouldDownloadAutomatically {
+            updater.automaticallyDownloadsUpdates = shouldDownloadAutomatically
+        }
     }
 
     private func makeAvailableUpdateTitle(for item: SUAppcastItem) -> String {
@@ -811,13 +1020,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         appState.hotkeyManager.reconfigure(
             triggers: appState.settingsManager.hotkeyTriggers,
             mode: appState.settingsManager.hotkeyMode,
-            holdToTalkLockEnabled: appState.settingsManager.hotkeyHoldLockEnabled
+            holdToTalkLockEnabled: appState.settingsManager.hotkeyHoldLockEnabled,
+            doubleTapLockEnabled: appState.settingsManager.hotkeyDoubleTapLockEnabled
         )
         rebuildMenu()
     }
 
+    @objc private func selectAutomaticMicrophone() {
+        appState.settingsManager.microphoneSelection = .automatic
+        appState.didChangeInputSelection()
+        rebuildMenu()
+    }
+
     @objc private func selectSystemDefaultMicrophone() {
-        appState.settingsManager.inputDeviceUID = nil
+        appState.settingsManager.microphoneSelection = .systemDefault
         appState.didChangeInputSelection()
         rebuildMenu()
     }
@@ -829,36 +1045,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         rebuildMenu()
     }
 
+    @objc private func openDevTestHarness() {
+        devHarnessSupervisor.openDashboard()
+    }
+
     #if DEBUG
     @objc private func showTestNotch() {
         appState.showTestNotch()
     }
     #endif
 
-    // MARK: - Main menu (enables Cmd+C / Cmd+V / Cmd+X / Cmd+A in text fields)
+    // MARK: - Main menu & Dock visibility
+
+    private func applyDockVisibility(showInDock: Bool, preserveKeyWindow: Bool) {
+        let desiredPolicy: NSApplication.ActivationPolicy = showInDock ? .regular : .accessory
+        guard NSApp.activationPolicy() != desiredPolicy else { return }
+        let previouslyKeyWindow = preserveKeyWindow ? NSApp.keyWindow : nil
+        let applied = NSApp.setActivationPolicy(desiredPolicy)
+        guard applied else {
+            Self.log.warning("Failed to apply activation policy showInDock=\(showInDock, privacy: .public)")
+            return
+        }
+        if let previouslyKeyWindow, previouslyKeyWindow.isVisible {
+            NSApp.activate()
+            previouslyKeyWindow.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    /// Set by ⌘Q: Resonant was put away to the menu bar and gave up its Dock
+    /// icon. The next app window that comes forward brings the Dock icon back.
+    private var isParkedInMenuBar = false
+    private var windowKeyObserver: NSObjectProtocol?
+
+    /// ⌘Q. Close every app window and become a menu-bar-only (accessory) app:
+    /// no Dock icon, no app menu, and not listed in Force Quit. Dictation,
+    /// meetings and the companion keep running. Quit from the menu bar icon
+    /// (or ⌥⌘Q) to really quit.
+    @objc func closeToMenuBar(_ sender: Any?) {
+        // Mid-onboarding there is nothing to keep running yet.
+        guard appState.settingsManager.onboardingCompleted else {
+            NSApp.terminate(sender)
+            return
+        }
+        for window in NSApp.windows where Self.isAppWindow(window) && window.isVisible {
+            window.close()
+        }
+        isParkedInMenuBar = true
+        if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
+        }
+        // Hand focus back to whatever you were using before Resonant. Not
+        // `hide`: that would also hide the notch and the meeting companion.
+        NSApp.deactivate()
+        observeWindowsComingBackIfNeeded()
+    }
+
+    /// A real window (main, settings, onboarding, sign-in), not the notch,
+    /// the meeting companion, a menu or a status item.
+    private static func isAppWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel) && window.styleMask.contains(.titled) && window.level == .normal
+    }
+
+    private func observeWindowsComingBackIfNeeded() {
+        guard windowKeyObserver == nil else { return }
+        windowKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let window = note.object as? NSWindow
+            Task { @MainActor in
+                guard let self, self.isParkedInMenuBar,
+                      let window, Self.isAppWindow(window) else { return }
+                self.isParkedInMenuBar = false
+                self.applyDockVisibility(
+                    showInDock: self.appState.settingsManager.showInDock,
+                    preserveKeyWindow: true
+                )
+            }
+        }
+    }
 
     private func installMainMenu() {
-        let mainMenu = NSMenu()
+        let built = MainMenuBuilder.build(
+            appName: "Resonant",
+            actions: MainMenuBuilder.Actions(
+                checkForUpdates: #selector(checkForUpdates),
+                openSettings: #selector(openSettings),
+                openSupport: #selector(openSupport),
+                exportDiagnosticReport: #selector(exportDiagnosticReport),
+                closeToMenuBar: #selector(closeToMenuBar(_:)),
+                target: self
+            )
+        )
+        NSApp.mainMenu = built.mainMenu
+        NSApp.windowsMenu = built.windowsMenu
+        NSApp.helpMenu = built.helpMenu
+    }
 
-        let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit Resonant", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appMenuItem.submenu = appMenu
-        mainMenu.addItem(appMenuItem)
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(checkForUpdates) {
+            return updaterController?.updater.canCheckForUpdates ?? false
+        }
+        return true
+    }
 
-        let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
-        editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        editMenuItem.submenu = editMenu
-        mainMenu.addItem(editMenuItem)
-
-        NSApp.mainMenu = mainMenu
+    @objc private func exportDiagnosticReport() {
+        Task { @MainActor in
+            let outcome = await SupportDiagnostics.exportReportInteractively()
+            switch outcome {
+            case .saved(let url):
+                appState.analyticsManager.capture("support_diagnostics_exported", properties: [
+                    "surface": "help_menu",
+                ])
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            case .cancelled:
+                break
+            case .failed(let message):
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Could Not Export Diagnostic Report"
+                alert.informativeText = message
+                alert.runModal()
+            }
+        }
     }
 
     @objc private func toggleDictationFromMenu() {
@@ -901,16 +1211,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func installCurrentAppInApplicationsAndRelaunch() {
+        let preferredDirectory = AppRuntime.preferredInstallApplicationsDirectory()
+        let candidateDirectories: [URL] = if preferredDirectory.standardizedFileURL == AppRuntime.applicationsDirectoryURL.standardizedFileURL {
+            [AppRuntime.applicationsDirectoryURL, AppRuntime.userApplicationsDirectoryURL]
+        } else {
+            [preferredDirectory]
+        }
+
+        var lastError: Error?
+        var lastTargetDirectory = preferredDirectory
+        var lastDestinationURL = AppRuntime.installedApplicationURL(in: preferredDirectory)
+
+        for targetApplicationsURL in candidateDirectories {
+            let destinationURL = AppRuntime.installedApplicationURL(in: targetApplicationsURL)
+            lastTargetDirectory = targetApplicationsURL
+            lastDestinationURL = destinationURL
+            do {
+                try installCurrentApp(into: targetApplicationsURL, destinationURL: destinationURL)
+                return
+            } catch {
+                lastError = error
+                Self.log.warning(
+                    "Install into \(targetApplicationsURL.path, privacy: .public) failed: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+
+        if let lastError {
+            presentInstallFailure(
+                error: lastError,
+                destinationURL: lastDestinationURL,
+                applicationsDirectoryURL: lastTargetDirectory
+            )
+        }
+    }
+
+    private func installCurrentApp(into targetApplicationsURL: URL, destinationURL: URL) throws {
         let fileManager = FileManager.default
         let sourceURL = Bundle.main.bundleURL.standardizedFileURL
-        let destinationURL = AppRuntime.installedApplicationURL
-        let stagingPrefix = AppRuntime.distributionFlavor == .community
-            ? ".Resonant Community.app.installing"
-            : ".Resonant.app.installing"
-        let stagingURL = AppRuntime.applicationsDirectoryURL
-            .appendingPathComponent("\(stagingPrefix)-\(UUID().uuidString)", isDirectory: true)
+        let stagingURL = targetApplicationsURL
+            .appendingPathComponent(".Resonant.app.installing-\(UUID().uuidString)", isDirectory: true)
 
         do {
+            if !fileManager.fileExists(atPath: targetApplicationsURL.path) {
+                try fileManager.createDirectory(at: targetApplicationsURL, withIntermediateDirectories: true)
+            }
             terminateInstalledCopies(at: destinationURL)
             try? fileManager.removeItem(at: stagingURL)
             try runInstallTool("/usr/bin/ditto", arguments: [sourceURL.path, stagingURL.path])
@@ -923,7 +1268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             try runInstallTool("/usr/bin/open", arguments: ["-n", destinationURL.path])
         } catch {
             try? fileManager.removeItem(at: stagingURL)
-            presentInstallFailure(error: error, destinationURL: destinationURL)
+            throw error
         }
     }
 
@@ -965,7 +1310,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    private func presentInstallFailure(error: Error, destinationURL: URL) {
+    private func presentInstallFailure(
+        error: Error,
+        destinationURL: URL,
+        applicationsDirectoryURL: URL = AppRuntime.applicationsDirectoryURL
+    ) {
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "Could Not Move Resonant"
@@ -979,7 +1328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            NSWorkspace.shared.open(AppRuntime.applicationsDirectoryURL)
+            NSWorkspace.shared.open(applicationsDirectoryURL)
         default:
             NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
         }
@@ -988,7 +1337,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
 @MainActor
 extension AppDelegate: SPUUpdaterDelegate {
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        UpdateChannelPolicy.allowedChannels(betaTesterEnabled: appState.settingsManager.betaTesterEnabled)
+    }
+
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        captureUpdateEvent("update_found", item: item)
         refreshAvailableUpdateState(item)
 
         if !NSApp.isActive {
@@ -1005,11 +1359,21 @@ extension AppDelegate: SPUUpdaterDelegate {
     }
 
     func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
+        captureUpdateEvent("update_downloaded", item: item)
         refreshAvailableUpdateState(item, phase: .preparingToInstall)
     }
 
     func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) {
+        UpdateAbortTelemetry.shared.noteArchiveDownloadFailed()
+        captureUpdateEvent("update_download_failed", item: item, error: error)
         refreshAvailableUpdateState(nil)
+    }
+
+    func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        // "No update found" also arrives here; it is a normal check outcome.
+        // A failed appcast fetch is reported as a failed check, not an abort.
+        guard let report = UpdateAbortTelemetry.shared.report(forAbort: error) else { return }
+        appState.analyticsManager.capture(report.event, properties: report.properties)
     }
 
     func userDidCancelDownload(_ updater: SPUUpdater) {
@@ -1021,13 +1385,30 @@ extension AppDelegate: SPUUpdaterDelegate {
         willInstallUpdateOnQuit item: SUAppcastItem,
         immediateInstallationBlock: @escaping () -> Void
     ) -> Bool {
+        // Only reached for silently downloaded updates, which
+        // `syncAutomaticUpdateDownloads` limits to non-beta installs.
         pendingAutomaticUpdateInstall = immediateInstallationBlock
         refreshAvailableUpdateState(item, phase: .readyToRestart)
         return true
     }
 
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        captureUpdateEvent("update_installing", item: nil)
         refreshAvailableUpdateState(nil)
+    }
+
+    private func captureUpdateEvent(_ event: String, item: SUAppcastItem?, error: Error? = nil) {
+        var properties: [String: Any] = [:]
+        if let item {
+            properties["target_version"] = item.displayVersionString
+            properties["target_build"] = item.versionString
+        }
+        if let error {
+            let nsError = error as NSError
+            properties["error_domain"] = nsError.domain
+            properties["error_code"] = nsError.code
+        }
+        appState.analyticsManager.capture(event, properties: properties)
     }
 }
 

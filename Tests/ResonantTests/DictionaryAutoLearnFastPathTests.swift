@@ -53,6 +53,148 @@ final class DictionaryAutoLearnFastPathTests: XCTestCase {
         XCTAssertTrue(isApplied(spoken: "grafanna", in: store))
     }
 
+    // MARK: - Real-word spoken form → proper noun requires repeated evidence
+
+    func testRealWordProperNounNotLearnedAfterSingleCorrection() {
+        let store = DictionaryStore()
+        var notifications = 0
+        let token = NotificationCenter.default.addObserver(
+            forName: DictionaryStore.didAutoLearnWordNotification,
+            object: nil,
+            queue: nil
+        ) { _ in notifications += 1 }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        // A single typo or one-off name on a real English word ("labs" → "Alabs",
+        // "Fortunately" → "Undortunately") must not hijack everyday speech.
+        store.recordAutoCorrection(
+            spoken: "labs",
+            written: "Alabs",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+        store.recordAutoCorrection(
+            spoken: "Fortunately",
+            written: "Undortunately",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+
+        XCTAssertFalse(isApplied(spoken: "labs", in: store))
+        XCTAssertFalse(isApplied(spoken: "fortunately", in: store))
+        XCTAssertEqual(store.applyCorrections(to: "Eleven Labs and AI labs"), "Eleven Labs and AI labs")
+        XCTAssertEqual(store.applyCorrections(to: "Fortunately it worked"), "Fortunately it worked")
+        XCTAssertEqual(notifications, 0)
+    }
+
+    func testRealWordProperNounAppliesAfterTwoCorrectionsWithStandardRatio() {
+        let store = DictionaryStore()
+        var received: [(spoken: String, written: String)] = []
+        let token = NotificationCenter.default.addObserver(
+            forName: DictionaryStore.didAutoLearnWordNotification,
+            object: nil,
+            queue: nil
+        ) { note in
+            let spoken = note.userInfo?["spoken"] as? String ?? ""
+            let written = note.userInfo?["written"] as? String ?? ""
+            received.append((spoken, written))
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        // First fix: still learning, does not apply or notify.
+        store.recordAutoCorrection(
+            spoken: "Purcell",
+            written: "Vercel",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+        XCTAssertFalse(isApplied(spoken: "purcell", in: store))
+        XCTAssertTrue(received.isEmpty)
+
+        // Second fix clears realWordProperNounThreshold (2) at 1.0 ratio.
+        store.recordAutoCorrection(
+            spoken: "Purcell",
+            written: "Vercel",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+        XCTAssertTrue(isApplied(spoken: "purcell", in: store))
+        XCTAssertEqual(store.applyCorrections(to: "deploy on Purcell"), "deploy on Vercel")
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received.first?.written, "Vercel")
+
+        // Leaving it uncorrected once keeps ratio at 2/3 (0.67 >= 0.6).
+        store.recordUncorrected(spoken: "Purcell")
+        XCTAssertTrue(isApplied(spoken: "purcell", in: store))
+
+        // Leaving it uncorrected a second time drops ratio to 2/4 (0.5 < 0.6) —
+        // real-word proper nouns require the standard 0.6 ratio, not the 0.5 non-word ratio.
+        store.recordUncorrected(spoken: "Purcell")
+        XCTAssertFalse(isApplied(spoken: "purcell", in: store))
+    }
+
+    func testReplacingDeclinedSuggestionPreservesRealWordGuard() {
+        let store = DictionaryStore()
+        // Declining a suggestion creates a suppressed entry with default spokenIsRealWord=false.
+        store.declineSuggestion(spoken: "labs", written: "Lads")
+
+        // A later single correction to a different capitalized target must update
+        // spokenIsRealWord=true instead of leaking through the tier-0 fast path.
+        store.recordAutoCorrection(
+            spoken: "labs",
+            written: "Alabs",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+        XCTAssertFalse(isApplied(spoken: "labs", in: store))
+        XCTAssertEqual(store.applyCorrections(to: "AI labs"), "AI labs")
+    }
+
+    func testSameDirectionCorrectionRefreshesStaleSpokenIsRealWordFlag() {
+        let store = DictionaryStore()
+        // Simulate a stale persisted entry where spokenIsRealWord was stored as
+        // false, then re-observed with the corrected spokenIsRealWord=true bit.
+        store.recordAutoCorrection(
+            spoken: "labs",
+            written: "Alabs",
+            spokenIsRealWord: false,
+            writtenIsProperNoun: true
+        )
+        store.recordAutoCorrection(
+            spoken: "labs",
+            written: "Alabs",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+
+        XCTAssertEqual(store.allWords.first(where: { $0.spoken == "labs" })?.spokenIsRealWord, true)
+        // With spokenIsRealWord refreshed to true, 2 corrections must NOT reach
+        // decode boost (which requires tier2Threshold=5 for real words).
+        XCTAssertTrue(store.vocabularyBoostTerms().isEmpty)
+    }
+
+    func testLaterNonWordLocaleDoesNotErasePriorRealWordEvidence() {
+        let store = DictionaryStore()
+        // First fix from a German dictation flags "gehe" as a real word.
+        store.recordAutoCorrection(
+            spoken: "gehe",
+            written: "Gecko",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: true
+        )
+        // Second fix from an English dictation does not recognize "gehe".
+        store.recordAutoCorrection(
+            spoken: "gehe",
+            written: "Gecko",
+            spokenIsRealWord: false,
+            writtenIsProperNoun: true
+        )
+
+        XCTAssertEqual(store.allWords.first(where: { $0.spoken == "gehe" })?.spokenIsRealWord, true)
+        // Preserving positive real-word evidence keeps decode admission at tier2 (5), not tier1 (2).
+        XCTAssertTrue(store.vocabularyBoostTerms().isEmpty)
+    }
+
     // MARK: - Common real word still needs the tier-2 bar
 
     func testCommonRealWordNotLearnedAfterOne() {

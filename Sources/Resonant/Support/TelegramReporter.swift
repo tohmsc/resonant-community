@@ -69,19 +69,25 @@ final class TelegramReporter {
         self.retryDelays = retryDelays
     }
 
-    func sendBugReport(severity: String, description: String, reportID: String) async -> DeliveryResult {
+    func sendBugReport(
+        severity: String,
+        description: String,
+        reportID: String,
+        diagnostics: String? = nil
+    ) async -> DeliveryResult {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
 
-        let trimmedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
-        let enrichedDescription = trimMessage("""
-        \(trimmedDescription)
-
+        // Trim only the user's text so the diagnostics footer always survives.
+        let footer = """
         Report: \(reportID)
         App: v\(version) build \(build)
         OS: \(osVersion)
-        """)
+        """ + (diagnostics.map { "\n\($0)" } ?? "")
+        let trimmedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let enrichedDescription = trimMessage(trimmedDescription, maxLength: max(3900 - footer.count - 2, 200))
+            + "\n\n" + footer
 
         let primaryRequest: URLRequest
         do {
@@ -103,6 +109,7 @@ final class TelegramReporter {
 
         do {
             let fallbackRequest = try feedbackMutationRequest(
+                kind: "bug",
                 severity: severity,
                 description: enrichedDescription,
                 reportID: reportID
@@ -125,10 +132,75 @@ final class TelegramReporter {
         }
     }
 
+    func sendPromptSubmission(
+        category: String,
+        prompt: String,
+        submissionID: String,
+        diagnostics: String? = nil
+    ) async -> DeliveryResult {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+
+        let header = "[Prompt · \(category)]"
+        let footer = """
+        Prompt ID: \(submissionID)
+        App: v\(version) build \(build)
+        OS: \(osVersion)
+        """ + (diagnostics.map { "\n\($0)" } ?? "")
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let enrichedDescription = header + "\n"
+            + trimMessage(trimmedPrompt, maxLength: max(3900 - header.count - footer.count - 4, 200))
+            + "\n\n" + footer
+
+        let primaryRequest: URLRequest
+        do {
+            primaryRequest = try feedbackMutationRequest(
+                kind: "feature",
+                severity: nil,
+                description: enrichedDescription,
+                reportID: submissionID
+            )
+        } catch {
+            return .failure(.invalidRequest, attempts: 0, message: "Could not encode prompt submission.")
+        }
+
+        let primaryResult = await deliverWithRetries(primaryRequest, route: .feedbackMutation)
+        if primaryResult.delivered || !shouldAttemptFeedbackFallback(primaryResult) {
+            return primaryResult
+        }
+
+        do {
+            let fallbackRequest = try legacySupportActionRequest(
+                severity: "annoying",
+                description: enrichedDescription,
+                osVersion: osVersion,
+                version: version,
+                build: build
+            )
+            let fallbackResult = await deliverWithRetries(fallbackRequest, route: .legacySupportAction)
+            if fallbackResult.delivered {
+                return DeliveryResult.success(
+                    attempts: primaryResult.attempts + fallbackResult.attempts,
+                    route: RelayRoute.legacySupportAction.rawValue
+                )
+            }
+            return DeliveryResult.failure(
+                fallbackResult.failureReason ?? primaryResult.failureReason ?? .transport,
+                attempts: primaryResult.attempts + fallbackResult.attempts,
+                statusCode: fallbackResult.statusCode ?? primaryResult.statusCode,
+                message: fallbackResult.message ?? primaryResult.message
+            )
+        } catch {
+            return primaryResult
+        }
+    }
+
     // MARK: - Private
 
     private func feedbackMutationRequest(
-        severity: String,
+        kind: String,
+        severity: String?,
         description: String,
         reportID: String
     ) throws -> URLRequest {
@@ -137,13 +209,17 @@ final class TelegramReporter {
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
+        var args: [String: Any] = [
+            "kind": kind,
+            "description": description,
+        ]
+        if let severity {
+            args["severity"] = severity
+        }
+
         let body: [String: Any] = [
             "path": "feedback:submit",
-            "args": [
-                "kind": "bug",
-                "severity": severity,
-                "description": description,
-            ],
+            "args": args,
         ]
 
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

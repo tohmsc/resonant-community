@@ -30,6 +30,21 @@ func decodeJSONStringDictionary(_ json: String?) -> [String: String] {
     return MeetingSpeakerAliasResolver.normalized(decoded)
 }
 
+func encodeJSONCodable<T: Encodable>(_ value: T?) -> String? {
+    guard let value else { return nil }
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    guard let data = try? encoder.encode(value) else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
+func decodeJSONCodable<T: Decodable>(_ json: String?, as type: T.Type) -> T? {
+    guard let json, let data = json.data(using: .utf8) else { return nil }
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    return try? decoder.decode(T.self, from: data)
+}
+
 // MARK: - Dictation history
 
 @Model
@@ -56,6 +71,11 @@ final class DictationEntry {
     var autoPasted: Bool?
     var copiedToClipboard: Bool?
     var autoSent: Bool?
+    // Optional for lightweight migration of existing history. Pending text is
+    // committed before delivery, so a crash cannot erase a completed transcript.
+    var deliveryVerification: String?
+    var deliveryRecoveryDismissed: Bool?
+    var deliveryTargetBundleId: String?
     var focusedFieldContent: String?
     var visibleTextSnippetsJSON: String?   // JSON-encoded [String]
     /// JSON-encoded `VocabularyBoostAuditSummary`. Optional and local-only so
@@ -174,6 +194,26 @@ final class MeetingEntry {
     var calendarName: String?
     var recordingOriginRaw: String?
     var distilledSummary: String?
+    /// Relative path to the write-once immutable original transcript (`<stem>.original.md`).
+    var originalTranscriptPath: String?
+    /// Relative path to the refined transcript overlay (`<stem>.refined.md`).
+    var refinedTranscriptPath: String?
+    /// Label of the local model or tool that generated the refined transcript.
+    var refinedTranscriptModel: String?
+    /// Timestamp when the refined transcript was last written.
+    var refinedTranscriptUpdatedAt: Date?
+    /// Pre-refinement summary backed up on first refinement so Revert restores it cleanly.
+    var preRefinementSummary: String?
+    /// Indicates whether `preRefinementSummary` holds a backup from before refinement (even if `nil`).
+    var hasPreRefinementSummaryBackup: Bool?
+    var templateID: String?
+    var folderID: String?
+    var enhancedNotes: String?
+    var enhancedNotesEngine: String?
+    var actionItemsJSON: String?
+    var bookmarksJSON: String?
+    var chatHistoryJSON: String?
+    var isPinned: Bool?
 
     init(id: UUID, startedAt: Date, endedAt: Date? = nil,
          detectedApp: String? = nil, customTitle: String? = nil, durationSeconds: Double = 0,
@@ -190,7 +230,19 @@ final class MeetingEntry {
          speakerAliasesJSON: String? = nil,
          conferencingURL: String? = nil,
          calendarName: String? = nil,
-         recordingOriginRaw: String? = nil) {
+         recordingOriginRaw: String? = nil,
+         originalTranscriptPath: String? = nil,
+         refinedTranscriptPath: String? = nil,
+         refinedTranscriptModel: String? = nil,
+         refinedTranscriptUpdatedAt: Date? = nil,
+         templateID: String? = nil,
+         folderID: String? = nil,
+         enhancedNotes: String? = nil,
+         enhancedNotesEngine: String? = nil,
+         actionItemsJSON: String? = nil,
+         bookmarksJSON: String? = nil,
+         chatHistoryJSON: String? = nil,
+         isPinned: Bool? = nil) {
         self.id = id
         self.startedAt = startedAt
         self.endedAt = endedAt
@@ -214,6 +266,66 @@ final class MeetingEntry {
         self.conferencingURL = conferencingURL
         self.calendarName = calendarName
         self.recordingOriginRaw = recordingOriginRaw
+        self.originalTranscriptPath = originalTranscriptPath
+        self.refinedTranscriptPath = refinedTranscriptPath
+        self.refinedTranscriptModel = refinedTranscriptModel
+        self.refinedTranscriptUpdatedAt = refinedTranscriptUpdatedAt
+        self.templateID = templateID
+        self.folderID = folderID
+        self.enhancedNotes = enhancedNotes
+        self.enhancedNotesEngine = enhancedNotesEngine
+        self.actionItemsJSON = actionItemsJSON
+        self.bookmarksJSON = bookmarksJSON
+        self.chatHistoryJSON = chatHistoryJSON
+        self.isPinned = isPinned
+    }
+
+    var hasRefinedTranscript: Bool {
+        guard let path = refinedTranscriptPath?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !path.isEmpty
+    }
+
+    var actionItems: [MeetingActionItem] {
+        get {
+            decodeJSONCodable(actionItemsJSON, as: [MeetingActionItem].self) ?? []
+        }
+        set {
+            actionItemsJSON = newValue.isEmpty ? nil : encodeJSONCodable(newValue)
+        }
+    }
+
+    var bookmarks: [MeetingBookmark] {
+        get {
+            decodeJSONCodable(bookmarksJSON, as: [MeetingBookmark].self) ?? []
+        }
+        set {
+            bookmarksJSON = newValue.isEmpty ? nil : encodeJSONCodable(newValue)
+        }
+    }
+
+    var chatHistory: [MeetingChatMessage] {
+        get {
+            decodeJSONCodable(chatHistoryJSON, as: [MeetingChatMessage].self) ?? []
+        }
+        set {
+            chatHistoryJSON = newValue.isEmpty ? nil : encodeJSONCodable(newValue)
+        }
+    }
+
+    var pinned: Bool {
+        get { isPinned ?? false }
+        set { isPinned = newValue ? true : nil }
+    }
+
+    /// True for pre-meeting notes-only entries that have not yet started recording or archived media/transcripts.
+    var isPrepEligible: Bool {
+        activeJSONLPath == nil
+            && recordingOrigin == .manualNotes
+            && wordCount == 0
+            && audioPath == nil
+            && markdownPath == nil
     }
 
     var attendeeNames: [String] {

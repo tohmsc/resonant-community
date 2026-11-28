@@ -26,17 +26,28 @@ struct SmartInsertionSpacing {
     struct CursorContext: Equatable {
         let textBeforeCursor: String?
         let continuesFromLastDelivery: Bool
+        /// The previous delivery reads as a finished sentence that was left
+        /// without its period (chat brevity or a learned omission), so a
+        /// follow-up that isn't a clear continuation starts a new sentence.
+        let lastDeliveryEndedSentenceWithoutPeriod: Bool
 
-        init(textBeforeCursor: String?, continuesFromLastDelivery: Bool) {
+        init(
+            textBeforeCursor: String?,
+            continuesFromLastDelivery: Bool,
+            lastDeliveryEndedSentenceWithoutPeriod: Bool = false
+        ) {
             self.textBeforeCursor = textBeforeCursor
             self.continuesFromLastDelivery = continuesFromLastDelivery
+            self.lastDeliveryEndedSentenceWithoutPeriod = continuesFromLastDelivery
+                && lastDeliveryEndedSentenceWithoutPeriod
         }
     }
 
     static func cursorContext(
         textBeforeCursor: String?,
         lastDelivery: LastDelivery?,
-        target: Target
+        target: Target,
+        autoPunctuationEnabled: Bool
     ) -> CursorContext {
         CursorContext(
             textBeforeCursor: textBeforeCursor,
@@ -44,8 +55,20 @@ struct SmartInsertionSpacing {
                 textBeforeCursor: textBeforeCursor,
                 lastDelivery: lastDelivery,
                 target: target
-            )
+            ),
+            lastDeliveryEndedSentenceWithoutPeriod: autoPunctuationEnabled
+                && lastDelivery.map { endsSentenceWithoutPeriod($0.deliveredText) } == true
         )
+    }
+
+    /// Short fragments ("Hi Sarah") are too often greetings or lead-ins to
+    /// treat a missing period as a sentence end.
+    private static let minimumWordsForImpliedSentenceEnd = 3
+
+    static func endsSentenceWithoutPeriod(_ deliveredText: String) -> Bool {
+        let wordCount = deliveredText.split(whereSeparator: \.isWhitespace).count
+        guard wordCount >= minimumWordsForImpliedSentenceEnd else { return false }
+        return TextFormatter.ordinaryTrailingPeriodState(in: deliveredText) == .absent
     }
 
     static func continuesFromLastDelivery(
@@ -84,19 +107,112 @@ struct SmartInsertionSpacing {
             return result
         }
 
+        let cursorFollowsText = immediatePrecedingChar.map { !$0.isWhitespace && !$0.isNewline } ?? false
+        var separator = cursorFollowsText ? " " : ""
+
         if shouldCapitalizeLeadingLetter(after: sentenceContextChar) {
             result = adjustingFirstLetter(in: result, transform: { String($0).uppercased() })
         } else if shouldLowercaseLeadingLetter(after: sentenceContextChar) {
-            result = adjustingFirstLetter(in: result, transform: { String($0).lowercased() })
+            if canLowercaseLeadingWord(of: result) {
+                result = adjustingFirstLetter(in: result, transform: { String($0).lowercased() })
+            }
+        } else if let previousWord = trailingWord(in: context.textBeforeCursor) {
+            switch wordBoundaryJoin(
+                previousWord: previousWord,
+                nextText: result,
+                lastDeliveryEndedSentenceWithoutPeriod: context.lastDeliveryEndedSentenceWithoutPeriod,
+                cursorFollowsText: cursorFollowsText
+            ) {
+            case .continueSentence:
+                if let nextWord = leadingWord(in: result),
+                   safelyLowercasedSentenceWords.contains(nextWord.lowercased()),
+                   canLowercaseLeadingWord(of: result) {
+                    result = adjustingFirstLetter(in: result, transform: { String($0).lowercased() })
+                }
+            case .startSentence:
+                separator = ". "
+                result = adjustingFirstLetter(in: result, transform: { String($0).uppercased() })
+            case .unchanged:
+                break
+            }
         }
 
-        if let immediatePrecedingChar,
-           !immediatePrecedingChar.isWhitespace,
-           !immediatePrecedingChar.isNewline {
-            return " " + result
-        }
+        return separator + result
+    }
 
-        return result
+    private enum WordBoundaryJoin {
+        case continueSentence
+        case startSentence
+        case unchanged
+    }
+
+    /// Decides how dictation joins prior text that ends in a bare word.
+    /// Clear continuations win; otherwise a period is restored only when the
+    /// previous delivery was a finished sentence that lost its period and the
+    /// caret sits directly after it, so no existing text needs rewriting.
+    private static func wordBoundaryJoin(
+        previousWord: String,
+        nextText: String,
+        lastDeliveryEndedSentenceWithoutPeriod: Bool,
+        cursorFollowsText: Bool
+    ) -> WordBoundaryJoin {
+        guard let nextWord = leadingWord(in: nextText) else { return .unchanged }
+
+        if continuationLeadWords.contains(nextWord.lowercased())
+            || TextFormatter.isContinuationWord(previousWord) {
+            return .continueSentence
+        }
+        if lastDeliveryEndedSentenceWithoutPeriod, cursorFollowsText {
+            return .startSentence
+        }
+        return .unchanged
+    }
+
+    /// Words that, right after an unpunctuated word, almost always continue
+    /// the sentence rather than open a new one.
+    private static let continuationLeadWords: Set<String> = [
+        "and", "but", "or", "nor", "because", "which", "whereas", "including",
+    ]
+
+    /// Function words whose leading capital comes only from ASR sentence
+    /// casing. Anything else (names, months, product terms) keeps its case.
+    private static let safelyLowercasedSentenceWords: Set<String> = continuationLeadWords.union([
+        "a", "an", "the", "this", "that", "these", "those", "my", "your",
+        "his", "her", "its", "our", "their", "some", "any", "every", "each", "all",
+        "we", "you", "they", "he", "she", "it", "me", "us", "them", "him",
+        "to", "for", "in", "on", "at", "by", "with", "from", "of", "about",
+        "into", "over", "under", "between", "through", "during", "before",
+        "after", "without", "within", "so", "yet", "since", "while", "although",
+        "though", "if", "unless", "until", "whether", "who", "whom", "whose",
+        "when", "where", "how", "then", "than", "there", "here", "also", "just",
+        "not", "now",
+    ])
+
+    /// The word at the start of `text`, or nil when it opens with punctuation.
+    private static func leadingWord(in text: String) -> String? {
+        let trimmed = text.drop(while: \.isWhitespace)
+        guard let first = trimmed.first, first.isLetter || first.isNumber else { return nil }
+        let word = trimmed.prefix(while: { $0.isLetter || $0.isNumber || $0 == "'" || $0 == "’" })
+        return String(word)
+    }
+
+    private static func trailingWord(in textBeforeCursor: String?) -> String? {
+        guard let textBeforeCursor else { return nil }
+        let trimmed = textBeforeCursor.reversed().drop(while: {
+            $0.isWhitespace || isInsertionContextIgnorable($0)
+        })
+        guard let last = trimmed.first, last.isLetter || last.isNumber else { return nil }
+        let word = trimmed.prefix(while: { $0.isLetter || $0.isNumber || $0 == "'" || $0 == "’" })
+        return String(word.reversed())
+    }
+
+    /// Keeps "I", contractions of it, and acronyms ("CEO") intact.
+    private static func canLowercaseLeadingWord(of text: String) -> Bool {
+        guard let word = leadingWord(in: text) else { return true }
+        if word == "I" || word.hasPrefix("I'") || word.hasPrefix("I’") {
+            return false
+        }
+        return word.filter(\.isUppercase).count <= 1
     }
 
     private static func immediateInsertionContextCharacter(in textBeforeCursor: String?) -> Character? {

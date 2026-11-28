@@ -114,4 +114,76 @@ final class MeetingTimelineTests: XCTestCase {
         XCTAssertEqual(items[0].conferencingURL, entry.conferencingURL)
         XCTAssertTrue(items[0].hasConferencingURL)
     }
+
+    func testHomeUpcomingMeetingsFilterReturnsOnlyTodayActiveAndUpcomingMeetings() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let startOfDay = calendar.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 0, minute: 0))!
+        let now = startOfDay.addingTimeInterval(10 * 3600) // 10:00
+
+        let endedEarlier = MeetingCalendarEvent(
+            id: "evt_past",
+            title: "Morning standup",
+            startDate: startOfDay.addingTimeInterval(8 * 3600),
+            endDate: startOfDay.addingTimeInterval(9 * 3600),
+            organizerName: nil,
+            attendeeNames: ["Ada"],
+            attendeeEmails: ["ada@example.com"],
+            conferencingURL: nil,
+            calendarName: "Work",
+            calendarColor: nil,
+            isRecurring: false
+        )
+        let inProgress = MeetingCalendarEvent(
+            id: "evt_now",
+            title: "Design review",
+            startDate: startOfDay.addingTimeInterval(9.5 * 3600),
+            endDate: startOfDay.addingTimeInterval(10.5 * 3600),
+            organizerName: nil,
+            attendeeNames: ["Ada"],
+            attendeeEmails: ["ada@example.com"],
+            conferencingURL: "https://meet.google.com/abc-defg-hij",
+            calendarName: "Work",
+            calendarColor: nil,
+            isRecurring: false
+        )
+        let laterToday = MeetingCalendarEvent(
+            id: "evt_later",
+            title: "Customer demo",
+            startDate: startOfDay.addingTimeInterval(14 * 3600),
+            endDate: startOfDay.addingTimeInterval(15 * 3600),
+            organizerName: nil,
+            attendeeNames: ["Grace"],
+            attendeeEmails: ["grace@example.com"],
+            conferencingURL: nil,
+            calendarName: "Work",
+            calendarColor: nil,
+            isRecurring: false
+        )
+        let tomorrow = MeetingCalendarEvent(
+            id: "evt_tomorrow",
+            title: "Tomorrow sync",
+            startDate: startOfDay.addingTimeInterval(34 * 3600),
+            endDate: startOfDay.addingTimeInterval(35 * 3600),
+            organizerName: nil,
+            attendeeNames: ["Grace"],
+            attendeeEmails: ["grace@example.com"],
+            conferencingURL: nil,
+            calendarName: "Work",
+            calendarColor: nil,
+            isRecurring: false
+        )
+
+        let items = HomeUpcomingMeetingsFilter.todayUpcoming(
+            calendarEvents: [endedEarlier, inProgress, laterToday, tomorrow],
+            recordedMeetings: [],
+            activeSession: nil,
+            hiddenCalendarEventIDs: [],
+            now: now,
+            calendar: calendar
+        )
+
+        XCTAssertEqual(items.map(\.displayTitle), ["Design review", "Customer demo"])
+        XCTAssertEqual(items.map(\.section), [.now, .upcoming])
+    }
 }

@@ -4,7 +4,7 @@ import Foundation
 import os
 import SwiftData
 
-private final class WorkspaceExportFence: @unchecked Sendable {
+final class WorkspaceExportFence: @unchecked Sendable {
     private let lock = NSLock()
     private var generation: UInt64 = 0
 
@@ -42,11 +42,70 @@ final class WorkspaceSyncEngine {
         let task: Task<Void, Never>
     }
 
-    private struct ExportWriteResult: Sendable {
+    struct ExportWriteResult: Sendable {
         let modificationDate: Date?
         let byteCount: Int
         let didWrite: Bool
         let succeeded: Bool
+    }
+
+    /// What the detached export hands back. The collected rows return only
+    /// when the cloud upload needs them; otherwise they are built, written
+    /// and released off the main actor.
+    private struct ExportSummary {
+        let writeResult: ExportWriteResult
+        let dictationCount: Int
+        let voiceNoteCount: Int
+        let meetingCount: Int
+        let collectMilliseconds: Int64
+        let writeMilliseconds: Int64
+        let cloudText: CloudTextPayload?
+    }
+
+    private struct CloudTextPayload {
+        let dictations: [[String: Any]]
+        let voiceNotes: [[String: Any]]
+        let meetings: [[String: Any]]
+    }
+
+    /// One sync's read of the mirror. It never reaches the main actor: the
+    /// parsed history and every ambient event are tens of megabytes in memory.
+    private struct LoadedWorkspaceMirror: Sendable {
+        let modDates: [URL: Date]
+        /// False when only ambient history changed: settings.json, the sync
+        /// state and the history imports are then skipped.
+        let needsWorkspaceImport: Bool
+        let snapshot: WorkspaceSnapshot?
+        let syncState: SyncState
+        let ambientHistory: [AmbientStreamEvent]
+        let stateFileURL: URL?
+    }
+
+    /// What one sync pass has to read, from comparing the mirror files'
+    /// modification dates with the previous pass.
+    struct MirrorChangePlan: Equatable, Sendable {
+        /// settings.json or an audio folder changed, or the pass is forced.
+        var needsWorkspaceImport: Bool
+        /// Ambient history files that changed for a reason other than this
+        /// process's own appends.
+        var ambientFiles: [URL]
+
+        var hasWork: Bool { needsWorkspaceImport || !ambientFiles.isEmpty }
+    }
+
+    /// The part of an import the main actor still acts on.
+    private struct ImportSummary: Sendable {
+        let didChange: Bool
+        let importedDays: Set<Date>
+    }
+
+    /// Stats derived from the mirror off the main actor; only the Defaults
+    /// merge runs on it.
+    private struct ImportedStats: Sendable {
+        let record: WorkspaceSnapshot.StatsRecord
+        let currentStreak: Int
+        let longestStreak: Int
+        let lastUsedDate: Date?
     }
 
     private struct ExportSettingsSnapshot: Sendable {
@@ -126,16 +185,9 @@ final class WorkspaceSyncEngine {
     }
 
     private struct ImportTimestampParser {
-        private let fractionalFormatter = WorkspaceSyncEngine.makeImportTimestampFormatter(withFractionalSeconds: true)
-        private let standardFormatter = WorkspaceSyncEngine.makeImportTimestampFormatter(withFractionalSeconds: false)
-
         func parse(_ value: String?) -> Date? {
             guard let value = value?.nilIfEmpty else { return nil }
-            return WorkspaceSyncEngine.parseTimestamp(
-                value,
-                fractionalFormatter: fractionalFormatter,
-                standardFormatter: standardFormatter
-            )
+            return WorkspaceTimestampParser.parse(value)
         }
     }
 
@@ -237,7 +289,7 @@ final class WorkspaceSyncEngine {
     // exports can materialize large histories and previously showed up as
     // recurring SQLite temp-file disk-write diagnostics.
     private static let exportThrottleInterval: TimeInterval = 30 * 60
-    private static let ambientImportBatchSize = 500
+    private nonisolated static let ambientImportBatchSize = 500
 
     var onCloudUploadStateChange: ((WorkspaceCloudUploadState) -> Void)?
 
@@ -378,77 +430,166 @@ final class WorkspaceSyncEngine {
         guard !isWorkspaceClearPrepared else { return }
         let currentTrackedDates = trackedModificationDates
 
-        // Perform all file I/O off the main thread.
-        let io = await Task.detached(priority: .utility) {
-            () -> (modDates: [URL: Date], snapshotJSON: [String: Any]?, ambientHistory: [AmbientStreamEvent], syncState: SyncState, stateFileURL: URL?)? in
+        // The mirror carries the whole history: a 9 MB settings.json and every
+        // ambient event. Parsing, diffing and releasing it on the main actor
+        // hung the app (APPLE-IOS-K3/49/57/58/5Y/99/TC/10R), so the import
+        // runs detached and hops back only for small steps.
+        // The account signed in as the import starts owns any cloud journal
+        // work it triggers.
+        let journalSessionAtStart = journalManager.currentCloudSessionID
+        let summary = await Task.detached(priority: .utility) { [self] in
+            await importWorkspaceMirror(force: force, currentTrackedDates: currentTrackedDates)
+        }.value
+        guard let summary, summary.didChange else { return }
 
-            let directories = Self.workspaceSupportDirectories()
-            let stateFileURL = directories.first?.appendingPathComponent("workspace-sync-state.json")
-            let files = Self.workspaceFilesOffMain(directories: directories)
-            var newModDates: [URL: Date] = [:]
-            var changed = force
-            for file in files {
-                let modDate = Self.modificationDateOffMain(for: file) ?? .distantPast
-                newModDates[file] = modDate
-                if currentTrackedDates[file] != modDate { changed = true }
-            }
-            for key in currentTrackedDates.keys where newModDates[key] == nil {
-                changed = true
-            }
-            guard changed else { return nil }
+        exportDirty = true
+        await memoManager.load(from: dataStore)
+        await feedManager.reload()
 
-            var snapshotJSON: [String: Any]?
+        for day in summary.importedDays.sorted() {
+            guard await journalManager.hasJournal(on: day) else { continue }
+            let canUseCloud = journalSessionAtStart != nil
+                && journalManager.currentCloudSessionID == journalSessionAtStart
+            _ = await journalManager.generate(
+                for: day,
+                allowCloud: canUseCloud,
+                expectedSessionID: canUseCloud ? journalSessionAtStart : nil
+            )
+        }
+        await journalManager.reload()
+    }
+
+    /// Owns everything sized by the history from load to release. Settings,
+    /// stats, meetings and the tracked modification dates still apply on the
+    /// main actor, in the same order as before.
+    nonisolated private func importWorkspaceMirror(
+        force: Bool,
+        currentTrackedDates: [URL: Date]
+    ) async -> ImportSummary? {
+        guard let mirror = loadWorkspaceMirrorOffMain(
+            force: force,
+            currentTrackedDates: currentTrackedDates
+        ) else { return nil }
+        await setTrackedModificationDates(mirror.modDates)
+
+        guard mirror.snapshot != nil || !mirror.ambientHistory.isEmpty else { return nil }
+        let snapshot = mirror.snapshot ?? .empty
+        if mirror.snapshot != nil {
+            await syncSettings(from: snapshot)
+            if let stats = snapshot.stats {
+                // Streak math walks every active day with Calendar (APPLE-IOS-JY).
+                await mergeStats(Self.importedStats(stats, dailyWordCounts: snapshot.dailyWordCounts))
+            }
+        }
+
+        var syncState = mirror.syncState
+        var dictationResult = ImportResult()
+        var memoResult = ImportResult()
+        var meetingResult = ImportResult()
+        // Nothing these read changed when only ambient history did, and each
+        // one fetches its whole store to diff against.
+        if mirror.needsWorkspaceImport {
+            dictationResult = await syncDictationHistory(from: snapshot.dictationHistory, syncState: &syncState)
+            memoResult = await syncVoiceNotes(from: snapshot.voiceNotes, syncState: &syncState)
+            meetingResult = await syncMeetingHistory(from: snapshot.meetingHistory)
+        }
+        let ambientResult = await syncAmbientHistory(from: mirror.ambientHistory)
+        if dictationResult.hadFailure || memoResult.hadFailure || meetingResult.hadFailure || ambientResult.hadFailure {
+            await setTrackedModificationDates(currentTrackedDates)
+        }
+
+        if dictationResult.syncStateChanged || memoResult.syncStateChanged, let url = mirror.stateFileURL {
+            Self.saveSyncStateOffMain(syncState, to: url)
+        }
+
+        return ImportSummary(
+            didChange: dictationResult.didChange || memoResult.didChange || meetingResult.didChange || ambientResult.didChange,
+            importedDays: dictationResult.importedDays
+        )
+    }
+
+    nonisolated private func loadWorkspaceMirrorOffMain(
+        force: Bool,
+        currentTrackedDates: [URL: Date]
+    ) -> LoadedWorkspaceMirror? {
+        let directories = Self.workspaceSupportDirectories()
+        let stateFileURL = directories.first?.appendingPathComponent("workspace-sync-state.json")
+        let files = Self.workspaceFilesOffMain(directories: directories)
+        var newModDates: [URL: Date] = [:]
+        for file in files {
+            newModDates[file] = Self.modificationDateOffMain(for: file) ?? .distantPast
+        }
+        let plan = Self.mirrorChangePlan(
+            currentDates: newModDates,
+            trackedDates: currentTrackedDates,
+            force: force,
+            isOwnAmbientWrite: AmbientStreamWriteLedger.shared.isOwnWrite
+        )
+        guard plan.hasWork else { return nil }
+
+        // Parse here so the raw JSON tree is released before the import starts.
+        var snapshot: WorkspaceSnapshot?
+        if plan.needsWorkspaceImport {
             for dir in directories {
                 let fileURL = dir.appendingPathComponent("settings.json")
                 if let json = Self.loadRawWorkspaceJSONOffMain(at: fileURL) {
-                    snapshotJSON = json
+                    snapshot = parseWorkspaceSnapshot(json)
                     break
                 }
             }
-
-            let syncState = Self.loadSyncStateOffMain(at: stateFileURL)
-            let ambientHistory = Self.loadAmbientHistoryOffMain(directories: directories)
-            return (newModDates, snapshotJSON, ambientHistory, syncState, stateFileURL)
-        }.value
-
-        guard let io else { return }
-        trackedModificationDates = io.modDates
-
-        guard io.snapshotJSON != nil || !io.ambientHistory.isEmpty else { return }
-        let snapshot = io.snapshotJSON.map(parseWorkspaceSnapshot) ?? .empty
-        if io.snapshotJSON != nil {
-            await syncSettings(from: snapshot)
-            mergeStats(from: snapshot.stats, dailyWordCounts: snapshot.dailyWordCounts)
         }
 
-        var syncState = io.syncState
-        let dictationResult = await syncDictationHistory(from: snapshot.dictationHistory, syncState: &syncState)
-        let memoResult = await syncVoiceNotes(from: snapshot.voiceNotes, syncState: &syncState)
-        let meetingResult = await syncMeetingHistory(from: snapshot.meetingHistory)
-        let ambientResult = await syncAmbientHistory(from: io.ambientHistory)
-        if dictationResult.hadFailure || memoResult.hadFailure || meetingResult.hadFailure || ambientResult.hadFailure {
-            trackedModificationDates = currentTrackedDates
-        }
+        return LoadedWorkspaceMirror(
+            modDates: newModDates,
+            needsWorkspaceImport: plan.needsWorkspaceImport,
+            snapshot: snapshot,
+            syncState: plan.needsWorkspaceImport ? Self.loadSyncStateOffMain(at: stateFileURL) : SyncState(),
+            ambientHistory: Self.loadAmbientHistoryOffMain(files: plan.ambientFiles),
+            stateFileURL: stateFileURL
+        )
+    }
 
-        // Persist sync state off main if anything changed.
-        if dictationResult.syncStateChanged || memoResult.syncStateChanged, let url = io.stateFileURL {
-            let stateToSave = syncState
-            await Task.detached(priority: .utility) {
-                Self.saveSyncStateOffMain(stateToSave, to: url)
-            }.value
-        }
-
-        if dictationResult.didChange || memoResult.didChange || meetingResult.didChange || ambientResult.didChange {
-            exportDirty = true
-            await memoManager.load(from: dataStore)
-            await feedManager.reload()
-
-            for day in dictationResult.importedDays.sorted() {
-                guard await journalManager.hasJournal(on: day) else { continue }
-                _ = await journalManager.generate(for: day)
+    /// Ambient files are read only when they changed, whether or not the pass
+    /// is forced: their dates survive sleep, so a wake re-reads none of them,
+    /// while launch starts with no dates and reads them all once. A file whose
+    /// date matches this process's own last append is skipped too, because
+    /// that line came out of SwiftData. Before, any change re-read every file.
+    nonisolated static func mirrorChangePlan(
+        currentDates: [URL: Date],
+        trackedDates: [URL: Date],
+        force: Bool,
+        isOwnAmbientWrite: (URL, Date) -> Bool
+    ) -> MirrorChangePlan {
+        var needsWorkspaceImport = force
+        var ambientFiles: [URL] = []
+        for (file, date) in currentDates where trackedDates[file] != date {
+            if isAmbientHistoryFile(file) {
+                if !isOwnAmbientWrite(file, date) {
+                    ambientFiles.append(file)
+                }
+            } else {
+                needsWorkspaceImport = true
             }
-            await journalManager.reload()
         }
+        // A missing settings.json or audio folder is a workspace change. A
+        // missing ambient file (retention purge) leaves nothing to import.
+        for file in trackedDates.keys where currentDates[file] == nil && !isAmbientHistoryFile(file) {
+            needsWorkspaceImport = true
+        }
+        return MirrorChangePlan(
+            needsWorkspaceImport: needsWorkspaceImport,
+            ambientFiles: ambientFiles.sorted { $0.path < $1.path }
+        )
+    }
+
+    nonisolated static func isAmbientHistoryFile(_ url: URL) -> Bool {
+        guard url.pathExtension == "jsonl" else { return false }
+        let directory = url.deletingLastPathComponent().standardizedFileURL.path
+        return Constants.workspaceHistoryDirectories.contains { directory.hasSuffix("/" + $0) }
+    }
+
+    private func setTrackedModificationDates(_ dates: [URL: Date]) {
+        trackedModificationDates = dates
     }
 
     private func exportIfNeeded(force: Bool, syncCloudTextOverride: Bool = false) async {
@@ -474,141 +615,77 @@ final class WorkspaceSyncEngine {
         exportDirty = false
         lastFullExportDate = now
 
-        // Fetch and serialize entries entirely off the main thread so SwiftData
-        // property faults and JSON serialization don't block the UI.
-        async let dictationDataTask = exportedDictationData()
-        async let voiceNotesTask = exportedMemoData()
-        async let meetingHistoryTask = exportedMeetingData()
+        let retentionCutoff = historyRetentionCutoff()
+        let container = dataStore.container
         let smartLinks = smartLinkStore.links
         let dictionaryWords = dictionaryStore.workspaceSnapshot()
-        async let settingsSnapshotTask = Task.detached(priority: .utility) {
-            Self.exportSettingsSnapshot()
-        }.value
-        let collectStartedAt = ContinuousClock.now
-        var (dictationData, voiceNotes, meetingHistory, settingsSnapshot) = await (
-            dictationDataTask,
-            voiceNotesTask,
-            meetingHistoryTask,
-            settingsSnapshotTask
-        )
-        let collectMilliseconds = DiagnosticTiming.milliseconds(from: collectStartedAt)
-        settingsSnapshot.smartLinks = smartLinks
-        settingsSnapshot.dictionaryWords = dictionaryWords
-        let settingsJSON = Self.workspaceSettingsJSON(
-            from: settingsSnapshot,
-            dictationHistory: dictationData.history,
-            voiceNotes: voiceNotes,
-            meetingHistory: meetingHistory
-        )
-
-        let parentDir = fileURL.deletingLastPathComponent()
         let standardizedURL = fileURL.standardizedFileURL
 
-        let writeStartedAt = ContinuousClock.now
-        let writeResult: ExportWriteResult? = await Task.detached(priority: .utility) { [exportFence] in
-            var json = Self.loadRawWorkspaceJSONOffMain(at: fileURL) ?? [:]
-            for (key, value) in settingsJSON {
-                json[key] = value
-            }
-
-            // Compute stats off the main actor — UserDefaults reads can block.
-            let dailyWordCounts = dictationData.dailyWordCounts
-            json["dailyWordCounts"] = dailyWordCounts
-            json["stats"] = Self.exportStats(dailyWordCounts: dailyWordCounts)
-
-            guard let exportedData = try? JSONSerialization.data(
-                withJSONObject: json,
-                options: [.prettyPrinted, .sortedKeys]
-            ) else {
-                return ExportWriteResult(
-                    modificationDate: nil,
-                    byteCount: 0,
-                    didWrite: false,
-                    succeeded: false
-                )
-            }
-            let byteCount = exportedData.count
-
-            let currentData = try? Data(contentsOf: fileURL)
-            guard force || currentData != exportedData else {
-                return ExportWriteResult(
-                    modificationDate: Self.modificationDateOffMain(for: standardizedURL),
-                    byteCount: byteCount,
-                    didWrite: false,
-                    succeeded: true
-                )
-            }
-
-            let stagedURL = parentDir.appendingPathComponent(
-                ".settings-\(UUID().uuidString).tmp"
+        // Fetch, serialize and write entirely off the main thread so SwiftData
+        // property faults, JSON serialization and releasing the full history
+        // don't block the UI.
+        let summary: ExportSummary? = await Task.detached(priority: .utility) { [exportFence] in
+            let collectStartedAt = ContinuousClock.now
+            async let dictationDataTask = Self.exportedDictationData(container: container, cutoff: retentionCutoff)
+            async let voiceNotesTask = Self.exportedMemoData(container: container, cutoff: retentionCutoff)
+            async let meetingHistoryTask = Self.exportedMeetingData(container: container, cutoff: retentionCutoff)
+            async let settingsSnapshotTask = Self.exportSettingsSnapshot()
+            var (dictationData, voiceNotes, meetingHistory, settingsSnapshot) = await (
+                dictationDataTask,
+                voiceNotesTask,
+                meetingHistoryTask,
+                settingsSnapshotTask
             )
-            do {
-                try FileManager.default.createDirectory(
-                    at: parentDir,
-                    withIntermediateDirectories: true
-                )
-                try exportedData.write(to: stagedURL, options: [.atomic])
-            } catch {
-                try? FileManager.default.removeItem(at: stagedURL)
-                return ExportWriteResult(
-                    modificationDate: nil,
-                    byteCount: byteCount,
-                    didWrite: false,
-                    succeeded: false
-                )
-            }
+            let collectMilliseconds = DiagnosticTiming.milliseconds(from: collectStartedAt)
+            settingsSnapshot.smartLinks = smartLinks
+            settingsSnapshot.dictionaryWords = dictionaryWords
+            let settingsJSON = Self.workspaceSettingsJSON(
+                from: settingsSnapshot,
+                dictationHistory: dictationData.history,
+                voiceNotes: voiceNotes,
+                meetingHistory: meetingHistory
+            )
 
-            // Only the same-directory atomic replacement is serialized. Large
-            // JSON reads/serialization/staging never hold a lock that the
-            // MainActor's stop/clear path may need.
-            let didCommit = exportFence.commit(generation: exportGeneration) {
-                do {
-                    if FileManager.default.fileExists(atPath: fileURL.path) {
-                        _ = try FileManager.default.replaceItemAt(
-                            fileURL,
-                            withItemAt: stagedURL
-                        )
-                    } else {
-                        try FileManager.default.moveItem(at: stagedURL, to: fileURL)
-                    }
-                    return true
-                } catch {
-                    return false
-                }
-            }
-            guard didCommit == true else {
-                try? FileManager.default.removeItem(at: stagedURL)
-                return didCommit == nil ? nil : ExportWriteResult(
-                    modificationDate: nil,
-                    byteCount: byteCount,
-                    didWrite: false,
-                    succeeded: false
-                )
-            }
-
-            return ExportWriteResult(
-                modificationDate: Self.modificationDateOffMain(for: standardizedURL),
-                byteCount: byteCount,
-                didWrite: true,
-                succeeded: true
+            let writeStartedAt = ContinuousClock.now
+            guard let writeResult = Self.writeWorkspaceSettingsOffMain(
+                settingsJSON,
+                dailyWordCounts: dictationData.dailyWordCounts,
+                to: fileURL,
+                exportFence: exportFence,
+                exportGeneration: exportGeneration
+            ) else { return nil }
+            return ExportSummary(
+                writeResult: writeResult,
+                dictationCount: dictationData.history.count,
+                voiceNoteCount: voiceNotes.count,
+                meetingCount: meetingHistory.count,
+                collectMilliseconds: collectMilliseconds,
+                writeMilliseconds: DiagnosticTiming.milliseconds(from: writeStartedAt),
+                cloudText: shouldSyncCloudText
+                    ? CloudTextPayload(
+                        dictations: dictationData.history,
+                        voiceNotes: voiceNotes,
+                        meetings: meetingHistory
+                    )
+                    : nil
             )
         }.value
-        guard let writeResult, exportFence.isCurrent(exportGeneration) else { return }
-        let writeMilliseconds = DiagnosticTiming.milliseconds(from: writeStartedAt)
+        guard let summary, exportFence.isCurrent(exportGeneration) else { return }
+        let writeResult = summary.writeResult
 
         guard writeResult.succeeded else {
             exportDirty = true
             lastFullExportDate = .distantPast
             Self.logWorkspaceExport(
                 reason: exportReason,
-                dictationCount: dictationData.history.count,
-                voiceNoteCount: voiceNotes.count,
-                meetingCount: meetingHistory.count,
+                dictationCount: summary.dictationCount,
+                voiceNoteCount: summary.voiceNoteCount,
+                meetingCount: summary.meetingCount,
                 byteCount: writeResult.byteCount,
                 didWrite: false,
                 shouldSyncCloudText: false,
-                collectMilliseconds: collectMilliseconds,
-                writeMilliseconds: writeMilliseconds,
+                collectMilliseconds: summary.collectMilliseconds,
+                writeMilliseconds: summary.writeMilliseconds,
                 totalMilliseconds: DiagnosticTiming.milliseconds(from: exportStartedAt)
             )
             Self.exportSignposter.emitEvent("workspace.export.finish", id: exportSignpostID)
@@ -620,25 +697,132 @@ final class WorkspaceSyncEngine {
 
         Self.logWorkspaceExport(
             reason: exportReason,
-            dictationCount: dictationData.history.count,
-            voiceNoteCount: voiceNotes.count,
-            meetingCount: meetingHistory.count,
+            dictationCount: summary.dictationCount,
+            voiceNoteCount: summary.voiceNoteCount,
+            meetingCount: summary.meetingCount,
             byteCount: writeResult.byteCount,
             didWrite: writeResult.didWrite,
             shouldSyncCloudText: shouldSyncCloudText,
-            collectMilliseconds: collectMilliseconds,
-            writeMilliseconds: writeMilliseconds,
+            collectMilliseconds: summary.collectMilliseconds,
+            writeMilliseconds: summary.writeMilliseconds,
             totalMilliseconds: DiagnosticTiming.milliseconds(from: exportStartedAt)
         )
         Self.exportSignposter.emitEvent("workspace.export.finish", id: exportSignpostID)
 
+        // Without a pending upload the rows were never sent back, and the
+        // upload ignores them anyway.
         await syncCloudTextIfNeeded(
             shouldSync: shouldSyncCloudText,
-            dictations: dictationData.history,
-            voiceNotes: voiceNotes,
-            meetings: meetingHistory,
+            dictations: summary.cloudText?.dictations ?? [],
+            voiceNotes: summary.cloudText?.voiceNotes ?? [],
+            meetings: summary.cloudText?.meetings ?? [],
             smartLinks: smartLinks,
             dictionaryWords: dictionaryWords
+        )
+    }
+
+    /// Merges `settingsJSON` into the mirror and replaces the file only when
+    /// its bytes change: forced exports on launch and on every wake used to
+    /// rewrite an unchanged multi-megabyte mirror. Returns nil when a stop or
+    /// clear retired this export before it could commit.
+    nonisolated static func writeWorkspaceSettingsOffMain(
+        _ settingsJSON: [String: Any],
+        dailyWordCounts: [String: Int],
+        to fileURL: URL,
+        exportFence: WorkspaceExportFence,
+        exportGeneration: UInt64
+    ) -> ExportWriteResult? {
+        let parentDir = fileURL.deletingLastPathComponent()
+        let standardizedURL = fileURL.standardizedFileURL
+        var json = loadRawWorkspaceJSONOffMain(at: fileURL) ?? [:]
+        let hasPreservedLegacyAuthToken = authTokenValue(from: json) != nil
+        let identityKeys: Set<String> = ["userId", "userEmail", "userDisplayName"]
+        for (key, value) in settingsJSON {
+            if hasPreservedLegacyAuthToken && identityKeys.contains(key) {
+                continue
+            }
+            json[key] = value
+        }
+
+        // Compute stats off the main actor — UserDefaults reads can block.
+        json["dailyWordCounts"] = dailyWordCounts
+        json["stats"] = exportStats(dailyWordCounts: dailyWordCounts)
+
+        guard let exportedData = try? JSONSerialization.data(
+            withJSONObject: json,
+            options: [.prettyPrinted, .sortedKeys]
+        ) else {
+            return ExportWriteResult(
+                modificationDate: nil,
+                byteCount: 0,
+                didWrite: false,
+                succeeded: false
+            )
+        }
+        let byteCount = exportedData.count
+
+        let currentData = try? Data(contentsOf: fileURL)
+        guard currentData != exportedData else {
+            return ExportWriteResult(
+                modificationDate: modificationDateOffMain(for: standardizedURL),
+                byteCount: byteCount,
+                didWrite: false,
+                succeeded: true
+            )
+        }
+
+        let stagedURL = parentDir.appendingPathComponent(
+            ".settings-\(UUID().uuidString).tmp"
+        )
+        do {
+            try FileManager.default.createDirectory(
+                at: parentDir,
+                withIntermediateDirectories: true
+            )
+            try exportedData.write(to: stagedURL, options: [.atomic])
+        } catch {
+            try? FileManager.default.removeItem(at: stagedURL)
+            return ExportWriteResult(
+                modificationDate: nil,
+                byteCount: byteCount,
+                didWrite: false,
+                succeeded: false
+            )
+        }
+
+        // Only the same-directory atomic replacement is serialized. Large
+        // JSON reads/serialization/staging never hold a lock that the
+        // MainActor's stop/clear path may need.
+        let didCommit = exportFence.commit(generation: exportGeneration) {
+            do {
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    _ = try FileManager.default.replaceItemAt(
+                        fileURL,
+                        withItemAt: stagedURL
+                    )
+                } else {
+                    try FileManager.default.moveItem(at: stagedURL, to: fileURL)
+                }
+                return true
+            } catch {
+                return false
+            }
+        }
+        guard didCommit == true else {
+            try? FileManager.default.removeItem(at: stagedURL)
+            return didCommit == nil ? nil : ExportWriteResult(
+                modificationDate: nil,
+                byteCount: byteCount,
+                didWrite: false,
+                succeeded: false
+            )
+        }
+
+        return ExportWriteResult(
+            modificationDate: modificationDateOffMain(for: standardizedURL),
+            byteCount: byteCount,
+            didWrite: true,
+            succeeded: true
         )
     }
 
@@ -676,17 +860,36 @@ final class WorkspaceSyncEngine {
         )
         isCloudUploadInFlight = false
 
+        let finishedAt = Date()
+        if case .success = result {
+            Defaults[.workspaceCloudTextLastSyncedAt] = finishedAt
+        }
+        onCloudUploadStateChange?(Self.cloudUploadState(
+            after: result,
+            finishedAt: finishedAt,
+            lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt]
+        ))
+    }
+
+    /// What a finished upload shows. An upload stopped because the account
+    /// changed is not the new account's failure: it goes back to idle
+    /// quietly instead of showing an error to whoever is signed in now.
+    static func cloudUploadState(
+        after result: Result<ConvexClient.WorkspaceTextSyncResult, ConvexError>,
+        finishedAt: Date,
+        lastSyncedAt: Date?
+    ) -> WorkspaceCloudUploadState {
         switch result {
         case .success(let syncResult):
-            let syncedAt = Date()
-            Defaults[.workspaceCloudTextLastSyncedAt] = syncedAt
-            onCloudUploadStateChange?(.succeeded(
+            return .succeeded(
                 inserted: syncResult.inserted,
                 updated: syncResult.updated,
-                syncedAt: syncedAt
-            ))
+                syncedAt: finishedAt
+            )
+        case .failure(.accountChanged):
+            return .idle(lastSyncedAt: lastSyncedAt)
         case .failure(let error):
-            onCloudUploadStateChange?(.failed(error.localizedDescription))
+            return .failed(error.localizedDescription)
         }
     }
 
@@ -736,7 +939,7 @@ final class WorkspaceSyncEngine {
     }
 
     private nonisolated static func modificationDateOffMain(for url: URL) -> Date? {
-        try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+        FileModificationDate.read(url)
     }
 
     private nonisolated static func loadRawWorkspaceJSONOffMain(at fileURL: URL) -> [String: Any]? {
@@ -748,29 +951,17 @@ final class WorkspaceSyncEngine {
         return jsonObject
     }
 
-    private nonisolated static func loadAmbientHistoryOffMain(directories: [URL]) -> [AmbientStreamEvent] {
+    /// Decodes `files`, which `mirrorChangePlan` limits to ambient history
+    /// files that changed.
+    nonisolated static func loadAmbientHistoryOffMain(files: [URL]) -> [AmbientStreamEvent] {
         let decoder = JSONDecoder()
-        let fm = FileManager.default
-        let fractionalFormatter = makeImportTimestampFormatter(withFractionalSeconds: true)
-        let standardFormatter = makeImportTimestampFormatter(withFractionalSeconds: false)
         var eventsByID: [String: AmbientStreamEvent] = [:]
 
-        for directory in directories {
-            let ambientDirectory = directory.appendingPathComponent("stream/ambient", isDirectory: true)
-            guard let files = try? fm.contentsOfDirectory(
-                at: ambientDirectory,
-                includingPropertiesForKeys: nil,
-                options: .skipsHiddenFiles
-            ) else {
-                continue
-            }
-
-            for fileURL in files where fileURL.pathExtension == "jsonl" {
-                guard let data = try? Data(contentsOf: fileURL) else { continue }
-                for line in data.split(separator: 0x0A) {
-                    guard let event = try? decoder.decode(AmbientStreamEvent.self, from: Data(line)) else { continue }
-                    eventsByID[event.id] = event
-                }
+        for fileURL in files where fileURL.pathExtension == "jsonl" {
+            guard let data = try? Data(contentsOf: fileURL) else { continue }
+            for line in data.split(separator: 0x0A) {
+                guard let event = try? decoder.decode(AmbientStreamEvent.self, from: Data(line)) else { continue }
+                eventsByID[event.id] = event
             }
         }
 
@@ -778,18 +969,17 @@ final class WorkspaceSyncEngine {
             .map { event in
                 (
                     event: event,
-                    date: parseTimestamp(
-                        event.timestamp,
-                        fractionalFormatter: fractionalFormatter,
-                        standardFormatter: standardFormatter
-                    ) ?? .distantPast
+                    date: WorkspaceTimestampParser.parse(event.timestamp) ?? .distantPast
                 )
             }
             .sorted { lhs, rhs in lhs.date < rhs.date }
             .map(\.event)
     }
 
-    private nonisolated static func workspaceFilesOffMain(directories: [URL]) -> [URL] {
+    /// Only files an import reads. `current.json` and the ambient folder
+    /// itself change on every snapshot (the atomic write renames into the
+    /// folder) but are never imported, so they no longer trigger a pass.
+    nonisolated static func workspaceFilesOffMain(directories: [URL]) -> [URL] {
         let fm = FileManager.default
         let audioDirectoryNames = Constants.workspaceAudioDirectories
         let historyDirectoryNames = Constants.workspaceHistoryDirectories
@@ -797,7 +987,6 @@ final class WorkspaceSyncEngine {
         var candidates = directories.flatMap { directory in
             [directory.appendingPathComponent("settings.json")]
                 + audioDirectoryNames.map { directory.appendingPathComponent($0, isDirectory: true) }
-                + historyDirectoryNames.map { directory.appendingPathComponent($0, isDirectory: true) }
         }
 
         for directory in directories {
@@ -810,7 +999,7 @@ final class WorkspaceSyncEngine {
                 ) else {
                     continue
                 }
-                candidates.append(contentsOf: files)
+                candidates.append(contentsOf: files.filter { $0.pathExtension == "jsonl" })
             }
         }
 
@@ -820,7 +1009,7 @@ final class WorkspaceSyncEngine {
             .filter { fm.fileExists(atPath: $0.path) }
     }
 
-    private nonisolated static func loadSyncStateOffMain(at fileURL: URL?) -> SyncState {
+    nonisolated static func loadSyncStateOffMain(at fileURL: URL?) -> SyncState {
         guard let fileURL,
               let data = try? Data(contentsOf: fileURL),
               let state = try? JSONDecoder().decode(SyncState.self, from: data)
@@ -830,7 +1019,15 @@ final class WorkspaceSyncEngine {
         return state
     }
 
-    private nonisolated static func saveSyncStateOffMain(_ state: SyncState, to fileURL: URL) {
+    nonisolated static func saveSyncStateOffMain(_ state: SyncState, to fileURL: URL) {
+        // The ID lists run past a megabyte; an import that only re-confirmed
+        // known IDs must not rewrite them. Compare decoded values, because
+        // JSONEncoder's key order is not stable between encodes.
+        if let existing = try? Data(contentsOf: fileURL),
+           let stored = try? JSONDecoder().decode(SyncState.self, from: existing),
+           stored == state {
+            return
+        }
         guard let data = try? JSONEncoder().encode(state) else { return }
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
@@ -916,11 +1113,231 @@ final class WorkspaceSyncEngine {
     }
 
     private nonisolated static let cachedWorkspaceSupportDirectories: [URL] = {
-        [AppSupportPaths.resonantRoot().standardizedFileURL]
+        guard let appSupport = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first
+        else {
+            return []
+        }
+
+        var seen: Set<String> = []
+        var directories: [URL] = []
+        for component in ["Resonant", "resonant"] {
+            let url = appSupport.appendingPathComponent(component).standardizedFileURL
+            if seen.insert(url.path.lowercased()).inserted {
+                directories.append(url)
+            }
+        }
+        return directories
     }()
 
     private nonisolated static func workspaceSettingsFileURL() -> URL? {
         workspaceSupportDirectories().first?.appendingPathComponent("settings.json")
+    }
+
+    struct LegacyWorkspaceAuthPayload: Sendable {
+        let authToken: String?
+        let userId: String?
+        let userEmail: String?
+        let userDisplayName: String?
+    }
+
+    struct LegacyAuthImportDecision: Equatable, Sendable {
+        let authTokenToImport: String?
+        let cloudAuthTokenToImport: String?
+        let shouldImportIdentity: Bool
+    }
+
+    nonisolated private static func identitiesMatchWithoutMixing(
+        existingUserId: String?,
+        existingUserEmail: String?,
+        existingUserDisplayName: String?,
+        workspaceUserId: String?,
+        workspaceUserEmail: String?,
+        workspaceUserDisplayName: String?
+    ) -> Bool {
+        let exId = existingUserId?.nilIfEmpty
+        let exEmail = existingUserEmail?.nilIfEmpty?.lowercased()
+        let exName = existingUserDisplayName?.nilIfEmpty
+        let wsId = workspaceUserId?.nilIfEmpty
+        let wsEmail = workspaceUserEmail?.nilIfEmpty?.lowercased()
+        let wsName = workspaceUserDisplayName?.nilIfEmpty
+
+        if exId == nil && exEmail == nil && exName == nil {
+            return true
+        }
+        if let exId, let wsId, exId != wsId {
+            return false
+        }
+        if let exEmail, let wsEmail, exEmail != wsEmail {
+            return false
+        }
+        if let exName, let wsName, exName.caseInsensitiveCompare(wsName) != .orderedSame {
+            return false
+        }
+        if let exId {
+            return wsId == exId
+        }
+        if let exEmail {
+            return wsEmail == exEmail
+        }
+        return false
+    }
+
+    nonisolated static func legacyAuthImportDecision(
+        authHydrationAuthoritative: Bool = true,
+        existingAuthToken: String?,
+        existingCloudAuthToken: String?,
+        existingRefreshToken: String?,
+        existingUserId: String?,
+        existingUserEmail: String? = nil,
+        existingUserDisplayName: String? = nil,
+        workspaceAuthToken: String?,
+        workspaceUserId: String? = nil,
+        workspaceUserEmail: String? = nil,
+        workspaceUserDisplayName: String? = nil
+    ) -> LegacyAuthImportDecision {
+        guard authHydrationAuthoritative else {
+            return LegacyAuthImportDecision(
+                authTokenToImport: nil,
+                cloudAuthTokenToImport: nil,
+                shouldImportIdentity: false
+            )
+        }
+        let hasExistingSession =
+            existingAuthToken?.nilIfEmpty != nil
+            || existingCloudAuthToken?.nilIfEmpty != nil
+            || existingRefreshToken?.nilIfEmpty != nil
+        if hasExistingSession {
+            return LegacyAuthImportDecision(
+                authTokenToImport: nil,
+                cloudAuthTokenToImport: nil,
+                shouldImportIdentity: false
+            )
+        }
+        if let token = workspaceAuthToken?.nilIfEmpty {
+            guard identitiesMatchWithoutMixing(
+                existingUserId: existingUserId,
+                existingUserEmail: existingUserEmail,
+                existingUserDisplayName: existingUserDisplayName,
+                workspaceUserId: workspaceUserId,
+                workspaceUserEmail: workspaceUserEmail,
+                workspaceUserDisplayName: workspaceUserDisplayName
+            ) else {
+                return LegacyAuthImportDecision(
+                    authTokenToImport: nil,
+                    cloudAuthTokenToImport: nil,
+                    shouldImportIdentity: false
+                )
+            }
+            return LegacyAuthImportDecision(
+                authTokenToImport: token,
+                cloudAuthTokenToImport: ConvexClient.convexBearerToken(from: token),
+                shouldImportIdentity: true
+            )
+        }
+        let hasExistingIdentity = existingUserId?.nilIfEmpty != nil
+            || existingUserEmail?.nilIfEmpty != nil
+            || existingUserDisplayName?.nilIfEmpty != nil
+        return LegacyAuthImportDecision(
+            authTokenToImport: nil,
+            cloudAuthTokenToImport: nil,
+            shouldImportIdentity: !hasExistingIdentity
+        )
+    }
+
+    /// Serializes legacy workspace auth import behind Keychain hydration, persists
+    /// Keychain credentials durably before disk redaction, and applies session + identity
+    /// synchronously with no suspension points between eligibility check and commit.
+    @MainActor
+    @discardableResult
+    static func importLegacyAuthTokenIfPresent(
+        from payload: LegacyWorkspaceAuthPayload,
+        settingsManager: SettingsManager,
+        redactWorkspaceFiles: @escaping @MainActor () async -> Void
+    ) async -> LegacyAuthImportDecision {
+        let hasWorkspaceAuthOrIdentity =
+            payload.authToken?.nilIfEmpty != nil
+            || payload.userId?.nilIfEmpty != nil
+            || payload.userEmail?.nilIfEmpty != nil
+            || payload.userDisplayName?.nilIfEmpty != nil
+        if hasWorkspaceAuthOrIdentity {
+            await settingsManager.hydratePersistedAuthStateIfNeeded()
+        }
+        guard settingsManager.hasAuthoritativeAuthHydration else {
+            return LegacyAuthImportDecision(
+                authTokenToImport: nil,
+                cloudAuthTokenToImport: nil,
+                shouldImportIdentity: false
+            )
+        }
+
+        let decision = legacyAuthImportDecision(
+            authHydrationAuthoritative: settingsManager.hasAuthoritativeAuthHydration,
+            existingAuthToken: settingsManager.authToken,
+            existingCloudAuthToken: settingsManager.cloudAuthToken,
+            existingRefreshToken: settingsManager.refreshToken,
+            existingUserId: settingsManager.userId,
+            existingUserEmail: settingsManager.userEmail,
+            existingUserDisplayName: settingsManager.userDisplayName,
+            workspaceAuthToken: payload.authToken,
+            workspaceUserId: payload.userId,
+            workspaceUserEmail: payload.userEmail,
+            workspaceUserDisplayName: payload.userDisplayName
+        )
+
+        if let token = decision.authTokenToImport {
+            let persisted = settingsManager.applyAuthSession(
+                authToken: token,
+                cloudAuthToken: decision.cloudAuthTokenToImport,
+                refreshToken: nil,
+                rollbackOnPersistenceFailure: true
+            )
+            guard persisted else {
+                return LegacyAuthImportDecision(
+                    authTokenToImport: nil,
+                    cloudAuthTokenToImport: nil,
+                    shouldImportIdentity: false
+                )
+            }
+        }
+        if decision.shouldImportIdentity {
+            if let userID = payload.userId?.nilIfEmpty {
+                settingsManager.userId = userID
+            }
+            if let userEmail = payload.userEmail?.nilIfEmpty {
+                settingsManager.userEmail = userEmail
+            }
+            if let userDisplayName = payload.userDisplayName?.nilIfEmpty {
+                settingsManager.userDisplayName = userDisplayName
+            }
+        }
+
+        let hasExistingSession =
+            settingsManager.authToken?.nilIfEmpty != nil
+            || settingsManager.cloudAuthToken?.nilIfEmpty != nil
+            || settingsManager.refreshToken?.nilIfEmpty != nil
+        if payload.authToken?.nilIfEmpty != nil,
+           (decision.authTokenToImport != nil || hasExistingSession) {
+            await redactWorkspaceFiles()
+        }
+        return decision
+    }
+
+    @discardableResult
+    private func importLegacyAuthTokenIfPresent(from snapshot: WorkspaceSnapshot) async -> LegacyAuthImportDecision {
+        await Self.importLegacyAuthTokenIfPresent(
+            from: LegacyWorkspaceAuthPayload(
+                authToken: snapshot.authToken,
+                userId: snapshot.userId,
+                userEmail: snapshot.userEmail,
+                userDisplayName: snapshot.userDisplayName
+            ),
+            settingsManager: settingsManager,
+            redactWorkspaceFiles: { [weak self] in
+                await self?.redactAuthTokenFromWorkspaceFiles()
+            }
+        )
     }
 
     private func redactAuthTokenFromWorkspaceFiles() async {
@@ -971,7 +1388,7 @@ final class WorkspaceSyncEngine {
         }.value
     }
 
-    private func parseWorkspaceSnapshot(_ json: [String: Any]) -> WorkspaceSnapshot {
+    nonisolated private func parseWorkspaceSnapshot(_ json: [String: Any]) -> WorkspaceSnapshot {
         let meetingSettings = Self.meetingSettingsSnapshot(from: json)
         return WorkspaceSnapshot(
             onboardingCompleted: boolValue(json["onboardingCompleted"]),
@@ -1053,12 +1470,15 @@ final class WorkspaceSyncEngine {
         // Data sync (dictation history, voice notes, stats) continues regardless.
         let suite = AppDefaults.suite
         if suite.bool(forKey: Self.didMigrateWorkspaceSettingsKey) {
-            // Legacy snapshots may contain credentials. Remove them from disk,
-            // but never restore them into this device's auth state.
-            if snapshot.authToken?.nilIfEmpty != nil {
-                await redactAuthTokenFromWorkspaceFiles()
-            }
+            // Still allow one-way auth token + identity migration even after initial settings sync.
+            _ = await importLegacyAuthTokenIfPresent(from: snapshot)
             return
+        }
+
+        if let onboardingCompleted = snapshot.onboardingCompleted {
+            // Treat onboarding completion as a one-way migration so stale workspace
+            // snapshots cannot force the welcome flow to reopen on every launch.
+            settingsManager.onboardingCompleted = settingsManager.onboardingCompleted || onboardingCompleted
         }
 
         if let triggerKeys = snapshot.triggerKeys?.compactMap(mapTriggerKey),
@@ -1123,6 +1543,14 @@ final class WorkspaceSyncEngine {
             settingsManager.autoSendEnabled = autoSend
         }
 
+        if let emailSignatureEnabled = snapshot.emailSignatureEnabled {
+            settingsManager.emailSignatureEnabled = emailSignatureEnabled
+        }
+
+        if let emailSignoffName = snapshot.emailSignoffName {
+            settingsManager.emailSignoffName = emailSignoffName.nilIfEmpty
+        }
+
         if let soundsEnabled = snapshot.expressionSoundsEnabled ?? snapshot.triggerKeySoundEnabled {
             settingsManager.soundsEnabled = soundsEnabled
         }
@@ -1136,6 +1564,12 @@ final class WorkspaceSyncEngine {
             settingsManager.overlayMode = overlayMode
         }
 
+        // Microphone UIDs belong to this Mac, not the synced workspace.
+
+        if let hotMicEnabled = snapshot.hotMicEnabled {
+            settingsManager.hotMicEnabled = hotMicEnabled
+        }
+
         if let hotWord = snapshot.hotWord?.nilIfEmpty,
            settingsManager.hotWord == SettingsManager.defaultHotWord {
             settingsManager.hotWord = hotWord
@@ -1145,8 +1579,38 @@ final class WorkspaceSyncEngine {
             settingsManager.lowLatencyMode = lowLatencyMode
         }
 
-        if snapshot.authToken?.nilIfEmpty != nil {
-            await redactAuthTokenFromWorkspaceFiles()
+        if let saveAudio = snapshot.saveAudio {
+            settingsManager.saveAudioEnabled = saveAudio
+        }
+
+        if let saveContextMetadata = snapshot.saveContextMetadata {
+            settingsManager.contextMetadataEnabled = saveContextMetadata
+        }
+
+        if let historyRetentionDays = snapshot.historyRetentionDays {
+            settingsManager.historyRetentionDays = historyRetentionDays
+        }
+
+        if let hipaaMode = snapshot.hipaaMode {
+            settingsManager.hipaaMode = hipaaMode
+        }
+
+        if let launchAtLogin = snapshot.launchAtLogin {
+            settingsManager.launchAtLogin = launchAtLogin
+        }
+
+        if let crashDiagnosticsEnabled = snapshot.crashDiagnosticsEnabled {
+            settingsManager.crashDiagnosticsEnabled = crashDiagnosticsEnabled
+        }
+
+        if let analyticsEnabled = snapshot.analyticsEnabled {
+            settingsManager.analyticsEnabled = analyticsEnabled
+        }
+
+        _ = await importLegacyAuthTokenIfPresent(from: snapshot)
+
+        if let pinnedDisplayId = snapshot.pinnedDisplayId {
+            settingsManager.pinnedDisplayId = pinnedDisplayId
         }
 
         suite.set(true, forKey: Self.didMigrateWorkspaceSettingsKey)
@@ -1158,9 +1622,11 @@ final class WorkspaceSyncEngine {
         return Calendar.current.date(byAdding: .day, value: -days, to: now)
     }
 
-    private func syncDictationHistory(from history: [WorkspaceSnapshot.DictationRecord], syncState: inout SyncState) async -> ImportResult {
+    /// Runs off the main actor: the loop parses every record's timestamp and
+    /// can scan all known entries per record (APPLE-IOS-K3).
+    nonisolated private func syncDictationHistory(from history: [WorkspaceSnapshot.DictationRecord], syncState: inout SyncState) async -> ImportResult {
         let timestampParser = ImportTimestampParser()
-        let retentionCutoff = historyRetentionCutoff()
+        let retentionCutoff = await historyRetentionCutoff()
         let descriptor = FetchDescriptor<DictationEntry>()
         let existingEntries = await dataStore.fetchMappedInBackground(descriptor) { entry in
             ExistingDictationSnapshot(
@@ -1273,13 +1739,13 @@ final class WorkspaceSyncEngine {
         return ImportResult(importedCount: importedCount, importedDays: importedDays, syncStateChanged: stateChanged)
     }
 
-    private func syncVoiceNotes(from voiceNotes: [WorkspaceSnapshot.VoiceNoteRecord], syncState: inout SyncState) async -> ImportResult {
+    nonisolated private func syncVoiceNotes(from voiceNotes: [WorkspaceSnapshot.VoiceNoteRecord], syncState: inout SyncState) async -> ImportResult {
         let workspaceDirectories = Self.workspaceSupportDirectories()
         let timestampParser = ImportTimestampParser()
-        let retentionCutoff = historyRetentionCutoff()
+        let retentionCutoff = await historyRetentionCutoff()
 
         // Drain locally-deleted IDs into the persistent sync state so they survive restarts.
-        let newlyDeleted = memoManager.drainDeletedExternalIDs()
+        let newlyDeleted = await memoManager.drainDeletedExternalIDs()
         if !newlyDeleted.isEmpty {
             var deletedSet = Set(syncState.deletedMemoIDs)
             deletedSet.formUnion(newlyDeleted)
@@ -1670,6 +2136,9 @@ final class WorkspaceSyncEngine {
                         }
                         if let importedMarkdownPath {
                             entry.markdownPath = importedMarkdownPath
+                            if entry.originalTranscriptPath == nil {
+                                entry.originalTranscriptPath = ArchiveWriter.originalTranscriptRelativePath(for: importedMarkdownPath)
+                            }
                         }
                     }
                     updatedCount += 1
@@ -1716,6 +2185,9 @@ final class WorkspaceSyncEngine {
                     )
                 }
                 entry.markdownPath = importedMarkdownPath
+                if let importedMarkdownPath {
+                    entry.originalTranscriptPath = ArchiveWriter.originalTranscriptRelativePath(for: importedMarkdownPath)
+                }
                 context.insert(entry)
             }
             if let persisted = dataStore.meetingEntry(id: id) {
@@ -1781,13 +2253,16 @@ final class WorkspaceSyncEngine {
         return didUpdate
     }
 
-    private func syncAmbientHistory(from events: [AmbientStreamEvent]) async -> ImportResult {
+    /// Runs off the main actor: it parses an ID for every ambient event ever
+    /// mirrored and hashes it against every stored snapshot
+    /// (APPLE-IOS-58/57/99/5Y).
+    nonisolated private func syncAmbientHistory(from events: [AmbientStreamEvent]) async -> ImportResult {
         guard !events.isEmpty else { return ImportResult() }
 
         let timestampParser = ImportTimestampParser()
         let descriptor = FetchDescriptor<AmbientContextSnapshot>()
         var existingIDs = Set(await dataStore.fetchMappedInBackground(descriptor) { $0.id })
-        let retentionDays = settingsManager.historyRetentionDays
+        let retentionDays = await settingsManager.historyRetentionDays
         let cutoff = retentionDays > 0 && retentionDays < 36500
             ? Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date())
             : nil
@@ -1837,7 +2312,7 @@ final class WorkspaceSyncEngine {
         return ImportResult(importedCount: importedCount, hadFailure: hadFailure)
     }
 
-    private func insertAmbientSnapshots(_ candidates: [AmbientImportCandidate]) async -> Bool {
+    nonisolated private func insertAmbientSnapshots(_ candidates: [AmbientImportCandidate]) async -> Bool {
         guard !candidates.isEmpty else { return true }
 
         return await dataStore.performBackgroundWrite { context in
@@ -1870,21 +2345,23 @@ final class WorkspaceSyncEngine {
         } == true
     }
 
-    private func mergeStats(from stats: WorkspaceSnapshot.StatsRecord?, dailyWordCounts: [String: Int]) {
-        guard let stats else { return }
+    /// The read-modify-write stays on the main actor so it cannot race the
+    /// dictation pipeline's own stats updates.
+    private func mergeStats(_ imported: ImportedStats) {
+        let stats = imported.record
 
         Defaults[.statsTotalWords] = max(Defaults[.statsTotalWords], stats.totalWords ?? 0)
         Defaults[.statsTotalDictations] = max(Defaults[.statsTotalDictations], stats.totalDictations ?? 0)
         Defaults[.statsLongestDictation] = max(Defaults[.statsLongestDictation], stats.longestDictation ?? 0)
 
-        let derivedCurrentStreak = Self.currentDayStreak(from: dailyWordCounts)
-        let derivedLongestStreak = longestDayStreak(from: dailyWordCounts)
+        let derivedCurrentStreak = imported.currentStreak
+        let derivedLongestStreak = imported.longestStreak
         Defaults[.statsLongestStreakDays] = max(
             Defaults[.statsLongestStreakDays],
             max(stats.streakDays ?? 0, derivedLongestStreak)
         )
 
-        if let legacyLastUsedDate = Self.parseDay(stats.lastUsedDate) {
+        if let legacyLastUsedDate = imported.lastUsedDate {
             let currentLastUsedDate = Defaults[.statsLastUsedDate] ?? .distantPast
             if legacyLastUsedDate >= currentLastUsedDate {
                 Defaults[.statsLastUsedDate] = legacyLastUsedDate
@@ -1896,11 +2373,23 @@ final class WorkspaceSyncEngine {
         }
     }
 
+    private nonisolated static func importedStats(
+        _ stats: WorkspaceSnapshot.StatsRecord,
+        dailyWordCounts: [String: Int]
+    ) -> ImportedStats {
+        ImportedStats(
+            record: stats,
+            currentStreak: currentDayStreak(from: dailyWordCounts),
+            longestStreak: longestDayStreak(from: dailyWordCounts),
+            lastUsedDate: parseDay(stats.lastUsedDate)
+        )
+    }
+
     private nonisolated static func syncStateURL() -> URL? {
         workspaceSupportDirectories().first?.appendingPathComponent("workspace-sync-state.json")
     }
 
-    private func boolValue(_ value: Any?) -> Bool? {
+    nonisolated private func boolValue(_ value: Any?) -> Bool? {
         switch value {
         case let bool as Bool:
             return bool
@@ -1911,7 +2400,7 @@ final class WorkspaceSyncEngine {
         }
     }
 
-    private func intValue(_ value: Any?) -> Int? {
+    nonisolated private func intValue(_ value: Any?) -> Int? {
         switch value {
         case let int as Int:
             return int
@@ -1924,7 +2413,7 @@ final class WorkspaceSyncEngine {
         }
     }
 
-    private func doubleValue(_ value: Any?) -> Double? {
+    nonisolated private func doubleValue(_ value: Any?) -> Double? {
         switch value {
         case let double as Double:
             return double
@@ -1937,7 +2426,7 @@ final class WorkspaceSyncEngine {
         }
     }
 
-    private func stringValue(_ value: Any?) -> String? {
+    nonisolated private func stringValue(_ value: Any?) -> String? {
         switch value {
         case let string as String:
             return string
@@ -1948,13 +2437,13 @@ final class WorkspaceSyncEngine {
         }
     }
 
-    private func stringArrayValue(_ value: Any?) -> [String]? {
+    nonisolated private func stringArrayValue(_ value: Any?) -> [String]? {
         guard let array = value as? [Any] else { return nil }
         let strings = array.compactMap(stringValue)
         return strings.isEmpty ? nil : strings
     }
 
-    private func stringDictionaryValue(_ value: Any?) -> [String: String]? {
+    nonisolated private func stringDictionaryValue(_ value: Any?) -> [String: String]? {
         guard let dictionary = value as? [String: Any] else { return nil }
         let normalized = dictionary.reduce(into: [String: String]()) { result, entry in
             guard let value = stringValue(entry.value)?.nilIfEmpty else { return }
@@ -1963,7 +2452,7 @@ final class WorkspaceSyncEngine {
         return normalized.isEmpty ? nil : normalized
     }
 
-    private func firstStringValue(in dictionary: [String: Any], keys: [String]) -> String? {
+    nonisolated private func firstStringValue(in dictionary: [String: Any], keys: [String]) -> String? {
         for key in keys {
             if let value = stringValue(dictionary[key])?.nilIfEmpty {
                 return value
@@ -1972,12 +2461,12 @@ final class WorkspaceSyncEngine {
         return nil
     }
 
-    private func dictionaryArray(_ value: Any?) -> [[String: Any]] {
+    nonisolated private func dictionaryArray(_ value: Any?) -> [[String: Any]] {
         guard let array = value as? [Any] else { return [] }
         return array.compactMap { $0 as? [String: Any] }
     }
 
-    private func codableArray<T: Decodable>(_ type: T.Type, from value: Any?) -> [T] {
+    nonisolated private func codableArray<T: Decodable>(_ type: T.Type, from value: Any?) -> [T] {
         let array = dictionaryArray(value)
         guard !array.isEmpty,
               let data = try? JSONSerialization.data(withJSONObject: array) else {
@@ -1988,11 +2477,11 @@ final class WorkspaceSyncEngine {
         return (try? decoder.decode([T].self, from: data)) ?? []
     }
 
-    private func dictionaryValue(_ value: Any?) -> [String: Any]? {
+    nonisolated private func dictionaryValue(_ value: Any?) -> [String: Any]? {
         value as? [String: Any]
     }
 
-    private func intDictionaryValue(_ value: Any?) -> [String: Int] {
+    nonisolated private func intDictionaryValue(_ value: Any?) -> [String: Int] {
         guard let dictionary = value as? [String: Any] else { return [:] }
         return dictionary.reduce(into: [String: Int]()) { partialResult, item in
             if let number = intValue(item.value) {
@@ -2001,7 +2490,7 @@ final class WorkspaceSyncEngine {
         }
     }
 
-    private func parseDictationRecord(_ record: [String: Any]) -> WorkspaceSnapshot.DictationRecord? {
+    nonisolated private func parseDictationRecord(_ record: [String: Any]) -> WorkspaceSnapshot.DictationRecord? {
         guard let id = stringValue(record["id"]),
               let text = stringValue(record["text"]),
               let timestamp = stringValue(record["timestamp"])
@@ -2021,7 +2510,7 @@ final class WorkspaceSyncEngine {
         )
     }
 
-    private func parseVoiceNoteRecord(_ record: [String: Any]) -> WorkspaceSnapshot.VoiceNoteRecord? {
+    nonisolated private func parseVoiceNoteRecord(_ record: [String: Any]) -> WorkspaceSnapshot.VoiceNoteRecord? {
         guard let id = stringValue(record["id"]),
               let text = stringValue(record["text"]),
               let timestamp = stringValue(record["timestamp"])
@@ -2041,7 +2530,7 @@ final class WorkspaceSyncEngine {
         )
     }
 
-    func parseMeetingRecord(_ record: [String: Any]) -> WorkspaceSnapshot.MeetingRecord? {
+    nonisolated func parseMeetingRecord(_ record: [String: Any]) -> WorkspaceSnapshot.MeetingRecord? {
         guard let id = stringValue(record["id"]),
               let timestamp = stringValue(record["timestamp"])
         else {
@@ -2092,7 +2581,7 @@ final class WorkspaceSyncEngine {
         )
     }
 
-    private func parseStatsRecord(_ record: [String: Any]) -> WorkspaceSnapshot.StatsRecord {
+    nonisolated private func parseStatsRecord(_ record: [String: Any]) -> WorkspaceSnapshot.StatsRecord {
         WorkspaceSnapshot.StatsRecord(
             totalWords: intValue(record["totalWords"]),
             totalDictations: intValue(record["totalDictations"]),
@@ -2105,13 +2594,7 @@ final class WorkspaceSyncEngine {
     private func parseTimestamp(_ value: String?) -> Date? {
         guard let value = value?.nilIfEmpty else { return nil }
 
-        let fractionalFormatter = Self.makeImportTimestampFormatter(withFractionalSeconds: true)
-        let standardFormatter = Self.makeImportTimestampFormatter(withFractionalSeconds: false)
-        return Self.parseTimestamp(
-            value,
-            fractionalFormatter: fractionalFormatter,
-            standardFormatter: standardFormatter
-        )
+        return WorkspaceTimestampParser.parse(value)
     }
 
     nonisolated private static func parseDay(_ value: String?) -> Date? {
@@ -2145,12 +2628,12 @@ final class WorkspaceSyncEngine {
         return streak
     }
 
-    private func longestDayStreak(from counts: [String: Int]) -> Int {
-        let formatter = Self.makeDayFormatter()
+    nonisolated private static func longestDayStreak(from counts: [String: Int]) -> Int {
+        let formatter = makeDayFormatter()
         let activeDays = counts
             .compactMap { key, count -> Date? in
                 guard count > 0 else { return nil }
-                return Self.parseDay(key, formatter: formatter)
+                return parseDay(key, formatter: formatter)
             }
             .sorted()
 
@@ -2210,7 +2693,7 @@ final class WorkspaceSyncEngine {
             ?? appURL.deletingPathExtension().lastPathComponent
     }
 
-    private func autoMemoTitle(from text: String) -> String {
+    nonisolated private func autoMemoTitle(from text: String) -> String {
         let sentences = text.components(separatedBy: CharacterSet(charactersIn: ".!?"))
         let firstSentence = sentences.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? text
         return String(firstSentence.prefix(60))
@@ -2222,7 +2705,7 @@ final class WorkspaceSyncEngine {
         }
     }
 
-    private func existingWorkspaceDictation(
+    nonisolated private func existingWorkspaceDictation(
         timestamp: Date,
         text: String,
         duration: TimeInterval,
@@ -2237,7 +2720,7 @@ final class WorkspaceSyncEngine {
         }
     }
 
-    private func existingWorkspaceMemo(
+    nonisolated private func existingWorkspaceMemo(
         timestamp: Date,
         text: String,
         duration: TimeInterval,
@@ -2276,7 +2759,7 @@ final class WorkspaceSyncEngine {
         return didChange
     }
 
-    private func resolveVoiceNoteAudioURL(
+    nonisolated private func resolveVoiceNoteAudioURL(
         for record: WorkspaceSnapshot.VoiceNoteRecord,
         workspaceDirectories: [URL]
     ) async -> URL? {
@@ -2441,7 +2924,7 @@ final class WorkspaceSyncEngine {
             crashDiagnosticsEnabled: Defaults[.crashDiagnosticsEnabled],
             overlayMode: Defaults[.overlayMode],
             analyticsEnabled: Defaults[.analyticsEnabled],
-            inputDeviceUID: Defaults[.inputDeviceUID],
+            inputDeviceUID: nil,
             pinnedDisplayId: Defaults[.pinnedDisplayId],
             userId: Defaults[.userId],
             userEmail: Defaults[.userEmail],
@@ -2459,6 +2942,7 @@ final class WorkspaceSyncEngine {
     ) -> [String: Any] {
         var json: [String: Any] = [:]
 
+        json["onboardingCompleted"] = snapshot.onboardingCompleted
         json["triggerKey"] = snapshot.triggerKey
         json["triggerKeys"] = snapshot.triggerKeys
         json["hotkeyMode"] = snapshot.hotkeyMode
@@ -2474,23 +2958,63 @@ final class WorkspaceSyncEngine {
         json["autoPaste"] = snapshot.autoPasteEnabled
         json["copyToClipboard"] = snapshot.copyToClipboardEnabled
         json["autoSend"] = snapshot.autoSendEnabled
+        json["emailSignatureEnabled"] = snapshot.emailSignatureEnabled
+        if let emailSignoffName = snapshot.emailSignoffName?.nilIfEmpty {
+            json["emailSignoffName"] = emailSignoffName
+        } else {
+            json.removeValue(forKey: "emailSignoffName")
+        }
         json["triggerKeySoundEnabled"] = snapshot.soundsEnabled
         json["triggerKeySoundVolume"] = snapshot.soundsVolume
         json["expressionSoundsEnabled"] = snapshot.soundsEnabled
         json["expressionSoundsVolume"] = snapshot.soundsVolume
         Self.writeMeetingSettings(from: snapshot, into: &json)
 
+        json["hotMicEnabled"] = snapshot.hotMicEnabled
         json["pauseMediaWhileRecording"] = snapshot.pauseMediaWhileRecording
         json["duckSystemAudioWhileRecording"] = snapshot.duckSystemAudioWhileRecording
         json["hotWord"] = snapshot.hotWord
         json["hotMicWakePhrase"] = snapshot.hotWord
         json["lowLatencyMode"] = snapshot.lowLatencyMode
+        json["saveAudio"] = snapshot.saveAudioEnabled
+        json["saveContextMetadata"] = snapshot.contextMetadataEnabled
+        json["historyRetentionDays"] = snapshot.historyRetentionDays
+        json["hipaaMode"] = snapshot.hipaaMode
+        json["launchAtLogin"] = snapshot.launchAtLogin
+        json["crashDiagnosticsEnabled"] = snapshot.crashDiagnosticsEnabled
         json["overlayMode"] = snapshot.overlayMode
+        json["analyticsEnabled"] = snapshot.analyticsEnabled
         json["smartLinks"] = codableJSONArray(snapshot.smartLinks)
         json["dictionaryWords"] = codableJSONArray(snapshot.dictionaryWords)
         json["dictationHistory"] = dictationHistory
         json["voiceNotes"] = voiceNotes
         json["meetingHistory"] = meetingHistory
+
+        json.removeValue(forKey: "inputDeviceUID")
+
+        if let pinnedDisplayId = snapshot.pinnedDisplayId {
+            json["pinnedDisplayId"] = pinnedDisplayId
+        } else {
+            json.removeValue(forKey: "pinnedDisplayId")
+        }
+
+        if let userId = snapshot.userId?.nilIfEmpty {
+            json["userId"] = userId
+        } else {
+            json.removeValue(forKey: "userId")
+        }
+
+        if let userEmail = snapshot.userEmail?.nilIfEmpty {
+            json["userEmail"] = userEmail
+        } else {
+            json.removeValue(forKey: "userEmail")
+        }
+
+        if let userDisplayName = snapshot.userDisplayName?.nilIfEmpty {
+            json["userDisplayName"] = userDisplayName
+        } else {
+            json.removeValue(forKey: "userDisplayName")
+        }
 
         // dailyWordCounts and stats are computed off the main actor (in the
         // detached export task) to avoid blocking the UI with UserDefaults reads.
@@ -2513,10 +3037,13 @@ final class WorkspaceSyncEngine {
         return array
     }
 
-    private func exportedDictationData() async -> (history: [[String: Any]], dailyWordCounts: [String: Int]) {
-        guard let container = dataStore.container else { return ([], [:]) }
+    private nonisolated static func exportedDictationData(
+        container: ModelContainer?,
+        cutoff: Date?
+    ) -> (history: [[String: Any]], dailyWordCounts: [String: Int]) {
+        guard let container else { return ([], [:]) }
         let descriptor: FetchDescriptor<DictationEntry>
-        if let cutoff = historyRetentionCutoff() {
+        if let cutoff {
             descriptor = FetchDescriptor(
                 predicate: #Predicate { $0.date >= cutoff }
             )
@@ -2527,80 +3054,80 @@ final class WorkspaceSyncEngine {
         // property faults don't block the main thread. Sort in memory instead
         // of asking SQLite to ORDER BY the whole history; diagnostics showed
         // SQLite sorter temp writes dominating periodic exports.
-        return await Task.detached(priority: .utility) {
-            let startedAt = ContinuousClock.now
-            let bgContext = ModelContext(container)
-            bgContext.autosaveEnabled = false
-            guard let entries = try? bgContext.fetch(descriptor) else { return ([], [:]) }
-            let sortedEntries = entries.sorted { $0.date > $1.date }
-            let tsFormatter = Self.makeExportTimestampFormatter()
-            let dayFmt = Self.makeDayFormatter()
-            let history = Self.exportDictationHistory(sortedEntries, formatter: tsFormatter)
-            let dailyWordCounts = Self.computeDailyWordCounts(sortedEntries, formatter: dayFmt)
-            Self.logWorkspaceCollection(
-                kind: "dictations",
-                count: sortedEntries.count,
-                milliseconds: DiagnosticTiming.milliseconds(from: startedAt)
-            )
-            return (history, dailyWordCounts)
-        }.value
+        let startedAt = ContinuousClock.now
+        let bgContext = ModelContext(container)
+        bgContext.autosaveEnabled = false
+        guard let entries = try? bgContext.fetch(descriptor) else { return ([], [:]) }
+        let sortedEntries = entries.sorted { $0.date > $1.date }
+        let tsFormatter = makeExportTimestampFormatter()
+        let dayFmt = makeDayFormatter()
+        let history = exportDictationHistory(sortedEntries, formatter: tsFormatter)
+        let dailyWordCounts = computeDailyWordCounts(sortedEntries, formatter: dayFmt)
+        logWorkspaceCollection(
+            kind: "dictations",
+            count: sortedEntries.count,
+            milliseconds: DiagnosticTiming.milliseconds(from: startedAt)
+        )
+        return (history, dailyWordCounts)
     }
 
-    private func exportedMemoData() async -> [[String: Any]] {
-        guard let container = dataStore.container else { return [] }
+    private nonisolated static func exportedMemoData(
+        container: ModelContainer?,
+        cutoff: Date?
+    ) -> [[String: Any]] {
+        guard let container else { return [] }
         let descriptor: FetchDescriptor<MemoEntry>
-        if let cutoff = historyRetentionCutoff() {
+        if let cutoff {
             descriptor = FetchDescriptor(
                 predicate: #Predicate { $0.date >= cutoff }
             )
         } else {
             descriptor = FetchDescriptor()
         }
-        return await Task.detached(priority: .utility) {
-            let startedAt = ContinuousClock.now
-            let bgContext = ModelContext(container)
-            bgContext.autosaveEnabled = false
-            guard let memos = try? bgContext.fetch(descriptor) else { return [] }
-            let sortedMemos = memos.sorted { $0.date > $1.date }
-            let exported = Self.exportVoiceNotes(sortedMemos, formatter: Self.makeExportTimestampFormatter())
-            Self.logWorkspaceCollection(
-                kind: "voiceNotes",
-                count: sortedMemos.count,
-                milliseconds: DiagnosticTiming.milliseconds(from: startedAt)
-            )
-            return exported
-        }.value
+        let startedAt = ContinuousClock.now
+        let bgContext = ModelContext(container)
+        bgContext.autosaveEnabled = false
+        guard let memos = try? bgContext.fetch(descriptor) else { return [] }
+        let sortedMemos = memos.sorted { $0.date > $1.date }
+        let exported = exportVoiceNotes(sortedMemos, formatter: makeExportTimestampFormatter())
+        logWorkspaceCollection(
+            kind: "voiceNotes",
+            count: sortedMemos.count,
+            milliseconds: DiagnosticTiming.milliseconds(from: startedAt)
+        )
+        return exported
     }
 
-    private func exportedMeetingData() async -> [[String: Any]] {
-        guard let container = dataStore.container else { return [] }
+    private nonisolated static func exportedMeetingData(
+        container: ModelContainer?,
+        cutoff: Date?
+    ) -> [[String: Any]] {
+        guard let container else { return [] }
         let descriptor: FetchDescriptor<MeetingEntry>
-        if let cutoff = historyRetentionCutoff() {
+        if let cutoff {
             descriptor = FetchDescriptor(
                 predicate: #Predicate { $0.startedAt >= cutoff }
             )
         } else {
             descriptor = FetchDescriptor()
         }
-        return await Task.detached(priority: .utility) {
-            let startedAt = ContinuousClock.now
-            let bgContext = ModelContext(container)
-            bgContext.autosaveEnabled = false
-            guard let meetings = try? bgContext.fetch(descriptor) else { return [] }
-            let exportableMeetings = meetings
-                .filter { $0.activeJSONLPath == nil }
-                .sorted { $0.startedAt > $1.startedAt }
-            let exported = Self.exportMeetingHistory(
-                exportableMeetings,
-                formatter: Self.makeExportTimestampFormatter()
-            )
-            Self.logWorkspaceCollection(
-                kind: "meetings",
-                count: exportableMeetings.count,
-                milliseconds: DiagnosticTiming.milliseconds(from: startedAt)
-            )
-            return exported
-        }.value
+        let startedAt = ContinuousClock.now
+        let bgContext = ModelContext(container)
+        bgContext.autosaveEnabled = false
+        guard let meetings = try? bgContext.fetch(descriptor) else { return [] }
+        let exportableMeetings = meetings
+            .filter { $0.activeJSONLPath == nil }
+            .sorted { $0.startedAt > $1.startedAt }
+        let exported = exportMeetingHistory(
+            exportableMeetings,
+            formatter: makeExportTimestampFormatter()
+        )
+        logWorkspaceCollection(
+            kind: "meetings",
+            count: exportableMeetings.count,
+            milliseconds: DiagnosticTiming.milliseconds(from: startedAt)
+        )
+        return exported
     }
 
     /// Creates a per-task timestamp formatter. Foundation formatters are not
@@ -2610,22 +3137,6 @@ final class WorkspaceSyncEngine {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         formatter.timeZone = .current
         return formatter
-    }
-
-    nonisolated private static func makeImportTimestampFormatter(withFractionalSeconds: Bool) -> ISO8601DateFormatter {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = withFractionalSeconds
-            ? [.withInternetDateTime, .withFractionalSeconds]
-            : [.withInternetDateTime]
-        return formatter
-    }
-
-    nonisolated private static func parseTimestamp(
-        _ value: String,
-        fractionalFormatter: ISO8601DateFormatter,
-        standardFormatter: ISO8601DateFormatter
-    ) -> Date? {
-        fractionalFormatter.date(from: value) ?? standardFormatter.date(from: value)
     }
 
     nonisolated private static func makeDayFormatter() -> DateFormatter {
@@ -2785,18 +3296,7 @@ extension WorkspaceSyncEngine {
 
     @MainActor
     static func writeMeetingSettings(from settingsManager: SettingsManager, into json: inout [String: Any]) {
-        WorkspaceMeetingSettingsCodec.encode(
-            MeetingSettingsSnapshot(
-                summarizationEnabled: settingsManager.meetingSummarizationEnabled,
-                recordingEnabled: nil,
-                joinPromptEnabled: nil,
-                autoStartEnabled: nil,
-                autoStopEnabled: nil,
-                calendarHintsEnabled: nil,
-                saveAudioEnabled: nil
-            ),
-            into: &json
-        )
+        WorkspaceMeetingSettingsCodec.write(from: settingsManager, into: &json)
     }
 
     nonisolated private static func writeMeetingSettings(
@@ -2806,12 +3306,12 @@ extension WorkspaceSyncEngine {
         WorkspaceMeetingSettingsCodec.encode(
             MeetingSettingsSnapshot(
                 summarizationEnabled: snapshot.meetingSummarizationEnabled,
-                recordingEnabled: nil,
-                joinPromptEnabled: nil,
-                autoStartEnabled: nil,
-                autoStopEnabled: nil,
-                calendarHintsEnabled: nil,
-                saveAudioEnabled: nil
+                recordingEnabled: snapshot.meetingRecordingEnabled,
+                joinPromptEnabled: snapshot.meetingJoinPromptEnabled,
+                autoStartEnabled: snapshot.meetingAutoStartEnabled,
+                autoStopEnabled: snapshot.meetingAutoStopEnabled,
+                calendarHintsEnabled: snapshot.meetingUseCalendarHints,
+                saveAudioEnabled: snapshot.meetingSaveAudio
             ),
             into: &json
         )
@@ -2829,11 +3329,40 @@ extension WorkspaceSyncEngine {
             settingsManager.duckSystemAudioWhileRecording = duckSystemAudioWhileRecording
         }
 
+        if let meetingRecordingEnabled = snapshot.meetingRecordingEnabled,
+           settingsManager.meetingRecordingEnabled != meetingRecordingEnabled {
+            settingsManager.meetingRecordingEnabled = meetingRecordingEnabled
+        }
+
+        if let meetingJoinPromptEnabled = snapshot.meetingJoinPromptEnabled,
+           settingsManager.meetingJoinPromptEnabled != meetingJoinPromptEnabled {
+            settingsManager.meetingJoinPromptEnabled = meetingJoinPromptEnabled
+        }
+
+        if let meetingAutoStartEnabled = snapshot.meetingAutoStartEnabled,
+           settingsManager.meetingAutoStartEnabled != meetingAutoStartEnabled {
+            settingsManager.meetingAutoStartEnabled = meetingAutoStartEnabled
+        }
+
+        if let meetingAutoStopEnabled = snapshot.meetingAutoStopEnabled,
+           settingsManager.meetingAutoStopEnabled != meetingAutoStopEnabled {
+            settingsManager.meetingAutoStopEnabled = meetingAutoStopEnabled
+        }
+
+        if let meetingUseCalendarHints = snapshot.meetingUseCalendarHints,
+           settingsManager.meetingUseCalendarHints != meetingUseCalendarHints {
+            settingsManager.meetingUseCalendarHints = meetingUseCalendarHints
+        }
+
         if let meetingSummarizationEnabled = snapshot.meetingSummarizationEnabled,
            settingsManager.meetingSummarizationEnabled != meetingSummarizationEnabled {
             settingsManager.meetingSummarizationEnabled = meetingSummarizationEnabled
         }
 
+        if let meetingSaveAudio = snapshot.meetingSaveAudio,
+           settingsManager.meetingSaveAudio != meetingSaveAudio {
+            settingsManager.meetingSaveAudio = meetingSaveAudio
+        }
     }
 
     nonisolated static func hotWordValue(from json: [String: Any]) -> String? {
@@ -2879,7 +3408,7 @@ extension WorkspaceSyncEngine {
 }
 
 private extension WorkspaceSyncEngine {
-    struct ImportResult {
+    struct ImportResult: Sendable {
         var importedCount = 0
         var updatedCount = 0
         var importedDays: Set<Date> = []
@@ -2890,8 +3419,10 @@ private extension WorkspaceSyncEngine {
             importedCount > 0 || updatedCount > 0
         }
     }
+}
 
-    struct SyncState: Codable {
+extension WorkspaceSyncEngine {
+    struct SyncState: Codable, Equatable, Sendable {
         var importedDictationIDs: [String] = []
         var importedMemoIDs: [String] = []
         var deletedMemoIDs: [String] = []

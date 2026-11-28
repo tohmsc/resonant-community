@@ -1,4 +1,5 @@
 import AppKit
+import SwiftData
 import SwiftUI
 
 /// Home tab — unified feed with sliding detail panel.
@@ -22,6 +23,11 @@ struct HomeTabView: View {
     /// empty state instead of being taught the basics again.
     private var hasNeverDictated: Bool {
         appState.statsTracker.totalDictations == 0
+    }
+
+    private var showsBetaAnnouncementBar: Bool {
+        !appState.settingsManager.feedBannerDismissed
+            && !appState.subscriptionAccess.snapshot.entitlement.isPro
     }
 
     var body: some View {
@@ -119,33 +125,55 @@ struct HomeTabView: View {
         hasMore: Bool
     ) -> some View {
         VStack(spacing: 0) {
+            if showsBetaAnnouncementBar {
+                HomeBetaAnnouncementBar()
+                    .padding(.horizontal, 24)
+                    .padding(.top, 12)
+                    .padding(.bottom, 12)
+            }
+
             if allItems.isEmpty {
-                Spacer()
-                if hasNeverDictated {
-                    // First run: an empty feed is the moment to teach the one
-                    // action the app is built around, with the trigger key the
-                    // user actually has configured.
-                    ContentUnavailableView(
-                        "Try your first dictation",
-                        systemImage: "mic",
-                        description: Text(
-                            "Hold \(appState.settingsManager.hotkeyTrigger.shortName) in any app and speak — "
-                            + "your words land wherever your cursor is."
-                        )
-                    )
-                } else {
-                    ContentUnavailableView(
-                        "Feed is empty",
-                        systemImage: "tray",
-                        description: Text("Your dictations and memos will appear here.")
-                    )
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        HomeTodayOverviewView()
+                        HomeUpcomingMeetingsCard()
+
+                        if hasNeverDictated {
+                            // First run: an empty feed is the moment to teach the one
+                            // action the app is built around, with the trigger key the
+                            // user actually has configured.
+                            ContentUnavailableView(
+                                "Try your first dictation",
+                                systemImage: "mic",
+                                description: Text(
+                                    "Hold \(appState.settingsManager.hotkeyTrigger.shortName) in any app and speak — "
+                                    + "your words land wherever your cursor is."
+                                )
+                            )
+                            .padding(.top, 24)
+                        } else {
+                            ContentUnavailableView(
+                                "Feed is empty",
+                                systemImage: "tray",
+                                description: Text("Your dictations and memos will appear here.")
+                            )
+                            .padding(.top, 24)
+                        }
+                    }
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.top, showsBetaAnnouncementBar ? 0 : 8)
+                    .padding(.bottom, 16)
                 }
-                Spacer()
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         HomeTodayOverviewView()
-                            .padding(.bottom, 32)
+                            .padding(.bottom, 20)
+
+                        HomeUpcomingMeetingsCard()
+                            .padding(.bottom, 28)
 
                         if filteredItems.isEmpty {
                             ContentUnavailableView(
@@ -176,7 +204,7 @@ struct HomeTabView: View {
                     .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 24)
-                    .padding(.top, 8)
+                    .padding(.top, showsBetaAnnouncementBar ? 0 : 8)
                     .padding(.bottom, 16)
                 }
             }
@@ -353,6 +381,80 @@ private enum HomeFeedPresentationCache {
 
     private static func sourceKey(item: FeedItem, source: FeedSourceDisplay) -> String {
         "\(item.kind.rawValue)|\(source.title)|\(source.subtitle ?? "")"
+    }
+}
+
+private struct HomeBetaAnnouncementBar: View {
+    @Environment(AppState.self) private var appState
+
+    private var presentation: SubscriptionAnnouncementPresentation {
+        appState.subscriptionAccess.snapshot.homeAnnouncement
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(SettingsPalette.infoText)
+                .frame(width: 26, height: 26)
+                .background(
+                    Circle()
+                        .fill(SettingsPalette.infoFill)
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(presentation.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                Text(presentation.message)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                appState.presentBillingCheckout(source: .homeBetaBar)
+            } label: {
+                Text(presentation.ctaLabel)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color(red: 0.02, green: 0.59, blue: 0.41))
+                    )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                appState.settingsManager.feedBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(SettingsPalette.infoFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(SettingsPalette.infoBorder, lineWidth: 1)
+        )
     }
 }
 
@@ -574,6 +676,266 @@ struct HomeTodayOverviewView: View {
         if count < 1000 { return "\(count)" }
         if count < 10_000 { return String(format: "%.1fk", Double(count) / 1000) }
         return "\(count / 1000)k"
+    }
+}
+
+// MARK: - Upcoming Meetings for Today (Homepage)
+
+struct HomeUpcomingMeetingsCard: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.calendar) private var calendar
+
+    @State private var upcomingItems: [MeetingTimelineItem] = []
+    @State private var calendarAuthStatus: MeetingCalendarAuthorizationStatus = .notDetermined
+    @State private var isRequestingCalendarAccess = false
+
+    private let refreshTimer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        return formatter
+    }()
+
+    var body: some View {
+        Group {
+            if calendarAuthStatus == .authorized {
+                authorizedCard
+            } else if calendarAuthStatus == .notDetermined {
+                connectCalendarCard
+            }
+        }
+        .task(id: refreshKey) {
+            await loadTodayMeetings()
+        }
+        .onReceive(refreshTimer) { _ in
+            Task { await loadTodayMeetings() }
+        }
+    }
+
+    private var refreshKey: String {
+        "\(appState.meetingCalendarDataVersion)-\(appState.meetingDataVersion)-\(appState.settingsManager.meetingTimelineHiddenEventIDs.count)"
+    }
+
+    private var authorizedCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                Label("Upcoming today", systemImage: "calendar")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                if !upcomingItems.isEmpty {
+                    Text("\(upcomingItems.count)")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(SettingsPalette.infoText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(SettingsPalette.accentFill))
+                }
+
+                Spacer(minLength: 0)
+
+                Button("Open Meetings") {
+                    appState.isShowingSettings = false
+                    appState.selectedSettingsTab = .meetings
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11.5, weight: .medium))
+            }
+
+            if upcomingItems.isEmpty {
+                Text("No upcoming meetings left today.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(upcomingItems.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 {
+                            SettingsRowDivider()
+                        }
+                        meetingRow(item)
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(SettingsPalette.mutedCardBackground.opacity(0.6))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(SettingsPalette.border.opacity(0.6), lineWidth: 0.5)
+                )
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(SettingsPalette.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(SettingsPalette.border, lineWidth: 0.5)
+        )
+        .resonantShadow(.resting)
+    }
+
+    private var connectCalendarCard: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(SettingsPalette.infoText)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Upcoming meetings for today")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("Connect Calendar to see today's schedule here and start recording in one click.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button(isRequestingCalendarAccess ? "Connecting…" : "Connect Calendar") {
+                requestCalendarAccess()
+            }
+            .controlSize(.small)
+            .disabled(isRequestingCalendarAccess)
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(SettingsPalette.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(SettingsPalette.border, lineWidth: 0.5)
+        )
+        .resonantShadow(.resting)
+    }
+
+    private func meetingRow(_ item: MeetingTimelineItem) -> some View {
+        let isLive = item.status == .now || item.status == .recording
+        let timeLabel = isLive ? "Now" : Self.timeFormatter.string(from: item.startedAt)
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 5) {
+                if isLive {
+                    Circle()
+                        .fill(item.status == .recording ? Color.red : SettingsPalette.semanticGreen)
+                        .frame(width: 6, height: 6)
+                }
+                Text(timeLabel)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(isLive ? .primary : .secondary)
+                    .monospacedDigit()
+            }
+            .frame(width: 68, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.displayTitle)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                let metadata = rowSubtitle(for: item)
+                if !metadata.isEmpty {
+                    Text(metadata)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                if let rawURL = item.conferencingURL, let url = URL(string: rawURL) {
+                    Button("Join") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .controlSize(.small)
+                }
+
+                if item.status == .recording {
+                    Text("Recording")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.red.opacity(0.12)))
+                } else if item.canStartRecording, let event = item.calendarEvent {
+                    Button("Record") {
+                        Task {
+                            await appState.startMeetingRecording(
+                                suggestedTitle: event.title,
+                                captureContext: event.captureContext(origin: .manual),
+                                startOrigin: .calendar
+                            )
+                            await loadTodayMeetings()
+                        }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func rowSubtitle(for item: MeetingTimelineItem) -> String {
+        var parts: [String] = []
+        if !item.durationText.isEmpty {
+            parts.append(item.durationText)
+        }
+        if !item.attendeeNames.isEmpty {
+            let count = item.attendeeNames.count
+            parts.append("\(count) \(count == 1 ? "attendee" : "attendees")")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func loadTodayMeetings() async {
+        let source = appState.calendarHintSource
+        let status = source.authorizationStatus
+        calendarAuthStatus = status
+
+        guard status == .authorized else {
+            upcomingItems = []
+            return
+        }
+
+        let now = Date()
+        let startOfDay = calendar.startOfDay(for: now)
+        let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) ?? now.addingTimeInterval(24 * 60 * 60)
+
+        let events = await source.calendarEvents(from: startOfDay, to: endOfDay)
+        let meetings = appState.dataStore.fetch(
+            FetchDescriptor<MeetingEntry>(sortBy: [SortDescriptor(\.startedAt, order: .reverse)])
+        )
+
+        upcomingItems = HomeUpcomingMeetingsFilter.todayUpcoming(
+            calendarEvents: events,
+            recordedMeetings: meetings,
+            activeSession: appState.meetingRecorderManager?.activeSession,
+            hiddenCalendarEventIDs: Set(appState.settingsManager.meetingTimelineHiddenEventIDs),
+            now: now,
+            calendar: calendar
+        )
+    }
+
+    private func requestCalendarAccess() {
+        guard !isRequestingCalendarAccess else { return }
+        isRequestingCalendarAccess = true
+        Task {
+            defer { isRequestingCalendarAccess = false }
+            if !appState.settingsManager.meetingUseCalendarHints {
+                appState.settingsManager.meetingUseCalendarHints = true
+            }
+            _ = await appState.ensureMeetingCalendarAuthorization(userInitiated: true)
+            await loadTodayMeetings()
+        }
     }
 }
 

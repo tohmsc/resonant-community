@@ -5,6 +5,7 @@ extension Defaults.Keys {
     static let analyticsInstallDate = Key<String?>("analyticsInstallDate", default: nil, suite: AppDefaults.suite)
     static let analyticsLaunchCount = Key<Int>("analyticsLaunchCount", default: 0, suite: AppDefaults.suite)
     static let analyticsLastActiveDate = Key<String?>("analyticsLastActiveDate", default: nil, suite: AppDefaults.suite)
+    static let analyticsLastLaunchedVersion = Key<String?>("analyticsLastLaunchedVersion", default: nil, suite: AppDefaults.suite)
     static let analyticsInstallId = Key<String?>("analyticsInstallId", default: nil, suite: AppDefaults.suite)
     static let analyticsFirstSeenAppVersion = Key<String?>("analyticsFirstSeenAppVersion", default: nil, suite: AppDefaults.suite)
     static let marketingAttributionId = Key<String?>("marketingAttributionId", default: nil, suite: AppDefaults.suite)

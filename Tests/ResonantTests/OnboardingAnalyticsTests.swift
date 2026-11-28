@@ -91,4 +91,31 @@ final class OnboardingAnalyticsTests: XCTestCase {
         XCTAssertEqual(properties["initial_step"] as? String, "permissions")
         XCTAssertEqual(properties["step_id"] as? String, "permissions")
     }
+
+    func testModelPrefetchPolicyDefersMeteredPathAndAllowsExplicitLaterPreparation() {
+        XCTAssertEqual(
+            OnboardingModelPrefetchPolicy.resolve(
+                modelIsReady: false,
+                modelIsPreparing: false,
+                networkIsExpensive: true
+            ),
+            .deferMetered
+        )
+        XCTAssertEqual(
+            OnboardingModelPrefetchPolicy.resolve(
+                modelIsReady: false,
+                modelIsPreparing: false,
+                networkIsExpensive: false
+            ),
+            .prepare
+        )
+        XCTAssertEqual(
+            OnboardingModelPrefetchPolicy.resolve(
+                modelIsReady: false,
+                modelIsPreparing: true,
+                networkIsExpensive: false
+            ),
+            .skip
+        )
+    }
 }

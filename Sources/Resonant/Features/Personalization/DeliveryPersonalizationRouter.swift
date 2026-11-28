@@ -26,6 +26,8 @@ final class DeliveryPersonalizationRouter {
     }
 
     private let dependencies: Dependencies
+    /// Tests suspend a route here, just before its outcome is registered.
+    var beforeRegisterOutcomeForTesting: (() async -> Void)?
     private var isRouteAdmissionSuspended = false
     private var activeRouteCount = 0
     private var routeDrainWaiters: [CheckedContinuation<Void, Never>] = []
@@ -57,7 +59,8 @@ final class DeliveryPersonalizationRouter {
                     contextPacket: request.contextPacket,
                     qualityTrace: request.qualityTrace,
                     boostAudit: request.boostAudit,
-                    appliedStylePolicy: request.appliedStylePolicy
+                    appliedStylePolicy: request.appliedStylePolicy,
+                    transcriptionLanguage: request.transcriptionLanguage
                 )
             },
             observeSnapshot: { request in
@@ -71,7 +74,8 @@ final class DeliveryPersonalizationRouter {
                     qualityTrace: request.qualityTrace,
                     boostAudit: request.boostAudit,
                     capabilities: request.capabilities,
-                    appliedStylePolicy: request.appliedStylePolicy
+                    appliedStylePolicy: request.appliedStylePolicy,
+                    transcriptionLanguage: request.transcriptionLanguage
                 )
             },
             recordRawTranscriptHabit: { request in
@@ -139,12 +143,25 @@ final class DeliveryPersonalizationRouter {
             ),
             exposure: exposure
         )
+        if let hook = beforeRegisterOutcomeForTesting { await hook() }
+        if let isStillCurrent = request.isStillCurrent, !isStillCurrent() {
+            return DeliveryPersonalizationRoutingResult(
+                registrationResult: .suspended,
+                classification: classification,
+                capabilities: capabilities
+            )
+        }
         let registrationResult = await dependencies.registerOutcome(registration)
         let result = DeliveryPersonalizationRoutingResult(
             registrationResult: registrationResult,
             classification: classification,
             capabilities: capabilities
         )
+        // The account left while the outcome was being registered: no
+        // observation, quality report or habit learning for it.
+        if let isStillCurrent = request.isStillCurrent, !isStillCurrent() {
+            return result
+        }
 
         var qualityTrace = request.qualityTrace
         if qualityTrace != nil {
@@ -184,7 +201,8 @@ final class DeliveryPersonalizationRouter {
                     contextPacket: request.contextPacket,
                     qualityTrace: qualityTrace,
                     boostAudit: request.boostAudit,
-                    appliedStylePolicy: request.appliedStylePolicy
+                    appliedStylePolicy: request.appliedStylePolicy,
+                    transcriptionLanguage: request.transcriptionLanguage
                 ))
             } else {
                 _ = await dependencies.observeSnapshot(DeliverySnapshotObservationRequest(
@@ -197,7 +215,8 @@ final class DeliveryPersonalizationRouter {
                     qualityTrace: qualityTrace,
                     boostAudit: request.boostAudit,
                     capabilities: capabilities,
-                    appliedStylePolicy: request.appliedStylePolicy
+                    appliedStylePolicy: request.appliedStylePolicy,
+                    transcriptionLanguage: request.transcriptionLanguage
                 ))
             }
 
@@ -355,6 +374,10 @@ struct DeliveryPersonalizationRequest {
     let boostAudit: VocabularyBoostAudit?
     let confidence: DictationConfidenceSnapshot?
     let appliedStylePolicy: AppliedStylePolicy
+    var transcriptionLanguage: String? = nil
+    /// Whether the delivery's account is still the signed-in one. Once it
+    /// is not, nothing more is observed, learned or reported for it.
+    var isStillCurrent: (@MainActor () -> Bool)? = nil
 
     var routeFacts: PersonalizationDeliveryRouteFacts {
         PersonalizationDeliveryRouteFacts(
@@ -403,6 +426,7 @@ struct DeliveryReceiptObservationRequest {
     let qualityTrace: DictationQualityTrace?
     let boostAudit: VocabularyBoostAudit?
     let appliedStylePolicy: AppliedStylePolicy
+    var transcriptionLanguage: String? = nil
 }
 
 struct DeliverySnapshotObservationRequest {
@@ -416,6 +440,7 @@ struct DeliverySnapshotObservationRequest {
     let boostAudit: VocabularyBoostAudit?
     let capabilities: LearningCapabilities
     let appliedStylePolicy: AppliedStylePolicy
+    var transcriptionLanguage: String? = nil
 }
 
 struct DeliveryPersonalizationRoutingResult: Equatable {

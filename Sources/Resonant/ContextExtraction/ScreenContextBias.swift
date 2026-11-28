@@ -6,7 +6,7 @@ import Foundation
 /// context packet; this is the equivalent seam for the *decode*: names visible
 /// on screen at dictation start feed the vocabulary boost engine, so an
 /// on-screen spelling can win at recognition time even on dictations that
-/// never reach the cloud pass (short, low-latency, or signed out).
+/// never reach the cloud pass (short, low-latency, non-Pro).
 enum ScreenContextBiasTerms {
     /// A wrong boost term rewrites the decode, so only the entity kinds the
     /// persistent recognition-bias path trusts qualify (see

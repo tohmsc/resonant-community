@@ -1,0 +1,251 @@
+import { useEffect, useRef, useState } from "react";
+import { Menu } from "@base-ui/react/menu";
+import { Tooltip } from "@base-ui/react/tooltip";
+import type { AskAnswer } from "../bridge";
+import { call } from "../bridge";
+import { autoStopLeft, clock, eventStatus, liveElapsed, notesDraft, relative, useMeetings } from "../meetings";
+import { BrandMark } from "./AppLogo";
+import { Icons } from "./Icons";
+
+// The meeting, opened up: what's happening, the one action that matters,
+// your notes, and what's next today. Used as the window's right side panel
+// and as the floating companion's panel mode.
+
+function Notes({ initial, disabled, session }: { initial: string; disabled: boolean; session: string | null }) {
+  const [text, setText] = useState(initial);
+  const ref = useRef<HTMLTextAreaElement>(null);
+  // Swift's copy is the shared one (the main window and the floating panel
+  // both edit it). Follow it whenever this editor isn't being typed in and has
+  // nothing unsent, so an edit made in the other window is never overwritten.
+  useEffect(() => {
+    const typingHere = document.activeElement === ref.current && notesDraft.pending;
+    if (!typingHere) setText(initial);
+  }, [initial]);
+  useEffect(() => () => { notesDraft.flush(); }, []);
+  const edit = (value: string) => {
+    setText(value);
+    notesDraft.set(value, session);
+  };
+  return (
+    <textarea
+      ref={ref}
+      onBlur={() => { notesDraft.flush(); }}
+      className="mp-notes"
+      value={text}
+      disabled={disabled}
+      placeholder={disabled ? "Notes open when recording starts" : "Decisions, next steps, names…"}
+      onChange={(e) => edit(e.target.value)}
+      aria-label="Meeting notes"
+    />
+  );
+}
+
+const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+/** Live Ask: #129's on-device Q&A over the live transcript, notes and bookmarks. Answers sit in cards with their sources. */
+function LiveAsk() {
+  const [recipes, setRecipes] = useState<{ id: string; title: string }[]>([]);
+  const [answers, setAnswers] = useState<AskAnswer[]>([]);
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { call("meetings.recipes").then(setRecipes); }, []);
+  const ask = async (params: { question?: string; recipe?: string }) => {
+    setBusy(true); setError(null);
+    try { const a = await call("meetings.ask", params); setAnswers((xs) => [a, ...xs]); setQ(""); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="mp-sec">
+      <span className="eyebrow">Ask</span>
+      <div className="ask-recipes">
+        {recipes.map((r) => <button key={r.id} className="mc-btn" disabled={busy} onClick={() => ask({ recipe: r.id })}>{r.title}</button>)}
+      </div>
+      <form className="ask-form" onSubmit={(e) => { e.preventDefault(); if (q.trim()) ask({ question: q }); }}>
+        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="What did Sara say about pricing?" aria-label="Ask about this meeting" disabled={busy} />
+        <button className="btn p sm" type="submit" disabled={busy || !q.trim()}>{busy ? "…" : "Ask"}</button>
+      </form>
+      {error && <p className="field-err" role="alert">{error}</p>}
+      <div className="ask-answers" aria-live="polite">
+        {answers.map((a, i) => (
+          <article key={answers.length - i} className="ask-card">
+            <h3>{a.question}{a.engine && <span className="ask-engine" title={`Answered by ${a.engine}`}><span className="sr-only">Answered by </span>{a.engine}</span>}</h3>
+            <p>{a.answer}</p>
+            {a.citations.length > 0 && (
+              <ul className="ask-cites">
+                {a.citations.map((c, j) => <li key={j}><span className="mono">{mmss(c.seconds)}</span> {c.speaker}: “{c.excerpt}”</li>)}
+              </ul>
+            )}
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Which mic the meeting records, switchable mid-meeting (the old panel's picker). */
+function MicPicker() {
+  const { data, selectMic } = useMeetings();
+  const live = data?.live;
+  if (!live?.micName) return null;
+  const mics = live.mics ?? [];
+  const isAuto = !live.micUid;
+  const activeMicUid = live.activeMicUid ?? live.micUid ?? null;
+  const detectedName = (activeMicUid ? mics.find((m) => m.uid === activeMicUid)?.name : null) ?? live.micName;
+  const triggerLabel = isAuto
+    ? `Microphone: Auto (Detected — ${live.micName}). Change microphone`
+    : `Microphone: ${live.micName}. Change microphone`;
+  return (
+    <Menu.Root>
+      <Menu.Trigger className="mp-mic" aria-label={triggerLabel} title={isAuto ? `Auto (Detected): ${live.micName}` : live.micName}>
+        <Icons.dictation />
+        <span className="ttl">{live.micName}</span>
+        {isAuto && <span className="mp-mic-auto">Auto</span>}
+        <Icons.chevDown />
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Positioner side="bottom" align="start" sideOffset={4}>
+          <Menu.Popup className="menu">
+            <Menu.Group>
+              <Menu.GroupLabel className="menu-label">Meeting microphone</Menu.GroupLabel>
+              <Menu.RadioGroup value={live.micUid ?? ""} onValueChange={(v: string) => selectMic(v || null)}>
+                <Menu.RadioItem value="" className="mi" closeOnClick>
+                  <span className="mi-check" aria-hidden="true">{isAuto && <Icons.check />}</span>
+                  <span>Auto (Detected)</span>
+                  {detectedName && <small>{detectedName}</small>}
+                </Menu.RadioItem>
+                {mics.map((m) => {
+                  const isActivePhysical = activeMicUid === m.uid;
+                  return (
+                    <Menu.RadioItem key={m.uid} value={m.uid} className="mi" closeOnClick>
+                      <span className="mi-check" aria-hidden="true">{live.micUid === m.uid && <Icons.check />}</span>
+                      <span>{m.name}</span>
+                      {isAuto && isActivePhysical && <small>Active</small>}
+                    </Menu.RadioItem>
+                  );
+                })}
+              </Menu.RadioGroup>
+            </Menu.Group>
+            <Menu.Separator className="msep" />
+            <Menu.Item className="mi" onClick={() => call("meetings.audioSettings")}><span className="mi-check" aria-hidden="true" />Audio settings…</Menu.Item>
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
+  );
+}
+
+export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: { onClose: () => void; onMini?: () => void; onOpenMcp?: () => void; floating?: boolean }) {
+  const { data, busy, now, recording, focus, focusStatus, record, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
+  const [marked, setMarked] = useState(false);
+  useEffect(() => { if (!marked) return; const id = setTimeout(() => setMarked(false), 1600); return () => clearTimeout(id); }, [marked]);
+  if (!data) return <aside className="mp" />;
+  const live = data.live;
+  const title = live?.title ?? focus?.title ?? "Meeting";
+  const source = focus?.url ? { url: focus.url } : { appName: live?.appName ?? null };
+  const later = data.events.filter((e) => e.id !== focus?.id && eventStatus(e, now) !== "past");
+
+  let state: React.ReactNode;
+  if (recording && live) {
+    state = <><span className={"mc-rec" + (live.paused ? " paused" : "")} aria-hidden="true" /><span className="mp-time">{liveElapsed(live, now)}</span>{live.paused && <span className="mp-dim">Paused</span>}<MicPicker /></>;
+  } else if (live?.phase === "processing") {
+    state = <><span className="mc-dots"><i /><i /><i /></span><span className="mp-dim">Writing up</span></>;
+  } else if (live?.phase === "detecting") {
+    state = <span className="mp-dim">Meeting detected{live.appName ? ` in ${live.appName}` : ""}</span>;
+  } else if (focus) {
+    state = <span className="mp-dim">{focusStatus === "now" ? "Started" : "Starts"} {relative(focus, now)} · {clock(focus.start)}–{clock(focus.end)}</span>;
+  }
+
+  return (
+    <aside className={"mp" + (floating ? " floating" : "")} aria-label="Meeting">
+      <header className="mp-h" data-drag>
+        <span className="eyebrow">{recording ? "Recording" : live?.phase === "processing" ? "Processing" : "Meeting"}</span>
+        <span className="mp-h-a">
+          {!floating && onOpenMcp && (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <button className="btn g sm icon" onClick={onOpenMcp} aria-label="Connect Local AI (MCP)">
+                    <Icons.mcp />
+                  </button>
+                }
+              />
+              <Tooltip.Portal>
+                <Tooltip.Positioner side="bottom" align="end" sideOffset={6}>
+                  <Tooltip.Popup className="tip">Connect Local AI (MCP)</Tooltip.Popup>
+                </Tooltip.Positioner>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          )}
+          {onMini && <button className="btn g sm icon" onClick={onMini} aria-label="Dock to the screen edge"><Icons.mini /></button>}
+          <button className="btn g sm icon" onClick={onClose} aria-label="Close panel"><Icons.x /></button>
+        </span>
+      </header>
+
+      <div className="mp-body">
+        <div className="mp-title">
+          <span className="mp-logo"><BrandMark source={source} size={20} fallback={<Icons.meeting />} /></span>
+          <h2 className="h2">{title}</h2>
+        </div>
+        <div className="mp-state">{state}</div>
+
+        <div className="mp-actions">
+          {recording
+            ? <>
+                <button className="btn p" onClick={stop} disabled={busy}><span className="mp-sq" />Stop</button>
+                <button className="btn s" onClick={togglePause} disabled={busy}>{live?.paused ? <><Icons.play />Resume</> : <><Icons.pause />Pause</>}</button>
+                <button className="btn s icon mp-mark" onClick={async () => setMarked(await bookmark())} disabled={live?.paused} aria-label="Bookmark this moment" title="Bookmark this moment">
+                  {marked ? <Icons.check /> : <Icons.bookmark />}
+                </button>
+                <span className="sr-only" role="status">{marked ? "Bookmarked" : ""}</span>
+              </>
+            : live?.phase === "detecting"
+              ? <>
+                  <button className="btn p" onClick={() => record()} disabled={busy}><span className="mp-dot" />Record</button>
+                  {live.canStartRoomMode && <button className="btn s" onClick={startRoom} disabled={busy} title="In the room: record the microphone only">Mic only</button>}
+                  <button className="btn g" onClick={dismiss} disabled={busy}>Not now</button>
+                </>
+              : live?.phase !== "processing" && <button className="btn p" onClick={() => record(focus?.id)} disabled={busy}><span className="mp-dot" />Record</button>}
+          {focus?.url && !recording && live?.phase !== "processing" && live?.phase !== "detecting" && <button className="btn s" onClick={() => join(focus.id)}>Join</button>}
+        </div>
+
+        {recording && autoStopLeft(live, now) != null && (
+          <div className="mp-alert mp-autostop" role="status">
+            <span>The call window closed. Recording stops in <b className="mp-count">{autoStopLeft(live, now)}s</b> unless you rejoin.</span>
+            <button className="btn s sm" onClick={keepRecording} disabled={busy}>Keep recording</button>
+          </div>
+        )}
+        {(live?.audioHealth || live?.error) && <p className="mp-alert">{live.error ?? live.audioHealth}</p>}
+
+        {live?.processing?.length ? (
+          <ol className="mp-stages">
+            {live.processing.map((st) => <li key={st.title} className={st.state}>{st.title}</li>)}
+          </ol>
+        ) : (
+          <div className="mp-sec">
+            <span className="eyebrow">Notes</span>
+            {/* Keyed by recording: a new one starts a fresh editor, never the last one's text. */}
+            <Notes key={live?.startedAt ?? "idle"} initial={live?.notes ?? ""} disabled={!recording} session={live?.startedAt ?? null} />
+          </div>
+        )}
+
+        {recording && <LiveAsk />}
+
+        {later.length > 0 && (
+          <div className="mp-sec">
+            <span className="eyebrow">Later today</span>
+            {later.slice(0, 4).map((ev) => (
+              <div className="mp-ev" key={ev.id}>
+                <span className="mono">{clock(ev.start)}</span>
+                <BrandMark source={{ url: ev.url }} size={14} fallback={<Icons.meeting />} />
+                <span className="ttl">{ev.title}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {floating && <footer className="mp-f">Hidden from screen sharing</footer>}
+    </aside>
+  );
+}

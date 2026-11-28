@@ -4,7 +4,7 @@ import XCTest
 @MainActor
 final class MeetingAutoStopEvaluatorTests: XCTestCase {
 
-    func testStrongLifecycleEndStopsImmediately() {
+    func testStrongLifecycleEndWaitsForRejoinBuffer() {
         let snapshot = makeSnapshot(
             lifecycleSignal: .strongEndSignal,
             cameraActive: true,
@@ -13,7 +13,52 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
 
         XCTAssertEqual(
             MeetingAutoStopEvaluator.evaluate(snapshot),
+            .pendingStop(.strongLifecycleEnd)
+        )
+    }
+
+    func testStrongLifecycleEndStopsAfterRejoinBuffer() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let snapshot = makeSnapshot(
+            lifecycleSignal: .strongEndSignal,
+            cameraActive: true,
+            secondsSinceLastUtterance: 2,
+            pendingStopStartedAt: now.addingTimeInterval(-MeetingAutoStopEvaluator.pendingStopGrace),
+            now: now
+        )
+
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(snapshot),
             .stop(.strongLifecycleEnd)
+        )
+    }
+
+    func testStrongLifecycleEndStillInsideBufferKeepsPending() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let snapshot = makeSnapshot(
+            lifecycleSignal: .strongEndSignal,
+            pendingStopStartedAt: now.addingTimeInterval(-(MeetingAutoStopEvaluator.pendingStopGrace - 5)),
+            now: now
+        )
+
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(snapshot),
+            .pendingStop(.strongLifecycleEnd)
+        )
+    }
+
+    func testWeakEndWithSilentCallAudioAndQuietMicEntersPendingStop() {
+        let snapshot = makeSnapshot(
+            lifecycleSignal: .weakEndSignal,
+            cameraActive: false,
+            systemAudioSilent: true,
+            secondsSinceLastUtterance: MeetingAutoStopEvaluator.silentCallSpeechGrace + 1,
+            recordingDuration: 300
+        )
+
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(snapshot),
+            .pendingStop(.weakLifecycleInactivity)
         )
     }
 
@@ -57,6 +102,18 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
             MeetingAutoStopEvaluator.evaluate(snapshot),
             .stop(.weakLifecycleInactivity)
         )
+    }
+
+    func testPresenterStillTalkingKeepsRecordingWhenCallAudioIsSilent() {
+        let snapshot = makeSnapshot(
+            lifecycleSignal: .weakEndSignal,
+            cameraActive: false,
+            systemAudioSilent: true,
+            secondsSinceLastUtterance: 5,
+            recordingDuration: 300
+        )
+
+        XCTAssertEqual(MeetingAutoStopEvaluator.evaluate(snapshot), .keepRecording)
     }
 
     func testRecentUtteranceCancelsWeakEndStop() {

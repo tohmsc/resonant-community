@@ -37,6 +37,9 @@ final class SentryManager {
 
     private let settings = SettingsManager.shared
     private var isConfigured = false
+    /// The user ID Sentry events are filed under, so support reports can link
+    /// straight to the reporter's issues. Nil while diagnostics are off.
+    private(set) var diagnosticsUserID: String?
     private var hasLoggedMissingConfiguration = false
 
     private init() {}
@@ -114,6 +117,7 @@ final class SentryManager {
         guard isConfigured else { return }
         SentrySDK.close()
         isConfigured = false
+        diagnosticsUserID = nil
     }
 
     // MARK: - User context
@@ -127,6 +131,7 @@ final class SentryManager {
             user.email = sha256(email.lowercased()).prefix(12) + "@hashed"
         }
         SentrySDK.setUser(user)
+        diagnosticsUserID = userId
     }
 
     func clearUserContext() {
@@ -134,9 +139,22 @@ final class SentryManager {
         let user = User()
         user.userId = AnalyticsIdentity.installID()
         SentrySDK.setUser(user)
+        diagnosticsUserID = user.userId
     }
 
     // MARK: - Capture
+
+    /// Files a delivered support report in Sentry's User Feedback inbox, under the
+    /// same user as this install's crashes and hangs.
+    func captureSupportFeedback(message: String, reportID: String, severity: String) {
+        guard shouldCaptureDiagnostics else { return }
+        SentrySDK.capture(feedback: SentryFeedback(
+            message: "\(SentryDiagnosticsSanitizer.sanitizeFreeformText(message))\n\nReport: \(reportID) · severity: \(severity)",
+            name: nil,
+            email: nil,
+            source: .custom
+        ))
+    }
 
     func captureException(_ error: Error, context: [String: Any] = [:]) {
         guard shouldCaptureDiagnostics else { return }
@@ -308,7 +326,7 @@ final class SentryManager {
     }
 
     nonisolated private static func shouldSendDiagnostics(using defaults: UserDefaults) -> Bool {
-        let crashDiagnosticsEnabled = (defaults.object(forKey: crashDiagnosticsDefaultsKey) as? Bool) ?? false
+        let crashDiagnosticsEnabled = (defaults.object(forKey: crashDiagnosticsDefaultsKey) as? Bool) ?? true
         let hipaaModeEnabled = (defaults.object(forKey: hipaaModeDefaultsKey) as? Bool) ?? false
         return crashDiagnosticsEnabled && !hipaaModeEnabled
     }
@@ -430,7 +448,9 @@ enum SentryDiagnosticsSanitizer {
 
         if let exceptions = event.exceptions {
             for exception in exceptions {
-                exception.value = sanitizeExceptionValue(exception.value)
+                if let value = exception.value {
+                    exception.value = sanitizeExceptionValue(value)
+                }
             }
         }
 

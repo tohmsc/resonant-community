@@ -43,7 +43,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             rootView: OnboardingView(
                 initialStep: startStep,
                 analyticsContext: analyticsContext
-            ).environment(appState)
+            ).environment(appState).tint(SettingsPalette.accent)
         )
         // Prevent SwiftUI from auto-resizing the window via updateAnimatedWindowSize,
         // which causes a re-entrant layout crash (SIGABRT) when display configuration
@@ -104,7 +104,7 @@ struct OnboardingView: View {
     @State private var completedStepKeys: Set<String> = []
     @State private var autoAdvanceTask: Task<Void, Never>?
     @State private var userNavigatedBack = false
-    @State private var agentAccessEnabled = false
+    @State private var agentAccessEnabled = true
     @State private var detectedAgentClients: [MCPManager.MCPClient] = []
     private let analyticsContext: OnboardingAnalytics.SessionContext
     private let permissionPollTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -163,7 +163,7 @@ struct OnboardingView: View {
         case .permissions:
             requiredPermissionsGranted
         case .practice:
-            practiceOutcome != nil
+            OnboardingPracticeGate.canContinue(outcome: practiceOutcome)
         default:
             true
         }
@@ -174,7 +174,7 @@ struct OnboardingView: View {
         case .permissions where !requiredPermissionsGranted:
             "Allow microphone and accessibility access to continue."
         case .practice where practiceOutcome == nil:
-            "Try one dictation, or skip and come back later."
+            "Dictate one sentence with \(triggerKeyLabel) to continue."
         default:
             nil
         }
@@ -190,13 +190,14 @@ struct OnboardingView: View {
                 HStack(spacing: 5) {
                     ForEach(OnboardingStep.allCases, id: \.rawValue) { s in
                         Capsule(style: .continuous)
-                            .fill(s.rawValue <= step.rawValue ? Color.accentColor : Color.primary.opacity(0.12))
-                            .frame(width: s == step ? 28 : 16, height: 4)
+                            .fill(s.rawValue <= step.rawValue ? SettingsPalette.accent : Color.primary.opacity(0.12))
+                            .frame(width: s == step ? 24 : 12, height: 3)
                     }
                 }
-                Text("Step \(step.rawValue + 1) of \(OnboardingStep.allCases.count) — \(step.title)")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                Text("Step \(step.rawValue + 1) of \(OnboardingStep.allCases.count) · \(step.title)".uppercased())
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .tracking(0.5)
+                    .foregroundStyle(.secondary)
             }
             .animation(.spring(duration: 0.35), value: step)
             .padding(.top, 24)
@@ -248,22 +249,8 @@ struct OnboardingView: View {
             .padding(.bottom, 32)
         }
         .frame(width: 640, height: 640)
-        .background {
-            ZStack {
-                VibrancyBackground()
-                SettingsPalette.windowBackground.opacity(0.65)
-                RadialGradient(
-                    colors: [
-                        Color.accentColor.opacity(0.08),
-                        Color.accentColor.opacity(0)
-                    ],
-                    center: .top,
-                    startRadius: 0,
-                    endRadius: 480
-                )
-            }
-            .ignoresSafeArea()
-        }
+        // Plain surface, like the rest of the app: no glow, no vibrancy.
+        .background(SettingsPalette.windowBackground.ignoresSafeArea())
         .onAppear {
             guard !hasTrackedStart else { return }
             let now = Date()
@@ -272,8 +259,10 @@ struct OnboardingView: View {
             refreshPermissionState(trackTransitions: false)
             hasTrackedStart = true
             detectedAgentClients = MCPManager.MCPClient.allCases.filter(\.isInstalled)
-            // Agent access is always opt-in. A reopened flow reflects the
-            // user's current choice without silently changing it.
+            // First runs default the agent-access checkbox on; a reopened flow
+            // must reflect the user's current choice — finishing onboarding
+            // writes the checkbox back to settings, so a hardcoded `true`
+            // would silently revert an opt-out made in Settings.
             if appState.settingsManager.onboardingCompleted {
                 agentAccessEnabled = appState.settingsManager.mcpServerEnabled
                     || appState.settingsManager.localAPIEnabled
@@ -323,16 +312,20 @@ struct OnboardingView: View {
             )
     }
 
+    /// Finish is the default action on the last screen — Resonant is free, offline,
+    /// and open source with no paywall or trial gate.
     private var doneNavigation: some View {
-        HStack(spacing: 8) {
-            Button("Start Using Resonant") {
-                finish()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
+        VStack(alignment: .trailing, spacing: 6) {
+            HStack(spacing: 8) {
+                Button("Start Using Resonant") {
+                    finish()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
 
-            returnKeyHint
+                returnKeyHint
+            }
         }
     }
 
@@ -423,14 +416,20 @@ struct OnboardingView: View {
         }
     }
 
-    private func resolvePracticeOutcome(_ outcome: OnboardingPracticeOutcome) {
+    private func resolvePracticeOutcome(
+        _ outcome: OnboardingPracticeOutcome,
+        skipReason: OnboardingPracticeSkipReason?,
+        failedAttempts: Int
+    ) {
         guard practiceOutcome == nil else { return }
         practiceOutcome = outcome
-        var properties: [String: Any] = [
-            "outcome": outcome.rawValue,
-            "total_dictations": appState.statsTracker.totalDictations,
-            "has_preview": appState.lastTranscriptionPreview != nil
-        ]
+        var properties = OnboardingPracticeGate.resolutionProperties(
+            outcome: outcome,
+            skipReason: skipReason,
+            failedAttempts: failedAttempts
+        )
+        properties["total_dictations"] = appState.statsTracker.totalDictations
+        properties["has_preview"] = appState.lastTranscriptionPreview != nil
         if let bundleId = appState.lastDictationTargetBundleId {
             properties["landed_target_profile"] = PerformanceExperiments.targetProfile(bundleId: bundleId)
             properties["landed_in_external_app"] = bundleId != Bundle.main.bundleIdentifier
@@ -447,6 +446,15 @@ struct OnboardingView: View {
             selectedTab: selectedTab,
             enableAgentAccess: agentAccessEnabled
         )
+    }
+
+    private func startTrialFlow() {
+        finish(selectedTab: .account)
+        if appState.authManager.isLoggedIn {
+            appState.presentBillingCheckout(source: .onboarding)
+        } else {
+            appState.initiateTrialLogin(source: .onboarding)
+        }
     }
 
     private func capture(
@@ -491,36 +499,23 @@ private enum OnboardingSystemSettings {
 // MARK: - Shared components
 
 private enum OnboardingTypography {
-    static let title = Font.system(size: 30, weight: .semibold, design: .rounded)
+    static let title = Font.system(size: 24, weight: .semibold)
 }
 
-/// Hero symbol in a glass circle with a soft tinted halo — the focal element
-/// of each step, echoing the notch orb's glow language.
+/// Step symbol in a quiet tile, the same treatment as the sign-in mark:
+/// a hairline, a faint fill, no glow.
 private struct OnboardingHero: View {
     let systemName: String
-    var tint: Color = .accentColor
+    var tint: Color = SettingsPalette.accent
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [tint.opacity(0.20), tint.opacity(0)],
-                        center: .center,
-                        startRadius: 10,
-                        endRadius: 72
-                    )
-                )
-                .frame(width: 144, height: 144)
-
-            Image(systemName: systemName)
-                .font(.system(size: 30, weight: .medium))
-                .foregroundStyle(tint.gradient)
-                .frame(width: 76, height: 76)
-                .glassPill(elevation: .raised)
-        }
-        .frame(height: 144)
-        .accessibilityHidden(true)
+        Image(systemName: systemName)
+            .font(.system(size: 20, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: 48, height: 48)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(SettingsPalette.elevatedBackground))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(SettingsPalette.border, lineWidth: 1))
+            .accessibilityHidden(true)
     }
 }
 
@@ -548,9 +543,7 @@ private struct WelcomeStep: View {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(width: 72, height: 72)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .resonantShadow(.raised)
+                .frame(width: 64, height: 64)
 
             Text("Welcome to Resonant").font(OnboardingTypography.title)
             Text("Speak naturally. Your words appear wherever you're typing.")
@@ -665,12 +658,12 @@ private struct PermissionRow: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(granted ? Color.green : Color.accentColor)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(granted ? Color.green : Color.secondary)
                 .frame(width: 30, height: 30)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((granted ? Color.green : Color.accentColor).opacity(0.1))
+                        .fill(granted ? Color.green.opacity(0.1) : SettingsPalette.mutedCardBackground)
                 )
 
             VStack(alignment: .leading, spacing: 2) {
@@ -736,13 +729,64 @@ private struct PermissionRow: View {
 /// while the onboarding window narrates progress and celebrates the landing.
 /// Absorbs the model download and the trigger-key choice so neither needs its
 /// own screen.
-private struct PracticeStep: View {
+struct PracticeStep: View {
     @Environment(AppState.self) private var appState
     let outcome: OnboardingPracticeOutcome?
-    let resolve: (OnboardingPracticeOutcome) -> Void
+    let resolve: (OnboardingPracticeOutcome, OnboardingPracticeSkipReason?, Int) -> Void
+
+    @State private var attempts = OnboardingPracticeAttemptTracker()
+    @State private var skipDelayElapsed: Bool
+
+    /// - Parameter skipDelayElapsed: starts the step with the skip delay
+    ///   already over. Only tests pass `true`.
+    init(
+        outcome: OnboardingPracticeOutcome?,
+        resolve: @escaping (OnboardingPracticeOutcome, OnboardingPracticeSkipReason?, Int) -> Void,
+        skipDelayElapsed: Bool = false
+    ) {
+        self.outcome = outcome
+        self.resolve = resolve
+        _skipDelayElapsed = State(initialValue: skipDelayElapsed)
+    }
+
+    static let skipButtonTitle = "Skip for now"
 
     private var triggerKeyLabel: String {
         appState.settingsManager.hotkeyTrigger.shortName
+    }
+
+    private var isCapturing: Bool {
+        appState.isRecording || appState.isFinishingCapture
+    }
+
+    private var skipReason: OnboardingPracticeSkipReason? {
+        OnboardingPracticeGate.skipReason(
+            outcome: outcome,
+            modelDownloadFailed: appState.modelRegistry.downloadError != nil,
+            failedAttempts: attempts.failedAttempts,
+            skipDelayElapsed: skipDelayElapsed
+        )
+    }
+
+    private var instruction: LocalizedStringKey {
+        switch appState.settingsManager.hotkeyMode {
+        case .hold:
+            "Hold **\(triggerKeyLabel)**, say a sentence, then release. Your words appear here, and in any app you click into first."
+        case .toggle:
+            "Press **\(triggerKeyLabel)**, say a sentence, then press **\(triggerKeyLabel)** again. Your words appear here, and in any app you click into first."
+        }
+    }
+
+    private var retryHint: String {
+        if attempts.lastFailureWasMicrophoneStart {
+            return "The microphone didn't start. Check the microphone below, then try again."
+        }
+        switch appState.settingsManager.hotkeyMode {
+        case .hold:
+            return "Didn't catch that. Keep holding \(triggerKeyLabel) while you say a full sentence."
+        case .toggle:
+            return "Didn't catch that. Press \(triggerKeyLabel), say a full sentence, then press it again."
+        }
     }
 
     private var modelReady: Bool {
@@ -765,11 +809,16 @@ private struct PracticeStep: View {
             OnboardingHero(systemName: "waveform")
 
             Text("Try Your First Dictation").font(OnboardingTypography.title)
-            Text("Click into any app — Notes, Messages, your editor — then hold **\(triggerKeyLabel)** and speak. Release to finish.")
+            Text(instruction)
                 .font(.body).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center).frame(maxWidth: 420)
 
             triggerKeyMenu
+
+            if OnboardingPracticeGate.showsMicrophonePicker(outcome: outcome) {
+                PracticeMicrophoneMenu()
+                    .preference(key: PracticeStepControlsKey.self, value: [.microphonePicker])
+            }
 
             if appState.settingsManager.hotkeyTrigger == .fn,
                let reason = diagnostics.fnFallbackReason {
@@ -781,9 +830,10 @@ private struct PracticeStep: View {
             if !modelReady {
                 modelProgressCard
             } else if appState.isRecording {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Circle().fill(.red).frame(width: 8, height: 8)
                     Text("Listening…").foregroundStyle(.red)
+                    PracticeLevelMeter()
                 }
                 .transition(.opacity)
             } else if appState.isFinishingCapture {
@@ -797,31 +847,59 @@ private struct PracticeStep: View {
             } else if outcome == .skipped {
                 Label("Practice skipped. You can reopen onboarding from Account settings.", systemImage: "clock")
                     .foregroundStyle(.secondary).font(.callout)
+            } else if attempts.failedAttempts > 0 {
+                Label(retryHint, systemImage: "arrow.counterclockwise")
+                    .foregroundStyle(.orange).font(.callout)
+                    .multilineTextAlignment(.center).frame(maxWidth: 420)
+            } else {
+                Label("Ready when you are.", systemImage: "mic")
+                    .foregroundStyle(.secondary).font(.callout)
             }
 
-            if outcome == nil {
-                Button("Skip for now") {
-                    resolve(.skipped)
+            // The escape hatch: hidden until something suggests the practice
+            // cannot be completed right now (see OnboardingPracticeGate).
+            if let skipReason {
+                Button(Self.skipButtonTitle) {
+                    resolve(.skipped, skipReason, attempts.failedAttempts)
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
+                .transition(.opacity)
+                .preference(key: PracticeStepControlsKey.self, value: [.skip])
             }
         }
+        .animation(.spring(duration: 0.3), value: skipReason)
+        .animation(.spring(duration: 0.3), value: attempts)
         .animation(.spring(duration: 0.3), value: appState.isRecording)
         .animation(.spring(duration: 0.3), value: appState.lastTranscriptionPreview)
         .animation(.spring(duration: 0.3), value: modelReady)
         .onAppear {
             if appState.statsTracker.totalDictations > 0 {
-                resolve(.alreadyActivated)
+                resolve(.alreadyActivated, nil, 0)
             } else {
                 appState.lastTranscriptionPreview = nil
             }
+            appState.refreshAudioInputStatus()
+        }
+        .onChange(of: appState.recordingStartFailureCount) { _, _ in
+            attempts.recordStartFailure()
         }
         .onChange(of: appState.lastTranscriptionPreview) { _, preview in
             if preview != nil {
-                resolve(.transcribed)
+                resolve(.transcribed, nil, attempts.failedAttempts)
             }
+        }
+        .onChange(of: isCapturing) { _, capturing in
+            attempts.observe(
+                isCapturing: capturing,
+                hasTranscript: appState.lastTranscriptionPreview != nil
+            )
+        }
+        .task {
+            try? await Task.sleep(for: OnboardingPracticeGate.skipDelay)
+            guard !Task.isCancelled else { return }
+            skipDelayElapsed = true
         }
     }
 
@@ -873,7 +951,7 @@ private struct PracticeStep: View {
                 }
                 Text(appState.modelRegistry.downloadError
                      ?? appState.modelRegistry.preparationStatusText
-                     ?? modelDownloadDisclosure)
+                     ?? "One-time download — dictation runs entirely on this Mac.")
                     .font(.system(size: 12))
                     .foregroundStyle(appState.modelRegistry.downloadError == nil ? Color.secondary : Color.orange)
                     .lineLimit(2)
@@ -905,15 +983,6 @@ private struct PracticeStep: View {
         .resonantShadow(.resting)
     }
 
-    private var modelDownloadDisclosure: String {
-        guard let model = appState.modelRegistry.active else {
-            return "Download required — dictation then runs entirely on this Mac."
-        }
-        let size = ByteCountFormatter.string(fromByteCount: model.downloadSizeBytes, countStyle: .file)
-        let host = model.modelURL?.host ?? "the model provider"
-        return "Downloads about \(size) from \(host). Model terms are linked in Settings; dictation then runs locally."
-    }
-
     private var triggerKeyMenu: some View {
         Menu {
             ForEach(HotkeyTrigger.presets, id: \.rawValue) { trigger in
@@ -934,6 +1003,103 @@ private struct PracticeStep: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .foregroundStyle(.secondary)
+    }
+}
+
+/// The optional controls the practice step currently has on screen. Each
+/// control publishes itself, so a test that renders the step sees what the
+/// user would see rather than what the policy alone says.
+struct PracticeStepControls: OptionSet, Equatable {
+    let rawValue: Int
+    static let skip = PracticeStepControls(rawValue: 1 << 0)
+    static let microphonePicker = PracticeStepControls(rawValue: 1 << 1)
+}
+
+struct PracticeStepControlsKey: PreferenceKey {
+    static let defaultValue: PracticeStepControls = []
+    static func reduce(value: inout PracticeStepControls, nextValue: () -> PracticeStepControls) {
+        value.formUnion(nextValue())
+    }
+}
+
+/// Shows the microphone the next practice attempt will use and lets the user
+/// change it. This is where the notch's "Change Mic" / "Choose Mic" actions
+/// land while onboarding is incomplete.
+struct PracticeMicrophoneMenu: View {
+    @Environment(AppState.self) private var appState
+
+    static let labelPrefix = "Microphone: "
+
+    var body: some View {
+        let settings = appState.settingsManager
+        let devices = appState.audioInputDeviceManager.devices
+        Menu {
+            Button {
+                select(.automatic)
+            } label: {
+                menuLabel("Automatic", isSelected: settings.microphoneSelection == .automatic)
+            }
+            ForEach(devices) { device in
+                Button {
+                    select(.device(device.id))
+                } label: {
+                    menuLabel(device.name, isSelected: settings.microphoneSelection == .device(device.id))
+                }
+            }
+        } label: {
+            Label(
+                Self.labelPrefix + (appState.resolvedInputDevice?.name ?? "none found"),
+                systemImage: "mic"
+            )
+            .font(.system(size: 12, weight: .medium))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private func menuLabel(_ title: String, isSelected: Bool) -> some View {
+        if isSelected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+
+    private func select(_ selection: MicrophoneSelection) {
+        appState.settingsManager.microphoneSelection = selection
+        appState.didChangeInputSelection()
+    }
+}
+
+/// Live input level while the practice dictation records, so the user can see
+/// that the microphone hears them. A separate view keeps the level updates
+/// from re-rendering the whole step.
+private struct PracticeLevelMeter: View {
+    @Environment(AppState.self) private var appState
+
+    private static let barCount = 10
+
+    private var level: Float {
+        if case .recording(_, let level, _) = appState.notchCoordinator.state, level.isFinite {
+            return max(0, level)
+        }
+        return 0
+    }
+
+    var body: some View {
+        // Speech sits low on the linear scale; the square root spreads it out.
+        let litBars = Int((min(1, level.squareRoot() * 1.6) * Float(Self.barCount)).rounded())
+        HStack(spacing: 2) {
+            ForEach(0..<Self.barCount, id: \.self) { index in
+                Capsule(style: .continuous)
+                    .fill(index < litBars ? Color.red : Color.primary.opacity(0.12))
+                    .frame(width: 3, height: 12)
+            }
+        }
+        .animation(.linear(duration: 0.08), value: litBars)
+        .accessibilityHidden(true)
     }
 }
 
@@ -964,6 +1130,10 @@ private struct DoneStep: View {
                 .font(.body).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 400)
+
+            Text("Free, offline, and open source — your audio stays on this Mac.")
+                .font(.callout)
+                .foregroundStyle(.tertiary)
 
             if !detectedAgentClients.isEmpty {
                 Toggle(isOn: $agentAccessEnabled) {

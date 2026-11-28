@@ -6,7 +6,6 @@ struct WorkspaceTabView: View {
     @State private var isShowingClearWorkspaceAlert = false
     @State private var isClearingWorkspace = false
     @State private var didClearWorkspace = false
-    @State private var pendingRetentionDays: Int?
 
     private var storagePath: URL { AppSupportPaths.resonantRoot() }
     private var archivePath: URL { storagePath.appendingPathComponent("archive") }
@@ -26,19 +25,7 @@ struct WorkspaceTabView: View {
                 SettingsPickerRow(
                     "Retention",
                     detail: "Automatically remove older local workspace history.",
-                    selection: Binding(
-                        get: { settings.historyRetentionDays },
-                        set: { newValue in
-                            if Self.requiresRetentionConfirmation(
-                                currentDays: settings.historyRetentionDays,
-                                newDays: newValue
-                            ) {
-                                pendingRetentionDays = newValue
-                            } else {
-                                settings.historyRetentionDays = newValue
-                            }
-                        }
-                    ),
+                    selection: $settings.historyRetentionDays,
                     controlWidth: 180
                 ) {
                     Text("30 days").tag(30)
@@ -46,6 +33,12 @@ struct WorkspaceTabView: View {
                     Text("180 days").tag(180)
                     Text("Forever").tag(36500)
                 }
+                SettingsRowDivider()
+                SettingsToggleRow(
+                    "Fetch contact avatars from Gravatar",
+                    detail: "When a meeting attendee has no photo in Apple Contacts, check Gravatar using a SHA-256 hash of their email.",
+                    isOn: $settings.peopleGravatarLookupEnabled
+                )
             }
             .id(SettingsAnchor.workspaceStorage)
 
@@ -175,30 +168,6 @@ struct WorkspaceTabView: View {
         } message: {
             Text("This permanently removes local workspace content and clears the exported workspace history. Your account and preferred settings will remain.")
         }
-        .alert(
-            "Shorten Data Retention?",
-            isPresented: Binding(
-                get: { pendingRetentionDays != nil },
-                set: { if !$0 { pendingRetentionDays = nil } }
-            )
-        ) {
-            Button("Delete Older Data", role: .destructive) {
-                guard let days = pendingRetentionDays else { return }
-                pendingRetentionDays = nil
-                settings.historyRetentionDays = days
-            }
-            Button("Cancel", role: .cancel) {
-                pendingRetentionDays = nil
-            }
-        } message: {
-            if let days = pendingRetentionDays {
-                Text("Local workspace entries and associated meeting files older than \(days) days will be permanently deleted now.")
-            }
-        }
-    }
-
-    static func requiresRetentionConfirmation(currentDays: Int, newDays: Int) -> Bool {
-        newDays < currentDays
     }
 
     private var ambientContextDetail: String {
@@ -213,7 +182,8 @@ struct WorkspaceTabView: View {
     }
 
     private var cloudSyncSummary: String {
-        if !appState.authManager.isLoggedIn { return "Requires sign-in." }
+        let hasCloudAccess = appState.subscriptionAccess.snapshot.hasUnlimitedAccess
+        if !hasCloudAccess { return "Requires Pro." }
         if appState.settingsManager.workspaceCloudUploadEnabled {
             return "Background uploads are on."
         }

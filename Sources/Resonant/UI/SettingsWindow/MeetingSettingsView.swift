@@ -6,6 +6,10 @@ import SwiftUI
 struct MeetingSettingsView: View {
 
     @Environment(AppState.self) private var appState
+    @State private var isTestingLocalAI = false
+    @State private var discoveredLocalModels: [String] = []
+    @State private var localAIConnectionStatus: String?
+    @State private var localAIConnectionError: String?
 
     /// Derived "When a meeting starts" mode. Maps to the underlying
     /// join-prompt / auto-start booleans so existing meeting automation
@@ -106,17 +110,23 @@ struct MeetingSettingsView: View {
             }
             .id(SettingsAnchor.meetingAutomation)
 
-            if AppFeatureVisibility.hostedServices {
-                SettingsCardSection("AI Features") {
-                    recordingDependentContent(
-                        isEnabled: settings.meetingRecordingEnabled,
-                        disabledMessage: "Enable meeting recording before changing post-meeting AI features."
-                    ) {
-                        aiFeaturesSection(settings: settings)
-                    }
+            SettingsCardSection("AI Features") {
+                recordingDependentContent(
+                    isEnabled: settings.meetingRecordingEnabled,
+                    disabledMessage: "Enable meeting recording before changing post-meeting AI features."
+                ) {
+                    aiFeaturesSection(settings: settings)
                 }
-                .id(SettingsAnchor.meetingAIFeatures)
             }
+            .id(SettingsAnchor.meetingAIFeatures)
+
+            SettingsCardSection(
+                "Local / On-Device AI",
+                footer: "Use your own local compute (Ollama, LM Studio, mlx-lm, llama.cpp, or a private HTTPS endpoint) to refine meeting transcripts and summaries without cloud processing. Resonant always keeps an immutable read-only original transcript (.original.md) in your vault."
+            ) {
+                localAISection(settings: settings)
+            }
+            .id(SettingsAnchor.meetingLocalAI)
 
             SettingsCardSection("Privacy") {
                 recordingDependentContent(
@@ -202,31 +212,42 @@ struct MeetingSettingsView: View {
     @ViewBuilder
     private func audioSection(settings: SettingsManager) -> some View {
         @Bindable var settings = settings
-        let systemDefault = appState.audioInputDeviceManager.effectiveDevice(for: nil)?.name ?? "System Default"
+        let systemDefault = MicrophoneRoutingPolicy.candidates(
+            devices: appState.audioInputDeviceManager.devices, selection: .systemDefault,
+            priorityUIDs: settings.microphonePriorityUIDs, lidClosed: appState.audioInputDeviceManager.isLidClosed
+        ).first?.name ?? "System Default"
         let selectedDevice = appState.audioInputDeviceManager.device(with: settings.inputDeviceUID)?.name
 
         SettingsPickerRow(
             "Your voice",
             detail: "Microphone that captures your side of the call.",
-            selection: $settings.inputDeviceUID
+            selection: Binding(
+                get: { settings.meetingUseSelectedMicrophone ? settings.microphoneSelection : .systemDefault },
+                set: { selection in
+                    settings.meetingUseSelectedMicrophone = selection != .systemDefault
+                    if selection != .systemDefault { settings.microphoneSelection = selection }
+                    appState.didChangeInputSelection()
+                }
+            )
         ) {
-            Text("\(systemDefault) (Mac default)").tag(Optional<String>.none)
+            Text("Automatic (priority order)").tag(MicrophoneSelection.automatic)
+            Text("\(systemDefault) (Mac default)").tag(MicrophoneSelection.systemDefault)
+            if let uid = settings.inputDeviceUID, selectedDevice == nil {
+                Text("\(settings.microphoneDeviceNames[uid] ?? "Selected microphone") (Disconnected)")
+                    .tag(MicrophoneSelection.device(uid))
+            }
             ForEach(appState.audioInputDeviceManager.devices) { device in
                 Text(device.isSystemDefault ? "\(device.name) (Mac default)" : device.name)
-                    .tag(Optional(device.id))
+                    .tag(MicrophoneSelection.device(device.id))
             }
         }
-        .onChange(of: settings.inputDeviceUID) { _, newValue in
-            settings.meetingUseSelectedMicrophone = newValue != nil
-            appState.didChangeInputSelection()
-        }
 
-        if settings.inputDeviceUID != nil,
+        if settings.meetingUseSelectedMicrophone, settings.inputDeviceUID != nil,
            selectedDevice == nil {
             SettingsRowDivider()
             SettingsSectionBody {
                 SettingsCallout(
-                    "That microphone is unavailable right now. Resonant will use \(systemDefault) until it comes back.",
+                    "That microphone is unavailable right now. Resonant will use the next available microphone in your priority order until it comes back.",
                     tone: .warning
                 )
             }
@@ -314,7 +335,7 @@ struct MeetingSettingsView: View {
             ])
             Task {
                 if isEnabled {
-                    await appState.ensureMeetingCalendarAuthorization()
+                    await appState.ensureMeetingCalendarAuthorization(userInitiated: true)
                 }
                 await appState.refreshMeetingDetection()
             }
@@ -338,27 +359,62 @@ struct MeetingSettingsView: View {
     @ViewBuilder
     private func aiFeaturesSection(settings: SettingsManager) -> some View {
         @Bindable var settings = settings
-        let summaryControlsEnabled = settings.cloudProcessingEnabled
+        let userHasPro = appState.subscriptionAccess.snapshot.hasUnlimitedAccess
+        let summaryControlsEnabled = userHasPro && settings.cloudProcessingEnabled
         let signedInEmail = appState.authManager.userEmail?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let hasSignedInEmail = signedInEmail?.isEmpty == false
-        let transcriptEmailControlsEnabled = hasSignedInEmail
+        let transcriptEmailControlsEnabled = userHasPro && hasSignedInEmail
         let transcriptEmailDetail: String = {
-            if hasSignedInEmail {
+            if !userHasPro {
+                return "Unlock Pro to email completed meeting transcripts to yourself."
+            } else if hasSignedInEmail {
                 return "After recording, send the transcript and meeting link only to \(signedInEmail ?? "your account email")."
             } else {
                 return "Sign in to email completed meeting transcripts to yourself."
             }
         }()
 
+        SettingsPickerRow(
+            "Note enhancement",
+            detail: settings.meetingEnhancementMode.description,
+            selection: $settings.meetingEnhancementMode
+        ) {
+            ForEach(MeetingEnhancementMode.allCases, id: \.self) { mode in
+                Text(mode.displayName).tag(mode)
+            }
+        }
+
+        SettingsRowDivider()
+        SettingsPickerRow(
+            "Default template",
+            detail: "Structured sections applied right when a meeting finishes (auto-detects 1:1s, standups, and interviews).",
+            selection: $settings.meetingDefaultTemplateID
+        ) {
+            ForEach(appState.meetingTemplateStore.allTemplates) { template in
+                Text(template.name).tag(template.id)
+            }
+        }
+
+        SettingsRowDivider()
+        SettingsToggleRow(
+            "Auto-open enhanced notes after meeting",
+            detail: "Opens Resonant directly to your enhanced notes as soon as recording stops.",
+            isOn: $settings.meetingAutoOpenEnhancedNotes
+        )
+
+        SettingsRowDivider()
         SettingsValueRow(
             "Meeting summaries",
             detail: "Generate a summary with key decisions and action items as soon as the call ends."
         ) {
-            Toggle("", isOn: $settings.meetingSummarizationEnabled)
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .disabled(!summaryControlsEnabled)
+            HStack(spacing: 8) {
+                ProBadge()
+                Toggle("", isOn: $settings.meetingSummarizationEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(!summaryControlsEnabled)
+            }
         }
 
         if settings.meetingSummarizationEnabled {
@@ -387,10 +443,13 @@ struct MeetingSettingsView: View {
             "Email transcript to me",
             detail: transcriptEmailDetail
         ) {
-            Toggle("", isOn: $settings.meetingTranscriptEmailEnabled)
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .disabled(!transcriptEmailControlsEnabled)
+            HStack(spacing: 8) {
+                ProBadge()
+                Toggle("", isOn: $settings.meetingTranscriptEmailEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(!transcriptEmailControlsEnabled)
+            }
         }
         .onChange(of: settings.meetingTranscriptEmailEnabled) { oldValue, isEnabled in
             guard isEnabled != oldValue else { return }
@@ -398,6 +457,202 @@ struct MeetingSettingsView: View {
                 "setting": "transcript_email_enabled",
                 "enabled": isEnabled
             ])
+        }
+
+        if !userHasPro {
+            SettingsRowDivider()
+            SettingsSectionBody {
+                Button {
+                    appState.openProWalkthrough(feature: .meetingSummaries, source: "meeting_summary_section")
+                } label: {
+                    Label("Unlock with Resonant Pro", systemImage: "sparkles")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func localAISection(settings: SettingsManager) -> some View {
+        @Bindable var settings = settings
+        let presetBinding = Binding<LocalAIProviderPreset>(
+            get: { LocalAIProviderPreset(rawValue: settings.localAIProviderPreset) ?? .ollama },
+            set: { newPreset in
+                let oldPreset = LocalAIProviderPreset(rawValue: settings.localAIProviderPreset) ?? .ollama
+                settings.localAIProviderPreset = newPreset.rawValue
+                if newPreset != oldPreset {
+                    let currentEndpoint = settings.localAIEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if currentEndpoint.isEmpty || currentEndpoint == oldPreset.defaultEndpointURL {
+                        settings.localAIEndpointURL = newPreset.defaultEndpointURL
+                    }
+                    let currentModel = settings.localAIModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if currentModel.isEmpty || currentModel == oldPreset.defaultModel {
+                        settings.localAIModelName = newPreset.defaultModel
+                    }
+                    discoveredLocalModels = []
+                    localAIConnectionStatus = nil
+                    localAIConnectionError = nil
+                }
+            }
+        )
+
+        SettingsToggleRow(
+            "Refine transcripts with Local AI",
+            detail: "Connect directly to your own OpenAI-compatible local AI server. Works without Resonant Pro or cloud processing.",
+            isOn: $settings.localAIRefinementEnabled
+        )
+
+        if settings.localAIRefinementEnabled {
+            SettingsRowDivider()
+            SettingsPickerRow(
+                "Provider",
+                detail: presetBinding.wrappedValue.detail,
+                selection: presetBinding
+            ) {
+                ForEach(LocalAIProviderPreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+
+            SettingsRowDivider()
+            SettingsTextFieldRow(
+                "Endpoint URL",
+                detail: "Localhost (http://127.0.0.1:...) or private https:// base URL.",
+                placeholder: presetBinding.wrappedValue.defaultEndpointURL,
+                text: $settings.localAIEndpointURL,
+                isMonospaced: true
+            )
+
+            SettingsRowDivider()
+            SettingsTextFieldRow(
+                "Model",
+                detail: "Model ID served by your local runtime.",
+                placeholder: presetBinding.wrappedValue.defaultModel,
+                text: $settings.localAIModelName,
+                isMonospaced: true
+            )
+
+            SettingsRowDivider()
+            SettingsSecureFieldRow(
+                "API key",
+                detail: "Optional bearer token stored securely in macOS Keychain.",
+                placeholder: "Optional",
+                text: $settings.localAIAPIKey,
+                isMonospaced: true
+            )
+
+            SettingsRowDivider()
+            SettingsValueRow(
+                "Connection",
+                detail: localAIConnectionStatus ?? "Verify your local runtime is reachable and discover installed models."
+            ) {
+                Button {
+                    testLocalAIConnection(settings: settings)
+                } label: {
+                    if isTestingLocalAI {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Testing…")
+                        }
+                    } else {
+                        Label("Test Connection", systemImage: "bolt.horizontal.circle")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isTestingLocalAI)
+            }
+
+            if let error = localAIConnectionError {
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    SettingsCallout(error, tone: .warning)
+                }
+            }
+
+            if !discoveredLocalModels.isEmpty {
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Detected models")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 110), spacing: 6)],
+                            alignment: .leading,
+                            spacing: 6
+                        ) {
+                            ForEach(discoveredLocalModels.prefix(12), id: \.self) { modelID in
+                                let isSelected = settings.localAIModelName == modelID
+                                Button {
+                                    settings.localAIModelName = modelID
+                                } label: {
+                                    Text(modelID)
+                                        .font(.system(size: 11, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            Capsule(style: .continuous)
+                                                .fill(isSelected ? SettingsPalette.accentFill : SettingsPalette.mutedCardBackground)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func testLocalAIConnection(settings: SettingsManager) {
+        let endpoint = settings.localAIEndpointURL
+        if settings.hipaaMode && !LocalAIMeetingRefiner.isLoopbackEndpointURL(endpoint) {
+            discoveredLocalModels = []
+            localAIConnectionStatus = nil
+            localAIConnectionError = "HIPAA mode allows only localhost endpoints (http://127.0.0.1 or localhost)."
+            isTestingLocalAI = false
+            return
+        }
+        isTestingLocalAI = true
+        localAIConnectionError = nil
+        localAIConnectionStatus = nil
+        Task {
+            do {
+                let models = try await LocalAIMeetingRefiner.testConnectionAndFetchModels(
+                    endpointURL: endpoint,
+                    apiKey: nil,
+                    authorizeAndKey: { @MainActor in
+                        guard !Task.isCancelled else { return .denied }
+                        let liveEndpoint = settings.localAIEndpointURL
+                        guard LocalAIMeetingRefiner.endpointOrigin(of: liveEndpoint)
+                                == LocalAIMeetingRefiner.endpointOrigin(of: endpoint),
+                              LocalAIMeetingRefiner.isAllowedEndpointURL(endpoint),
+                              (!settings.hipaaMode || LocalAIMeetingRefiner.isLoopbackEndpointURL(endpoint)) else {
+                            return .denied
+                        }
+                        let liveKey = settings.localAIAPIKey(forEndpoint: endpoint)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        return .allowed(apiKey: liveKey.isEmpty ? nil : liveKey)
+                    }
+                )
+                discoveredLocalModels = models
+                if models.isEmpty {
+                    localAIConnectionStatus = "Connected. No models listed — enter your model name manually."
+                } else {
+                    localAIConnectionStatus = "Connected · \(models.count) \(models.count == 1 ? "model" : "models") available."
+                    if settings.localAIModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let first = models.first {
+                        settings.localAIModelName = first
+                    }
+                }
+            } catch {
+                discoveredLocalModels = []
+                localAIConnectionError = error.localizedDescription
+            }
+            isTestingLocalAI = false
         }
     }
 

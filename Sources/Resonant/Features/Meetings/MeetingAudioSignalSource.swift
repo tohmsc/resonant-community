@@ -11,6 +11,12 @@ protocol MeetingAudioSignalSource: Sendable {
 /// This reads CoreAudio device state only; it does not capture audio samples.
 final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchecked Sendable {
 
+    struct RunningInputDeviceInfo: Equatable, Sendable {
+        let uid: String
+        let name: String?
+        let transportType: UInt32?
+    }
+
     /// Identifies `listenerQueue` so `deinit` can detect when it is already
     /// executing on that queue and avoid a re-entrant `sync` (libdispatch traps
     /// on `dispatch_sync` called on a queue already owned by the current thread).
@@ -20,29 +26,42 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     private let log = Logger.resonant("MeetingAudioSignal")
     private var deviceIDs: [AudioDeviceID] = []
     private var continuation: AsyncStream<Bool>.Continuation?
+    private var runningUIDsContinuation: AsyncStream<[String]>.Continuation?
     private var lastEmittedValue = false
+    private var lastEmittedRunningUIDs: [String] = []
     private var isObservingSystemDevices = false
     private var pollTimer: DispatchSourceTimer?
 
     let signals: AsyncStream<Bool>
+    let runningInputDeviceUIDSignals: AsyncStream<[String]>
 
     init() {
         var stream: AsyncStream<Bool>!
         var capturedContinuation: AsyncStream<Bool>.Continuation!
 
-        stream = AsyncStream<Bool> { continuation in
+        stream = AsyncStream<Bool>(bufferingPolicy: .bufferingNewest(1)) { continuation in
             capturedContinuation = continuation
         }
 
+        var uidsStream: AsyncStream<[String]>!
+        var capturedUIDsContinuation: AsyncStream<[String]>.Continuation!
+
+        uidsStream = AsyncStream<[String]>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            capturedUIDsContinuation = continuation
+        }
+
         signals = stream
+        runningInputDeviceUIDSignals = uidsStream
 
         listenerQueue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
 
         listenerQueue.sync {
             continuation = capturedContinuation
+            runningUIDsContinuation = capturedUIDsContinuation
             installSystemDeviceListener()
             refreshObservedDevices(emitIfChanged: false)
             lastEmittedValue = deviceIDs.contains { Self.isDeviceRunning($0) }
+            lastEmittedRunningUIDs = Self.runningInputDeviceUIDs(from: deviceIDs)
             startPollingFallback()
         }
     }
@@ -67,12 +86,21 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         deviceIDs.removeAll()
         continuation?.finish()
         continuation = nil
+        runningUIDsContinuation?.finish()
+        runningUIDsContinuation = nil
     }
 
     func currentValue() -> Bool {
         listenerQueue.sync {
             refreshObservedDevices(emitIfChanged: true)
             return lastEmittedValue
+        }
+    }
+
+    func currentRunningInputDeviceUIDs() -> [String] {
+        listenerQueue.sync {
+            refreshObservedDevices(emitIfChanged: true)
+            return lastEmittedRunningUIDs
         }
     }
 
@@ -99,9 +127,15 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         listenerQueue.async { [weak self] in
             guard let self else { return }
             let anyRunning = self.deviceIDs.contains { Self.isDeviceRunning($0) }
-            guard anyRunning != self.lastEmittedValue else { return }
-            self.lastEmittedValue = anyRunning
-            self.continuation?.yield(anyRunning)
+            if anyRunning != self.lastEmittedValue {
+                self.lastEmittedValue = anyRunning
+                self.continuation?.yield(anyRunning)
+            }
+            let runningUIDs = Self.runningInputDeviceUIDs(from: self.deviceIDs)
+            if runningUIDs != self.lastEmittedRunningUIDs {
+                self.lastEmittedRunningUIDs = runningUIDs
+                self.runningUIDsContinuation?.yield(runningUIDs)
+            }
         }
     }
 
@@ -118,12 +152,20 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         deviceIDs = refreshedDeviceIDs
 
         let anyRunning = deviceIDs.contains { Self.isDeviceRunning($0) }
-        guard emitIfChanged, anyRunning != lastEmittedValue else {
+        let runningUIDs = Self.runningInputDeviceUIDs(from: deviceIDs)
+        if emitIfChanged {
+            if anyRunning != lastEmittedValue {
+                lastEmittedValue = anyRunning
+                continuation?.yield(anyRunning)
+            }
+            if runningUIDs != lastEmittedRunningUIDs {
+                lastEmittedRunningUIDs = runningUIDs
+                runningUIDsContinuation?.yield(runningUIDs)
+            }
+        } else {
             lastEmittedValue = anyRunning
-            return
+            lastEmittedRunningUIDs = runningUIDs
         }
-        lastEmittedValue = anyRunning
-        continuation?.yield(anyRunning)
     }
 
     private func startPollingFallback() {
@@ -243,6 +285,113 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             let status = AudioObjectGetPropertyDataSize(deviceID, &inputAddress, 0, nil, &inputSize)
             return status == noErr && inputSize > 0
         }
+    }
+
+    nonisolated static func runningInputDeviceUIDs() -> [String] {
+        runningInputDeviceUIDs(from: physicalInputDeviceIDs())
+    }
+
+    nonisolated static func filterRunningInputDeviceUIDs(_ devices: [RunningInputDeviceInfo]) -> [String] {
+        let valid = devices.filter { !$0.uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !valid.isEmpty else { return [] }
+
+        let physical = valid.filter {
+            !isVirtualOrAggregateInput(uid: $0.uid, name: $0.name, transportType: $0.transportType)
+        }
+        let chosen = physical.isEmpty ? valid : physical
+        return Array(Set(chosen.map(\.uid))).sorted()
+    }
+
+    nonisolated static func isVirtualOrAggregateInput(
+        uid: String,
+        name: String?,
+        transportType: UInt32?
+    ) -> Bool {
+        if let transportType,
+           transportType == kAudioDeviceTransportTypeVirtual
+            || transportType == kAudioDeviceTransportTypeAggregate {
+            return true
+        }
+
+        let loweredUID = uid.lowercased()
+        if loweredUID.hasPrefix("cadefaultdeviceaggregate")
+            || loweredUID.contains("blackhole")
+            || loweredUID.contains("soundflower")
+            || loweredUID.contains("loopback")
+            || loweredUID.contains("vb-cable")
+            || loweredUID.contains("vbcable") {
+            return true
+        }
+
+        if let loweredName = name?.lowercased() {
+            if loweredName.contains("blackhole")
+                || loweredName.contains("soundflower")
+                || loweredName.contains("loopback")
+                || loweredName.contains("vb-cable")
+                || loweredName.contains("cadefaultdeviceaggregate")
+                || loweredName.contains("aggregate device")
+                || loweredName.contains("multi-output") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private nonisolated static func runningInputDeviceUIDs(from deviceIDs: [AudioDeviceID]) -> [String] {
+        let runningInfos: [RunningInputDeviceInfo] = deviceIDs.compactMap { deviceID in
+            guard isDeviceRunning(deviceID), let uid = deviceUID(for: deviceID) else {
+                return nil
+            }
+            return RunningInputDeviceInfo(
+                uid: uid,
+                name: deviceName(for: deviceID),
+                transportType: transportType(for: deviceID)
+            )
+        }
+        return filterRunningInputDeviceUIDs(runningInfos)
+    }
+
+    private nonisolated static func deviceUID(for deviceID: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfValue: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &cfValue) { ptr in
+            AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, ptr)
+        }
+        guard status == noErr, let cfValue else { return nil }
+        return cfValue.takeRetainedValue() as String
+    }
+
+    private nonisolated static func deviceName(for deviceID: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfValue: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &cfValue) { ptr in
+            AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, ptr)
+        }
+        guard status == noErr, let cfValue else { return nil }
+        return cfValue.takeRetainedValue() as String
+    }
+
+    private nonisolated static func transportType(for deviceID: AudioDeviceID) -> UInt32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport)
+        return status == noErr ? transport : nil
     }
 
     private static func isDeviceRunning(_ deviceID: AudioDeviceID) -> Bool {

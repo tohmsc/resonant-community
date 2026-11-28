@@ -139,6 +139,12 @@ enum QuestionInference {
         semanticSentenceRanges(in: text).last.map { String(text[$0]) }
     }
 
+    /// Shares the abbreviation-aware sentence boundaries with preservation
+    /// checks, so a question inside a longer dictation is not overlooked.
+    static func semanticSentences(in text: String) -> [String] {
+        semanticSentenceRanges(in: text).map { String(text[$0]) }
+    }
+
     static func isQuestion(_ sentence: String) -> Bool {
         let body = sentenceBody(sentence)
         let tokens = questionTokens(in: body)
@@ -355,13 +361,15 @@ enum QuestionInference {
         return body
     }
 
+    /// Built once. Building the union per word dominated smart spacing on long
+    /// dictations (APPLE-IOS-YZ).
+    private static let tokenTrimCharacters = CharacterSet.alphanumerics
+        .union(CharacterSet(charactersIn: "'’"))
+        .inverted
+
     private static func questionTokens(in sentence: String) -> [Token] {
         sentence.split(whereSeparator: \.isWhitespace).compactMap { rawWord in
-            let trimmed = rawWord.trimmingCharacters(
-                in: CharacterSet.alphanumerics
-                    .union(CharacterSet(charactersIn: "'’"))
-                    .inverted
-            )
+            let trimmed = rawWord.trimmingCharacters(in: tokenTrimCharacters)
             guard !trimmed.isEmpty else { return nil }
             let canonical = trimmed.replacingOccurrences(of: "’", with: "'")
             return Token(
@@ -474,21 +482,26 @@ enum QuestionInference {
         }
         let token = tokenBeforePeriod(at: index, in: text)
         let normalized = token.lowercased()
-        let followingTextBeginsQuestion = isQuestion(String(text[following...]))
+        // Tokenizes everything after the period, so only the abbreviation
+        // branches ask. Evaluated for every period, it made long dictations
+        // quadratic and hung smart spacing on paste (APPLE-IOS-YZ).
+        func followingTextBeginsQuestion() -> Bool {
+            isQuestion(String(text[following...]))
+        }
 
         if titleAbbreviations.contains(normalized) {
-            return !followingTextBeginsQuestion
+            return !followingTextBeginsQuestion()
         }
         if normalized == "no" {
             return text[following].isNumber
         }
         if continuationAbbreviations.contains(normalized) {
-            return !followingTextBeginsQuestion && !text[following].isUppercase
+            return !text[following].isUppercase && !followingTextBeginsQuestion()
         }
         if token.count == 1,
            token.first?.isLetter == true,
            text[following].isUppercase {
-            return !followingTextBeginsQuestion
+            return !followingTextBeginsQuestion()
         }
 
         let initialismParts = token.split(separator: ".", omittingEmptySubsequences: true)
@@ -498,7 +511,7 @@ enum QuestionInference {
               }) else {
             return false
         }
-        return !followingTextBeginsQuestion
+        return !followingTextBeginsQuestion()
     }
 
     private static func isProtectedAbbreviationPeriod(

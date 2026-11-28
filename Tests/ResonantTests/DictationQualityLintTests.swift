@@ -42,8 +42,8 @@ final class DictationQualityLintTests: XCTestCase {
 
     func testDetectsMalformedEmailClosing() {
         let result = DictationQualityLint.evaluate(
-            originalTranscript: "best regards alex",
-            candidateText: "Best regards to Alex.",
+            originalTranscript: "best regards thomas",
+            candidateText: "Best regards to Thomas.",
             profile: .emailFull,
             appKey: "email",
             surfaceKind: "email"
@@ -54,8 +54,8 @@ final class DictationQualityLintTests: XCTestCase {
 
     func testDetectsUnformattedEmailEnvelope() {
         let result = DictationQualityLint.evaluate(
-            originalTranscript: "hi jamie thank you best regards alex",
-            candidateText: "Hi Jamie, thank you for sending this over. Best regards, Alex.",
+            originalTranscript: "hi alexa thank you best regards thomas",
+            candidateText: "Hi Alexa, thank you for sending this over. Best regards, Thomas.",
             profile: .emailFull,
             appKey: "email",
             surfaceKind: "email"
@@ -66,7 +66,7 @@ final class DictationQualityLintTests: XCTestCase {
 
     func testDetectsLongUnstructuredDocsText() {
         let candidate = """
-        The launch plan has three parts. First we need to finish the project brief and make sure the Nimbus talking points are accurate. Second we need to confirm the production timeline with Jamie so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
+        The launch plan has three parts. First we need to finish the creator brief and make sure the Stripe talking points are accurate. Second we need to confirm the production timeline with Alexa so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
         """
 
         let result = DictationQualityLint.evaluate(
@@ -107,7 +107,7 @@ final class DictationQualityLintTests: XCTestCase {
 
     func testDoesNotStructureLongChatText() {
         let candidate = """
-        The launch plan has three parts. First we need to finish the project brief and make sure the Nimbus talking points are accurate. Second we need to confirm the production timeline with Jamie so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
+        The launch plan has three parts. First we need to finish the creator brief and make sure the Stripe talking points are accurate. Second we need to confirm the production timeline with Alexa so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
         """
 
         let result = DictationQualityLint.evaluate(
@@ -246,6 +246,29 @@ final class DictationQualityLintTests: XCTestCase {
     }
 
     @MainActor
+    func testCleanupDeadlineReturnsLocalWordsAndNeverStartsLateRepair() async {
+        let original = "Please prepare the report for tomorrow morning and include all three examples from the workshop. The team needs the screenshots and the final numbers before the meeting starts."
+        var pipeline = makePipeline()
+        pipeline.finishingBudget = .milliseconds(20)
+        var repairCalls = 0
+        pipeline.cleanupResultProvider = {
+            try? await Task.sleep(for: .seconds(10))
+            return ConvexClient.DictationCleanupResult(text: "Late replacement", trace: Self.acceptedCleanupTrace)
+        }
+        pipeline.qualityRepairResultProvider = {
+            repairCalls += 1
+            return .notAttempted(reason: "unexpected")
+        }
+        let outcome = await pipeline.resolve(
+            transcript: original, result: makeTranscriptionResult(text: original), emailMode: .nonEmail
+        )
+        XCTAssertEqual(outcome.text, original)
+        XCTAssertEqual(outcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(outcome.cleanup.fallbackReason, "finishing_deadline")
+        XCTAssertEqual(repairCalls, 0)
+    }
+
+    @MainActor
     func testPipelineRejectsIncidentCandidateWithoutQualityRepairCall() async {
         let original = """
         One Thijs that I'm noticing is that the web socket is failing to the application… So I don't see the waveform, I don't see the login capability. It's Kind regards to get into the app.
@@ -285,14 +308,14 @@ final class DictationQualityLintTests: XCTestCase {
     @MainActor
     func testQualityRepairCannotBypassParallelClauseGate() async {
         let original = """
-        I don't see the waveform, I don't see the login capability. The launch plan has three parts. First we need to finish the project brief and make sure the Nimbus talking points are accurate. Second we need to confirm the production timeline with Jamie so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to keep the next steps clear because the last updates were scattered across email and chat.
+        I don't see the waveform, I don't see the login capability. The launch plan has three parts. First we need to finish the creator brief and make sure the Stripe talking points are accurate. Second we need to confirm the production timeline with Alexa so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to keep the next steps clear because the last updates were scattered across email and chat.
         """
         let destructiveRepair = """
         The login capability is missing.
 
         Launch plan:
-        - Finish the project brief and verify the Nimbus talking points.
-        - Confirm the production timeline with Jamie.
+        - Finish the creator brief and verify the Stripe talking points.
+        - Confirm the production timeline with Alexa.
         - Package the reporting plan and clarify next steps.
         """
         var cleanupCalls = 0
@@ -396,6 +419,8 @@ final class DictationQualityLintTests: XCTestCase {
             cloudProcessingEnabled: true,
             lowLatencyMode: false,
             isLoggedIn: true,
+            hasUnlimitedAccess: true,
+            isProEntitlement: true,
             fallbackSenderName: nil,
             recentTexts: []
         )

@@ -43,7 +43,7 @@ enum VocabularyBoostHelperDownloadState: Sendable, Equatable {
     nonisolated var detail: String {
         switch self {
         case .absent:
-            return "The optional 98 MB local helper is not downloaded. Choose Download to fetch it; dictation works without it."
+            return "The optional 98 MB local helper is not downloaded. Automatic download waits until vocabulary recognition can use it."
         case .downloading:
             return "Downloading the 98 MB local helper now. Dictation continues without vocabulary boosting until it is ready."
         case .ready:
@@ -140,7 +140,6 @@ enum VocabularyBoostApplicabilityState: Sendable, Equatable {
     ) -> Self {
         guard enabled else { return .off }
         guard liveAdapterSupportsBoosting else { return .unsupportedModel }
-        guard !lowLatencyMode else { return .lowLatencyPaused }
         guard let languageMode = VocabularyBoostAttemptRouter.languageMode(
             for: selectedLanguage
         ) else {
@@ -328,7 +327,6 @@ enum VocabularyBoostAttemptRouter {
         helperModelDownloaded: () -> Bool
     ) -> VocabularyBoostEnginePreflightDecision {
         guard configuration.enabled else { return .skip(.disabled) }
-        guard !configuration.lowLatencyMode else { return .skip(.lowLatencyMode) }
         guard let language = languageMode(for: selectedLanguage) else {
             return .skip(.unsupportedLanguage)
         }
@@ -391,7 +389,6 @@ enum VocabularyBoostAttemptRouter {
         helperModelDownloaded: Bool
     ) -> VocabularyBoostAttemptOutcome {
         guard configuration.enabled else { return .skipped(.disabled) }
-        guard !configuration.lowLatencyMode else { return .skipped(.lowLatencyMode) }
         guard languageMode(for: selectedLanguage) != nil else {
             return .skipped(.unsupportedLanguage)
         }

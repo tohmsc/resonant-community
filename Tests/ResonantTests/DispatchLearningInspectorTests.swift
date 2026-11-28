@@ -137,10 +137,10 @@ final class DispatchLearningInspectorTests: XCTestCase {
             action: .postSlack(channel: "resonant", message: "Done"),
             actionSummary: nil,
             confidence: 0.82,
-            evidence: ["URL: https://example.com/private", "Workspace: /Users/dev/private-dir"],
+            evidence: ["URL: https://example.com/private", "Workspace: /Users/example/secret"],
             surface: surface(),
             resultSuccess: false,
-            resultSummary: "Failed at /Users/dev/private-dir",
+            resultSummary: "Failed at /Users/example/secret",
             learnedBindingID: nil,
             correctionKind: nil
         )

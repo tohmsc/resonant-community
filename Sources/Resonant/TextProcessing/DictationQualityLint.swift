@@ -8,16 +8,22 @@ enum DictationQualityIssue: String, CaseIterable, Sendable, Equatable {
     case longUnstructuredText = "long_unstructured_text"
     case assistantArtifact = "assistant_artifact"
     case parallelClauseContentDeletion = "parallel_clause_content_deletion"
+    /// The candidate fused a run of the original's words into one token.
+    case wordBoundaryFused = "word_boundary_fused"
 }
 
 /// Conservative acceptance gate for cloud cleanup. Repeated clause frames
 /// often describe parallel facts ("I don't see X, I don't see Y"); deleting
 /// either distinctive slot is data loss, not cleanup. The detector exempts
-/// dash-marked interruptions/restarts.
+/// dash-marked interruptions/restarts. A candidate that fuses a run of the
+/// original's words into one token is rejected too: no cleanup removes the
+/// spaces from a sentence.
 enum DictationCleanupCandidateGate {
     struct Decision: Sendable, Equatable {
         let text: String
         let issue: DictationQualityIssue?
+        /// Fused spans `WordBoundaryGuard` found in the candidate. Text-free.
+        var wordBoundaryFusedSpanCount: Int = 0
 
         var accepted: Bool { issue == nil }
 
@@ -27,6 +33,7 @@ enum DictationCleanupCandidateGate {
             cleanup.status = .fallbackLocal
             cleanup.accepted = false
             cleanup.fallbackReason = issue.rawValue
+            cleanup.wordBoundaryFusedSpanCount += wordBoundaryFusedSpanCount
             if !cleanup.qualityIssues.contains(issue.rawValue) {
                 cleanup.qualityIssues.append(issue.rawValue)
             }
@@ -55,6 +62,14 @@ enum DictationCleanupCandidateGate {
     ]
 
     static func resolve(original: String, candidate: String) -> Decision {
+        let fusedSpanCount = WordBoundaryGuard.fusedSpanCount(before: original, after: candidate)
+        if fusedSpanCount > 0 {
+            return Decision(
+                text: original,
+                issue: .wordBoundaryFused,
+                wordBoundaryFusedSpanCount: fusedSpanCount
+            )
+        }
         guard deletesDistinctiveParallelClauseContent(
             original: original,
             candidate: candidate
@@ -201,14 +216,20 @@ struct DictationQualityLintResult: Sendable, Equatable {
 
 enum DictationQualityLint {
     private static let emailClosingPhrases =
-        "all the best|all my best|best regards|kind regards|best wishes|many thanks|thanks again|yours truly|yours sincerely|thank you|take care|talk soon|speak soon|appreciate it|with love|lots of love|until next time|until soon|catch you later|bye for now|regards|sincerely|thanks|cheers|best|warmly"
+        EmailSignatureSupport.looseClosingPhrases + "|best|warmly"
 
+    /// - Parameters:
+    ///   - language: The dictation language setting, for the collapsed-run
+    ///     check's word decisions.
+    ///   - knownTerms: The user's dictionary terms and names on screen.
     static func evaluate(
         originalTranscript: String,
         candidateText: String,
         profile: CloudProcessingSupport.CleanupPromptProfile,
         appKey: String?,
-        surfaceKind: String?
+        surfaceKind: String?,
+        language: String? = nil,
+        knownTerms: [String] = []
     ) -> DictationQualityLintResult {
         let original = originalTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = candidateText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,7 +246,7 @@ enum DictationQualityLint {
         var issues: [DictationQualityIssue] = []
 
         if policy.allowsLocalRepairs,
-           CollapsedRunRepair.repair(candidate) != candidate {
+           containsCollapsedWordRun(candidate, language: language, knownTerms: knownTerms) {
             issues.append(.collapsedWordRun)
         }
         if containsAssistantArtifact(candidate, original: original) {
@@ -260,18 +281,38 @@ enum DictationQualityLint {
         return DictationQualityLintResult(issues: unique, policy: policy)
     }
 
+    /// A run segmentation can split, or a letters-only token too long to be
+    /// one word. The second catches fused runs segmentation cannot fix (an
+    /// unknown name inside, or a language its English word list misses);
+    /// the bound is the one past which the spell checker is not asked.
+    private static func containsCollapsedWordRun(_ text: String, language: String?, knownTerms: [String]) -> Bool {
+        WordBoundaryGuard.longestSpacedScriptLetterToken(in: text)
+            > SpellCheckSerialization.maximumCheckableWordLength
+            || CollapsedRunRepair.repair(text, language: language, knownTerms: knownTerms) != text
+    }
+
+    /// Deterministic repairs of a cleanup candidate. They run after the
+    /// post-processing pipeline and its per-stage guard, on text a cloud
+    /// model may have written, so they get the same language and terms as
+    /// the pipeline's repairs and the same word-boundary check as a stage.
     static func applyLocalRepairs(
         to text: String,
-        policy: DictationQualityPolicy
+        policy: DictationQualityPolicy,
+        language: String? = nil,
+        knownTerms: [String] = []
     ) -> String {
         guard policy.allowsLocalRepairs else { return text }
 
         var repaired = text
-        repaired = CollapsedRunRepair.repair(repaired)
-        repaired = FragmentedWordRepair.repair(repaired)
+        repaired = CollapsedRunRepair.repair(repaired, language: language, knownTerms: knownTerms)
+        repaired = FragmentedWordRepair.repair(repaired, language: language)
         repaired = repairNumericIdioms(repaired)
         repaired = stripAssistantArtifactLabels(repaired)
-        return repaired
+        return WordBoundaryGuard.restore(
+            before: text,
+            after: repaired,
+            policy: .stage(language: language, knownTerms: knownTerms)
+        ).text
     }
 
     private static func qualityPolicy(
@@ -351,7 +392,7 @@ enum DictationQualityLint {
     private static func containsUnformattedEmailEnvelope(_ text: String) -> Bool {
         guard !text.contains("\n\n") else { return false }
         let hasGreeting = text.matches(
-            #"(?is)^\s*(?:hi|hello|hey|dear|good\s+morning|good\s+afternoon|good\s+evening)\b[^\n]{0,100}[,.]"#
+            #"(?is)^\s*(?:"# + EmailSignatureSupport.primaryGreetingWords + #")\b[^\n]{0,100}[,.]"#
         )
         let hasClosing = text.matches(
             #"(?is)\b(?:"# + emailClosingPhrases + #"),?\s+[\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{1,30}){0,2}[.!?]?\s*$"#

@@ -72,8 +72,9 @@ MULTI_MODEL_PLAN.md
 # Tooling
 .wrangler/
 skills-lock.json
+__pycache__/
+*.pyc
 
-# Local MCP config (contains machine-specific paths and admin-secret retrieval)
-.mcp.json
-# Agent working notes
-.context/
+# Observable testing harness runtime artifacts
+harness/data/
+

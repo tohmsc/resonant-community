@@ -1,0 +1,797 @@
+import XCTest
+@testable import Resonant
+
+@MainActor
+final class WebUIBridgeTests: XCTestCase {
+
+    private func item(
+        _ kind: FeedItemKind,
+        text: String = "hello there",
+        date: Date = Date(),
+        metadata: [String: String] = [:]
+    ) -> FeedItem {
+        FeedItem(
+            id: UUID(), kind: kind, text: text, date: date, appName: "Slack", bundleId: nil,
+            contextLabel: nil, windowTitle: nil, browserURL: nil, audioPath: nil, metadata: metadata
+        )
+    }
+
+    func testItemsDropAchievementsAndJournalAndKeepOrder() {
+        let feed = [
+            item(.dictation, metadata: ["wordCount": "2", "durationSeconds": "4"]),
+            item(.achievement),
+            item(.meeting, text: "Weekly", metadata: ["title": "Weekly", "wordCount": "900", "durationSeconds": "1800"]),
+            item(.journal),
+            item(.memo, text: "one two three", metadata: ["title": "Walk"]),
+        ]
+        let mapped = WebUIBridge.items(from: feed)
+        XCTAssertEqual(mapped.map(\.kind), ["dictation", "meeting", "memo"])
+        XCTAssertEqual(mapped[0].wordCount, 2)
+        XCTAssertEqual(mapped[0].durationSeconds, 4)
+        XCTAssertEqual(mapped[1].title, "Weekly")
+        XCTAssertEqual(mapped[2].wordCount, 3, "memos have no stored word count, so it is counted from the text")
+    }
+
+    func testItemsRespectLimit() {
+        let feed = (0..<10).map { _ in item(.dictation) }
+        XCTAssertEqual(WebUIBridge.items(from: feed, limit: 4).count, 4)
+    }
+
+    /// Imported meeting history is older than recent dictations, but folders,
+    /// people and the Meetings filter still need every meeting.
+    func testItemsKeepOlderMeetingsPastTheLimit() {
+        let feed = (0..<10).map { _ in item(.dictation) } + [item(.meeting, text: "Old Granola call")]
+        let mapped = WebUIBridge.items(from: feed, limit: 4)
+        XCTAssertEqual(mapped.map(\.kind), ["dictation", "dictation", "dictation", "dictation", "meeting"])
+    }
+
+    func testWordsTodayCountsOnlyTodaysDictations() {
+        let now = Date()
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
+        let feed = [
+            item(.dictation, date: now, metadata: ["wordCount": "10"]),
+            item(.dictation, date: now, metadata: ["wordCount": "5"]),
+            item(.dictation, date: yesterday, metadata: ["wordCount": "100"]),
+            item(.meeting, date: now, metadata: ["wordCount": "1000"]),
+        ]
+        XCTAssertEqual(WebUIBridge.wordsToday(in: feed, now: now), 15)
+    }
+
+    func testLegacyTabMapping() {
+        XCTAssertEqual(WebUIBridge.legacyTab("dictionary"), .dictionary)
+        XCTAssertEqual(WebUIBridge.legacyTab("space"), .space)
+        XCTAssertEqual(WebUIBridge.legacyTab("vault"), .space)
+        XCTAssertEqual(WebUIBridge.legacyTab("support"), .support)
+        XCTAssertEqual(WebUIBridge.legacyTab("insights"), .insights)
+        XCTAssertNil(WebUIBridge.legacyTab("nope"))
+        XCTAssertEqual(SettingsTab.space.displayName, "Vault")
+    }
+
+    func testDevServerURLOnlyAllowsLocalhost() {
+        XCTAssertEqual(
+            WebMainWindow.devServerURL(environment: ["RESONANT_WEBUI_DEV_URL": "http://localhost:5178"])?.absoluteString,
+            "http://localhost:5178"
+        )
+        XCTAssertNil(WebMainWindow.devServerURL(environment: ["RESONANT_WEBUI_DEV_URL": "https://example.com"]))
+        XCTAssertNil(WebMainWindow.devServerURL(environment: [:]))
+    }
+
+    func testItemsCarryBundleIdAndURLForLogos() {
+        let dictation = FeedItem(
+            id: UUID(), kind: .dictation, text: "hi", date: Date(), appName: "Google Chrome",
+            bundleId: "com.google.Chrome", contextLabel: nil, windowTitle: nil,
+            browserURL: "https://mail.proton.me/u/0/inbox", audioPath: nil, metadata: [:]
+        )
+        let mapped = WebUIBridge.items(from: [dictation])[0]
+        XCTAssertEqual(mapped.bundleId, "com.google.Chrome")
+        XCTAssertEqual(mapped.url, "https://mail.proton.me/u/0/inbox")
+    }
+
+    func testIconDataURLForInstalledSystemApp() throws {
+        let url = try XCTUnwrap(WebUIBridge.iconDataURL(bundleId: "com.apple.finder"))
+        XCTAssertTrue(url.hasPrefix("data:image/png;base64,"))
+        XCTAssertNil(WebUIBridge.iconDataURL(bundleId: "com.example.not-installed-\(UUID().uuidString)"))
+    }
+
+    func testMeetingEventsUseOccurrenceKeyAndTrimURL() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let event = MeetingCalendarEvent(
+            id: "evt", title: "  ", startDate: start, endDate: start.addingTimeInterval(1800),
+            organizerName: nil, attendeeNames: ["A", "B"], attendeeEmails: [],
+            conferencingURL: "  https://meet.google.com/abc  ", calendarName: nil, calendarColor: nil, isRecurring: true
+        )
+        let mapped = WebUIBridge.meetingEvents(from: [event])[0]
+        XCTAssertEqual(mapped.id, event.occurrenceKey)
+        XCTAssertEqual(mapped.title, "Untitled meeting")
+        XCTAssertEqual(mapped.url, "https://meet.google.com/abc")
+        XCTAssertEqual(mapped.attendees, 2)
+    }
+
+    func testLiveMeetingHiddenWhenIdleAndShownWhileRecording() {
+        let companion = MeetingCompanionState()
+        XCTAssertNil(WebUIBridge.liveMeeting(from: companion))
+        companion.beginStarting(origin: .app, title: "Weekly", detectedAppName: "Zoom", subtitle: nil)
+        let live = WebUIBridge.liveMeeting(from: companion)
+        XCTAssertEqual(live?.phase, "starting")
+        XCTAssertEqual(live?.title, "Weekly")
+        XCTAssertEqual(live?.appName, "Zoom")
+        XCTAssertNotNil(live?.startedAt)
+    }
+
+    func testFirstName() {
+        XCTAssertEqual(WebUIBridge.firstName(fullName: "Ada Lovelace"), "Ada")
+        XCTAssertNil(WebUIBridge.firstName(fullName: ""))
+    }
+
+    /// Push payloads match bridge.ts: `startedAt` and `total` are `null`, not
+    /// missing, when unknown; optional fields are left out.
+    func testPushPayloadsCarryExplicitNulls() throws {
+        func object(_ value: any Encodable) throws -> [String: Any] {
+            let json = try WebUIBridge.json(value)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        }
+
+        let idle = try object(WebUIBridge.RecordingState(isRecording: false, startedAt: nil))
+        XCTAssertEqual(idle["isRecording"] as? Bool, false)
+        XCTAssertTrue(idle["startedAt"] is NSNull, "startedAt: null")
+        XCTAssertNil(idle["source"])
+        XCTAssertNil(idle["micName"])
+
+        let recording = try object(WebUIBridge.RecordingState(isRecording: true, startedAt: "2026-11-28T09:00:00Z", source: "memo", micName: "Studio Mic"))
+        XCTAssertEqual(recording["startedAt"] as? String, "2026-11-28T09:00:00Z")
+        XCTAssertEqual(recording["source"] as? String, "memo")
+        XCTAssertEqual(recording["micName"] as? String, "Studio Mic")
+
+        let listing = try object(WebUIBridge.ImportProgressPayload(ExternalImportProgress(source: "granola", phase: "listing", done: 16, total: nil)))
+        XCTAssertEqual(listing["source"] as? String, "granola")
+        XCTAssertEqual(listing["phase"] as? String, "listing")
+        XCTAssertEqual(listing["done"] as? Int, 16)
+        XCTAssertTrue(listing["total"] is NSNull, "total: null")
+
+        let fetching = try object(WebUIBridge.ImportProgressPayload(ExternalImportProgress(source: "granola", phase: "fetching", done: 3, total: 48)))
+        XCTAssertEqual(fetching["total"] as? Int, 48)
+    }
+
+    func testJSStringEscapes() {
+        XCTAssertEqual(WebUIBridge.jsString("feed.changed"), "\"feed.changed\"")
+        XCTAssertEqual(WebUIBridge.jsString("a\"b"), "\"a\\\"b\"")
+    }
+
+    /// The app ships the committed build; a missing or stale-looking bundle means
+    /// someone changed WebUI/ without running `npm run build`.
+    func testCommittedWebUIBundleIsSelfContained() throws {
+        let index = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/Resonant/WebUIBundle/index.html")
+        let html = try String(contentsOf: index, encoding: .utf8)
+        XCTAssertTrue(html.contains("<script type=\"module\""), "scripts should be inlined")
+        XCTAssertFalse(html.contains("src=\"/src/"), "index.html must be the built file, not the dev entry")
+        XCTAssertFalse(html.contains("<link rel=\"stylesheet\" href="), "styles should be inlined")
+        // The dev-only mock bridge (WebUI/src/mockBridge.ts) must not ship.
+        for fixture in ["nik@speedinvest.com", "lena@oldendorff.com", "MOCK_SNAPSHOT", "thomas@supercenter.app"] {
+            XCTAssertFalse(html.contains(fixture), "index.html ships mock fixture \(fixture)")
+        }
+        XCTAssertTrue(html.contains("Resonant native bridge unavailable"), "built from the bridge without the mock fallback")
+    }
+}
+
+@MainActor
+final class WebUIAskTests: XCTestCase {
+
+    private func context() -> LocalMeetingQAEngine.Context {
+        LocalMeetingQAEngine.Context(
+            title: "Weekly with Nik", startedAt: Date(timeIntervalSince1970: 0), durationSeconds: 600,
+            attendees: ["Nik", "Sara"], humanNotes: "", enhancedNotes: nil,
+            transcriptLines: [
+                MeetingTranscriptLine(speakerLabel: "Nik", text: "We decided to ship the level meter before the first dictation.", offsetSeconds: 30),
+                MeetingTranscriptLine(speakerLabel: "You", text: "I will send the onboarding draft to Sara by Friday.", offsetSeconds: 95),
+                MeetingTranscriptLine(speakerLabel: "Sara", text: "The risk is people quitting at the microphone step.", offsetSeconds: 140),
+            ],
+            bookmarks: []
+        )
+    }
+
+    func testRecipesMatchTheSwiftUIDrawer() {
+        XCTAssertEqual(WebUIBridge.askRecipes, [.whatDidIMiss, .summarizeKeyDecisions, .extractActionItems, .objectionsAndRisks])
+    }
+
+    func testRecipeAnswersComeFromTheLocalEngine() {
+        let answer = WebUIBridge.answer(question: "", recipeID: MeetingAskRecipe.extractActionItems.rawValue, context: context())
+        let direct = LocalMeetingQAEngine.answer(question: MeetingAskRecipe.extractActionItems.prompt, recipe: .extractActionItems, context: context())
+        XCTAssertEqual(answer.question, MeetingAskRecipe.extractActionItems.title)
+        XCTAssertEqual(answer.answer, direct.answer, "same engine, same answer as the SwiftUI drawer")
+        XCTAssertEqual(answer.citations.count, direct.citations.count)
+        XCTAssertFalse(answer.answer.isEmpty)
+    }
+
+    func testFreeTextQuestion() {
+        let answer = WebUIBridge.answer(question: "What did Sara say?", recipeID: nil, context: context())
+        XCTAssertEqual(answer.question, "What did Sara say?")
+        XCTAssertFalse(answer.answer.isEmpty)
+    }
+}
+
+@MainActor
+final class WebUIBridgeTrustTests: XCTestCase {
+    private let index = URL(fileURLWithPath: "/Applications/Resonant.app/Contents/Resources/Resonant_Resonant.bundle/WebUIBundle/index.html")
+
+    func testOnlyTheBundledPageOrExactDevOriginIsTrusted() {
+        let dev = URL(string: "http://localhost:5178/")!
+        XCTAssertTrue(WebMainWindow.isTrustedPage(index, bundledIndex: index, devServer: nil))
+        XCTAssertTrue(WebMainWindow.isTrustedPage(URL(string: index.absoluteString + "?view=companion")!, bundledIndex: index, devServer: nil))
+        XCTAssertFalse(WebMainWindow.isTrustedPage(URL(fileURLWithPath: "/tmp/evil.html"), bundledIndex: index, devServer: nil))
+        XCTAssertFalse(WebMainWindow.isTrustedPage(URL(fileURLWithPath: "/Applications/Resonant.app/Contents/Resources/Resonant_Resonant.bundle/WebUIBundle/../../x.html"), bundledIndex: index, devServer: nil),
+                       "no escaping the bundle folder")
+        XCTAssertFalse(WebMainWindow.isTrustedPage(URL(fileURLWithPath: "/Applications/Resonant.app/Contents/Resources/Resonant_Resonant.bundle/WebUIBundleX/index.html"), bundledIndex: index, devServer: nil))
+        XCTAssertFalse(WebMainWindow.isTrustedPage(URL(string: "data:text/html,<script>1</script>")!, bundledIndex: index, devServer: nil))
+        XCTAssertFalse(WebMainWindow.isTrustedPage(URL(string: "about:blank")!, bundledIndex: index, devServer: nil))
+        XCTAssertFalse(WebMainWindow.isTrustedPage(URL(string: "http://localhost:5178/")!, bundledIndex: index, devServer: nil),
+                       "loopback is untrusted unless it's the configured dev server")
+        XCTAssertTrue(WebMainWindow.isTrustedPage(URL(string: "http://localhost:5178/?view=auth")!, bundledIndex: index, devServer: dev))
+        XCTAssertFalse(WebMainWindow.isTrustedPage(URL(string: "http://localhost:9999/")!, bundledIndex: index, devServer: dev))
+        XCTAssertFalse(WebMainWindow.isTrustedPage(nil, bundledIndex: index, devServer: dev))
+    }
+
+    func testEachSurfaceOnlyAnswersItsOwnMethods() {
+        typealias S = WebUIBridge.Surface
+        XCTAssertTrue(S.main.allows("home.snapshot"))
+        XCTAssertTrue(S.main.allows("org.createFolder"))
+        XCTAssertTrue(S.main.allows("org.autoTag"))
+        XCTAssertTrue(S.main.allows("item.delete"))
+        XCTAssertTrue(S.main.allows("clipboard.write"))
+        XCTAssertTrue(S.main.allows("mcp.status"))
+        XCTAssertTrue(S.main.allows("mcp.setEnabled"))
+        XCTAssertTrue(S.main.allows("settings.full"))
+        XCTAssertTrue(S.main.allows("settings.update"))
+        XCTAssertTrue(S.main.allows("dictionary.list"))
+        XCTAssertTrue(S.main.allows("dictionary.add"))
+        XCTAssertTrue(S.main.allows("dictionary.delete"))
+        XCTAssertTrue(S.main.allows("vault.info"))
+        XCTAssertTrue(S.main.allows("vault.reveal"))
+        XCTAssertTrue(S.main.allows("meetings.joinAndRecord"))
+        XCTAssertFalse(S.main.allows("auth.password"))
+        XCTAssertTrue(S.companion.allows("meetings.notes"))
+        XCTAssertTrue(S.companion.allows("meetings.joinAndRecord"))
+        XCTAssertTrue(S.companion.allows("companion.mode"))
+        XCTAssertFalse(S.companion.allows("org.deleteFolder"))
+        XCTAssertFalse(S.companion.allows("item.copy"))
+        XCTAssertFalse(S.companion.allows("item.delete"))
+        XCTAssertFalse(S.companion.allows("mcp.status"))
+        XCTAssertFalse(S.companion.allows("settings.full"))
+        XCTAssertFalse(S.companion.allows("vault.info"))
+        XCTAssertTrue(S.auth.allows("auth.verifyCode"))
+        XCTAssertFalse(S.auth.allows("meetings.stop"))
+        XCTAssertFalse(S.auth.allows("meetings.joinAndRecord"))
+        XCTAssertFalse(S.auth.allows("home.snapshot"))
+        for s in [S.main, .companion, .auth] { XCTAssertTrue(s.allows("window.drag")) }
+    }
+
+    func testLateNotesWriteFromAnEarlierRecordingIsDropped() {
+        let first = Date(timeIntervalSince1970: 1_800_000_000)
+        let second = first.addingTimeInterval(3600)
+        let firstISO = ISO8601DateFormatter().string(from: first)
+        XCTAssertTrue(WebUIBridge.notesWriteTargetsCurrentRecording(session: firstISO, startTimes: [first, nil]))
+        XCTAssertFalse(WebUIBridge.notesWriteTargetsCurrentRecording(session: firstISO, startTimes: [second, second]))
+        XCTAssertTrue(WebUIBridge.notesWriteTargetsCurrentRecording(session: nil, startTimes: [second]))
+    }
+
+    func testWindowRadiusUserScriptInjectsAtDocumentStart() {
+        let script = WebMainWindowController.windowRadiusUserScript()
+        XCTAssertEqual(script.injectionTime, .atDocumentStart)
+        XCTAssertTrue(script.isForMainFrameOnly)
+        XCTAssertTrue(script.source.contains("--win-radius"))
+        XCTAssertTrue(script.source.contains("\(WebMainWindowController.windowCornerRadiusPx)px"))
+    }
+
+    func testPerceptualMicLevelAppliesCurveAndClamps() {
+        XCTAssertEqual(WebUIBridge.perceptualMicLevel(-0.2), 0)
+        XCTAssertEqual(WebUIBridge.perceptualMicLevel(0), 0)
+        XCTAssertEqual(WebUIBridge.perceptualMicLevel(1.5), 1)
+        let mid = WebUIBridge.perceptualMicLevel(0.25)
+        XCTAssertGreaterThan(mid, 0.4)
+        XCTAssertLessThan(mid, 0.55)
+    }
+
+    func testValidatedMeetingURLAndDetectURLResolution() {
+        XCTAssertNotNil(WebUIBridge.validatedMeetingURL("https://meet.google.com/abc"))
+        XCTAssertNotNil(WebUIBridge.validatedMeetingURL("zoommtg://zoom.us/join?confno=123"))
+        XCTAssertNotNil(WebUIBridge.validatedMeetingURL("msteams://teams.microsoft.com/l/meetup-join/1"))
+        XCTAssertNil(WebUIBridge.validatedMeetingURL("javascript:alert(1)"))
+        XCTAssertNil(WebUIBridge.validatedMeetingURL("file:///etc/passwd"))
+        XCTAssertNil(WebUIBridge.validatedMeetingURL("   "))
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let activeMeet = MeetingCalendarEvent(
+            id: "e2", title: "Weekly with Nik", startDate: now.addingTimeInterval(-300), endDate: now.addingTimeInterval(1500),
+            organizerName: nil, attendeeNames: [], attendeeEmails: [],
+            conferencingURL: "https://meet.google.com/abc-def", calendarName: nil, calendarColor: nil, isRecurring: false
+        )
+
+        // Matched calendar occurrence on the detection resolves to its own URL.
+        XCTAssertEqual(
+            WebUIBridge.resolveDetectedMeetingURL(
+                detectedURL: nil,
+                detectedEventID: activeMeet.occurrenceKey,
+                events: [activeMeet]
+            ),
+            "https://meet.google.com/abc-def"
+        )
+
+        // Direct browser URL on the detection takes precedence over any calendar URL.
+        XCTAssertEqual(
+            WebUIBridge.resolveDetectedMeetingURL(
+                detectedURL: "https://meet.google.com/xyz-adhoc",
+                detectedEventID: activeMeet.occurrenceKey,
+                events: [activeMeet]
+            ),
+            "https://meet.google.com/xyz-adhoc"
+        )
+
+        // Ad-hoc call on the same provider without a matching URL or occurrence never steals another event's URL.
+        XCTAssertNil(
+            WebUIBridge.resolveDetectedMeetingURL(
+                detectedURL: nil,
+                detectedEventID: nil,
+                events: [activeMeet]
+            )
+        )
+
+        // Unsafe scheme is rejected.
+        XCTAssertNil(
+            WebUIBridge.resolveDetectedMeetingURL(
+                detectedURL: "javascript:alert(1)",
+                detectedEventID: nil,
+                events: [activeMeet]
+            )
+        )
+
+        // MeetingCompanionState captures detectedURL/detectedEventID from DetectedMeeting and clears them on transition.
+        let companion = MeetingCompanionState()
+        let hint = MeetingCalendarHint(
+            id: "e2", title: "Weekly with Nik", startDate: activeMeet.startDate, endDate: activeMeet.endDate,
+            conferencingURL: "https://meet.google.com/abc-def", searchableText: "Weekly with Nik"
+        )
+        let detected = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet", browserURL: "https://meet.google.com/direct-tab", calendarHint: hint, autoStartEligible: false
+        )
+        companion.showDetected(detected)
+        XCTAssertEqual(companion.detectedURL, "https://meet.google.com/direct-tab")
+        XCTAssertEqual(companion.detectedEventID, "e2#\(Int(activeMeet.startDate.timeIntervalSince1970))")
+        companion.hide()
+        XCTAssertNil(companion.detectedURL)
+        XCTAssertNil(companion.detectedEventID)
+    }
+
+    func testCanDeleteMeetingRejectsActiveOrFinalizingMeetings() {
+        let id = UUID()
+        let otherID = UUID()
+        XCTAssertTrue(WebUIBridge.canDeleteMeeting(id: id, activeJSONLPath: nil, activeSessionID: nil))
+        XCTAssertTrue(WebUIBridge.canDeleteMeeting(id: id, activeJSONLPath: nil, activeSessionID: otherID))
+        XCTAssertFalse(WebUIBridge.canDeleteMeeting(id: id, activeJSONLPath: "/tmp/live.jsonl", activeSessionID: nil))
+        XCTAssertFalse(WebUIBridge.canDeleteMeeting(id: id, activeJSONLPath: nil, activeSessionID: id))
+    }
+
+    func testMCPStatusPayloadAndClaudeCommand() throws {
+        let status = WebUIBridge.makeMCPStatus(
+            enabled: true,
+            active: true,
+            scriptPath: "/Users/example/.local/bin/resonant-mcp",
+            registeredClients: ["Claude Code", "Cursor"],
+            configJson: "{\"mcpServers\":{}}",
+            codexToml: "[mcp_servers.resonant]",
+            scriptURLPath: "/Users/example/.local/bin/resonant-mcp"
+        )
+        XCTAssertEqual(status.claudeCliCommand, "claude mcp add -s user resonant -- /Users/example/.local/bin/resonant-mcp")
+        let encoded = try WebUIBridge.json(status)
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any])
+        XCTAssertEqual(dict["enabled"] as? Bool, true)
+        XCTAssertEqual(dict["active"] as? Bool, true)
+        XCTAssertEqual(dict["scriptPath"] as? String, "/Users/example/.local/bin/resonant-mcp")
+        XCTAssertEqual(dict["registeredClients"] as? [String], ["Claude Code", "Cursor"])
+        XCTAssertEqual(dict["configJson"] as? String, "{\"mcpServers\":{}}")
+        XCTAssertEqual(dict["codexToml"] as? String, "[mcp_servers.resonant]")
+        XCTAssertEqual(dict["claudeCliCommand"] as? String, "claude mcp add -s user resonant -- /Users/example/.local/bin/resonant-mcp")
+    }
+
+    func testFullSettingsBuildAndPatch() throws {
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        let prevMemoPreview = settings.memoLiveTranscriptPreviewEnabled
+        let prevLang = settings.transcriptionLanguage
+        let prevMic = settings.inputDeviceUID
+        let prevFollowSystem = settings.followSystemMicrophone
+        let prevTemplate = settings.meetingDefaultTemplateID
+        let prevDoubleTapLock = settings.hotkeyDoubleTapLockEnabled
+        let prevDictationAtBottom = settings.dictationIndicatorAtBottom
+        defer {
+            settings.memoLiveTranscriptPreviewEnabled = prevMemoPreview
+            settings.transcriptionLanguage = prevLang
+            settings.inputDeviceUID = prevMic
+            settings.followSystemMicrophone = prevFollowSystem
+            settings.meetingDefaultTemplateID = prevTemplate
+            settings.hotkeyDoubleTapLockEnabled = prevDoubleTapLock
+            settings.dictationIndicatorAtBottom = prevDictationAtBottom
+        }
+
+        WebUIBridge.applySettingsPatch([
+            "hotkeyDoubleTapLockEnabled": true,
+            "dictationAtBottom": true,
+            "memoLiveTranscriptPreviewEnabled": false,
+            "transcriptionLanguage": "en",
+            "inputDeviceUID": "mic-1",
+            "meetingDefaultTemplateID": "standup",
+        ], to: settings)
+
+        let full = WebUIBridge.makeFullSettings(
+            settings: settings,
+            mics: [.init(uid: "mic-1", name: "Studio Mic")],
+            templates: [.init(id: "topics", name: "Topics"), .init(id: "standup", name: "Daily Standup")],
+            calendarAuthorized: true,
+            isLoggedIn: false,
+            hasHardwareNotch: true
+        )
+        XCTAssertTrue(settings.hotkeyDoubleTapLockEnabled)
+        XCTAssertTrue(settings.dictationIndicatorAtBottom)
+        XCTAssertEqual(full.hotkeyDoubleTapLockEnabled, true)
+        XCTAssertEqual(full.commandShortcutEnabled, false)
+        XCTAssertEqual(full.dictationAtBottom, true)
+        XCTAssertEqual(full.hasHardwareNotch, true)
+        XCTAssertEqual(full.memoLiveTranscriptPreviewEnabled, false)
+        XCTAssertEqual(full.transcriptionLanguage, "en")
+        XCTAssertEqual(full.inputDeviceUID, "mic-1")
+        XCTAssertEqual(full.meetingDefaultTemplateID, "standup")
+        XCTAssertEqual(full.availableMics, [.init(uid: "mic-1", name: "Studio Mic")])
+        XCTAssertEqual(full.templates.count, 2)
+        XCTAssertEqual(full.calendarAuthorized, true)
+
+        let encoded = try WebUIBridge.json(full)
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any])
+        XCTAssertEqual(dict["hotkeyDoubleTapLockEnabled"] as? Bool, true)
+        XCTAssertEqual(dict["commandShortcutEnabled"] as? Bool, false)
+        XCTAssertEqual(dict["dictationAtBottom"] as? Bool, true)
+        XCTAssertEqual(dict["hasHardwareNotch"] as? Bool, true)
+        XCTAssertEqual(dict["memoLiveTranscriptPreviewEnabled"] as? Bool, false)
+        XCTAssertEqual(dict["followSystemMicrophone"] as? Bool, settings.followSystemMicrophone)
+        XCTAssertEqual(dict["hotkeyTrigger"] as? String, settings.hotkeyTrigger.rawValue)
+        XCTAssertEqual(dict["hotkeyTriggerLabel"] as? String, settings.hotkeyTrigger.displayName)
+
+        let commandEnabledFull = WebUIBridge.makeFullSettings(
+            settings: settings,
+            mics: [.init(uid: "mic-1", name: "Studio Mic")],
+            templates: [.init(id: "topics", name: "Topics")],
+            calendarAuthorized: true,
+            isLoggedIn: false,
+            hasHardwareNotch: true,
+            commandShortcutEnabled: true
+        )
+        XCTAssertEqual(commandEnabledFull.commandShortcutEnabled, true)
+        let commandEncoded = try WebUIBridge.json(commandEnabledFull)
+        let commandDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(commandEncoded.utf8)) as? [String: Any])
+        XCTAssertEqual(commandDict["commandShortcutEnabled"] as? Bool, true)
+
+        WebUIBridge.applySettingsPatch(["inputDeviceUID": NSNull()], to: settings)
+        XCTAssertNil(settings.inputDeviceUID)
+        XCTAssertTrue(settings.followSystemMicrophone)
+        XCTAssertEqual(settings.microphoneSelection, .systemDefault)
+
+        WebUIBridge.applySettingsPatch(["microphoneSelection": "automatic"], to: settings)
+        XCTAssertNil(settings.inputDeviceUID)
+        XCTAssertFalse(settings.followSystemMicrophone)
+        XCTAssertEqual(settings.microphoneSelection, .automatic)
+
+        WebUIBridge.applySettingsPatch(["microphoneSelection": "systemDefault"], to: settings)
+        XCTAssertNil(settings.inputDeviceUID)
+        XCTAssertTrue(settings.followSystemMicrophone)
+        XCTAssertEqual(settings.microphoneSelection, .systemDefault)
+    }
+
+    func testDictionaryAddRejectsIdenticalLowercasePair() throws {
+        XCTAssertThrowsError(try WebUIBridge.validatedDictionaryAddPair(spoken: nil, written: "postgresql"))
+        XCTAssertThrowsError(try WebUIBridge.validatedDictionaryAddPair(spoken: "postgresql", written: "postgresql"))
+        XCTAssertThrowsError(try WebUIBridge.validatedDictionaryAddPair(spoken: nil, written: "   "))
+
+        let mixedCase = try WebUIBridge.validatedDictionaryAddPair(spoken: nil, written: "PostgreSQL")
+        XCTAssertEqual(mixedCase.spoken, "postgresql")
+        XCTAssertEqual(mixedCase.written, "PostgreSQL")
+
+        let customSpoken = try WebUIBridge.validatedDictionaryAddPair(spoken: "postgres", written: "postgresql")
+        XCTAssertEqual(customSpoken.spoken, "postgres")
+        XCTAssertEqual(customSpoken.written, "postgresql")
+    }
+
+    func testVaultInfoAndDictionaryDTOsAndDeleteTagCleanup() throws {
+        let vault = WebUIBridge.makeVaultInfo(
+            workspacePath: "/tmp/Resonant",
+            dictationCount: 42,
+            meetingCount: 7,
+            memoCount: 3,
+            historyRetentionDays: 90,
+            mcpEnabled: true,
+            mcpActive: false
+        )
+        let encoded = try WebUIBridge.json(vault)
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any])
+        XCTAssertEqual(dict["workspacePath"] as? String, "/tmp/Resonant")
+        XCTAssertEqual(dict["dictationCount"] as? Int, 42)
+        XCTAssertEqual(dict["meetingCount"] as? Int, 7)
+        XCTAssertEqual(dict["memoCount"] as? Int, 3)
+        XCTAssertEqual(dict["historyRetentionDays"] as? Int, 90)
+        XCTAssertEqual(dict["mcpEnabled"] as? Bool, true)
+        XCTAssertEqual(dict["mcpActive"] as? Bool, false)
+
+        let activeWord = DictionaryWord(spoken: "resonate", written: "Resonant", isAutoLearned: false)
+        let suppressedWord = DictionaryWord(spoken: "foo", written: "bar", isAutoLearned: true, isSuppressed: true)
+        let entries = WebUIBridge.makeDictionaryEntries(from: [activeWord, suppressedWord])
+        XCTAssertEqual(entries, [.init(id: activeWord.id.uuidString, spoken: "resonate", written: "Resonant", autoLearned: false)])
+
+        let tags = TagStore(fileURL: nil)
+        tags.setTags(["bug", "code"], for: "ABC-123")
+        WebUIBridge.clearTags(for: "ABC-123", in: tags)
+        XCTAssertTrue(tags.tags(for: "ABC-123").isEmpty)
+    }
+
+    func testCompanionDetectFrameSitsAboveDockAndClampsOnScreen() {
+        let controller = WebMeetingCompanionController()
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let dock = controller.frame(for: .dock, visibleFrame: screen, dockFraction: 0.62)
+        let detect = controller.frame(for: .detect, visibleFrame: screen, dockFraction: 0.62)
+        XCTAssertEqual(detect.maxX, screen.maxX)
+        XCTAssertEqual(detect.minY, dock.minY, "detect container anchors to the docked tab baseline")
+        XCTAssertGreaterThan(detect.maxY, dock.maxY, "detect tooltip extends above the docked tab")
+        XCTAssertGreaterThanOrEqual(detect.height, dock.height + 70)
+        XCTAssertTrue(screen.contains(detect))
+
+        // When the dock is near the top of the screen, detect clamps downward so the tooltip stays on screen.
+        let topDock = controller.frame(for: .dock, visibleFrame: screen, dockFraction: 0.98)
+        let topDetect = controller.frame(for: .detect, visibleFrame: screen, dockFraction: 0.98)
+        XCTAssertEqual(topDetect.maxX, screen.maxX)
+        XCTAssertLessThanOrEqual(topDetect.maxY, screen.maxY)
+        XCTAssertLessThan(topDetect.minY, topDock.minY, "clamps downward when near the top edge")
+        XCTAssertTrue(screen.contains(topDetect))
+    }
+
+    func testShortcutsLegendGatingMatchesSettingsAndMode() {
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        let prevDispatchEnabled = settings.dispatchEnabled
+        defer { settings.dispatchEnabled = prevDispatchEnabled }
+
+        settings.dispatchEnabled = true
+        XCTAssertFalse(AppFeatureVisibility.dispatch)
+        XCTAssertFalse(settings.isCommandShortcutAvailable)
+
+        let holdWithoutCommand = HotkeyShortcutsLegendCard.shortcutRows(
+            mode: .hold,
+            triggerKeycap: "fn",
+            holdLockEnabled: true,
+            doubleTapLockEnabled: true,
+            commandShortcutEnabled: false
+        )
+        XCTAssertEqual(
+            holdWithoutCommand.map(\.id),
+            ["dictate", "lock-space", "lock-double-tap", "memo", "memo-lock"]
+        )
+
+        let holdWithCommand = HotkeyShortcutsLegendCard.shortcutRows(
+            mode: .hold,
+            triggerKeycap: "fn",
+            holdLockEnabled: true,
+            doubleTapLockEnabled: true,
+            commandShortcutEnabled: true
+        )
+        XCTAssertEqual(
+            holdWithCommand.map(\.id),
+            ["dictate", "lock-space", "lock-double-tap", "memo", "memo-lock", "command"]
+        )
+        XCTAssertEqual(holdWithCommand.last?.keys, ["fn", "⇧ Shift"])
+
+        let toggleWithMemoLock = HotkeyShortcutsLegendCard.shortcutRows(
+            mode: .toggle,
+            triggerKeycap: "fn",
+            holdLockEnabled: true,
+            doubleTapLockEnabled: true,
+            commandShortcutEnabled: false
+        )
+        XCTAssertEqual(toggleWithMemoLock.map(\.id), ["dictate", "memo", "memo-lock"])
+        XCTAssertEqual(toggleWithMemoLock.last?.keys, ["fn", "⌃ Control", "Space"])
+
+        let toggleWithoutMemoLock = HotkeyShortcutsLegendCard.shortcutRows(
+            mode: .toggle,
+            triggerKeycap: "fn",
+            holdLockEnabled: false,
+            doubleTapLockEnabled: true,
+            commandShortcutEnabled: false
+        )
+        XCTAssertEqual(toggleWithoutMemoLock.map(\.id), ["dictate", "memo"])
+    }
+
+    func testLocalSpeechAndMeetingModelsAreFreeAndListedInModelsSnapshot() {
+        XCTAssertFalse(ProGating.isProOnlyModel(id: ProGating.cohereDictationModelID))
+        XCTAssertFalse(ProGating.isProOnlyMeetingBackend(.cohere))
+        XCTAssertFalse(ProGating.isProOnlyMeetingBackend(.parakeetUltra))
+        XCTAssertFalse(ProGating.isProOnlyMeetingBackend(.nemotron35Lite))
+
+        let registry = ModelRegistry()
+        let snap = WebUIBridge.makeModelsSnapshot(
+            registry: registry,
+            activeMeetingBackend: .parakeetUltra,
+            isMeetingRecording: false,
+            meetingDownloadingKind: nil,
+            meetingDownloadProgress: 0,
+            meetingDownloadError: nil,
+            roomSpeakerDownloaded: true,
+            roomSpeakerDownloading: false,
+            roomSpeakerProgress: 1,
+            roomSpeakerError: nil,
+            recordingSpeakerDownloaded: false,
+            recordingSpeakerDownloading: false,
+            recordingSpeakerProgress: 0,
+            recordingSpeakerError: nil,
+            meetingDownloadedLookup: { $0 == .parakeet || $0 == .parakeetUltra }
+        )
+
+        XCTAssertGreaterThanOrEqual(snap.dictation.count, 2)
+        XCTAssertEqual(snap.activeDictationModelId, registry.active?.id)
+        XCTAssertTrue(snap.dictation.contains(where: { $0.id == "parakeet-tdt-0.6b-v3" }))
+        XCTAssertEqual(snap.activeMeetingBackendId, MeetingBackendKind.parakeetUltra.rawValue)
+        XCTAssertTrue(snap.meeting.contains(where: { $0.id == "parakeetUltra" && $0.isActive && $0.isDownloaded }))
+        XCTAssertFalse(snap.meeting.contains(where: { $0.id == "deepgram" }))
+        XCTAssertEqual(snap.speakers.map(\.id), ["room", "recording"])
+        XCTAssertEqual(snap.speakers[0].isDownloaded, true)
+        XCTAssertEqual(snap.speakers[1].isDownloaded, false)
+    }
+
+    func testHotkeyTriggerOptionsAlwaysIncludePresetsAndCurrentCustomTrigger() {
+        let defaults = WebUIBridge.hotkeyTriggerOptions(current: .fn)
+        XCTAssertTrue(defaults.contains(where: { $0.id == "fn" && $0.label == "FN / Globe" }))
+        XCTAssertTrue(defaults.contains(where: { $0.id == "rightOption" && $0.label == "Right Option" }))
+
+        let withCustom = WebUIBridge.hotkeyTriggerOptions(current: .custom(keyCode: 106)) // F16
+        XCTAssertEqual(withCustom.first?.id, "custom:106")
+        XCTAssertEqual(withCustom.first?.label, "F16")
+    }
+
+    func testDeleteDownloadedModelRefusesWhilePinnedInUseAndSucceedsAfterRelease() throws {
+        let model = StubBridgeTranscriber(id: "parakeet-tdt-0.6b-v3")
+        let registry = ModelRegistry(adapters: [model])
+
+        registry.retainForUse(model)
+        XCTAssertThrowsError(try registry.deleteDownloadedModel(id: model.id)) { error in
+            XCTAssertEqual(error as? ModelRegistryDeleteError, .modelInUse)
+        }
+        XCTAssertEqual(model.purgeCalls, 0)
+        XCTAssertEqual(model.unloadCalls, 0)
+
+        registry.releaseAfterUse(model)
+        try registry.deleteDownloadedModel(id: model.id)
+        XCTAssertEqual(model.unloadCalls, 1)
+        XCTAssertEqual(model.purgeCalls, 1)
+    }
+
+    func testMakeModelsSnapshotCoordinatesSharedDownloadingAndAssignsErrorToFailedRow() throws {
+        let qwen = StubBridgeTranscriber(id: "qwen3-asr-0.6b", isDownloaded: false, isLoaded: false)
+        let parakeet = StubBridgeTranscriber(id: "parakeet-tdt-0.6b-v3", isDownloaded: true, isLoaded: true)
+
+        // 1. Meeting download of Qwen3 propagates active download progress to Dictation Qwen3 row.
+        let sharedRegistry = ModelRegistry(adapters: [parakeet, qwen])
+        let whileMeetingDownloading = WebUIBridge.makeModelsSnapshot(
+            registry: sharedRegistry,
+            activeMeetingBackend: .parakeet,
+            isMeetingRecording: false,
+            meetingDownloadingKind: .qwen3,
+            meetingDownloadProgress: 0.42,
+            meetingDownloadError: nil,
+            roomSpeakerDownloaded: false,
+            roomSpeakerDownloading: false,
+            roomSpeakerProgress: 0,
+            roomSpeakerError: nil,
+            recordingSpeakerDownloaded: false,
+            recordingSpeakerDownloading: false,
+            recordingSpeakerProgress: 0,
+            recordingSpeakerError: nil,
+            meetingDownloadedLookup: { $0 == .parakeet }
+        )
+        XCTAssertTrue(whileMeetingDownloading.isDictationBusy)
+        XCTAssertTrue(whileMeetingDownloading.isMeetingDownloading)
+        let dictationQwen = try XCTUnwrap(whileMeetingDownloading.dictation.first(where: { $0.id == "qwen3-asr-0.6b" }))
+        XCTAssertTrue(dictationQwen.isDownloading)
+        XCTAssertEqual(dictationQwen.downloadProgress, 0.42, accuracy: 0.001)
+
+        // 2. Dictation download of Qwen3 propagates active download progress to Meeting Qwen3 row.
+        sharedRegistry.select(id: "qwen3-asr-0.6b", persistSelection: false)
+        sharedRegistry.isDownloading = true
+        sharedRegistry.downloadProgress = 0.65
+        let whileDictationDownloading = WebUIBridge.makeModelsSnapshot(
+            registry: sharedRegistry,
+            activeMeetingBackend: .parakeet,
+            isMeetingRecording: false,
+            meetingDownloadingKind: nil,
+            meetingDownloadProgress: 0,
+            meetingDownloadError: nil,
+            roomSpeakerDownloaded: false,
+            roomSpeakerDownloading: false,
+            roomSpeakerProgress: 0,
+            roomSpeakerError: nil,
+            recordingSpeakerDownloaded: false,
+            recordingSpeakerDownloading: false,
+            recordingSpeakerProgress: 0,
+            recordingSpeakerError: nil,
+            meetingDownloadedLookup: { $0 == .parakeet }
+        )
+        XCTAssertTrue(whileDictationDownloading.isMeetingDownloading)
+        let meetingQwenBusy = try XCTUnwrap(whileDictationDownloading.meeting.first(where: { $0.id == "qwen3" }))
+        XCTAssertTrue(meetingQwenBusy.isDownloading)
+        XCTAssertEqual(meetingQwenBusy.downloadProgress, 0.65, accuracy: 0.001)
+
+        // 3. A failed meeting download attributes lastError to the failed backend, not active Parakeet.
+        sharedRegistry.isDownloading = false
+        let withError = WebUIBridge.makeModelsSnapshot(
+            registry: sharedRegistry,
+            activeMeetingBackend: .parakeet,
+            isMeetingRecording: false,
+            meetingDownloadingKind: nil,
+            meetingDownloadProgress: 0,
+            meetingDownloadError: "Network timed out",
+            meetingDownloadErrorKind: .qwen3,
+            roomSpeakerDownloaded: false,
+            roomSpeakerDownloading: false,
+            roomSpeakerProgress: 0,
+            roomSpeakerError: nil,
+            recordingSpeakerDownloaded: false,
+            recordingSpeakerDownloading: false,
+            recordingSpeakerProgress: 0,
+            recordingSpeakerError: nil,
+            meetingDownloadedLookup: { $0 == .parakeet }
+        )
+        let activeParakeetRow = try XCTUnwrap(withError.meeting.first(where: { $0.id == "parakeet" }))
+        let failedQwenRow = try XCTUnwrap(withError.meeting.first(where: { $0.id == "qwen3" }))
+        XCTAssertNil(activeParakeetRow.error)
+        XCTAssertEqual(failedQwenRow.error, "Network timed out")
+    }
+}
+
+private final class StubBridgeTranscriber: Transcriber, @unchecked Sendable {
+    let id: String
+    var displayName: String { id }
+    let description = "stub"
+    var isLoaded: Bool
+    var isDownloaded: Bool
+    let requiresDownload = true
+    let downloadSizeBytes: Int64 = 500_000_000
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = []
+    let supportsAutoLanguageDetection = true
+    var unloadCalls = 0
+    var purgeCalls = 0
+
+    init(id: String, isDownloaded: Bool = true, isLoaded: Bool = true) {
+        self.id = id
+        self.isDownloaded = isDownloaded
+        self.isLoaded = isLoaded
+    }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+    func load() async throws { isLoaded = true }
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "stub" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "stub" }
+    func unload() { unloadCalls += 1; isLoaded = false }
+    func purgeDownloadedModel() { purgeCalls += 1; isDownloaded = false }
+}

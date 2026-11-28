@@ -49,12 +49,12 @@ final class AudioWarmUpRecoveryCoordinatorTests: XCTestCase {
             }
         )
 
-        try? await Task.sleep(for: .milliseconds(35))
+        // Keep cancellation and rearming in one actor turn. Sleeping here
+        // lets a loaded CI runner consume the entire recovery window first.
         coordinator.cancelPendingActivation() // meeting startup suppression
-        try? await Task.sleep(for: .milliseconds(35))
+        XCTAssertNotNil(coordinator.remainingRecoveryDelay)
 
         let rearmed = expectation(description: "activation after remaining recovery")
-        let rearmStartedAt = ContinuousClock().now
         XCTAssertTrue(
             coordinator.deferActivationIfNeeded {
                 activationCount += 1
@@ -62,10 +62,8 @@ final class AudioWarmUpRecoveryCoordinatorTests: XCTestCase {
             }
         )
 
-        await fulfillment(of: [rearmed], timeout: 1)
-        let elapsed = rearmStartedAt.duration(to: ContinuousClock().now)
-        XCTAssertGreaterThan(elapsed, .milliseconds(70))
-        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(activationCount, 0)
+        await fulfillment(of: [rearmed], timeout: 5)
         XCTAssertEqual(activationCount, 1)
     }
 

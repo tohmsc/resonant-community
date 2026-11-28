@@ -13,6 +13,7 @@ enum OnboardingAnalytics {
         case practiceResolved = "onboarding_practice_resolved"
         case accessibilitySettingsOpened = "onboarding_accessibility_settings_opened"
         case completed = "onboarding_completed"
+        case modelPrefetchDeferredMetered = "onboarding_model_prefetch_deferred_metered"
         case deepLinkOpened = "onboarding_deep_link_opened"
 
         static let analyticsNames = Set(allCases.map(\.rawValue))
@@ -116,6 +117,8 @@ enum OnboardingAnalytics {
         "accessibility_granted",
         "input_monitoring_granted",
         "outcome",
+        "skip_reason",
+        "failed_attempts",
         "total_dictations",
         "has_preview",
         "landed_target_profile",
@@ -133,5 +136,24 @@ enum OnboardingAnalytics {
         additional: [String: Any] = [:]
     ) -> [String: Any] {
         context.properties.merging(additional) { _, newValue in newValue }
+    }
+}
+
+enum OnboardingModelPrefetchPolicy {
+    enum Decision: Equatable {
+        case skip
+        case deferMetered
+        case prepare
+    }
+
+    static func resolve(
+        modelIsReady: Bool,
+        modelIsPreparing: Bool,
+        networkIsExpensive: Bool
+    ) -> Decision {
+        if modelIsReady || modelIsPreparing {
+            return .skip
+        }
+        return networkIsExpensive ? .deferMetered : .prepare
     }
 }

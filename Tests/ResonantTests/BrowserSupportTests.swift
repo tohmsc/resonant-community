@@ -16,6 +16,34 @@ final class BrowserSupportTests: XCTestCase {
 
         XCTAssertTrue(BrowserCatalog.isBrowser("com.operasoftware.OperaGX"))
         XCTAssertEqual(BrowserCatalog.displayName(for: "com.operasoftware.OperaGX"), "Opera GX")
+
+        XCTAssertTrue(BrowserCatalog.isBrowser("com.aircbrowser.Airc"))
+        XCTAssertEqual(BrowserCatalog.displayName(for: "com.aircbrowser.Airc"), "Airc")
+    }
+
+    func testNewerBrowsersAndPreReleaseChannelsAreRecognized() {
+        let expected = [
+            "company.thebrowser.dia": "Dia",
+            "ai.perplexity.comet": "Comet",
+            "org.chromium.Chromium": "Chromium",
+            "com.microsoft.edgemac.Beta": "Microsoft Edge Beta",
+            "com.microsoft.edgemac.Dev": "Microsoft Edge Dev",
+            "com.microsoft.edgemac.Canary": "Microsoft Edge Canary",
+            "org.mozilla.firefoxdeveloperedition": "Firefox Developer Edition",
+            "org.mozilla.nightly": "Firefox Nightly",
+            "com.brave.Browser.nightly": "Brave Nightly",
+            "com.operasoftware.OperaNext": "Opera Beta",
+            "com.operasoftware.OperaDeveloper": "Opera Developer",
+        ]
+        for (bundleID, name) in expected {
+            XCTAssertTrue(BrowserCatalog.isBrowser(bundleID), bundleID)
+            XCTAssertEqual(BrowserCatalog.displayName(for: bundleID), name, bundleID)
+        }
+    }
+
+    @MainActor
+    func testAircCanHostABrowserMeeting() {
+        XCTAssertTrue(MeetingContextDetector.canHostMeeting(bundleID: "com.aircbrowser.Airc"))
     }
 
     func testWebsiteDisplayPrefersWebsiteTitleAndHost() {
@@ -27,7 +55,7 @@ final class BrowserSupportTests: XCTestCase {
 
         XCTAssertEqual(display?.title, "Linear")
         XCTAssertEqual(display?.subtitle, "Brave · linear.app")
-        XCTAssertNil(display?.faviconURL)
+        XCTAssertEqual(display?.faviconURL?.absoluteString, "https://www.google.com/s2/favicons?domain=linear.app&sz=64")
     }
 
     func testWebsiteDisplayFallsBackToHostWhenWindowTitleCannotBeParsed() {
@@ -92,7 +120,7 @@ final class BrowserSupportTests: XCTestCase {
 
         XCTAssertEqual(display?.title, "Threads")
         XCTAssertEqual(display?.subtitle, "Brave · threads.net")
-        XCTAssertNil(display?.faviconURL)
+        XCTAssertEqual(display?.faviconURL?.absoluteString, "https://www.google.com/s2/favicons?domain=threads.net&sz=64")
     }
 
     func testWebsiteDisplayNormalizesThreadsTabTitleFromAutomationFallback() {
@@ -104,6 +132,6 @@ final class BrowserSupportTests: XCTestCase {
 
         XCTAssertEqual(display?.title, "Threads")
         XCTAssertEqual(display?.subtitle, "Brave · threads.net")
-        XCTAssertNil(display?.faviconURL)
+        XCTAssertEqual(display?.faviconURL?.absoluteString, "https://www.google.com/s2/favicons?domain=threads.net&sz=64")
     }
 }

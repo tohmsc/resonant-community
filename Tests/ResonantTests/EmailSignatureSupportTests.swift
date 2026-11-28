@@ -98,6 +98,163 @@ final class EmailSignatureSupportTests: XCTestCase {
         XCTAssertEqual(result, "Please review the PR.")
     }
 
+    func testDoesNotApplyFooterInNonBrowserAppWithEmailKeywordsInWindowTitle() {
+        let cases: [(appName: String, bundleId: String, windowTitle: String)] = [
+            ("T3 Code (Beta)", "com.t3tools.t3code", "Export Proton Mail and Gmail"),
+            ("T3 Code (Beta)", "com.t3tools.t3code", "Apple Mail brands"),
+            ("T3 Code (Beta)", "com.t3tools.t3code", "Inbox - bob@acme.com - Acme Mail"),
+            ("Slack", "com.tinyspeck.slackmacgap", "Hey team — Slack"),
+            ("Cursor", "com.todesktop.230313mzl4w4u92", "SparkJob.swift — Cursor"),
+            ("Proton VPN", "ch.protonvpn.mac", "Connected"),
+        ]
+
+        for testCase in cases {
+            XCTAssertFalse(
+                EmailContextSupport.isEmailContext(
+                    appName: testCase.appName,
+                    bundleId: testCase.bundleId,
+                    windowTitle: testCase.windowTitle,
+                    browserURL: nil
+                ),
+                "\(testCase.appName): \(testCase.windowTitle)"
+            )
+            XCTAssertEqual(
+                CloudProcessingSupport.emailDictationMode(
+                    transcript: "Who should my end list be for this year?",
+                    focusedFieldContent: nil,
+                    appName: testCase.appName,
+                    bundleId: testCase.bundleId,
+                    windowTitle: testCase.windowTitle,
+                    browserURL: nil,
+                    fallbackSenderName: "Thomas"
+                ),
+                .nonEmail,
+                "\(testCase.appName): \(testCase.windowTitle)"
+            )
+            let result = EmailSignatureSupport.applyingIfNeeded(
+                to: "Who should my end list be for this year?",
+                enabled: true,
+                appName: testCase.appName,
+                bundleId: testCase.bundleId,
+                windowTitle: testCase.windowTitle,
+                browserURL: nil
+            )
+            XCTAssertEqual(
+                result,
+                "Who should my end list be for this year?",
+                "\(testCase.appName): \(testCase.windowTitle)"
+            )
+        }
+    }
+
+    func testDoesNotMatchNonWebmailBrowserPagesMentioningMailInTitleOrURL() {
+        let nonEmailCases: [(title: String, url: String?)] = [
+            ("Restore Gmail email formatting · Pull Request #80", "https://github.com/resonantcom/parakeet-swift/pull/80"),
+            ("New Issue · roundcube/roundcubemail", "https://github.com/roundcube/roundcubemail/issues/new"),
+            ("Restore Gmail email formatting · Pull Request #80", nil),
+            ("gmail - Google Search", nil),
+            ("Gmail - Wikipedia", nil),
+            ("Superhuman - YouTube", nil),
+            ("outlook - Google Search - Mozilla Firefox", nil),
+            ("fastmail - Google Search - Brave", nil),
+            ("Proton Mail - Wikipedia - Google Chrome", nil),
+            ("How to export Proton Mail - ChatGPT", "https://chatgpt.com/c/123"),
+            ("How to export Proton Mail - ChatGPT - Brave", nil),
+            ("Gmail vs Outlook comparison - Reddit - Brave", nil),
+            ("Proton Mail: Get a free email account with privacy and encryption | Proton", "https://proton.me/mail"),
+            ("Proton Mail: Get a free email account with privacy and encryption | Proton", nil),
+            ("HEY — Two flavors, two prices", "https://www.hey.com/pricing/"),
+            ("How do I sign up for HEY", "https://help.hey.com/article/748-how-do-i-sign-up-for-hey"),
+            ("Fastmail pricing", "https://www.fastmail.com/pricing/"),
+            ("Shortwave AI Email", "https://www.shortwave.com/"),
+            ("Hey team notes - Google Docs", "https://docs.google.com/document/d/123"),
+            ("Search mail.google.com", "https://google.com/search?q=mail.google.com"),
+            ("They.com homepage", "https://they.com/inbox"),
+            ("iCloud Notes", "https://www.icloud.com/notes"),
+            ("Proton Drive", "https://proton.me/drive"),
+            ("Phishing lookalike", "https://mail.google.com.evil.example/inbox"),
+            ("Mailto link", "mailto:bob@hey.com"),
+            ("Local file", "file:///Users/example/gmail.html"),
+            ("Hey team — Notion - Brave", nil),
+            ("Apache Spark docs - Brave", nil),
+            ("Proton VPN pricing - Brave", nil),
+            ("Webmail", nil),
+            ("Contact - bob@acme.com - Acme Mail Order", nil),
+        ]
+
+        for testCase in nonEmailCases {
+            XCTAssertFalse(
+                EmailContextSupport.isEmailContext(
+                    appName: "Brave Browser",
+                    bundleId: "com.brave.Browser",
+                    windowTitle: testCase.title,
+                    browserURL: testCase.url
+                ),
+                "\(testCase.title) | \(testCase.url ?? "nil")"
+            )
+            XCTAssertEqual(
+                CloudProcessingSupport.emailDictationMode(
+                    transcript: "Looks good to me.",
+                    focusedFieldContent: nil,
+                    appName: "Brave Browser",
+                    bundleId: "com.brave.Browser",
+                    windowTitle: testCase.title,
+                    browserURL: testCase.url,
+                    fallbackSenderName: "Thomas"
+                ),
+                .nonEmail,
+                "\(testCase.title) | \(testCase.url ?? "nil")"
+            )
+        }
+    }
+
+    func testStillDetectsBrowserWebmailAndDesktopMailClients() {
+        let emailCases: [(appName: String, bundleId: String?, title: String?, url: String?)] = [
+            ("Brave Browser", "com.brave.Browser", "(554) All mail | t@example.at | Proton Mail - Pinned - Brave", nil),
+            ("Brave Browser", "com.brave.Browser", "Inbox - bob@acme.com - Acme Mail - Brave", nil),
+            ("Brave Browser", "com.brave.Browser", "(3) Gmail - Brave", nil),
+            ("Brave Browser", "com.brave.Browser", "Imbox - HEY - Brave", nil),
+            ("Safari", "com.apple.Safari", "Mail - iCloud - Safari", nil),
+            ("Google Chrome", "com.google.Chrome", "Superhuman", "https://mail.superhuman.com/inbox"),
+            ("Google Chrome", "com.google.Chrome", "Outlook", "https://outlook.cloud.microsoft/mail/"),
+            ("Google Chrome", "com.google.Chrome", "Inbox", "https://mail.google.com/mail/u/0/#search/hello world"),
+            ("Google Chrome", "com.google.Chrome", "Imbox", "https://app.hey.com/imbox"),
+            ("Google Chrome", "com.google.Chrome", "Inbox", "https://app.fastmail.com/mail/Inbox/"),
+            ("Google Chrome", "com.google.Chrome", "Inbox", "https://app.shortwave.com/"),
+            ("Google Chrome", "com.google.Chrome", "Inbox", "https://mail.missiveapp.com/"),
+            ("Brave Browser", "com.brave.Browser", "(2) user@yahoo.com", "https://us.mail.yahoo.com/d/folders/1"),
+            ("Safari", "com.apple.Safari", "Mail - user@example.gov - Outlook", "https://outlook.office365.us/mail"),
+            ("Firefox", "org.mozilla.firefox", "GMX Posteingang", "https://bap.navigator.gmx.net/mail?sid=example"),
+            ("Firefox", "org.mozilla.firefox", "GMX Posteingang", nil),
+            ("Safari", "com.apple.Safari", "Mail", "https://www.icloud.com/mail"),
+            ("Safari", "com.apple.Safari", "Corporate Webmail - Outlook", "https://mail.corp.example/owa/"),
+            ("Safari", "com.apple.Safari", nil, "https://exchange.corp.example/owa/"),
+            ("Safari", "com.apple.Safari", "Inbox - Outlook", "https://portal.corp.example/owa/"),
+            ("Safari", "com.apple.Safari", nil, "https://webmail.corp.example/roundcube/"),
+            ("Safari", "com.apple.Safari", "Roundcube Webmail :: Inbox", "https://webmail.corp.example/roundcube/"),
+            ("Firefox", "org.mozilla.firefox", "Roundcube Webmail :: Inbox - Mozilla Firefox", nil),
+            ("SigmaOS", "com.sigmaos.sigmaos", "Inbox (3) - user@gmail.com - Gmail", nil),
+            ("Wavebox", "com.wavebox.wavebox", "Inbox (3) - user@gmail.com - Gmail", nil),
+            ("Google Chrome", "com.google.Chrome", "Inbox - user@gmail.com - Gmail", "not a valid ::: url"),
+            ("Google Chrome Beta", "com.google.Chrome.beta", "Inbox - Gmail - Google Chrome Beta", nil),
+            ("Google Chrome", nil, "Inbox - Gmail - Google Chrome", nil),
+            ("Proton Mail", "ch.protonmail.desktop", "Inbox", nil),
+            ("Spark", "com.readdle.smartemail", "Compose", nil),
+        ]
+
+        for testCase in emailCases {
+            XCTAssertTrue(
+                EmailContextSupport.isEmailContext(
+                    appName: testCase.appName,
+                    bundleId: testCase.bundleId,
+                    windowTitle: testCase.title,
+                    browserURL: testCase.url
+                ),
+                "\(testCase.appName) | \(testCase.title ?? "nil") | \(testCase.url ?? "nil")"
+            )
+        }
+    }
+
     func testDoesNotApplyFooterInEmailSubjectField() {
         let result = EmailSignatureSupport.applyingIfNeeded(
             to: "Project update",
@@ -224,7 +381,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             Thanks for the update.
 
             Kind regards,
-            Alex
+            Thomas
             """,
             enabled: true,
             appName: "Google Chrome",
@@ -242,7 +399,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             Thanks for the update.
 
             Kind regards,
-            Alex
+            Thomas
 
             \(EmailSignatureSupport.footerMarkdown)
             """
@@ -361,10 +518,10 @@ final class EmailSignatureSupportTests: XCTestCase {
             I just took another look. Unfortunately, I don't see the option in either.
 
             Kind regards,
-            Alex
+            Thomas
             """,
             mode: .fragment,
-            fallbackSenderName: "Alex",
+            fallbackSenderName: "Thomas",
             existingFieldContent: "Existing draft body"
         )
 
@@ -378,7 +535,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Hi Skye, I just took another look. Unfortunately, I don't see the option in either. Kind regards",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -389,7 +546,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             I just took another look. Unfortunately, I don't see the option in either.
 
             Kind regards,
-            Alex
+            Thomas
             """
         )
     }
@@ -398,7 +555,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Hey Alice, thank you for your message. I'm doing short form content right now.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -414,13 +571,13 @@ final class EmailSignatureSupportTests: XCTestCase {
     func testFullEmailModeRemovesRedundantInlineClosingBeforeClosingBlock() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             """
-            Hey Alice, Thank you for your message. Please find my rates available here. Kind regards, Alex.
+            Hey Alice, Thank you for your message. Please find my rates available here. Kind regards, Thomas.
 
             Kind regards,
-            Alex
+            Thomas
             """,
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -433,7 +590,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             Please find my rates available here.
 
             Kind regards,
-            Alex
+            Thomas
             """
         )
     }
@@ -442,34 +599,34 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Kind regards",
             mode: .signoffOnly,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
             result,
             """
             Kind regards,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeFormatsPeriodGreetingAndLoveClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hey Grandma. I wanted to wish you a happy birthday. Sending good health and smiles from home. Love, Alex.",
+            "Hey Oma. I wanted to wish you a happy birthday. Sending good health and smiles from Vienna. Love, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
             result,
             """
-            Hey Grandma,
+            Hey Oma,
 
-            I wanted to wish you a happy birthday. Sending good health and smiles from home.
+            I wanted to wish you a happy birthday. Sending good health and smiles from Vienna.
 
             Love,
-            Alex
+            Thomas
             """
         )
     }
@@ -478,7 +635,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Hi Mom. You should know how much I love Sarah.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -493,9 +650,9 @@ final class EmailSignatureSupportTests: XCTestCase {
 
     func testFullEmailModeRecognizesLoveClosingWithoutGreeting() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Just thinking of you today. Love, Alex",
+            "Just thinking of you today. Love, Thomas",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -504,16 +661,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             Just thinking of you today.
 
             Love,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeRecognizesAllTheBestClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Sarah, I've sent the contract over for review. All the best, Alex.",
+            "Hi Sarah, I've sent the contract over for review. All the best, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -524,16 +681,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             I've sent the contract over for review.
 
             All the best,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeRecognizesTakeCareClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hey Mom. Hope school is going well. Take care, Alex.",
+            "Hey Mom. Hope school is going well. Take care, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -544,16 +701,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             Hope school is going well.
 
             Take care,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeRecognizesWarmlyWithComma() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi friends. Thanks for the lovely evening. Warmly, Alex.",
+            "Hi friends. Thanks for the lovely evening. Warmly, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -564,7 +721,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             Thanks for the lovely evening.
 
             Warmly,
-            Alex
+            Thomas
             """
         )
     }
@@ -573,7 +730,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Hi Sarah. I think this option is best. Hope it works for you.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -588,9 +745,9 @@ final class EmailSignatureSupportTests: XCTestCase {
 
     func testFullEmailModeRecognizesBestWithCommaAsClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Sarah. The proposal is attached. Best, Alex.",
+            "Hi Sarah. The proposal is attached. Best, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -601,7 +758,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             The proposal is attached.
 
             Best,
-            Alex
+            Thomas
             """
         )
     }
@@ -610,7 +767,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "John, please review the attached contract by Friday.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -627,7 +784,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Mary Jane, thank you for your message.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -644,7 +801,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Sorry, I was late getting back to you. Will follow up tomorrow.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -657,7 +814,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Yes, that timeline works for me.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -670,7 +827,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Honestly, I think we should reconsider.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -681,9 +838,9 @@ final class EmailSignatureSupportTests: XCTestCase {
 
     func testFullEmailModeRecipientGreetingWithLoveClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Mom, hope school is going well. Love, Alex.",
+            "Mom, hope school is going well. Love, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -694,16 +851,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             Hope school is going well.
 
             Love,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeRecognizesGoodMorningGreeting() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Good morning Sarah, attaching the latest deck for review. Best regards, Alex.",
+            "Good morning Sarah, attaching the latest deck for review. Best regards, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -714,16 +871,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             Attaching the latest deck for review.
 
             Best regards,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeRecognizesGreetingWithCommaAfterSalutation() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Good morning, Sarah, attaching the latest deck for review. Best regards, Alex.",
+            "Good morning, Sarah, attaching the latest deck for review. Best regards, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -734,7 +891,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             Attaching the latest deck for review.
 
             Best regards,
-            Alex
+            Thomas
             """
         )
     }
@@ -743,7 +900,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Howdy John. Hope all is well with the team.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -758,9 +915,9 @@ final class EmailSignatureSupportTests: XCTestCase {
 
     func testFullEmailModeRecognizesGreetingWithMissingComma() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Sarah I wanted to follow up on our call yesterday. Best, Alex.",
+            "Hi Sarah I wanted to follow up on our call yesterday. Best, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -771,16 +928,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             I wanted to follow up on our call yesterday.
 
             Best,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeRecognizesHugsClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Mom, hope you're doing well. Hugs, Alex.",
+            "Mom, hope you're doing well. Hugs, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -791,16 +948,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             Hope you're doing well.
 
             Hugs,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeRecognizesWithLoveClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hey Mom, just thinking of you today. With love, Alex.",
+            "Hey Mom, just thinking of you today. With love, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -811,7 +968,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             Just thinking of you today.
 
             With love,
-            Alex
+            Thomas
             """
         )
     }
@@ -820,7 +977,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Hi Mom. The kids send hugs and kisses to grandma.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -837,7 +994,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "John, please review the attached contract.",
             mode: .fragment,
-            fallbackSenderName: "Alex",
+            fallbackSenderName: "Thomas",
             existingFieldContent: "Existing draft body"
         )
 
@@ -849,9 +1006,9 @@ final class EmailSignatureSupportTests: XCTestCase {
 
     func testFullEmailModeMovesTrailingThoughtAheadOfInlineClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hey Ted, Let's go for 230 ET. Best regards, Alex. That way I can start filming tomorrow if we can solve it.",
+            "Hey Ted, Let's go for 230 ET. Best regards, Thomas. That way I can start filming tomorrow if we can solve it.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -862,16 +1019,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             Let's go for 230 ET. That way I can start filming tomorrow if we can solve it.
 
             Best regards,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeMovesTrailingThoughtAheadOfStrictInlineClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Sarah. The proposal is attached for review. Best, Alex. Let me know if you want changes.",
+            "Hi Sarah. The proposal is attached for review. Best, Thomas. Let me know if you want changes.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -884,7 +1041,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             Let me know if you want changes.
 
             Best,
-            Alex
+            Thomas
             """
         )
     }
@@ -893,7 +1050,7 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Hi Mike. Send my best regards, Sarah. We can close tomorrow.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertTrue(
@@ -908,17 +1065,17 @@ final class EmailSignatureSupportTests: XCTestCase {
 
     func testFullEmailModeRecognizesClosingMisheardAsToSenderName() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Jamie, Thank you. I'm glad we were able to make it work. I'm looking forward to collaborating with you and the Nimbus team on this campaign. Allow me to review the brief 1 last time, sign up for partner.example.com and move this forward. I will follow up if I have any questions. Best regards to Alex.",
+            "Hi Alexa, Thank you. I'm glad we were able to make it work. I'm looking forward to collaborating with you and the Stripe team on this campaign. Allow me to review the brief 1 last time, sign up for creator.co and move this forward. I will follow up if I have any questions. Best regards to Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertTrue(
-            result.contains("Best regards,\nAlex"),
-            "expected misheard 'Best regards to Alex' normalized as closing, got: \(result)"
+            result.contains("Best regards,\nThomas"),
+            "expected misheard 'Best regards to Thomas' normalized as closing, got: \(result)"
         )
         XCTAssertFalse(
-            result.contains("Best regards to Alex"),
+            result.contains("Best regards to Thomas"),
             "expected malformed closing removed from body, got: \(result)"
         )
     }
@@ -930,10 +1087,10 @@ final class EmailSignatureSupportTests: XCTestCase {
             - alpha is ready
             - QA starts tomorrow
             - launch is Friday
-            Best regards, Alex.
+            Best regards, Thomas.
             """,
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -948,7 +1105,7 @@ final class EmailSignatureSupportTests: XCTestCase {
             - Launch is Friday
 
             Best regards,
-            Alex
+            Thomas
             """
         )
     }
@@ -956,12 +1113,12 @@ final class EmailSignatureSupportTests: XCTestCase {
     func testFullEmailModeMovesTrailingBulletAdditionsAheadOfInlineClosing() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             """
-            Hi Ted. Let's go for 230 ET. Best regards, Alex.
+            Hi Ted. Let's go for 230 ET. Best regards, Thomas.
             - send the links
             - confirm timing
             """,
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -975,16 +1132,16 @@ final class EmailSignatureSupportTests: XCTestCase {
             - Confirm timing
 
             Best regards,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeDoesNotBulletizeOrdinaryCommaProse() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Sarah. We need alpha, beta, gamma, and launch by Friday. Best regards, Alex.",
+            "Hi Sarah. We need alpha, beta, gamma, and launch by Friday. Best regards, Thomas.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -995,20 +1152,20 @@ final class EmailSignatureSupportTests: XCTestCase {
             We need alpha, beta, gamma, and launch by Friday.
 
             Best regards,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModePicksLastClosingNotFirstInlineClosingLikePhrase() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Mike. Thanks again, Bob, for the intro. Best regards, Alex. Let me know if you need anything.",
+            "Hi Mike. Thanks again, Bob, for the intro. Best regards, Thomas. Let me know if you need anything.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertTrue(
-            result.contains("Best regards,\nAlex"),
+            result.contains("Best regards,\nThomas"),
             "expected sender's actual closing detected, got: \(result)"
         )
         XCTAssertFalse(
@@ -1019,9 +1176,9 @@ final class EmailSignatureSupportTests: XCTestCase {
 
     func testFullEmailModePrefersLastSenderMatchingClosingWhenLaterBodyMentionsAnotherSignoff() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Sarah. Best regards, Alex. In the old template it says this. Best regards, Bob. That line is outdated.",
+            "Hi Sarah. Best regards, Thomas. In the old template it says this. Best regards, Bob. That line is outdated.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertEqual(
@@ -1032,42 +1189,42 @@ final class EmailSignatureSupportTests: XCTestCase {
             In the old template it says this. Best regards, Bob. That line is outdated.
 
             Best regards,
-            Alex
+            Thomas
             """
         )
     }
 
     func testFullEmailModeKeepsThankYouOpenerInBody() {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Thank you, Alex. I can take it from here.",
+            "Thank you, Thomas. I can take it from here.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertTrue(
-            result.contains("Thank you, Alex."),
+            result.contains("Thank you, Thomas."),
             "expected 'Thank you' opener preserved in body, got: \(result)"
         )
         XCTAssertFalse(
-            result.contains("Thank you,\nAlex"),
+            result.contains("Thank you,\nThomas"),
             "expected 'Thank you' not reformatted as closing block, got: \(result)"
         )
     }
 
     func testFullEmailModeIgnoresPSAfterClosingButPreservesBody() {
-        // Tightened name capture stops at "Alex" instead of swallowing
-        // "Alex. P.S. Don't forget dinner." as a single 33-char name.
+        // Tightened name capture stops at "Thomas" instead of swallowing
+        // "Thomas. P.S. Don't forget dinner." as a single 33-char name.
         // The trailing P.S. lives in the body since end-anchor blocks the match.
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
-            "Hi Sarah. The proposal is attached. Best, Alex. P.S. Don't forget dinner.",
+            "Hi Sarah. The proposal is attached. Best, Thomas. P.S. Don't forget dinner.",
             mode: .fullEmail,
-            fallbackSenderName: "Alex"
+            fallbackSenderName: "Thomas"
         )
 
         XCTAssertTrue(result.contains("P.S. Don't forget dinner."), "expected P.S. preserved in body, got: \(result)")
         XCTAssertTrue(result.contains("The proposal is attached."), "expected body preserved, got: \(result)")
         XCTAssertFalse(
-            result.contains("Best,\nAlex"),
+            result.contains("Best,\nThomas"),
             "expected inline closing to stay untouched when followed by P.S., got: \(result)"
         )
     }
@@ -1076,12 +1233,12 @@ final class EmailSignatureSupportTests: XCTestCase {
         let result = EmailSignatureSupport.normalizeDictatedEmailText(
             "Kind regards",
             mode: .signoffOnly,
-            fallbackSenderName: "Alex",
+            fallbackSenderName: "Thomas",
             existingFieldContent: """
             Existing draft body.
 
             Kind regards,
-            Alex
+            Thomas
             """
         )
 

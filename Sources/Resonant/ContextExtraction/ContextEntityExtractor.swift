@@ -497,6 +497,9 @@ enum ContextEntityExtractor {
     /// promotion. NSSpellChecker-backed — call from the main thread.
     static func isCommonDictionaryWord(_ value: String) -> Bool {
         let lower = value.lowercased()
+        // The spell server calls any string of 73+ letters a word; see
+        // `SpellCheckSerialization.maximumCheckableWordLength`.
+        guard !SpellCheckSerialization.exceedsCheckableLength(lower) else { return false }
         let misspelled = NSSpellChecker.shared.checkSpelling(
             of: lower,
             startingAt: 0,
