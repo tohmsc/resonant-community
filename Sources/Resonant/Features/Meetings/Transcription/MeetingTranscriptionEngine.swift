@@ -39,6 +39,7 @@ final class MeetingTranscriptionEngine {
         let diarizer: MeetingNemotronDiarizer
         /// Room Mode: live Voice ID decides which slot is "You".
         let keepsYou: Bool
+        let leadingSilenceSeconds: TimeInterval
     }
 
     /// Channel and timeline span of every utterance this engine emitted, in
@@ -56,6 +57,7 @@ final class MeetingTranscriptionEngine {
     /// Resolved audio transport of the current system-audio output device.
     /// Populated in `start()` after `SystemAudioCapture.bufferStream()` succeeds.
     private(set) var systemTransport: MeetingAudioTransport?
+    private var systemOutputIsHeadphones = false
 
     private var micCaptureSource: (any MeetingMicrophoneCaptureSource)?
     /// Stored as Any to avoid @available propagation — always SystemAudioCapture at runtime.
@@ -82,6 +84,9 @@ final class MeetingTranscriptionEngine {
     /// capture restarts, so speaker slots stay stable for the whole meeting.
     private var nemotronDiarizer: MeetingNemotronDiarizer?
     private var nemotronChannel: MeetingAudioRecorder.Channel = .system
+    private var currentCaptureMode: MeetingCaptureMode = .onlineCall
+    private var sessionStartedUptime: TimeInterval = 0
+    private let acousticEchoGate = MeetingAcousticEchoGate()
 
     /// Cached state used to rebuild the system-audio pipeline on device-switch restart
     /// without reloading backends or VAD models. Set in `start()`, cleared in `teardown()`.
@@ -172,11 +177,14 @@ final class MeetingTranscriptionEngine {
     ) async throws {
         guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
         log.info("Starting meeting transcription engine capture_mode=\(captureMode.rawValue, privacy: .public)")
-        storedInputDeviceUID = inputDeviceUID
-        storedAudioRecorder = audioRecorder
-        retriedMicWithSystemDefault = false
-        transcriptionReferenceDate = sessionStartedAt
-        attachedLiveAudioMeter = liveAudioMeter
+        self.storedInputDeviceUID = inputDeviceUID
+        self.storedAudioRecorder = audioRecorder
+        self.retriedMicWithSystemDefault = false
+        self.transcriptionReferenceDate = sessionStartedAt
+        self.sessionStartedUptime = sessionStartedUptime
+        self.currentCaptureMode = captureMode
+        self.acousticEchoGate.reset()
+        self.attachedLiveAudioMeter = liveAudioMeter
         liveAudioMeter?.reset()
         let effectivePaused = initiallyPaused || isPaused
         isPaused = effectivePaused
@@ -285,9 +293,12 @@ final class MeetingTranscriptionEngine {
             channelLabel: micChannelLabel,
             diarizer: micDiarizer,
             initialPauseGeneration: initialMicGeneration,
-            onAudioSamples: { samples, uptime in
+            onAudioSamples: { [acousticEchoGate] samples, uptime in
                 timelineTracker.recordFirstAudioIfNeeded(channel: .mic, captureUptime: uptime)
                 audioRecorder?.append(samples, channel: .mic, uptime: uptime)
+                if captureMode == .onlineCall {
+                    acousticEchoGate.recordMicEnergy(samples: samples, uptime: uptime)
+                }
                 roomNemotron?.feedAudio(samples)
             },
             onFinal: makeUtteranceHandler(channel: .mic)
@@ -367,6 +378,7 @@ final class MeetingTranscriptionEngine {
             }
             systemCapture = nil
             systemTransport = nil
+            systemOutputIsHeadphones = false
             usingProcessScope = false
             processScopeBringUpTask?.cancel()
             processResolver?.stop()
@@ -390,6 +402,7 @@ final class MeetingTranscriptionEngine {
         let syncedStartGeneration = timelineTracker.currentPauseGeneration
         systemPauseGate.setPaused(isPaused, generation: syncedStartGeneration)
         systemTransport = captureStreams.resolvedDeviceTransport
+        systemOutputIsHeadphones = MeetingAudioTransportInfo.defaultOutputIsHeadphones()
         usingProcessScope = !captureStreams.isDeviceScoped
 
         let systemDiarizer = await adoptNemotronDiarizer(from: nemotronLoad)
@@ -421,9 +434,10 @@ final class MeetingTranscriptionEngine {
             channelLabel: "system",
             diarizer: systemDiarizer,
             initialPauseGeneration: initialGeneration,
-            onAudioSamples: { samples, uptime in
+            onAudioSamples: { [acousticEchoGate] samples, uptime in
                 timelineTracker.recordFirstAudioIfNeeded(channel: .system, captureUptime: uptime)
                 audioRecorder?.append(samples, channel: .system, uptime: uptime)
+                acousticEchoGate.recordSystemEnergy(samples: samples, uptime: uptime)
             },
             onFinal: makeUtteranceHandler(channel: .system)
         )
@@ -536,25 +550,51 @@ final class MeetingTranscriptionEngine {
 
     private func emitUtterance(_ segment: MeetingTranscribedSegment, channel: MeetingAudioRecorder.Channel) {
         let referenceDate = transcriptionReferenceDate ?? Date()
-        let leadingSilence = storedAudioRecorder?.leadingSilenceSeconds(for: channel)
+        let leadingSilence = storedAudioRecorder?.recordedLeadingSilenceSeconds(for: channel)
             ?? channelTimelineTracker?.leadingSilenceSeconds(for: channel)
             ?? 0
         let mediaOffset = max(0, leadingSilence + segment.start)
         let pauseOffsetAdjustment = channelTimelineTracker?.wallClockPauseOffset(
             forPauseGeneration: segment.pauseGeneration
         ) ?? 0
+        let timestamp = referenceDate.addingTimeInterval(mediaOffset + pauseOffsetAdjustment)
         let utterance = MeetingUtterance(
+            id: UUID(),
             text: segment.text,
             speaker: segment.speaker,
-            timestamp: referenceDate.addingTimeInterval(mediaOffset + pauseOffsetAdjustment),
+            timestamp: timestamp,
             mediaOffsetSeconds: mediaOffset
         )
+
+        if currentCaptureMode == .onlineCall {
+            if channel == .system {
+                acousticEchoGate.recordSystemUtterance(utterance)
+            } else if channel == .mic && utterance.speaker == .you,
+                      (systemTransport?.allowsAcousticEchoGate ?? false),
+                      !systemOutputIsHeadphones {
+                let micStartUptime = sessionStartedUptime + mediaOffset + pauseOffsetAdjustment
+                let endOffset = max(mediaOffset, leadingSilence + segment.end)
+                let micEndUptime = sessionStartedUptime + endOffset + pauseOffsetAdjustment
+                if acousticEchoGate.shouldSuppressShortMicEcho(
+                    micText: utterance.text,
+                    micTimestamp: utterance.timestamp,
+                    micStartUptime: micStartUptime,
+                    micEndUptime: micEndUptime
+                ) {
+                    log.debug("Suppressed short acoustic echo on mic channel")
+                    return
+                }
+            }
+        }
+
         utteranceSpans.append(MeetingUtteranceSpan(
+            utteranceID: utterance.id,
             channel: channel,
             text: segment.text,
             timestamp: utterance.timestamp,
             start: segment.start,
-            end: segment.end
+            end: segment.end,
+            words: segment.words
         ))
         onUtterance?(utterance)
     }
@@ -851,6 +891,7 @@ final class MeetingTranscriptionEngine {
         systemPauseGate.setPaused(isPaused, generation: syncedGeneration)
 
         systemTransport = newStreams.resolvedDeviceTransport
+        systemOutputIsHeadphones = MeetingAudioTransportInfo.defaultOutputIsHeadphones()
         usingProcessScope = !newStreams.isDeviceScoped
 
         if newStreams.isDeviceScoped {
@@ -876,9 +917,10 @@ final class MeetingTranscriptionEngine {
             diarizer: nemotronDiarizer,
             initialSampleOffset: self.systemTranscriber?.ingestedSampleCount ?? 0,
             initialPauseGeneration: startGeneration,
-            onAudioSamples: { samples, uptime in
+            onAudioSamples: { [acousticEchoGate] samples, uptime in
                 timelineTracker?.recordFirstAudioIfNeeded(channel: .system, captureUptime: uptime)
                 audioRecorder?.append(samples, channel: .system, uptime: uptime)
+                acousticEchoGate.recordSystemEnergy(samples: samples, uptime: uptime)
             },
             onFinal: makeUtteranceHandler(channel: .system)
         )
@@ -1108,6 +1150,9 @@ final class MeetingTranscriptionEngine {
         await drainingSysTask?.value
         await sysTask?.value
 
+        let finalLeadingSilence = storedAudioRecorder?.recordedLeadingSilenceSeconds(for: nemotronChannel)
+            ?? channelTimelineTracker?.leadingSilenceSeconds(for: nemotronChannel)
+            ?? 0
         isPaused = false
         channelTimelineTracker = nil
 
@@ -1122,7 +1167,8 @@ final class MeetingTranscriptionEngine {
                 finishedSpeakerTimeline = FinishedSpeakerTimeline(
                     channel: nemotronChannel,
                     diarizer: nemotronDiarizer,
-                    keepsYou: nemotronChannel == .mic
+                    keepsYou: nemotronChannel == .mic,
+                    leadingSilenceSeconds: finalLeadingSilence
                 )
             } catch {
                 nemotronDiarizer.cleanup()
@@ -1156,8 +1202,11 @@ final class MeetingTranscriptionEngine {
         micLevel = 0
         systemLevel = 0
         systemTransport = nil
+        systemOutputIsHeadphones = false
         systemSilenceStart = nil
         systemSilenceWatchdogTripped = false
+        acousticEchoGate.reset()
+        sessionStartedUptime = 0
     }
 
     // MARK: - Mic Engine Setup

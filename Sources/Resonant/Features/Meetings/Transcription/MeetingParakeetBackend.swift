@@ -51,16 +51,52 @@ final class MeetingParakeetBackend: MeetingTranscriptionBackend, @unchecked Send
     }
 
     func transcribe(_ samples: [Float], locale: Locale) async throws -> String {
+        let segments = try await transcribeSegments(samples, locale: locale)
+        return segments.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func transcribeSegments(_ samples: [Float], locale: Locale) async throws -> [MeetingTranscriptionSegment] {
         guard let asrManager else {
             throw MeetingTranscriptionBackendError.notPrepared
         }
-        let preparedSamples = try TranscriberAudioSupport.preparedSamples(samples)
+        let prepared = try TranscriberAudioSupport.preparedInput(samples)
         var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
         let language = FluidAudioLanguageHint.map(locale.language.languageCode?.identifier)
-        let result = try await asrManager.transcribe(preparedSamples, decoderState: &decoderState, language: language)
+        let result = try await asrManager.transcribe(
+            prepared.preparedSamples,
+            decoderState: &decoderState,
+            language: language
+        )
         TranscriptionSpacingDebug.logSuspiciousSampleIfNeeded(result, source: "meeting")
 
-        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return [] }
+
+        let sampleRate = Double(DictationAudioAnalyzer.sampleRate)
+        let leadingOffset = Double(prepared.leadingPaddingSampleCount) / sampleRate
+        let rawDuration = Double(prepared.originalSampleCount) / sampleRate
+
+        var words: [MeetingTranscribedWord] = []
+        if let tokenTimings = result.tokenTimings, !tokenTimings.isEmpty {
+            let builtWords = buildWordTimings(from: tokenTimings)
+            let shiftedWords: [MeetingTranscribedWord] = builtWords.compactMap { timing in
+                let start = max(0, timing.startTime - leadingOffset)
+                let end = min(rawDuration, timing.endTime - leadingOffset)
+                guard end > 0, start <= rawDuration else { return nil }
+                return MeetingTranscribedWord(
+                    text: timing.word,
+                    startOffset: min(rawDuration, start),
+                    endOffset: max(min(rawDuration, start), end)
+                )
+            }
+            words = MeetingWordSpeakerAligner.alignWords(
+                text: trimmedText,
+                rawWords: shiftedWords,
+                duration: rawDuration
+            )
+        }
+
+        return [MeetingTranscriptionSegment(text: trimmedText, words: words)]
     }
 
     func tearDown() async {

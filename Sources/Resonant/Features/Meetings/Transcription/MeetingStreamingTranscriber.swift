@@ -10,19 +10,22 @@ struct MeetingTranscribedSegment: Sendable {
     let start: TimeInterval
     let end: TimeInterval
     let pauseGeneration: UInt64
+    let words: [MeetingTranscribedWord]
 
     init(
         text: String,
         speaker: MeetingSpeaker,
         start: TimeInterval,
         end: TimeInterval,
-        pauseGeneration: UInt64 = 0
+        pauseGeneration: UInt64 = 0,
+        words: [MeetingTranscribedWord] = []
     ) {
         self.text = text
         self.speaker = speaker
         self.start = start
         self.end = end
         self.pauseGeneration = pauseGeneration
+        self.words = words
     }
 }
 
@@ -584,17 +587,71 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
             guard !Task.isCancelled else { return }
             var emittedAnySegment = false
             for segment in segments {
-                let text = Self.normalizeTranscribedText(segment.text, language: language)
-                guard !text.isEmpty else { continue }
+                let rawText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawText.isEmpty else { continue }
 
+                let chunkBase = TimeInterval(startSample) / 16000.0
                 let relativeStart = boundedOffset(segment.startOffset, duration: duration, fallback: 0)
                 let relativeEnd = boundedOffset(segment.endOffset, duration: duration, fallback: duration)
-                let absoluteStart = TimeInterval(startSample) / 16000.0 + relativeStart
-                let absoluteEnd = max(absoluteStart, TimeInterval(startSample) / 16000.0 + relativeEnd)
+                let absoluteStart = chunkBase + relativeStart
+                let absoluteEnd = max(absoluteStart, chunkBase + relativeEnd)
+
+                let absoluteWords: [MeetingTranscribedWord] = segment.words.map { word in
+                    let wordStart = min(absoluteEnd, max(absoluteStart, chunkBase + word.startOffset))
+                    let wordEnd = min(absoluteEnd, max(wordStart, chunkBase + word.endOffset))
+                    return MeetingTranscribedWord(text: word.text, startOffset: wordStart, endOffset: wordEnd)
+                }
+
+                if let diarizer,
+                   segment.speaker == nil,
+                   !absoluteWords.isEmpty,
+                   (speaker == .them || !speaker.isFixedChannelSpeaker) {
+                    let turns = MeetingWordSpeakerAligner.splitIntoTurns(
+                        text: rawText,
+                        words: absoluteWords,
+                        segmentStart: absoluteStart,
+                        segmentEnd: absoluteEnd,
+                        fallback: speaker,
+                        speakerScores: { [speaker] start, end in
+                            let probs = diarizer.speakerProbabilities(from: start, to: end)
+                            if !probs.isEmpty {
+                                return probs
+                            }
+                            let dominant = diarizer.dominantMeetingSpeaker(from: start, to: end, fallback: speaker)
+                            return [dominant: 1.0]
+                        }
+                    )
+                    for turn in turns {
+                        let cleanTurnText = Self.normalizeTranscribedText(turn.text, language: language)
+                        guard !cleanTurnText.isEmpty else { continue }
+                        let turnWords = Self.normalizeTurnWords(turn.words, cleanText: cleanTurnText, start: turn.start, end: turn.end)
+                        let wordsCount = cleanTurnText.split(separator: " ").count
+                        log.info("ASR turn final channel=\(self.channelLabel, privacy: .public) words=\(wordsCount, privacy: .public) speaker=\(turn.speaker.storageKey, privacy: .public)")
+                        await onFinal(MeetingTranscribedSegment(
+                            text: cleanTurnText,
+                            speaker: turn.speaker,
+                            start: turn.start,
+                            end: turn.end,
+                            pauseGeneration: pauseGeneration,
+                            words: turnWords
+                        ))
+                        emittedAnySegment = true
+                    }
+                    continue
+                }
+
+                let text = Self.normalizeTranscribedText(segment.text, language: language)
+                guard !text.isEmpty else { continue }
                 let resolvedSpeaker = resolvedSpeaker(
                     for: segment,
                     absoluteStart: absoluteStart,
                     absoluteEnd: absoluteEnd
+                )
+                let normalizedWords = Self.normalizeTurnWords(
+                    absoluteWords,
+                    cleanText: text,
+                    start: absoluteStart,
+                    end: absoluteEnd
                 )
                 let words = text.split(separator: " ")
 
@@ -604,7 +661,8 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
                     speaker: resolvedSpeaker,
                     start: absoluteStart,
                     end: absoluteEnd,
-                    pauseGeneration: pauseGeneration
+                    pauseGeneration: pauseGeneration,
+                    words: normalizedWords
                 ))
                 emittedAnySegment = true
             }
@@ -661,6 +719,26 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
         let raw = value ?? fallback
         guard raw.isFinite else { return fallback }
         return min(max(0, raw), duration)
+    }
+
+    private nonisolated static func normalizeTurnWords(
+        _ words: [MeetingTranscribedWord],
+        cleanText: String,
+        start: TimeInterval,
+        end: TimeInterval
+    ) -> [MeetingTranscribedWord] {
+        guard !words.isEmpty else { return [] }
+        let cleanTokens = cleanText.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard cleanTokens.count == words.count else {
+            return words
+        }
+        return zip(cleanTokens, words).map { token, word in
+            MeetingTranscribedWord(
+                text: token,
+                startOffset: max(start, word.startOffset),
+                endOffset: min(max(start, end), max(word.startOffset, word.endOffset))
+            )
+        }
     }
 
     // MARK: - Audio Format Conversion

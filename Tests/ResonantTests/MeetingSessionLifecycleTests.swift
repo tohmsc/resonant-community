@@ -57,9 +57,18 @@ final class MeetingSessionLifecycleTests: XCTestCase {
         lifecycle.markRecordingStarted(session)
 
         let discardedSession = lifecycle.beginDiscardingSession()
+        XCTAssertEqual(discardedSession?.id, session.id)
+        XCTAssertTrue(lifecycle.isDiscarding)
+        XCTAssertFalse(lifecycle.isRecording)
+        XCTAssertFalse(lifecycle.isFinalizing)
+        XCTAssertFalse(lifecycle.canStartSession)
+        XCTAssertFalse(lifecycle.canImportAudio)
+        XCTAssertFalse(lifecycle.beginStartingSession())
+        XCTAssertFalse(lifecycle.beginImport())
+
         lifecycle.finishDiscardingSession()
 
-        XCTAssertEqual(discardedSession?.id, session.id)
+        XCTAssertFalse(lifecycle.isDiscarding)
         XCTAssertFalse(lifecycle.isRecording)
         XCTAssertFalse(lifecycle.isFinalizing)
         XCTAssertFalse(lifecycle.isStartingSession)

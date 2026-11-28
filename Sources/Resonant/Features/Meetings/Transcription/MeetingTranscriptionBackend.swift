@@ -1,23 +1,34 @@
 import Foundation
 
+/// Word-level timing within a `MeetingTranscriptionSegment` or `MeetingTranscribedSegment`.
+struct MeetingTranscribedWord: Sendable, Equatable, Codable {
+    let text: String
+    let startOffset: TimeInterval
+    let endOffset: TimeInterval
+}
+
 /// A transcribed speech sub-segment, optionally carrying backend-provided
-/// speaker attribution and offsets relative to the submitted audio segment.
+/// speaker attribution, offsets relative to the submitted audio segment, and
+/// word-level timings.
 struct MeetingTranscriptionSegment: Sendable, Equatable {
     let text: String
     let speaker: MeetingSpeaker?
     let startOffset: TimeInterval?
     let endOffset: TimeInterval?
+    let words: [MeetingTranscribedWord]
 
     init(
         text: String,
         speaker: MeetingSpeaker? = nil,
         startOffset: TimeInterval? = nil,
-        endOffset: TimeInterval? = nil
+        endOffset: TimeInterval? = nil,
+        words: [MeetingTranscribedWord] = []
     ) {
         self.text = text
         self.speaker = speaker
         self.startOffset = startOffset
         self.endOffset = endOffset
+        self.words = words
     }
 }
 

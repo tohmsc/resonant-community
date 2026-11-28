@@ -41,6 +41,7 @@ final class MeetingRecorderManager {
 
     var isRecording: Bool { lifecycle.isRecording }
     var isFinalizing: Bool { lifecycle.isFinalizing }
+    var isDiscarding: Bool { lifecycle.isDiscarding }
     /// Set synchronously before the first `await` inside `startSession()` so
     /// that other entry points (e.g. `startDictation`) can detect an in-flight
     /// meeting startup and refuse to grab the mic during the race window.
@@ -101,6 +102,8 @@ final class MeetingRecorderManager {
     private var pauseStartedUptime: TimeInterval?
     private var startupCompletedPauseIntervals: [(start: TimeInterval, end: TimeInterval)] = []
     private var engineHasStarted = false
+    private var sessionRecordsSavedAudio = false
+    private var activeSpeakerObserver: MeetingActiveSpeakerObserver?
     private let liveEchoFilter = MeetingLiveEchoFilter()
     private var runningInputSignalSource: CoreAudioMeetingAudioSignalSource?
     private var microphoneAutoRouteTask: Task<Void, Never>?
@@ -180,7 +183,9 @@ final class MeetingRecorderManager {
         }
         sessionWriter = writer
 
-        if SettingsManager.shared.meetingSaveAudio {
+        let saveAudio = SettingsManager.shared.meetingSaveAudio
+        sessionRecordsSavedAudio = saveAudio
+        if saveAudio {
             do {
                 let recorder = try MeetingAudioRecorder(sessionID: sessionID, startedUptime: sessionStartedUptime)
                 recorder.onCaptureFailed = { [weak self] message in
@@ -198,6 +203,22 @@ final class MeetingRecorderManager {
                     : "Meeting audio could not be saved: \(detail). Continuing with transcript only."
                 onWarning?(message)
             }
+        } else if MeetingOfflineDiarizer.isDownloaded() {
+            // Capture an ephemeral unmixed stem for post-meeting VBx diarization only;
+            // deleted unconditionally in endSession()/discardSession() with no retained audio.
+            let targetChannel: MeetingAudioRecorder.Channel = resolvedCaptureMode.usesRoomMicrophoneDiarization
+                ? .mic
+                : .system
+            do {
+                audioRecorder = try MeetingAudioRecorder(
+                    sessionID: sessionID,
+                    startedUptime: sessionStartedUptime,
+                    channelsToRecord: [targetChannel]
+                )
+            } catch {
+                log.warning("Ephemeral speaker-refinement audio unavailable: \(error.localizedDescription)")
+                audioRecorder = nil
+            }
         } else {
             audioRecorder = nil
         }
@@ -205,6 +226,7 @@ final class MeetingRecorderManager {
         let jsonlRelativePath = await writer.relativePath
         guard shouldContinue(), !workspaceClearPrepared else {
             lifecycle.markStartFailed()
+            sessionRecordsSavedAudio = false
             _ = await writer.close()
             await writer.deleteFile()
             sessionWriter = nil
@@ -314,6 +336,7 @@ final class MeetingRecorderManager {
         engine = transcriptionEngine
 
         let initialRunningUIDs: [String]
+        var preStartCompletedPauses: [(start: TimeInterval, end: TimeInterval)] = []
         do {
             let settings = SettingsManager.shared
             initialRunningUIDs = await Task.detached(priority: .userInitiated) {
@@ -345,6 +368,7 @@ final class MeetingRecorderManager {
                 deepgramCredentialsProvider: deepgramProvider
             )
             engineHasStarted = true
+            preStartCompletedPauses = startupCompletedPauseIntervals
             startupCompletedPauseIntervals = []
             if transcriptionEngine.isPaused != isPaused {
                 transcriptionEngine.setPaused(isPaused)
@@ -375,6 +399,9 @@ final class MeetingRecorderManager {
             pauseStartedUptime = nil
             startupCompletedPauseIntervals = []
             engineHasStarted = false
+            sessionRecordsSavedAudio = false
+            activeSpeakerObserver?.stop()
+            activeSpeakerObserver = nil
             self.selectedTemplateID = nil
             displayedElapsedSeconds = 0
             liveEchoFilter.reset()
@@ -396,6 +423,27 @@ final class MeetingRecorderManager {
         }
 
         startMicrophoneAutoRoutingMonitor(initialRunningUIDs: initialRunningUIDs)
+
+        if resolvedCaptureMode == .onlineCall {
+            let observer = MeetingActiveSpeakerObserver(
+                startedUptime: sessionStartedUptime,
+                excludedLocalNames: [
+                    SettingsManager.shared.resolvedEmailSignoffName,
+                    SettingsManager.shared.userDisplayName,
+                    NSFullUserName(),
+                ],
+                initiallyPaused: isPaused,
+                initialPauseStartedUptime: pauseStartedUptime,
+                completedInitialPauseIntervals: preStartCompletedPauses
+            )
+            observer.start(
+                detectedApp: detectedApp,
+                browserURL: captureContext?.conferencingURL
+            )
+            activeSpeakerObserver = observer
+        } else {
+            activeSpeakerObserver = nil
+        }
 
         // Elapsed timer for live pill & companion header
         elapsedTimerTask = Task { [weak self] in
@@ -424,6 +472,7 @@ final class MeetingRecorderManager {
         pauseStartedUptime = nowUptime
         displayedElapsedSeconds = effectiveRecordingElapsed()
         engine?.setPaused(true)
+        activeSpeakerObserver?.setPaused(true, uptime: nowUptime)
         liveAudioMeter.setPaused(true)
         log.info("Meeting recording paused")
     }
@@ -442,6 +491,7 @@ final class MeetingRecorderManager {
         isPaused = false
         displayedElapsedSeconds = effectiveRecordingElapsed()
         engine?.setPaused(false)
+        activeSpeakerObserver?.setPaused(false, uptime: nowUptime)
         liveAudioMeter.setPaused(false)
         log.info("Meeting recording resumed")
     }
@@ -481,10 +531,20 @@ final class MeetingRecorderManager {
         let totalPaused = pausedDurationSeconds
         let currentTemplateID = session.selectedTemplateID ?? selectedTemplateID
 
-        // Stop elapsed timer & auto-routing monitor
+        // Stop elapsed timer, active-speaker observer & auto-routing monitor
+        let uiObservations = activeSpeakerObserver?.stopAndSnapshot() ?? []
+        activeSpeakerObserver = nil
+        let captureModeAtStop = captureMode
+        let saveAudio = sessionRecordsSavedAudio
+        sessionRecordsSavedAudio = false
         stopMicrophoneAutoRoutingMonitor()
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
+
+        let targetChannel: MeetingAudioRecorder.Channel = captureModeAtStop.usesRoomMicrophoneDiarization
+            ? .mic
+            : .system
+        let recorderLeadingSilence = audioRecorder?.recordedLeadingSilenceSeconds(for: targetChannel) ?? 0
 
         // Teardown transcription engine (strict order: stops capture and drains trailing speech/ASR)
         if let transcriptionEngine = engine {
@@ -505,11 +565,11 @@ final class MeetingRecorderManager {
         } else {
             utterances = []
         }
-        if let speakerTimeline {
-            utterances = relabelSpeakers(utterances, spans: utteranceSpans, timeline: speakerTimeline)
-        }
-        let expectedAudio = audioRecorder != nil
-        let recordingURL = await audioRecorder?.finish()
+
+        let expectedAudio = saveAudio && audioRecorder != nil
+        let finishedRecording = await audioRecorder?.finishWithStems(retainMix: saveAudio)
+        defer { finishedRecording?.cleanupStems() }
+        let recordingURL = saveAudio ? finishedRecording?.mixURL : nil
         let shouldDeleteRecordingAfterSave = recordingURL != nil
         if expectedAudio && recordingURL == nil {
             // Init succeeded but finish() dropped the file — the recorder's
@@ -519,6 +579,25 @@ final class MeetingRecorderManager {
             onWarning?("Meeting audio was not saved. Recording captured no audio.")
         }
 
+        let droppedTargetChannel = finishedRecording?.droppedWriteChannels.contains(targetChannel) ?? false
+        let refined = await refineSpeakersAfterSession(
+            sessionID: session.id,
+            utterances: utterances,
+            spans: utteranceSpans,
+            captureMode: captureModeAtStop,
+            captureContext: session.captureContext,
+            targetChannel: targetChannel,
+            stemURL: droppedTargetChannel ? nil : finishedRecording?.stemURL(for: targetChannel),
+            stemDroppedWrites: droppedTargetChannel,
+            leadingSilence: max(recorderLeadingSilence, speakerTimeline?.leadingSilenceSeconds ?? 0),
+            liveTimeline: speakerTimeline,
+            uiObservations: uiObservations
+        )
+        // Delete temporary unmixed stems immediately after diarization completes,
+        // before `onSessionEnded` clears `activeJSONLPath` or persists to disk.
+        finishedRecording?.cleanupStems()
+        utterances = refined.utterances
+
         let completed = CompletedMeetingSession(
             id: session.id,
             startedAt: session.startedAt,
@@ -526,7 +605,7 @@ final class MeetingRecorderManager {
             detectedApp: session.detectedApp,
             suggestedTitle: session.suggestedTitle,
             captureContext: session.captureContext,
-            speakerAliases: [:],
+            speakerAliases: refined.speakerAliases,
             utterances: utterances,
             liveNotes: notepad.liveNotes,
             postMeetingNotes: notepad.postMeetingNotes,
@@ -589,28 +668,25 @@ final class MeetingRecorderManager {
         // A discarded session never ends: drop its owner record.
         defer { onSessionAborted?(discardedSession.id) }
 
+        // Detach all session-owned resources synchronously before suspending so
+        // no concurrent or subsequent session can ever share or lose them.
+        activeSpeakerObserver?.stop()
+        activeSpeakerObserver = nil
+        sessionRecordsSavedAudio = false
         stopMicrophoneAutoRoutingMonitor()
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
 
-        if let transcriptionEngine = engine {
-            await transcriptionEngine.teardown(discard: true)
-        }
+        let discardedEngine = engine
+        discardedEngine?.onUtterance = nil
         engine = nil
-
-        pendingWriterTask?.cancel()
-        await pendingWriterTask?.value
+        let discardedWriterTask = pendingWriterTask
         pendingWriterTask = nil
-
-        if let writer = sessionWriter {
-            _ = await writer.close()
-            await writer.deleteFile()
-        }
+        let discardedWriter = sessionWriter
         sessionWriter = nil
-        await audioRecorder?.discard()
+        let discardedRecorder = audioRecorder
         audioRecorder = nil
 
-        lifecycle.finishDiscardingSession()
         notepad.onChange = nil
         liveUtterances = []
         activeMicrophoneUID = nil
@@ -632,22 +708,37 @@ final class MeetingRecorderManager {
         liveAudioMeter.reset()
         notepad.clear()
 
+        if let discardedEngine {
+            await discardedEngine.teardown(discard: true)
+        }
+
+        discardedWriterTask?.cancel()
+        await discardedWriterTask?.value
+
+        if let discardedWriter {
+            _ = await discardedWriter.close()
+            await discardedWriter.deleteFile()
+        }
+        await discardedRecorder?.discard()
+
+        lifecycle.finishDiscardingSession()
         log.info("Meeting session discarded")
     }
 
     /// Closes the meeting persistence boundary before workspace deletion.
-    /// Existing start/finalization work is allowed to settle, then any live
+    /// Existing start/finalization/discard work is allowed to settle, then any live
     /// recording is discarded without invoking `onSessionEnded`. New sessions
     /// remain gated until `finishWorkspaceClear()` is called.
     func prepareForWorkspaceClear() async {
         workspaceClearPrepared = true
 
-        while lifecycle.isStartingSession || lifecycle.isFinalizing {
+        while lifecycle.isStartingSession || lifecycle.isFinalizing || lifecycle.isDiscarding {
             try? await Task.sleep(for: .milliseconds(10))
         }
         if lifecycle.isRecording {
             await discardSession()
         }
+        Self.sweepOrphanedMeetingAudioDirectory(excludingActiveSessionID: nil)
     }
 
     func finishWorkspaceClear() {
@@ -713,7 +804,10 @@ final class MeetingRecorderManager {
             defer { Task { await backend.tearDown() } }
             let vad = try await MeetingSharedModelStore.shared.acquireVadManager()
             defer { Task { await MeetingSharedModelStore.shared.releaseVadManager() } }
-            let diarizer = await prepareImportDiarizer(url: url)
+            let preparedImport = await prepareImportDiarizer(url: url, captureContext: resolvedCaptureContext)
+            let diarizer = preparedImport.attributor
+            let offlineTimeline = preparedImport.offlineTimeline
+            let importYouKey = preparedImport.youSpeakerKey
             defer { diarizer?.cleanup() }
 
             let bufferStream = try Self.decodeAudioFile(url: url)
@@ -732,6 +826,7 @@ final class MeetingRecorderManager {
                     .appendingPathComponent(jsonlRelativePath)
             )
 
+            let spansBox = ImportedSpansBox()
             let transcriber = MeetingStreamingTranscriber(
                 backend: backend,
                 locale: MeetingTranscriptionEngine.locale(
@@ -743,7 +838,18 @@ final class MeetingRecorderManager {
                 diarizer: diarizer
             ) { segment in
                 let timestamp = startedAt.addingTimeInterval(segment.start)
+                let utteranceID = UUID()
+                spansBox.append(MeetingUtteranceSpan(
+                    utteranceID: utteranceID,
+                    channel: .system,
+                    text: segment.text,
+                    timestamp: timestamp,
+                    start: segment.start,
+                    end: max(segment.start, segment.end),
+                    words: segment.words
+                ))
                 await writer.append(MeetingUtterance(
+                    id: utteranceID,
                     text: segment.text,
                     speaker: segment.speaker,
                     timestamp: timestamp,
@@ -754,7 +860,23 @@ final class MeetingRecorderManager {
             await onSessionStarted?(info)
             await transcriber.run(stream: bufferStream)
 
-            let utterances = await writer.close()
+            var utterances = await writer.close()
+            let importAliases: MeetingSpeakerAliasMap
+            if let offlineTimeline {
+                let recordedSpans = spansBox.snapshot()
+                let resolved = await resolveImportSpeakersAndAliases(
+                    sessionID: sessionID,
+                    utterances: utterances,
+                    spans: recordedSpans,
+                    timeline: offlineTimeline,
+                    youSpeakerKey: importYouKey,
+                    captureContext: resolvedCaptureContext
+                )
+                utterances = resolved.utterances
+                importAliases = resolved.speakerAliases
+            } else {
+                importAliases = [:]
+            }
             let endedAt = resolvedCaptureContext.scheduledEndAt.flatMap { $0 >= startedAt ? $0 : nil }
                 ?? startedAt.addingTimeInterval(importedAudioDuration)
 
@@ -765,7 +887,7 @@ final class MeetingRecorderManager {
                 detectedApp: nil,
                 suggestedTitle: resolvedCaptureContext.effectiveTitle ?? importedTitle,
                 captureContext: resolvedCaptureContext,
-                speakerAliases: [:],
+                speakerAliases: importAliases,
                 utterances: utterances,
                 liveNotes: "",
                 postMeetingNotes: "",
@@ -793,37 +915,284 @@ final class MeetingRecorderManager {
         }
     }
 
-    /// Replaces live speaker labels with the meeting's finished Nemotron 3
-    /// timeline. Live labels were chosen before later audio was heard; the
-    /// finished timeline has every chunk's right context and stable slots.
-    private func relabelSpeakers(
-        _ utterances: [MeetingUtterance],
+    /// Post-meeting speaker refinement pipeline:
+    /// 1. Prefers global Pyannote + WeSpeaker VBx (`MeetingOfflineDiarizer`) over the
+    ///    unmixed channel stem when downloaded, matching Voice ID in Room Mode.
+    /// 2. Falls back to the live Nemotron 3 timeline with word-level splitting.
+    /// 3. Fuses WeSpeaker voiceprint similarity, Accessibility active-speaker hints,
+    ///    and calendar attendees to resolve real participant names locally.
+    private func refineSpeakersAfterSession(
+        sessionID: UUID,
+        utterances: [MeetingUtterance],
         spans: [MeetingUtteranceSpan],
-        timeline: MeetingTranscriptionEngine.FinishedSpeakerTimeline
-    ) -> [MeetingUtterance] {
-        defer { timeline.diarizer.cleanup() }
-        let relabeled = MeetingSpeakerRelabeler.relabel(
-            utterances: utterances,
-            spans: spans,
-            channel: timeline.channel,
-            keepsYou: timeline.keepsYou,
-            dominantSpeaker: { timeline.diarizer.dominantSpeakerIndex(from: $0, to: $1) }
-        )
-        let changed = zip(utterances, relabeled).filter { $0.speaker != $1.speaker }.count
-        log.info("Final speaker check speakers=\(timeline.diarizer.speakerCount, privacy: .public) relabeled=\(changed, privacy: .public) of=\(utterances.count, privacy: .public)")
-        return relabeled
+        captureMode: MeetingCaptureMode,
+        captureContext: MeetingCaptureContext?,
+        targetChannel: MeetingAudioRecorder.Channel,
+        stemURL: URL?,
+        stemDroppedWrites: Bool,
+        leadingSilence: TimeInterval,
+        liveTimeline: MeetingTranscriptionEngine.FinishedSpeakerTimeline?,
+        uiObservations: [MeetingActiveSpeakerObserver.Observation]
+    ) async -> (utterances: [MeetingUtterance], speakerAliases: MeetingSpeakerAliasMap) {
+        defer { liveTimeline?.diarizer.cleanup() }
+
+        if stemDroppedWrites {
+            log.warning("Audio stem had dropped writes; skipping offline VBx refinement to prevent timeline drift")
+        }
+
+        let userDisplayName = SettingsManager.shared.resolvedEmailSignoffName
+        let extraLocalNames = [
+            SettingsManager.shared.resolvedEmailSignoffName,
+            SettingsManager.shared.userDisplayName,
+            NSFullUserName(),
+        ].compactMap { $0 }
+        let userEmail = SettingsManager.shared.userEmail
+        let voiceprintLearningEnabled = SettingsManager.shared.meetingVoiceprintLearningEnabled
+        let vault = MeetingVoiceprintVault()
+        let clearGeneration = vault.currentClearGeneration()
+
+        let remoteAttendeeCount = MeetingSpeakerIdentityFusion.calendarCandidates(
+            from: captureContext,
+            userDisplayName: userDisplayName,
+            userEmail: userEmail,
+            additionalLocalNames: extraLocalNames
+        ).count
+
+        var offlineTimeline: MeetingOfflineDiarizer.Timeline?
+        var explicitYouKey: String?
+
+        if !stemDroppedWrites, MeetingOfflineDiarizer.isDownloaded(), let stemURL {
+            do {
+                let offlineDiarizer = MeetingOfflineDiarizer()
+                let attendeeBound: Int? = if remoteAttendeeCount > 0 {
+                    captureMode.usesRoomMicrophoneDiarization ? remoteAttendeeCount + 1 : remoteAttendeeCount
+                } else {
+                    nil
+                }
+                let computedTimeline = try await offlineDiarizer.diarize(
+                    audioURL: stemURL,
+                    leadingSilenceOffset: leadingSilence,
+                    remoteAttendeeCount: attendeeBound
+                )
+                offlineTimeline = computedTimeline
+
+                if captureMode.usesRoomMicrophoneDiarization {
+                    explicitYouKey = await matchEnrolledLocalSpeaker(
+                        in: computedTimeline.speakerEmbeddings,
+                        using: offlineDiarizer
+                    )
+                }
+            } catch {
+                log.warning("Post-meeting offline VBx diarization failed, falling back to Nemotron timeline: \(error.localizedDescription)")
+            }
+        }
+
+        let allowSingleSpeakerCalendarFallback = captureMode == .onlineCall
+        let result = await Task.detached(priority: .userInitiated) {
+            var relabelResult: MeetingSpeakerRelabeler.RelabelResult?
+            var clusterEmbeddings: [String: [Float]] = [:]
+            var cleanSpeechDurations: [String: Double] = [:]
+
+            if let offlineTimeline {
+                let relabeled = MeetingSpeakerRelabeler.relabelAndSplit(
+                    utterances: utterances,
+                    spans: spans,
+                    channel: targetChannel,
+                    keepsYou: captureMode.usesRoomMicrophoneDiarization,
+                    youSpeakerKey: explicitYouKey,
+                    speakerScores: { start, end in
+                        offlineTimeline.speakerDistribution(from: start, to: end)
+                    }
+                )
+                relabelResult = relabeled
+
+                for (rawKey, storageKey) in relabeled.rawKeyToStorageKey where storageKey != MeetingSpeaker.you.storageKey {
+                    if let embedding = offlineTimeline.speakerEmbeddings[rawKey] {
+                        clusterEmbeddings[storageKey] = embedding
+                    }
+                    cleanSpeechDurations[storageKey] = offlineTimeline.cleanSpeechDuration(for: rawKey)
+                }
+            } else if let liveTimeline {
+                relabelResult = MeetingSpeakerRelabeler.relabelAndSplit(
+                    utterances: utterances,
+                    spans: spans,
+                    channel: liveTimeline.channel,
+                    keepsYou: liveTimeline.keepsYou,
+                    speakerScores: { start, end in
+                        let probs = liveTimeline.diarizer.speakerProbabilities(from: start, to: end)
+                        var rawScores: [String: Float] = [:]
+                        for (speaker, score) in probs where score > 0 {
+                            if case .participant(let id) = speaker {
+                                rawScores[id] = score
+                            }
+                        }
+                        if rawScores.isEmpty,
+                           let dominant = liveTimeline.diarizer.dominantSpeakerIndex(from: start, to: end) {
+                            rawScores["SPEAKER_\(dominant)"] = 1.0
+                        }
+                        return rawScores
+                    }
+                )
+            }
+
+            let finalUtterances = relabelResult?.utterances ?? utterances
+            let remoteKeys: [String] = Array(Set(finalUtterances.compactMap { utterance -> String? in
+                guard case .participant = utterance.speaker else { return nil }
+                return utterance.speaker.storageKey
+            })).sorted()
+
+            guard !remoteKeys.isEmpty else {
+                return (utterances: finalUtterances, speakerAliases: [String: String](), usedOffline: offlineTimeline != nil)
+            }
+
+            var mediaSpansByCluster: [String: [(start: TimeInterval, end: TimeInterval)]] = [:]
+            if let channelSpans = relabelResult?.channelSpansByStorageKey {
+                for (storageKey, channelSpanList) in channelSpans {
+                    mediaSpansByCluster[storageKey] = channelSpanList.map {
+                        (start: leadingSilence + $0.start, end: leadingSilence + $0.end)
+                    }
+                }
+            }
+
+            if voiceprintLearningEnabled {
+                let savedClusters: [MeetingVoiceprintVault.MeetingClusterEmbedding] = remoteKeys.compactMap { key in
+                    guard let embedding = clusterEmbeddings[key] else { return nil }
+                    return MeetingVoiceprintVault.MeetingClusterEmbedding(
+                        storageKey: key,
+                        embedding: embedding,
+                        cleanSpeechSeconds: cleanSpeechDurations[key] ?? 0
+                    )
+                }
+                if !savedClusters.isEmpty {
+                    try? vault.saveMeetingClusterEmbeddings(
+                        savedClusters,
+                        meetingID: sessionID,
+                        expectedClearGeneration: clearGeneration
+                    )
+                }
+            }
+
+            let fusion = MeetingSpeakerIdentityFusion.fuse(
+                remoteClusterKeys: remoteKeys,
+                clusterEmbeddings: clusterEmbeddings,
+                cleanSpeechDurations: cleanSpeechDurations,
+                mediaSpansByCluster: mediaSpansByCluster,
+                uiObservations: uiObservations,
+                captureContext: captureContext,
+                userDisplayName: userDisplayName,
+                userEmail: userEmail,
+                additionalLocalNames: extraLocalNames,
+                vault: vault,
+                allowSingleSpeakerCalendarFallback: allowSingleSpeakerCalendarFallback,
+                allowAutoEnrollment: voiceprintLearningEnabled
+            )
+
+            if voiceprintLearningEnabled {
+                for enrollment in fusion.autoEnrollments {
+                    _ = try? vault.enrollOrUpdate(
+                        personKey: enrollment.candidate.personKey,
+                        displayName: enrollment.candidate.displayName,
+                        email: enrollment.candidate.email,
+                        embedding: enrollment.embedding,
+                        speechSeconds: enrollment.speechSeconds,
+                        sourceMeetingID: sessionID,
+                        expectedClearGeneration: clearGeneration
+                    )
+                }
+            }
+
+            return (utterances: finalUtterances, speakerAliases: fusion.resolvedAliases, usedOffline: offlineTimeline != nil)
+        }.value
+
+        if result.usedOffline, let offlineTimeline {
+            let changed = result.utterances.count != utterances.count
+                || zip(utterances, result.utterances).contains { $0.speaker != $1.speaker }
+            log.info(
+                "Post-meeting VBx diarization speakers=\(offlineTimeline.speakerCount, privacy: .public) changed=\(changed, privacy: .public) utterances=\(result.utterances.count, privacy: .public)"
+            )
+        } else if let liveTimeline {
+            let changed = result.utterances.count != utterances.count
+                || zip(utterances, result.utterances).contains { $0.speaker != $1.speaker }
+            log.info(
+                "Final Nemotron 3 speaker check speakers=\(liveTimeline.diarizer.speakerCount, privacy: .public) changed=\(changed, privacy: .public) of=\(utterances.count, privacy: .public)"
+            )
+        }
+
+        return (result.utterances, result.speakerAliases)
     }
 
-    /// Prefers a whole-file Nemotron 3 pass over the recording. Falls back to
-    /// streaming Sortformer when that model is missing or fails. Returns nil,
-    /// after warning the user, when neither model is usable.
-    private func prepareImportDiarizer(url: URL) async -> (any MeetingSpeakerAttributing)? {
+    private func matchEnrolledLocalSpeaker(
+        in embeddings: [String: [Float]],
+        using offlineDiarizer: MeetingOfflineDiarizer
+    ) async -> String? {
+        guard !embeddings.isEmpty else { return nil }
+        let store = MeetingVoiceProfileStore()
+        guard store.hasEnrollment else { return nil }
+
+        let rootURL = store.rootURL
+        let fileName = store.enrollmentFileName
+        guard let samples = try? await Task.detached(priority: .userInitiated, operation: {
+            try MeetingVoiceProfileStore(rootURL: rootURL, enrollmentFileName: fileName)
+                .loadEnrollmentSamples()
+        }).value,
+        let localEmbedding = try? await offlineDiarizer.embedAudio(samples: samples) else {
+            return nil
+        }
+
+        let ranked = embeddings
+            .map { (key: $0.key, similarity: MeetingVoiceprintVault.cosineSimilarity(localEmbedding, $0.value)) }
+            .sorted { $0.similarity > $1.similarity }
+
+        guard let best = ranked.first, best.similarity >= 0.68 else { return nil }
+        let runnerUp = ranked.dropFirst().first?.similarity ?? 0
+        guard ranked.count < 2 || (best.similarity - runnerUp) >= 0.06 else { return nil }
+        return best.key
+    }
+
+    /// Prefers whole-file Pyannote + WeSpeaker VBx (`MeetingOfflineDiarizer`),
+    /// then Nemotron 3, then streaming Sortformer.
+    private func prepareImportDiarizer(
+        url: URL,
+        captureContext: MeetingCaptureContext?
+    ) async -> (attributor: (any MeetingSpeakerAttributing)?, offlineTimeline: MeetingOfflineDiarizer.Timeline?, youSpeakerKey: String?) {
+        if MeetingOfflineDiarizer.isDownloaded() {
+            let offlineDiarizer = MeetingOfflineDiarizer()
+            let attendeeCount = MeetingSpeakerIdentityFusion.calendarCandidates(
+                from: captureContext,
+                userDisplayName: SettingsManager.shared.resolvedEmailSignoffName,
+                userEmail: SettingsManager.shared.userEmail,
+                additionalLocalNames: [
+                    SettingsManager.shared.resolvedEmailSignoffName,
+                    SettingsManager.shared.userDisplayName,
+                    NSFullUserName(),
+                ].compactMap { $0 }
+            ).count
+            do {
+                let timeline = try await offlineDiarizer.diarize(
+                    audioURL: url,
+                    leadingSilenceOffset: 0,
+                    remoteAttendeeCount: attendeeCount > 0 ? attendeeCount + 1 : nil
+                )
+                let youKey = await matchEnrolledLocalSpeaker(
+                    in: timeline.speakerEmbeddings,
+                    using: offlineDiarizer
+                )
+                let attributor = MeetingOfflineTimelineAttributor(
+                    timeline: timeline,
+                    youSpeakerKey: youKey
+                )
+                return (attributor, timeline, youKey)
+            } catch {
+                log.warning("Import offline VBx diarization failed, falling back to Nemotron 3: \(error.localizedDescription)")
+            }
+        }
+
         if MeetingNemotronDiarizer.isDownloaded() {
             let diarizer = MeetingNemotronDiarizer()
             do {
                 try await diarizer.prepare()
                 try await diarizer.diarize(Self.decodeAudioFile(url: url))
-                return diarizer
+                return (diarizer, nil, nil)
             } catch {
                 diarizer.cleanup()
                 log.warning("Import Nemotron 3 diarization failed, falling back to Sortformer: \(error.localizedDescription)")
@@ -833,13 +1202,111 @@ final class MeetingRecorderManager {
         let diarizer = MeetingSpeakerDiarizer()
         do {
             try await diarizer.prepare(allowDownload: false)
-            return diarizer
+            return (diarizer, nil, nil)
         } catch {
             diarizer.cleanup()
             log.warning("Import speaker diarization unavailable: \(error.localizedDescription)")
             onWarning?(MeetingSpeakerDiarizer.unavailableWarningMessage())
-            return nil
+            return (nil, nil, nil)
         }
+    }
+
+    private func resolveImportSpeakersAndAliases(
+        sessionID: UUID,
+        utterances: [MeetingUtterance],
+        spans: [MeetingUtteranceSpan],
+        timeline: MeetingOfflineDiarizer.Timeline,
+        youSpeakerKey: String?,
+        captureContext: MeetingCaptureContext?
+    ) async -> (utterances: [MeetingUtterance], speakerAliases: MeetingSpeakerAliasMap) {
+        let userDisplayName = SettingsManager.shared.resolvedEmailSignoffName
+        let extraLocalNames = [
+            SettingsManager.shared.resolvedEmailSignoffName,
+            SettingsManager.shared.userDisplayName,
+            NSFullUserName(),
+        ].compactMap { $0 }
+        let userEmail = SettingsManager.shared.userEmail
+        let voiceprintLearningEnabled = SettingsManager.shared.meetingVoiceprintLearningEnabled
+        let vault = MeetingVoiceprintVault()
+        let clearGeneration = vault.currentClearGeneration()
+
+        return await Task.detached(priority: .userInitiated) {
+            // Re-attribute every imported utterance by timeline overlap against the
+            // offline diarization result so backends with their own labels (e.g.
+            // Deepgram) never suffer string-key collisions against VBx cluster IDs.
+            let relabeled = MeetingSpeakerRelabeler.relabelAndSplit(
+                utterances: utterances,
+                spans: spans,
+                channel: .system,
+                keepsYou: youSpeakerKey != nil,
+                youSpeakerKey: youSpeakerKey,
+                speakerScores: { start, end in
+                    timeline.speakerDistribution(from: start, to: end)
+                }
+            )
+            let alignedUtterances = relabeled.utterances
+            let remoteKeys: [String] = Array(Set(alignedUtterances.compactMap { utterance -> String? in
+                guard case .participant = utterance.speaker else { return nil }
+                return utterance.speaker.storageKey
+            })).sorted()
+            guard !remoteKeys.isEmpty else { return (alignedUtterances, [:]) }
+
+            var clusterEmbeddings: [String: [Float]] = [:]
+            var cleanSpeechDurations: [String: Double] = [:]
+            for (rawKey, storageKey) in relabeled.rawKeyToStorageKey where storageKey != MeetingSpeaker.you.storageKey {
+                if let embedding = timeline.speakerEmbeddings[rawKey] {
+                    clusterEmbeddings[storageKey] = embedding
+                }
+                cleanSpeechDurations[storageKey] = timeline.cleanSpeechDuration(for: rawKey)
+            }
+
+            if voiceprintLearningEnabled {
+                let savedClusters: [MeetingVoiceprintVault.MeetingClusterEmbedding] = remoteKeys.compactMap { key in
+                    guard let embedding = clusterEmbeddings[key] else { return nil }
+                    return MeetingVoiceprintVault.MeetingClusterEmbedding(
+                        storageKey: key,
+                        embedding: embedding,
+                        cleanSpeechSeconds: cleanSpeechDurations[key] ?? 0
+                    )
+                }
+                if !savedClusters.isEmpty {
+                    try? vault.saveMeetingClusterEmbeddings(
+                        savedClusters,
+                        meetingID: sessionID,
+                        expectedClearGeneration: clearGeneration
+                    )
+                }
+            }
+
+            let fusion = MeetingSpeakerIdentityFusion.fuse(
+                remoteClusterKeys: remoteKeys,
+                clusterEmbeddings: clusterEmbeddings,
+                cleanSpeechDurations: cleanSpeechDurations,
+                mediaSpansByCluster: [:],
+                uiObservations: [],
+                captureContext: captureContext,
+                userDisplayName: userDisplayName,
+                userEmail: userEmail,
+                additionalLocalNames: extraLocalNames,
+                vault: vault,
+                allowSingleSpeakerCalendarFallback: false,
+                allowAutoEnrollment: voiceprintLearningEnabled
+            )
+            if voiceprintLearningEnabled {
+                for enrollment in fusion.autoEnrollments {
+                    _ = try? vault.enrollOrUpdate(
+                        personKey: enrollment.candidate.personKey,
+                        displayName: enrollment.candidate.displayName,
+                        email: enrollment.candidate.email,
+                        embedding: enrollment.embedding,
+                        speechSeconds: enrollment.speechSeconds,
+                        sourceMeetingID: sessionID,
+                        expectedClearGeneration: clearGeneration
+                    )
+                }
+            }
+            return (alignedUtterances, fusion.resolvedAliases)
+        }.value
     }
 
     /// Decode an audio file to a stream of 16kHz mono Float32 buffers.
@@ -949,10 +1416,11 @@ final class MeetingRecorderManager {
             predicate: #Predicate { $0.activeJSONLPath != nil }
         )
         let orphans = await dataStore.fetchInBackground(descriptor)
-        guard !orphans.isEmpty else { return RecoveryResult() }
-
-        log.info("Found \(orphans.count) orphaned meeting session(s) — recovering")
         var result = RecoveryResult()
+
+        if !orphans.isEmpty {
+            log.info("Found \(orphans.count) orphaned meeting session(s) — recovering")
+        }
 
         for entry in orphans {
             guard let path = entry.activeJSONLPath else { continue }
@@ -1057,6 +1525,9 @@ final class MeetingRecorderManager {
             }
         }
 
+        if !lifecycle.isStartingSession, !lifecycle.isFinalizing, !lifecycle.isDiscarding {
+            Self.sweepOrphanedMeetingAudioDirectory(excludingActiveSessionID: activeSession?.id)
+        }
         return result
     }
 
@@ -1076,6 +1547,34 @@ final class MeetingRecorderManager {
                 try? FileManager.default.removeItem(at: url)
             }
         }.value
+    }
+
+    /// Removes any orphaned WAV files under `meetings-active/audio/` that do not
+    /// belong to the live active session (for example, crashes after `activeJSONLPath`
+    /// was cleared or before a `MeetingEntry` row existed), plus stale FluidAudio
+    /// and voiceprint vault temp files.
+    static func sweepOrphanedMeetingAudioDirectory(
+        excludingActiveSessionID: UUID? = nil,
+        audioRootDirectory: URL? = nil
+    ) {
+        MeetingOfflineDiarizer.sweepStaleFluidAudioTempFiles()
+        MeetingVoiceprintVault().sweepTemporaryFiles()
+        let root = audioRootDirectory ?? AppSupportPaths.resonantRoot()
+            .appendingPathComponent("meetings-active/audio", isDirectory: true)
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let excludedPrefix = excludingActiveSessionID.map { "\($0.uuidString.lowercased())-" }
+        for file in files {
+            if let excludedPrefix, file.lastPathComponent.lowercased().hasPrefix(excludedPrefix) {
+                continue
+            }
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     /// Removes the per-channel mic/system/mix WAV files that `MeetingAudioRecorder`
@@ -1240,6 +1739,84 @@ final class MeetingRecorderManager {
 
         return max(entry.startedAt, Date())
     }
+}
+
+private final class ImportedSpansBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var spans: [MeetingUtteranceSpan] = []
+
+    func append(_ span: MeetingUtteranceSpan) {
+        lock.lock()
+        spans.append(span)
+        lock.unlock()
+    }
+
+    func snapshot() -> [MeetingUtteranceSpan] {
+        lock.lock()
+        defer { lock.unlock() }
+        return spans
+    }
+}
+
+/// Adapts a precomputed `MeetingOfflineDiarizer.Timeline` to
+/// `MeetingSpeakerAttributing` for imported audio files so `MeetingStreamingTranscriber`
+/// splits turns at word granularity using global VBx clusters.
+private final class MeetingOfflineTimelineAttributor: MeetingSpeakerAttributing, @unchecked Sendable {
+    private let timeline: MeetingOfflineDiarizer.Timeline
+    private let rawToSpeaker: [String: MeetingSpeaker]
+    let rawKeyToStorageKey: [String: String]
+
+    init(timeline: MeetingOfflineDiarizer.Timeline, youSpeakerKey: String?) {
+        self.timeline = timeline
+
+        // Order speaker IDs deterministically by first segment appearance.
+        var orderedRawIDs: [String] = []
+        var seen = Set<String>()
+        for segment in timeline.segments.sorted(by: { $0.startTimeSeconds < $1.startTimeSeconds }) {
+            if seen.insert(segment.speakerId).inserted {
+                orderedRawIDs.append(segment.speakerId)
+            }
+        }
+
+        var map: [String: MeetingSpeaker] = [:]
+        var storageMap: [String: String] = [:]
+        var participantCount = 0
+        for rawID in orderedRawIDs {
+            if rawID == youSpeakerKey {
+                map[rawID] = .you
+                storageMap[rawID] = MeetingSpeaker.you.storageKey
+            } else {
+                let speaker: MeetingSpeaker = .participant(id: "SPEAKER_\(participantCount)")
+                participantCount += 1
+                map[rawID] = speaker
+                storageMap[rawID] = speaker.storageKey
+            }
+        }
+        self.rawToSpeaker = map
+        self.rawKeyToStorageKey = storageMap
+    }
+
+    func feedAudio(_ samples: [Float]) {}
+
+    func dominantMeetingSpeaker(from startTime: Float, to endTime: Float, fallback: MeetingSpeaker) -> MeetingSpeaker {
+        guard let rawID = timeline.dominantSpeakerID(from: startTime, to: endTime) else {
+            return fallback
+        }
+        return rawToSpeaker[rawID] ?? fallback
+    }
+
+    func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float] {
+        let dist = timeline.speakerDistribution(from: startTime, to: endTime)
+        var scores: [MeetingSpeaker: Float] = [:]
+        for (rawID, weight) in dist where weight > 0 {
+            if let mapped = rawToSpeaker[rawID] {
+                scores[mapped, default: 0] += weight
+            }
+        }
+        return scores
+    }
+
+    func cleanup() {}
 }
 
 private extension String {

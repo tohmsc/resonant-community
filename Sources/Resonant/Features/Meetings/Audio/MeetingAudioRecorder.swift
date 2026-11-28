@@ -11,6 +11,21 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         case system
     }
 
+    struct FinishedRecording: Sendable {
+        let mixURL: URL?
+        let micStemURL: URL?
+        let systemStemURL: URL?
+        let droppedWriteChannels: Set<Channel>
+        let cleanupStems: @Sendable () -> Void
+
+        func stemURL(for channel: Channel) -> URL? {
+            switch channel {
+            case .mic: micStemURL
+            case .system: systemStemURL
+            }
+        }
+    }
+
     private static let chunkFrameCount = 8192
     private static let maxPendingWrites = 512
 
@@ -18,6 +33,7 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         var isClosed = false
         var pendingCount = 0
         var droppedWriteCount = 0
+        var droppedChannels: Set<Channel> = []
         var isPaused = false
         var pauseStartedUptime: TimeInterval?
         var completedPauses: [(start: TimeInterval, end: TimeInterval)] = []
@@ -33,6 +49,7 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         interleaved: false
     )!
     private let startedUptime: TimeInterval
+    private let channelsToRecord: Set<Channel>
     private let micURL: URL
     private let systemURL: URL
     private let mixURL: URL
@@ -53,7 +70,11 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     /// callers should surface this to the user before that happens silently.
     var onCaptureFailed: (@Sendable (String) -> Void)?
 
-    init(sessionID: UUID, startedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) throws {
+    init(
+        sessionID: UUID,
+        startedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        channelsToRecord: Set<Channel> = [.mic, .system]
+    ) throws {
         queue = DispatchQueue(label: "com.resonance.resonant.meeting-audio.\(sessionID.uuidString.lowercased())")
         let capacity = AVAudioFrameCount(Self.chunkFrameCount)
         guard let writeScratch = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity),
@@ -76,8 +97,9 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         systemURL = root.appendingPathComponent("\(baseName)-system.wav")
         mixURL = root.appendingPathComponent("\(baseName)-mix.wav")
 
-        micFile = try Self.makeFile(at: micURL, format: format)
-        systemFile = try Self.makeFile(at: systemURL, format: format)
+        self.channelsToRecord = channelsToRecord
+        micFile = channelsToRecord.contains(.mic) ? try Self.makeFile(at: micURL, format: format) : nil
+        systemFile = channelsToRecord.contains(.system) ? try Self.makeFile(at: systemURL, format: format) : nil
         self.startedUptime = startedUptime
     }
 
@@ -98,16 +120,24 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     }
 
     func leadingSilenceSeconds(for channel: Channel) -> TimeInterval {
-        appendState.withLock { $0.leadingSilenceByChannel[channel] ?? 0 }
+        recordedLeadingSilenceSeconds(for: channel) ?? 0
+    }
+
+    /// Returns the discrete leading silence recorded on `channel`, or `nil` when
+    /// `channel` is not being recorded by this instance or has not received audio yet.
+    func recordedLeadingSilenceSeconds(for channel: Channel) -> TimeInterval? {
+        guard channelsToRecord.contains(channel) else { return nil }
+        return appendState.withLock { $0.leadingSilenceByChannel[channel] }
     }
 
     func append(_ samples: [Float], channel: Channel, uptime: TimeInterval) {
-        guard !samples.isEmpty else { return }
+        guard !samples.isEmpty, channelsToRecord.contains(channel) else { return }
 
         let (accepted, totalDropped, leadingSilence) = appendState.withLock { state -> (Bool, Int, TimeInterval?) in
             guard !state.isClosed else { return (false, 0, nil) }
             guard state.pendingCount < Self.maxPendingWrites else {
                 state.droppedWriteCount += 1
+                state.droppedChannels.insert(channel)
                 return (false, state.droppedWriteCount, nil)
             }
             state.pendingCount += 1
@@ -155,13 +185,34 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     }
 
     func finish() async -> URL? {
-        appendState.withLock { $0.isClosed = true }
+        let finished = await finishWithStems(retainMix: true)
+        finished.cleanupStems()
+        return finished.mixURL
+    }
+
+    /// Finalizes active stem files. When `retainMix` is `true`, produces the
+    /// combined `-mix.wav` while leaving per-channel stems on disk until the
+    /// returned `cleanupStems` closure runs (enabling post-meeting offline
+    /// diarization over the clean unmixed stem). When `retainMix` is `false`
+    /// (ephemeral stem mode), skips mixing and leaves only the recorded stems
+    /// until `cleanupStems` deletes them (along with any stray `-mix.wav`).
+    func finishWithStems(retainMix: Bool) async -> FinishedRecording {
+        let dropped = appendState.withLock { state -> Set<Channel> in
+            state.isClosed = true
+            return state.droppedChannels
+        }
         return await withCheckedContinuation { continuation in
             queue.async { [self] in
                 didFinalize = true
                 guard !didFail else {
                     discardUnlocked()
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: FinishedRecording(
+                        mixURL: nil,
+                        micStemURL: nil,
+                        systemStemURL: nil,
+                        droppedWriteChannels: dropped,
+                        cleanupStems: {}
+                    ))
                     return
                 }
 
@@ -172,31 +223,74 @@ final class MeetingAudioRecorder: @unchecked Sendable {
                 let systemSamples = sampleCountByChannel[.system] ?? 0
                 guard micSamples > 0 || systemSamples > 0 else {
                     discardUnlocked()
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: FinishedRecording(
+                        mixURL: nil,
+                        micStemURL: nil,
+                        systemStemURL: nil,
+                        droppedWriteChannels: dropped,
+                        cleanupStems: {}
+                    ))
                     return
                 }
 
-                do {
-                    if FileManager.default.fileExists(atPath: mixURL.path) {
-                        try FileManager.default.removeItem(at: mixURL)
-                    }
+                let resolvedMixURL: URL?
+                if retainMix {
+                    do {
+                        if FileManager.default.fileExists(atPath: mixURL.path) {
+                            try FileManager.default.removeItem(at: mixURL)
+                        }
 
-                    if micSamples > 0 && systemSamples > 0 {
-                        try mixTracks()
-                    } else {
-                        let sourceURL = micSamples > 0 ? micURL : systemURL
-                        try FileManager.default.copyItem(at: sourceURL, to: mixURL)
+                        if micSamples > 0 && systemSamples > 0 {
+                            try mixTracks()
+                        } else {
+                            let sourceURL = micSamples > 0 ? micURL : systemURL
+                            try FileManager.default.copyItem(at: sourceURL, to: mixURL)
+                        }
+                        resolvedMixURL = mixURL
+                    } catch {
+                        log.error("Failed to finalize meeting audio: \(error.localizedDescription)")
+                        reportFailureUnlocked(error.localizedDescription)
+                        discardUnlocked()
+                        continuation.resume(returning: FinishedRecording(
+                            mixURL: nil,
+                            micStemURL: nil,
+                            systemStemURL: nil,
+                            droppedWriteChannels: dropped,
+                            cleanupStems: {}
+                        ))
+                        return
                     }
-                } catch {
-                    log.error("Failed to finalize meeting audio: \(error.localizedDescription)")
-                    reportFailureUnlocked(error.localizedDescription)
-                    discardUnlocked()
-                    continuation.resume(returning: nil)
-                    return
+                } else {
+                    resolvedMixURL = nil
                 }
 
-                cleanupStemFiles()
-                continuation.resume(returning: mixURL)
+                let micStem = micSamples > 0 ? micURL : nil
+                let systemStem = systemSamples > 0 ? systemURL : nil
+                let capturedMicURL = micURL
+                let capturedSystemURL = systemURL
+                let capturedMixURL = mixURL
+                let cleaned = OSAllocatedUnfairLock(initialState: false)
+                let cleanup: @Sendable () -> Void = {
+                    let shouldDelete = cleaned.withLock { alreadyCleaned -> Bool in
+                        guard !alreadyCleaned else { return false }
+                        alreadyCleaned = true
+                        return true
+                    }
+                    guard shouldDelete else { return }
+                    try? FileManager.default.removeItem(at: capturedMicURL)
+                    try? FileManager.default.removeItem(at: capturedSystemURL)
+                    if !retainMix {
+                        try? FileManager.default.removeItem(at: capturedMixURL)
+                    }
+                }
+
+                continuation.resume(returning: FinishedRecording(
+                    mixURL: resolvedMixURL,
+                    micStemURL: micStem,
+                    systemStemURL: systemStem,
+                    droppedWriteChannels: dropped,
+                    cleanupStems: cleanup
+                ))
             }
         }
     }

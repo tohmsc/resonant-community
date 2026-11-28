@@ -7,6 +7,13 @@ struct VocabularyBoostTerm: Sendable, Equatable {
     let source: VocabularyBoostTermSource
 }
 
+/// Implemented by transcription adapters that support decode-time CTC vocabulary
+/// boosting (Parakeet v3-family via `FluidAudioAdapter`, plus streaming Unified
+/// models via `StreamingUnifiedAsrManager.configureVocabularyBoosting`).
+protocol VocabularyBoostSupporting: AnyObject {
+    func installVocabularyBoostEngine(_ engine: ParakeetVocabularyBoostEngine?)
+}
+
 /// Biases Parakeet recognition toward the user's own vocabulary (custom
 /// dictionary + auto-learned words) using FluidAudio's CTC keyword spotting +
 /// rescoring. This is the seam that lets learned words influence the *decode*
@@ -421,6 +428,96 @@ actor ParakeetVocabularyBoostEngine {
         let terms = Self.normalizedTerms(await termsProvider())
         guard !terms.isEmpty else { return }
         _ = await prepareAssetsForAttempt(terms.map(\.text))
+    }
+
+    // MARK: - Streaming Unified vocabulary boosting
+
+    struct StreamingBoostAssets: Sendable {
+        let vocabulary: CustomVocabularyContext
+        let ctcModels: CtcModels
+        let fingerprint: [String]
+        let terms: [VocabularyBoostTerm]
+        let attemptLanguage: VocabularyBoostAttemptLanguageMode
+    }
+
+    /// Returns cached CTC models + tokenized custom vocabulary for streaming
+    /// Unified managers (`ParakeetUnifiedAdapter`, `NemotronUnifiedAdapter`),
+    /// or `nil` when boosting is disabled, unsupported for `selectedLanguage`,
+    /// has no eligible terms, or the CTC helper model is not downloaded.
+    func streamingAssets(
+        for selectedLanguage: String?,
+        defaultToEnglishWhenAuto: Bool = false
+    ) async -> StreamingBoostAssets? {
+        let configuration = await runtimeConfigurationProvider()
+        guard configuration.enabled else { return nil }
+        guard let languageMode = VocabularyBoostAttemptRouter.languageMode(for: selectedLanguage) else {
+            return nil
+        }
+        switch languageMode {
+        case .explicitEnglish:
+            break
+        case .automaticConditional:
+            guard defaultToEnglishWhenAuto else { return nil }
+        }
+        guard modelDownloadedProvider() else { return nil }
+        let terms = Self.normalizedTerms(await termsProvider())
+        guard !terms.isEmpty else { return nil }
+        let termStrings = terms.map(\.text)
+        guard await prepareAssetsForAttempt(termStrings),
+              let vocabulary,
+              let ctcModels
+        else {
+            return nil
+        }
+        return StreamingBoostAssets(
+            vocabulary: vocabulary,
+            ctcModels: ctcModels,
+            fingerprint: termStrings,
+            terms: terms,
+            attemptLanguage: languageMode
+        )
+    }
+
+    /// Converts FluidAudio's streaming `consumeVocabularyReplacements()` output
+    /// into a `VocabularyBoostAudit` and records the attempt telemetry.
+    func recordStreamingReplacements(
+        _ replacements: [VocabularyRescorer.RescoringResult],
+        terms: [VocabularyBoostTerm],
+        attemptLanguage: VocabularyBoostAttemptLanguageMode
+    ) async -> VocabularyBoostAudit? {
+        let sourceByTerm = Dictionary(
+            uniqueKeysWithValues: terms.map {
+                (Self.normalizedTermKey($0.text), $0.source)
+            }
+        )
+        let isRealWord: (String) -> Bool = {
+            FragmentedWordRepair.isRealWord($0, language: "en")
+        }
+        var decisions: [VocabularyBoostAudit.Decision] = []
+        for replacement in replacements where replacement.shouldReplace {
+            guard let term = replacement.replacementWord else { continue }
+            let source = sourceByTerm[Self.normalizedTermKey(term)] ?? .manual
+            let originalWasRealWord = Self.spanIsRealWords(
+                replacement.originalWord, isRealWord: isRealWord
+            )
+            let similarity = Self.orthographicSimilarity(replacement.originalWord, term)
+            decisions.append(VocabularyBoostAudit.Decision(
+                outcome: .applied,
+                term: term,
+                originalText: replacement.originalWord,
+                guarded: source.isGuarded,
+                source: source,
+                originalWasRealWord: originalWasRealWord,
+                originalScore: replacement.originalScore,
+                replacementScore: replacement.replacementScore,
+                similarity: Float(similarity)
+            ))
+        }
+        await record(.attempted(
+            result: decisions.isEmpty ? .noChange : .applied,
+            language: attemptLanguage
+        ))
+        return decisions.isEmpty ? nil : VocabularyBoostAudit(decisions: decisions)
     }
 
     // MARK: - Assets

@@ -3,9 +3,10 @@ import FluidAudio
 import Foundation
 
 /// Multilingual streaming dictation backed by NVIDIA Nemotron Unified ASR 0.6B
-/// (25 European languages + auto-detect, int8 FastConformer-RNNT on ANE).
+/// (25 European languages + auto-detect, int8 FastConformer-RNNT on ANE), with
+/// built-in streaming CTC vocabulary boosting when dictating in English.
 /// One leased decoder owns the streaming state until finish/cancel.
-final class NemotronUnifiedAdapter: StreamingDictationTranscriber, @unchecked Sendable {
+final class NemotronUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoostSupporting, @unchecked Sendable {
     let id = "nemotron-unified-multilingual-int8"
     let displayName = "Nemotron Unified (Beta)"
     let description = "25 European languages · transcribes while you speak · Apple Neural Engine"
@@ -22,6 +23,7 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
 
     private let lock = NSLock()
     private var engine: NemotronUnifiedEngine?
+    private var vocabularyBoostEngine: ParakeetVocabularyBoostEngine?
 
     private static let defaultConfig = UnifiedConfig(family: .nemotronMultilingual(.auto))
     private static let repo = UnifiedModelFamily.nemotronMultilingual(.auto).repo
@@ -30,6 +32,10 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
             .appendingPathComponent("FluidAudio/Models", isDirectory: true)
     }
     private static var directory: URL { root.appendingPathComponent(repo.folderName, isDirectory: true) }
+
+    func installVocabularyBoostEngine(_ engine: ParakeetVocabularyBoostEngine?) {
+        lock.withLock { vocabularyBoostEngine = engine }
+    }
 
     var isLoaded: Bool { lock.withLock { engine != nil } }
 
@@ -103,9 +109,18 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
     }
 
     func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder {
-        guard let engine = lock.withLock({ engine }) else { throw TranscriberError.notLoaded }
+        let (engine, boostEngine) = lock.withLock { (self.engine, self.vocabularyBoostEngine) }
+        guard let engine else { throw TranscriberError.notLoaded }
         let resolvedLanguage = Self.mapLanguage(language)
-        return try await engine.acquire(language: resolvedLanguage)
+        let boostAssets = await boostEngine?.streamingAssets(
+            for: language,
+            defaultToEnglishWhenAuto: false
+        )
+        return try await engine.acquire(
+            language: resolvedLanguage,
+            boostEngine: boostEngine,
+            boostAssets: boostAssets
+        )
     }
 
     func transcribe(audioSamples: [Float], language: String?) async throws -> String {
@@ -125,7 +140,8 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
             let result = try await decoder.finish()
             return DetailedTranscription(
                 text: result.text,
-                tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(result.tokenTimings, for: prepared)
+                tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(result.tokenTimings, for: prepared),
+                boostAudit: result.boostAudit
             )
         } catch {
             await decoder.cancel()
@@ -167,6 +183,7 @@ private actor NemotronUnifiedEngine {
     private var manager: StreamingUnifiedAsrManager
     private var loadedLanguage: NemotronUnifiedLanguage
     private let modelDirectory: URL
+    private var configuredBoostFingerprint: [String]?
     private var owner: UUID?
 
     init(
@@ -179,14 +196,20 @@ private actor NemotronUnifiedEngine {
         self.modelDirectory = modelDirectory
     }
 
-    func acquire(language: NemotronUnifiedLanguage) async throws -> NemotronUnifiedDecoder {
+    func acquire(
+        language: NemotronUnifiedLanguage,
+        boostEngine: ParakeetVocabularyBoostEngine?,
+        boostAssets: ParakeetVocabularyBoostEngine.StreamingBoostAssets?
+    ) async throws -> NemotronUnifiedDecoder {
         guard owner == nil else {
             throw TranscriberError.transcriptionFailed("Speech decoder is still finishing")
         }
         let id = UUID()
         owner = id
         do {
-            if language != loadedLanguage {
+            let needsFreshManager = language != loadedLanguage
+                || (boostAssets == nil && configuredBoostFingerprint != nil)
+            if needsFreshManager {
                 let nextManager = StreamingUnifiedAsrManager(
                     config: UnifiedConfig(family: .nemotronMultilingual(language)),
                     encoderPrecision: .int8
@@ -195,10 +218,28 @@ private actor NemotronUnifiedEngine {
                 await manager.cleanup()
                 manager = nextManager
                 loadedLanguage = language
+                configuredBoostFingerprint = nil
             } else {
                 try await manager.reset()
             }
-            return NemotronUnifiedDecoder(manager: manager, engine: self, id: id)
+            if let boostAssets, configuredBoostFingerprint != boostAssets.fingerprint {
+                do {
+                    try await manager.configureVocabularyBoosting(
+                        vocabulary: boostAssets.vocabulary,
+                        ctcModels: boostAssets.ctcModels
+                    )
+                    configuredBoostFingerprint = boostAssets.fingerprint
+                } catch {
+                    // Fail-open: never block dictation when CTC boosting setup fails.
+                }
+            }
+            return NemotronUnifiedDecoder(
+                manager: manager,
+                engine: self,
+                id: id,
+                boostEngine: boostEngine,
+                boostAssets: configuredBoostFingerprint != nil ? boostAssets : nil
+            )
         } catch {
             owner = nil
             throw error
@@ -214,14 +255,25 @@ private actor NemotronUnifiedDecoder: DictationStreamingDecoder {
     let manager: StreamingUnifiedAsrManager
     let engine: NemotronUnifiedEngine
     let id: UUID
+    private let boostEngine: ParakeetVocabularyBoostEngine?
+    private let boostAssets: ParakeetVocabularyBoostEngine.StreamingBoostAssets?
     private var finished = false
     private var sampleCount = 0
     private var accumulatedTimings: [TranscriptTokenTiming] = []
+    private var accumulatedReplacements: [VocabularyRescorer.RescoringResult] = []
 
-    init(manager: StreamingUnifiedAsrManager, engine: NemotronUnifiedEngine, id: UUID) {
+    init(
+        manager: StreamingUnifiedAsrManager,
+        engine: NemotronUnifiedEngine,
+        id: UUID,
+        boostEngine: ParakeetVocabularyBoostEngine?,
+        boostAssets: ParakeetVocabularyBoostEngine.StreamingBoostAssets?
+    ) {
         self.manager = manager
         self.engine = engine
         self.id = id
+        self.boostEngine = boostEngine
+        self.boostAssets = boostAssets
     }
 
     func append(_ samples: [Float]) async throws -> String {
@@ -239,6 +291,9 @@ private actor NemotronUnifiedDecoder: DictationStreamingDecoder {
         try await manager.appendAudio(pcm)
         try await manager.processBufferedAudio()
         drainTimings(await manager.consumeTokenTimings())
+        if boostAssets != nil {
+            accumulatedReplacements.append(contentsOf: await manager.consumeVocabularyReplacements())
+        }
         sampleCount += samples.count
         return await manager.getPartialTranscript()
     }
@@ -247,6 +302,19 @@ private actor NemotronUnifiedDecoder: DictationStreamingDecoder {
         guard !finished else { throw CancellationError() }
         let text = try await manager.finish()
         drainTimings(await manager.consumeTokenTimings())
+        if boostAssets != nil {
+            accumulatedReplacements.append(contentsOf: await manager.consumeVocabularyReplacements())
+        }
+        let audit: VocabularyBoostAudit?
+        if let boostEngine, let boostAssets {
+            audit = await boostEngine.recordStreamingReplacements(
+                accumulatedReplacements,
+                terms: boostAssets.terms,
+                attemptLanguage: boostAssets.attemptLanguage
+            )
+        } else {
+            audit = nil
+        }
         finished = true
         await engine.release(id)
         return DetailedTranscription(
@@ -254,7 +322,8 @@ private actor NemotronUnifiedDecoder: DictationStreamingDecoder {
             tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(
                 accumulatedTimings,
                 originalSampleCount: sampleCount
-            )
+            ),
+            boostAudit: audit
         )
     }
 

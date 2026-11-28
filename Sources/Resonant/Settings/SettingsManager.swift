@@ -126,6 +126,7 @@ extension Defaults.Keys {
     static let meetingTimelineIgnoredEventIDs = Key<[String]>("meetingTimelineIgnoredEventIDs", default: [], suite: AppDefaults.suite)
     static let meetingTimelineAutoRecordEventIDs = Key<[String]>("meetingTimelineAutoRecordEventIDs", default: [], suite: AppDefaults.suite)
     static let passiveVoiceEnrollmentEnabled = Key<Bool>("passiveVoiceEnrollmentEnabled", default: true, suite: AppDefaults.suite)
+    static let meetingVoiceprintLearningEnabled = Key<Bool>("meetingVoiceprintLearningEnabled", default: false, suite: AppDefaults.suite)
 
     // MCP
     static let mcpServerEnabled          = Key<Bool>("mcpServerEnabled",          default: false, suite: AppDefaults.suite)
@@ -962,6 +963,11 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
         }
     }
+    var meetingVoiceprintLearningEnabled: Bool {
+        didSet {
+            Defaults[.meetingVoiceprintLearningEnabled] = meetingVoiceprintLearningEnabled
+        }
+    }
     var meetingUseSelectedMicrophone: Bool {
         didSet {
             Defaults[.meetingUseSelectedMicrophone] = meetingUseSelectedMicrophone
@@ -1326,6 +1332,7 @@ final class SettingsManager {
         meetingAutoStopEnabled   = Defaults[.meetingAutoStopEnabled]
         meetingUseCalendarHints  = Defaults[.meetingUseCalendarHints]
         meetingSaveAudio         = Defaults[.meetingSaveAudio]
+        meetingVoiceprintLearningEnabled = Defaults[.meetingVoiceprintLearningEnabled]
         meetingUseSelectedMicrophone = Defaults[.meetingUseSelectedMicrophone]
         meetingProcessScopedTapsEnabled = Defaults[.meetingProcessScopedTapsEnabled]
         let persistedBackend = MeetingBackendKind(rawValue: Defaults[.meetingTranscriptionBackend]) ?? .parakeet
@@ -1465,6 +1472,7 @@ final class SettingsManager {
         Defaults[.meetingAutoStopEnabled] = meetingAutoStopEnabled
         Defaults[.meetingUseCalendarHints] = meetingUseCalendarHints
         Defaults[.meetingSaveAudio] = meetingSaveAudio
+        Defaults[.meetingVoiceprintLearningEnabled] = meetingVoiceprintLearningEnabled
         Defaults[.meetingUseSelectedMicrophone] = meetingUseSelectedMicrophone
         Defaults[.meetingProcessScopedTapsEnabled] = meetingProcessScopedTapsEnabled
         Defaults[.meetingTranscriptionBackend] = meetingTranscriptionBackend.rawValue

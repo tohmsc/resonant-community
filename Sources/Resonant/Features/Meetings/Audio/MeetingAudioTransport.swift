@@ -29,6 +29,18 @@ enum MeetingAudioTransport: String, Sendable {
         }
     }
 
+    /// True only when system playback can physically leak through open speakers
+    /// into the microphone. Personal/headset transports (Bluetooth, USB, unknown)
+    /// skip the aggressive acoustic short-utterance echo gate.
+    var allowsAcousticEchoGate: Bool {
+        switch self {
+        case .builtIn, .hdmi, .displayPort, .airPlay, .thunderbolt:
+            return true
+        case .bluetooth, .bluetoothLE, .usb, .aggregate, .virtual, .pci, .fireWire, .avb, .continuityCapture, .unknown:
+            return false
+        }
+    }
+
     var displayLabel: String {
         switch self {
         case .builtIn:
@@ -118,5 +130,45 @@ enum MeetingAudioTransportInfo {
         )
         guard status == noErr, let name else { return nil }
         return name.takeRetainedValue() as String
+    }
+
+    /// Best-effort check for whether the current default output device is a
+    /// built-in headphone/headset route (e.g. 3.5 mm jack or name cue) so the
+    /// acoustic echo gate does not delete real user speech on headphones.
+    static func defaultOutputIsHeadphones() -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var deviceID: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address, 0, nil, &size, &deviceID
+        ) == noErr, deviceID != 0 else {
+            return false
+        }
+
+        // CoreAudio standard data-source 4CC for headphones: 'hdpn' (0x6864706e).
+        var dataSourceAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSource: UInt32 = 0
+        var dataSourceSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(deviceID, &dataSourceAddr, 0, nil, &dataSourceSize, &dataSource) == noErr,
+           dataSource == 0x6864706e {
+            return true
+        }
+
+        if let name = deviceName(for: deviceID)?.lowercased() {
+            let cues = ["headphone", "headset", "airpods", "earbud", "earpods", "beats"]
+            if cues.contains(where: { name.contains($0) }) {
+                return true
+            }
+        }
+        return false
     }
 }

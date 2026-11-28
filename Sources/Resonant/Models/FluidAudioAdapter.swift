@@ -4,7 +4,7 @@ import os
 
 /// Wraps FluidAudio's Parakeet v3-family models (CoreML / Apple Neural Engine):
 /// Parakeet TDT v3, Parakeet Ultra, and Underdog Bark 3.0 Clean.
-final class FluidAudioAdapter: Transcriber, @unchecked Sendable {
+final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecked Sendable {
 
     enum Variant: Sendable, Equatable {
         case parakeetV3

@@ -23,12 +23,48 @@ final class MeetingNemotron35LiteBackend: MeetingTranscriptionBackend, @unchecke
     }
 
     func transcribe(_ samples: [Float], locale: Locale) async throws -> String {
+        let segments = try await transcribeSegments(samples, locale: locale)
+        return segments.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func transcribeSegments(_ samples: [Float], locale: Locale) async throws -> [MeetingTranscriptionSegment] {
         guard let manager else {
             throw MeetingTranscriptionBackendError.notPrepared
         }
-        let prepared = try TranscriberAudioSupport.preparedSamples(samples)
-        let result = try await manager.transcribe(audio: prepared)
-        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prepared = try TranscriberAudioSupport.preparedInput(samples)
+        let result = try await manager.transcribe(audio: prepared.preparedSamples)
+        let trimmedText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return [] }
+
+        let sampleRate = Double(DictationAudioAnalyzer.sampleRate)
+        let leadingOffset = Double(prepared.leadingPaddingSampleCount) / sampleRate
+        let rawDuration = Double(prepared.originalSampleCount) / sampleRate
+
+        var rawWords: [MeetingTranscribedWord] = []
+        rawWords.reserveCapacity(result.words.count)
+        for index in result.words.indices {
+            let word = result.words[index]
+            let shiftedStart = max(0, min(rawDuration, word.start - leadingOffset))
+            let rawEnd: Double
+            if index + 1 < result.words.count {
+                let nextStart = max(shiftedStart, min(rawDuration, result.words[index + 1].start - leadingOffset))
+                rawEnd = min(nextStart, shiftedStart + 0.8)
+            } else {
+                rawEnd = min(rawDuration, shiftedStart + 0.5)
+            }
+            rawWords.append(MeetingTranscribedWord(
+                text: word.text,
+                startOffset: shiftedStart,
+                endOffset: max(shiftedStart, rawEnd)
+            ))
+        }
+
+        let alignedWords = MeetingWordSpeakerAligner.alignWords(
+            text: trimmedText,
+            rawWords: rawWords,
+            duration: rawDuration
+        )
+        return [MeetingTranscriptionSegment(text: trimmedText, words: alignedWords)]
     }
 
     func tearDown() async {

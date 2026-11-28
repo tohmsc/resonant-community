@@ -133,4 +133,39 @@ final class MeetingNemotronDiarizerTests: XCTestCase {
             "Expected at least \(expectedSpeakers) speakers in \(audioURL.lastPathComponent)"
         )
     }
+
+    func testSegmenterHysteresisAndContinuousProbabilityMass() {
+        var segmenter = MeetingNemotronDiarizer.Segmenter(
+            numSpeakers: 2,
+            frameSeconds: 0.1,
+            onsetThreshold: 0.55,
+            offsetThreshold: 0.35,
+            minimumSeconds: 0.2
+        )
+
+        // Opens at 0.8 (> 0.55), stays open through 0.42 (> 0.35), closes at 0.20 (<= 0.35).
+        segmenter.append(probabilities: frames([
+            (0.80, 0.05),
+            (0.42, 0.10),
+            (0.75, 0.05),
+            (0.20, 0.85),
+            (0.05, 0.80),
+        ]), frames: 5)
+        segmenter.closeOpenSpans()
+
+        XCTAssertEqual(segmenter.spans.count, 2)
+        XCTAssertEqual(segmenter.spans[0].speakerIndex, 0)
+        XCTAssertEqual(segmenter.spans[0].start, 0.0, accuracy: 0.001)
+        XCTAssertEqual(segmenter.spans[0].end, 0.3, accuracy: 0.001)
+        XCTAssertEqual(segmenter.spans[1].speakerIndex, 1)
+
+        let earlyMass = segmenter.probabilityMassBySpeaker(from: 0.0, to: 0.3)
+        XCTAssertGreaterThan(earlyMass[0] ?? 0, earlyMass[1] ?? 0)
+
+        let lateMass = segmenter.probabilityMassBySpeaker(from: 0.3, to: 0.5)
+        XCTAssertGreaterThan(lateMass[1] ?? 0, lateMass[0] ?? 0)
+
+        // Query wholly beyond the processed timeline must return empty instead of clamping to final frame.
+        XCTAssertTrue(segmenter.probabilityMassBySpeaker(from: 0.6, to: 1.2).isEmpty)
+    }
 }

@@ -4302,6 +4302,10 @@ final class AppState {
             )
         }
         await Task.detached(priority: .utility) {
+            let vault = MeetingVoiceprintVault()
+            for id in ids {
+                vault.removeAllContributions(forMeetingID: id)
+            }
             for item in snapshots {
                 DataStore.removeMeetingFiles(
                     markdownPath: item.markdownPath,
@@ -5134,7 +5138,7 @@ final class AppState {
     var vocabularyBoostRuntimeState: VocabularyBoostRuntimeState {
         VocabularyBoostRuntimeState.resolve(
             enabled: settingsManager.vocabularyBoostEnabled,
-            liveAdapterSupportsBoosting: modelRegistry.active is FluidAudioAdapter,
+            liveAdapterSupportsBoosting: modelRegistry.active is any VocabularyBoostSupporting,
             lowLatencyMode: settingsManager.lowLatencyMode,
             selectedLanguage: settingsManager.transcriptionLanguage,
             eligibleTermCount: vocabularyBoostEligibleTermCount,
@@ -5187,9 +5191,8 @@ final class AppState {
     /// or editing the dictionary needs no re-wiring. Instant-on affects the
     /// microphone lifecycle and does not disable the user's vocabulary.
     private func installVocabularyBoostEngine() {
-        guard let adapter = modelRegistry.all
-            .compactMap({ $0 as? FluidAudioAdapter })
-            .first else { return }
+        let adapters = modelRegistry.all.compactMap { $0 as? any VocabularyBoostSupporting }
+        guard !adapters.isEmpty else { return }
         let engine = ParakeetVocabularyBoostEngine(
             termsProvider: { [weak self] in
                 self?.currentVocabularyBoostTerms() ?? []
@@ -5203,7 +5206,9 @@ final class AppState {
             attemptRecorder: vocabularyBoostAttemptRecorder
         )
         vocabularyBoostEngine = engine
-        adapter.installVocabularyBoostEngine(engine)
+        for adapter in adapters {
+            adapter.installVocabularyBoostEngine(engine)
+        }
         reconcileVocabularyBoostHelperEligibility()
     }
 
@@ -5274,7 +5279,7 @@ final class AppState {
     /// AppState closes that branch at each transcription entry point.
     private func recordUnsupportedVocabularyBoostAdapterAttemptIfNeeded() async {
         guard let activeAdapter = modelRegistry.active,
-              !(activeAdapter is FluidAudioAdapter) else { return }
+              !(activeAdapter is any VocabularyBoostSupporting) else { return }
         await vocabularyBoostAttemptRecorder.record(
             VocabularyBoostAttemptRouter.unsupportedAdapterOutcome(
                 enabled: settingsManager.vocabularyBoostEnabled
@@ -11178,6 +11183,8 @@ final class AppState {
         statsTracker.clearWorkspaceData()
         streakTracker.clearWorkspaceData()
         try? MeetingVoiceProfileStore().deleteEnrollment()
+        try? MeetingVoiceprintVault().deleteAll()
+        MeetingRecorderManager.sweepOrphanedMeetingAudioDirectory(excludingActiveSessionID: nil)
 
         selectedMemoID = nil
         selectedFeedItemID = nil

@@ -9,15 +9,16 @@ struct MeetingSessionLifecycle {
     private(set) var isRecording = false
     private(set) var isFinalizing = false
     private(set) var isStartingSession = false
+    private(set) var isDiscarding = false
     private(set) var activeSession: MeetingSessionInfo?
     private(set) var recordingStartedAt: Date?
 
     var canStartSession: Bool {
-        !isRecording && !isFinalizing && !isStartingSession
+        !isRecording && !isFinalizing && !isStartingSession && !isDiscarding
     }
 
     var canImportAudio: Bool {
-        !isRecording && !isFinalizing && !isStartingSession
+        !isRecording && !isFinalizing && !isStartingSession && !isDiscarding
     }
 
     @discardableResult
@@ -45,7 +46,7 @@ struct MeetingSessionLifecycle {
 
     @discardableResult
     mutating func beginEndingSession() -> MeetingSessionInfo? {
-        guard !isFinalizing else { return nil }
+        guard !isFinalizing, !isDiscarding else { return nil }
         guard isRecording, let session = activeSession else {
             clearInconsistentSession()
             return nil
@@ -66,9 +67,12 @@ struct MeetingSessionLifecycle {
 
     @discardableResult
     mutating func beginDiscardingSession() -> MeetingSessionInfo? {
-        guard isRecording, let session = activeSession else { return nil }
+        guard isRecording, !isDiscarding, let session = activeSession else { return nil }
         isRecording = false
         isFinalizing = false
+        isDiscarding = true
+        activeSession = nil
+        recordingStartedAt = nil
         return session
     }
 
@@ -136,6 +140,7 @@ struct MeetingSessionLifecycle {
         isRecording = false
         isFinalizing = false
         isStartingSession = false
+        isDiscarding = false
         activeSession = nil
         recordingStartedAt = nil
     }

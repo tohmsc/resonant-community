@@ -126,4 +126,61 @@ final class MeetingEchoSuppressorTests: XCTestCase {
 
         XCTAssertEqual(mic.count, 1)
     }
+
+    // MARK: - Acoustic Short-Utterance Gate
+
+    func testAcousticGateSuppressesShortEchoBleedButKeepsDirectUserBackchannel() {
+        let gate = MeetingAcousticEchoGate()
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        gate.recordSystemUtterance(utterance("yeah okay let us move forward", speaker: .them, at: 1_000))
+        // Strong loudspeaker playback (0.20) leaking weakly into mic (0.04 => ratio 0.20 < 0.85).
+        gate.recordSystemEnergy(samples: [Float](repeating: 0.20, count: 800), uptime: 500.0)
+        gate.recordMicEnergy(samples: [Float](repeating: 0.04, count: 800), uptime: 500.0)
+
+        XCTAssertTrue(gate.shouldSuppressShortMicEcho(
+            micText: "yeah okay",
+            micTimestamp: now.addingTimeInterval(0.3),
+            micStartUptime: 500.0,
+            micEndUptime: 500.2
+        ))
+
+        // Direct user backchannel at 510s: user speaks loudly into mic (0.35 vs system 0.08 => ratio > 0.85).
+        gate.recordSystemUtterance(utterance("yeah sounds good", speaker: .them, at: 1_010))
+        gate.recordSystemEnergy(samples: [Float](repeating: 0.08, count: 800), uptime: 510.0)
+        gate.recordMicEnergy(samples: [Float](repeating: 0.35, count: 800), uptime: 510.0)
+
+        XCTAssertFalse(gate.shouldSuppressShortMicEcho(
+            micText: "yeah",
+            micTimestamp: now.addingTimeInterval(10.2),
+            micStartUptime: 510.0,
+            micEndUptime: 510.2
+        ))
+    }
+
+    func testAcousticGatePreservesRealReplyWithUncorrelatedEnvelopeAndModerateMicRatio() {
+        let gate = MeetingAcousticEchoGate()
+        let now = Date(timeIntervalSince1970: 2_000)
+
+        // System plays loud phrase at [100.00, 100.10], then goes quiet while user speaks
+        // overlapping "okay" at [100.15, 100.25] with mic 0.14 vs earlier sys peak 0.25.
+        gate.recordSystemUtterance(utterance("is that okay", speaker: .them, at: 2_000))
+        gate.recordSystemEnergy(samples: [Float](repeating: 0.25, count: 800), uptime: 100.00)
+        gate.recordSystemEnergy(samples: [Float](repeating: 0.24, count: 800), uptime: 100.05)
+        gate.recordSystemEnergy(samples: [Float](repeating: 0.01, count: 800), uptime: 100.15)
+        gate.recordSystemEnergy(samples: [Float](repeating: 0.01, count: 800), uptime: 100.20)
+        gate.recordMicEnergy(samples: [Float](repeating: 0.14, count: 800), uptime: 100.15)
+        gate.recordMicEnergy(samples: [Float](repeating: 0.14, count: 800), uptime: 100.20)
+
+        XCTAssertFalse(gate.shouldSuppressShortMicEcho(
+            micText: "okay",
+            micTimestamp: now.addingTimeInterval(0.20),
+            micStartUptime: 100.15,
+            micEndUptime: 100.25
+        ))
+
+        XCTAssertFalse(MeetingAudioTransport.bluetooth.allowsAcousticEchoGate)
+        XCTAssertFalse(MeetingAudioTransport.usb.allowsAcousticEchoGate)
+        XCTAssertTrue(MeetingAudioTransport.builtIn.allowsAcousticEchoGate)
+    }
 }

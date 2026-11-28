@@ -37,6 +37,7 @@ actor MeetingSessionWriter {
         utterances.append(utterance)
 
         let record = MeetingSessionRecord(
+            id: utterance.id,
             speaker: utterance.speaker,
             text: utterance.text,
             timestamp: utterance.timestamp,
@@ -81,6 +82,7 @@ actor MeetingSessionWriter {
                 continue
             }
             utterances.append(MeetingUtterance(
+                id: record.id ?? UUID(),
                 text: record.text,
                 speaker: record.speaker,
                 timestamp: record.timestamp,

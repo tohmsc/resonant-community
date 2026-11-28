@@ -4,6 +4,11 @@ import UniformTypeIdentifiers
 
 /// Spacious Granola-inspired meetings workspace pairing a clean folder/search
 /// left navigation rail with a generous rich-note document & Ask Meeting pane.
+@MainActor
+private enum MeetingAliasVoiceprintQueue {
+    static var pendingTask: Task<Void, Never>?
+}
+
 struct MeetingsTabView: View {
     @Environment(AppState.self) private var appState
     private static let autosaveDelay: Duration = .milliseconds(700)
@@ -1281,8 +1286,74 @@ struct MeetingsTabView: View {
             }
         }
         refreshSearchMatches()
+        enrollVoiceprintsFromRenamedAliases(
+            meetingID: snapshot.meetingID,
+            previousAliases: snapshot.previousAliases,
+            newAliases: snapshot.speakerAliases,
+            attendeeNames: existingEntry?.attendeeNames ?? [],
+            attendeeEmails: existingEntry?.attendeeEmails ?? []
+        )
         if reloadTimeline {
             await loadMeetings()
+        }
+    }
+
+    private func enrollVoiceprintsFromRenamedAliases(
+        meetingID: UUID,
+        previousAliases: MeetingSpeakerAliasMap,
+        newAliases: MeetingSpeakerAliasMap,
+        attendeeNames: [String],
+        attendeeEmails: [String]
+    ) {
+        guard SettingsManager.shared.meetingVoiceprintLearningEnabled else { return }
+
+        let allParticipantKeys = Set(previousAliases.keys).union(newAliases.keys)
+            .filter { $0.hasPrefix("participant:") }
+        var changedAliases: [(storageKey: String, previousName: String?, newName: String?)] = []
+        for key in allParticipantKeys.sorted() {
+            let prev = previousAliases[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let next = newAliases[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normPrev = (prev?.isEmpty == false) ? prev : nil
+            let normNext = (next?.isEmpty == false) ? next : nil
+            guard normPrev != normNext else { continue }
+            changedAliases.append((storageKey: key, previousName: normPrev, newName: normNext))
+        }
+        guard !changedAliases.isEmpty else { return }
+
+        let attendeePairs = MeetingPerson.pair(names: attendeeNames, emails: attendeeEmails)
+        let vault = MeetingVoiceprintVault()
+        let clearGeneration = vault.currentClearGeneration()
+
+        let previousTask = MeetingAliasVoiceprintQueue.pendingTask
+        MeetingAliasVoiceprintQueue.pendingTask = Task.detached(priority: .utility) {
+            _ = await previousTask?.value
+            func resolvedEmail(for displayName: String) -> String? {
+                let matchingEmails = attendeePairs.compactMap { person -> String? in
+                    guard person.name?.caseInsensitiveCompare(displayName) == .orderedSame
+                            || person.email?.caseInsensitiveCompare(displayName) == .orderedSame else {
+                        return nil
+                    }
+                    return person.email
+                }
+                return Set(matchingEmails).count == 1 ? matchingEmails.first : nil
+            }
+
+            let clusters = vault.loadMeetingClusterEmbeddings(meetingID: meetingID) ?? []
+            let clusterByKey = Dictionary(uniqueKeysWithValues: clusters.map { ($0.storageKey, $0) })
+
+            for item in changedAliases {
+                let cluster = clusterByKey[item.storageKey]
+                _ = try? vault.replaceMeetingContribution(
+                    meetingID: meetingID,
+                    previousDisplayName: item.previousName,
+                    previousEmail: item.previousName.flatMap { resolvedEmail(for: $0) },
+                    newDisplayName: item.newName,
+                    newEmail: item.newName.flatMap { resolvedEmail(for: $0) },
+                    embedding: cluster?.embedding,
+                    speechSeconds: cluster?.cleanSpeechSeconds ?? 0,
+                    expectedClearGeneration: clearGeneration
+                )
+            }
         }
     }
 

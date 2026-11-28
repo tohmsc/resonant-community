@@ -29,7 +29,8 @@ final class MeetingNemotronDiarizer: MeetingSpeakerAttributing, @unchecked Senda
     /// user downloads one model.
     static let config = Nemotron3Config.fast32
 
-    private static let activityThreshold: Float = 0.5
+    private static let onsetThreshold: Float = 0.55
+    private static let offsetThreshold: Float = 0.35
     private static let minimumSpanSeconds: Float = 0.2
     private static let repeatedIssueLogInterval = 10
 
@@ -38,7 +39,8 @@ final class MeetingNemotronDiarizer: MeetingSpeakerAttributing, @unchecked Senda
     private var segmenter = Segmenter(
         numSpeakers: config.numSpeakers,
         frameSeconds: config.outputFrameSeconds,
-        threshold: activityThreshold,
+        onsetThreshold: onsetThreshold,
+        offsetThreshold: offsetThreshold,
         minimumSeconds: minimumSpanSeconds
     )
     private var processErrorCount = 0
@@ -174,11 +176,39 @@ final class MeetingNemotronDiarizer: MeetingSpeakerAttributing, @unchecked Senda
         return .participant(id: "SPEAKER_\(index)")
     }
 
+    func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float] {
+        let masses = lock.withLock {
+            segmenter.probabilityMassBySpeaker(from: startTime, to: endTime)
+        }
+        var mapped: [MeetingSpeaker: Float] = [:]
+        mapped.reserveCapacity(masses.count)
+        for (speakerIndex, mass) in masses where mass > 0 {
+            mapped[.participant(id: "SPEAKER_\(speakerIndex)")] = mass
+        }
+        return mapped
+    }
+
+    private static let minimumContinuousDominantProbability: Float = 0.25
+
     /// The slot that spoke most between `startTime` and `endTime`, counting
-    /// spans still in progress on the live path.
+    /// continuous frame probability mass above noise floor (or closed+open spans as fallback).
     func dominantSpeakerIndex(from startTime: Float, to endTime: Float) -> Int? {
-        let spans = lock.withLock { segmenter.spansIncludingOpen }
+        let (masses, spans) = lock.withLock {
+            (
+                segmenter.probabilityMassBySpeaker(from: startTime, to: endTime),
+                segmenter.spansIncludingOpen
+            )
+        }
+        if let best = masses.max(by: { lhs, rhs in
+            lhs.value != rhs.value ? lhs.value < rhs.value : lhs.key > rhs.key
+        }), best.value >= Self.minimumContinuousDominantProbability {
+            return best.key
+        }
         return Self.dominantSpeaker(in: spans, from: startTime, to: endTime)
+    }
+
+    func allSpeakerSpans() -> [SpeakerSpan] {
+        lock.withLock { segmenter.spansIncludingOpen }
     }
 
     /// The speaker whose spans overlap `[startTime, endTime]` the most.
@@ -225,22 +255,42 @@ final class MeetingNemotronDiarizer: MeetingSpeakerAttributing, @unchecked Senda
 
 extension MeetingNemotronDiarizer {
     /// Turns streamed per-frame speaker probabilities into spans as chunks
-    /// arrive. Same rule as `Nemotron3Diarizer.segments`: a slot is active
-    /// above `threshold`, and runs shorter than `minimumSeconds` are dropped.
+    /// arrive using hysteresis (`onsetThreshold` to open, `offsetThreshold` to
+    /// close) while preserving quantized frame probabilities for word-level queries.
     struct Segmenter {
         let numSpeakers: Int
         let frameSeconds: Float
-        let threshold: Float
+        let onsetThreshold: Float
+        let offsetThreshold: Float
         let minimumSeconds: Float
 
         private(set) var spans: [SpeakerSpan] = []
         private var openStartFrame: [Int?]
         private var frameCount = 0
+        /// Frame-major quantized probabilities (`[frame * numSpeakers + speaker]`), 0...255.
+        private var quantizedProbabilities: [UInt8] = []
 
         init(numSpeakers: Int, frameSeconds: Float, threshold: Float, minimumSeconds: Float) {
+            self.init(
+                numSpeakers: numSpeakers,
+                frameSeconds: frameSeconds,
+                onsetThreshold: threshold,
+                offsetThreshold: threshold,
+                minimumSeconds: minimumSeconds
+            )
+        }
+
+        init(
+            numSpeakers: Int,
+            frameSeconds: Float,
+            onsetThreshold: Float,
+            offsetThreshold: Float,
+            minimumSeconds: Float
+        ) {
             self.numSpeakers = numSpeakers
             self.frameSeconds = frameSeconds
-            self.threshold = threshold
+            self.onsetThreshold = onsetThreshold
+            self.offsetThreshold = min(onsetThreshold, offsetThreshold)
             self.minimumSeconds = minimumSeconds
             openStartFrame = Array(repeating: nil, count: numSpeakers)
         }
@@ -264,18 +314,64 @@ extension MeetingNemotronDiarizer {
 
         /// `probabilities` is `[frames * numSpeakers]`, frame-major.
         mutating func append(probabilities: [Float], frames: Int) {
+            guard frames > 0, numSpeakers > 0 else { return }
+            quantizedProbabilities.reserveCapacity(quantizedProbabilities.count + frames * numSpeakers)
             for frame in 0..<frames {
                 let absoluteFrame = frameCount + frame
                 for speaker in 0..<numSpeakers {
-                    let active = probabilities[frame * numSpeakers + speaker] > threshold
-                    if active, openStartFrame[speaker] == nil {
-                        openStartFrame[speaker] = absoluteFrame
-                    } else if !active, let start = openStartFrame[speaker] {
+                    let raw = probabilities[frame * numSpeakers + speaker]
+                    let clamped = raw.isFinite ? min(1, max(0, raw)) : 0
+                    quantizedProbabilities.append(UInt8((clamped * 255).rounded()))
+
+                    if openStartFrame[speaker] == nil {
+                        if clamped > onsetThreshold {
+                            openStartFrame[speaker] = absoluteFrame
+                        }
+                    } else if clamped <= offsetThreshold, let start = openStartFrame[speaker] {
                         close(speaker: speaker, from: start, to: absoluteFrame)
                     }
                 }
             }
             frameCount += frames
+        }
+
+        /// Integrates continuous frame probabilities per speaker in `[startTime, endTime]`
+        /// intersected with the processed timeline `[0, elapsedSeconds]`, ignoring values
+        /// at or below `noiseFloor`.
+        func probabilityMassBySpeaker(
+            from startTime: Float,
+            to endTime: Float,
+            noiseFloor: Float = 0.15
+        ) -> [Int: Float] {
+            guard frameCount > 0, frameSeconds > 0, endTime > startTime else { return [:] }
+            let totalSeconds = Float(frameCount) * frameSeconds
+            let clampedStart = max(0, startTime)
+            let clampedEnd = min(totalSeconds, endTime)
+            guard clampedEnd > clampedStart else { return [:] }
+
+            let startFrame = max(0, min(frameCount - 1, Int((clampedStart / frameSeconds).rounded(.down))))
+            let endFrame = max(startFrame + 1, min(frameCount, Int((clampedEnd / frameSeconds).rounded(.up))))
+            guard endFrame > startFrame else { return [:] }
+
+            let quantizedFloor = UInt8((min(1, max(0, noiseFloor)) * 255).rounded())
+            var sums = [Float](repeating: 0, count: numSpeakers)
+
+            for frame in startFrame..<endFrame {
+                let base = frame * numSpeakers
+                for speaker in 0..<numSpeakers {
+                    let q = quantizedProbabilities[base + speaker]
+                    if q > quantizedFloor {
+                        sums[speaker] += Float(q) / 255.0
+                    }
+                }
+            }
+
+            let count = Float(endFrame - startFrame)
+            var result: [Int: Float] = [:]
+            for speaker in 0..<numSpeakers where sums[speaker] > 0 {
+                result[speaker] = sums[speaker] / count
+            }
+            return result
         }
 
         mutating func closeOpenSpans() {
@@ -290,6 +386,7 @@ extension MeetingNemotronDiarizer {
             spans = []
             openStartFrame = Array(repeating: nil, count: numSpeakers)
             frameCount = 0
+            quantizedProbabilities.removeAll(keepingCapacity: false)
         }
 
         private mutating func close(speaker: Int, from start: Int, to end: Int) {

@@ -5,8 +5,9 @@ import Foundation
 /// English real-time streaming dictation backed by NVIDIA Parakeet Unified 0.6B
 /// (`nvidia/parakeet-unified-en-0.6b`, int8 FastConformer-RNNT on ANE).
 /// Uses the `[70, 7, 7]` (1120 ms) chunked-attention tier — FluidAudio's
-/// lowest-WER English streaming tier — with native punctuation/capitalization.
-final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Sendable {
+/// lowest-WER English streaming tier — with native punctuation/capitalization
+/// and built-in streaming CTC vocabulary boosting.
+final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoostSupporting, @unchecked Sendable {
     let id = "parakeet-unified-en-1120"
     let displayName = "Parakeet Unified (English)"
     let description = "Best English streaming · transcribes while you speak · Apple Neural Engine"
@@ -19,6 +20,7 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
 
     private let lock = NSLock()
     private var engine: ParakeetUnifiedEngine?
+    private var vocabularyBoostEngine: ParakeetVocabularyBoostEngine?
 
     static let streamingConfig = UnifiedConfig(
         leftFrames: 70,
@@ -33,6 +35,10 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
             .appendingPathComponent("FluidAudio/Models", isDirectory: true)
     }
     private static var directory: URL { root.appendingPathComponent(repo.folderName, isDirectory: true) }
+
+    func installVocabularyBoostEngine(_ engine: ParakeetVocabularyBoostEngine?) {
+        lock.withLock { vocabularyBoostEngine = engine }
+    }
 
     var isLoaded: Bool { lock.withLock { engine != nil } }
 
@@ -64,7 +70,9 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
             try await manager.loadModels(to: Self.root) { onProgress(ModelDownloadProgress($0)) }
         }
-        lock.withLock { engine = ParakeetUnifiedEngine(manager: manager) }
+        lock.withLock {
+            engine = ParakeetUnifiedEngine(manager: manager, modelDirectory: Self.directory)
+        }
     }
 
     func load() async throws {
@@ -75,7 +83,9 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
             encoderPrecision: .int8
         )
         try await manager.loadModels(from: Self.directory)
-        lock.withLock { engine = ParakeetUnifiedEngine(manager: manager) }
+        lock.withLock {
+            engine = ParakeetUnifiedEngine(manager: manager, modelDirectory: Self.directory)
+        }
     }
 
     func unload() { lock.withLock { engine = nil } }
@@ -91,8 +101,13 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
                 "Parakeet Unified (English) supports English. Choose another model for this language."
             )
         }
-        guard let engine = lock.withLock({ engine }) else { throw TranscriberError.notLoaded }
-        return try await engine.acquire()
+        let (engine, boostEngine) = lock.withLock { (self.engine, self.vocabularyBoostEngine) }
+        guard let engine else { throw TranscriberError.notLoaded }
+        let boostAssets = await boostEngine?.streamingAssets(
+            for: language,
+            defaultToEnglishWhenAuto: true
+        )
+        return try await engine.acquire(boostEngine: boostEngine, boostAssets: boostAssets)
     }
 
     func transcribe(audioSamples: [Float], language: String?) async throws -> String {
@@ -112,7 +127,8 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
             let result = try await decoder.finish()
             return DetailedTranscription(
                 text: result.text,
-                tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(result.tokenTimings, for: prepared)
+                tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(result.tokenTimings, for: prepared),
+                boostAudit: result.boostAudit
             )
         } catch {
             await decoder.cancel()
@@ -151,22 +167,60 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, @unchecked Se
 }
 
 private actor ParakeetUnifiedEngine {
-    private let manager: StreamingUnifiedAsrManager
+    private var manager: StreamingUnifiedAsrManager
+    private let modelDirectory: URL
+    private var configuredBoostFingerprint: [String]?
     private var owner: UUID?
 
-    init(manager: StreamingUnifiedAsrManager) {
+    init(manager: StreamingUnifiedAsrManager, modelDirectory: URL) {
         self.manager = manager
+        self.modelDirectory = modelDirectory
     }
 
-    func acquire() async throws -> ParakeetUnifiedDecoder {
+    func acquire(
+        boostEngine: ParakeetVocabularyBoostEngine?,
+        boostAssets: ParakeetVocabularyBoostEngine.StreamingBoostAssets?
+    ) async throws -> ParakeetUnifiedDecoder {
         guard owner == nil else {
             throw TranscriberError.transcriptionFailed("Speech decoder is still finishing")
         }
         let id = UUID()
         owner = id
         do {
-            try await manager.reset()
-            return ParakeetUnifiedDecoder(manager: manager, engine: self, id: id)
+            if let boostAssets {
+                try await manager.reset()
+                if configuredBoostFingerprint != boostAssets.fingerprint {
+                    do {
+                        try await manager.configureVocabularyBoosting(
+                            vocabulary: boostAssets.vocabulary,
+                            ctcModels: boostAssets.ctcModels
+                        )
+                        configuredBoostFingerprint = boostAssets.fingerprint
+                    } catch {
+                        // Fail-open: never block dictation when CTC boosting setup fails.
+                    }
+                }
+            } else if configuredBoostFingerprint != nil {
+                // StreamingUnifiedAsrManager has no clearVocabularyBoosting(); reload clean
+                // from local cache so toggling vocabulary boost off takes effect immediately.
+                let cleanManager = StreamingUnifiedAsrManager(
+                    config: ParakeetUnifiedAdapter.streamingConfig,
+                    encoderPrecision: .int8
+                )
+                try await cleanManager.loadModels(from: modelDirectory)
+                await manager.cleanup()
+                manager = cleanManager
+                configuredBoostFingerprint = nil
+            } else {
+                try await manager.reset()
+            }
+            return ParakeetUnifiedDecoder(
+                manager: manager,
+                engine: self,
+                id: id,
+                boostEngine: boostEngine,
+                boostAssets: configuredBoostFingerprint != nil ? boostAssets : nil
+            )
         } catch {
             owner = nil
             throw error
@@ -182,14 +236,25 @@ private actor ParakeetUnifiedDecoder: DictationStreamingDecoder {
     let manager: StreamingUnifiedAsrManager
     let engine: ParakeetUnifiedEngine
     let id: UUID
+    private let boostEngine: ParakeetVocabularyBoostEngine?
+    private let boostAssets: ParakeetVocabularyBoostEngine.StreamingBoostAssets?
     private var finished = false
     private var sampleCount = 0
     private var accumulatedTimings: [TranscriptTokenTiming] = []
+    private var accumulatedReplacements: [VocabularyRescorer.RescoringResult] = []
 
-    init(manager: StreamingUnifiedAsrManager, engine: ParakeetUnifiedEngine, id: UUID) {
+    init(
+        manager: StreamingUnifiedAsrManager,
+        engine: ParakeetUnifiedEngine,
+        id: UUID,
+        boostEngine: ParakeetVocabularyBoostEngine?,
+        boostAssets: ParakeetVocabularyBoostEngine.StreamingBoostAssets?
+    ) {
         self.manager = manager
         self.engine = engine
         self.id = id
+        self.boostEngine = boostEngine
+        self.boostAssets = boostAssets
     }
 
     func append(_ samples: [Float]) async throws -> String {
@@ -207,6 +272,9 @@ private actor ParakeetUnifiedDecoder: DictationStreamingDecoder {
         try await manager.appendAudio(pcm)
         try await manager.processBufferedAudio()
         drainTimings(await manager.consumeTokenTimings())
+        if boostAssets != nil {
+            accumulatedReplacements.append(contentsOf: await manager.consumeVocabularyReplacements())
+        }
         sampleCount += samples.count
         return await manager.getPartialTranscript()
     }
@@ -215,6 +283,19 @@ private actor ParakeetUnifiedDecoder: DictationStreamingDecoder {
         guard !finished else { throw CancellationError() }
         let text = try await manager.finish()
         drainTimings(await manager.consumeTokenTimings())
+        if boostAssets != nil {
+            accumulatedReplacements.append(contentsOf: await manager.consumeVocabularyReplacements())
+        }
+        let audit: VocabularyBoostAudit?
+        if let boostEngine, let boostAssets {
+            audit = await boostEngine.recordStreamingReplacements(
+                accumulatedReplacements,
+                terms: boostAssets.terms,
+                attemptLanguage: boostAssets.attemptLanguage
+            )
+        } else {
+            audit = nil
+        }
         finished = true
         await engine.release(id)
         return DetailedTranscription(
@@ -222,7 +303,8 @@ private actor ParakeetUnifiedDecoder: DictationStreamingDecoder {
             tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(
                 accumulatedTimings,
                 originalSampleCount: sampleCount
-            )
+            ),
+            boostAudit: audit
         )
     }
 

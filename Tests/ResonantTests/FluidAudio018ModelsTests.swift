@@ -114,6 +114,25 @@ final class FluidAudio018ModelsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testVocabularyBoostSupportAcrossParakeetAndUnifiedAdapters() {
+        let registry = ModelRegistry()
+        let boostSupportedIDs = Set(
+            registry.all
+                .filter { $0 is any VocabularyBoostSupporting }
+                .map(\.id)
+        )
+        XCTAssertTrue(boostSupportedIDs.contains("parakeet-tdt-0.6b-v3"))
+        XCTAssertTrue(boostSupportedIDs.contains("parakeet-ultra-0.6b"))
+        #if arch(arm64)
+        XCTAssertTrue(boostSupportedIDs.contains("parakeet-unified-en-1120"))
+        XCTAssertTrue(boostSupportedIDs.contains("nemotron-unified-multilingual-int8"))
+        #endif
+        if #available(macOS 15, *) {
+            XCTAssertTrue(boostSupportedIDs.contains("bark-3.0-clean"))
+        }
+    }
+
     // MARK: - Paradee-8M v1.3 WAV encoding
 
     func testVoiceFeedbackEncodeWAVProducesValidPlayableHeader() throws {

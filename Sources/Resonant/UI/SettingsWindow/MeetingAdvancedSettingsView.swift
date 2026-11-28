@@ -15,6 +15,12 @@ struct MeetingAdvancedSettingsView: View {
     @State private var recordingModelDownloading = false
     @State private var recordingModelProgress = 0.0
     @State private var recordingModelError: String?
+    @State private var offlineDiarizerDownloaded = MeetingOfflineDiarizer.isDownloaded()
+    @State private var offlineDiarizerDownloading = false
+    @State private var offlineDiarizerProgress = 0.0
+    @State private var offlineDiarizerError: String?
+    @State private var savedVoiceprintCount = MeetingVoiceprintVault().voiceprintCount
+    @State private var voiceprintVaultCorrupt = MeetingVoiceprintVault().isVaultCorrupt
     @State private var voiceProfileEnrolled = MeetingVoiceProfileStore().hasEnrollment
 
     private let voiceProfileRefreshTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
@@ -45,7 +51,7 @@ struct MeetingAdvancedSettingsView: View {
                     isEnabled: settings.meetingRecordingEnabled,
                     disabledMessage: "Enable meeting recording to download speaker models."
                 ) {
-                    speakerModelSection()
+                    speakerModelSection(settings: settings)
                 }
             }
             .id(SettingsAnchor.meetingSpeakerModel)
@@ -66,12 +72,25 @@ struct MeetingAdvancedSettingsView: View {
         .onAppear {
             speakerModelDownloaded = MeetingSpeakerDiarizer.isDownloaded()
             recordingModelDownloaded = MeetingNemotronDiarizer.isDownloaded()
+            offlineDiarizerDownloaded = MeetingOfflineDiarizer.isDownloaded()
+            let vault = MeetingVoiceprintVault()
+            savedVoiceprintCount = vault.voiceprintCount
+            voiceprintVaultCorrupt = vault.isVaultCorrupt
             voiceProfileEnrolled = MeetingVoiceProfileStore().hasEnrollment
         }
         .onReceive(voiceProfileRefreshTimer) { _ in
             let current = MeetingVoiceProfileStore().hasEnrollment
             if current != voiceProfileEnrolled {
                 voiceProfileEnrolled = current
+            }
+            let vault = MeetingVoiceprintVault()
+            let currentCount = vault.voiceprintCount
+            if currentCount != savedVoiceprintCount {
+                savedVoiceprintCount = currentCount
+            }
+            let currentCorrupt = vault.isVaultCorrupt
+            if currentCorrupt != voiceprintVaultCorrupt {
+                voiceprintVaultCorrupt = currentCorrupt
             }
         }
     }
@@ -215,8 +234,9 @@ struct MeetingAdvancedSettingsView: View {
     }
 
     @ViewBuilder
-    private func speakerModelSection() -> some View {
-        let saveAudioEnabled = appState.settingsManager.saveAudioEnabled
+    private func speakerModelSection(settings: SettingsManager) -> some View {
+        @Bindable var bindableSettings = settings
+        let saveAudioEnabled = settings.saveAudioEnabled
 
         SettingsValueRow(
             "Room speaker model",
@@ -293,6 +313,53 @@ struct MeetingAdvancedSettingsView: View {
             }
         }
 
+        if MeetingOfflineDiarizer.isSupportedOS {
+            SettingsRowDivider()
+            SettingsValueRow(
+                "Enhanced speaker & voice recognition",
+                detail: "Pyannote + WeSpeaker VBx. Unlimited speakers and eliminates long-call drift on Zoom, Teams, Meet, and imported audio. ~50 MB."
+            ) {
+                HStack(spacing: 8) {
+                    if offlineDiarizerDownloading {
+                        ProgressView(value: offlineDiarizerProgress)
+                            .progressViewStyle(.linear)
+                            .frame(width: 120)
+                        Text("\(Int(offlineDiarizerProgress * 100))%")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    } else if offlineDiarizerDownloaded {
+                        SettingsStatusPill(
+                            title: "Ready",
+                            detail: "Calls & imports",
+                            systemImage: "checkmark.circle.fill",
+                            tint: .green
+                        )
+                    } else {
+                        Button("Download") {
+                            Task { await downloadOfflineDiarizer() }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+
+            if let offlineDiarizerError {
+                SettingsRowDivider()
+                SettingsSectionBody {
+                    SettingsCallout(offlineDiarizerError, tone: .warning)
+                }
+            }
+
+            SettingsRowDivider()
+            SettingsToggleRow(
+                "Learn participant voiceprints",
+                detail: "Optional. Stores local voiceprints on this Mac from corroborated calls and manual speaker labels so returning speakers are recognized automatically.",
+                isOn: $bindableSettings.meetingVoiceprintLearningEnabled
+            )
+        }
+
         SettingsRowDivider()
         SettingsValueRow(
             "Your voice",
@@ -304,6 +371,23 @@ struct MeetingAdvancedSettingsView: View {
                 systemImage: voiceProfileStatusIcon(saveAudioEnabled: saveAudioEnabled),
                 tint: voiceProfileStatusTint(saveAudioEnabled: saveAudioEnabled)
             )
+        }
+
+        if savedVoiceprintCount > 0 || voiceprintVaultCorrupt {
+            SettingsRowDivider()
+            SettingsValueRow(
+                "Participant voiceprints",
+                detail: voiceprintVaultCorrupt
+                    ? "Stored participant voiceprints file appears damaged. Reset to clear it."
+                    : "Saved locally on this Mac from corroborated calls and manual speaker labels (\(savedVoiceprintCount) \(savedVoiceprintCount == 1 ? "person" : "people"))."
+            ) {
+                Button("Reset") {
+                    try? MeetingVoiceprintVault().deleteAll()
+                    savedVoiceprintCount = 0
+                    voiceprintVaultCorrupt = false
+                }
+                .controlSize(.small)
+            }
         }
     }
 
@@ -385,6 +469,27 @@ struct MeetingAdvancedSettingsView: View {
             recordingModelDownloaded = MeetingNemotronDiarizer.isDownloaded()
         } catch {
             recordingModelError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func downloadOfflineDiarizer() async {
+        guard !offlineDiarizerDownloaded, !offlineDiarizerDownloading else { return }
+        offlineDiarizerDownloading = true
+        offlineDiarizerProgress = 0
+        offlineDiarizerError = nil
+        defer { offlineDiarizerDownloading = false }
+
+        do {
+            try await MeetingOfflineDiarizer.downloadModels(onProgress: { progress in
+                Task { @MainActor in
+                    offlineDiarizerProgress = progress
+                }
+            })
+            offlineDiarizerProgress = 1
+            offlineDiarizerDownloaded = MeetingOfflineDiarizer.isDownloaded()
+        } catch {
+            offlineDiarizerError = error.localizedDescription
         }
     }
 

@@ -9,8 +9,17 @@ protocol MeetingSpeakerAttributing: AnyObject, Sendable {
     /// The speaker who talked most between `startTime` and `endTime`
     /// (seconds from the start of the audio), or `fallback` if none.
     func dominantMeetingSpeaker(from startTime: Float, to endTime: Float, fallback: MeetingSpeaker) -> MeetingSpeaker
+    /// Continuous speaker activity scores in `[0, 1+]` (or duration weights)
+    /// across `[startTime, endTime]` on the channel timeline.
+    func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float]
     /// Releases the loaded model.
     func cleanup()
+}
+
+extension MeetingSpeakerAttributing {
+    func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float] {
+        [:]
+    }
 }
 
 /// Streaming speaker diarizer for meeting transcription.
@@ -215,6 +224,30 @@ final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendab
             return fallback
         }
         return meetingSpeaker(for: speakerIndex)
+    }
+
+    func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float] {
+        guard let diarizer, endTime > startTime else { return [:] }
+        let timeline = diarizer.timeline
+        let windowDuration = max(endTime - startTime, 0.001)
+        var scores: [MeetingSpeaker: Float] = [:]
+
+        for (speakerIndex, speaker) in timeline.speakers {
+            var overlap: Float = 0
+            for seg in speaker.finalizedSegments + speaker.tentativeSegments {
+                let overlapStart = max(seg.startTime, startTime)
+                let overlapEnd = min(seg.endTime, endTime)
+                if overlapEnd > overlapStart {
+                    overlap += overlapEnd - overlapStart
+                }
+            }
+            if overlap > 0 {
+                let mapped = meetingSpeaker(for: speakerIndex)
+                scores[mapped, default: 0] += overlap / windowDuration
+            }
+        }
+
+        return scores
     }
 
     func meetingSpeaker(for speakerIndex: Int) -> MeetingSpeaker {

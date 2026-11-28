@@ -157,4 +157,124 @@ final class MeetingSpeakerRelabelerTests: XCTestCase {
         )
         XCTAssertNil(matched[0])
     }
+
+    func testRelabelAndSplitUsesUtteranceIDAndSplitsMultiSpeakerWords() {
+        let u1 = MeetingUtterance(
+            id: UUID(),
+            text: "Wait really? Yes indeed.",
+            speaker: .them,
+            timestamp: base.addingTimeInterval(2),
+            mediaOffsetSeconds: 2.0
+        )
+        let span1 = MeetingUtteranceSpan(
+            utteranceID: u1.id,
+            channel: .system,
+            text: u1.text,
+            timestamp: u1.timestamp,
+            start: 1.0,
+            end: 4.0,
+            words: [
+                MeetingTranscribedWord(text: "Wait", startOffset: 1.0, endOffset: 1.4),
+                MeetingTranscribedWord(text: "really?", startOffset: 1.4, endOffset: 2.0),
+                MeetingTranscribedWord(text: "Yes", startOffset: 2.4, endOffset: 2.8),
+                MeetingTranscribedWord(text: "indeed.", startOffset: 2.8, endOffset: 3.6),
+            ]
+        )
+
+        let result = MeetingSpeakerRelabeler.relabelAndSplit(
+            utterances: [u1],
+            spans: [span1],
+            channel: .system,
+            keepsYou: false
+        ) { start, end in
+            let mid = (start + end) * 0.5
+            return mid < 2.2 ? ["S7": 0.9] : ["S2": 0.9]
+        }
+
+        XCTAssertEqual(result.utterances.count, 2)
+        XCTAssertEqual(result.utterances[0].text, "Wait really?")
+        XCTAssertEqual(result.utterances[0].speaker, .participant(id: "SPEAKER_0"))
+        XCTAssertEqual(result.utterances[0].mediaOffsetSeconds ?? -1, 2.0, accuracy: 0.001)
+
+        XCTAssertEqual(result.utterances[1].text, "Yes indeed.")
+        XCTAssertEqual(result.utterances[1].speaker, .participant(id: "SPEAKER_1"))
+        XCTAssertEqual(result.utterances[1].mediaOffsetSeconds ?? -1, 3.4, accuracy: 0.001)
+        XCTAssertEqual(result.rawKeyToStorageKey["S7"], "participant:SPEAKER_0")
+        XCTAssertEqual(result.rawKeyToStorageKey["S2"], "participant:SPEAKER_1")
+    }
+
+    func testUnmatchedUtteranceDoesNotCollideWithRelabeledNamespace() {
+        let u1 = MeetingUtterance(
+            id: UUID(),
+            text: "Matched remote",
+            speaker: .participant(id: "SPEAKER_9"),
+            timestamp: base.addingTimeInterval(2.0),
+            mediaOffsetSeconds: 2.0
+        )
+        let u2Unmatched = MeetingUtterance(
+            id: UUID(),
+            text: "Far unmatched remote",
+            speaker: .participant(id: "SPEAKER_0"),
+            timestamp: base.addingTimeInterval(40.0),
+            mediaOffsetSeconds: 40.0
+        )
+        let span1 = MeetingUtteranceSpan(
+            utteranceID: u1.id,
+            channel: .system,
+            text: u1.text,
+            timestamp: u1.timestamp,
+            start: 1.0,
+            end: 3.0
+        )
+
+        let result = MeetingSpeakerRelabeler.relabelAndSplit(
+            utterances: [u1, u2Unmatched],
+            spans: [span1],
+            channel: .system,
+            keepsYou: false
+        ) { _, _ in
+            ["S7": 0.9]
+        }
+
+        XCTAssertEqual(result.utterances[0].speaker, .participant(id: "SPEAKER_0"))
+        // Unmatched old `SPEAKER_0` must NOT collide with offline `SPEAKER_0`!
+        XCTAssertEqual(result.utterances[1].speaker, .them)
+    }
+
+    func testRoomModeUnmatchedSpeechFallsBackToUnknownRatherThanArbitraryParticipant() {
+        let matchedMic = MeetingUtterance(
+            id: UUID(),
+            text: "Matched remote on room mic",
+            speaker: .participant(id: "SPEAKER_4"),
+            timestamp: base.addingTimeInterval(2.0),
+            mediaOffsetSeconds: 2.0
+        )
+        let unmatchedMic = MeetingUtterance(
+            id: UUID(),
+            text: "Far unmatched room speaker",
+            speaker: .participant(id: "SPEAKER_5"),
+            timestamp: base.addingTimeInterval(60.0),
+            mediaOffsetSeconds: 60.0
+        )
+        let spanMatched = MeetingUtteranceSpan(
+            utteranceID: matchedMic.id,
+            channel: .mic,
+            text: matchedMic.text,
+            timestamp: matchedMic.timestamp,
+            start: 1.0,
+            end: 3.0
+        )
+
+        let result = MeetingSpeakerRelabeler.relabelAndSplit(
+            utterances: [matchedMic, unmatchedMic],
+            spans: [spanMatched],
+            channel: .mic,
+            keepsYou: true
+        ) { _, _ in
+            ["S7": 0.9]
+        }
+
+        XCTAssertEqual(result.utterances[0].speaker, .participant(id: "SPEAKER_0"))
+        XCTAssertEqual(result.utterances[1].speaker, .them)
+    }
 }

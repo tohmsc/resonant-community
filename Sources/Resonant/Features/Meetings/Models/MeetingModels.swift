@@ -138,12 +138,13 @@ struct MeetingUtterance: Identifiable, Codable, Sendable {
     let mediaOffsetSeconds: TimeInterval?
 
     init(
+        id: UUID = UUID(),
         text: String,
         speaker: MeetingSpeaker,
         timestamp: Date = .now,
         mediaOffsetSeconds: TimeInterval? = nil
     ) {
-        self.id = UUID()
+        self.id = id
         self.text = text
         self.speaker = speaker
         self.timestamp = timestamp
@@ -160,17 +161,20 @@ struct MeetingUtterance: Identifiable, Codable, Sendable {
 /// Codable record for append-only JSONL session persistence.
 /// Minimal — just what's needed to reconstruct the transcript.
 struct MeetingSessionRecord: Codable, Sendable {
+    let id: UUID?
     let speaker: MeetingSpeaker
     let text: String
     let timestamp: Date
     let mediaOffsetSeconds: TimeInterval?
 
     init(
+        id: UUID? = nil,
         speaker: MeetingSpeaker,
         text: String,
         timestamp: Date,
         mediaOffsetSeconds: TimeInterval? = nil
     ) {
+        self.id = id
         self.speaker = speaker
         self.text = text
         self.timestamp = timestamp
