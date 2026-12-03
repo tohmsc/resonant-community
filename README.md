@@ -6,6 +6,41 @@ recognition and the deterministic cleanup pipeline run on your Mac.
 
 ![Resonant Community Edition Home, with recent dictations, meetings and memos](docs/screenshots/resonant-home.png)
 
+## Download and install
+
+Get the latest build from
+[GitHub Releases](https://github.com/tohmsc/resonant-community/releases/latest),
+or [build from source](#build-and-run).
+
+- **macOS (Apple Silicon, macOS 14 or newer):** download
+  `Resonant-Community-<version>-arm64.dmg`, open it, and drag
+  **Resonant Community** to `/Applications`. Official releases are signed with a
+  Developer ID and notarized by Apple. You can also install it with Homebrew:
+
+  ```sh
+  brew install --cask resonantcom/tap/resonant-community
+  # later: brew upgrade --cask resonant-community
+  ```
+
+- **Windows (x64, experimental):** download
+  `Resonant-Community-<version>-windows-x64.zip`, extract it, and run
+  `resonant.exe`. Windows builds are not code signed yet, so SmartScreen may warn
+  you: choose **More info → Run anyway**.
+
+To check a download, compare it with `SHA256SUMS.txt` from the same release:
+
+```sh
+# macOS, in the folder with the downloads
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+```powershell
+# Windows: compare the output with the line in SHA256SUMS.txt
+Get-FileHash .\Resonant-Community-<version>-windows-x64.zip -Algorithm SHA256
+```
+
+Speech models download separately, from inside the app, when you pick one.
+
 Created by [sourcetms.com](https://sourcetms.com) ·
 [@sourcetms on X](https://x.com/sourcetms)
 
@@ -14,22 +49,6 @@ useful without a Resonant account or Resonant-operated infrastructure.
 
 > **Project status:** early community release. Read the privacy and model notes
 > before distributing a binary or enabling optional integrations.
-
-## Install
-
-Install the signed, notarized macOS app with Homebrew (Apple Silicon, macOS 14+):
-
-```sh
-brew install --cask resonantcom/tap/resonant-community
-```
-
-Upgrade later with:
-
-```sh
-brew upgrade --cask resonant-community
-```
-
-You can also download the signed DMG from [GitHub Releases](https://github.com/tohmsc/resonant-community/releases/latest), or [build from source](#build-and-run).
 
 ## What works standalone
 
@@ -136,6 +155,37 @@ your Apple developer account.
 
 The first model download is a separate network operation. The app should show
 the selected model and approximate size before downloading it.
+
+### Release packages (for forks and contributors)
+
+`scripts/package_community_release.sh` builds a distributable
+`Resonant-Community-<version>-arm64.dmg` and a matching `SHA256SUMS.txt`. It
+has no built-in Apple IDs, team IDs, or service URLs, and it scrubs remote
+service configuration unless `RESONANT_ALLOW_COMMUNITY_REMOTE_CONFIG=1` is set.
+
+```sh
+scripts/package_community_release.sh --plain-dmg --output-dir release
+```
+
+- Signing uses `RESONANT_CODESIGN_IDENTITY`, else the first
+  `Developer ID Application:` identity in your keychain, else ad-hoc signing.
+  An ad-hoc DMG is for local testing only: it is not notarized, and Gatekeeper
+  blocks it on other Macs.
+- With a Developer ID identity and notarization credentials
+  (`APPLE_API_KEY` + `APPLE_API_KEY_ID` + `APPLE_API_ISSUER`, or `APPLE_ID` +
+  `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID`), the script notarizes and
+  staples both the app and the DMG. `--skip-notarize` signs without notarizing.
+- `--styled-dmg` adds the Finder background and icon layout; it needs a
+  logged-in desktop session. `--plain-dmg` is the default in CI.
+
+[`.github/workflows/community-release.yml`](.github/workflows/community-release.yml)
+runs on `v*` tags and by hand. It builds the macOS DMG and the Windows zip,
+creates the GitHub Release if it does not exist, uploads only assets the release
+does not have yet (unless you run it with **overwrite**), and regenerates
+`SHA256SUMS.txt`. It works in a fork with no secrets and then produces an
+ad-hoc signed DMG. To ship a notarized DMG from CI, add the
+`APPLE_DEVELOPER_ID_CERT_P12` (base64) and `APPLE_DEVELOPER_ID_CERT_PASSWORD`
+secrets and one set of notarization secrets listed in the workflow file.
 
 ### macOS permissions
 

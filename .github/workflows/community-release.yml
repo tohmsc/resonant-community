@@ -1,0 +1,395 @@
+name: Community release
+
+# Builds the macOS (Apple Silicon) DMG and the Windows (x64) zip, then attaches
+# them to the GitHub Release for the tag. Works in any fork without secrets:
+# with no Apple signing secrets the DMG is ad-hoc signed and not notarized.
+#
+# Optional repository secrets for a Developer ID signed and notarized DMG:
+#   APPLE_DEVELOPER_ID_CERT_P12       base64 of a "Developer ID Application" .p12
+#   APPLE_DEVELOPER_ID_CERT_PASSWORD  password for that .p12
+#   APPLE_API_KEY                     App Store Connect API key (.p8 contents or base64)
+#   APPLE_API_KEY_ID, APPLE_API_ISSUER
+#   or APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
+#
+# Assets already on the release are never replaced unless the workflow is run
+# by hand with "overwrite" checked. A DMG a maintainer notarized locally and
+# uploaded first therefore stays in place.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.1.105 (empty: CFBundleShortVersionString from Info.plist)"
+        required: false
+        default: ""
+        type: string
+      overwrite:
+        description: "Replace assets that already exist on the release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: community-release-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and tag
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          plist_version="$(python3 -c 'import plistlib; print(plistlib.load(open("Sources/Resonant/Info.plist", "rb"))["CFBundleShortVersionString"])')"
+
+          requested="${INPUT_VERSION:-}"
+          if [[ -z "$requested" && "$REF_TYPE" == "tag" ]]; then
+            requested="$REF_NAME"
+          fi
+          version="${requested#v}"
+          version="${version:-$plist_version}"
+
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid version '$version' (expected e.g. 0.1.105 or 0.2.0-beta.1)"
+            exit 1
+          fi
+          if [[ "$version" != "$plist_version" ]]; then
+            echo "::warning::Release version $version differs from Info.plist ($plist_version); the app will report $version."
+          fi
+
+          tag="v$version"
+          checkout_ref="$GITHUB_SHA"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            checkout_ref="refs/tags/$tag"
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "checkout_ref=$checkout_ref"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release $tag (version $version) from $checkout_ref"
+
+  macos-arm64:
+    needs: metadata
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.metadata.outputs.checkout_ref }}
+
+      - name: Toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Export reviewed public snapshot
+        shell: zsh {0}
+        run: |
+          set -euo pipefail
+          snapshot="$RUNNER_TEMP/resonant-public"
+          scripts/export_public_snapshot.sh --ref HEAD "$snapshot"
+          echo "PUBLIC_SNAPSHOT=$snapshot" >> "$GITHUB_ENV"
+          test -x "$snapshot/scripts/package_community_release.sh"
+          test ! -e "$snapshot/.mcp.json"
+          test ! -e "$snapshot/CLAUDE.md"
+
+      - name: Secret scan exported snapshot
+        run: |
+          brew install gitleaks
+          gitleaks detect --source "$PUBLIC_SNAPSHOT" --no-git --redact --config "$PUBLIC_SNAPSHOT/.gitleaks.toml"
+
+      - name: Import Developer ID certificate (optional)
+        shell: zsh {0}
+        env:
+          CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CERT_P12:-}" ]]; then
+            echo "No APPLE_DEVELOPER_ID_CERT_P12 secret: building an ad-hoc signed DMG (not notarized)."
+            echo "RESONANT_CODESIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          keychain="$RUNNER_TEMP/resonant-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          cert_path="$RUNNER_TEMP/resonant-developer-id.p12"
+          echo "::add-mask::$keychain_password"
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          ( umask 077; print -rn -- "$CERT_P12" | base64 -D > "$cert_path" )
+          security import "$cert_path" -k "$keychain" -P "${CERT_PASSWORD:-}" -f pkcs12 \
+            -T /usr/bin/codesign -T /usr/bin/security
+          /bin/rm -f -- "$cert_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" ${(f)"$(security list-keychains -d user | tr -d '" ')"}
+
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application:/{print $2; exit}')"
+          if [[ -z "$identity" ]]; then
+            echo "::error::APPLE_DEVELOPER_ID_CERT_P12 does not contain a Developer ID Application identity."
+            exit 1
+          fi
+          echo "Imported Developer ID signing identity."
+          {
+            echo "RESONANT_SIGNING_KEYCHAIN=$keychain"
+            echo "RESONANT_CODESIGN_IDENTITY=$identity"
+          } >> "$GITHUB_ENV"
+
+      - name: Configure notarization (optional)
+        shell: zsh {0}
+        env:
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${API_KEY:-}" ]]; then
+            echo "No APPLE_API_KEY secret; Apple ID credentials are used if configured."
+            exit 0
+          fi
+          key_dir="$RUNNER_TEMP/notary"
+          key_path="$key_dir/AuthKey.p8"
+          ( umask 077
+            mkdir -p "$key_dir"
+            if [[ "$API_KEY" == -----BEGIN* ]]; then
+              print -rn -- "$API_KEY" > "$key_path"
+            else
+              print -rn -- "$API_KEY" | base64 -D > "$key_path"
+            fi )
+          echo "APPLE_API_KEY=$key_path" >> "$GITHUB_ENV"
+
+      - name: Package DMG
+        id: package
+        shell: zsh {0}
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          output_dir="$RUNNER_TEMP/release-macos"
+          cd "$PUBLIC_SNAPSHOT"
+          RESONANT_APP_VERSION="$RELEASE_VERSION" \
+            scripts/package_community_release.sh --plain-dmg --output-dir "$output_dir"
+          echo "OUTPUT_DIR=$output_dir" >> "$GITHUB_ENV"
+          ls -l "$output_dir"
+          cat "$output_dir/SHA256SUMS.txt"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            ${{ env.OUTPUT_DIR }}/*.dmg
+            ${{ env.OUTPUT_DIR }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up signing material
+        if: always()
+        shell: zsh {0}
+        run: |
+          if [[ -n "${RESONANT_SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$RESONANT_SIGNING_KEYCHAIN" || true
+          fi
+          /bin/rm -rf -- "$RUNNER_TEMP/notary" "$RUNNER_TEMP/resonant-developer-id.p12"
+
+  windows-x64:
+    needs: metadata
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.metadata.outputs.checkout_ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: WebUI/package-lock.json
+
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $nodeVersion = node --version
+          Write-Host "node $nodeVersion"
+          if ($nodeVersion -notmatch '^v(20|22)\.') {
+            throw "Node 20 or 22 is required (found $nodeVersion)"
+          }
+
+      - name: Build WebUI
+        working-directory: WebUI
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Test Windows app
+        run: cargo test --manifest-path Windows/Cargo.toml
+
+      - name: Build Windows app
+        run: powershell -ExecutionPolicy Bypass -File Windows/scripts/build_windows.ps1 -SkipWebUI
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:RUNNER_TEMP "release-windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipName = "Resonant-Community-$($env:RELEASE_VERSION)-windows-x64.zip"
+          $zipPath = Join-Path $outDir $zipName
+          $distDir = "Windows/dist/Resonant"
+          if (-not (Test-Path (Join-Path $distDir "resonant.exe"))) {
+            throw "resonant.exe missing from $distDir"
+          }
+          Compress-Archive -Path "$distDir/*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -Encoding ascii -NoNewline (Join-Path $outDir "$zipName.sha256")
+          Get-ChildItem $outDir | Select-Object Name, Length
+          Write-Host "SHA-256: $hash"
+          "OUTPUT_DIR=$outDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            ${{ env.OUTPUT_DIR }}/*.zip
+            ${{ env.OUTPUT_DIR }}/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [metadata, macos-arm64, windows-x64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.metadata.outputs.tag }}
+      VERSION: ${{ needs.metadata.outputs.version }}
+      PRERELEASE: ${{ needs.metadata.outputs.prerelease }}
+      TARGET_SHA: ${{ github.sha }}
+      OVERWRITE: ${{ github.event_name == 'workflow_dispatch' && inputs.overwrite && 'true' || 'false' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release if missing
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists; keeping its notes and state."
+            echo "CREATED_DRAFT=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          ## Download and install
+
+          **macOS (Apple Silicon, macOS 14 or newer):** download \`Resonant-Community-${VERSION}-arm64.dmg\`, open it and drag **Resonant Community** to Applications.
+
+          **Windows (x64):** download \`Resonant-Community-${VERSION}-windows-x64.zip\`, extract it and run \`resonant.exe\`. Windows builds are not code signed yet, so SmartScreen may warn you: choose **More info → Run anyway**.
+
+          **Verify:** \`shasum -a 256 -c SHA256SUMS.txt --ignore-missing\` (macOS) or \`Get-FileHash <file> -Algorithm SHA256\` (Windows) and compare with \`SHA256SUMS.txt\`.
+
+          Model weights download separately when you pick a model. See [docs/models.md](https://github.com/${GH_REPO}/blob/${TAG}/docs/models.md) for their licenses.
+          EOF
+
+          args=(--draft --title "Resonant Community $VERSION" --notes-file "$notes" --generate-notes --target "$TARGET_SHA")
+          [[ "$PRERELEASE" == "true" ]] && args+=(--prerelease)
+          gh release create "$TAG" "${args[@]}"
+          echo "CREATED_DRAFT=true" >> "$GITHUB_ENV"
+
+      - name: Upload new assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*.dmg dist/*.zip)
+          if (( ${#assets[@]} == 0 )); then
+            echo "::error::No release assets were built."
+            exit 1
+          fi
+
+          mapfile -t existing < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for asset in "${assets[@]}"; do
+            name="$(basename "$asset")"
+            if grep -Fxq -- "$name" <<<"$(printf '%s\n' "${existing[@]}")"; then
+              if [[ "$OVERWRITE" != "true" ]]; then
+                echo "::notice::Keeping existing $name on $TAG (run with overwrite to replace it)."
+                continue
+              fi
+              echo "Replacing $name on $TAG"
+            else
+              echo "Uploading $name to $TAG"
+            fi
+            gh release upload "$TAG" "$asset" --clobber
+          done
+
+      - name: Regenerate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          workdir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$workdir"
+          mapfile -t names < <(gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxv SHA256SUMS.txt || true)
+          if (( ${#names[@]} == 0 )); then
+            echo "::error::Release $TAG has no assets to checksum."
+            exit 1
+          fi
+          for name in "${names[@]}"; do
+            gh release download "$TAG" --pattern "$name" --dir "$workdir"
+          done
+          ( cd "$workdir" && sha256sum -- "${names[@]}" ) > "$RUNNER_TEMP/SHA256SUMS.txt"
+          cat "$RUNNER_TEMP/SHA256SUMS.txt"
+          gh release upload "$TAG" "$RUNNER_TEMP/SHA256SUMS.txt" --clobber
+
+      - name: Publish draft
+        if: env.CREATED_DRAFT == 'true'
+        run: gh release edit "$TAG" --draft=false
