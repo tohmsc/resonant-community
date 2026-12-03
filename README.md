@@ -15,6 +15,22 @@ useful without a Resonant account or Resonant-operated infrastructure.
 > **Project status:** early community release. Read the privacy and model notes
 > before distributing a binary or enabling optional integrations.
 
+## Install
+
+Install the signed, notarized macOS app with Homebrew (Apple Silicon, macOS 14+):
+
+```sh
+brew install --cask resonantcom/tap/resonant-community
+```
+
+Upgrade later with:
+
+```sh
+brew upgrade --cask resonant-community
+```
+
+You can also download the signed DMG from [GitHub Releases](https://github.com/tohmsc/resonant-community/releases/latest), or [build from source](#build-and-run).
+
 ## What works standalone
 
 - System-wide push-to-talk dictation and paste, with nine dictation indicators and two meeting indicators (see [Indicators](#indicators))
