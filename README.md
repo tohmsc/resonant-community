@@ -4,6 +4,8 @@ Resonant is a local-first macOS dictation and meeting-transcription app. Hold a
 hotkey, speak, and release to paste text into the app you are using. Speech
 recognition and the deterministic cleanup pipeline run on your Mac.
 
+![Resonant Community Edition Home, with recent dictations, meetings and memos](docs/screenshots/resonant-home.png)
+
 Created by [sourcetms.com](https://sourcetms.com) ·
 [@sourcetms on X](https://x.com/sourcetms)
 
@@ -15,7 +17,7 @@ useful without a Resonant account or Resonant-operated infrastructure.
 
 ## What works standalone
 
-- System-wide push-to-talk dictation and paste with Bottom Pill and Liquid Glass orb indicators
+- System-wide push-to-talk dictation and paste, with nine dictation indicators and two meeting indicators (see [Indicators](#indicators))
 - Local Core ML transcription via FluidAudio (Parakeet v3 / Ultra / Unified, Nemotron Streaming / Unified / 3.5 Lite, Qwen3-ASR, Bark 3.0 Clean, and Cohere Transcribe)
 - On-device punctuation, inverse text normalization, filler removal, and vocabulary boosting
 - Bring-your-own-key (BYOK) LLM cleanup, transforms, and meeting notes (Anthropic, OpenAI, Google Gemini, OpenRouter, or custom OpenAI-compatible endpoints stored in Keychain), local AI servers (Ollama, LM Studio), local CLI tools (Claude Code, Codex CLI, Gemini CLI), Apple Intelligence, and full offline mode
@@ -27,6 +29,21 @@ useful without a Resonant account or Resonant-operated infrastructure.
 Model weights are downloaded separately and have their own licenses and system
 requirements. See [docs/models.md](docs/models.md) before selecting or
 redistributing a model.
+
+## Indicators
+
+An indicator shows that Resonant is listening. Choose one for dictation and one
+for meetings in **Settings › Indicators**.
+
+| | |
+|---|---|
+| ![Top Notch](docs/screenshots/indicators/01-top-notch.png) **Top Notch** · dictation | ![Bottom Pill](docs/screenshots/indicators/02-bottom-pill.png) **Bottom Pill** · dictation |
+| ![Glass Orb](docs/screenshots/indicators/03-glass-orb.png) **Glass Orb** · dictation | ![Caret Dot](docs/screenshots/indicators/04-caret-dot.png) **Caret Dot** · dictation |
+| ![Screen Edge](docs/screenshots/indicators/10-meeting-screen-edge.png) **Screen Edge** · meeting | ![Top Notch](docs/screenshots/indicators/11-meeting-top-notch.png) **Top Notch** · meeting |
+
+Bezel Slit, Menu Bar Glyph, Left Margin Sliver, Corner Chamfer and Window
+Corner Pip are also available. See [docs/indicators.md](docs/indicators.md) for
+all 11 indicators, with sizes and placement.
 
 ## What is not included
 
