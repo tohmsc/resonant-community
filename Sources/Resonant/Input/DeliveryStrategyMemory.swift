@@ -64,6 +64,16 @@ struct DeliveryStrategyMemory {
         }
     }
 
+    /// Non-mutating check of whether `shouldAttemptAccessibilityWrite` would
+    /// currently permit an AX write, without incrementing skip counters.
+    func allowsAccessibilityWrite(for key: Key?) -> Bool {
+        guard let key, let record = records[key],
+              record.consecutiveIgnoredWrites >= Self.ignoredWritesBeforeSkipping else {
+            return true
+        }
+        return record.skippedWritesSinceProbe >= Self.skippedWritesBeforeReprobe
+    }
+
     /// Whether this delivery should try an AX write before the keyboard
     /// path. Counts the skip, so call it once per delivery.
     mutating func shouldAttemptAccessibilityWrite(for key: Key?) -> Bool {

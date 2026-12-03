@@ -871,3 +871,16 @@ private extension Array where Element: Equatable {
         }
     }
 }
+
+extension Optional where Wrapped == String {
+    var journalTrimmed: String? {
+        self?.journalTrimmed
+    }
+}
+
+extension String {
+    var journalTrimmed: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}

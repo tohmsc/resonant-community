@@ -38,7 +38,7 @@ struct CorrectionObservationContext: Sendable, Equatable {
 @MainActor
 final class PersonalizationMemoryStore {
     typealias RecognitionBiasTermsObserver = @MainActor () -> Void
-    private struct EntityRecord: Sendable, Equatable {
+    struct EntityRecord: Sendable, Equatable {
         var id: UUID
         var type: ContextEntityType
         var value: String
@@ -60,7 +60,7 @@ final class PersonalizationMemoryStore {
         var lastUsedAt: Date?
     }
 
-    private struct StyleRecord: Sendable, Equatable {
+    struct StyleRecord: Sendable, Equatable {
         var id: UUID
         var scopeKey: String
         var surfaceKind: SurfaceKind
@@ -114,7 +114,7 @@ final class PersonalizationMemoryStore {
         var lastSeenAt: Date
     }
 
-    private struct FormatPreferenceRecord: Sendable, Equatable {
+    struct FormatPreferenceRecord: Sendable, Equatable {
         var id: UUID
         var category: FormatCorrectionCategory
         var scopeKey: String
@@ -129,6 +129,12 @@ final class PersonalizationMemoryStore {
         // In-memory monotonic touch order; breaks prune ties when wall-clock
         // timestamps collide. Not persisted (recency survives via lastSeenAt).
         var touchSequence: UInt64 = 0
+    }
+
+    struct WritingHabitProjection: Sendable, Equatable {
+        var surfaceKind: SurfaceKind
+        var appScope: String?
+        var hint: String
     }
 
     /// Exemplar-eligible correction event held in memory so `snapshot(for:)`
@@ -176,7 +182,7 @@ final class PersonalizationMemoryStore {
     private var dirtyStyleIDs: Set<UUID> = []
     private var dirtyFormatPreferenceIDs: Set<UUID> = []
 
-    private static let maxSnapshotEntities = 24
+    nonisolated static let maxSnapshotEntities = 24
     private static let maxSnapshotBiasTerms = 20
     private static let maxSnapshotEditExemplars = 3
     private static let maxEditExemplarBufferCount = 60
@@ -236,35 +242,15 @@ final class PersonalizationMemoryStore {
         let styleModels = store.fetch(FetchDescriptor<LearnedStyleProfile>())
         let formatModels = store.fetch(FetchDescriptor<LearnedFormatPreference>())
 
-        entitiesByKey = entityModels.reduce(into: [String: EntityRecord]()) { partialResult, model in
-            let record = Self.record(from: model)
-            let key = Self.entityKey(for: record)
-            if let existing = partialResult[key] {
-                partialResult[key] = existing.confidence >= record.confidence ? existing : record
-            } else {
-                partialResult[key] = record
-            }
-        }
-        stylesByKey = styleModels.reduce(into: [String: StyleRecord]()) { partialResult, model in
-            let record = Self.record(from: model)
-            if let existing = partialResult[record.scopeKey] {
-                partialResult[record.scopeKey] = existing.sampleCount >= record.sampleCount ? existing : record
-            } else {
-                partialResult[record.scopeKey] = record
-            }
-        }
-        formatPreferencesByKey = formatModels.reduce(into: [String: FormatPreferenceRecord]()) { partialResult, model in
-            guard let record = Self.record(from: model) else { return }
-            // Kept decodable only for retry after a failed retirement. The
-            // obsolete global row is never surfaced as a runtime preference.
-            guard record.category != .punctuation else { return }
-            let key = Self.formatPreferenceKey(for: record)
-            if let existing = partialResult[key] {
-                partialResult[key] = existing.confidence >= record.confidence ? existing : record
-            } else {
-                partialResult[key] = record
-            }
-        }
+        entitiesByKey = Self.reconciledEntitiesByKey(
+            from: entityModels.map { Self.record(from: $0) }
+        )
+        stylesByKey = Self.reconciledStylesByKey(
+            from: styleModels.map { Self.record(from: $0) }
+        )
+        formatPreferencesByKey = Self.reconciledFormatPreferencesByKey(
+            from: formatModels.compactMap { Self.record(from: $0) }
+        )
         // Seed monotonic touch order from persisted recency so prune ties resolve
         // deterministically after a reload.
         formatPreferenceTouchCounter = 0
@@ -303,19 +289,17 @@ final class PersonalizationMemoryStore {
     }
 
     func snapshot(for surface: SurfaceDescriptor) -> PersonalizationMemorySnapshot {
-        let rankedEntities = entitiesByKey.values
-            .filter { isEligible($0, for: surface) }
-            .sorted { lhs, rhs in
-                score(lhs, for: surface) > score(rhs, for: surface)
-            }
-            .prefix(Self.maxSnapshotEntities)
-            .map { contextEntity(from: $0, surface: surface) }
+        let rankedEntities = Self.rankedEligibleEntities(
+            from: Array(entitiesByKey.values),
+            for: surface,
+            limit: Self.maxSnapshotEntities
+        ).map { contextEntity(from: $0, surface: surface) }
 
         let biasTerms = ContextEntityExtractor
-            .biasTerms(from: Array(rankedEntities), limit: Self.maxSnapshotBiasTerms)
+            .biasTerms(from: rankedEntities, limit: Self.maxSnapshotBiasTerms)
 
         return PersonalizationMemorySnapshot(
-            entities: Array(rankedEntities),
+            entities: rankedEntities,
             biasTerms: biasTerms,
             styleHint: styleHint(for: surface),
             editExemplars: editExemplars(for: surface)
@@ -465,6 +449,8 @@ final class PersonalizationMemoryStore {
         let entitySummaries = entityRecords.map {
             Self.entitySummary(from: $0, runtime: runtimeContext)
         }
+        let activeEntitySummaries = entitySummaries.filter { !$0.isSuppressed }
+        let suppressedEntitySummaries = entitySummaries.filter(\.isSuppressed)
         let styleSummaries = styleRecords.map {
             Self.styleSummary(from: $0, runtime: runtimeContext)
         }
@@ -476,7 +462,10 @@ final class PersonalizationMemoryStore {
             entityConsumers: Self.entityConsumerCounts(from: entitySummaries),
             formatConsumers: Self.formatConsumerCounts(from: formatSummaries),
             styleConsumers: Self.styleConsumerCounts(from: styleSummaries),
-            entities: Array(entitySummaries.prefix(80)),
+            // Cap active entities separately and always include every suppressed
+            // row so turning a term off past 80 active items never hides it from
+            // Restore controls.
+            entities: Array(activeEntitySummaries.prefix(80)) + suppressedEntitySummaries,
             styles: Array(styleSummaries.prefix(16)),
             // The store itself is capped at 200. Return every row so a
             // suppressed preference never falls behind the eligible rows and
@@ -1541,19 +1530,15 @@ final class PersonalizationMemoryStore {
     }
 
     private func activeFormatPreferences(category: FormatCorrectionCategory) -> [FormatPreferenceRecord] {
-        formatPreferencesByKey.values.filter {
-            $0.category == category
-                && Self.formatEligibility(from: $0).isFormatterEligible
-        }
+        Self.rankedFormatPreferences(
+            from: Array(formatPreferencesByKey.values),
+            category: category,
+            includeSuppressed: false
+        )
     }
 
     private func bestActiveFormatPreference(category: FormatCorrectionCategory) -> FormatPreferenceRecord? {
-        activeFormatPreferences(category: category).max { lhs, rhs in
-            if lhs.confidence == rhs.confidence {
-                return lhs.lastSeenAt < rhs.lastSeenAt
-            }
-            return lhs.confidence < rhs.confidence
-        }
+        activeFormatPreferences(category: category).first
     }
 
     private nonisolated static func clampFormatConfidence(_ value: Double) -> Double {
@@ -1764,29 +1749,279 @@ final class PersonalizationMemoryStore {
         dirtyEntityIDs.insert(record.id)
     }
 
+    // MARK: - Load reconciliation
+
+    nonisolated static func reconciledEntitiesByKey(
+        from records: [EntityRecord]
+    ) -> [String: EntityRecord] {
+        records.reduce(into: [String: EntityRecord]()) { partialResult, record in
+            let key = entityKey(for: record)
+            if let existing = partialResult[key] {
+                partialResult[key] = existing.confidence >= record.confidence ? existing : record
+            } else {
+                partialResult[key] = record
+            }
+        }
+    }
+
+    nonisolated static func reconciledStylesByKey(
+        from records: [StyleRecord]
+    ) -> [String: StyleRecord] {
+        records.reduce(into: [String: StyleRecord]()) { partialResult, record in
+            if let existing = partialResult[record.scopeKey] {
+                partialResult[record.scopeKey] = existing.sampleCount >= record.sampleCount ? existing : record
+            } else {
+                partialResult[record.scopeKey] = record
+            }
+        }
+    }
+
+    nonisolated static func reconciledFormatPreferencesByKey(
+        from records: [FormatPreferenceRecord]
+    ) -> [String: FormatPreferenceRecord] {
+        records.reduce(into: [String: FormatPreferenceRecord]()) { partialResult, record in
+            // Kept decodable only for retry after a failed retirement. The
+            // obsolete global row is never surfaced as a runtime preference.
+            guard record.category != .punctuation else { return }
+            let key = formatPreferenceKey(for: record)
+            if let existing = partialResult[key] {
+                partialResult[key] = existing.confidence >= record.confidence ? existing : record
+            } else {
+                partialResult[key] = record
+            }
+        }
+    }
+
     // MARK: - Snapshot scoring
 
-    private func isEligible(_ record: EntityRecord, for surface: SurfaceDescriptor) -> Bool {
-        Self.entityEligibility(
+    nonisolated static func isEntityEligible(_ record: EntityRecord, for surface: SurfaceDescriptor) -> Bool {
+        entityEligibility(
             from: record,
             scopeMatches: matchesScope(record, surface: surface)
         ).isPromptEligible
     }
 
-    private func score(_ record: EntityRecord, for surface: SurfaceDescriptor) -> Double {
+    nonisolated static func isEntityEligible(
+        _ record: EntityRecord,
+        appBundleId: String? = nil,
+        surfaceKind: SurfaceKind? = nil,
+        includeSuppressed: Bool = false
+    ) -> Bool {
+        let scopeMatches = matchesFilter(
+            record,
+            appBundleId: appBundleId,
+            surfaceKind: surfaceKind
+        )
+        if record.isSuppressed {
+            return includeSuppressed && scopeMatches && (2...80).contains(record.value.count)
+        }
+        return entityEligibility(from: record, scopeMatches: scopeMatches).isPromptEligible
+    }
+
+    nonisolated static func entityScore(
+        _ record: EntityRecord,
+        surfaceKind: SurfaceKind? = nil,
+        appBundleId: String? = nil,
+        siteHost: String? = nil,
+        projectLabel: String? = nil,
+        now: Date = Date()
+    ) -> Double {
         var score = record.confidence
         score += min(Double(record.positiveCount) * 0.06, 0.24)
         score -= min(Double(record.negativeCount) * 0.10, 0.4)
 
         if record.isUserPinned { score += 0.35 }
-        if record.surfaceKind == surface.kind.rawValue { score += 0.12 }
-        if record.appScope?.lowercased() == surface.bundleId?.lowercased() { score += 0.14 }
-        if record.siteScope?.lowercased() == surface.siteHost?.lowercased() { score += 0.14 }
-        if record.projectScope?.lowercased() == surface.projectLabel?.lowercased() { score += 0.12 }
+        if let surfaceKind, record.surfaceKind == surfaceKind.rawValue { score += 0.12 }
+        if record.appScope?.lowercased() == appBundleId?.lowercased() { score += 0.14 }
+        if record.siteScope?.lowercased() == siteHost?.lowercased() { score += 0.14 }
+        if record.projectScope?.lowercased() == projectLabel?.lowercased() { score += 0.12 }
 
-        let ageDays = max(0, Date().timeIntervalSince(record.lastSeenAt) / 86_400)
+        let ageDays = max(0, now.timeIntervalSince(record.lastSeenAt) / 86_400)
         score -= min(ageDays * 0.01, 0.18)
         return score
+    }
+
+    nonisolated static func entityScore(
+        _ record: EntityRecord,
+        for surface: SurfaceDescriptor,
+        now: Date = Date()
+    ) -> Double {
+        entityScore(
+            record,
+            surfaceKind: surface.kind,
+            appBundleId: surface.bundleId,
+            siteHost: surface.siteHost,
+            projectLabel: surface.projectLabel,
+            now: now
+        )
+    }
+
+    nonisolated static func rankedEligibleEntities(
+        from records: [EntityRecord],
+        for surface: SurfaceDescriptor,
+        limit: Int = maxSnapshotEntities,
+        now: Date = Date()
+    ) -> [EntityRecord] {
+        let cappedLimit = max(0, limit)
+        guard cappedLimit > 0 else { return [] }
+        return Array(
+            records
+                .filter { isEntityEligible($0, for: surface) }
+                .sorted { lhs, rhs in
+                    entityScore(lhs, for: surface, now: now) > entityScore(rhs, for: surface, now: now)
+                }
+                .prefix(cappedLimit)
+        )
+    }
+
+    nonisolated static func rankedQueryEntities(
+        from records: [EntityRecord],
+        appBundleId: String? = nil,
+        surfaceKind: SurfaceKind? = nil,
+        includeSuppressed: Bool = false,
+        limit: Int = 50,
+        now: Date = Date()
+    ) -> [EntityRecord] {
+        let cappedLimit = max(0, limit)
+        guard cappedLimit > 0 else { return [] }
+        return Array(
+            records
+                .filter {
+                    isEntityEligible(
+                        $0,
+                        appBundleId: appBundleId,
+                        surfaceKind: surfaceKind,
+                        includeSuppressed: includeSuppressed
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.isSuppressed != rhs.isSuppressed {
+                        return !lhs.isSuppressed
+                    }
+                    let lhsScore = entityScore(
+                        lhs,
+                        surfaceKind: surfaceKind,
+                        appBundleId: appBundleId,
+                        now: now
+                    )
+                    let rhsScore = entityScore(
+                        rhs,
+                        surfaceKind: surfaceKind,
+                        appBundleId: appBundleId,
+                        now: now
+                    )
+                    if lhsScore != rhsScore {
+                        return lhsScore > rhsScore
+                    }
+                    if lhs.lastSeenAt != rhs.lastSeenAt {
+                        return lhs.lastSeenAt > rhs.lastSeenAt
+                    }
+                    return lhs.value.localizedCaseInsensitiveCompare(rhs.value) == .orderedAscending
+                }
+                .prefix(cappedLimit)
+        )
+    }
+
+    nonisolated static func rankedWritingHabits(
+        from records: [StyleRecord],
+        appBundleId: String? = nil,
+        surfaceKind: SurfaceKind? = nil,
+        limit: Int = 50
+    ) -> [WritingHabitProjection] {
+        let cappedLimit = max(0, limit)
+        guard cappedLimit > 0 else { return [] }
+        let normalizedApp = normalizedOptional(appBundleId)
+        return Array(
+            records
+                .compactMap { record -> (record: StyleRecord, hint: String)? in
+                    guard matchesFilter(
+                        record,
+                        appBundleId: normalizedApp,
+                        surfaceKind: surfaceKind
+                    ) else { return nil }
+                    guard let hint = styleHint(from: record, surfaceKind: record.surfaceKind),
+                          !hint.isEmpty
+                    else { return nil }
+                    return (record, hint)
+                }
+                .sorted { lhs, rhs in
+                    if let normalizedApp {
+                        let lhsExactApp = normalizedOptional(lhs.record.appScope) == normalizedApp
+                        let rhsExactApp = normalizedOptional(rhs.record.appScope) == normalizedApp
+                        if lhsExactApp != rhsExactApp {
+                            return lhsExactApp
+                        }
+                    }
+                    let lhsEvidence = styleEvidenceCount(from: lhs.record)
+                    let rhsEvidence = styleEvidenceCount(from: rhs.record)
+                    if lhsEvidence != rhsEvidence {
+                        return lhsEvidence > rhsEvidence
+                    }
+                    if lhs.record.lastSeenAt != rhs.record.lastSeenAt {
+                        return lhs.record.lastSeenAt > rhs.record.lastSeenAt
+                    }
+                    if lhs.record.surfaceKind.rawValue != rhs.record.surfaceKind.rawValue {
+                        return lhs.record.surfaceKind.rawValue < rhs.record.surfaceKind.rawValue
+                    }
+                    return (lhs.record.appScope ?? "") < (rhs.record.appScope ?? "")
+                }
+                .prefix(cappedLimit)
+                .map {
+                    WritingHabitProjection(
+                        surfaceKind: $0.record.surfaceKind,
+                        appScope: $0.record.appScope,
+                        hint: $0.hint
+                    )
+                }
+        )
+    }
+
+    nonisolated static func isFormatPreferenceEligible(
+        _ record: FormatPreferenceRecord,
+        includeSuppressed: Bool = false
+    ) -> Bool {
+        if record.isSuppressed {
+            return includeSuppressed
+        }
+        return formatEligibility(from: record).isFormatterEligible
+    }
+
+    nonisolated static func rankedFormatPreferences(
+        from records: [FormatPreferenceRecord],
+        category: FormatCorrectionCategory? = nil,
+        includeSuppressed: Bool = false,
+        limit: Int? = nil
+    ) -> [FormatPreferenceRecord] {
+        if let limit, limit <= 0 { return [] }
+        let sorted = records
+            .filter { record in
+                if let category, record.category != category {
+                    return false
+                }
+                return isFormatPreferenceEligible(
+                    record,
+                    includeSuppressed: includeSuppressed
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.isSuppressed != rhs.isSuppressed {
+                    return !lhs.isSuppressed
+                }
+                if lhs.confidence != rhs.confidence {
+                    return lhs.confidence > rhs.confidence
+                }
+                if lhs.lastSeenAt != rhs.lastSeenAt {
+                    return lhs.lastSeenAt > rhs.lastSeenAt
+                }
+                if lhs.category.rawValue != rhs.category.rawValue {
+                    return lhs.category.rawValue < rhs.category.rawValue
+                }
+                return lhs.preferredValue < rhs.preferredValue
+            }
+        if let limit {
+            return Array(sorted.prefix(limit))
+        }
+        return sorted
     }
 
     private func contextEntity(from record: EntityRecord, surface: SurfaceDescriptor) -> ContextEntity {
@@ -1843,7 +2078,7 @@ final class PersonalizationMemoryStore {
         StylePolicy.resolve(evidence: stylePolicyEvidence(from: record))
     }
 
-    private nonisolated static func styleHint(from record: StyleRecord, surfaceKind: SurfaceKind) -> String? {
+    nonisolated static func styleHint(from record: StyleRecord, surfaceKind: SurfaceKind) -> String? {
         let policy = stylePolicy(from: record)
         var hints: [String] = []
 
@@ -2036,7 +2271,7 @@ final class PersonalizationMemoryStore {
 
     // MARK: - Record conversion
 
-    private nonisolated static func record(from model: LearnedContextEntity) -> EntityRecord {
+    nonisolated static func record(from model: LearnedContextEntity) -> EntityRecord {
         EntityRecord(
             id: model.id,
             type: ContextEntityType(rawValue: model.type) ?? .customTerm,
@@ -2105,7 +2340,7 @@ final class PersonalizationMemoryStore {
         model.lastUsedAt = record.lastUsedAt
     }
 
-    private nonisolated static func record(from model: LearnedStyleProfile) -> StyleRecord {
+    nonisolated static func record(from model: LearnedStyleProfile) -> StyleRecord {
         StyleRecord(
             id: model.id,
             scopeKey: model.scopeKey,
@@ -2249,7 +2484,7 @@ final class PersonalizationMemoryStore {
         model.lastSeenAt = record.lastSeenAt
     }
 
-    private nonisolated static func record(from model: LearnedFormatPreference) -> FormatPreferenceRecord? {
+    nonisolated static func record(from model: LearnedFormatPreference) -> FormatPreferenceRecord? {
         guard let category = FormatCorrectionCategory(rawValue: model.categoryRaw) else { return nil }
         return FormatPreferenceRecord(
             id: model.id,
@@ -2352,7 +2587,7 @@ final class PersonalizationMemoryStore {
         )
     }
 
-    private nonisolated static func entityEligibility(
+    nonisolated static func entityEligibility(
         from record: EntityRecord,
         scopeMatches: Bool
     ) -> PersonalizationEntityEligibilityState {
@@ -2367,7 +2602,7 @@ final class PersonalizationMemoryStore {
         )
     }
 
-    private nonisolated static func formatEligibility(
+    nonisolated static func formatEligibility(
         from record: FormatPreferenceRecord
     ) -> PersonalizationFormatEligibilityState {
         PersonalizationConsumerStateResolver.formatEligibility(
@@ -2446,7 +2681,7 @@ final class PersonalizationMemoryStore {
         return counts
     }
 
-    private nonisolated static func styleEvidenceCount(from record: StyleRecord) -> Int {
+    nonisolated static func styleEvidenceCount(from record: StyleRecord) -> Int {
         record.authoredHabitSampleCount + record.rawTranscriptHabitSampleCount
     }
 
@@ -2579,7 +2814,7 @@ final class PersonalizationMemoryStore {
 
         for (key, var record) in entitiesByKey {
             guard record.normalizedValue == spokenKey else { continue }
-            guard matchesScope(record, surface: surface) else { continue }
+            guard Self.matchesScope(record, surface: surface) else { continue }
 
             record.negativeCount += 1
             record.confidence = max(0.10, record.confidence - 0.18)
@@ -2590,7 +2825,7 @@ final class PersonalizationMemoryStore {
         }
     }
 
-    private func matchesScope(_ record: EntityRecord, surface: SurfaceDescriptor) -> Bool {
+    nonisolated static func matchesScope(_ record: EntityRecord, surface: SurfaceDescriptor) -> Bool {
         if let surfaceKind = record.surfaceKind, !surfaceKind.isEmpty, surfaceKind != surface.kind.rawValue {
             return false
         }
@@ -2608,6 +2843,40 @@ final class PersonalizationMemoryStore {
             guard let surfaceProject = surface.projectLabel?.lowercased(),
                   projectScope.lowercased() == surfaceProject
             else { return false }
+        }
+        return true
+    }
+
+    nonisolated static func matchesFilter(
+        _ record: EntityRecord,
+        appBundleId: String? = nil,
+        surfaceKind: SurfaceKind? = nil
+    ) -> Bool {
+        if let surfaceKind,
+           let recordSurface = normalizedOptional(record.surfaceKind),
+           recordSurface != surfaceKind.rawValue {
+            return false
+        }
+        if let normalizedApp = normalizedOptional(appBundleId),
+           let recordApp = normalizedOptional(record.appScope),
+           recordApp != normalizedApp {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func matchesFilter(
+        _ record: StyleRecord,
+        appBundleId: String? = nil,
+        surfaceKind: SurfaceKind? = nil
+    ) -> Bool {
+        if let surfaceKind, record.surfaceKind != surfaceKind {
+            return false
+        }
+        if let normalizedApp = normalizedOptional(appBundleId),
+           let recordApp = normalizedOptional(record.appScope),
+           recordApp != normalizedApp {
+            return false
         }
         return true
     }
@@ -2641,7 +2910,7 @@ final class PersonalizationMemoryStore {
         )
     }
 
-    private nonisolated static func normalizedOptional(_ value: String?) -> String? {
+    nonisolated static func normalizedOptional(_ value: String?) -> String? {
         let normalized = value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()

@@ -73,6 +73,65 @@ final class MicrophoneRoutingIntegrationTests: XCTestCase {
         XCTAssertNil(AudioInputDeviceManager.resolveCaptureDevice(uid: "resonant-test-nonexistent-microphone"))
     }
 
+    func testDisconnectedSelectedMicrophoneDoesNotBlameUnavailableMicInDictationFailures() async {
+        await withSavedSettings { settings in
+            let mac = AudioInputDevice(id: "BuiltInMicrophoneDevice", name: "MacBook Air Microphone", isSystemDefault: true, isBuiltIn: true)
+            let yeti = AudioInputDevice(id: "yeti-uid", name: "Yeti Stereo Microphone", isSystemDefault: false, isBuiltIn: false)
+            let hardware = OSAllocatedUnfairLock(initialState: (devices: [yeti, mac], closed: false))
+            let manager = AudioInputDeviceManager(
+                deviceProvider: { hardware.withLock { $0.devices } },
+                lidStateProvider: { hardware.withLock { $0.closed } },
+                observeHardware: false
+            )
+            let state = AppState(audioInputDeviceManager: manager)
+            settings.microphoneSelection = .device(yeti.id)
+            await manager.refresh()
+            state.refreshAudioInputStatus(rescanHardware: false)
+            XCTAssertEqual(state.activeInputDeviceName, "Yeti Stereo Microphone")
+
+            // Unplug Yeti: routing defaults to MacBook Air Microphone.
+            hardware.withLock { $0.devices = [mac] }
+            await manager.refresh()
+            state.refreshAudioInputStatus(rescanHardware: false)
+            XCTAssertEqual(state.resolvedInputDevice?.id, mac.id)
+            XCTAssertEqual(state.activeInputDeviceName, "MacBook Air Microphone")
+            XCTAssertTrue(state.inputRoutingUsesFallback)
+            XCTAssertEqual(state.fallbackUnavailableDeviceName, "Yeti Stereo Microphone")
+
+            let emptyFailure = state.softAudioFailurePresentation(for: DictationError.emptyTranscription)
+            XCTAssertEqual(emptyFailure.subtype, .transcription)
+            XCTAssertEqual(emptyFailure.message, "No speech recognized from MacBook Air Microphone.")
+            XCTAssertFalse(emptyFailure.message.contains("Yeti"))
+            let emptyIssue = notchIssuePresentation(message: emptyFailure.message, subtype: emptyFailure.subtype)
+            XCTAssertEqual(emptyIssue.title, "No speech detected")
+            XCTAssertEqual(emptyIssue.detail, "Check MacBook Air Microphone, then try again.")
+
+            let missedSpeech = state.softAudioFailurePresentation(for: DictationError.speechDetectedButNoText)
+            XCTAssertEqual(missedSpeech.subtype, .transcription)
+            XCTAssertEqual(missedSpeech.message, "Speech was detected from MacBook Air Microphone, but no text was produced.")
+            XCTAssertFalse(missedSpeech.message.contains("Yeti"))
+            let missedIssue = notchIssuePresentation(message: missedSpeech.message, subtype: missedSpeech.subtype)
+            XCTAssertEqual(missedIssue.title, "Transcription missed speech")
+        }
+    }
+
+    func testStartFallbackAllowsDeviceOpenErrorsButNotCancellationOrPermissionDenied() {
+        XCTAssertTrue(AppState.shouldFallbackToAnotherMicrophone(after: AudioRecorderError.startFailed))
+        XCTAssertTrue(AppState.shouldFallbackToAnotherMicrophone(after: AudioRecorderError.noInputDevice))
+        XCTAssertTrue(AppState.shouldFallbackToAnotherMicrophone(
+            after: NSError(domain: "AVFoundationErrorDomain", code: -11814)
+        ))
+        XCTAssertTrue(AppState.shouldFallbackToAnotherMicrophone(
+            after: NSError(domain: NSOSStatusErrorDomain, code: -10851)
+        ))
+        XCTAssertFalse(AppState.shouldFallbackToAnotherMicrophone(after: CancellationError()))
+        XCTAssertFalse(AppState.shouldFallbackToAnotherMicrophone(after: AudioRecorderError.microphonePermissionDenied))
+        XCTAssertFalse(AppState.shouldFallbackToAnotherMicrophone(after: AudioRecorderError.finishFailed("interrupted")))
+        XCTAssertFalse(AppState.shouldFallbackToAnotherMicrophone(
+            after: NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)
+        ))
+    }
+
     private func withSavedSettings(_ body: (SettingsManager) async -> Void) async {
         let settings = SettingsManager.shared
         let selection = settings.microphoneSelection

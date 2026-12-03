@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Tooltip } from "@base-ui/react/tooltip";
 import { call, isNative, onPush, type CompanionMode } from "../bridge";
 import { MeetingPanel } from "../components/MeetingPanel";
 import { BrandMark } from "../components/AppLogo";
 import { Hole } from "../components/Mark";
 import { Icons } from "../components/Icons";
 import { autoStopLeft, liveElapsed, notesDraft, useMeetings } from "../meetings";
+import { micDescription, shortMicName } from "../micLabel";
 
 // The floating meeting companion, laid out like Granola's meeting widget:
 // a tab on the right edge of the screen that shows the call's audio, widens
@@ -99,7 +99,7 @@ function MeetingAvailableTooltip({
 }
 
 function Dock({ open, setMode }: { open: boolean; setMode: (m: CompanionMode | "close") => void }) {
-  const { data, busy, now, recording, focus, focusStatus, stop, record, join, joinAndRecord, keepRecording } = useMeetings();
+  const { data, busy, now, recording, focus, focusStatus, stop, record, join, joinAndRecord, keepRecording, applyToday } = useMeetings();
   const stopIn = recording ? autoStopLeft(data?.live, now) : null;
   const live = data?.live;
   const level = useMeetingLevel(recording);
@@ -152,6 +152,11 @@ function Dock({ open, setMode }: { open: boolean; setMode: (m: CompanionMode | "
   const title = live?.title ?? focus?.title ?? "Meeting";
   const processing = live?.phase === "processing";
   const expanded = open && !closing;
+  // Which mic (and whether the call's audio) is being recorded, short enough
+  // to sit beside the clock; the full name is in the button's label.
+  const mic = recording ? shortMicName(live?.micName) : null;
+  const micHeard = recording ? micDescription(live?.micName, live?.systemAudio) : null;
+  const infoLabel = `Open notes for ${title}` + (micHeard ? `. Recording ${micHeard}` : "");
   // Join the call that's on now (or about to be). Not recording yet: joining
   // records it too, so the default is never "joined but forgot to record".
   const canJoin = !!focus?.url && (focusStatus === "now" || focusStatus === "soon") && !processing;
@@ -168,13 +173,20 @@ function Dock({ open, setMode }: { open: boolean; setMode: (m: CompanionMode | "
           tab's edges (24px end radius = 8px inset + 16px radius). */}
       <div className={"dock" + (expanded ? " open" : "") + (recording ? " is-rec" : "")}>
         {open && (
-          <button className="dock-info" onClick={() => setMode("panel")} aria-label={`Open notes for ${title}`}>
+          <button className="dock-info" onClick={() => setMode("panel")} aria-label={infoLabel}>
             {recording
               ? <span className={"mc-rec" + (live?.paused ? " paused" : "")} aria-hidden="true" />
               : <BrandMark source={focus?.url ? { url: focus.url } : { appName: live?.appName ?? null }} size={14} fallback={<Icons.meeting />} />}
             {/* While the stop countdown runs it is the one thing to read: it takes the
                 time and title's place, so Join, Keep and Stop still fit the 416px dock. */}
             {recording && live && stopIn == null && <span className="dock-time">{liveElapsed(live, now)}</span>}
+            {(mic || live?.systemAudio) && stopIn == null && (
+              <span className="dock-mic" aria-hidden="true">
+                <Icons.mic />
+                {mic && <span className="dock-mic-n">{mic}</span>}
+                {live?.systemAudio && <Icons.speaker />}
+              </span>
+            )}
             {processing && <span className="dock-status">Writing up</span>}
             {stopIn != null
               ? <span className="dock-t dock-countdown" role="timer" aria-live="off">Stops in {stopIn}s</span>
@@ -186,6 +198,24 @@ function Dock({ open, setMode }: { open: boolean; setMode: (m: CompanionMode | "
             title={recording ? `Open ${focus?.title ?? "the call"}` : `Join ${focus?.title ?? "the call"} and record it`}>
             {!recording && <span className="mp-dot" aria-hidden="true" />}Join
           </button>
+        )}
+        {open && live?.phase === "saved" && live.savedMeetingId && !live.savedFolderName && !live.savedFilingDismissed && live.savedSuggestions?.[0] && (
+          <button
+            className="dock-join primary"
+            disabled={busy}
+            onClick={() => {
+              const s = live.savedSuggestions![0]!;
+              void call("meetings.fileSaved", {
+                meetingId: live.savedMeetingId!,
+                ...(s.folderID ? { folderId: s.folderID } : { newFolderName: s.name }),
+              }).then(applyToday);
+            }}
+          >
+            {live.savedSuggestions[0].name}?
+          </button>
+        )}
+        {open && live?.phase === "saved" && live.savedFolderName && (
+          <span className="dock-status">Filed · {live.savedFolderName}</span>
         )}
         {open && !recording && !processing && !canJoin && live?.phase !== "saved" && (
           <button className="dock-join primary" onClick={() => record(focus && (focusStatus === "now" || focusStatus === "soon") ? focus.id : undefined)} disabled={busy}>
@@ -320,7 +350,7 @@ export function Companion() {
   }, [promptKey, live?.phase, dismiss, setMode]);
 
   return (
-    <Tooltip.Provider delay={250}>
+    <>
       <div className={"companion-root mode-" + mode}>
         {mode === "panel"
           ? <MeetingPanel floating onMini={() => setMode("dock")} onClose={() => setMode("close")} />
@@ -328,6 +358,6 @@ export function Companion() {
             ? <DetectDock setMode={setMode} onDismissPrompt={handleDismissPrompt} />
             : <Dock open={mode === "dock-open"} setMode={setMode} />}
       </div>
-    </Tooltip.Provider>
+    </>
   );
 }

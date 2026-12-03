@@ -21,8 +21,9 @@ final class StatsTracker {
     // Observed by UI
     var totalWords:      Int { Defaults[.statsTotalWords] }
     var totalDictations: Int { Defaults[.statsTotalDictations] }
-    var streakDays:      Int { Defaults[.statsStreakDays] }
-    var longestDictation: Int { Defaults[.statsLongestDictation] }
+    var streakDays:        Int { Defaults[.statsStreakDays] }
+    var longestStreakDays: Int { Defaults[.statsLongestStreakDays] }
+    var longestDictation:  Int { Defaults[.statsLongestDictation] }
 
     // Time saved: assume 2× speaking speed over typing (avg 40 WPM typing)
     var minutesSaved: Double { Double(totalWords) / 40.0 }

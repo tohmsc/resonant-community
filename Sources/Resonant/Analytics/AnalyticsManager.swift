@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import Defaults
 import PostHog
@@ -135,6 +136,7 @@ final class AnalyticsManager {
     func setup() {
         guard !isConfigured else {
             ensureStableAnalyticsProperties()
+            registerCoreSuperProperties()
             syncOptState()
             return
         }
@@ -162,6 +164,7 @@ final class AnalyticsManager {
         PostHogSDK.shared.setup(config)
         isConfigured = true
         ensureStableAnalyticsProperties()
+        registerCoreSuperProperties()
         syncMarketingAttributionProperties()
 
         // Ensure the beta_tester person property is synced on every launch so
@@ -227,7 +230,9 @@ final class AnalyticsManager {
     func identify(userId: String, email: String?) {
         guard isConfigured, settings.analyticsEnabled else { return }
 
-        var userProperties: [String: Any] = [:]
+        var userProperties: [String: Any] = [
+            "beta_tester": settings.betaTesterEnabled,
+        ]
         if let email, !email.isEmpty {
             userProperties["email"] = email
         }
@@ -370,11 +375,17 @@ final class AnalyticsManager {
         capture("beta_tester_toggled", properties: ["enabled": enabled])
     }
 
-    /// Registers `beta_tester` as a super property so it's attached to every
-    /// event and visible to PostHog for cohort/flag evaluation, then reloads flags.
+    /// Registers `beta_tester` as a super property and updates the PostHog person
+    /// property for Cohort 95985 ("Beta Testers") / flag evaluation, then reloads flags.
     private func syncBetaTesterProperty() {
         guard isConfigured else { return }
-        PostHogSDK.shared.register(["beta_tester": settings.betaTesterEnabled])
+        let betaEnabled = settings.betaTesterEnabled
+        PostHogSDK.shared.register(["beta_tester": betaEnabled])
+        if settings.analyticsEnabled {
+            captureQueue.async {
+                PostHogSDK.shared.capture("$set", properties: [:], userProperties: ["beta_tester": betaEnabled])
+            }
+        }
         reloadFeatureFlags()
     }
 
@@ -389,6 +400,20 @@ final class AnalyticsManager {
     private func ensureStableAnalyticsProperties() {
         _ = AnalyticsIdentity.installID()
         _ = AnalyticsIdentity.firstSeenAppVersion(currentAppVersion: currentAppVersion)
+    }
+
+    /// Registers source attribution super properties so SDK-emitted lifecycle and
+    /// feature-flag events also carry canonical Swift context without exposing `install_id`.
+    private func registerCoreSuperProperties() {
+        guard isConfigured else { return }
+        PostHogSDK.shared.register([
+            "analytics_source": "resonant_swift",
+            "platform": "macOS",
+            "platform_family": "macOS",
+            "app_version": currentAppVersion,
+            "build_number": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown",
+            "first_seen_app_version": AnalyticsIdentity.firstSeenAppVersion(currentAppVersion: currentAppVersion),
+        ])
     }
 
     private func syncMarketingAttributionProperties() {
@@ -421,6 +446,7 @@ final class AnalyticsManager {
             "app_version": currentAppVersion,
             "build_number": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown",
             "platform": "macOS",
+            "platform_family": "macOS",
             "install_id": AnalyticsIdentity.installID(),
             "auth_state": currentAuthState,
             "is_logged_in": currentAuthState == "identified",
@@ -490,6 +516,9 @@ enum AnalyticsEventSanitizer {
     private static let preservedPropertyKeys = [
         "analytics_source",
         "platform",
+        "platform_family",
+        "$lib",
+        "$lib_version",
         "install_id",
         "auth_state",
         "is_logged_in",
@@ -577,6 +606,9 @@ enum AnalyticsEventSanitizer {
     private static let vocabularyBoostDecisionPropertyKeys: Set<String> = [
         "analytics_source",
         "platform",
+        "platform_family",
+        "$lib",
+        "$lib_version",
         "install_id",
         "auth_state",
         "is_logged_in",
@@ -603,6 +635,9 @@ enum AnalyticsEventSanitizer {
     private static let aggregateEventBasePropertyKeys: Set<String> = [
         "analytics_source",
         "platform",
+        "platform_family",
+        "$lib",
+        "$lib_version",
         "auth_state",
         "is_logged_in",
         "first_seen_app_version",
@@ -727,23 +762,44 @@ enum AnalyticsEventSanitizer {
         ])
 
     private static let sensitiveKeys: Set<String> = [
+        "body",
+        "clipboard_text",
+        "content",
         "description",
+        "dictated_text",
         "error_description",
+        "input_value",
+        "meeting_notes",
+        "meeting_summary",
+        "meeting_title",
+        "memo_text",
         "message",
+        "note_body",
+        "note_text",
         "prompt",
         "raw_transcript",
+        "search_query",
         "selected_text",
         "selectedtext",
+        "snippet",
+        "summary",
         "text",
         "transcript",
         "transcript_excerpt",
         "transcription",
+        "typed_text",
         "user_email",
+        "vault_content",
     ]
 
     private static let sensitiveKeyFragments = [
         "raw_transcript",
         "selected_text",
+        "typed_text",
+        "dictated_text",
+        "vault_content",
+        "clipboard_text",
+        "search_query",
     ]
 
     private static let ignoredExceptionPatterns = [
@@ -971,8 +1027,8 @@ enum AnalyticsEventSanitizer {
             return capped(url.absoluteString, limit: stringLimit)
         case let date as Date:
             return isoFormatter.string(from: date)
-        case let bool as Bool:
-            return bool
+        case let number as NSNumber where CFGetTypeID(number) == CFBooleanGetTypeID():
+            return number.boolValue
         case let number as NSNumber:
             return number
         case let array as [Any]:

@@ -201,7 +201,7 @@ final class LocalAPIServer {
                 // Authenticate BEFORE reading any request body so unauthenticated callers
                 // cannot force the server to buffer megabytes of memory.
                 if let authFailure = self.authorizationFailure(for: parsed) {
-                    self.sendResponse(connection: connection, status: authFailure.status, body: authFailure.body)
+                    self.sendResponse(connection: connection, response: authFailure)
                     return
                 }
 
@@ -341,7 +341,7 @@ final class LocalAPIServer {
             } else {
                 response = await self.route(path: parsedHeader.path, query: parsedHeader.query)
             }
-            self.sendResponse(connection: connection, status: response.status, body: response.body)
+            self.sendResponse(connection: connection, response: response)
         }
     }
 
@@ -419,7 +419,20 @@ final class LocalAPIServer {
 
     private struct RouteResponse {
         let status: Int
-        let body: Any // must be JSON-serializable
+        let body: Any? // must be JSON-serializable when rawJSONData is nil
+        let rawJSONData: Data?
+
+        init(status: Int, body: Any) {
+            self.status = status
+            self.body = body
+            self.rawJSONData = nil
+        }
+
+        init(status: Int, rawJSONData: Data) {
+            self.status = status
+            self.body = nil
+            self.rawJSONData = rawJSONData
+        }
     }
 
     private nonisolated func route(path: String, query: [String: String]) async -> RouteResponse {
@@ -510,6 +523,20 @@ final class LocalAPIServer {
             let results = result.payload.objectValue?["results"]?.apiArray ?? []
             return RouteResponse(status: result.isError ? 400 : 200, body: result.isError ? result.apiBody : ["results": results, "count": results.count])
 
+        case "/memory/person-brief":
+            let result = await callWorkspaceTool(
+                "get_person_brief",
+                arguments: Self.toolArguments(from: query, aliases: ["q": "query"])
+            )
+            return toolRouteResponse(result)
+
+        case "/memory/topic-context":
+            let result = await callWorkspaceTool(
+                "get_topic_context",
+                arguments: Self.toolArguments(from: query, aliases: ["q": "query"])
+            )
+            return toolRouteResponse(result)
+
         case "/status":
             return RouteResponse(status: 200, body: [
                 "server": "resonant",
@@ -528,7 +555,9 @@ final class LocalAPIServer {
                     "POST /meetings/:id/refinement",
                     "/ambient/timeline",
                     "/ambient/usage",
-                    "/ambient/search"
+                    "/ambient/search",
+                    "/memory/person-brief",
+                    "/memory/topic-context"
                 ],
                 "tools": "Canonical MCP-compatible tool surface. Call /tools for schemas, then /tools/call?name=search&query=...",
                 "timeline_params": "All list endpoints accept: from, to (dates: YYYY-MM-DD, ISO8601, 'today', 'yesterday', '3d', '2w', '1m'), days (int), hours (recent only)"
@@ -573,8 +602,30 @@ final class LocalAPIServer {
         )
     }
 
+    private nonisolated static let compactMemoryToolNames: Set<String> = [
+        "get_person_brief",
+        "get_topic_context",
+        "memory_search",
+        "list_commitments",
+        "memory_status"
+    ]
+
     private nonisolated func toolRouteResponse(_ result: WorkspaceToolCallResult) -> RouteResponse {
-        RouteResponse(status: result.isError ? 400 : 200, body: result.apiBody)
+        let status = result.isError ? 400 : 200
+        if Self.compactMemoryToolNames.contains(result.toolName) {
+            // Encode with the exact same compact JSON serializer as MCPTools (no .prettyPrinted)
+            // so embedded context packet bytes match `serialized_bytes` byte-for-byte.
+            let envelope: JSONValue = .object([
+                "tool": .string(result.toolName),
+                "isError": .bool(result.isError),
+                "payload": result.payload
+            ])
+            return RouteResponse(
+                status: status,
+                rawJSONData: MemoryContextPacketSerializer.encodeCompactJSON(envelope)
+            )
+        }
+        return RouteResponse(status: status, body: result.apiBody)
     }
 
     private nonisolated static func toolArguments(
@@ -670,7 +721,25 @@ final class LocalAPIServer {
         return ParsedHTTPHeader(method: method, path: path, query: queryParams, headers: headers)
     }
 
+    private nonisolated func sendResponse(connection: NWConnection, response: RouteResponse) {
+        if let rawJSONData = response.rawJSONData {
+            sendRawJSONResponse(connection: connection, status: response.status, jsonData: rawJSONData)
+        } else {
+            sendResponse(connection: connection, status: response.status, body: response.body ?? [:])
+        }
+    }
+
     private nonisolated func sendResponse(connection: NWConnection, status: Int, body: Any) {
+        let jsonData: Data
+        if let data = try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys]) {
+            jsonData = data
+        } else {
+            jsonData = Data("{\"error\":\"Serialization failed\"}".utf8)
+        }
+        sendRawJSONResponse(connection: connection, status: status, jsonData: jsonData)
+    }
+
+    private nonisolated func sendRawJSONResponse(connection: NWConnection, status: Int, jsonData: Data) {
         let statusText: String
         switch status {
         case 200: statusText = "OK"
@@ -684,13 +753,6 @@ final class LocalAPIServer {
         case 503: statusText = "Service Unavailable"
         case 500: statusText = "Internal Server Error"
         default:  statusText = "Error"
-        }
-
-        let jsonData: Data
-        if let data = try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys]) {
-            jsonData = data
-        } else {
-            jsonData = Data("{\"error\":\"Serialization failed\"}".utf8)
         }
 
         let header = [

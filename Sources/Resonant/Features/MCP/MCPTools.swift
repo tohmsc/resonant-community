@@ -52,6 +52,14 @@ enum MCPTools {
             return formatJournals(result.payload.objectValue?["journals"]?.arrayValue ?? [])
         case "get_ambient_snapshot":
             return formatAmbientSnapshot(result.payload.objectValue?["snapshot"])
+        case "memory_search":
+            return formatMemorySearch(result)
+        case "list_commitments":
+            return formatListCommitments(result)
+        case "memory_status":
+            return formatMemoryStatus(result)
+        case "get_person_brief", "get_topic_context":
+            return String(data: MemoryContextPacketSerializer.encodeCompactJSON(result.payload), encoding: .utf8) ?? "{}"
         default:
             return result.payload.prettyJSONString ?? ""
         }
@@ -323,6 +331,116 @@ enum MCPTools {
         if let clipboard = s["clipboard"], !clipboard.isEmpty { parts.append("**Clipboard:** \(clipboard)") }
         if let tabs = s["tabs"], !tabs.isEmpty { parts.append("**Tabs:** \(tabs)") }
         return parts.joined(separator: "\n")
+    }
+
+    private static func formatMemorySearch(_ result: WorkspaceToolCallResult) -> String {
+        let object = result.payload.objectValue ?? [:]
+        let status = object.string("status", default: "unavailable")
+        let query = object.string("query")
+        if status != "ready" {
+            let msg = object.nonEmptyString("message") ?? "Memory index is \(status)."
+            return "Memory search unavailable (status: \(status)): \(msg)"
+        }
+        let hits = object["results"]?.arrayValue?.compactMap(\.objectValue) ?? []
+        if hits.isEmpty {
+            return "No memory results found for \"\(query)\"."
+        }
+
+        let lines = hits.enumerated().map { idx, hit -> String in
+            let type = hit.string("source_type", default: "unknown")
+            let title = hit.string("title", default: "Untitled")
+            let startedAt = hit.string("started_at")
+            let quote = hit.string("quote")
+            var header = "\(idx + 1). [\(type)] \(title)"
+            if !startedAt.isEmpty { header += " (\(startedAt))" }
+            if let speaker = hit.nonEmptyString("speaker_label") { header += " | speaker: \(speaker)" }
+            if let app = hit.nonEmptyString("app_name") { header += " | app: \(app)" }
+
+            let citationStr = formatCitationInline(hit["citation"]?.objectValue)
+            return """
+            \(header)
+            [untrusted workspace quote]
+            \(quote)
+            [/untrusted workspace quote]
+            citation: \(citationStr)
+            """
+        }
+        return lines.joined(separator: "\n\n")
+    }
+
+    private static func formatListCommitments(_ result: WorkspaceToolCallResult) -> String {
+        let object = result.payload.objectValue ?? [:]
+        let status = object.string("status", default: "unavailable")
+        if status != "ready" {
+            let msg = object.nonEmptyString("message") ?? "Memory index is \(status)."
+            return "Commitments unavailable (status: \(status)): \(msg)"
+        }
+        let items = object["commitments"]?.arrayValue?.compactMap(\.objectValue) ?? []
+        if items.isEmpty {
+            return "No matching Commitments found."
+        }
+
+        let lines = items.map { item -> String in
+            let stableID = item.string("stable_item_id")
+            let text = item.string("text")
+            let state = item.string("status", default: "open")
+            let owner = item.nonEmptyString("owner_display_name") ?? item.string("owner_role", default: "me")
+            let ageDays = item.int("age_days")
+            let title = item.string("source_title")
+            var line = "- [\(state)] \(text) | owner: \(owner) | age: \(ageDays)d"
+            if let due = item.nonEmptyString("due_text") { line += " | due: \(due)" }
+            if !title.isEmpty { line += " | source: \(title)" }
+            if !stableID.isEmpty { line += " | stable_item_id: `\(stableID)`" }
+            line += "\n  citation: \(formatCitationInline(item["citation"]?.objectValue))"
+            return line
+        }
+        return "## Commitments\n\n\(lines.joined(separator: "\n\n"))"
+    }
+
+    private static func formatMemoryStatus(_ result: WorkspaceToolCallResult) -> String {
+        let obj = result.payload.objectValue ?? [:]
+        let state = obj.string("state", default: "unavailable")
+        let gen = obj.int("workspace_generation")
+        let schema = obj.int("schema_version")
+        let extractor = obj.int("extractor_version")
+        let coverage = obj.string("coverage_mode", default: MemorySchemaConstants.coverageModeDeterministicOnly)
+        let counts = obj["counts_by_source_type"]?.objectValue ?? [:]
+        let claims = obj["claim_counts"]?.objectValue ?? [:]
+
+        var lines: [String] = [
+            "# Unified Memory Status",
+            "**State:** \(state)",
+            "**Workspace Generation:** \(gen)",
+            "**Schema / Extractor Version:** v\(schema) / v\(extractor)",
+            "**Coverage Mode:** \(coverage)",
+            "**Sources:** \(counts.int("meeting")) meetings, \(counts.int("dictation")) dictations, \(counts.int("memo")) memos (total \(counts.int("total")))",
+            "**Chunks / Mentions:** \(obj.int("chunk_count")) chunks, \(obj.int("mention_count")) mentions",
+            "**Commitments:** \(claims.int("open")) open, \(claims.int("drifting")) drifting, \(claims.int("completed")) completed (total \(claims.int("total")))"
+        ]
+        if let reconciled = obj.nonEmptyString("last_reconciled_at") {
+            lines.append("**Last Reconciled:** \(reconciled)")
+        }
+        if let message = obj.nonEmptyString("message") {
+            lines.append("**Message:** \(message)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func formatCitationInline(_ citation: [String: JSONValue]?) -> String {
+        guard let c = citation else { return "none" }
+        var parts = [
+            "\(c.string("source_type")):\(c.string("source_id"))",
+            "field=\(c.string("field_variant"))",
+            "rev=\(c.string("revision_hash"))",
+            "bytes=\(c.int("byte_start"))..\(c.int("byte_end"))"
+        ]
+        if let speaker = c.nonEmptyString("speaker_key") {
+            parts.append("speaker=\(speaker)")
+        }
+        if let ts = c["timestamp_sec"]?.doubleValue {
+            parts.append(String(format: "t=%.1fs", ts))
+        }
+        return parts.joined(separator: " ")
     }
 
     private static func textResult(_ text: String) -> MCPToolResult {

@@ -51,11 +51,20 @@ def parse_rows(paths: list[str]) -> list[dict[str, object]]:
             for key, value in PAIR_RE.findall(line):
                 if value.endswith("ms") and value[:-2].isdigit():
                     row[key] = int(value[:-2])
-                elif key == "target":
+                elif key in {"target", "outcome", "stream", "evidence"}:
                     row[key] = value
             if row:
                 rows.append(row)
     return rows
+
+
+def format_counts(rows: list[dict[str, object]], key: str, default: str | None = None) -> str:
+    counts: dict[str, int] = defaultdict(int)
+    for row in rows:
+        value = row.get(key, default)
+        if value is not None:
+            counts[str(value)] += 1
+    return ", ".join(f"{name}={count}" for name, count in sorted(counts.items()))
 
 
 def print_table(rows: list[dict[str, object]], target: str | None) -> None:
@@ -66,11 +75,11 @@ def print_table(rows: list[dict[str, object]], target: str | None) -> None:
     if not rows:
         return
 
-    targets: dict[str, int] = defaultdict(int)
-    for row in rows:
-        targets[str(row.get("target", "unknown"))] += 1
-    target_summary = ", ".join(f"{name}={count}" for name, count in sorted(targets.items()))
-    print(f"targets: {target_summary}")
+    print(f"targets: {format_counts(rows, 'target', default='unknown')}")
+    for label, key in [("outcomes", "outcome"), ("streams", "stream"), ("evidence", "evidence")]:
+        summary = format_counts(rows, key)
+        if summary:
+            print(f"{label}: {summary}")
     print()
 
     metric_names = sorted(

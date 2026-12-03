@@ -79,6 +79,54 @@ final class CorrectionObserverTests: XCTestCase {
         }
     }
 
+    /// "Learn from your edits" covers formatting rules too: a case-only edit
+    /// ("iphone" -> "iPhone") has no word correction, yet must not reach the
+    /// learning engine (which records formatting rules) while the switch is off.
+    func testAutoLearnSwitchAlsoGatesFormattingOnlyEdits() async {
+        let settings = SettingsManager.shared
+        let original = settings.autoLearnVocabularyEnabled
+        defer { settings.autoLearnVocabularyEnabled = original }
+
+        for enabled in [false, true] {
+            settings.autoLearnVocabularyEnabled = enabled
+            let learningEngine = RecordingLearningEngine()
+            var formatCount = 0
+            let observer = CorrectionObserver(
+                dictionaryStore: DictionaryStore(),
+                pasteManager: PasteManager(),
+                personalizationLearningEngine: learningEngine,
+                qualityRecorder: { _, _, _, _, _, _ in },
+                boostCorrelationRecorder: { _ in },
+                outcomeRecorder: { _ in .finalized }
+            )
+            observer.formatCorrectionSink = { _, _, _ in formatCount += 1 }
+            let provider = StubAmbientFieldProvider(content: "I just bought a new iphone today")
+            observer.ambientFieldContentProvider = provider
+
+            let started = await observer.observe(
+                deliveryOutcome: makeWholeFieldOutcome(
+                    pastedText: "I just bought a new iphone today"
+                ),
+                targetApp: nil,
+                boostAudit: makeAppliedCodexAudit(),
+                capabilities: .correctionDerivedMutations,
+                appliedStylePolicy: .none
+            )
+            XCTAssertTrue(started, "enabled: \(enabled)")
+            provider.content = "I just bought a new iPhone today"
+            await observer.flushBeforeDictation()
+
+            if enabled {
+                XCTAssertEqual(formatCount, 1, "a formatting edit is learned while the switch is on")
+                XCTAssertEqual(learningEngine.events.count, 1)
+                XCTAssertEqual(learningEngine.events.first?.corrections.count, 0)
+            } else {
+                XCTAssertEqual(formatCount, 0, "no formatting learning while the switch is off")
+                XCTAssertTrue(learningEngine.events.isEmpty, "no feedback reaches the learning engine while off")
+            }
+        }
+    }
+
     func testRecoveryExpiryWinsBeforeLateCorrectionAndBlocksEveryMutation() async throws {
         let now = Date(timeIntervalSince1970: 2_500_000_000)
         let attemptID = UUID()
@@ -1886,5 +1934,69 @@ final class CorrectionObserverTests: XCTestCase {
         XCTAssertEqual(entry?.seenUncorrectedCount, 2)
         // Ratio is 2/4 = 0.5 < 0.6 standard ratio, so the real-word proper noun stays inactive.
         XCTAssertFalse(dictionaryStore.correctionSnapshot().contains { $0.spoken == "labs" })
+    }
+
+    func testProvisionalSamplingTransitionsFromIdleToStabilizationOnLateEdit() async {
+        let dictionaryStore = DictionaryStore()
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            readbackDelay: .seconds(60),
+            maximumObservationAge: 120,
+            outcomeRecorder: { _ in .finalized }
+        )
+        let provider = StubAmbientFieldProvider(content: "I use grafanna daily")
+        observer.ambientFieldContentProvider = provider
+
+        let started = await startSafeObservation(
+            observer,
+            provider: provider,
+            pastedText: "I use grafanna daily"
+        )
+        XCTAssertTrue(started)
+
+        // Unedited first sample stays on the sparse idle cadence.
+        let idleOutcome = await observer.captureProvisionalSampleOutcomeForTesting()
+        XCTAssertEqual(idleOutcome, .continueIdle)
+
+        // Once an edit appears, provisional sampling shifts to fast stabilization,
+        // and the next matching read finalizes early (.stop).
+        provider.content = "I use Grafana daily"
+        let editOutcome = await observer.captureProvisionalSampleOutcomeForTesting()
+        XCTAssertEqual(editOutcome, .confirmStabilization)
+
+        let settledOutcome = await observer.captureProvisionalSampleOutcomeForTesting()
+        XCTAssertEqual(settledOutcome, .stop)
+        XCTAssertTrue(dictionaryStore.correctionSnapshot().contains { $0.written == "Grafana" })
+    }
+
+    func testFirstProvisionalSampleRequestsStabilizationWhenEditIsAlreadyPresent() async {
+        let dictionaryStore = DictionaryStore()
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            readbackDelay: .seconds(60),
+            maximumObservationAge: 120,
+            outcomeRecorder: { _ in .finalized }
+        )
+        let provider = StubAmbientFieldProvider(content: "I use grafanna daily")
+        observer.ambientFieldContentProvider = provider
+
+        let started = await startSafeObservation(
+            observer,
+            provider: provider,
+            pastedText: "I use grafanna daily"
+        )
+        XCTAssertTrue(started)
+
+        // User edits immediately before the very first 3s sample arrives.
+        provider.content = "I use Grafana daily"
+        let editOutcome = await observer.captureProvisionalSampleOutcomeForTesting()
+        XCTAssertEqual(editOutcome, .confirmStabilization)
+
+        // The following stabilization probe matches the digest and finalizes early.
+        let settledOutcome = await observer.captureProvisionalSampleOutcomeForTesting()
+        XCTAssertEqual(settledOutcome, .stop)
+        XCTAssertTrue(dictionaryStore.correctionSnapshot().contains { $0.written == "Grafana" })
     }
 }

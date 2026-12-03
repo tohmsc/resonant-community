@@ -154,4 +154,8 @@ final class DictationModelReadinessPolicyTests: XCTestCase {
             )
         )
     }
+
+    func testStopWaitAccommodatesNewlySwitchedCoreMLModelCompilation() {
+        XCTAssertGreaterThanOrEqual(DictationModelReadinessPolicy.stopWaitSeconds, 90)
+    }
 }

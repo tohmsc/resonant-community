@@ -137,6 +137,50 @@ final class AudioCaptureHardwareCoordinatorTests: XCTestCase {
             .imminentCapture
         )
     }
+
+    func testPublishVetoReturnsImmediatelyAndWaitDrainsInFlightConstructor() async {
+        let gate = AudioWarmRequestGenerationGate()
+        gate.publish(1)
+
+        let constructorEntered = expectation(description: "constructor entered")
+        let constructorFinished = expectation(description: "constructor finished")
+        let releaseConstructor = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertTrue(
+                gate.performIfCurrent(1) {
+                    constructorEntered.fulfill()
+                    XCTAssertEqual(releaseConstructor.wait(timeout: .now() + 2), .success)
+                }
+            )
+            constructorFinished.fulfill()
+        }
+        await fulfillment(of: [constructorEntered], timeout: 1)
+
+        let vetoReturned = expectation(description: "publishVeto returned without blocking")
+        DispatchQueue.global(qos: .userInteractive).async {
+            gate.publishVeto(2)
+            vetoReturned.fulfill()
+        }
+        await fulfillment(of: [vetoReturned], timeout: 1)
+        XCTAssertFalse(gate.isCurrent(1))
+        XCTAssertTrue(gate.isCurrent(2))
+
+        let drainCompleted = LockedTestValue(false)
+        let drainDone = expectation(description: "async drain finished")
+        let drainTask = Task {
+            await gate.waitForInFlightInputConstruction()
+            drainCompleted.withValue { $0 = true }
+            drainDone.fulfill()
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(drainCompleted.value)
+
+        releaseConstructor.signal()
+        await fulfillment(of: [constructorFinished, drainDone], timeout: 1)
+        XCTAssertTrue(drainCompleted.value)
+        await drainTask.value
+    }
 }
 
 private final class LockedTestValue<Value>: @unchecked Sendable {

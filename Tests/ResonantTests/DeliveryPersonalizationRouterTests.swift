@@ -475,10 +475,21 @@ final class DeliveryPersonalizationRouterTests: XCTestCase {
             encoding: .utf8
         )
 
-        XCTAssertEqual(occurrenceCount("deliverWithOutcome(", in: source), 3)
+        XCTAssertEqual(occurrenceCount("deliverWithOutcome(", in: source), 4)
         XCTAssertEqual(
             occurrenceCount("deliveryPersonalizationRouter.route(", in: source),
             3
+        )
+
+        let commandReply = try methodSlice(
+            source,
+            from: "func pasteLastCommandReply() async",
+            to: "private func isDictationOverlayIdle()"
+        )
+        XCTAssertEqual(occurrenceCount("deliverWithOutcome(", in: commandReply), 1)
+        XCTAssertEqual(
+            occurrenceCount("deliveryPersonalizationRouter.route(", in: commandReply),
+            0
         )
 
         let hotMic = try methodSlice(
@@ -513,7 +524,7 @@ final class DeliveryPersonalizationRouterTests: XCTestCase {
         let setupQuiesce = try XCTUnwrap(clear.range(
             of: "personalizationOutcomeSetupCoordinator.quiesceForWorkspaceClear()"
         ))
-        let centralDelete = try XCTUnwrap(clear.range(of: "dataStore.clearWorkspaceData()"))
+        let centralDelete = try XCTUnwrap(clear.range(of: "dataStore.clearWorkspaceData("))
         let complete = try XCTUnwrap(clear.range(
             of: "deliveryPersonalizationRouter.completeWorkspaceClear()"
         ))

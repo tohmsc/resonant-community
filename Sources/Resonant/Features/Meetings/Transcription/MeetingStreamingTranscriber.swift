@@ -90,6 +90,96 @@ struct MeetingStreamingVADAdapter: Sendable {
             )
         }
     }
+
+    private actor ProviderSession {
+        private let provider: any MeetingVADProvider
+        private var session: any MeetingVADSession
+
+        init(provider: any MeetingVADProvider) async {
+            self.provider = provider
+            self.session = await provider.makeSession()
+        }
+
+        func processChunk(_ chunk: [Float]) async throws -> MeetingStreamingVADEvent? {
+            switch try await session.processChunk(chunk) {
+            case .speechStart:
+                return .speechStart
+            case .speechEnd:
+                return .speechEnd
+            case nil:
+                return nil
+            }
+        }
+
+        func reset() async {
+            self.session = await provider.makeSession()
+        }
+    }
+
+    static func fromProvider(_ provider: any MeetingVADProvider) -> MeetingStreamingVADAdapter {
+        MeetingStreamingVADAdapter {
+            let session = await ProviderSession(provider: provider)
+            return Session(
+                processChunk: { chunk in
+                    try await session.processChunk(chunk)
+                },
+                reset: {
+                    await session.reset()
+                }
+            )
+        }
+    }
+}
+
+enum MeetingVADEventKind: Sendable {
+    case speechStart
+    case speechEnd
+}
+
+protocol MeetingVADSession: AnyObject, Sendable {
+    func processChunk(_ chunk: [Float]) async throws -> MeetingVADEventKind?
+}
+
+protocol MeetingVADProvider: Sendable {
+    func makeSession() async -> any MeetingVADSession
+}
+
+struct FluidAudioVADProvider: MeetingVADProvider {
+    let manager: VadManager
+
+    func makeSession() async -> any MeetingVADSession {
+        let initialState = await manager.makeStreamState()
+        return Session(manager: manager, state: initialState)
+    }
+
+    private final class Session: MeetingVADSession, @unchecked Sendable {
+        let manager: VadManager
+        var state: VadStreamState
+
+        init(manager: VadManager, state: VadStreamState) {
+            self.manager = manager
+            self.state = state
+        }
+
+        func processChunk(_ chunk: [Float]) async throws -> MeetingVADEventKind? {
+            let result = try await manager.processStreamingChunk(
+                chunk,
+                state: state,
+                config: .default,
+                returnSeconds: true,
+                timeResolution: 2
+            )
+            state = result.state
+            switch result.event?.kind {
+            case .speechStart:
+                return .speechStart
+            case .speechEnd:
+                return .speechEnd
+            case nil:
+                return nil
+            }
+        }
+    }
 }
 
 /// Consumes an audio buffer stream, detects speech via Silero VAD,
@@ -108,7 +198,7 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
     private let channelLabel: String
     private let diarizer: (any MeetingSpeakerAttributing)?
     private let onAudioSamples: (@Sendable ([Float], TimeInterval) -> Void)?
-    private let initialSampleOffset: Int
+    let initialSampleOffset: Int
     private let initialPauseGeneration: UInt64
     private let onFinal: @Sendable (MeetingTranscribedSegment) async -> Void
     private let ingestedSamples: OSAllocatedUnfairLock<Int>
@@ -147,6 +237,34 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
             locale: locale,
             language: language,
             vadAdapter: .live(vadManager),
+            speaker: speaker,
+            channelLabel: channelLabel,
+            diarizer: diarizer,
+            initialSampleOffset: initialSampleOffset,
+            initialPauseGeneration: initialPauseGeneration,
+            onAudioSamples: onAudioSamples,
+            onFinal: onFinal
+        )
+    }
+
+    convenience init(
+        backend: any MeetingTranscriptionBackend,
+        locale: Locale,
+        language: String? = nil,
+        vadProvider: any MeetingVADProvider,
+        speaker: MeetingSpeaker,
+        channelLabel: String? = nil,
+        diarizer: (any MeetingSpeakerAttributing)? = nil,
+        initialSampleOffset: Int = 0,
+        initialPauseGeneration: UInt64 = 0,
+        onAudioSamples: (@Sendable ([Float], TimeInterval) -> Void)? = nil,
+        onFinal: @escaping @Sendable (MeetingTranscribedSegment) async -> Void
+    ) {
+        self.init(
+            backend: backend,
+            locale: locale,
+            language: language,
+            vadAdapter: .fromProvider(vadProvider),
             speaker: speaker,
             channelLabel: channelLabel,
             diarizer: diarizer,
@@ -254,42 +372,71 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
     /// Main loop: consumes generation-tagged stream events, runs VAD, and drains all
     /// trailing speech and queued ASR segments on normal stream finish.
     func run(eventStream: AsyncStream<MeetingAudioStreamEvent>) async {
-        await runInternal(eventStream: eventStream, usesLegacyPauseState: false)
+        try? await runEventSequence(
+            eventStream,
+            usesLegacyPauseState: false,
+            losslessBackpressure: false
+        )
     }
 
-    /// Legacy buffer-stream overload preserved for imported audio and unit tests.
+    /// Legacy buffer-stream overload preserved for live/legacy callers and unit tests.
     func run(stream: AsyncStream<AVAudioPCMBuffer>) async {
         let generation = initialPauseGeneration
-        let mappedStream = AsyncStream<MeetingAudioStreamEvent> { continuation in
-            let forwarder = Task {
-                for await buffer in stream {
-                    continuation.yield(.buffer(
-                        buffer,
-                        generation: generation,
-                        captureUptime: ProcessInfo.processInfo.systemUptime
-                    ))
-                }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in
-                forwarder.cancel()
-            }
+        let mappedStream = stream.map { buffer in
+            MeetingAudioStreamEvent.buffer(
+                buffer,
+                generation: generation,
+                captureUptime: ProcessInfo.processInfo.systemUptime
+            )
         }
-        await runInternal(eventStream: mappedStream, usesLegacyPauseState: true)
+        try? await runEventSequence(
+            mappedStream,
+            usesLegacyPauseState: true,
+            losslessBackpressure: false
+        )
     }
 
-    private func runInternal(
-        eventStream: AsyncStream<MeetingAudioStreamEvent>,
-        usesLegacyPauseState: Bool
-    ) async {
+    /// Pull-based lossless file-import overload: maps decoded buffers lazily on demand
+    /// and awaits ASR transcription inline so decoder backpressure is preserved and
+    /// long files never drop segments under a slow backend.
+    func run(throwingStream: AsyncThrowingStream<AVAudioPCMBuffer, Error>) async throws {
+        let generation = initialPauseGeneration
+        let mappedStream = throwingStream.map { buffer in
+            MeetingAudioStreamEvent.buffer(
+                buffer,
+                generation: generation,
+                captureUptime: ProcessInfo.processInfo.systemUptime
+            )
+        }
+        try await runEventSequence(
+            mappedStream,
+            usesLegacyPauseState: true,
+            losslessBackpressure: true
+        )
+    }
+
+    private func runEventSequence<S: AsyncSequence>(
+        _ eventStream: S,
+        usesLegacyPauseState: Bool,
+        losslessBackpressure: Bool
+    ) async throws where S.Element == MeetingAudioStreamEvent {
         log.notice("Transcriber started channel=\(self.channelLabel, privacy: .public) backend=\(self.backend.displayName, privacy: .public) speaker=\(self.speaker.storageKey, privacy: .public)")
+        if losslessBackpressure {
+            try await ingest(
+                eventStream: eventStream,
+                usesLegacyPauseState: usesLegacyPauseState,
+                segments: nil
+            )
+            return
+        }
+
         // ASR runs on its own worker so a slow or thermally throttled machine
         // cannot stall the ingest loop: the disk recording, diarizer and VAD keep
         // pace with the microphone while finished segments wait here, in order.
         let (segmentStream, segmentContinuation) = AsyncStream<PendingSegment>.makeStream(
             bufferingPolicy: .bufferingNewest(Self.maxPendingSegments)
         )
-        await withTaskGroup(of: Void.self) { group in
+        try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { [self] in
                 for await segment in segmentStream {
                     guard !Task.isCancelled else { break }
@@ -301,21 +448,29 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
                     )
                 }
             }
-            await ingest(
-                eventStream: eventStream,
-                usesLegacyPauseState: usesLegacyPauseState,
-                segments: segmentContinuation
-            )
-            segmentContinuation.finish()
+            do {
+                try await ingest(
+                    eventStream: eventStream,
+                    usesLegacyPauseState: usesLegacyPauseState,
+                    segments: segmentContinuation
+                )
+                segmentContinuation.finish()
+                try await group.waitForAll()
+            } catch {
+                segmentContinuation.finish()
+                group.cancelAll()
+                _ = try? await group.waitForAll()
+                throw error
+            }
         }
     }
 
-    /// Reads audio events, records them, runs VAD, and queues speech segments for ASR.
-    private func ingest(
-        eventStream: AsyncStream<MeetingAudioStreamEvent>,
+    /// Reads audio events, records them, runs VAD, and queues or directly transcribes speech segments for ASR.
+    private func ingest<S: AsyncSequence>(
+        eventStream: S,
         usesLegacyPauseState: Bool,
-        segments: AsyncStream<PendingSegment>.Continuation
-    ) async {
+        segments: AsyncStream<PendingSegment>.Continuation?
+    ) async throws where S.Element == MeetingAudioStreamEvent {
         let vadSession = await vadAdapter.makeSession()
         var speechSamples: [Float] = []
         var vadBuffer: [Float] = []
@@ -329,7 +484,18 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
         var nextProgressLogSample = initialSampleOffset + 16000 * 30
 
         var droppedSegmentCount = 0
-        func enqueue(_ samples: [Float], startSample: Int, pauseGeneration: UInt64) {
+        func enqueue(_ samples: [Float], startSample: Int, pauseGeneration: UInt64) async throws {
+            try Task.checkCancellation()
+            guard let segments else {
+                await transcribeSegment(
+                    samples,
+                    startSample: startSample,
+                    endSample: startSample + samples.count,
+                    pauseGeneration: pauseGeneration
+                )
+                try Task.checkCancellation()
+                return
+            }
             let result = segments.yield(PendingSegment(
                 samples: samples,
                 startSample: startSample,
@@ -341,7 +507,7 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
             }
         }
 
-        func handlePauseBoundary(nextGeneration: UInt64?) async {
+        func handlePauseBoundary(nextGeneration: UInt64?) async throws {
             if !vadBuffer.isEmpty {
                 if isSpeaking {
                     speechSamples.append(contentsOf: vadBuffer)
@@ -354,7 +520,7 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
             if isSpeaking,
                speechSamples.count > Self.minimumSpeechSamples,
                let segmentStartSample = currentSpeechStartSample {
-                enqueue(
+                try await enqueue(
                     speechSamples,
                     startSample: segmentStartSample,
                     pauseGeneration: currentSpeechGeneration
@@ -371,13 +537,16 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
             }
         }
 
-        for await event in eventStream {
+        for try await event in eventStream {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             let buffer: AVAudioPCMBuffer
             let captureUptime: TimeInterval
             switch event {
             case .pauseBoundary(let boundaryGeneration):
                 if boundaryGeneration > currentGeneration {
-                    await handlePauseBoundary(nextGeneration: boundaryGeneration)
+                    try await handlePauseBoundary(nextGeneration: boundaryGeneration)
                 }
                 continue
 
@@ -387,7 +556,7 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
                     continue
                 }
                 if generation > currentGeneration {
-                    await handlePauseBoundary(nextGeneration: generation)
+                    try await handlePauseBoundary(nextGeneration: generation)
                 }
                 buffer = incomingBuffer
                 captureUptime = stampedUptime
@@ -400,11 +569,10 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
                     return (state.isPaused, reset)
                 }
                 if needsReset {
-                    await handlePauseBoundary(nextGeneration: nil)
+                    try await handlePauseBoundary(nextGeneration: nil)
                 }
                 if isPaused { continue }
             }
-
             guard let samples = extractSamples(buffer) else { continue }
             if !didLogFirstBuffer {
                 didLogFirstBuffer = true
@@ -470,7 +638,7 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
                            let segmentStartSample = currentSpeechStartSample {
                             let segment = speechSamples
                             speechSamples.removeAll(keepingCapacity: true)
-                            enqueue(
+                            try await enqueue(
                                 segment,
                                 startSample: segmentStartSample,
                                 pauseGeneration: currentSpeechGeneration
@@ -486,7 +654,7 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
                            let segmentStartSample = currentSpeechStartSample {
                             let segment = Array(speechSamples[..<cutIndex])
                             speechSamples = Array(speechSamples[cutIndex...])
-                            enqueue(
+                            try await enqueue(
                                 segment,
                                 startSample: segmentStartSample,
                                 pauseGeneration: currentSpeechGeneration
@@ -494,6 +662,8 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
                             currentSpeechStartSample = segmentStartSample + cutIndex
                         }
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     log.error("VAD error channel=\(self.channelLabel, privacy: .public): \(error.localizedDescription)")
                 }
@@ -505,18 +675,39 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
             }
         }
 
-        // Preserve trailing sub-chunk speech (< 4096 samples) at stream end.
+        // Flush partial trailing VAD tail (< vadChunkSize) before closing speech.
         if !vadBuffer.isEmpty {
+            let tail = vadBuffer
+            vadBuffer.removeAll(keepingCapacity: true)
+            let tailStartSample = totalObservedSamples
+            totalObservedSamples += tail.count
+
             if isSpeaking {
-                speechSamples.append(contentsOf: vadBuffer)
+                speechSamples.append(contentsOf: tail)
+            } else {
+                var padded = tail
+                padded.append(contentsOf: repeatElement(0, count: Self.vadChunkSize - tail.count))
+                do {
+                    if let event = try await vadSession.processChunk(padded), event == .speechStart {
+                        isSpeaking = true
+                        currentSpeechGeneration = currentGeneration
+                        let prerollChunks = Array(recentChunks.suffix(Self.prerollChunkCount))
+                        speechSamples = prerollChunks.flatMap { $0 }
+                        let prerollSamples = prerollChunks.reduce(0) { $0 + $1.count }
+                        speechSamples.append(contentsOf: tail)
+                        currentSpeechStartSample = max(0, tailStartSample - prerollSamples)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    log.error("VAD tail error channel=\(self.channelLabel, privacy: .public): \(error.localizedDescription)")
+                }
             }
-            totalObservedSamples += vadBuffer.count
-            vadBuffer.removeAll(keepingCapacity: false)
         }
         // Flush remaining speech at end of stream
         if speechSamples.count > Self.minimumSpeechSamples,
            let segmentStartSample = currentSpeechStartSample {
-            enqueue(
+            try await enqueue(
                 speechSamples,
                 startSample: segmentStartSample,
                 pauseGeneration: currentSpeechGeneration
@@ -587,6 +778,7 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
             guard !Task.isCancelled else { return }
             var emittedAnySegment = false
             for segment in segments {
+                if Task.isCancelled { return }
                 let rawText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !rawText.isEmpty else { continue }
 

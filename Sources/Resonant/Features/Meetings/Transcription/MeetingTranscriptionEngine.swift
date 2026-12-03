@@ -4,6 +4,46 @@ import FluidAudio
 import Foundation
 import os
 
+@available(macOS 14.2, *)
+protocol MeetingSystemCaptureControlling: AnyObject, Sendable {
+    var audioLevel: Float { get }
+    func bufferStream(scope: SystemAudioCapture.CaptureScope) async throws -> SystemAudioCapture.CaptureStreams
+    func bufferEventStream(
+        scope: SystemAudioCapture.CaptureScope,
+        pauseGate: MeetingAudioPauseGate,
+        eventStream: AsyncStream<MeetingAudioStreamEvent>
+    ) async throws -> SystemAudioCapture.EventCaptureStreams
+    func stop() async
+    func startObservingDefaultOutputChanges(onChange: @escaping @Sendable () -> Void)
+}
+
+@available(macOS 14.2, *)
+extension MeetingSystemCaptureControlling {
+    func bufferEventStream(
+        scope: SystemAudioCapture.CaptureScope,
+        pauseGate: MeetingAudioPauseGate,
+        eventStream: AsyncStream<MeetingAudioStreamEvent>
+    ) async throws -> SystemAudioCapture.EventCaptureStreams {
+        let legacy = try await bufferStream(scope: scope)
+        Task.detached(priority: .userInitiated) {
+            for await buffer in legacy.systemAudio {
+                _ = pauseGate.yieldBuffer(buffer, captureUptime: ProcessInfo.processInfo.systemUptime)
+            }
+            pauseGate.finish()
+        }
+        return SystemAudioCapture.EventCaptureStreams(
+            systemAudio: eventStream,
+            pauseGate: pauseGate,
+            resolvedDeviceTransport: legacy.resolvedDeviceTransport,
+            isDeviceScoped: legacy.isDeviceScoped,
+            boundDeviceUID: nil
+        )
+    }
+}
+
+@available(macOS 14.2, *)
+extension SystemAudioCapture: MeetingSystemCaptureControlling {}
+
 /// Orchestrates dual-channel transcription for meeting recording.
 /// Mic channel (You) uses AVAudioEngine for the system default mic and AVCaptureSession
 /// for explicitly selected mics; system channel (Them) uses SystemAudioCapture.
@@ -59,14 +99,38 @@ final class MeetingTranscriptionEngine {
     private(set) var systemTransport: MeetingAudioTransport?
     private var systemOutputIsHeadphones = false
 
+    struct TranscriberDrainResult: Equatable, Sendable {
+        let completedCleanly: Bool
+        let timedOutDuringFlush: Bool
+        let allTasksExited: Bool
+    }
+
+    struct TeardownReport: Equatable, Sendable {
+        let completedCleanly: Bool
+        let allTranscriberTasksExited: Bool
+        var didTruncateTranscript: Bool { !completedCleanly }
+    }
+
+    enum TeardownPolicy: Sendable {
+        case finalize(flushTimeout: Duration = .seconds(30), cancelGrace: Duration = .seconds(2))
+        case discard(cancelGrace: Duration = .milliseconds(500))
+    }
+
     private var micCaptureSource: (any MeetingMicrophoneCaptureSource)?
-    /// Stored as Any to avoid @available propagation — always SystemAudioCapture at runtime.
+    /// Stored as Any to avoid @available propagation — conforms to MeetingSystemCaptureControlling at runtime.
     private var systemCapture: Any?
+    private var systemCaptureFactory: (() -> Any)?
     private var micTranscriberTask: Task<Void, Never>?
     private var systemTranscriberTask: Task<Void, Never>?
     private var drainingSystemTranscriberTask: Task<Void, Never>?
+    private var lingeringSystemTranscriberTasks: [Task<Void, Never>] = []
+    private var activeSystemRestartTask: Task<Void, Never>?
+    var restartDrainFlushTimeoutForTesting: Duration = .milliseconds(500)
+    var restartDrainCancelGraceForTesting: Duration = .milliseconds(250)
     private var micTranscriber: MeetingStreamingTranscriber?
     private var systemTranscriber: MeetingStreamingTranscriber?
+    private var lifecycleGeneration: UInt64 = 0
+    private var shouldSuppressLateUtterances = false
     private var levelPollingTask: Task<Void, Never>?
     private var attachedLiveAudioMeter: MeetingLiveAudioMeter?
     private var systemSilenceWatchdogTask: Task<Void, Never>?
@@ -90,10 +154,11 @@ final class MeetingTranscriptionEngine {
 
     /// Cached state used to rebuild the system-audio pipeline on device-switch restart
     /// without reloading backends or VAD models. Set in `start()`, cleared in `teardown()`.
-    private var storedSystemVadManager: VadManager?
+    private var storedSystemVadProvider: (any MeetingVADProvider)?
     private weak var storedAudioRecorder: MeetingAudioRecorder?
     private var storedLocale: Locale?
     private var isSystemCaptureRestarting = false
+    private var restartTimedOutDuringFlush = false
     private var systemRestartGeneration: UInt64 = 0
 
     /// Resolver for process-scoped taps. Nil when `meetingProcessScopedTapsEnabled`
@@ -176,6 +241,10 @@ final class MeetingTranscriptionEngine {
         deepgramCredentialsProvider: MeetingDeepgramBackend.CredentialsProvider? = nil
     ) async throws {
         guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
+        lifecycleGeneration &+= 1
+        let startGeneration = lifecycleGeneration
+        shouldSuppressLateUtterances = false
+        restartTimedOutDuringFlush = false
         log.info("Starting meeting transcription engine capture_mode=\(captureMode.rawValue, privacy: .public)")
         self.storedInputDeviceUID = inputDeviceUID
         self.storedAudioRecorder = audioRecorder
@@ -346,10 +415,10 @@ final class MeetingTranscriptionEngine {
             return
         }
 
-        storedSystemVadManager = sysVad
+        storedSystemVadProvider = FluidAudioVADProvider(manager: sysVad)
         storedAudioRecorder = audioRecorder
 
-        let capture = SystemAudioCapture()
+        let capture = makeSystemCapture()
         systemCapture = capture
 
         let initialScope = resolveInitialCaptureScope()
@@ -371,6 +440,13 @@ final class MeetingTranscriptionEngine {
                 eventStream: sysStream
             )
         } catch {
+            if isTornDown || lifecycleGeneration != startGeneration {
+                await capture.stop()
+                if (systemCapture as AnyObject?) === capture {
+                    systemCapture = nil
+                }
+                throw CancellationError()
+            }
             log.error("System audio capture failed, continuing mic-only: \(error.localizedDescription)")
             systemPauseGate.finish()
             if storedSystemPauseGate === systemPauseGate {
@@ -388,16 +464,16 @@ final class MeetingTranscriptionEngine {
             onWarning?(error.localizedDescription)
             return
         }
-        guard !isTornDown, !Task.isCancelled else {
+        guard !isTornDown, !Task.isCancelled, lifecycleGeneration == startGeneration else {
             await capture.stop()
             systemPauseGate.finish()
-            if (systemCapture as? SystemAudioCapture) === capture {
+            if (systemCapture as AnyObject?) === capture {
                 systemCapture = nil
             }
             if storedSystemPauseGate === systemPauseGate {
                 storedSystemPauseGate = nil
             }
-            return
+            throw CancellationError()
         }
         let syncedStartGeneration = timelineTracker.currentPauseGeneration
         systemPauseGate.setPaused(isPaused, generation: syncedStartGeneration)
@@ -406,10 +482,14 @@ final class MeetingTranscriptionEngine {
         usingProcessScope = !captureStreams.isDeviceScoped
 
         let systemDiarizer = await adoptNemotronDiarizer(from: nemotronLoad)
-        guard !isTornDown, !Task.isCancelled, (systemCapture as? SystemAudioCapture) === capture else {
+        guard !isTornDown,
+              !Task.isCancelled,
+              lifecycleGeneration == startGeneration,
+              (systemCapture as AnyObject?) === capture
+        else {
             await capture.stop()
             systemPauseGate.finish()
-            if (systemCapture as? SystemAudioCapture) === capture {
+            if (systemCapture as AnyObject?) === capture {
                 systemCapture = nil
             }
             if storedSystemPauseGate === systemPauseGate {
@@ -419,7 +499,7 @@ final class MeetingTranscriptionEngine {
             if finishedSpeakerTimeline?.diarizer === systemDiarizer {
                 finishedSpeakerTimeline = nil
             }
-            return
+            throw CancellationError()
         }
 
         let postDiarizerGeneration = timelineTracker.currentPauseGeneration
@@ -520,7 +600,8 @@ final class MeetingTranscriptionEngine {
                 }
                 let rawMic = micLevelRef.withLock { $0 }
                 let rawSys: Float
-                if #available(macOS 14.2, *), let capture = self.systemCapture as? SystemAudioCapture {
+                if #available(macOS 14.2, *),
+                   let capture = self.systemCapture as? any MeetingSystemCaptureControlling {
                     rawSys = capture.audioLevel
                 } else {
                     rawSys = 0
@@ -549,6 +630,7 @@ final class MeetingTranscriptionEngine {
     }
 
     private func emitUtterance(_ segment: MeetingTranscribedSegment, channel: MeetingAudioRecorder.Channel) {
+        guard !shouldSuppressLateUtterances else { return }
         let referenceDate = transcriptionReferenceDate ?? Date()
         let leadingSilence = storedAudioRecorder?.recordedLeadingSilenceSeconds(for: channel)
             ?? channelTimelineTracker?.leadingSilenceSeconds(for: channel)
@@ -801,46 +883,177 @@ final class MeetingTranscriptionEngine {
         }
     }
 
+    @available(macOS 14.2, *)
+    private func makeSystemCapture() -> any MeetingSystemCaptureControlling {
+        if let custom = systemCaptureFactory?() as? any MeetingSystemCaptureControlling {
+            return custom
+        }
+        return SystemAudioCapture()
+    }
+
+    var systemTranscriberForTesting: MeetingStreamingTranscriber? { systemTranscriber }
+    var activeSystemCaptureForTesting: Any? { systemCapture }
+    var systemTranscriberTaskForTesting: Task<Void, Never>? { systemTranscriberTask }
+    var lingeringSystemTranscriberTaskCountForTesting: Int { lingeringSystemTranscriberTasks.count }
+
+    @available(macOS 14.2, *)
+    func configureForSystemCaptureRestartTesting(
+        systemCaptureFactory: @escaping () -> Any,
+        backend: any MeetingTranscriptionBackend,
+        vadProvider: any MeetingVADProvider,
+        initialCapture: any MeetingSystemCaptureControlling,
+        initialTranscriber: MeetingStreamingTranscriber?,
+        initialTranscriberTask: Task<Void, Never>?,
+        micCaptureSource: (any MeetingMicrophoneCaptureSource)? = nil
+    ) {
+        self.isTornDown = false
+        self.lifecycleGeneration &+= 1
+        self.restartTimedOutDuringFlush = false
+        self.lingeringSystemTranscriberTasks.removeAll()
+        self.drainingSystemTranscriberTask = nil
+        self.transcriptionReferenceDate = Date()
+        self.storedLocale = Locale(identifier: "en")
+        self.systemCaptureFactory = systemCaptureFactory
+        self.systemBackend = backend
+        self.storedSystemVadProvider = vadProvider
+        self.systemCapture = initialCapture
+        self.systemTranscriber = initialTranscriber
+        self.systemTranscriberTask = initialTranscriberTask
+        self.micCaptureSource = micCaptureSource
+    }
+
+    func configureForTeardownTesting(
+        micBackend: (any MeetingTranscriptionBackend)? = nil,
+        micTranscriberTask: Task<Void, Never>? = nil,
+        systemTranscriberTask: Task<Void, Never>? = nil
+    ) {
+        self.isTornDown = false
+        self.shouldSuppressLateUtterances = false
+        self.restartTimedOutDuringFlush = false
+        self.lingeringSystemTranscriberTasks.removeAll()
+        self.drainingSystemTranscriberTask = nil
+        self.transcriptionReferenceDate = Date()
+        self.micBackend = micBackend
+        self.micTranscriberTask = micTranscriberTask
+        self.systemTranscriberTask = systemTranscriberTask
+    }
+
+    func makeUtteranceHandlerForTesting(channel: MeetingAudioRecorder.Channel) -> @Sendable (MeetingTranscribedSegment) async -> Void {
+        makeUtteranceHandler(channel: channel)
+    }
+
+    @available(macOS 14.2, *)
+    func triggerSystemCaptureRestartForTesting(scope: SystemAudioCapture.CaptureScope = .device(nil)) async {
+        await restartSystemCapture(scope: scope)
+    }
+
     /// Shared restart path used by both default-output-device changes and scope
     /// upgrades. Tears down the existing system capture and re-spawns against the
     /// requested scope without touching the mic, backend, or VAD.
     @available(macOS 14.2, *)
     private func restartSystemCapture(scope: SystemAudioCapture.CaptureScope) async {
-        guard !isTornDown, !isSystemCaptureRestarting else { return }
-        guard let sys = systemBackend,
-              let sysVad = storedSystemVadManager
-        else {
+        guard !isTornDown, !isSystemCaptureRestarting, activeSystemRestartTask == nil else { return }
+        guard systemBackend != nil, storedSystemVadProvider != nil else {
             log.debug("Scope restart ignored — no active system backend")
             return
         }
 
-        isSystemCaptureRestarting = true
-        defer { isSystemCaptureRestarting = false }
+        let generation = lifecycleGeneration
         let restartGeneration = systemRestartGeneration
+        isSystemCaptureRestarting = true
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performSystemCaptureRestart(
+                scope: scope,
+                generation: generation,
+                restartGeneration: restartGeneration
+            )
+        }
+        activeSystemRestartTask = task
+        await task.value
+    }
 
-        let oldCapture = systemCapture as? SystemAudioCapture
-        systemCapture = nil
+    @available(macOS 14.2, *)
+    private func performSystemCaptureRestart(
+        scope: SystemAudioCapture.CaptureScope,
+        generation: UInt64,
+        restartGeneration: UInt64
+    ) async {
+        defer {
+            isSystemCaptureRestarting = false
+            activeSystemRestartTask = nil
+        }
+
+        guard !isTornDown,
+              !Task.isCancelled,
+              lifecycleGeneration == generation,
+              systemRestartGeneration == restartGeneration,
+              lingeringSystemTranscriberTasks.isEmpty,
+              let sys = systemBackend,
+              let sysVad = storedSystemVadProvider
+        else { return }
+
+        let oldSystemTranscriberTask = systemTranscriberTask
+        let previousSystemTranscriber = systemTranscriber
+        drainingSystemTranscriberTask = oldSystemTranscriberTask
+        systemTranscriberTask = nil
+        systemTranscriber = nil
         storedSystemPauseGate?.finish()
         storedSystemPauseGate = nil
-        if let oldCapture {
+
+        if let oldCapture = systemCapture as? any MeetingSystemCaptureControlling {
+            systemCapture = nil
             await oldCapture.stop()
+        } else {
+            systemCapture = nil
         }
 
-        // Keep the outgoing consumer visible to `teardown` while draining so
-        // Stop never finalizes the diarizer or tears down backends mid-drain.
-        let previousTask = systemTranscriberTask
-        systemTranscriberTask = nil
-        drainingSystemTranscriberTask = previousTask
-        await previousTask?.value
-        if systemRestartGeneration == restartGeneration {
-            drainingSystemTranscriberTask = nil
-        }
-
-        guard !isTornDown, systemRestartGeneration == restartGeneration, !Task.isCancelled else {
+        guard !isTornDown,
+              !Task.isCancelled,
+              lifecycleGeneration == generation,
+              systemRestartGeneration == restartGeneration
+        else {
             return
         }
 
-        let newCapture = SystemAudioCapture()
+        if let oldSystemTranscriberTask {
+            let drain = await Self.drainTranscriberTasks(
+                [oldSystemTranscriberTask],
+                flushTimeout: restartDrainFlushTimeoutForTesting,
+                cancelGrace: restartDrainCancelGraceForTesting,
+                cancelTasksOnCallerCancellation: false
+            )
+            if drain.timedOutDuringFlush {
+                restartTimedOutDuringFlush = true
+            }
+            if isTornDown || Task.isCancelled || systemRestartGeneration != restartGeneration {
+                if drain.allTasksExited, drainingSystemTranscriberTask == oldSystemTranscriberTask {
+                    drainingSystemTranscriberTask = nil
+                }
+                return
+            }
+            if drainingSystemTranscriberTask == oldSystemTranscriberTask {
+                drainingSystemTranscriberTask = nil
+            }
+            if !drain.allTasksExited {
+                lingeringSystemTranscriberTasks.append(oldSystemTranscriberTask)
+                log.error("Previous system transcriber task outlived restart drain; retaining ownership and refusing backend reuse until teardown")
+                onWarning?("System audio could not restart because the previous transcription task is still finishing.")
+                onSystemAudioSilent?()
+                return
+            }
+        } else {
+            drainingSystemTranscriberTask = nil
+        }
+
+        guard !isTornDown,
+              !Task.isCancelled,
+              lifecycleGeneration == generation,
+              systemRestartGeneration == restartGeneration,
+              systemBackend != nil
+        else { return }
+
+        let newCapture = makeSystemCapture()
         systemCapture = newCapture
 
         let startGeneration = channelTimelineTracker?.currentPauseGeneration ?? 0
@@ -861,27 +1074,38 @@ final class MeetingTranscriptionEngine {
                 eventStream: sysStream
             )
         } catch {
-            log.error("Scope restart failed: \(error.localizedDescription)")
-            systemPauseGate.finish()
-            if storedSystemPauseGate === systemPauseGate {
-                storedSystemPauseGate = nil
-            }
-            if (systemCapture as? SystemAudioCapture) === newCapture {
-                systemCapture = nil
-            }
-            if !isTornDown {
-                onSystemAudioSilent?()
-            }
-            return
-        }
-
-        guard !isTornDown, systemRestartGeneration == restartGeneration, !Task.isCancelled else {
             await newCapture.stop()
             systemPauseGate.finish()
             if storedSystemPauseGate === systemPauseGate {
                 storedSystemPauseGate = nil
             }
-            if (systemCapture as? SystemAudioCapture) === newCapture {
+            if (systemCapture as AnyObject?) === newCapture {
+                systemCapture = nil
+            }
+            guard !isTornDown,
+                  !Task.isCancelled,
+                  lifecycleGeneration == generation,
+                  systemRestartGeneration == restartGeneration
+            else {
+                return
+            }
+            log.error("Scope restart failed: \(error.localizedDescription)")
+            onSystemAudioSilent?()
+            return
+        }
+
+        guard !isTornDown,
+              !Task.isCancelled,
+              lifecycleGeneration == generation,
+              systemRestartGeneration == restartGeneration,
+              systemBackend != nil
+        else {
+            await newCapture.stop()
+            systemPauseGate.finish()
+            if storedSystemPauseGate === systemPauseGate {
+                storedSystemPauseGate = nil
+            }
+            if (systemCapture as AnyObject?) === newCapture {
                 systemCapture = nil
             }
             return
@@ -905,17 +1129,18 @@ final class MeetingTranscriptionEngine {
         let audioRecorder = storedAudioRecorder
         let timelineTracker = channelTimelineTracker
         let locale = storedLocale ?? Self.locale(forTranscriptionLanguage: SettingsManager.shared.transcriptionLanguage)
-        // Continue the channel timeline where the old transcriber stopped, so
-        // timestamps keep moving forward and the shared diarizer stays aligned.
+        // Preserve the channel timeline offset from the drained previous transcriber so
+        // timestamps and the shared diarizer stay aligned across capture restarts.
+        let resumedSampleOffset = previousSystemTranscriber?.ingestedSampleCount ?? 0
         let systemTranscriber = MeetingStreamingTranscriber(
             backend: sys,
             locale: locale,
             language: SettingsManager.shared.transcriptionLanguage,
-            vadManager: sysVad,
+            vadProvider: sysVad,
             speaker: MeetingSpeaker.them,
             channelLabel: "system-restart",
             diarizer: nemotronDiarizer,
-            initialSampleOffset: self.systemTranscriber?.ingestedSampleCount ?? 0,
+            initialSampleOffset: resumedSampleOffset,
             initialPauseGeneration: startGeneration,
             onAudioSamples: { [acousticEchoGate] samples, uptime in
                 timelineTracker?.recordFirstAudioIfNeeded(channel: .system, captureUptime: uptime)
@@ -1087,15 +1312,17 @@ final class MeetingTranscriptionEngine {
 
     // MARK: - Teardown
 
-    /// Teardown sequence:
-    /// - Normal stop (`discard == false`): stop producers, finish input streams, await full drain
-    ///   of trailing speech + queued ASR segments + `onFinal` delivery, then release backends.
-    /// - Discard (`discard == true`): stop producers and cancel consumer tasks immediately.
-    func teardown(discard: Bool = false) async {
-        log.info("Tearing down meeting transcription engine discard=\(discard, privacy: .public)")
+    /// Strict teardown order: stop producers → settle in-flight restarts → drain/flush transcribers → release backends/diarizers.
+    @discardableResult
+    func teardown(policy: TeardownPolicy = .finalize()) async -> TeardownReport {
+        log.info("Tearing down meeting transcription engine")
         // Set first so any in-flight restart task aborts before touching audio.
         isTornDown = true
+        lifecycleGeneration &+= 1
         systemRestartGeneration &+= 1
+        if case .discard = policy {
+            shouldSuppressLateUtterances = true
+        }
 
         // Remove config change observer
         if let observer = configChangeObserver {
@@ -1119,36 +1346,61 @@ final class MeetingTranscriptionEngine {
         processResolver?.stop()
         processResolver = nil
 
-        // 1. Stop producers and close input streams
+        // 1. Stop audio producers immediately so no post-stop mic/system audio is captured,
+        // then settle any in-flight system capture restart before collecting transcribers.
         stopMicCaptureSource()
         storedMicPauseGate?.finish()
         storedMicPauseGate = nil
 
-        if #available(macOS 14.2, *), let capture = systemCapture as? SystemAudioCapture {
+        if #available(macOS 14.2, *), let capture = systemCapture as? any MeetingSystemCaptureControlling {
             await capture.stop()
         }
         storedSystemPauseGate?.finish()
         storedSystemPauseGate = nil
         systemCapture = nil
 
-        // 2. Drain or cancel consumer tasks BEFORE releasing backends or VAD weights
-        let micTask = micTranscriberTask
-        let sysTask = systemTranscriberTask
-        let drainingSysTask = drainingSystemTranscriberTask
+        if let restartTask = activeSystemRestartTask {
+            restartTask.cancel()
+            await restartTask.value
+            activeSystemRestartTask = nil
+            if #available(macOS 14.2, *), let capture = systemCapture as? any MeetingSystemCaptureControlling {
+                await capture.stop()
+            }
+            storedSystemPauseGate?.finish()
+            storedSystemPauseGate = nil
+            systemCapture = nil
+        }
+        let hadRestartFlushTimeout = restartTimedOutDuringFlush
+
+        // 2. Drain transcriber tasks (flush accepted speech on finalize; cancel immediately on discard)
+        let activeTranscriberTasks = [
+            micTranscriberTask,
+            systemTranscriberTask,
+            drainingSystemTranscriberTask,
+        ].compactMap { $0 } + lingeringSystemTranscriberTasks
         micTranscriberTask = nil
         systemTranscriberTask = nil
         drainingSystemTranscriberTask = nil
+        lingeringSystemTranscriberTasks.removeAll()
+
+        let drainResult: TranscriberDrainResult
+        switch policy {
+        case .finalize(let flushTimeout, let cancelGrace):
+            drainResult = await Self.drainTranscriberTasks(
+                activeTranscriberTasks,
+                flushTimeout: flushTimeout,
+                cancelGrace: cancelGrace
+            )
+        case .discard(let cancelGrace):
+            drainResult = await Self.drainTranscriberTasks(
+                activeTranscriberTasks,
+                flushTimeout: .zero,
+                cancelGrace: cancelGrace
+            )
+        }
+        shouldSuppressLateUtterances = true
         micTranscriber = nil
         systemTranscriber = nil
-
-        if discard {
-            micTask?.cancel()
-            sysTask?.cancel()
-            drainingSysTask?.cancel()
-        }
-        await micTask?.value
-        await drainingSysTask?.value
-        await sysTask?.value
 
         let finalLeadingSilence = storedAudioRecorder?.recordedLeadingSilenceSeconds(for: nemotronChannel)
             ?? channelTimelineTracker?.leadingSilenceSeconds(for: nemotronChannel)
@@ -1156,32 +1408,52 @@ final class MeetingTranscriptionEngine {
         isPaused = false
         channelTimelineTracker = nil
 
-        // 3. Finalize diarization & release shared models safely off-main
+        // 3. Finalize diarizers & release shared models ONLY after consumers have quiesced; if a
+        // non-cooperative task refused to exit within grace, defer resource cleanup
+        // until the task finishes so live ASR/diarization never races teardown.
         let mic = micBackend
         let sys = systemBackend
-        roomDiarizer?.cleanup()
+        let capturedRoomDiarizer = roomDiarizer
+        let capturedNemotronDiarizer = nemotronDiarizer
+        let capturedNemotronChannel = nemotronChannel
         roomDiarizer = nil
-        if let nemotronDiarizer {
-            do {
-                try nemotronDiarizer.finish()
-                finishedSpeakerTimeline = FinishedSpeakerTimeline(
-                    channel: nemotronChannel,
-                    diarizer: nemotronDiarizer,
-                    keepsYou: nemotronChannel == .mic,
-                    leadingSilenceSeconds: finalLeadingSilence
-                )
-            } catch {
-                nemotronDiarizer.cleanup()
-                log.warning("Nemotron 3 timeline could not be finished: \(error.localizedDescription)")
-            }
-            self.nemotronDiarizer = nil
-        }
+        self.nemotronDiarizer = nil
         micBackend = nil
         systemBackend = nil
         let releaseVad = heldSharedVad
         heldSharedVad = false
-        if mic != nil || sys != nil || releaseVad {
+
+        if drainResult.allTasksExited {
+            capturedRoomDiarizer?.cleanup()
+            if let capturedNemotronDiarizer {
+                do {
+                    try capturedNemotronDiarizer.finish()
+                    finishedSpeakerTimeline = FinishedSpeakerTimeline(
+                        channel: capturedNemotronChannel,
+                        diarizer: capturedNemotronDiarizer,
+                        keepsYou: capturedNemotronChannel == .mic,
+                        leadingSilenceSeconds: finalLeadingSilence
+                    )
+                } catch {
+                    capturedNemotronDiarizer.cleanup()
+                    log.warning("Nemotron 3 timeline could not be finished: \(error.localizedDescription)")
+                }
+            }
+            if mic != nil || sys != nil || releaseVad {
+                Task.detached(priority: .utility) {
+                    if let mic { await mic.tearDown() }
+                    if let sys { await sys.tearDown() }
+                    if releaseVad { await MeetingSharedModelStore.shared.releaseVadManager() }
+                }
+            }
+        } else {
+            log.error("Transcriber tasks did not exit within grace period; deferring backend/diarizer teardown until tasks finish")
             Task.detached(priority: .utility) {
+                for task in activeTranscriberTasks {
+                    _ = await task.value
+                }
+                capturedRoomDiarizer?.cleanup()
+                capturedNemotronDiarizer?.cleanup()
                 if let mic { await mic.tearDown() }
                 if let sys { await sys.tearDown() }
                 if releaseVad { await MeetingSharedModelStore.shared.releaseVadManager() }
@@ -1191,10 +1463,11 @@ final class MeetingTranscriptionEngine {
         // 4. Clear stored state
         storedMicLevelRef = nil
         transcriptionReferenceDate = nil
-        storedSystemVadManager = nil
+        storedSystemVadProvider = nil
         storedAudioRecorder = nil
         storedLocale = nil
         isSystemCaptureRestarting = false
+        restartTimedOutDuringFlush = false
         usingProcessScope = false
         retriedMicWithSystemDefault = false
         failedMicrophoneUIDs.removeAll()
@@ -1207,6 +1480,85 @@ final class MeetingTranscriptionEngine {
         systemSilenceWatchdogTripped = false
         acousticEchoGate.reset()
         sessionStartedUptime = 0
+
+        let report = TeardownReport(
+            completedCleanly: drainResult.completedCleanly && !hadRestartFlushTimeout,
+            allTranscriberTasksExited: drainResult.allTasksExited
+        )
+        return report
+    }
+
+    @discardableResult
+    func teardown(discard: Bool) async -> TeardownReport {
+        await teardown(policy: discard ? .discard() : .finalize())
+    }
+
+    @discardableResult
+    nonisolated static func drainTranscriberTasks(
+        _ tasks: [Task<Void, Never>],
+        flushTimeout: Duration = .seconds(30),
+        cancelGrace: Duration = .seconds(2),
+        cancelTasksOnCallerCancellation: Bool = true
+    ) async -> TranscriberDrainResult {
+        guard !tasks.isEmpty else {
+            return TranscriberDrainResult(
+                completedCleanly: true,
+                timedOutDuringFlush: false,
+                allTasksExited: true
+            )
+        }
+        if flushTimeout > .zero {
+            let drained = await awaitTasks(tasks, timeout: flushTimeout)
+            if drained {
+                return TranscriberDrainResult(
+                    completedCleanly: true,
+                    timedOutDuringFlush: false,
+                    allTasksExited: true
+                )
+            }
+        }
+        if Task.isCancelled && !cancelTasksOnCallerCancellation {
+            return TranscriberDrainResult(
+                completedCleanly: false,
+                timedOutDuringFlush: false,
+                allTasksExited: false
+            )
+        }
+        for task in tasks {
+            task.cancel()
+        }
+        let exited = await awaitTasks(tasks, timeout: cancelGrace)
+        return TranscriberDrainResult(
+            completedCleanly: false,
+            timedOutDuringFlush: flushTimeout > .zero,
+            allTasksExited: exited
+        )
+    }
+
+    private nonisolated static func awaitTasks(_ tasks: [Task<Void, Never>], timeout: Duration) async -> Bool {
+        let gate = TranscriberDrainGate()
+        let waiter = Task.detached(priority: .userInitiated) {
+            for task in tasks {
+                _ = await task.value
+            }
+            gate.resolve(true)
+        }
+        let timer = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(for: timeout)
+            gate.resolve(false)
+        }
+        let finishedInTime = await withTaskCancellationHandler {
+            await gate.wait()
+        } onCancel: {
+            waiter.cancel()
+            timer.cancel()
+            gate.resolve(false)
+        }
+        timer.cancel()
+        if !finishedInTime {
+            waiter.cancel()
+        }
+        return finishedInTime
     }
 
     // MARK: - Mic Engine Setup
@@ -1378,5 +1730,35 @@ enum MeetingMicrophoneCaptureStartPolicy {
         isStillCurrent: Bool
     ) -> Bool {
         !isTornDown && !isTaskCancelled && isStillCurrent
+    }
+}
+
+private final class TranscriberDrainGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var resolved: Bool?
+
+    func wait() async -> Bool {
+        await withCheckedContinuation { cont in
+            let ready: Bool? = lock.withLock {
+                if let resolved { return resolved }
+                continuation = cont
+                return nil
+            }
+            if let ready {
+                cont.resume(returning: ready)
+            }
+        }
+    }
+
+    func resolve(_ value: Bool) {
+        let target: CheckedContinuation<Bool, Never>? = lock.withLock {
+            guard resolved == nil else { return nil }
+            resolved = value
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        target?.resume(returning: value)
     }
 }

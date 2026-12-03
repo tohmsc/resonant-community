@@ -1,5 +1,6 @@
 import ApplicationServices
 import CoreML
+import os
 import XCTest
 @testable import Resonant
 
@@ -120,5 +121,172 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertEqual(units(26), .all)
         XCTAssertEqual(units(27), .cpuAndNeuralEngine)
         XCTAssertEqual(units(28), .cpuAndNeuralEngine)
+    }
+
+    func testCoreAudioMeetingAudioSignalSourceLifecycleStressDoesNotDeadlockOrCrash() {
+        for _ in 0..<10 {
+            let source = CoreAudioMeetingAudioSignalSource()
+            _ = source.currentValue()
+        }
+    }
+
+    @MainActor
+    func testBrowserURLChangeObserverDeallocatesCleanlyAfterStartStop() async {
+        weak var weakObserver: BrowserURLChangeObserver?
+        do {
+            let observer = BrowserURLChangeObserver()
+            weakObserver = observer
+            observer.start()
+            await Task.yield()
+            observer.stop()
+        }
+        await Task.yield()
+        XCTAssertNil(weakObserver)
+    }
+
+    @MainActor
+    func testBrowserURLChangeObserverOffMainDeinitRetainsContextUntilMainSourceRemoved() async throws {
+        struct Subject {
+            let box: OSAllocatedUnfairLock<BrowserURLChangeObserver?>
+            weak var observer: BrowserURLChangeObserver?
+            weak var context: AnyObject?
+            let source: CFRunLoopSource
+        }
+
+        @MainActor
+        func makeSubject() throws -> Subject {
+            let observer = BrowserURLChangeObserver()
+            let installed = try XCTUnwrap(observer.installEntryForTesting(pid: getpid()))
+            return Subject(
+                box: OSAllocatedUnfairLock(initialState: observer),
+                observer: observer,
+                context: installed.context,
+                source: installed.source
+            )
+        }
+
+        let subject = try makeSubject()
+        XCTAssertTrue(CFRunLoopContainsSource(CFRunLoopGetMain(), subject.source, .defaultMode))
+
+        let deinitDone = DispatchSemaphore(value: 0)
+        let box = subject.box
+        let ranOffMain = OSAllocatedUnfairLock(initialState: false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            ranOffMain.withLock { $0 = !Thread.isMainThread }
+            box.withLock { $0 = nil }
+            deinitDone.signal()
+        }
+
+        XCTAssertEqual(deinitDone.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(ranOffMain.withLock { $0 })
+        XCTAssertNil(subject.observer)
+        XCTAssertTrue(CFRunLoopContainsSource(CFRunLoopGetMain(), subject.source, .defaultMode))
+
+        BrowserURLChangeObserver.drainRegistrationQueueForTesting()
+        XCTAssertNotNil(subject.context)
+
+        let mainDetached = expectation(description: "main queue detached AXObserver run loop source")
+        DispatchQueue.main.async {
+            mainDetached.fulfill()
+        }
+        await fulfillment(of: [mainDetached], timeout: 5)
+
+        XCTAssertFalse(CFRunLoopContainsSource(CFRunLoopGetMain(), subject.source, .defaultMode))
+        BrowserURLChangeObserver.drainRegistrationQueueForTesting()
+        XCTAssertNil(subject.context)
+    }
+
+    @MainActor
+    func testHotkeyManagerDeallocatesCleanlyWithoutTeardownAfterReconfigure() async {
+        for _ in 0..<5 {
+            weak var weakManager: HotkeyManager?
+            do {
+                let manager = HotkeyManager()
+                weakManager = manager
+                manager.reconfigure(triggers: [.fn], mode: .hold, holdToTalkLockEnabled: true)
+                manager.reconfigure(triggers: [.rightOption], mode: .hold, holdToTalkLockEnabled: true)
+            }
+            await Task.yield()
+            XCTAssertNil(weakManager)
+        }
+    }
+
+    @MainActor
+    func testHotkeyCallbackContextStaysAliveAcrossTimedOutTeardownAndReleasesAfterDrain() async throws {
+        let inputLoop = InputRunLoopThread(name: "test.hotkey.timeout.drain", syncTimeout: 0.05)
+        let callbackEntered = DispatchSemaphore(value: 0)
+        let releaseCallback = DispatchSemaphore(value: 0)
+        let queuedMainTaskFinished = expectation(description: "queued main task ran after teardown")
+        weak var weakContext: InputCallbackContext?
+        var retainedPointerValue: UInt = 0
+        let queuedMainTaskRanAfterTeardown = OSAllocatedUnfairLock(initialState: false)
+
+        do {
+            var manager: HotkeyManager? = HotkeyManager()
+            let context = InputCallbackContext(
+                manager: manager!,
+                spaceChordSuppressionState: SpaceChordSuppressionState(),
+                triggerDownOffMainHandler: OSAllocatedUnfairLock(initialState: nil)
+            )
+            weakContext = context
+            let handle = RetainedCallbackHandle(retaining: context)
+            retainedPointerValue = UInt(bitPattern: handle.opaquePointer)
+
+            // Capture inputLoop's run loop and simulate an active stalled callback on it.
+            var runLoopRef: CFRunLoop?
+            XCTAssertTrue(inputLoop.performSync { runLoopRef = $0 })
+            let targetLoop = try XCTUnwrap(runLoopRef)
+
+            let pointerAddress = retainedPointerValue
+            CFRunLoopPerformBlock(targetLoop, CFRunLoopMode.defaultMode.rawValue) {
+                guard let raw = UnsafeMutableRawPointer(bitPattern: pointerAddress) else {
+                    XCTFail("Missing callback context pointer")
+                    return
+                }
+                let ctx = Unmanaged<InputCallbackContext>.fromOpaque(raw).takeUnretainedValue()
+                Task { @MainActor [weak manager = ctx.activeManager(), ctx] in
+                    defer { queuedMainTaskFinished.fulfill() }
+                    guard !ctx.isInvalidated, manager != nil else { return }
+                    queuedMainTaskRanAfterTeardown.withLock { $0 = true }
+                }
+                callbackEntered.signal()
+                _ = releaseCallback.wait(timeout: .now() + 5)
+                XCTAssertNil(ctx.activeManager(), "Manager access after teardown invalidation must return nil safely")
+                XCTAssertTrue(ctx.isInvalidated)
+            }
+            CFRunLoopWakeUp(targetLoop)
+            // Block @MainActor synchronously so the queued Task stays pending until after detach invalidates `context`.
+            XCTAssertEqual(callbackEntered.wait(timeout: .now() + 2), .success)
+
+            var sourceCtx = CFRunLoopSourceContext()
+            let source = try XCTUnwrap(CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &sourceCtx))
+
+            // Teardown times out in 50ms while callback is still active -> must keep context alive until drain.
+            HotkeyManager.detachEventTap(
+                tap: nil,
+                source: source,
+                context: context,
+                handle: handle,
+                inputRunLoop: inputLoop
+            )
+            manager = nil
+        }
+
+        // While the input thread is STILL inside the callback, `weakContext` must remain alive.
+        XCTAssertNotNil(weakContext)
+        XCTAssertTrue(weakContext?.isInvalidated == true)
+
+        releaseCallback.signal()
+
+        let drained = expectation(description: "queued teardown block released handle")
+        XCTAssertTrue(inputLoop.performSync { _ in
+            drained.fulfill()
+        })
+        await fulfillment(of: [drained, queuedMainTaskFinished], timeout: 2)
+        await Task.yield()
+        inputLoop.stop()
+
+        XCTAssertFalse(queuedMainTaskRanAfterTeardown.withLock { $0 })
+        XCTAssertNil(weakContext, "Context must be released once the queued teardown block completes")
     }
 }

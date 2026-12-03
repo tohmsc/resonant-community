@@ -13,6 +13,34 @@ final class MeetingContextDetector {
         let browserURL: String?
         let calendarHint: MeetingCalendarHint?
         let autoStartEligible: Bool
+        let isMicOnlyFallback: Bool
+
+        init(
+            app: MeetingApp,
+            windowTitle: String?,
+            browserURL: String?,
+            calendarHint: MeetingCalendarHint?,
+            autoStartEligible: Bool,
+            isMicOnlyFallback: Bool = false
+        ) {
+            self.app = app
+            self.windowTitle = windowTitle
+            self.browserURL = browserURL
+            self.calendarHint = calendarHint
+            self.autoStartEligible = autoStartEligible
+            self.isMicOnlyFallback = isMicOnlyFallback
+        }
+
+        func replacingCalendarHint(_ calendarHint: MeetingCalendarHint?) -> DetectedMeeting {
+            DetectedMeeting(
+                app: app,
+                windowTitle: windowTitle,
+                browserURL: browserURL,
+                calendarHint: calendarHint,
+                autoStartEligible: autoStartEligible,
+                isMicOnlyFallback: isMicOnlyFallback
+            )
+        }
 
         var isCalendarOnly: Bool {
             app.bundleID.caseInsensitiveCompare(MeetingContextDetector.calendarOnlyBundleID) == .orderedSame
@@ -59,15 +87,20 @@ final class MeetingContextDetector {
         }
 
         /// Whether two sightings are the same call, not just the same app:
-        /// a different calendar event or meeting link in the same browser
-        /// is a new call. Without either, the same app counts as the same call.
+        /// a different calendar event, meeting link, or call provider in the
+        /// same browser is a new call. Without either, the same app counts as the same call.
         func isSameCall(as other: DetectedMeeting) -> Bool {
             if let a = calendarHint?.id.trimmedNilIfEmpty, let b = other.calendarHint?.id.trimmedNilIfEmpty {
                 return a.caseInsensitiveCompare(b) == .orderedSame
             }
-            if let a = MeetingContextDetector.normalizedPromptMeetingURL(browserURL ?? calendarHint?.conferencingURL),
-               let b = MeetingContextDetector.normalizedPromptMeetingURL(other.browserURL ?? other.calendarHint?.conferencingURL) {
+            if let a = MeetingContextDetector.normalizedLifecycleURL(browserURL ?? calendarHint?.conferencingURL),
+               let b = MeetingContextDetector.normalizedLifecycleURL(other.browserURL ?? other.calendarHint?.conferencingURL) {
                 return a == b
+            }
+            if !isMicOnlyFallback && !other.isMicOnlyFallback,
+               !isCalendarOnly && !other.isCalendarOnly,
+               app.name.caseInsensitiveCompare(other.app.name) != .orderedSame {
+                return false
             }
             return true
         }
@@ -128,11 +161,19 @@ final class MeetingContextDetector {
         case strongEndSignal
     }
 
+    enum BrowserTabLifecycleMatch: Equatable {
+        case unreadable
+        case activeMeeting(DetectedMeeting)
+        case expectedTabStillOpenWithoutCallUI
+        case expectedTabClosed
+    }
+
     private var appSwitchObserver: NSObjectProtocol?
     private var appTerminationObserver: NSObjectProtocol?
     private let browserURLObserver = BrowserURLChangeObserver()
     private var pendingBrowserEventTask: Task<Void, Never>?
     private var audioSignalTask: Task<Void, Never>?
+    private var audioProcessSignalTask: Task<Void, Never>?
     private var cameraSignalTask: Task<Void, Never>?
     private var pendingDetectionTask: Task<Void, Never>?
     private var pendingAudioDetectionTask: Task<Void, Never>?
@@ -142,16 +183,18 @@ final class MeetingContextDetector {
     /// suspended across that change can tell its result is out of date.
     private var lifecycleGeneration = 0
     private let runningApplications: RunningApplicationsProvider
+    private let audioDetectionDebounceNanoseconds: UInt64
     private var lastPromptSignature: String?
     private var lastPromptedAt: Date?
     private var dismissedPromptState: DismissedPromptState?
     private var isMicrophoneActive = false
     private var isCameraActive = false
     private var isMicrophoneDetectionReady = false
+    private var activeMicProcessBundleIDs: [String] = []
 
     private static let settleDelay: UInt64 = 900_000_000
     private static let browserEventSettleDelay: UInt64 = 150_000_000
-    private static let audioDetectionDebounce: UInt64 = 3_000_000_000
+    private nonisolated static let audioDetectionDebounce: UInt64 = 3_000_000_000
     private static let repromptCooldown: TimeInterval = 15 * 60
     private static let dismissedPromptFallbackDuration: TimeInterval = 2 * 60 * 60
     private static let lifecyclePollInterval: UInt64 = 12_000_000_000
@@ -171,9 +214,11 @@ final class MeetingContextDetector {
         audioSignalSource: (any MeetingAudioSignalSource)? = nil,
         cameraSignalSource: (any MeetingCameraSignalSource)? = nil,
         calendarHintSource: any MeetingCalendarHintSource,
-        runningApplications: @escaping RunningApplicationsProvider = { await MeetingCandidateApplications.running() }
+        runningApplications: @escaping RunningApplicationsProvider = { await MeetingCandidateApplications.running() },
+        audioDetectionDebounceNanoseconds: UInt64 = MeetingContextDetector.audioDetectionDebounce
     ) {
         self.runningApplications = runningApplications
+        self.audioDetectionDebounceNanoseconds = audioDetectionDebounceNanoseconds
         self.contextExtractor = contextExtractor
         self.settingsManager = settingsManager
         self.injectedAudioSignalSource = audioSignalSource
@@ -214,6 +259,7 @@ final class MeetingContextDetector {
         let cameraSignalSource = activeCameraSignalSource()
 
         isMicrophoneActive = audioSignalSource.currentValue()
+        activeMicProcessBundleIDs = audioSignalSource.currentActiveProcessBundleIDs()
         isMicrophoneDetectionReady = false
         audioSignalTask = Task { [weak self, audioSignalSource] in
             guard let self else { return }
@@ -223,6 +269,17 @@ final class MeetingContextDetector {
             for await isActive in audioSignalSource.signals {
                 guard !Task.isCancelled else { break }
                 await self.handleMicrophoneSignal(isActive)
+            }
+        }
+
+        audioProcessSignalTask = Task { [weak self, audioSignalSource] in
+            guard let self else { return }
+            if !Self.canonicalCallAppBundleIDs(from: self.activeMicProcessBundleIDs).isEmpty && !self.isMicrophoneActive {
+                self.scheduleAudioDetectionDebounce()
+            }
+            for await bundleIDs in audioSignalSource.activeProcessBundleIDSignals {
+                guard !Task.isCancelled else { break }
+                await self.handleActiveMicProcessesChanged(bundleIDs)
             }
         }
 
@@ -254,6 +311,8 @@ final class MeetingContextDetector {
         pendingBrowserEventTask = nil
         audioSignalTask?.cancel()
         audioSignalTask = nil
+        audioProcessSignalTask?.cancel()
+        audioProcessSignalTask = nil
         cameraSignalTask?.cancel()
         cameraSignalTask = nil
         pendingDetectionTask?.cancel()
@@ -265,6 +324,7 @@ final class MeetingContextDetector {
         isMicrophoneActive = false
         isCameraActive = false
         isMicrophoneDetectionReady = false
+        activeMicProcessBundleIDs = []
 
         if let appSwitchObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(appSwitchObserver)
@@ -304,7 +364,9 @@ final class MeetingContextDetector {
 
     func evaluateFrontmostApplication() async {
         guard let app = NSWorkspace.shared.frontmostApplication else {
-            setCurrentMeeting(nil)
+            if !shouldPreserveActiveMicFallbackCurrentMeeting {
+                setCurrentMeeting(nil)
+            }
             return
         }
         await evaluate(app)
@@ -379,10 +441,22 @@ final class MeetingContextDetector {
         await requestTrackedMeetingEnd(trackedMeeting, signal: .strongEndSignal)
     }
 
-    private func evaluate(_ app: NSRunningApplication) async {
+    private var shouldPreserveActiveMicFallbackCurrentMeeting: Bool {
+        currentMeeting.map {
+            $0.isMicOnlyFallback && Self.isBundleIDHoldingMicrophone(
+                $0.app.bundleID,
+                activeMicProcessBundleIDs: activeMicProcessBundleIDs
+            )
+        } ?? false
+    }
+
+    func evaluate(_ app: NSRunningApplication) async {
         log.info("evaluate bundle=\(app.bundleIdentifier ?? "nil", privacy: .public)")
-        if app.bundleIdentifier == Bundle.main.bundleIdentifier {
-            setCurrentMeeting(nil)
+        if let ownBundleID = Bundle.main.bundleIdentifier,
+           app.bundleIdentifier == ownBundleID {
+            if !shouldPreserveActiveMicFallbackCurrentMeeting {
+                setCurrentMeeting(nil)
+            }
             return
         }
 
@@ -396,13 +470,7 @@ final class MeetingContextDetector {
         if let detectedMeeting = Self.detectMeeting(from: context) {
             log.info("detectMeeting=yes bundle=\(detectedMeeting.app.bundleID, privacy: .public) eligible=\(detectedMeeting.autoStartEligible)")
             let matchedHint = Self.bestCalendarHint(for: detectedMeeting, hints: await activeCalendarHints())
-            let enrichedMeeting = DetectedMeeting(
-                app: detectedMeeting.app,
-                windowTitle: detectedMeeting.windowTitle,
-                browserURL: detectedMeeting.browserURL,
-                calendarHint: matchedHint,
-                autoStartEligible: detectedMeeting.autoStartEligible
-            )
+            let enrichedMeeting = detectedMeeting.replacingCalendarHint(matchedHint)
             setCurrentMeeting(enrichedMeeting)
             if settingsManager.meetingRecordingEnabled,
                settingsManager.meetingJoinPromptEnabled,
@@ -411,7 +479,11 @@ final class MeetingContextDetector {
             }
         } else {
             log.info("detectMeeting=no")
-            setCurrentMeeting(nil)
+            // Keep an active mic-only background call intact while its app still holds the mic
+            // so switching to an unrelated app does not erase a "Not now" dismissal.
+            if !shouldPreserveActiveMicFallbackCurrentMeeting {
+                setCurrentMeeting(nil)
+            }
         }
 
         log.info("gating micReady=\(self.isMicrophoneDetectionReady) camera=\(self.isCameraActive) calendarHints=\(self.settingsManager.meetingUseCalendarHints) promptEnabled=\(self.settingsManager.meetingJoinPromptEnabled)")
@@ -439,29 +511,92 @@ final class MeetingContextDetector {
 
     private func handleMicrophoneSignal(_ isActive: Bool) async {
         isMicrophoneActive = isActive
-        pendingAudioDetectionTask?.cancel()
 
         guard isActive else {
-            isMicrophoneDetectionReady = false
+            if Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs).isEmpty {
+                pendingAudioDetectionTask?.cancel()
+                pendingAudioDetectionTask = nil
+                isMicrophoneDetectionReady = false
+                clearMicOnlyCurrentMeetingIfNeeded()
+            }
             return
         }
 
+        pendingAudioDetectionTask?.cancel()
+        pendingAudioDetectionTask = nil
+        scheduleAudioDetectionDebounce()
+    }
+
+    private func handleActiveMicProcessesChanged(_ bundleIDs: [String]) async {
+        let previousCallApps = Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs)
+        let newCallApps = Self.canonicalCallAppBundleIDs(from: bundleIDs)
+        activeMicProcessBundleIDs = bundleIDs
+
+        if newCallApps.isEmpty {
+            clearMicOnlyCurrentMeetingIfNeeded()
+            if !isMicrophoneActive {
+                pendingAudioDetectionTask?.cancel()
+                pendingAudioDetectionTask = nil
+                isMicrophoneDetectionReady = false
+            }
+            return
+        }
+
+        let currentMicFallbackReleased = currentMeeting.map { meeting in
+            meeting.isMicOnlyFallback
+                && !Self.isBundleIDHoldingMicrophone(
+                    meeting.app.bundleID,
+                    activeMicProcessBundleIDs: bundleIDs
+                )
+        } ?? false
+        if currentMicFallbackReleased {
+            setCurrentMeeting(nil)
+        }
+
+        let addedCallApps = newCallApps.subtracting(previousCallApps)
+        if !addedCallApps.isEmpty {
+            pendingAudioDetectionTask?.cancel()
+            pendingAudioDetectionTask = nil
+            scheduleAudioDetectionDebounce()
+        } else if currentMicFallbackReleased {
+            if isMicrophoneDetectionReady {
+                await scanRunningApplicationsForActiveMeeting()
+            } else if pendingAudioDetectionTask == nil {
+                scheduleAudioDetectionDebounce()
+            }
+        }
+    }
+
+    private func clearMicOnlyCurrentMeetingIfNeeded() {
+        guard let currentMeeting, currentMeeting.isMicOnlyFallback else {
+            return
+        }
+        setCurrentMeeting(nil)
+    }
+
+    private func scheduleAudioDetectionDebounce() {
         guard settingsManager.meetingRecordingEnabled,
-              settingsManager.meetingJoinPromptEnabled || settingsManager.meetingAutoStartEnabled
+              settingsManager.meetingJoinPromptEnabled
+                || settingsManager.meetingAutoStartEnabled
+                || !settingsManager.meetingTimelineAutoRecordEventIDs.isEmpty
         else {
             return
         }
 
         isMicrophoneDetectionReady = false
+        let debounceNanoseconds = audioDetectionDebounceNanoseconds
         pendingAudioDetectionTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.audioDetectionDebounce)
+            try? await Task.sleep(nanoseconds: debounceNanoseconds)
             guard !Task.isCancelled else { return }
             await self?.finishAudioDetectionDebounce()
         }
     }
 
     private func finishAudioDetectionDebounce() async {
-        guard isMicrophoneActive else { return }
+        pendingAudioDetectionTask = nil
+        guard isMicrophoneActive || !Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs).isEmpty else {
+            return
+        }
         isMicrophoneDetectionReady = true
         await scanRunningApplicationsForActiveMeeting()
     }
@@ -471,11 +606,21 @@ final class MeetingContextDetector {
         let perEventAutoRecord = isMarkedForAutoRecord(preferredBundleID: preferredBundleID)
         guard settingsManager.meetingJoinPromptEnabled || settingsManager.meetingAutoStartEnabled || perEventAutoRecord else { return }
         let calendarHints = await activeCalendarHints()
-        guard let detectedMeeting =
-            await detectMeetingAcrossRunningApplications(
-                preferredBundleID: preferredBundleID,
+        let contextDetected = await detectMeetingAcrossRunningApplications(
+            preferredBundleID: preferredBundleID,
+            calendarHints: calendarHints
+        )
+        // Re-read live post-await mic state so a call that released the mic while
+        // tab/context extraction was running never triggers a stale fallback prompt.
+        let micFallbackMeeting = (contextDetected == nil && isMicrophoneDetectionReady)
+            ? Self.detectMeetingFromActiveMicProcesses(
+                activeMicProcessBundleIDs,
                 calendarHints: calendarHints
             )
+            : nil
+        guard let detectedMeeting =
+            contextDetected
+            ?? micFallbackMeeting
             ?? Self.calendarOnlyMeeting(from: calendarHints)
         else {
             return
@@ -490,13 +635,14 @@ final class MeetingContextDetector {
         let matchedEventAutoRecord = isMarkedForAutoRecord(eventID: detectedMeeting.calendarHint?.id)
 
         if matchedEventAutoRecord {
-            guard Self.shouldStartMarkedAutoRecord(
+            if Self.shouldStartMarkedAutoRecord(
                 detectedMeeting,
                 hasRuntimeMeetingSignal: hasRuntimeMeetingSignal
-            ) else {
-                return
+            ) {
+                await onMeetingJoined?(detectedMeeting)
+            } else if detectedMeeting.isMicOnlyFallback, settingsManager.meetingJoinPromptEnabled {
+                await deliverPromptIfNeeded(for: detectedMeeting)
             }
-            await onMeetingJoined?(detectedMeeting)
         } else if settingsManager.meetingJoinPromptEnabled {
             await deliverPromptIfNeeded(for: detectedMeeting)
         } else if settingsManager.meetingAutoStartEnabled && Self.shouldAutoStart(detectedMeeting) {
@@ -544,13 +690,7 @@ final class MeetingContextDetector {
             }
 
             let matchedHint = Self.bestCalendarHint(for: detectedMeeting, hints: calendarHints)
-            let enrichedMeeting = DetectedMeeting(
-                app: detectedMeeting.app,
-                windowTitle: detectedMeeting.windowTitle,
-                browserURL: detectedMeeting.browserURL,
-                calendarHint: matchedHint,
-                autoStartEligible: detectedMeeting.autoStartEligible
-            )
+            let enrichedMeeting = detectedMeeting.replacingCalendarHint(matchedHint)
             let score = matchedHint.map { Self.calendarMatchScore(for: detectedMeeting, hint: $0) } ?? 0
 
             if bestMatch == nil || score > bestScore {
@@ -560,6 +700,90 @@ final class MeetingContextDetector {
         }
 
         return bestMatch
+    }
+
+    private func inspectBrowserTabsForLifecycle(
+        from app: NSRunningApplication,
+        expected: DetectedMeeting
+    ) async -> BrowserTabLifecycleMatch {
+        guard BrowserCatalog.isBrowser(app.bundleIdentifier) else {
+            return .unreadable
+        }
+        let bundleID = app.bundleIdentifier ?? ""
+        let appName = app.localizedName ?? BrowserCatalog.displayName(for: bundleID) ?? ""
+
+        let snapshot = await Task.detached(priority: .utility) {
+            BrowserAutomationSupport.allTabSnapshot(
+                bundleId: bundleID,
+                allowUserPrompt: false
+            )
+        }.value
+
+        return Self.matchBrowserTabsForLifecycle(
+            tabContexts: snapshot.tabs,
+            readableTabCount: snapshot.readableTabCount,
+            hadUnreadableTabs: snapshot.hadUnreadableTabs,
+            appName: appName,
+            bundleID: bundleID,
+            expected: expected
+        )
+    }
+
+    static func matchBrowserTabsForLifecycle(
+        tabContexts: [BrowserAutomationSupport.TabContext],
+        readableTabCount: Int? = nil,
+        hadUnreadableTabs: Bool = false,
+        appName: String,
+        bundleID: String,
+        expected: DetectedMeeting
+    ) -> BrowserTabLifecycleMatch {
+        let totalReadableTabs = readableTabCount ?? tabContexts.count
+        guard totalReadableTabs > 0 else {
+            return .unreadable
+        }
+
+        let expectedMessagingURL: String?
+        if let expectedURL = expected.browserURL,
+           let expectedHost = normalizedHost(from: expectedURL),
+           browserMessagingCallName(host: expectedHost) != nil {
+            expectedMessagingURL = normalizedLifecycleURL(expectedURL)
+        } else {
+            expectedMessagingURL = nil
+        }
+        var sawExpectedMessagingTab = false
+        var sawTabWithMissingURL = hadUnreadableTabs
+
+        for tabContext in tabContexts {
+            if tabContext.browserURL?.trimmedNilIfEmpty == nil {
+                sawTabWithMissingURL = true
+            }
+            var context = ContextExtractor.Context()
+            context.appName = appName
+            context.bundleId = bundleID
+            context.windowTitle = tabContext.windowTitle ?? ""
+            context.browserURL = tabContext.browserURL ?? ""
+
+            if looksLikeExplicitMeetingEnd(context, expected: expected) {
+                continue
+            }
+
+            if let detectedMeeting = Self.detectMeeting(from: context),
+               detectedMeeting.app.bundleID.caseInsensitiveCompare(expected.app.bundleID) == .orderedSame,
+               detectedMeeting.isSameCall(as: expected) {
+                return .activeMeeting(detectedMeeting)
+            }
+
+            if let expectedMessagingURL,
+               let tabURL = normalizedLifecycleURL(context.browserURL),
+               tabURL == expectedMessagingURL {
+                sawExpectedMessagingTab = true
+            }
+        }
+
+        if sawExpectedMessagingTab {
+            return .expectedTabStillOpenWithoutCallUI
+        }
+        return sawTabWithMissingURL ? .unreadable : .expectedTabClosed
     }
 
     private func detectBrowserMeetingAcrossTabs(from app: NSRunningApplication) async -> DetectedMeeting? {
@@ -690,11 +914,47 @@ final class MeetingContextDetector {
             running.frontmostBundleID?.lowercased()
             == tracking.meeting.app.bundleID.lowercased()
 
-        switch Self.lifecycleSignal(
+        // Evaluate explicit foreground end text before inspecting background tabs so a
+        // duplicate pre-join/background tab cannot override "You left the meeting" / "Meeting ended".
+        // URL-only landing pages (e.g., opening meet.google.com/landing in a second tab while
+        // the original room is still live and holding the mic) still inspect background tabs.
+        let explicitMeetingEndText = Self.looksLikeExplicitMeetingEndText(context, expected: tracking.meeting)
+        let frontMeeting = Self.detectMeeting(from: context)
+        let frontMatchesExpected = frontMeeting.map {
+            $0.app.bundleID.caseInsensitiveCompare(tracking.meeting.app.bundleID) == .orderedSame
+                && $0.isSameCall(as: tracking.meeting)
+        } ?? false
+
+        // For browser meetings with a known URL, inspect all open tabs before trusting
+        // browser-wide mic ownership: if we can read the browser's tabs and the meeting
+        // tab is gone, another tab holding the mic must not keep the ended call alive.
+        var browserTabMatch: BrowserTabLifecycleMatch?
+        if !explicitMeetingEndText,
+           !frontMatchesExpected,
+           tracking.meeting.browserURL?.trimmedNilIfEmpty != nil,
+           BrowserCatalog.isBrowser(tracking.meeting.app.bundleID) {
+            let inspection = await inspectBrowserTabsForLifecycle(
+                from: runningApp,
+                expected: tracking.meeting
+            )
+            guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+            browserTabMatch = inspection
+        }
+
+        let trackedAppHoldingMic = Self.isBundleIDHoldingMicrophone(
+            tracking.meeting.app.bundleID,
+            activeMicProcessBundleIDs: activeMicProcessBundleIDs
+        )
+
+        let signal = Self.resolveLifecycleSignal(
             for: context,
             expected: tracking.meeting,
-            isFrontmostApp: isFrontmostTrackedApp
-        ) {
+            isFrontmostApp: isFrontmostTrackedApp,
+            isTrackedAppHoldingMic: trackedAppHoldingMic,
+            browserTabMatch: browserTabMatch
+        )
+
+        switch signal {
         case .active(let updatedMeeting):
             tracking.meeting = Self.mergeCalendarHint(from: tracking.meeting, into: updatedMeeting)
             tracking.weakEndSignalCount = 0
@@ -827,18 +1087,80 @@ final class MeetingContextDetector {
         isMicrophoneDetectionReady || isCameraActive || isCalendarHintsEnabled
     }
 
+    static func resolveLifecycleSignal(
+        for context: ContextExtractor.Context,
+        expected: DetectedMeeting,
+        isFrontmostApp: Bool,
+        isTrackedAppHoldingMic: Bool,
+        browserTabMatch: BrowserTabLifecycleMatch? = nil
+    ) -> LifecycleSignal {
+        if looksLikeExplicitMeetingEndText(context, expected: expected) {
+            return .strongEndSignal
+        }
+
+        if looksLikeExplicitMeetingEndURL(context, expected: expected) {
+            if isTrackedAppHoldingMic {
+                switch browserTabMatch {
+                case .activeMeeting(let matchedMeeting):
+                    return .active(matchedMeeting)
+                case .unreadable:
+                    return .active(expected)
+                case .expectedTabStillOpenWithoutCallUI, .expectedTabClosed, nil:
+                    break
+                }
+            }
+            return .strongEndSignal
+        }
+
+        if let browserTabMatch {
+            switch browserTabMatch {
+            case .activeMeeting(let matchedMeeting):
+                return .active(matchedMeeting)
+            case .expectedTabClosed:
+                return lifecycleSignal(
+                    for: context,
+                    expected: expected,
+                    isFrontmostApp: isFrontmostApp,
+                    isTrackedAppHoldingMic: false
+                )
+            case .expectedTabStillOpenWithoutCallUI, .unreadable:
+                break
+            }
+        }
+
+        return lifecycleSignal(
+            for: context,
+            expected: expected,
+            isFrontmostApp: isFrontmostApp,
+            isTrackedAppHoldingMic: isTrackedAppHoldingMic
+        )
+    }
+
     static func lifecycleSignal(
         for context: ContextExtractor.Context,
         expected: DetectedMeeting,
-        isFrontmostApp: Bool
+        isFrontmostApp: Bool,
+        isTrackedAppHoldingMic: Bool = false
     ) -> LifecycleSignal {
         if looksLikeExplicitMeetingEnd(context, expected: expected) {
             return .strongEndSignal
         }
 
+        // Mic-only fallback recordings have no verified tab/window identity: track them strictly
+        // by microphone ownership so opening an unrelated pre-join tab (e.g., Google Meet) in
+        // the same browser never hijacks the tracked call, and releasing the mic always ends cleanly.
+        if expected.isMicOnlyFallback {
+            return isTrackedAppHoldingMic ? .active(expected) : .weakEndSignal
+        }
+
         if let detectedMeeting = detectMeeting(from: context),
-           detectedMeeting.app.bundleID.caseInsensitiveCompare(expected.app.bundleID) == .orderedSame {
+           detectedMeeting.app.bundleID.caseInsensitiveCompare(expected.app.bundleID) == .orderedSame,
+           detectedMeeting.isSameCall(as: expected) {
             return .active(detectedMeeting)
+        }
+
+        if isTrackedAppHoldingMic {
+            return .active(expected)
         }
 
         if expected.browserURL?.trimmedNilIfEmpty != nil || BrowserCatalog.isBrowser(expected.app.bundleID) {
@@ -865,6 +1187,147 @@ final class MeetingContextDetector {
         }
 
         return BrowserCatalog.isBrowser(normalizedBundleID) || nativeMeetingBundleIDs.contains(normalizedBundleID)
+    }
+
+    /// Non-call microphone users (screen recorders, voice-memo apps, dictation tools, rival note-takers)
+    /// that must never trigger a Meeting Companion prompt from per-process mic detection.
+    private nonisolated static let excludedMicProcessBundlePrefixes: [String] = [
+        "com.resonance",
+        "com.granola.app",
+        "com.superduper.superwhisper",
+        "com.seewillow",
+        "com.apple.siri",
+        "com.apple.speechrecognitioncore",
+        "com.apple.corespeech",
+        "com.apple.replayd",
+        "com.apple.quicktimeplayerx",
+        "com.apple.voicememos",
+        "tv.tella",
+        "com.loom",
+        "com.timpler.screenstudio",
+        "com.obsproject",
+        "com.descript",
+        "com.cleanshot",
+        "pl.maketheweb.cleanshotx",
+        "com.telestream.screenflow",
+        "com.techsmith.camtasia",
+    ]
+
+    private nonisolated static let nativeMeetingBundleIDsByLongestPrefix: [String] =
+        nativeMeetingBundleIDs.sorted { $0.count > $1.count }
+
+    private nonisolated static let browserBundleIDsByLongestPrefix: [String] =
+        BrowserCatalog.allBundleIDs.sorted { $0.count > $1.count }
+
+    /// Maps a CoreAudio mic-holding process bundle ID (including browser/Electron helpers such as
+    /// `com.aircbrowser.Airc.helper` or `com.microsoft.teams2.modulehost`) to its canonical
+    /// meeting-capable app bundle ID, or returns `nil` for non-call / excluded processes.
+    nonisolated static func canonicalCallAppBundleID(forMicProcessBundleID rawBundleID: String) -> String? {
+        let normalized = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        if excludedMicProcessBundlePrefixes.contains(where: { normalized == $0 || normalized.hasPrefix($0 + ".") }) {
+            return nil
+        }
+
+        if nativeMeetingBundleIDs.contains(normalized) || BrowserCatalog.isBrowser(normalized) {
+            return normalized
+        }
+
+        if normalized.hasPrefix("com.microsoft.teams2.") {
+            return "com.microsoft.teams2"
+        }
+        if normalized.hasPrefix("com.microsoft.teams.") {
+            return "com.microsoft.teams"
+        }
+        if normalized.hasPrefix("us.zoom.") {
+            return "us.zoom.xos"
+        }
+
+        for candidate in nativeMeetingBundleIDsByLongestPrefix where normalized.hasPrefix(candidate + ".") {
+            return candidate
+        }
+        for browser in browserBundleIDsByLongestPrefix where normalized.hasPrefix(browser + ".") {
+            return browser
+        }
+
+        return nil
+    }
+
+    nonisolated static func canonicalCallAppBundleIDs(from rawBundleIDs: [String]) -> Set<String> {
+        Set(rawBundleIDs.compactMap(canonicalCallAppBundleID(forMicProcessBundleID:)))
+    }
+
+    nonisolated static func isBundleIDHoldingMicrophone(
+        _ bundleID: String,
+        activeMicProcessBundleIDs: [String]
+    ) -> Bool {
+        let target = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !target.isEmpty else { return false }
+        return canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs).contains(target)
+    }
+
+    /// Fallback detection when an eligible call app or browser holds the microphone but window/tab
+    /// context alone did not identify a call (e.g. background Teams/Telegram or an unreadable browser tab).
+    /// Always sets `autoStartEligible = false` so the Meeting Companion asks without forcing a recording.
+    static func detectMeetingFromActiveMicProcesses(
+        _ rawBundleIDs: [String],
+        calendarHints: [MeetingCalendarHint]
+    ) -> DetectedMeeting? {
+        let canonical = canonicalCallAppBundleIDs(from: rawBundleIDs)
+        guard !canonical.isEmpty else { return nil }
+
+        // Prefer dedicated native call apps over generic browsers if both hold the mic at once.
+        let ordered = canonical.sorted { lhs, rhs in
+            let lhsNative = nativeMeetingBundleIDs.contains(lhs)
+            let rhsNative = nativeMeetingBundleIDs.contains(rhs)
+            if lhsNative != rhsNative { return lhsNative }
+            return lhs < rhs
+        }
+
+        guard let chosenBundleID = ordered.first else { return nil }
+        let displayName = micFallbackDisplayName(for: chosenBundleID)
+        let baseMeeting = DetectedMeeting(
+            app: MeetingApp(bundleID: chosenBundleID, name: displayName),
+            windowTitle: nil,
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: false,
+            isMicOnlyFallback: true
+        )
+        let matchedHint = bestCalendarHint(for: baseMeeting, hints: calendarHints)
+        return DetectedMeeting(
+            app: baseMeeting.app,
+            windowTitle: nil,
+            browserURL: nil,
+            calendarHint: matchedHint,
+            autoStartEligible: false,
+            isMicOnlyFallback: true
+        )
+    }
+
+    private static func micFallbackDisplayName(for canonicalBundleID: String) -> String {
+        switch canonicalBundleID {
+        case "us.zoom.xos":
+            return "Zoom"
+        case "com.microsoft.teams", "com.microsoft.teams2":
+            return "Teams"
+        case "cisco-systems.spark", "com.webex.meetingmanager":
+            return "Webex"
+        case "com.apple.facetime":
+            return "FaceTime"
+        case "com.tinyspeck.slackmacgap":
+            return "Slack Huddle"
+        case "com.hnc.discord", "com.discord", "com.ranchero.discord":
+            return "Discord Call"
+        default:
+            if let messagingName = nativeMessagingCallName(bundleID: canonicalBundleID) {
+                return messagingName
+            }
+            if let browserName = BrowserCatalog.displayName(for: canonicalBundleID) {
+                return "\(browserName) Call"
+            }
+            return "Call"
+        }
     }
 
     static func detectMeeting(from context: ContextExtractor.Context) -> DetectedMeeting? {
@@ -947,6 +1410,10 @@ final class MeetingContextDetector {
     }
 
     static func shouldAutoStart(_ meeting: DetectedMeeting) -> Bool {
+        // Per-process mic fallback is strictly ask-only (never forces auto-recording,
+        // even when a calendar event with a conferencing URL matches the provider name).
+        guard !meeting.isMicOnlyFallback else { return false }
+
         if let hint = meeting.calendarHint,
            hint.conferencingURL?.trimmedNilIfEmpty != nil,
            calendarMatchScore(for: meeting, hint: hint) >= autoStartCalendarMatchThreshold {
@@ -966,6 +1433,8 @@ final class MeetingContextDetector {
         hasRuntimeMeetingSignal: Bool,
         now: Date = Date()
     ) -> Bool {
+        guard !meeting.isMicOnlyFallback else { return false }
+
         guard let hint = meeting.calendarHint else {
             return hasRuntimeMeetingSignal && shouldAutoStart(meeting)
         }
@@ -1018,14 +1487,14 @@ final class MeetingContextDetector {
                 calendarHint: nil,
                 autoStartEligible: browserAutoStartEligible(
                     host: host,
-                    browserURL: context.browserURL,
+                    context: context,
                     evidence: evidence
                 )
             )
         }
 
         if let meetingName = browserMessagingCallName(host: host),
-           looksLikeMessagingCall(evidence) {
+           looksLikeMessagingCall(in: context, evidence: evidence) {
             return DetectedMeeting(
                 app: MeetingApp(bundleID: context.bundleId, name: meetingName),
                 windowTitle: context.windowTitle.trimmedNilIfEmpty,
@@ -1033,7 +1502,7 @@ final class MeetingContextDetector {
                 calendarHint: nil,
                 autoStartEligible: browserAutoStartEligible(
                     host: host,
-                    browserURL: context.browserURL,
+                    context: context,
                     evidence: evidence
                 )
             )
@@ -1193,7 +1662,7 @@ final class MeetingContextDetector {
                 autoStartEligible: nativeAutoStartEligible(bundleID: bundleID, evidence: evidence)
             )
         case let bundleID where nativeMessagingCallName(bundleID: bundleID) != nil:
-            guard looksLikeMessagingCall(evidence) else {
+            guard looksLikeMessagingCall(in: context, evidence: evidence) else {
                 return nil
             }
             return makeDetectedMeeting(
@@ -1240,14 +1709,92 @@ final class MeetingContextDetector {
     ]
 
     nonisolated private static func normalizedPromptMeetingURL(_ rawURL: String?) -> String? {
-        guard let normalizedMeetingURL = EventKitMeetingCalendarHintSource.normalizedMeetingURL(rawURL),
-              var components = URLComponents(string: normalizedMeetingURL)
+        guard let normalizedMeetingURL = EventKitMeetingCalendarHintSource.normalizedMeetingURL(rawURL) else {
+            return nil
+        }
+        return normalizedLifecycleURL(normalizedMeetingURL)
+    }
+
+    private nonisolated static let zohoRoomQueryParameterNames: Set<String> = [
+        "id",
+        "key",
+        "meeting",
+        "meetingid",
+        "meeting_id",
+        "meetingkey",
+        "meeting_key",
+        "sessionid",
+        "session_id",
+        "roomid",
+        "room_id",
+    ]
+
+    nonisolated private static func normalizedLifecycleURL(_ rawURL: String?) -> String? {
+        guard let rawURL else { return nil }
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard var components = URLComponents(string: withScheme),
+              let host = components.host?.lowercased(),
+              host.contains(".")
         else {
             return nil
         }
-        components.query = nil
-        components.fragment = nil
-        return components.string?.lowercased()
+        components.scheme = "https"
+        components.host = host
+        if host == "meeting.zoho.com" || host == "meet.zoho.com" {
+            if let queryItems = components.queryItems, !queryItems.isEmpty {
+                let roomQueryItems = queryItems
+                    .compactMap { item -> URLQueryItem? in
+                        let name = item.name.lowercased()
+                        guard zohoRoomQueryParameterNames.contains(name) else {
+                            return nil
+                        }
+                        return URLQueryItem(
+                            name: name,
+                            value: item.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                    }
+                    .sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+                components.queryItems = roomQueryItems.isEmpty ? nil : roomQueryItems
+            } else {
+                components.query = nil
+            }
+        } else {
+            components.query = nil
+        }
+        if host == "web.telegram.org" || host == "chat.google.com" {
+            let trimmedFragment = components.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)
+            components.fragment = trimmedFragment?.isEmpty == false ? trimmedFragment : nil
+        } else {
+            components.fragment = nil
+        }
+        let trimmedPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if (host == "zoom.us" || host.hasSuffix(".zoom.us")),
+           let meetingID = normalizedZoomMeetingID(fromPath: trimmedPath) {
+            return "https://zoom.us/meeting/\(meetingID)"
+        }
+        if host == "meet.google.com" {
+            components.path = trimmedPath.isEmpty ? "" : "/\(trimmedPath.lowercased())"
+        } else {
+            components.path = trimmedPath.isEmpty ? "" : "/\(trimmedPath)"
+        }
+        return components.string
+    }
+
+    private nonisolated static func normalizedZoomMeetingID(fromPath path: String) -> String? {
+        let segments = path.split(separator: "/").map(String.init)
+        for index in segments.indices {
+            let segment = segments[index].lowercased()
+            if segment == "j" || segment == "wc" {
+                for candidate in segments[(index + 1)...] {
+                    if candidate.count >= 9, candidate.allSatisfy(\.isNumber) {
+                        return candidate
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     private static func dismissedPromptDeadline(for meeting: DetectedMeeting, now: Date) -> Date {
@@ -1359,13 +1906,17 @@ final class MeetingContextDetector {
         return containsAny(evidence, keywords: strongCallUIKeywords + providerKeywords)
     }
 
-    private static func browserAutoStartEligible(host: String, browserURL: String?, evidence: String) -> Bool {
+    private static func browserAutoStartEligible(
+        host: String,
+        context: ContextExtractor.Context,
+        evidence: String
+    ) -> Bool {
         if containsAny(evidence, keywords: strongCallUIKeywords) {
             return true
         }
 
-        guard let browserURL else { return false }
-        let normalizedURL = browserURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedURL = context.browserURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedURL.isEmpty else { return false }
 
         switch host {
         case "meet.google.com":
@@ -1405,7 +1956,7 @@ final class MeetingContextDetector {
         case "meetings.dialpad.com":
             return browserMeetingPageState(host: host, browserURL: normalizedURL) == .active
         case let host where browserMessagingCallName(host: host) != nil:
-            return looksLikeMessagingCall(evidence)
+            return looksLikeMessagingCall(in: context, evidence: evidence)
         default:
             return false
         }
@@ -1415,13 +1966,79 @@ final class MeetingContextDetector {
         _ context: ContextExtractor.Context,
         expected: DetectedMeeting
     ) -> Bool {
+        looksLikeExplicitMeetingEndText(context, expected: expected)
+            || looksLikeExplicitMeetingEndURL(context, expected: expected)
+    }
+
+    private static func looksLikeExplicitMeetingEndURL(
+        _ context: ContextExtractor.Context,
+        expected: DetectedMeeting
+    ) -> Bool {
+        guard let contextHost = normalizedHost(from: context.browserURL) else {
+            return false
+        }
+        let expectedHost = expected.browserURL.flatMap(normalizedHost(from:))
+
+        if let expectedHost, !browserHostsMatch(contextHost, expectedHost) {
+            return false
+        }
+
+        guard browserMeetingPageState(host: contextHost, browserURL: context.browserURL) == .ended else {
+            return false
+        }
+
+        if expectedHost != nil {
+            return true
+        }
+        if let pageMeetingName = browserConferencingMeetingName(host: contextHost),
+           pageMeetingName.caseInsensitiveCompare(expected.app.name) == .orderedSame {
+            return true
+        }
+        return false
+    }
+
+    private static func looksLikeExplicitMeetingEndText(
+        _ context: ContextExtractor.Context,
+        expected: DetectedMeeting
+    ) -> Bool {
+        let contextHost = normalizedHost(from: context.browserURL)
+        let expectedHost = expected.browserURL.flatMap(normalizedHost(from:))
+
+        // A mic-only browser fallback has no known tab URL, so an unrelated tab's title/text
+        // (e.g., an email titled "Meeting ended") must not terminate the recording while the
+        // browser holds the mic.
+        if expected.isMicOnlyFallback && expectedHost == nil && BrowserCatalog.isBrowser(expected.app.bundleID) {
+            return false
+        }
+
+        // When the tracked meeting has a known host, only accept explicit end text from a tab
+        // whose readable host matches (an unreadable or unrelated foreground URL like a mail tab
+        // titled "Meeting ended" cannot terminate a live background browser meeting).
+        if let expectedHost {
+            guard let contextHost, browserHostsMatch(contextHost, expectedHost) else {
+                return false
+            }
+        }
+
+        // On the same host, a different room/channel URL (e.g., an ended Slack huddle in C789
+        // while C456 is still live, or a different Meet room) cannot end the tracked meeting
+        // unless the page is a generic provider landing/end route (e.g., meet.google.com/landing).
+        if let contextHost,
+           let contextURL = normalizedLifecycleURL(context.browserURL),
+           let expectedURL = normalizedLifecycleURL(expected.browserURL),
+           contextURL != expectedURL,
+           browserMeetingPageState(host: contextHost, browserURL: context.browserURL) != .ended {
+            return false
+        }
+
         let evidence = normalizedText(
             ([context.windowTitle, context.browserURL] + context.visibleTextSnippets).joined(separator: " ")
         )
 
-        if let host = normalizedHost(from: context.browserURL),
-           browserMeetingPageState(host: host, browserURL: context.browserURL) == .ended {
-            return true
+        // Active call controls on screen (e.g., "Leave huddle" or standalone "Camera" + "Share screen"
+        // buttons) override historical chat messages like an older "Huddle ended" line in Slack scrollback.
+        if hasActiveMessagingCallControls(in: context) {
+            return false
         }
 
         let providerKeywords: [String]
@@ -1512,15 +2129,43 @@ final class MeetingContextDetector {
         lhs == rhs || lhs.hasSuffix(".\(rhs)") || rhs.hasSuffix(".\(lhs)")
     }
 
-    private static func looksLikeMessagingCall(_ evidence: String) -> Bool {
-        if containsAny(evidence, keywords: explicitMessagingCallKeywords) {
+    private static func hasActiveMessagingCallControls(in context: ContextExtractor.Context) -> Bool {
+        let snippets = ([context.windowTitle] + context.visibleTextSnippets)
+            .map(normalizedText)
+            .filter { !$0.isEmpty }
+
+        // Require exact standalone AX control labels so prose chat messages like
+        // "I had to leave huddle early" or "Camera broke" / "Microphone failed"
+        // never override an explicit "Huddle ended" screen.
+        if snippets.contains(where: { activeMessagingCallControlKeywordSet.contains($0) }) {
             return true
         }
 
-        let controlMatchCount = messagingCallControlKeywords.reduce(0) { count, keyword in
-            count + (evidence.contains(keyword) ? 1 : 0)
+        var matchedControls: Set<String> = []
+        for snippet in snippets {
+            if messagingCallControlKeywordSet.contains(snippet) {
+                matchedControls.insert(snippet)
+                if matchedControls.count >= 2 {
+                    return true
+                }
+            }
         }
-        return controlMatchCount >= 2
+        return false
+    }
+
+    private static func looksLikeMessagingCall(
+        in context: ContextExtractor.Context,
+        evidence: String
+    ) -> Bool {
+        if hasActiveMessagingCallControls(in: context) {
+            return true
+        }
+
+        if containsAny(evidence, keywords: explicitEndKeywords + ["huddle ended"]) {
+            return false
+        }
+
+        return containsAny(evidence, keywords: explicitMessagingCallKeywords)
     }
 
     private static func nativeMessagingCallName(bundleID: String) -> String? {
@@ -1550,13 +2195,7 @@ final class MeetingContextDetector {
         guard updated.calendarHint == nil, let existingHint = existing.calendarHint else {
             return updated
         }
-        return DetectedMeeting(
-            app: updated.app,
-            windowTitle: updated.windowTitle,
-            browserURL: updated.browserURL,
-            calendarHint: existingHint,
-            autoStartEligible: updated.autoStartEligible
-        )
+        return updated.replacingCalendarHint(existingHint)
     }
 
     private static func normalizedHost(from rawURL: String) -> String? {
@@ -1590,7 +2229,6 @@ final class MeetingContextDetector {
         "joined the call",
         "leave call",
         "end call",
-        "call ended",
         "calling",
         "ringing",
         "huddle",
@@ -1606,7 +2244,15 @@ final class MeetingContextDetector {
         "two speakers",
     ]
 
-    private static let messagingCallControlKeywords = [
+    private static let activeMessagingCallControlKeywordSet: Set<String> = [
+        "leave huddle",
+        "leave call",
+        "end call",
+        "return to call",
+        "call in progress",
+    ]
+
+    private static let messagingCallControlKeywordSet: Set<String> = [
         "mute",
         "unmute",
         "microphone",

@@ -1,0 +1,74 @@
+/* First-visit welcome cards (Welcome.tsx). Inline, above a section's content,
+   on the 4px grid and the shared tokens: they read as part of the page, not a popup. */
+
+.welcome {
+  position: relative; margin-top: var(--s-6); padding: var(--s-5);
+  border-radius: 12px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line);
+}
+.welcome.compact { padding: var(--s-4); }
+/* On Vault the card opens the page, above the stats. */
+.welcome.at-top { margin: 0 0 var(--s-4); }
+
+.welcome-h { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); min-height: var(--ctl-sm); margin: calc(-1 * var(--s-1)) calc(-1 * var(--s-2)) 0 0; }
+.welcome-eyebrow { display: inline-flex; align-items: center; gap: var(--s-2); }
+.welcome-eyebrow svg { flex: none; color: var(--ink-2); }
+.welcome-x {
+  all: unset; position: relative; flex: none; box-sizing: border-box;
+  width: var(--ctl-sm); height: var(--ctl-sm); border-radius: 7px;
+  display: grid; place-items: center; color: var(--ink-3);
+  transition-property: background-color, color, scale; transition-duration: .15s; transition-timing-function: ease-out;
+}
+/* 40px hit area around the 28px button. */
+.welcome-x::before { content: ""; position: absolute; inset: calc(-1 * var(--s-h) * 3); }
+.welcome-x:hover { background: var(--line); color: var(--ink); }
+.welcome-x:active { scale: .96; }
+.welcome-x:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+.welcome-t { margin: var(--s-2) 0 0; font: 600 16px/1.3 var(--sans); letter-spacing: -.02em; color: var(--ink); text-wrap: balance; }
+.welcome.compact .welcome-t { margin-top: var(--s-1); font-size: 14px; }
+.welcome-p { margin: var(--s-1) 0 0; max-width: 64ch; color: var(--ink-2); font-size: 13px; line-height: 1.5; text-wrap: pretty; }
+.welcome.compact .welcome-p { color: var(--ink-3); font-size: 12.5px; }
+
+/* Shortcuts: keys in one column, what they do in the next. */
+.welcome-shortcuts {
+  list-style: none; margin: var(--s-4) 0 0; padding: 0;
+  display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: var(--s-4); row-gap: var(--s-2);
+}
+.welcome-shortcuts li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; min-height: 36px; color: var(--ink-2); }
+/* The keys are the shared physical keycaps (components/Keys.tsx). */
+/* Meetings have no keys: a quiet copy of the Record button at the top of the window. */
+.welcome-rec { width: 6px; height: 6px; border-radius: 50%; background: var(--live); margin-left: var(--s-2); }
+.welcome-rec-l { font: 500 11.5px/1 var(--sans); color: var(--ink); padding-right: var(--s-2); }
+.welcome-pill { display: inline-flex; align-items: center; justify-self: start; height: var(--ctl-sm); border-radius: 14px; box-shadow: 0 0 0 1px var(--line-2); background: var(--bg); gap: var(--s-2); }
+
+.welcome-sub { margin-top: var(--s-5); }
+.welcome-map { margin: var(--s-2) 0 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s-2); }
+.welcome-map > div { padding: var(--s-3); border-radius: 9px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+.welcome-map dt { display: flex; align-items: center; gap: var(--s-2); font-weight: 500; color: var(--ink); }
+.welcome-map dt svg { color: var(--ink-2); }
+.welcome-map dd { margin: var(--s-1) 0 0; font-size: 12px; line-height: 1.4; color: var(--ink-3); text-wrap: pretty; }
+
+.welcome-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin-top: var(--s-4); }
+
+@container feed (max-width: 640px) {
+  .welcome-map { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container feed (max-width: 520px) {
+  .welcome { padding: var(--s-4); }
+  .welcome-shortcuts { grid-template-columns: minmax(0, 1fr); row-gap: var(--s-3); }
+  .welcome-shortcuts li { grid-template-columns: minmax(0, 1fr); row-gap: var(--s-1); justify-items: start; }
+}
+
+/* Enter: the card rises 4px and its parts follow, 60ms apart. Exit: a softer, shorter fade.
+   Nothing moves with reduced motion; the card just appears and goes. */
+@media (prefers-reduced-motion: no-preference) {
+  .welcome { animation: welcome-in .32s cubic-bezier(.2, 0, 0, 1) both; }
+  .welcome > * { animation: welcome-in .32s cubic-bezier(.2, 0, 0, 1) both; }
+  .welcome > :nth-child(2) { animation-delay: 60ms; }
+  .welcome > :nth-child(3) { animation-delay: 120ms; }
+  .welcome > :nth-child(4) { animation-delay: 180ms; }
+  .welcome > :nth-child(n + 5) { animation-delay: 240ms; }
+  .welcome.leaving { animation: welcome-out .16s ease-in forwards; pointer-events: none; }
+}
+@keyframes welcome-in { from { opacity: 0; translate: 0 4px; } }
+@keyframes welcome-out { to { opacity: 0; translate: 0 -4px; } }

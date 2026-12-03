@@ -52,6 +52,7 @@ final class NotchWindowManager {
     private var isHoveringActivationArea = false
     private var lastTransitionTime: ContinuousClock.Instant = .now
     private var isHiddenForMissionControl = false
+    private var isSuppressed = false
     /// Nothing can be hovered while the displays sleep, so the poll slows
     /// down and skips its screen work, including through dark wakes.
     private var areScreensAsleep = false
@@ -82,6 +83,7 @@ final class NotchWindowManager {
     /// panelFrame without inflating twice.
     private var lastContentSize: CGSize?
     private var lastObservedRetractablePresentation: Bool?
+    private var suppressRedundantRetractedResizeOnce = false
 
     /// Footprint of the most recent session-driven open notch (never hover
     /// home) — the shape the dismiss poof dissolves.
@@ -91,6 +93,17 @@ final class NotchWindowManager {
     private var poofHideTask: Task<Void, Never>?
     /// Keyed by the pinned display ID; see `NotchScreenCache`.
     private let targetScreenCache: NotchScreenCache<Int?, TargetScreen>
+
+    nonisolated static func shouldHideOverlay(
+        notchHiddenSetting: Bool,
+        isOverlayReadyForPresentation: Bool
+    ) -> Bool {
+        notchHiddenSetting || !isOverlayReadyForPresentation
+    }
+
+    var isPanelVisibleForTesting: Bool {
+        panel?.isVisible ?? false
+    }
 
     init(coordinator: NotchCoordinator, appState: AppState) {
         self.coordinator = coordinator
@@ -117,25 +130,12 @@ final class NotchWindowManager {
         // Retract (hide) when idle on screens without a hardware notch, or
         // when the user has opted to hide the idle notch overlay.
         targetScreenHasNotch = target.snapshot.hasHardwareNotch
-        if (!targetScreenHasNotch || !appState.settingsManager.notchIdleVisible) && !usesDevelopmentScreenshotMode {
-            isRetracted = true
-            panel.setFrame(retractedFrame(screen: screen, size: coordinator.preferredSize(for: overlayMode)), display: true, animate: false)
-            panel.alphaValue = 0
-        }
-
-        if appState.settingsManager.notchHidden {
-            panel.orderOut(nil)
-        } else {
-            panel.orderFrontRegardless()
-        }
+        lastObservedRetractablePresentation = isRetractableCompactPresentation
+        syncNotchOverlayVisibility(force: true)
 
         observeCoordinator()
         observeDismissPoof()
-        if !appState.settingsManager.notchHidden {
-            startHoverPolling(panel: panel)
-            startFullscreenMonitoring()
-            scheduleRetractionRefresh()
-        }
+        observeOverlayReadiness()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screensChanged),
@@ -174,10 +174,153 @@ final class NotchWindowManager {
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(notchHiddenChanged),
+            selector: #selector(notchOverlayVisibilityChanged),
             name: .notchHiddenChanged,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(notchOverlayVisibilityChanged),
+            name: .dictationIndicatorStyleChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(notchOverlayVisibilityChanged),
+            name: .meetingIndicatorStyleChanged,
+            object: nil
+        )
+    }
+
+    /// Returns true when the top notch overlay is not needed: either the user
+    /// explicitly hid it, or dictation uses another indicator (Bottom Pill,
+    /// Glass Orb, Caret Dot, etc.) and nothing else currently needs the notch
+    /// (an active meeting using Top Notch, or Hot Mic).
+    nonisolated static func shouldSuppressNotchOverlay(
+        notchHidden: Bool,
+        dictationIndicatorStyle: DictationIndicatorStyle,
+        meetingIndicatorStyle: MeetingIndicatorStyle,
+        isMeetingRecording: Bool,
+        isHotMicActive: Bool,
+        isOverlayReadyForPresentation: Bool = true
+    ) -> Bool {
+        if shouldHideOverlay(
+            notchHiddenSetting: notchHidden,
+            isOverlayReadyForPresentation: isOverlayReadyForPresentation
+        ) {
+            return true
+        }
+        if dictationIndicatorStyle == .notch {
+            return false
+        }
+        if meetingIndicatorStyle == .notch && isMeetingRecording {
+            return false
+        }
+        if isHotMicActive {
+            return false
+        }
+        return true
+    }
+
+    private var isNotchOverlaySuppressed: Bool {
+        Self.shouldSuppressNotchOverlay(
+            notchHidden: appState.settingsManager.notchHidden,
+            dictationIndicatorStyle: appState.settingsManager.dictationIndicatorStyle,
+            meetingIndicatorStyle: appState.settingsManager.meetingIndicatorStyle,
+            isMeetingRecording: coordinator.isMeetingRecording,
+            isHotMicActive: coordinator.isHotMicActive,
+            isOverlayReadyForPresentation: appState.isOverlayReadyForPresentation
+        )
+    }
+
+    private func recordSessionFootprintIfOpen(size: CGSize) {
+        if coordinator.isOpen(for: appState.settingsManager.overlayMode),
+           !coordinator.showsHome,
+           !coordinator.expressionVisible,
+           !coordinator.showsLearningPromptInNotch {
+            lastSessionContentSize = size
+            // Mirrors NotchContentView.bottomCornerRadius(for:).
+            let isPanel = coordinator.presentationStyle(for: appState.settingsManager.overlayMode) == .panel
+            lastSessionBottomCornerRadius = isPanel ? NotchSizes.openBottomCornerRadius : 8
+        }
+    }
+
+    func syncNotchOverlayVisibility(force: Bool = false) {
+        guard let panel else { return }
+        let suppressed = isNotchOverlaySuppressed
+        guard force || suppressed != isSuppressed else { return }
+        isSuppressed = suppressed
+
+        if suppressed {
+            hoverTask?.cancel()
+            hoverTask = nil
+            hoverPollingTask?.cancel()
+            hoverPollingTask = nil
+            panelShrinkTask?.cancel()
+            panelShrinkTask = nil
+            fullscreenCheckTask?.cancel()
+            fullscreenCheckTask = nil
+            retractionRefreshTask?.cancel()
+            retractionRefreshTask = nil
+            poofHideTask?.cancel()
+            poofHideTask = nil
+            suppressRedundantRetractedResizeOnce = false
+            isHoveringActivationArea = false
+            if coordinator.homeVisible {
+                coordinator.homeVisible = false
+                coordinator.currentTab = .home
+            }
+            if coordinator.homeHovered {
+                coordinator.homeHovered = false
+            }
+            FloatingTooltipPresenter.shared.hideAll()
+            panel.orderOut(nil)
+        } else {
+            let overlayMode = appState.settingsManager.overlayMode
+            let size = coordinator.preferredSize(for: overlayMode)
+            let retractable = isRetractableCompactPresentation
+            lastContentSize = size
+            lastObservedRetractablePresentation = retractable
+            recordSessionFootprintIfOpen(size: size)
+            let target = currentTargetScreen()
+            let screen = target.screen
+            targetScreenHasNotch = target.snapshot.hasHardwareNotch
+            let shouldRetractWhenIdle = !usesDevelopmentScreenshotMode
+                && (!targetScreenHasNotch || !appState.settingsManager.notchIdleVisible)
+            isRetracted = shouldRetractWhenIdle
+
+            if shouldRetractWhenIdle && retractable {
+                suppressRedundantRetractedResizeOnce = false
+                panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
+                panel.alphaValue = 0
+                if !isHiddenForMissionControl {
+                    panel.orderFrontRegardless()
+                }
+            } else if shouldRetractWhenIdle {
+                suppressRedundantRetractedResizeOnce = true
+                panel.alphaValue = 1
+                panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
+                if !isHiddenForMissionControl {
+                    panel.orderFrontRegardless()
+                }
+                let normalFrame = panelFrame(screen: screen, size: size)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = NotchMotion.duration
+                    ctx.timingFunction = NotchMotion.timingFunction
+                    panel.animator().setFrame(normalFrame, display: true)
+                }
+            } else {
+                suppressRedundantRetractedResizeOnce = false
+                panel.alphaValue = 1
+                panel.setFrame(panelFrame(screen: screen, size: size), display: true, animate: false)
+                if !isHiddenForMissionControl {
+                    panel.orderFrontRegardless()
+                }
+            }
+            startHoverPolling(panel: panel)
+            startFullscreenMonitoring()
+            scheduleRetractionRefresh()
+        }
     }
 
     func teardown() {
@@ -197,8 +340,10 @@ final class NotchWindowManager {
         isFullscreenActive = false
         targetScreenHasNotch = false
         isHiddenForMissionControl = false
+        isSuppressed = false
         areScreensAsleep = false
         mouseLocationWhenScreensSlept = nil
+        suppressRedundantRetractedResizeOnce = false
         panel?.close()
         panel = nil
     }
@@ -228,7 +373,7 @@ final class NotchWindowManager {
     private func installContent(panel: NSPanel) {
         let content = NotchContentView(coordinator: coordinator)
             .environment(appState)
-        let host = NSHostingView(rootView: content)
+        let host = FirstMouseHostingView(rootView: content)
         host.sizingOptions = []
         host.frame = panel.contentView?.bounds ?? .zero
         host.autoresizingMask = [.width, .height]
@@ -267,6 +412,20 @@ final class NotchWindowManager {
         let screenFrame = screen.frame
         let x = round(screenFrame.midX - window.width / 2)
         return NSRect(origin: CGPoint(x: x, y: screenFrame.maxY), size: window)
+    }
+
+    /// The closed notch on its screen, so recovery hints drop out of it.
+    func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
+        let screen = targetScreen()
+        let size = closedNotchSize(on: screen)
+        let frame = screen.frame
+        let rect = CGRect(
+            x: frame.midX - size.width / 2,
+            y: frame.maxY - size.height,
+            width: size.width,
+            height: size.height
+        )
+        return (rect, .below)
     }
 
     private func targetScreen() -> NSScreen {
@@ -367,7 +526,7 @@ final class NotchWindowManager {
     }
 
     private func hoverActivationFrame(for panel: NSPanel, screen: NSScreen) -> NSRect {
-        if appState.settingsManager.notchHidden { return .zero }
+        if isNotchOverlaySuppressed { return .zero }
 
         // When retracted and idle, either provide edge-hover or disable entirely.
         if isRetracted && isRetractableCompactPresentation {
@@ -418,6 +577,12 @@ final class NotchWindowManager {
     }
 
     private func setHomeHoverState(_ isHovering: Bool) {
+        if isNotchOverlaySuppressed {
+            if coordinator.homeHovered {
+                coordinator.homeHovered = false
+            }
+            return
+        }
         if coordinator.homeHovered != isHovering {
             coordinator.homeHovered = isHovering
         }
@@ -440,6 +605,7 @@ final class NotchWindowManager {
                 try? await Task.sleep(for: dwell)
                 guard let self,
                       !Task.isCancelled,
+                      !self.isNotchOverlaySuppressed,
                       self.coordinator.homeVisible == false
                 else { return }
                 // Don't trigger home expansion when the notch is already open
@@ -494,7 +660,7 @@ final class NotchWindowManager {
         // synchronously inside AppKit's display cycle, and calling setFrame here
         // can trigger a re-entrant layout crash in NSHostingView (SIGABRT).
         DispatchQueue.main.async { [weak self] in
-            guard let self, let panel = self.panel else { return }
+            guard let self, let panel = self.panel, !self.isNotchOverlaySuppressed else { return }
             let screen = self.targetScreen()
             let size = self.lastContentSize ?? panel.frame.size
 
@@ -511,6 +677,7 @@ final class NotchWindowManager {
     }
 
     @objc private func activeSpaceChanged() {
+        guard !isNotchOverlaySuppressed else { return }
         scheduleRetractionRefresh()
     }
 
@@ -524,30 +691,34 @@ final class NotchWindowManager {
         areScreensAsleep = false
         // Restart rather than wait out the slow interval, so the first tick
         // after wake runs right away.
-        guard let panel, !appState.settingsManager.notchHidden else { return }
+        guard let panel, !isNotchOverlaySuppressed else { return }
         startHoverPolling(panel: panel)
     }
 
     @objc private func notchIdleVisibleChanged() {
+        guard !isNotchOverlaySuppressed else { return }
         // Force re-evaluation — clear cached retraction state so updateRetraction()
         // applies the new setting immediately.
         isRetracted = false
         scheduleRetractionRefresh()
     }
 
-    @objc private func notchHiddenChanged() {
-        guard let panel else { return }
-        if appState.settingsManager.notchHidden {
-            hoverPollingTask?.cancel()
-            fullscreenCheckTask?.cancel()
-            FloatingTooltipPresenter.shared.hideAll()
-            panel.orderOut(nil)
-        } else {
-            panel.orderFrontRegardless()
-            startHoverPolling(panel: panel)
-            startFullscreenMonitoring()
-            isRetracted = false
-            scheduleRetractionRefresh()
+    @objc private func notchOverlayVisibilityChanged() {
+        syncNotchOverlayVisibility()
+    }
+
+    private func observeOverlayReadiness() {
+        guard panel != nil, !appState.isOverlayReadyForPresentation else { return }
+        withObservationTracking {
+            _ = appState.isOverlayReadyForPresentation
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel != nil else { return }
+                self.syncNotchOverlayVisibility()
+                if !self.appState.isOverlayReadyForPresentation {
+                    self.observeOverlayReadiness()
+                }
+            }
         }
     }
 
@@ -559,7 +730,9 @@ final class NotchWindowManager {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let isDock = app.bundleIdentifier == "com.apple.dock"
         updateMissionControlVisibility(isDock: isDock)
-        scheduleRetractionRefresh()
+        if !isNotchOverlaySuppressed {
+            scheduleRetractionRefresh()
+        }
     }
 
     private func updateMissionControlVisibility(isDock: Bool) {
@@ -570,7 +743,7 @@ final class NotchWindowManager {
         if isDock {
             FloatingTooltipPresenter.shared.hideAll()
             panel.orderOut(nil)
-        } else {
+        } else if !isNotchOverlaySuppressed {
             panel.orderFrontRegardless()
         }
     }
@@ -580,7 +753,7 @@ final class NotchWindowManager {
     /// Polls retraction state (fullscreen detection on non-notch screens).
     private func startFullscreenMonitoring() {
         fullscreenCheckTask?.cancel()
-        guard shouldMonitorFullscreenState() else { return }
+        guard !isNotchOverlaySuppressed, shouldMonitorFullscreenState() else { return }
         fullscreenCheckTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshRetractionState()
@@ -595,13 +768,14 @@ final class NotchWindowManager {
 
     private func scheduleRetractionRefresh() {
         retractionRefreshTask?.cancel()
+        guard !isNotchOverlaySuppressed else { return }
         retractionRefreshTask = Task { [weak self] in
             await self?.refreshRetractionState()
         }
     }
 
     private func refreshRetractionState() async {
-        guard let panel else { return }
+        guard let panel, !isNotchOverlaySuppressed else { return }
         let target = currentTargetScreen()
         let screen = target.screen
         let screenSnapshot = target.snapshot
@@ -614,7 +788,7 @@ final class NotchWindowManager {
             }.value
         }
 
-        guard !Task.isCancelled, self.panel != nil else { return }
+        guard !Task.isCancelled, self.panel != nil, !self.isNotchOverlaySuppressed else { return }
 
         targetScreenHasNotch = screenSnapshot.hasHardwareNotch
         self.isFullscreenActive = isFullscreenActive
@@ -706,16 +880,9 @@ final class NotchWindowManager {
 
     func resize(to size: CGSize, animated: Bool = true) {
         guard let panel else { return }
-        if appState.settingsManager.notchHidden { return }
+        if isNotchOverlaySuppressed { return }
         lastContentSize = size
-        if coordinator.isOpen(for: appState.settingsManager.overlayMode),
-           !coordinator.showsHome,
-           !coordinator.expressionVisible {
-            lastSessionContentSize = size
-            // Mirrors NotchContentView.bottomCornerRadius(for:).
-            let isPanel = coordinator.presentationStyle(for: appState.settingsManager.overlayMode) == .panel
-            lastSessionBottomCornerRadius = isPanel ? NotchSizes.openBottomCornerRadius : 8
-        }
+        recordSessionFootprintIfOpen(size: size)
         panelShrinkTask?.cancel()
         panelShrinkTask = nil
 
@@ -799,21 +966,33 @@ final class NotchWindowManager {
     private func observeCoordinator() {
         withObservationTracking {
             _ = coordinator.preferredSize(for: appState.settingsManager.overlayMode)
+            _ = coordinator.isMeetingRecording
+            _ = coordinator.isHotMicActive
+            _ = coordinator.activeModelTransfer
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                // Audio levels rewrite coordinator state ~20×/s while recording.
-                // Only a real size change may restart the panel animation.
-                // A retracted panel also slides on presentation changes that
-                // keep the same size, so those always go through.
-                let size = self.coordinator.preferredSize(for: self.appState.settingsManager.overlayMode)
-                let retractable = self.isRetractableCompactPresentation
-                if self.isRetracted
-                    || size != self.lastContentSize
-                    || retractable != self.lastObservedRetractablePresentation {
-                    self.resize(to: size)
+                guard let self, self.panel != nil else { return }
+                let wasSuppressed = self.isSuppressed
+                self.syncNotchOverlayVisibility()
+                if !self.isSuppressed {
+                    // `preferredSize` tracks `structuralState` rather than `liveMeter`,
+                    // so 20 Hz audio ticks never re-fire this observer. Still guard against
+                    // structural updates that leave the target size unchanged.
+                    let size = self.coordinator.preferredSize(for: self.appState.settingsManager.overlayMode)
+                    let retractable = self.isRetractableCompactPresentation
+                    let suppressNoOpRetractedResize = self.suppressRedundantRetractedResizeOnce
+                        && size == self.lastContentSize
+                        && retractable == self.lastObservedRetractablePresentation
+                    self.suppressRedundantRetractedResizeOnce = false
+                    if !wasSuppressed && !suppressNoOpRetractedResize && (
+                        self.isRetracted
+                            || size != self.lastContentSize
+                            || retractable != self.lastObservedRetractablePresentation
+                    ) {
+                        self.resize(to: size)
+                    }
+                    self.lastObservedRetractablePresentation = retractable
                 }
-                self.lastObservedRetractablePresentation = retractable
                 self.observeCoordinator()
             }
         }
@@ -826,7 +1005,7 @@ final class NotchWindowManager {
             _ = coordinator.dismissPoofCount
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.panel != nil else { return }
                 self.playDismissPoof()
                 self.observeDismissPoof()
             }
@@ -836,7 +1015,7 @@ final class NotchWindowManager {
     /// The session notch that just ended poofs away instead of shrinking.
     private func playDismissPoof() {
         guard let panel,
-              !appState.settingsManager.notchHidden,
+              !isNotchOverlaySuppressed,
               !isHiddenForMissionControl,
               // A level-up expression or the meeting strip may have reopened
               // the notch in the same tick — nothing disappeared, so no poof.
@@ -877,7 +1056,7 @@ final class NotchWindowManager {
 
     /// Move the panel to the pinned display (or back to main if unpinned).
     func repositionToTargetScreen() {
-        guard let panel else { return }
+        guard let panel, !isNotchOverlaySuppressed else { return }
         let target = currentTargetScreen()
         let screen = target.screen
         let size = coordinator.preferredSize(for: appState.settingsManager.overlayMode)
@@ -895,7 +1074,7 @@ final class NotchWindowManager {
     }
 
     private func hoverPollingInterval() -> Duration {
-        if appState.settingsManager.notchHidden || isHiddenForMissionControl || areScreensAsleep {
+        if isNotchOverlaySuppressed || isHiddenForMissionControl || areScreensAsleep {
             return PollingInterval.hoverDisabled
         }
 

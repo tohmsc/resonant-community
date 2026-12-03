@@ -1,33 +1,117 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cloneElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Tabs } from "@base-ui/react/tabs";
-import { Tooltip } from "@base-ui/react/tooltip";
 import { Menu } from "@base-ui/react/menu";
 import { ImportDialog } from "./components/Import";
-import { isSettingsPage, SETTINGS_PAGES, SettingsScreen, type SettingsPage } from "./screens/Settings";
+import { COMMANDS_HIDDEN, isSettingsPage, SETTINGS_PAGES, SettingsScreen, sidebarPageFor, type SettingsPage } from "./screens/Settings";
+import { AIStatusPill } from "./components/AIStatusPill";
 import { VaultScreen } from "./screens/Vault";
-import { VocabularyScreen } from "./screens/Vocabulary";
+import { InsightsScreen } from "./screens/Insights";
 import { AIAppsScreen } from "./screens/AIApps";
+import { SpeechModelsScreen } from "./screens/SpeechModels";
+import { CommandsScreen } from "./screens/Commands";
 import { AIProcessingScreen } from "./screens/AIProcessing";
-import { call, onPush, type FeedItem, type FeedKind, type FolderSummary, type HomeSnapshot, type LegacyTab, type MCPStatus } from "./bridge";
+import { IndicatorsScreen } from "./screens/IndicatorMuseum";
+import { indicatorsRedirect } from "./indicatorMuseum";
+import {
+  call,
+  isNative,
+  onPush,
+  type AICommandFolderBinding,
+  type AppUpdateState,
+  type AudioSource,
+  type ClientLaunchResult,
+  type CommandTarget,
+  type CommandWebhookDTO,
+  type CompanySummary,
+  type EntityRuleUndo,
+  type FeedItem,
+  type FeedKind,
+  type FolderSummary,
+  type HideableSection,
+  type HomeSnapshot,
+  type MCPStatus,
+  type PersonSummary,
+  type ProjectTemplateSummary,
+  type SidebarOrder,
+  type SidebarSection,
+  type SidebarSortMode,
+  type TagSummary,
+  type WebNavigationRoute,
+} from "./bridge";
+import { applySidebarOrderUpdate, DEFAULT_SIDEBAR_ORDER, normalizeSidebarOrder, sortSidebarItems } from "./sidebarOrder";
 import { Icons } from "./components/Icons";
+import { Mark } from "./components/Mark";
 import { BrandMark } from "./components/AppLogo";
 import { MeetingController } from "./components/MeetingController";
 import { DictationStatus } from "./components/DictationStatus";
 import { TriggerKeyItem } from "./components/TriggerKeyItem";
-import { MeetingPanel } from "./components/MeetingPanel";
-import { useMeetings } from "./meetings";
+import { Keys } from "./components/Keys";
+import { BotLogo } from "./components/BrandLogos";
+import { commandBot, commandConnectionTooltip, commandSidebarTooltip, describeCommandConnection, folderDisplay } from "./commands";
+import { useHotkeyInfo } from "./hotkeys";
+import { liveElapsed, useMeetings } from "./meetings";
 import { CommandPalette, type Command } from "./components/CommandPalette";
-import { CompanyMark, DeleteFolderDialog, DeleteItemDialog, Faces, FolderNameDialog, ITEM_MIME, ItemMenu, SidebarLibrary, SuggestionChip, TagDialog, type AppSummary, type Scope } from "./components/Organize";
+import {
+  AppContextMenuHost,
+  type MenuEntry,
+  type MenuSpec,
+  type ResolveContextMenu,
+} from "./components/ContextMenu";
+import { FilingRulesDialog } from "./components/FilingRulesDialog";
+import {
+  AssignCompanyToProjectDialog,
+  buildItemMenuSpec,
+  buildProjectMenuSpec,
+  CompanyMark,
+  DeleteFolderDialog,
+  DeleteItemDialog,
+  DeleteTagDialog,
+  Faces,
+  FolderNameDialog,
+  ITEM_MIME,
+  ItemMenu,
+  MeetingOrganizePopover,
+  MergeCompanyDialog,
+  NewCompanyDialog,
+  sidebarHiddenMenuEntries,
+  SidebarLibrary,
+  sidebarSortMenuEntries,
+  TagDialog,
+  TagRenameDialog,
+  type AppSummary,
+  type Scope,
+} from "./components/Organize";
+import {
+  LARGE_IMPACT_THRESHOLD,
+  canonicalCompanyId,
+  computeCompanyProjectDropImpact,
+  currentTagMutationGen,
+  enqueueAutoTag,
+  findCompanyProjectRule,
+  getProjectMeetings,
+  groupCompaniesByProject,
+  meetingDestination,
+  meetingTagTip,
+  reconcileSnapshotTags,
+  type AutoTagFeedback,
+  type CompanyProjectDropImpact,
+} from "./organization";
 import { displayName } from "./brands";
 import { MeetingDetailScreen } from "./screens/MeetingDetail";
-import { emailDomain, PersonFace } from "./components/PersonFace";
+import { emailDomain } from "./components/PersonFace";
+import { CompanyScreen, isUnfiledRecentMeeting, PersonScreen, ProjectScreen, UnfiledScreen } from "./screens/Entity";
+import { HomeWelcome, SectionWelcome } from "./components/Welcome";
+import { isYoungVault } from "./welcome";
 import "./organize.css";
+import { WinCaption } from "./components/WinCaption";
+import { byPlatform, isWindowsPlatform, modShortcut, thisDevice } from "./platform";
 
+export type VisibleFeedKind = FeedKind;
 type Filter = "all" | FeedKind;
 // Vocabulary and AI apps (MCP) are Settings pages; see SETTINGS_PAGES.
-type View = "feed" | "vault" | "settings" | "meeting";
+type View = "feed" | "vault" | "insights" | "settings" | "meeting" | "project" | "company" | "person" | "unfiled";
 
-const KIND_LABEL: Record<FeedKind, string> = { dictation: "Dictation", meeting: "Meeting", memo: "Memo" };
+const KIND_LABEL: Record<FeedKind, string> = { dictation: "Dictation", command: "Command", meeting: "Meeting", memo: "Memo" };
 
 // ── formatting ────────────────────────────────────────────────────────────
 
@@ -61,31 +145,77 @@ function greeting(): string {
 
 function subtitle(it: FeedItem): string {
   const parts: string[] = [KIND_LABEL[it.kind]];
-  if (it.kind === "dictation" && it.wordCount) parts.push(it.wordCount === 1 ? "1 word" : `${it.wordCount} words`);
-  if (it.kind !== "dictation" && it.wordCount) parts.push(`${it.wordCount.toLocaleString()} words`);
+  if ((it.kind === "dictation" || it.kind === "command") && it.wordCount) parts.push(it.wordCount === 1 ? "1 word" : `${it.wordCount} words`);
+  if (it.kind !== "dictation" && it.kind !== "command" && it.wordCount) parts.push(`${it.wordCount.toLocaleString()} words`);
   return parts.join(" · ");
 }
 
 // ── pieces ────────────────────────────────────────────────────────────────
 
-function Row({ it, open, onToggle, folders, onNewFolder, onEditTags, onDelete, onAutoTagged, dismissed, onDismiss }: {
-  it: FeedItem; open: boolean; onToggle: () => void; folders: FolderSummary[];
-  onNewFolder: (it: FeedItem) => void; onEditTags: (it: FeedItem) => void;
-  onDelete: (it: FeedItem) => void; onAutoTagged: () => void;
-  dismissed: boolean; onDismiss: () => void;
+/** How long the tag button's tooltip says what a right-click auto-tag did. */
+const AUTO_TAG_FEEDBACK_MS = 2400;
+
+export function Row({
+  it,
+  open,
+  onToggle,
+  onOpenTranscript,
+  onAsk,
+  folders,
+  companies = [],
+  allTags = [],
+  selfEmails,
+  showCompanyLabels = false,
+  hideFolderId,
+  commandTargets,
+  commandsEnabled,
+  onOpenScope = () => undefined,
+  onNewFolder,
+  onEditTags,
+  onDelete,
+  onAutoTagged,
+}: {
+  it: FeedItem;
+  open: boolean;
+  onToggle: () => void;
+  onOpenTranscript?: () => void;
+  onAsk?: () => void;
+  folders: FolderSummary[];
+  companies?: CompanySummary[];
+  allTags?: TagSummary[];
+  selfEmails?: Set<string>;
+  showCompanyLabels?: boolean;
+  hideFolderId?: string;
+  commandTargets?: CommandTarget[];
+  commandsEnabled?: boolean;
+  onOpenScope?: (s: Scope) => void;
+  onNewFolder: (it: FeedItem) => void;
+  onEditTags: (it: FeedItem) => void;
+  onDelete: (it: FeedItem) => void;
+  onAutoTagged: () => void;
 }) {
   const isMeeting = it.kind === "meeting";
+  const isCommand = it.kind === "command";
   const Icon = Icons[it.kind];
-  const title = it.kind === "dictation" ? it.text : it.title || it.text;
+  const title = it.kind === "dictation" || isCommand ? it.text : it.title || it.text;
+  const bot = isCommand ? commandBot(it, commandTargets) : null;
+  const botTarget = bot ? commandTargets?.find((t) => t.id === bot.id) : undefined;
+  const canRunCommand = commandsEnabled ?? !COMMANDS_HIDDEN;
+  const folder = isCommand && it.folderPath ? folderDisplay(it.folderPath) : null;
   const source = { bundleId: it.bundleId, url: it.url, appName: it.appName };
   const where = displayName(source);
   const tags = it.tags ?? [];
-  const folderNames = (it.folderIds ?? []).map((id) => folders.find((f) => f.id === id)?.name).filter(Boolean) as string[];
-  const suggestion = !dismissed && !folderNames.length ? it.suggestions?.[0] : undefined;
+  const folderNames = (it.folderIds ?? [])
+    .filter((id) => id !== hideFolderId)
+    .map((id) => folders.find((f) => f.id === id)?.name)
+    .filter(Boolean) as string[];
 
   const [copied, setCopied] = useState(false);
-  const [autoTagged, setAutoTagged] = useState(false);
+  const [rerun, setRerun] = useState<{ state: "busy" | "ok" | "err"; text: string } | null>(null);
+  const [autoTagFeedback, setAutoTagFeedback] = useState<AutoTagFeedback | null>(null);
   const [autoTagging, setAutoTagging] = useState(false);
+  const feedbackSeq = useRef(0);
+  const dest = useMemo(() => (isMeeting ? meetingDestination(it, folders, companies) : null), [isMeeting, it, folders, companies]);
 
   useEffect(() => {
     if (!copied) return;
@@ -94,74 +224,134 @@ function Row({ it, open, onToggle, folders, onNewFolder, onEditTags, onDelete, o
   }, [copied]);
 
   useEffect(() => {
-    if (!autoTagged) return;
-    const id = setTimeout(() => setAutoTagged(false), 1400);
+    if (!rerun || rerun.state === "busy") return;
+    const id = setTimeout(() => setRerun(null), 2600);
     return () => clearTimeout(id);
-  }, [autoTagged]);
+  }, [rerun]);
 
-  // Meetings only: a dictation is already tied to the app it went to.
+  const runAgain = async () => {
+    if (!bot || rerun?.state === "busy") return;
+    setRerun({ state: "busy", text: `Sending to ${bot.name}…` });
+    try {
+      const res: ClientLaunchResult = await call("commands.run", { prompt: it.text, botId: bot.id, ...(it.folderPath ? { folderPath: it.folderPath } : {}) });
+      setRerun({ state: res.opened ? "ok" : "err", text: res.message || (res.opened ? `Sent to ${res.clientName}${res.copiedToClipboard ? " · prompt copied" : ""}` : `Couldn’t open ${res.clientName}`) });
+    } catch (e) {
+      setRerun({ state: "err", text: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  useEffect(() => {
+    if (!autoTagFeedback) return;
+    const id = setTimeout(() => setAutoTagFeedback(null), AUTO_TAG_FEEDBACK_MS);
+    return () => clearTimeout(id);
+  }, [autoTagFeedback]);
+
+  // Meetings only: a dictation is already tied to the app it went to. Swift reads
+  // the meeting's stored notes and returns all its tags; the tooltip says
+  // honestly what was added, if anything.
   const autoTag = async () => {
     if (!isMeeting || autoTagging) return;
     setAutoTagging(true);
     try {
-      const res = await call("org.autoTag", { itemId: it.id });
-      if (res?.ok) { setAutoTagged(true); onAutoTagged(); }
+      const res = await enqueueAutoTag(it.id, it.tags ?? [], () => call("org.autoTag", { itemId: it.id }));
+      const seq = ++feedbackSeq.current;
+      if (!res.ok) { setAutoTagFeedback({ kind: "error", seq }); return; }
+      setAutoTagFeedback(res.added.length ? { kind: "added", tags: res.added, seq } : { kind: "none", seq });
+      onAutoTagged();
     } finally {
       setAutoTagging(false);
     }
   };
+  const autoTagAdded = autoTagFeedback?.kind === "added" && autoTagFeedback.tags.length > 0;
 
   return (
-    <div className={"row" + (open ? " open" : "")} data-item-id={it.id} draggable={it.kind === "meeting"}
-      onDragStart={it.kind === "meeting" ? (e) => { e.dataTransfer.setData(ITEM_MIME, it.id); e.dataTransfer.setData("text/plain", title); e.dataTransfer.effectAllowed = "move"; } : undefined}>
+    <div
+      className={"row" + (open ? " open" : "")}
+      data-item-id={it.id}
+      data-ctx="item"
+      data-ctx-id={it.id}
+      data-row-open={open ? "1" : "0"}
+      draggable={it.kind === "meeting"}
+      onDragStart={it.kind === "meeting" ? (e) => { e.dataTransfer.setData(ITEM_MIME, it.id); e.dataTransfer.setData("text/plain", title); e.dataTransfer.effectAllowed = "move"; } : undefined}
+    >
       <button className="row-hit" onClick={onToggle} aria-expanded={it.kind === "meeting" ? undefined : open}>
         <span className="t">{time(it.date)}</span>
-        <span className="k">{where ? <BrandMark source={source} fallback={<Icon />} /> : <Icon />}</span>
+        <span className="k">{bot ? <BotLogo id={bot.id} name={bot.name} preset={botTarget?.preset} size={16} /> : where ? <BrandMark source={source} fallback={<Icon />} /> : <Icon />}</span>
         <span className="w">
           <span className="ttl">{title}</span>
-          {/* one meta line: kind · size · folders · tags */}
+          {/* one meta line: kind · size · projects · tags · passive suggestion hint */}
           <span className="sub" data-time={time(it.date)}>
+            {bot && <span className="sub-bot"><Icons.command />{bot.name}</span>}
+            {folder && <span className="sub-folder sub-path" title={it.folderPath ?? undefined}><Icons.folder />{folder.name}</span>}
             {subtitle(it)}
             {folderNames.map((n) => <span key={n} className="sub-folder"><Icons.folder />{n}</span>)}
             {tags.length > 0 && <span className="sub-tags">{tags.map((t) => `#${t}`).join(" ")}</span>}
           </span>
         </span>
         <span className="row-right">
-          {(it.people?.length ?? 0) > 0 && <Faces people={it.people!} />}
-          {it.kind !== "dictation" && <span className="n">{duration(it.durationSeconds)}</span>}
+          {showCompanyLabels && dest && dest.companies.length > 0 && (
+            <>
+              {dest.companies.slice(0, 2).map((co) => {
+                const cid = co.id || co.domain;
+                return (
+                  <span key={cid || co.name} className="co-chip" data-company-id={cid} title={co.name}>
+                    {co.domain ? (
+                      <CompanyMark domain={co.domain} name={co.name} size={13} className="co-chip-mark" />
+                    ) : (
+                      <span className="co-chip-mark letter" aria-hidden="true">
+                        {co.name.slice(0, 1).toUpperCase()}
+                      </span>
+                    )}
+                    <span>{co.name}</span>
+                  </span>
+                );
+              })}
+              {dest.companies.length > 2 && (
+                <span className="co-chip co-chip-more" title={dest.companies.map((c) => c.name).join(", ")}>
+                  +{dest.companies.length - 2}
+                </span>
+              )}
+            </>
+          )}
+          {(it.people?.length ?? 0) > 0 && <Faces people={it.people!} selfEmails={selfEmails} />}
+          {it.kind !== "dictation" && it.kind !== "command" && <span className="n">{duration(it.durationSeconds)}</span>}
         </span>
       </button>
-      {open && suggestion && (
-        <div className="row-meta">
-          <SuggestionChip item={it} onDismiss={onDismiss} />
-          <span className="why">{suggestion.reason}</span>
-        </div>
-      )}
       {/* Fixed rail: same buttons in the same places on every row. The meeting-only
           tag button sits first so copy, delete and ⋯ keep one x down the list.
-          Folder suggestions live in ⋯, not here, so the rail never changes width. */}
+          It opens the Organize popover (folders and tags), so the rail never changes width. */}
       <span className="row-acts">
-        {isMeeting && (
-          <Tooltip.Root>
-            <Tooltip.Trigger
-              render={
-                <button
-                  className="row-act"
-                  disabled={autoTagging}
-                  aria-label={autoTagged ? "Auto-tagged" : "Tags"}
-                  onClick={(e) => { e.stopPropagation(); onEditTags(it); }}
-                  onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); autoTag(); }}
-                >
-                  {autoTagged ? <Icons.check /> : <Icons.tag />}
-                </button>
-              }
-            />
-            <Tooltip.Portal>
-              <Tooltip.Positioner side="top" align="center" sideOffset={6}>
-                <Tooltip.Popup className="tip">{autoTagged ? "Auto-tagged" : "Tags · right-click to auto-tag"}</Tooltip.Popup>
-              </Tooltip.Positioner>
-            </Tooltip.Portal>
-          </Tooltip.Root>
+        {isCommand && canRunCommand && (
+          <IconTip label={rerun?.state === "busy" ? "Sending…" : `Run again in ${bot?.name ?? "your agent"}`}>
+            <button
+              className="row-act"
+              disabled={rerun?.state === "busy"}
+              aria-label={`Run again in ${bot?.name ?? "your agent"}`}
+              onClick={(e) => { e.stopPropagation(); void runAgain(); }}
+            >
+              {rerun?.state === "ok" ? <Icons.check /> : <Icons.repeat />}
+            </button>
+          </IconTip>
+        )}
+        {isMeeting && dest && (
+          <MeetingOrganizePopover
+            item={it}
+            folders={folders}
+            companies={companies}
+            allTags={allTags}
+            onOpenScope={onOpenScope}
+            onNewFolder={onNewFolder}
+            onChanged={onAutoTagged}
+            trigger={{
+              className: "row-act",
+              label: "Tags and folders",
+              tip: meetingTagTip(dest, autoTagFeedback),
+              tipSeq: autoTagFeedback?.seq,
+              busy: autoTagging,
+              onContextMenu: (e) => { e.preventDefault(); e.stopPropagation(); void autoTag(); },
+              children: autoTagAdded ? <Icons.check /> : <Icons.tag />,
+            }}
+          />
         )}
         <button
           className="row-act"
@@ -187,9 +377,65 @@ function Row({ it, open, onToggle, folders, onNewFolder, onEditTags, onDelete, o
         >
           <Icons.trash />
         </button>
-        <ItemMenu item={it} folders={folders} onNewFolder={() => onNewFolder(it)} onEditTags={() => onEditTags(it)} onAutoTag={isMeeting ? autoTag : undefined} />
+        <ItemMenu
+          item={it}
+          folders={folders}
+          onNewFolder={() => onNewFolder(it)}
+          onEditTags={() => onEditTags(it)}
+          onAutoTag={isMeeting ? autoTag : undefined}
+          onDelete={onDelete}
+          onOpenNotes={isMeeting ? onToggle : undefined}
+          onOpenTranscript={isMeeting ? onOpenTranscript : undefined}
+          onAsk={isMeeting && it.hasTranscript ? onAsk : undefined}
+          expanded={open}
+          onExpandToggle={!isMeeting ? () => onToggle() : undefined}
+          onRunCommand={isCommand && canRunCommand && bot ? () => { void runAgain(); } : undefined}
+          commandBotName={bot?.name}
+          onRevealCommandFolder={isCommand && it.folderPath ? (path) => { void call("vault.reveal", { path }); } : undefined}
+        />
       </span>
-      {open && it.text && it.kind !== "dictation" && <p className="row-body">{it.text}</p>}
+      {open && it.text && it.kind !== "dictation" && it.kind !== "command" && <p className="row-body">{it.text}</p>}
+      {isCommand && (open || rerun) && (
+        <div className="row-cmd">
+          {bot && <span className="cmd-pill"><BotLogo id={bot.id} name={bot.name} preset={botTarget?.preset} size={14} />{bot.name}</span>}
+          {folder && <span className="cmd-pill mono" title={it.folderPath ?? undefined}><Icons.folder />{folder.short}</span>}
+          {rerun && <span className={"cmd-note" + (rerun.state === "err" ? " err" : "")} role="status">{rerun.text}</span>}
+          {canRunCommand && open && !rerun && (
+            <button type="button" className="btn s sm" onClick={(e) => { e.stopPropagation(); void runAgain(); }}>
+              <Icons.repeat />Run again
+            </button>
+          )}
+        </div>
+      )}
+      {isCommand && open && (it.replyText || (it.commandSteps && it.commandSteps.length > 0)) && (
+        <div className="row-cmd-reply" onClick={(e) => e.stopPropagation()}>
+          {it.replyText && (
+            <div className="row-cmd-reply-card">
+              <div className="row-cmd-reply-head">
+                <span className="eyebrow">Reply</span>
+                <button
+                  type="button"
+                  className="btn g sm"
+                  onClick={() => { void call("clipboard.write", { text: it.replyText! }); }}
+                >
+                  <Icons.copy />Copy reply
+                </button>
+              </div>
+              <p className="row-cmd-reply-text">{it.replyText}</p>
+            </div>
+          )}
+          {it.commandSteps && it.commandSteps.length > 0 && (
+            <details className="row-cmd-steps">
+              <summary>{it.commandSteps.length} step{it.commandSteps.length === 1 ? "" : "s"}</summary>
+              <ul>
+                {it.commandSteps.map((st, idx) => (
+                  <li key={idx}>{st}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -201,7 +447,6 @@ const itemCount = (n: number) => `${n} ${pluralRules.select(n) === "one" ? "item
 
 /** Breakpoints, from content needs rather than devices:
  *  - sidebar inline from 900px (below that, content would drop under ~560px)
- *  - meeting panel inline from 1180px (224 sidebar + 560 content + 340 panel + gutters)
  *  Rows adapt to the list's own width with container queries (styles.css). */
 export const BP = { sidebar: 900, panel: 1180 };
 
@@ -218,17 +463,8 @@ function useMinWidth(px: number): boolean {
 }
 
 /** A button whose name shows as a tooltip (the button keeps it as its aria-label). */
-function IconTip({ label, side = "top", children }: { label: string; side?: "top" | "bottom"; children: React.ReactElement }) {
-  return (
-    <Tooltip.Root>
-      <Tooltip.Trigger render={children} />
-      <Tooltip.Portal>
-        <Tooltip.Positioner side={side} align="center" sideOffset={6}>
-          <Tooltip.Popup className="tip">{label}</Tooltip.Popup>
-        </Tooltip.Positioner>
-      </Tooltip.Portal>
-    </Tooltip.Root>
-  );
+function IconTip({ label, children }: { label: string; children: React.ReactElement<Record<string, unknown>> }) {
+  return cloneElement(children, { "data-tip": label });
 }
 
 /** One icon in the sidebar's bottom strip. */
@@ -242,9 +478,10 @@ function SideTool({ label, current, onClick, children }: { label: string; curren
   );
 }
 
-/** The Settings page behind the gear on each kind's tab. */
-const FILTER_SETTINGS: Record<FeedKind, { label: string; page: SettingsPage }> = {
+/** The Settings page behind the gear on each visible feed kind's tab. */
+export const FILTER_SETTINGS: Record<FeedKind, { label: string; page: SettingsPage }> = {
   dictation: { label: "Dictation settings", page: "dictation" },
+  command: { label: "Command settings", page: "commands" },
   meeting: { label: "Meeting settings", page: "meetings" },
   memo: { label: "Memo settings", page: "memos" },
 };
@@ -258,7 +495,12 @@ export function App() {
     const p = new URLSearchParams(location.search);
     if (p.has("settings") || p.has("vocabulary") || p.has("mcp")) return "settings";
     if (p.has("vault")) return "vault";
+    if (p.has("insights")) return "insights";
     if (p.get("meeting")) return "meeting";
+    if (p.get("folder")) return "project";
+    if (p.get("company")) return "company";
+    if (p.get("person")) return "person";
+    if (p.has("unfiled")) return "unfiled";
     return "feed";
   });
   // ?settings=dictation opens that page; ?vocabulary and ?mcp are Settings pages.
@@ -267,6 +509,7 @@ export function App() {
     if (p.has("vocabulary")) return "vocabulary";
     if (p.has("mcp")) return "mcp";
     const page = p.get("settings");
+    if (page === "dictionary") return "vocabulary";
     return isSettingsPage(page) ? page : "general";
   });
   const [scope, setScopeState] = useState<Scope>(() => {
@@ -276,6 +519,7 @@ export function App() {
     if (p.get("person")) return { type: "person", key: p.get("person")! };
     if (p.get("company")) return { type: "company", domain: p.get("company")!.toLowerCase() };
     if (p.get("tag")) return { type: "tag", name: p.get("tag")! };
+    if (p.has("unfiled")) return { type: "unfiled" };
     return { type: "all" };
   });
   // Sidebar: inline when the window is wide enough unless you hid it; below
@@ -296,12 +540,21 @@ export function App() {
     else if (wasDrawerOpen.current) showSidebarRef.current?.focus();
     wasDrawerOpen.current = drawerOpen;
   }, [drawerOpen]);
+  const onWindows = isWindowsPlatform();
+  const sidebarKey = modShortcut("\\");
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // ⌘\ and ⌃⌘S, the Mac's "Show/Hide Sidebar"
-      if (e.metaKey && (e.key === "\\" || (e.ctrlKey && e.key.toLowerCase() === "s"))) { e.preventDefault(); toggleSidebar(); }
-      // ⌘K: the command menu, from anywhere in the window (also closes it again).
-      if (e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); setCmdkOpen((o) => !o); }
+      // ⌘\ and ⌃⌘S, the Mac's "Show/Hide Sidebar"; Ctrl+\ and Ctrl+Shift+S on Windows.
+      const key = e.key.toLowerCase();
+      if (e.metaKey && (e.key === "\\" || (e.ctrlKey && key === "s"))) { e.preventDefault(); toggleSidebar(); }
+      else if (onWindows && e.ctrlKey && !e.metaKey && !e.altKey && ((e.key === "\\" && !e.shiftKey) || (e.shiftKey && key === "s"))) { e.preventDefault(); toggleSidebar(); }
+      // ⌘K (Ctrl+K on Windows): the command menu, from anywhere in the window (also closes it again).
+      const modOnly = e.metaKey ? !e.ctrlKey : onWindows && e.ctrlKey;
+      if (modOnly && !e.shiftKey && !e.altKey && key === "k") { e.preventDefault(); setCmdkOpen((o) => !o); }
+      // ⌘⇧N (Ctrl+Shift+N on Windows): new project dialog.
+      if (modOnly && e.shiftKey && !e.altKey && key === "n") { e.preventDefault(); setNewFolderFor("sidebar"); }
+      // ⌘, (Ctrl+, on Windows): open Settings.
+      if (modOnly && !e.shiftKey && !e.altKey && key === ",") { e.preventDefault(); openSettings("general"); }
       if (e.key === "Escape") {
         // Let open dialogs, menus, ⌘K, or components that handled Escape dismiss first.
         const overlay = document.querySelector("[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox']");
@@ -316,11 +569,27 @@ export function App() {
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
   });
-  const setScope = (s: Scope) => { setView("feed"); setScopeState(s); setOpenId(null); setDrawerOpen(false); };
+  const setScope = useCallback((s: Scope) => {
+    if (s.type === "folder") setView("project");
+    else if (s.type === "company") setView("company");
+    else if (s.type === "person") setView("person");
+    else if (s.type === "unfiled") setView("unfiled");
+    else setView("feed");
+    setScopeState(s);
+    setOpenId(null);
+    setDrawerOpen(false);
+  }, []);
   // Settings takes over the sidebar. From the sidebar itself the drawer stays
   // open, so you see it switch and can pick a page; from anywhere else it closes.
-  const openSettings = (page: SettingsPage = "general", { keepDrawer = false } = {}) => {
-    setSettingsPage(page); setView("settings");
+  const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
+  const openSettings = (page: SettingsPage = "general", { keepDrawer = false, anchor = null }: { keepDrawer?: boolean; anchor?: string | null } = {}) => {
+    // The indicator pickers moved out of Dictation and Meetings into Indicators;
+    // links to them (e.g. #microphone-indicator, #glassOrb) land there.
+    const moved = indicatorsRedirect(page, anchor);
+    setSettingsAnchor(moved ? moved.anchor : anchor);
+    setSettingsPage(moved ? moved.page : page);
+    setView("settings");
     if (!keepDrawer) setDrawerOpen(false);
     mainScroll.current?.scrollTo({ top: 0 });
   };
@@ -333,58 +602,323 @@ export function App() {
   if (prevSideMode !== sideMode) { setPrevSideMode(sideMode); setSideAnim(sideMode === "settings" ? "fwd" : "back"); }
   const [newFolderFor, setNewFolderFor] = useState<FeedItem | "sidebar" | null>(null);
   const [renaming, setRenaming] = useState<FolderSummary | null>(null);
+  const [rulesFolder, setRulesFolder] = useState<FolderSummary | null>(null);
+  const [renamingTag, setRenamingTag] = useState<TagSummary | null>(null);
+  const [deletingTag, setDeletingTag] = useState<TagSummary | null>(null);
+  const [mergingCompany, setMergingCompany] = useState<CompanySummary | null>(null);
+  const [creatingCompanyFor, setCreatingCompanyFor] = useState<PersonSummary | "sidebar" | null>(null);
+  const [pendingCompanyAction, setPendingCompanyAction] = useState<{ companyId: string; action: "link-person" | "add-domain" } | null>(null);
+  const [pendingCompanyAssign, setPendingCompanyAssign] = useState<{
+    company: CompanySummary;
+    targetFolder: FolderSummary;
+    previousFolder: FolderSummary | null;
+    impact: CompanyProjectDropImpact;
+  } | null>(null);
+  const [assignCompanyBusy, setAssignCompanyBusy] = useState(false);
+  const [sidebarRuleNotice, setSidebarRuleNotice] = useState<{
+    id: number;
+    message: string;
+    undo?: EntityRuleUndo | null;
+    undoBusy?: boolean;
+  } | null>(null);
+  const sidebarRuleTimerRef = useRef<number | null>(null);
+  const sidebarRuleNoticeIdRef = useRef(0);
+  const [skipSmallCompanyAssignConfirm, setSkipSmallCompanyAssignConfirm] = useState<boolean>(() => {
+    try { return localStorage.getItem("resonant.skipSmallCompanyAssignConfirm.v1") === "1"; } catch { return false; }
+  });
+  const [collapsedProjectFolders, setCollapsedProjectFolders] = useState<Set<string>>(() => {
+    try {
+      const saved = localStorage.getItem("resonant.collapsedProjectCompanies.v1");
+      return saved ? new Set(JSON.parse(saved) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
   const [tagging, setTagging] = useState<FeedItem | null>(null);
   const [deleting, setDeleting] = useState<FolderSummary | null>(null);
   const [deletingItem, setDeletingItem] = useState<FeedItem | null>(null);
-  const [dismissedSugg, setDismissedSugg] = useState<Set<string>>(new Set());
+  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
+    try {
+      const saved = localStorage.getItem("resonant.sidebar.collapsed");
+      return saved ? new Set(JSON.parse(saved) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+  const collapsedInitializedRef = useRef((() => {
+    try { return localStorage.getItem("resonant.sidebar.collapsed.set") === "1"; } catch { return false; }
+  })());
+  const [hiddenShortcuts, setHiddenShortcuts] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem("resonant.sidebar.hiddenShortcuts");
+      return saved ? (JSON.parse(saved) as string[]).filter((k) => k !== "home") : [];
+    } catch {
+      return [];
+    }
+  });
+  const [pinnedHiddenShortcut, setPinnedHiddenShortcut] = useState<FeedKind | null>(null);
   const [query, setQuery] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
-  // The meeting page: clicking a meeting anywhere (Home, a folder, a person) opens it.
+  // The meeting page: clicking a meeting anywhere opens it and remembers where to return.
   const [meetingId, setMeetingId] = useState<string | null>(() => new URLSearchParams(location.search).get("meeting"));
+  const [meetingOpenTab, setMeetingOpenTab] = useState<"notes" | "transcript">("notes");
+  const [meetingOpenQuery, setMeetingOpenQuery] = useState("");
+  const returnViewRef = useRef<"feed" | "project" | "company" | "person" | "unfiled">("feed");
   const mainScroll = useRef<HTMLDivElement>(null);
   const feedScroll = useRef(0);
-  const openMeeting = (id: string) => {
-    if (view === "feed") feedScroll.current = mainScroll.current?.scrollTop ?? 0;
-    setMeetingId(id); setView("meeting"); setDrawerOpen(false);
+  const openMeeting = (id: string, initialTab: "notes" | "transcript" = "notes", initialQuery = "") => {
+    if (view === "feed" || view === "project" || view === "company" || view === "person" || view === "unfiled") {
+      returnViewRef.current = view;
+      feedScroll.current = mainScroll.current?.scrollTop ?? 0;
+    }
+    setMeetingOpenTab(initialTab);
+    setMeetingOpenQuery(initialQuery);
+    setMeetingId(id);
+    setView("meeting");
+    setDrawerOpen(false);
     requestAnimationFrame(() => mainScroll.current?.scrollTo({ top: 0 }));
   };
   const closeMeeting = () => {
-    setView("feed");
-    // Back to where you were in the list.
+    setView(returnViewRef.current);
+    // Back to where you were in the list or entity timeline.
     requestAnimationFrame(() => mainScroll.current?.scrollTo({ top: feedScroll.current }));
   };
   const [importOpen, setImportOpen] = useState(() => new URLSearchParams(location.search).has("import"));
   const openAIApps = () => openSettings("mcp");
   const openVault = () => { setView("vault"); setDrawerOpen(false); };
-  const openInsights = () => { legacy("insights"); setDrawerOpen(false); };
+  const openInsights = () => { setView("insights"); setDrawerOpen(false); };
   const [mcpStatus, setMcpStatus] = useState<MCPStatus | null>(null);
   const [recording, setRecording] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [recordingSince, setRecordingSince] = useState<string | null>(null);
-  const [audioSource, setAudioSource] = useState<"dictation" | "memo" | "meeting" | null>(null);
+  const [audioSource, setAudioSource] = useState<AudioSource | null>(null);
+  const hotkey = useHotkeyInfo();
   const [activeMicName, setActiveMicName] = useState<string | null>(null);
+  const [commandSettings, setCommandSettings] = useState<{
+    enabled: boolean;
+    defaultBotId: string;
+    defaultFolder: string;
+    folderBindings: AICommandFolderBinding[];
+  } | null>(null);
+  const [commandTargets, setCommandTargets] = useState<CommandTarget[] | null>(null);
+  const [commandWebhooks, setCommandWebhooks] = useState<CommandWebhookDTO[] | null>(null);
+  const commandLoadSeq = useRef(0);
+  const showCommands = !COMMANDS_HIDDEN && commandSettings?.enabled === true;
+  const showCommandsRef = useRef(showCommands);
+  showCommandsRef.current = showCommands;
+  const commandConnection = useMemo(
+    () =>
+      showCommands && commandSettings
+        ? describeCommandConnection({
+            defaultBotId: commandSettings.defaultBotId,
+            defaultFolder: commandSettings.defaultFolder,
+            bindings: commandSettings.folderBindings,
+            targets: commandTargets,
+            webhooks: commandWebhooks,
+          })
+        : null,
+    [showCommands, commandSettings, commandTargets, commandWebhooks],
+  );
+  const loadCommandState = useCallback(() => {
+    if (COMMANDS_HIDDEN) return;
+    const seq = ++commandLoadSeq.current;
+    void Promise.all([
+      call("settings.full").catch(() => null),
+      call("commands.targets").catch(() => null),
+      call("commands.webhooks.list").catch(() => null),
+    ]).then(([settingsRes, targetsRes, webhooksRes]) => {
+      if (seq !== commandLoadSeq.current) return;
+      if (settingsRes) {
+        setCommandSettings({
+          enabled: settingsRes.aiCommandsEnabled !== false,
+          defaultBotId: settingsRes.aiCommandDefaultBotId ?? "",
+          defaultFolder: settingsRes.aiCommandDefaultFolder ?? "",
+          folderBindings: settingsRes.aiCommandFolderBindings ?? [],
+        });
+      }
+      if (Array.isArray(targetsRes)) setCommandTargets(targetsRes);
+      if (Array.isArray(webhooksRes)) setCommandWebhooks(webhooksRes);
+    });
+  }, []);
 
   // Only the newest snapshot request may land: an older one finishing late
   // (a poll or push that started before a change) must not restore stale state.
   const loadSeq = useRef(0);
-  const load = useCallback(() => {
+  const latestLoadRef = useRef<Promise<HomeSnapshot | null> | null>(null);
+  const pendingCompanyScopeRef = useRef<string | null>(null);
+  const inFlightOrderMutations = useRef<Map<SidebarSection, number>>(new Map());
+  const sectionMutationSeq = useRef<Map<SidebarSection, number>>(new Map());
+  const pendingSectionSeq = useRef<Map<SidebarSection, number>>(new Map());
+  const confirmedSidebarOrderRef = useRef<SidebarOrder>(normalizeSidebarOrder(DEFAULT_SIDEBAR_ORDER));
+  const [pendingSortSections, setPendingSortSections] = useState<Set<SidebarSection>>(() => new Set());
+  const [sidebarOrderError, setSidebarOrderError] = useState<{ message: string; retryable?: boolean } | null>(null);
+  useEffect(() => {
+    if (!sidebarOrderError || sidebarOrderError.retryable) return;
+    const id = setTimeout(() => setSidebarOrderError(null), 5000);
+    return () => clearTimeout(id);
+  }, [sidebarOrderError]);
+  const load = useCallback((): Promise<HomeSnapshot | null> => {
     const seq = ++loadSeq.current;
-    return call("home.snapshot").then((s) => {
-      if (seq !== loadSeq.current) return;
-      setSnap(s);
-      setRecording(s.isRecording);
-      setRecordingSince(s.recordingStartedAt);
-      setAudioSource(s.activeAudioSource ?? null);
-      setActiveMicName(s.activeMicName ?? null);
-    });
+    const tagGen = currentTagMutationGen();
+    const request = call("home.snapshot").then(
+      (s): HomeSnapshot | null => {
+        if (seq !== loadSeq.current) return null;
+        reconcileSnapshotTags(s.items, tagGen);
+        confirmedSidebarOrderRef.current = normalizeSidebarOrder(s.sidebarOrder);
+        setSnap(s);
+        setRecording(s.isRecording);
+        setRecordingSince(s.recordingStartedAt);
+        setAudioSource(s.activeAudioSource ?? null);
+        setActiveMicName(s.activeMicName ?? null);
+        if (Array.isArray(s.sidebarHiddenShortcuts)) {
+          const nextHidden = s.sidebarHiddenShortcuts.filter((k) => k !== "home");
+          if (isNative || nextHidden.length > 0) {
+            setHiddenShortcuts(nextHidden);
+            try { localStorage.setItem("resonant.sidebar.hiddenShortcuts", JSON.stringify(nextHidden)); } catch {}
+          }
+        }
+        if (Array.isArray(s.sidebarCollapsedSections) && s.sidebarCollapsedSections.length > 0) {
+          setCollapsedSections(new Set(s.sidebarCollapsedSections));
+          collapsedInitializedRef.current = true;
+        } else if (!collapsedInitializedRef.current && (s.tags?.length ?? 0) > 8) {
+          setCollapsedSections(new Set(["tags"]));
+        }
+        let changed = false;
+        for (const [section, reqSeq] of pendingSectionSeq.current) {
+          if (reqSeq < seq) {
+            pendingSectionSeq.current.delete(section);
+            changed = true;
+          }
+        }
+        if (changed) {
+          setPendingSortSections(new Set(pendingSectionSeq.current.keys()));
+          if (pendingSectionSeq.current.size === 0) {
+            setSidebarOrderError((prev) => (prev?.retryable ? null : prev));
+          }
+        }
+        return s;
+      },
+      (err) => {
+        if (seq === loadSeq.current && pendingSectionSeq.current.size > 0) {
+          setSidebarOrderError((prev) => ({
+            message: prev?.message || "Couldn’t refresh sidebar order.",
+            retryable: true,
+          }));
+        }
+        throw err;
+      },
+    );
+    latestLoadRef.current = request;
+    return request;
+  }, []);
+  const loadLatest = useCallback(async (): Promise<HomeSnapshot | null> => {
+    let result = await load();
+    while (result === null && latestLoadRef.current) {
+      const current = latestLoadRef.current;
+      result = await current;
+      if (latestLoadRef.current === current) break;
+    }
+    return result;
+  }, [load]);
+  const openCompanyAfterRefresh = useCallback(async (companyId: string) => {
+    const target = companyId.trim();
+    if (!target) return;
+    pendingCompanyScopeRef.current = target.toLowerCase();
+    try {
+      await loadLatest();
+      setScope({ type: "company", domain: target });
+    } finally {
+      pendingCompanyScopeRef.current = null;
+    }
+  }, [loadLatest, setScope]);
+  const handleRemoveCompanyDomain = useCallback(async (companyId: string, domain: string) => {
+    pendingCompanyScopeRef.current = companyId.toLowerCase();
+    try {
+      const res = await call("org.removeCompanyDomain", { companyId, domain });
+      const nextId = res?.companyId?.trim();
+      if (nextId && nextId.toLowerCase() !== companyId.toLowerCase()) {
+        pendingCompanyScopeRef.current = nextId.toLowerCase();
+        await loadLatest();
+        setScope({ type: "company", domain: nextId });
+      } else {
+        await loadLatest();
+      }
+    } finally {
+      pendingCompanyScopeRef.current = null;
+    }
+  }, [loadLatest, setScope]);
+  const applyRoute = useCallback((route: WebNavigationRoute) => {
+    setDrawerOpen(false);
+    if (route.screen === "home") {
+      setScopeState({ type: "all" });
+      setFilter("all");
+      setView("feed");
+      return;
+    }
+    if (route.screen === "commands") {
+      setScopeState({ type: "all" });
+      setFilter(showCommandsRef.current ? "command" : "all");
+      setView("feed");
+      if (route.itemId) setOpenId(route.itemId);
+      return;
+    }
+    if (route.screen === "meetings") {
+      if (route.itemId) {
+        setMeetingId(route.itemId);
+        setView("meeting");
+      } else {
+        setScopeState({ type: "all" });
+        setFilter("meeting");
+        setView("feed");
+      }
+      return;
+    }
+    if (route.screen === "people") {
+      if (route.itemId) {
+        setScopeState({ type: "person", key: route.itemId });
+        setView("person");
+      } else {
+        setScopeState({ type: "all" });
+        setView("feed");
+      }
+      setFilter("all");
+      return;
+    }
+    if (route.screen === "vault") {
+      setView("vault");
+      return;
+    }
+    if (route.screen === "insights") {
+      setView("insights");
+      return;
+    }
+    if (route.screen === "vocabulary") {
+      openSettings("vocabulary", { anchor: route.anchor ?? null });
+      return;
+    }
+    if (route.screen === "ai-apps") {
+      openSettings("mcp", { anchor: route.anchor ?? null });
+      return;
+    }
+    if (route.screen === "settings") {
+      const sec = route.section ?? "general";
+      const mapped = sec === "backup" || sec === "support" ? "account"
+        : sec === "models" || sec === "speech" ? "speech-models"
+        : sec === "dictionary" ? "vocabulary"
+        : sec === "indicator" || sec === "dictation-indicator" || sec === "meeting-indicator" ? "indicators"
+        : sec;
+      const targetPage: SettingsPage = isSettingsPage(mapped) ? mapped : "general";
+      openSettings(targetPage, { anchor: route.anchor ?? null });
+    }
   }, []);
   useEffect(() => {
     load().then(() => call("app.ready"));
     call("mcp.status")
       .then((s) => { if (s && typeof s.enabled === "boolean") setMcpStatus(s); })
       .catch(() => undefined);
+    call("app.updateState").then(setAppUpdate).catch(() => undefined);
     return onPush((e) => {
-      if (e.name === "feed.changed") load();
+      if (e.name === "feed.changed") void load().catch(() => undefined);
       if (e.name === "recording.changed") {
         setRecording(e.payload.isRecording);
         setRecordingSince(e.payload.startedAt);
@@ -392,28 +926,186 @@ export function App() {
         if (e.payload.micName !== undefined) setActiveMicName(e.payload.micName);
       }
       if (e.name === "mcp.changed") setMcpStatus(e.payload);
+      if (e.name === "update.changed") setAppUpdate(e.payload);
+      if (e.name === "nav.open") applyRoute(e.payload);
     });
-  }, [load]);
+  }, [load, applyRoute]);
 
-  const legacy = (tab: LegacyTab) => call("app.openLegacy", { tab });
+  useEffect(() => {
+    loadCommandState();
+    const off = onPush((e) => {
+      if (e.name === "nav.open" || e.name === "onboarding.changed" || e.name === "feed.changed") {
+        loadCommandState();
+      }
+    });
+    const onFocus = () => loadCommandState();
+    addEventListener("focus", onFocus);
+    addEventListener("resonant:settings-changed", onFocus);
+    return () => {
+      commandLoadSeq.current += 1;
+      off();
+      removeEventListener("focus", onFocus);
+      removeEventListener("resonant:settings-changed", onFocus);
+    };
+  }, [loadCommandState]);
+
+  useEffect(() => {
+    if (!showCommands && filter === "command") setFilter("all");
+    if (!showCommands && pinnedHiddenShortcut === "command") setPinnedHiddenShortcut(null);
+  }, [showCommands, filter, pinnedHiddenShortcut]);
+
+  useEffect(() => () => {
+    if (sidebarRuleTimerRef.current !== null) {
+      window.clearTimeout(sidebarRuleTimerRef.current);
+      sidebarRuleTimerRef.current = null;
+    }
+  }, []);
 
   // Every delete is permanent, so dictations and memos confirm like meetings do.
   const handleDeleteItem = useCallback((it: FeedItem) => { setDeletingItem(it); }, []);
+  const applySidebarOrderToSnap = useCallback((
+    prev: HomeSnapshot,
+    section: SidebarSection,
+    order: SidebarOrder,
+    resortSection: boolean,
+  ): HomeSnapshot => {
+    const companyCustomOrder = order.customOrder.companies.map((raw) => {
+      const bare = raw.startsWith("co_dom_") ? raw.slice(7).toLowerCase() : raw.toLowerCase();
+      const hit = (prev.companies ?? []).find((c) => c.id === raw || c.domain.toLowerCase() === bare || (c.domains ?? []).some((d) => d.toLowerCase() === bare));
+      return hit ? (hit.id || hit.domain) : raw;
+    });
+    return {
+      ...prev,
+      sidebarOrder: order,
+      folders: section === "folders" && resortSection
+        ? sortSidebarItems(prev.folders ?? [], { mode: order.sort.folders, customOrder: order.customOrder.folders, key: (f) => f.id, name: (f) => f.name, count: (f) => f.count, lastAt: (f) => f.lastAt })
+        : prev.folders,
+      companies: section === "companies" && resortSection
+        ? sortSidebarItems(prev.companies ?? [], { mode: order.sort.companies, customOrder: companyCustomOrder, key: (c) => c.id || c.domain, name: (c) => c.name, count: (c) => c.count, lastAt: (c) => c.lastAt })
+        : prev.companies,
+      people: section === "people" && resortSection
+        ? sortSidebarItems(prev.people ?? [], { mode: order.sort.people, customOrder: order.customOrder.people, key: (p) => p.key, name: (p) => p.name, count: (p) => p.count, lastAt: (p) => p.lastAt })
+        : prev.people,
+      tags: section === "tags" && resortSection
+        ? sortSidebarItems(prev.tags ?? [], { mode: order.sort.tags, customOrder: order.customOrder.tags, key: (t) => t.name, name: (t) => t.name, count: (t) => t.count, lastAt: (t) => t.lastAt })
+        : prev.tags,
+    };
+  }, []);
 
-  // The meeting side panel opens on its own when a meeting is live or has
-  // started, and stays closed for that meeting once you close it.
+  const refreshSidebarOrder = useCallback((fallbackMessage?: string) => {
+    void load().catch(() => {
+      if (pendingSectionSeq.current.size > 0) {
+        setSidebarOrderError({
+          message: fallbackMessage || "Couldn’t refresh sidebar order.",
+          retryable: true,
+        });
+      }
+    });
+  }, [load]);
+
+  /** Hide or show companies/people in the sidebar, then reload so Swift's
+   *  capped lists fill the gap (or take the shown item back). */
+  const handleSetHidden = useCallback((section: HideableSection, keys: string[], hidden: boolean) => {
+    setSidebarOrderError(null);
+    void call("org.setHidden", { section, keys, hidden }).then(
+      () => load().catch(() => {}),
+      (e: unknown) => setSidebarOrderError({ message: e instanceof Error ? e.message : "Couldn’t update the sidebar." }),
+    );
+  }, [load]);
+
+  const allCompaniesRef = useRef<CompanySummary[]>([]);
+  const canonicalCompanyKeyFor = useCallback((list: readonly CompanySummary[]) => {
+    return (raw: string): string => {
+      const trimmed = raw.trim().toLowerCase();
+      if (!trimmed) return "";
+      const bare = trimmed.startsWith("co_dom_") ? trimmed.slice(7) : trimmed;
+      const hit = list.find(
+        (c) =>
+          (c.id ?? "").toLowerCase() === trimmed ||
+          c.domain.toLowerCase() === trimmed ||
+          c.domain.toLowerCase() === bare ||
+          `co_dom_${c.domain.toLowerCase()}` === trimmed ||
+          Boolean(c.domains?.some((d) => {
+            const dl = d.toLowerCase();
+            return dl === trimmed || dl === bare || `co_dom_${dl}` === trimmed;
+          })),
+      );
+      return hit ? (hit.id || hit.domain).toLowerCase() : bare;
+    };
+  }, []);
+
+  const handleSidebarOrderChange = useCallback((update: { section: SidebarSection; sort?: SidebarSortMode; order?: string[] }) => {
+    // Invalidate any in-flight snapshot started before this mutation so it
+    // cannot overwrite the new sort/order when it lands.
+    const mutationSeq = ++loadSeq.current;
+    sectionMutationSeq.current.set(update.section, mutationSeq);
+    setSidebarOrderError(null);
+    const isCappedSortSwitch = (update.section === "companies" || update.section === "people") && !update.order;
+    if (isCappedSortSwitch) {
+      inFlightOrderMutations.current.set(update.section, (inFlightOrderMutations.current.get(update.section) ?? 0) + 1);
+      pendingSectionSeq.current.set(update.section, Number.POSITIVE_INFINITY);
+      setPendingSortSections(new Set(pendingSectionSeq.current.keys()));
+    }
+    setSnap((prev) => {
+      if (!prev) return prev;
+      const canonical = canonicalCompanyKeyFor([...(prev.companies ?? []), ...(prev.hiddenCompanies ?? [])]);
+      const nextOrder = applySidebarOrderUpdate(normalizeSidebarOrder(prev.sidebarOrder), update, { canonicalCompanyKey: canonical });
+      // Capped sections (companies, people) wait for Swift's authoritative
+      // top-N selection when switching sort mode, while explicit drags reorder immediately.
+      return applySidebarOrderToSnap(prev, update.section, nextOrder, !isCappedSortSwitch);
+    });
+    const finishCapped = (errorMessage?: string) => {
+      if (!isCappedSortSwitch) return;
+      const remaining = (inFlightOrderMutations.current.get(update.section) ?? 1) - 1;
+      if (remaining > 0) {
+        inFlightOrderMutations.current.set(update.section, remaining);
+      } else {
+        inFlightOrderMutations.current.delete(update.section);
+        pendingSectionSeq.current.set(update.section, loadSeq.current);
+      }
+      refreshSidebarOrder(errorMessage);
+    };
+    void call("org.setSidebarOrder", update).then(
+      (res) => {
+        if (res?.sidebarOrder) {
+          confirmedSidebarOrderRef.current.sort[update.section] = res.sidebarOrder.sort[update.section];
+          confirmedSidebarOrderRef.current.customOrder[update.section] = [...res.sidebarOrder.customOrder[update.section]];
+          if (res.sidebarOrder.hidden) {
+            confirmedSidebarOrderRef.current.hidden = normalizeSidebarOrder(res.sidebarOrder).hidden;
+          }
+        } else {
+          confirmedSidebarOrderRef.current = applySidebarOrderUpdate(
+            confirmedSidebarOrderRef.current,
+            update,
+            { canonicalCompanyKey: canonicalCompanyKeyFor(allCompaniesRef.current) },
+          );
+        }
+        if (isCappedSortSwitch) finishCapped();
+      },
+      (err) => {
+        const message = err instanceof Error && err.message ? err.message : "Couldn’t save sidebar order. Try again.";
+        setSidebarOrderError({ message, retryable: false });
+        // Restore only the failed section from confirmed state so an
+        // in-flight mutation on another section keeps its optimistic preference.
+        if (sectionMutationSeq.current.get(update.section) === mutationSeq) {
+          const confirmed = normalizeSidebarOrder(confirmedSidebarOrderRef.current);
+          setSnap((prev) => {
+            if (!prev) return prev;
+            const restored = normalizeSidebarOrder(prev.sidebarOrder);
+            restored.sort[update.section] = confirmed.sort[update.section];
+            restored.customOrder[update.section] = [...confirmed.customOrder[update.section]];
+            return applySidebarOrderToSnap(prev, update.section, restored, !isCappedSortSwitch);
+          });
+        }
+        if (isCappedSortSwitch) finishCapped(message);
+        else void load().catch(() => undefined);
+      },
+    );
+  }, [applySidebarOrderToSnap, canonicalCompanyKeyFor, load, refreshSidebarOrder]);
+
   const meetings = useMeetings();
   const live = meetings.data?.live;
   const liveOn = !!live && live.phase !== "saved" && live.phase !== "error";
-  // One key per recording (its start, else its calendar occurrence, else the phase), never the title.
-  const panelKey = liveOn ? `live:${live?.startedAt ?? live?.eventId ?? live?.phase}` : meetings.focusStatus === "now" && meetings.focus ? `ev:${meetings.focus.id}` : "";
-  const [dismissedPanel, setDismissedPanel] = useState<string | null>(null);
-  const [forcedPanel, setForcedPanel] = useState(() => new URLSearchParams(location.search).has("panel"));
-  const panelOpen = forcedPanel || (!!panelKey && dismissedPanel !== panelKey);
-  const togglePanel = () => {
-    if (panelOpen) { setForcedPanel(false); setDismissedPanel(panelKey || "manual"); }
-    else { setForcedPanel(true); setDismissedPanel(null); }
-  };
 
   const apps = useMemo<AppSummary[]>(() => {
     const map = new Map<string, AppSummary>();
@@ -429,23 +1121,111 @@ export function App() {
     return [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   }, [snap]);
 
+  // Hiding only tidies the sidebar: meeting chips, search and open views still
+  // know hidden companies and people.
+  const allCompanies = useMemo(
+    () => [...(snap?.companies ?? []), ...(snap?.hiddenCompanies ?? [])],
+    [snap?.companies, snap?.hiddenCompanies],
+  );
+  allCompaniesRef.current = allCompanies;
+  const allPeople = useMemo(
+    () => [...(snap?.people ?? []), ...(snap?.hiddenPeople ?? [])],
+    [snap?.people, snap?.hiddenPeople],
+  );
+
+  const scopeCompany = useMemo<CompanySummary | undefined>(() => {
+    if (scope.type !== "company") return undefined;
+    const target = scope.domain.toLowerCase();
+    return allCompanies.find(
+      (c) =>
+        (c.id ?? "").toLowerCase() === target ||
+        c.domain.toLowerCase() === target ||
+        Boolean(c.domains?.some((d) => d.toLowerCase() === target))
+    );
+  }, [allCompanies, scope]);
+
+  const folders = useMemo(() => snap?.folders ?? [], [snap?.folders]);
+  const templates = snap?.templates ?? [];
+  const rules = useMemo(() => snap?.rules ?? [], [snap?.rules]);
+  const liveFolderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
+  const groupedCompanies = useMemo(
+    () => groupCompaniesByProject(snap?.companies ?? [], rules, folders),
+    [snap?.companies, rules, folders],
+  );
+  const selfEmailSet = useMemo(() => new Set((snap?.selfEmails ?? []).map((e) => e.toLowerCase())), [snap?.selfEmails]);
+  const { sidebarFolders, projectMeetingsTotal } = useMemo(() => {
+    const items = snap?.items ?? [];
+    const uniqueIds = new Set<string>();
+    let extraFromBackend = 0;
+    const nextFolders = folders.map((f) => {
+      const matched = getProjectMeetings({
+        folderId: f.id,
+        items,
+        rules,
+        companies: allCompanies,
+        selfEmails: selfEmailSet,
+      });
+      for (const it of matched) uniqueIds.add(it.id);
+      const count = Math.max(f.count, matched.length);
+      if (f.count > matched.length) extraFromBackend += f.count - matched.length;
+      return { ...f, count };
+    });
+    return {
+      sidebarFolders: nextFolders,
+      projectMeetingsTotal: uniqueIds.size + extraFromBackend,
+    };
+  }, [folders, snap?.items, rules, allCompanies, selfEmailSet]);
+  const projectMeetingIds = useMemo(() => {
+    if (scope.type !== "folder") return null;
+    return new Set(
+      getProjectMeetings({
+        folderId: scope.id,
+        items: snap?.items ?? [],
+        rules,
+        companies: allCompanies,
+        selfEmails: selfEmailSet,
+      }).map((it) => it.id),
+    );
+  }, [scope, snap?.items, rules, allCompanies, selfEmailSet]);
+
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const companyTarget = scope.type === "company" ? scope.domain.toLowerCase() : "";
     const inScope = (i: FeedItem) =>
       scope.type === "all" ||
-      (scope.type === "folder" && (i.folderIds ?? []).includes(scope.id)) ||
+      (scope.type === "folder" && i.kind === "meeting" && (projectMeetingIds?.has(i.id) ?? false)) ||
       (scope.type === "app" && (displayName({ bundleId: i.bundleId, url: i.url, appName: i.appName })?.toLowerCase() === scope.key)) ||
       (scope.type === "tag" && (i.tags ?? []).includes(scope.name)) ||
       (scope.type === "person" && (i.people ?? []).some((p) => (p.email?.toLowerCase() ?? p.name?.toLowerCase()) === scope.key)) ||
-      (scope.type === "company" && i.kind === "meeting" && (i.people ?? []).some((p) => emailDomain(p.email) === scope.domain));
+      (scope.type === "company" && i.kind === "meeting" && (
+        i.companyIds !== undefined
+          ? i.companyIds.some(
+              (cid) =>
+                cid.toLowerCase() === companyTarget ||
+                Boolean(scopeCompany?.id && cid.toLowerCase() === scopeCompany.id.toLowerCase()),
+            )
+          : (i.people ?? []).some((p) => {
+              const d = emailDomain(p.email);
+              return Boolean(
+                d && (
+                  d === companyTarget ||
+                  d === scopeCompany?.domain.toLowerCase() ||
+                  scopeCompany?.domains?.some((x) => x.toLowerCase() === d)
+                )
+              );
+            })
+      ));
     // "#hiring" searches tags only (prefix match); anything else searches everything, tags included.
     const tq = tagQuery(q);
     const items = (snap?.items ?? []).filter((i) =>
-      inScope(i) && (filter === "all" || i.kind === filter) &&
+      inScope(i) && (scope.type === "folder" || filter === "all" || i.kind === filter) &&
       (!q || (tq !== null ? !tq || (i.tags ?? []).some((t) => t.toLowerCase().startsWith(tq)) : i.text.toLowerCase().includes(q) || i.title.toLowerCase().includes(q) || (i.appName ?? "").toLowerCase().includes(q)
         || (displayName({ bundleId: i.bundleId, url: i.url, appName: i.appName }) ?? "").toLowerCase().includes(q)
         || (i.tags ?? []).some((t) => t.toLowerCase().includes(q.replace(/^#/, "")))
-        || (i.people ?? []).some((p) => `${p.name ?? ""} ${p.email ?? ""}`.toLowerCase().includes(q)))));
+        || (i.people ?? []).some((p) => `${p.name ?? ""} ${p.email ?? ""}`.toLowerCase().includes(q))
+        || (i.kind === "meeting" && meetingDestination(i, folders, allCompanies).companies.some(
+          (c) => c.name.toLowerCase().includes(q) || c.domain.toLowerCase().includes(q)
+        )))));
     const out: { label: string; items: FeedItem[] }[] = [];
     for (const it of items) {
       const label = dayLabel(it.date);
@@ -453,39 +1233,773 @@ export function App() {
       if (last?.label === label) last.items.push(it); else out.push({ label, items: [it] });
     }
     return out;
-  }, [snap, filter, query, scope]);
+  }, [snap, filter, query, scope, scopeCompany, projectMeetingIds, folders, allCompanies]);
 
-  const folders = snap?.folders ?? [];
-  const scopeFolder = scope.type === "folder" ? folders.find((f) => f.id === scope.id) : undefined;
+  const toggleProjectFolderExpand = useCallback((folderId: string) => {
+    setCollapsedProjectFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      try {
+        localStorage.setItem("resonant.collapsedProjectCompanies.v1", JSON.stringify([...next]));
+      } catch {
+        // Ignore private-browsing storage failure
+      }
+      return next;
+    });
+  }, []);
+
+  const ensureProjectFolderExpanded = useCallback((folderId: string) => {
+    setCollapsedProjectFolders((prev) => {
+      if (!prev.has(folderId)) return prev;
+      const next = new Set(prev);
+      next.delete(folderId);
+      try {
+        localStorage.setItem("resonant.collapsedProjectCompanies.v1", JSON.stringify([...next]));
+      } catch {
+        // Ignore private-browsing storage failure
+      }
+      return next;
+    });
+  }, []);
+
+  const flashSidebarRuleNotice = useCallback((notice: { message: string; undo?: EntityRuleUndo | null }) => {
+    const noticeId = ++sidebarRuleNoticeIdRef.current;
+    if (sidebarRuleTimerRef.current !== null) {
+      window.clearTimeout(sidebarRuleTimerRef.current);
+      sidebarRuleTimerRef.current = null;
+    }
+    setSidebarRuleNotice({ id: noticeId, ...notice });
+    sidebarRuleTimerRef.current = window.setTimeout(() => {
+      sidebarRuleTimerRef.current = null;
+      setSidebarRuleNotice((prev) => (prev?.id === noticeId ? null : prev));
+    }, 12_000);
+  }, []);
+
+  const handleUndoSidebarRuleNotice = useCallback(async () => {
+    const noticeId = sidebarRuleNotice?.id;
+    const undo = sidebarRuleNotice?.undo;
+    if (!undo || noticeId === undefined || sidebarRuleNotice?.undoBusy) return;
+    setSidebarRuleNotice((prev) => (prev && prev.id === noticeId ? { ...prev, undoBusy: true } : prev));
+    try {
+      const res = await call("org.undoEntityRule", undo);
+      await load();
+      if (sidebarRuleNoticeIdRef.current !== noticeId) return;
+      if (res.changed === false) {
+        flashSidebarRuleNotice({ message: "Couldn’t undo — organization changed since then." });
+      } else {
+        setSidebarRuleNotice((prev) => (prev?.id === noticeId ? null : prev));
+        if (sidebarRuleTimerRef.current !== null) {
+          window.clearTimeout(sidebarRuleTimerRef.current);
+          sidebarRuleTimerRef.current = null;
+        }
+      }
+    } catch (err) {
+      if (sidebarRuleNoticeIdRef.current === noticeId) {
+        flashSidebarRuleNotice({ message: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }, [sidebarRuleNotice, load, flashSidebarRuleNotice]);
+
+  const executeAssignCompanyToProject = useCallback(
+    async (
+      company: CompanySummary,
+      targetFolderId: string | null,
+      opts: { applyToExisting?: boolean; skipFutureSmallPrompts?: boolean; maxAffectedCount?: number } = {},
+    ) => {
+      const cid = canonicalCompanyId(company);
+      if (!cid) return;
+      const targetFolder = targetFolderId ? folders.find((f) => f.id === targetFolderId) ?? null : null;
+      const previousRule = findCompanyProjectRule(company, rules, liveFolderIds);
+      const previousFolder = previousRule ? folders.find((f) => f.id === previousRule.folderId) ?? null : null;
+
+      setAssignCompanyBusy(true);
+      try {
+        const res = await call("org.setEntityRule", {
+          kind: "company",
+          value: cid,
+          folderId: targetFolderId,
+          ...(targetFolderId ? { applyToExisting: opts.applyToExisting ?? true } : {}),
+          ...(targetFolderId && opts.maxAffectedCount !== undefined ? { maxAffectedCount: opts.maxAffectedCount } : {}),
+        });
+        if (res.confirmationRequired && targetFolder) {
+          const freshSnap = await load();
+          const freshItems = freshSnap?.items ?? snap?.items ?? [];
+          const freshRules = freshSnap?.rules ?? rules;
+          const freshFolders = freshSnap?.folders ?? folders;
+          const recomputed = computeCompanyProjectDropImpact({
+            company,
+            targetFolderId: targetFolder.id,
+            items: freshItems,
+            rules: freshRules,
+            folders: freshFolders,
+          });
+          const totalAffectedCount = Math.max(recomputed.totalAffectedCount, res.affectedCount ?? 0);
+          const finalImpact: CompanyProjectDropImpact = {
+            ...recomputed,
+            totalAffectedCount,
+            isLargeImpact: totalAffectedCount >= LARGE_IMPACT_THRESHOLD,
+          };
+          const freshPreviousFolder = finalImpact.previousFolderId
+            ? freshFolders.find((f) => f.id === finalImpact.previousFolderId) ?? null
+            : null;
+          const freshTargetFolder = freshFolders.find((f) => f.id === targetFolderId) ?? targetFolder;
+          setPendingCompanyAssign({
+            company,
+            targetFolder: freshTargetFolder,
+            previousFolder: freshPreviousFolder,
+            impact: finalImpact,
+          });
+          return;
+        }
+        if (opts.skipFutureSmallPrompts) {
+          setSkipSmallCompanyAssignConfirm(true);
+          try {
+            localStorage.setItem("resonant.skipSmallCompanyAssignConfirm.v1", "1");
+          } catch {
+            // Ignore private-browsing storage failure
+          }
+        }
+        if (targetFolderId) {
+          ensureProjectFolderExpanded(targetFolderId);
+        }
+        setPendingCompanyAssign(null);
+        await load();
+
+        let message: string;
+        if (!targetFolder) {
+          message = `Moved ${company.name} back to Companies`;
+        } else if (opts.applyToExisting === false) {
+          message = `${previousFolder ? "Moved" : "Added"} ${company.name} to ${targetFolder.name} · future meetings only`;
+        } else if ((res.filedCount ?? 0) > 0) {
+          const countLabel = res.filedCount === 1 ? "1 meeting" : `${res.filedCount} meetings`;
+          message = `${previousFolder ? "Moved" : "Added"} ${company.name} to ${targetFolder.name} · ${countLabel} ${previousFolder ? "moved" : "filed"}`;
+        } else {
+          message = `${previousFolder ? "Moved" : "Added"} ${company.name} to ${targetFolder.name}`;
+        }
+        flashSidebarRuleNotice({ message, undo: res.ruleUndo ?? null });
+      } catch (err) {
+        setPendingCompanyAssign(null);
+        flashSidebarRuleNotice({ message: err instanceof Error ? err.message : String(err) });
+      } finally {
+        setAssignCompanyBusy(false);
+      }
+    },
+    [folders, rules, liveFolderIds, snap?.items, ensureProjectFolderExpanded, load, flashSidebarRuleNotice],
+  );
+
+  const requestAssignCompanyToProject = useCallback(
+    (company: CompanySummary, targetFolderId: string | null) => {
+      if (!targetFolderId) {
+        void executeAssignCompanyToProject(company, null);
+        return;
+      }
+      const targetFolder = folders.find((f) => f.id === targetFolderId);
+      if (!targetFolder) return;
+      const existingRule = findCompanyProjectRule(company, rules, liveFolderIds);
+      if (existingRule?.folderId === targetFolderId) return;
+      const impact = computeCompanyProjectDropImpact({
+        company,
+        targetFolderId,
+        items: snap?.items ?? [],
+        rules,
+        folders,
+      });
+      if (!impact.isLargeImpact && skipSmallCompanyAssignConfirm) {
+        void executeAssignCompanyToProject(company, targetFolderId, {
+          applyToExisting: true,
+          maxAffectedCount: LARGE_IMPACT_THRESHOLD - 1,
+        });
+        return;
+      }
+      const previousFolder = existingRule ? folders.find((f) => f.id === existingRule.folderId) ?? null : null;
+      setPendingCompanyAssign({ company, targetFolder, previousFolder, impact });
+    },
+    [folders, rules, liveFolderIds, snap?.items, skipSmallCompanyAssignConfirm, executeAssignCompanyToProject],
+  );
+  const unfiledMeetings = useMemo(
+    () => (snap?.items ?? []).filter((it) => isUnfiledRecentMeeting(it)),
+    [snap?.items]
+  );
+  const allTags = snap?.tags ?? [];
+  const scopeFolder = scope.type === "folder" ? sidebarFolders.find((f) => f.id === scope.id) : undefined;
   const scopeApp = scope.type === "app" ? apps.find((a) => a.key === scope.key) : undefined;
-  const scopePerson = scope.type === "person" ? snap?.people?.find((p) => p.key === scope.key) : undefined;
-  const scopeCompany = scope.type === "company" ? snap?.companies?.find((c) => c.domain === scope.domain) : undefined;
-  // Everyone at the company, most meetings first.
-  const companyPeople = useMemo(() => {
-    if (scope.type !== "company") return [];
-    const byKey = new Map<string, { key: string; name: string | null; email: string | null; count: number }>();
+  const scopeTag = scope.type === "tag" ? allTags.find((t) => t.name === scope.name) : undefined;
+  const scopePerson = useMemo<PersonSummary | undefined>(() => {
+    if (scope.type !== "person") return undefined;
+    const target = scope.key.toLowerCase();
+    const found = allPeople.find((p) => p.key.toLowerCase() === target);
+    if (found) return found;
+    for (const co of allCompanies) {
+      const hit = co.members?.find((m) => m.key.toLowerCase() === target);
+      if (hit) {
+        return {
+          key: hit.key,
+          name: hit.name,
+          email: hit.email,
+          domain: hit.domain,
+          companyId: co.id || `co_dom_${co.domain}`,
+          companyName: co.name,
+          viaLink: Boolean(hit.viaLink),
+          count: hit.count,
+          lastAt: co.lastAt,
+        };
+      }
+    }
+    // Every attendee gets a Person page even if not in top people slice.
     for (const it of snap?.items ?? []) {
       if (it.kind !== "meeting") continue;
       for (const p of it.people ?? []) {
-        if (emailDomain(p.email) !== scope.domain) continue;
-        const key = p.email!.toLowerCase();
-        const e = byKey.get(key);
-        if (e) { e.count += 1; if (!e.name && p.name) e.name = p.name; } else byKey.set(key, { key, name: p.name, email: p.email, count: 1 });
+        const key = (p.email?.toLowerCase() ?? p.name?.toLowerCase() ?? "").trim();
+        if (key === target) {
+          return {
+            key,
+            name: p.name ?? p.email?.split("@")[0] ?? scope.key,
+            email: p.email,
+            domain: emailDomain(p.email),
+            count: 1,
+            lastAt: it.date,
+          };
+        }
       }
     }
-    return [...byKey.values()].sort((a, b) => b.count - a.count || (a.name ?? a.key).localeCompare(b.name ?? b.key));
-  }, [snap, scope]);
-  // A deleted folder, app, or person no longer in the feed falls back to Home.
+    return undefined;
+  }, [allPeople, allCompanies, snap?.items, scope]);
+
+  // A deleted project, tag, app, or missing entity falls back to Home.
   useEffect(() => {
     if (!snap) return;
-    if ((scope.type === "folder" && !scopeFolder) || (scope.type === "app" && !scopeApp) || (scope.type === "person" && !scopePerson) || (scope.type === "company" && !scopeCompany)) {
+    const pendingCompany =
+      scope.type === "company" &&
+      pendingCompanyScopeRef.current !== null &&
+      pendingCompanyScopeRef.current === scope.domain.toLowerCase();
+    if (
+      (scope.type === "folder" && !scopeFolder) ||
+      (scope.type === "app" && !scopeApp) ||
+      (scope.type === "person" && !scopePerson) ||
+      (scope.type === "company" && !scopeCompany && !pendingCompany) ||
+      (scope.type === "tag" && !scopeTag)
+    ) {
       setScopeState({ type: "all" });
+      if (view === "project" || view === "company" || view === "person") setView("feed");
     }
-  }, [snap, scope, scopeFolder, scopeApp, scopePerson, scopeCompany]);
+  }, [snap, scope, view, scopeFolder, scopeApp, scopePerson, scopeCompany, scopeTag]);
+
+  const toggleSectionCollapse = (sectionId: string) => {
+    collapsedInitializedRef.current = true;
+    setCollapsedSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(sectionId)) next.delete(sectionId);
+      else next.add(sectionId);
+      const list = [...next];
+      try {
+        localStorage.setItem("resonant.sidebar.collapsed", JSON.stringify(list));
+        localStorage.setItem("resonant.sidebar.collapsed.set", "1");
+      } catch {
+        // ignore storage failure
+      }
+      void call("ui.setSidebarPrefs", { collapsedSections: list }).catch(() => undefined);
+      return next;
+    });
+  };
+
+  const setAllSectionsCollapsed = (collapsed: boolean) => {
+    collapsedInitializedRef.current = true;
+    const list = collapsed ? ["projects", "companies", "people", "tags"] : [];
+    setCollapsedSections(new Set(list));
+    try {
+      localStorage.setItem("resonant.sidebar.collapsed", JSON.stringify(list));
+      localStorage.setItem("resonant.sidebar.collapsed.set", "1");
+    } catch {
+      // ignore storage failure
+    }
+    void call("ui.setSidebarPrefs", { collapsedSections: list }).catch(() => undefined);
+  };
+
+  const setShortcutVisible = (key: FeedKind, visible: boolean) => {
+    if (!visible && view === "feed" && scope.type === "all" && filter === key) {
+      setPinnedHiddenShortcut(key);
+    } else if (visible && pinnedHiddenShortcut === key) {
+      setPinnedHiddenShortcut(null);
+    }
+    setHiddenShortcuts((prev) => {
+      const next = visible
+        ? prev.filter((x) => x !== key)
+        : [...new Set([...prev.filter((x) => x !== "home"), key])];
+      try { localStorage.setItem("resonant.sidebar.hiddenShortcuts", JSON.stringify(next)); } catch {}
+      void call("ui.setSidebarPrefs", { hiddenShortcuts: next }).catch(() => undefined);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (pinnedHiddenShortcut && (view !== "feed" || scope.type !== "all" || filter !== pinnedHiddenShortcut)) {
+      setPinnedHiddenShortcut(null);
+    }
+  }, [pinnedHiddenShortcut, view, scope, filter]);
+
+  const createProjectFromTemplate = async (t: ProjectTemplateSummary, itemId?: string) => {
+    await call("org.createFolder", {
+      name: t.name,
+      templateId: t.id,
+      origin: "template",
+      ...(itemId ? { itemId } : {}),
+    });
+  };
+
+  const askAboutItems = (matches: FeedItem[]) => {
+    const withTranscript = matches.find((it) => it.kind === "meeting" && it.hasTranscript);
+    if (withTranscript) {
+      openMeeting(withTranscript.id, "transcript");
+      requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("resonant:focus-ask"))));
+    } else if (matches[0]) {
+      openMeeting(matches[0].id, "notes");
+    } else {
+      setCmdkOpen(true);
+    }
+  };
+
+  const showInSidebarSubmenu = (): MenuEntry => ({
+    type: "submenu",
+    label: "Show in Sidebar",
+    entries: [
+      { type: "checkbox", label: "Home", checked: true, disabled: true, onCheckedChange: () => undefined },
+      ...(
+        [
+          ["dictation", "Dictations"],
+          ...(showCommands ? ([["command", "Commands"]] as [FeedKind, string][]) : []),
+          ["meeting", "Meetings"],
+          ["memo", "Memos"],
+        ] as [FeedKind, string][]
+      ).map(([k, label]) => ({
+        type: "checkbox" as const,
+        label,
+        checked: !hiddenShortcuts.includes(k),
+        onCheckedChange: (checked: boolean) => setShortcutVisible(k, checked),
+      })),
+    ],
+  });
+
+  const companyMenuSpec = (co: CompanySummary, opts?: { inSidebar?: boolean }): MenuSpec => {
+    const cid = co.id || `co_dom_${co.domain}`;
+    const sidebarKey = co.id || co.domain;
+    const existingRule = findCompanyProjectRule(co, rules, liveFolderIds);
+    return {
+      entries: [
+        { type: "item", label: "Open", onSelect: () => setScope({ type: "company", domain: cid }) },
+        {
+          type: "item",
+          label: `Ask About ${co.name}…`,
+          icon: <Icons.chat />,
+          onSelect: () => askAboutItems((snap?.items ?? []).filter((it) => (it.companyIds ?? []).includes(cid))),
+        },
+        { type: "separator" },
+        {
+          type: "item",
+          label: "Link Person…",
+          icon: <Icons.plus />,
+          onSelect: () => {
+            setPendingCompanyAction({ companyId: cid, action: "link-person" });
+            setScope({ type: "company", domain: cid });
+          },
+        },
+        {
+          type: "item",
+          label: "Add Domain…",
+          onSelect: () => {
+            setPendingCompanyAction({ companyId: cid, action: "add-domain" });
+            setScope({ type: "company", domain: cid });
+          },
+        },
+        {
+          type: "submenu",
+          label: "Always File Into",
+          icon: <Icons.folder />,
+          entries: [
+            {
+              type: "radio",
+              value: existingRule?.folderId ?? "",
+              onValueChange: (folderId) => {
+                requestAssignCompanyToProject(co, folderId || null);
+              },
+              options: [
+                ...folders.map((f) => ({ value: f.id, label: f.name })),
+                { value: "", label: "None" },
+              ],
+            },
+          ],
+        },
+        ...(companiesCount() > 1 ? [{ type: "item" as const, label: "Merge Into…", onSelect: () => setMergingCompany(co) }] : []),
+        ...(co.domain
+          ? [
+              { type: "separator" as const },
+              { type: "item" as const, label: "Copy Domain", icon: <Icons.copy />, onSelect: () => { void call("clipboard.write", { text: co.domain }); } },
+            ]
+          : []),
+        { type: "separator" },
+        opts?.inSidebar
+          ? { type: "item", label: `Hide ${co.name}`, icon: <Icons.eyeOff />, onSelect: () => handleSetHidden("companies", [sidebarKey], true) }
+          : { type: "item", label: "Hide Company", onSelect: () => { void call("org.hideEntity", { kind: "company", key: cid, hidden: true }); } },
+      ],
+    };
+  };
+
+  function companiesCount() {
+    return allCompanies.length;
+  }
+
+  const personMenuSpec = (person: PersonSummary, speakerKey?: string, opts?: { inSidebar?: boolean }): MenuSpec => {
+    const email = person.email ?? person.key;
+    const normEmail = email.toLowerCase();
+    const existingRule = person.email
+      ? rules.find((r) => r.kind === "person" && r.value.toLowerCase() === person.email!.toLowerCase())
+      : undefined;
+    return {
+      entries: [
+        { type: "item", label: "Open", onSelect: () => setScope({ type: "person", key: person.key }) },
+        ...(speakerKey
+          ? [
+              {
+                type: "item" as const,
+                label: "Rename Speaker in This Meeting…",
+                onSelect: () => {
+                  window.dispatchEvent(new CustomEvent("resonant:rename-speaker", { detail: { key: speakerKey, label: person.name } }));
+                },
+              },
+            ]
+          : []),
+        {
+          type: "item",
+          label: `Ask About ${person.name}…`,
+          icon: <Icons.chat />,
+          onSelect: () =>
+            askAboutItems(
+              (snap?.items ?? []).filter((it) =>
+                (it.people ?? []).some((p) => (p.email?.toLowerCase() ?? p.name?.toLowerCase()) === person.key.toLowerCase())
+              )
+            ),
+        },
+        ...(person.email
+          ? [{ type: "item" as const, label: "Copy Email", icon: <Icons.copy />, onSelect: () => { void call("clipboard.write", { text: person.email! }); } }]
+          : []),
+        { type: "separator" },
+        ...(person.email
+          ? [
+              {
+                type: "submenu" as const,
+                label: "Set Company",
+                entries: [
+                  {
+                    type: "radio" as const,
+                    value: person.companyId ?? "",
+                    onValueChange: (cid: string) => {
+                      const chosen = allCompanies.find((c) => (c.id || `co_dom_${c.domain}`) === cid);
+                      void call("org.setPersonCompany", {
+                        email: person.email!,
+                        companyId: cid || null,
+                        ...(chosen ? { companyName: chosen.name } : {}),
+                      });
+                    },
+                      options: [
+                        ...allCompanies.map((c) => ({ value: c.id || `co_dom_${c.domain}`, label: c.name })),
+                        { value: "", label: "No Company" },
+                      ],
+                    },
+                    { type: "separator" as const },
+                    {
+                      type: "item" as const,
+                      label: "New Company…",
+                      icon: <Icons.plus />,
+                      onSelect: () => setCreatingCompanyFor(person),
+                    },
+                  ],
+                },
+              {
+                type: "submenu" as const,
+                label: "Always File Into",
+                icon: <Icons.folder />,
+                entries: [
+                  {
+                    type: "radio" as const,
+                    value: existingRule?.folderId ?? "",
+                    onValueChange: (folderId: string) => {
+                      void call("org.setEntityRule", { kind: "person", value: normEmail, folderId: folderId || null });
+                    },
+                    options: [
+                      ...folders.map((f) => ({ value: f.id, label: f.name })),
+                      { value: "", label: "None" },
+                    ],
+                  },
+                ],
+              },
+              { type: "separator" as const },
+              {
+                type: "item" as const,
+                label: "This Is Me",
+                onSelect: () => { void call("org.setSelf", { email: person.email!, isSelf: true }); },
+              },
+            ]
+          : []),
+        opts?.inSidebar
+          ? { type: "item", label: `Hide ${person.name}`, icon: <Icons.eyeOff />, onSelect: () => handleSetHidden("people", [person.key], true) }
+          : { type: "item", label: "Hide Person", onSelect: () => { void call("org.hideEntity", { kind: "person", key: person.key, hidden: true }); } },
+      ],
+    };
+  };
+
+  const rowMenuSpecFor = (it: FeedItem, rowEl?: HTMLElement): MenuSpec => {
+    const bot = it.kind === "command" ? commandBot(it, commandTargets ?? undefined) : null;
+    const isExpanded = openId === it.id || rowEl?.getAttribute("data-row-open") === "1";
+    return buildItemMenuSpec(it, folders, {
+      onOpenNotes: (x) => openMeeting(x.id, "notes"),
+      onOpenTranscript: (x) => openMeeting(x.id, "transcript"),
+      onAsk: (x) => {
+        openMeeting(x.id, "transcript");
+        requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("resonant:focus-ask"))));
+      },
+      onExpandToggle: (x) => setOpenId((cur) => (cur === x.id ? null : x.id)),
+      expanded: isExpanded,
+      onRunCommand: showCommands && bot ? (x) => {
+        const cmdBot = commandBot(x, commandTargets ?? undefined);
+        if (cmdBot) {
+          void call("commands.run", { prompt: x.text, botId: cmdBot.id, ...(x.folderPath ? { folderPath: x.folderPath } : {}) });
+        }
+      } : undefined,
+      commandBotName: bot?.name,
+      onRevealCommandFolder: (path) => { void call("vault.reveal", { path }); },
+      onNewFolder: (x) => setNewFolderFor(x),
+      onEditTags: (x) => setTagging(x),
+      onAutoTag: it.kind === "meeting"
+        ? (x) => {
+            void enqueueAutoTag(x.id, x.tags ?? [], () => call("org.autoTag", { itemId: x.id })).then((res) => {
+              if (res.ok) void load();
+            });
+          }
+        : undefined,
+      onDelete: handleDeleteItem,
+    });
+  };
+
+  const resolveMenu: ResolveContextMenu = (kind, id, el) => {
+    const sidebarOrderSnapshot = normalizeSidebarOrder(snap?.sidebarOrder);
+    const sortEntriesFor = (section: SidebarSection): MenuEntry[] =>
+      sidebarSortMenuEntries(section, sidebarOrderSnapshot, handleSidebarOrderChange, {
+        pendingSections: pendingSortSections,
+        currentIds:
+          section === "folders"
+            ? folders.map((f) => f.id)
+            : section === "companies"
+              ? groupedCompanies.ungrouped.map((c) => c.id || c.domain)
+              : undefined,
+      });
+
+    const hiddenEntriesFor = (section: SidebarSection): MenuEntry[] => {
+      if (section === "companies") {
+        return sidebarHiddenMenuEntries(
+          "Hidden companies",
+          (snap?.hiddenCompanies ?? []).map((c) => ({ key: c.id || c.domain, name: c.name })),
+          (keys) => handleSetHidden("companies", keys, false),
+        );
+      }
+      if (section === "people") {
+        return sidebarHiddenMenuEntries(
+          "Hidden people",
+          (snap?.hiddenPeople ?? []).map((hp) => ({ key: hp.key, name: hp.name })),
+          (keys) => handleSetHidden("people", keys, false),
+        );
+      }
+      return [];
+    };
+
+    switch (kind) {
+      case "shortcut": {
+        if (id === "all") {
+          return {
+            entries: [
+              { type: "item", label: "Open", onSelect: () => goTo({ type: "all" }, "all") },
+              { type: "separator" },
+              showInSidebarSubmenu(),
+            ],
+          };
+        }
+        if (id !== "dictation" && id !== "meeting" && id !== "memo" && !(id === "command" && showCommands)) return null;
+        const fkind: FeedKind = id;
+        const settingsInfo = FILTER_SETTINGS[fkind];
+        return {
+          entries: [
+            { type: "item", label: "Open", onSelect: () => goTo({ type: "all" }, fkind) },
+            ...(fkind === "meeting"
+              ? [{ type: "item" as const, label: "Record a Meeting", onSelect: () => { void meetings.record(); } }]
+              : fkind === "memo"
+                ? [{ type: "item" as const, label: "Record a Memo", onSelect: () => { void call("memo.record"); } }]
+                : []),
+            { type: "item" as const, label: `${settingsInfo.label}…`, onSelect: () => openSettings(settingsInfo.page) },
+            { type: "separator" },
+            { type: "item", label: "Hide from Sidebar", onSelect: () => setShortcutVisible(fkind, false) },
+            showInSidebarSubmenu(),
+          ],
+        };
+      }
+      case "sidebar":
+        return {
+          entries: [
+            { type: "item", label: "New Project…", shortcut: byPlatform("⌘⇧N", "Ctrl+Shift+N"), icon: <Icons.plus />, onSelect: () => setNewFolderFor("sidebar") },
+            showInSidebarSubmenu(),
+            { type: "separator" },
+            { type: "item", label: "Expand All Sections", onSelect: () => setAllSectionsCollapsed(false) },
+            { type: "item", label: "Collapse All Sections", onSelect: () => setAllSectionsCollapsed(true) },
+          ],
+        };
+      case "sidebar-section": {
+        const sec: SidebarSection | null =
+          id === "projects"
+            ? "folders"
+            : id === "companies" || id === "people" || id === "tags"
+              ? id
+              : null;
+        if (!sec) return null;
+        const topEntries: MenuEntry[] =
+          id === "projects"
+            ? [
+                { type: "item", label: "New Project…", shortcut: byPlatform("⌘⇧N", "Ctrl+Shift+N"), icon: <Icons.plus />, onSelect: () => setNewFolderFor("sidebar") },
+                { type: "separator" },
+              ]
+            : id === "companies"
+              ? [
+                  { type: "item", label: "New Company…", icon: <Icons.plus />, onSelect: () => setCreatingCompanyFor("sidebar") },
+                  { type: "separator" },
+                ]
+              : [];
+        return {
+          entries: [
+            ...topEntries,
+            ...sortEntriesFor(sec),
+            ...hiddenEntriesFor(sec),
+            { type: "separator" },
+            { type: "item", label: collapsedSections.has(id) ? "Expand Section" : "Collapse Section", onSelect: () => toggleSectionCollapse(id) },
+          ],
+        };
+      }
+      case "project": {
+        const folder = folders.find((f) => f.id === id);
+        if (!folder) return null;
+        const base = buildProjectMenuSpec(folder, {
+          onOpen: (fo) => setScope({ type: "folder", id: fo.id }),
+          onRename: (fo) => setRenaming(fo),
+          onRules: (fo) => setRulesFolder(fo),
+          onDelete: (fo) => setDeleting(fo),
+        });
+        return el.closest(".side, .nav-sec")
+          ? { entries: [...base.entries, { type: "separator" }, ...sortEntriesFor("folders")] }
+          : base;
+      }
+      case "company": {
+        const co = allCompanies.find(
+          (c) => (c.id || c.domain) === id || c.domain === id || (c.id || `co_dom_${c.domain}`) === id,
+        );
+        if (!co) return null;
+        const inSidebar = Boolean(el.closest(".side, .nav-sec"));
+        const base = companyMenuSpec(co, { inSidebar });
+        return inSidebar
+          ? { entries: [...base.entries, { type: "separator" }, ...sortEntriesFor("companies"), ...hiddenEntriesFor("companies")] }
+          : base;
+      }
+      case "person": {
+        let p = allPeople.find((x) => x.key.toLowerCase() === id.toLowerCase());
+        if (!p) {
+          for (const co of allCompanies) {
+            const hit = co.members?.find((m) => m.key.toLowerCase() === id.toLowerCase());
+            if (hit) {
+              p = {
+                key: hit.key,
+                name: hit.name,
+                email: hit.email,
+                domain: hit.domain,
+                companyId: co.id || `co_dom_${co.domain}`,
+                companyName: co.name,
+                viaLink: Boolean(hit.viaLink),
+                count: hit.count,
+                lastAt: co.lastAt,
+              };
+              break;
+            }
+          }
+        }
+        if (!p) {
+          for (const it of snap?.items ?? []) {
+            const matched = (it.people ?? []).find((x) => (x.email?.toLowerCase() ?? x.name?.toLowerCase() ?? "") === id.toLowerCase());
+            if (matched) {
+              p = { key: id, name: matched.name ?? matched.email ?? id, email: matched.email, domain: emailDomain(matched.email), count: 1, lastAt: it.date };
+              break;
+            }
+          }
+        }
+        if (!p) return null;
+        const inSidebar = Boolean(el.closest(".side, .nav-sec"));
+        const base = personMenuSpec(p, el.getAttribute("data-speaker-key") || undefined, { inSidebar });
+        return inSidebar
+          ? { entries: [...base.entries, { type: "separator" }, ...sortEntriesFor("people"), ...hiddenEntriesFor("people")] }
+          : base;
+      }
+      case "self-pill":
+        return {
+          entries: [
+            { type: "item", label: "Open Your Emails Settings…", onSelect: () => openSettings("meetings") },
+          ],
+        };
+      case "tag": {
+        const t = (snap?.tags ?? []).find((x) => x.name === id);
+        if (!t) return null;
+        const base: MenuSpec = {
+          entries: [
+            { type: "item", label: "Open", onSelect: () => setScope({ type: "tag", name: t.name }) },
+            { type: "item", label: "Rename…", onSelect: () => setRenamingTag(t) },
+            { type: "separator" },
+            { type: "item", label: "Delete Tag…", danger: true, onSelect: () => setDeletingTag(t) },
+          ],
+        };
+        return el.closest(".side, .nav-sec")
+          ? { entries: [...base.entries, { type: "separator" }, ...sortEntriesFor("tags")] }
+          : base;
+      }
+      case "item": {
+        const it = (snap?.items ?? []).find((x) => x.id === id);
+        return it ? rowMenuSpecFor(it, el) : null;
+      }
+      case "turn": {
+        const text = el.getAttribute("data-turn-text") ?? "";
+        const ts = el.getAttribute("data-turn-time") ?? "";
+        const speaker = el.getAttribute("data-turn-speaker") ?? "";
+        const [mid] = id.split(":");
+        return {
+          entries: [
+            { type: "item", label: "Copy Line", icon: <Icons.copy />, onSelect: () => { void call("clipboard.write", { text }); } },
+            ...(ts ? [{ type: "item" as const, label: "Copy Timestamp", onSelect: () => { void call("clipboard.write", { text: ts }); } }] : []),
+            {
+              type: "item",
+              label: "Ask About This Moment…",
+              icon: <Icons.chat />,
+              onSelect: () => {
+                window.dispatchEvent(new CustomEvent("resonant:ask-moment", { detail: { meetingId: mid, speaker, time: ts, text } }));
+              },
+            },
+            ...(meetings.recording
+              ? [{ type: "item" as const, label: "Bookmark", icon: <Icons.bookmark />, onSelect: () => { void meetings.bookmark(); } }]
+              : []),
+          ],
+        };
+      }
+      default:
+        return null;
+    }
+  };
 
   const nav: [Filter, string, React.FC, number | undefined][] = [
     ["all", "Home", Icons.home, undefined],
     ["dictation", "Dictations", Icons.dictation, snap?.counts.dictation],
+    ...(showCommands
+      ? ([["command", "Commands", Icons.command, snap?.counts.command ?? (snap ? snap.items.filter((i) => i.kind === "command").length : undefined)]] as [Filter, string, React.FC, number | undefined][])
+      : []),
     ["meeting", "Meetings", Icons.meeting, snap?.counts.meeting],
     ["memo", "Memos", Icons.memo, snap?.counts.memo],
   ];
@@ -516,32 +2030,45 @@ export function App() {
       if (near) commands.push({ id: "record-event", group: "Actions", label: `Record ${f.title}`, icon: <Icons.meeting />, keywords: "meeting start", run: () => { m.record(f.id); } });
       commands.push({ id: "record", group: "Actions", label: "Record a meeting now", icon: <Icons.meeting />, keywords: "start new meeting quick", run: () => { m.record(); } });
     }
+    if (recording && audioSource === "memo") commands.push({ id: "memo-stop", group: "Actions", label: "Stop memo", icon: <Icons.x />, keywords: "memo voice note end", run: () => { void call("memo.stop"); } });
+    else if (!recording) commands.push({ id: "memo-record", group: "Actions", label: "Record a memo", icon: <Icons.memo />, keywords: "memo voice note start quick", run: () => { void call("memo.record"); } });
     commands.push(
-      { id: "panel", group: "Actions", label: panelOpen ? "Hide meeting panel" : "Show meeting panel", icon: <Icons.panel />, keywords: "notes side", run: togglePanel },
-      { id: "new-folder", group: "Actions", label: "New folder", icon: <Icons.plus />, keywords: "create organize", run: () => setNewFolderFor("sidebar") },
+      { id: "new-folder", group: "Actions", label: "New project", icon: <Icons.plus />, shortcut: byPlatform("⌘⇧N", "Ctrl+Shift+N"), keywords: "create organize project folder", run: () => setNewFolderFor("sidebar") },
       { id: "import", group: "Actions", label: "Import from…", icon: <Icons.download />, keywords: "granola otter fireflies", run: () => setImportOpen(true) },
-      { id: "sidebar", group: "Actions", label: sidebarInline || drawerOpen ? "Hide sidebar" : "Show sidebar", icon: <Icons.sidebar />, shortcut: "⌘\\", run: toggleSidebar },
+      { id: "sidebar", group: "Actions", label: sidebarInline || drawerOpen ? "Hide sidebar" : "Show sidebar", icon: <Icons.sidebar />, shortcut: sidebarKey, run: toggleSidebar },
       { id: "settings", group: "Actions", label: "Settings", icon: <Icons.gear />, keywords: "preferences general dock login beta", run: () => openSettings("general") },
-      { id: "settings:dictation", group: "Actions", label: "Dictation settings", icon: <Icons.dictation />, keywords: "preferences hotkey models", run: () => openSettings("dictation") },
+      { id: "settings:dictation", group: "Actions", label: "Dictation settings", icon: <Icons.dictation />, keywords: "preferences hotkey trigger microphone", run: () => openSettings("dictation") },
+      { id: "settings:speech-models", group: "Actions", label: "Speech models", icon: <Icons.speech />, keywords: "settings models parakeet nemotron qwen cohere language recommend download transcription", run: () => openSettings("speech-models") },
+      ...(!COMMANDS_HIDDEN
+        ? [{ id: "settings:commands", group: "Actions" as const, label: "Command settings", icon: <Icons.command />, keywords: "voice commands agent bot webhook grokbot openclaw claude code cursor folder routing", run: () => openSettings("commands") }]
+        : []),
       { id: "settings:memos", group: "Actions", label: "Memo settings", icon: <Icons.memo />, keywords: "preferences", run: () => openSettings("memos") },
+      { id: "settings:indicators", group: "Actions", label: "Indicators", icon: <Icons.indicator />, keywords: "settings microphone recording indicator notch pill glass orb caret dot bezel menu bar sliver chamfer pip screen edge look", run: () => openSettings("indicators") },
       { id: "settings:meetings", group: "Actions", label: "Meeting settings", icon: <Icons.meeting />, keywords: "preferences calendar detect", run: () => openSettings("meetings") },
       { id: "settings:ai", group: "Actions", label: "AI & Processing", icon: <Icons.cpu />, keywords: "settings ai model engine apple intelligence ollama lm studio local byok api key claude codex cli cleanup ask", run: () => openSettings("ai") },
-      { id: "settings:diagnostics", group: "Actions", label: "Diagnostics", icon: <Icons.pulse />, keywords: "settings logs report bug", run: () => openSettings("diagnostics") },
-      { id: "help", group: "Actions", label: "Help & support", icon: <Icons.help />, keywords: "support contact feedback", run: () => legacy("support") },
+      { id: "settings:diagnostics", group: "Actions", label: "Diagnostics", icon: <Icons.pulse />, keywords: "settings logs report bug test mic paste", run: () => openSettings("account", { anchor: "diagnostics" }) },
+      { id: "help", group: "Actions", label: "Help & support", icon: <Icons.support />, keywords: "support contact feedback bug feature question", run: () => openSettings("account") },
       { id: "diagnostics", group: "Actions", label: "Export diagnostic report", icon: <Icons.download />, keywords: "logs bug", run: () => call("app.exportDiagnostics") },
     );
     nav.forEach(([key, label, Icon]) => commands.push({ id: `nav:${key}`, group: "Go to", label, icon: <Icon />, run: () => goTo({ type: "all" }, key) }));
     folders.forEach((fo) => commands.push({ id: `folder:${fo.id}`, group: "Go to", label: fo.name, icon: <Icons.folder />, keywords: "folder", run: () => goTo({ type: "folder", id: fo.id }) }));
-    (snap?.people ?? []).forEach((p) => commands.push({ id: `person:${p.key}`, group: "Go to", label: p.name, icon: <Icons.account />, keywords: `person people ${p.email ?? ""}`, run: () => goTo({ type: "person", key: p.key }) }));
-    (snap?.companies ?? []).forEach((c) => commands.push({ id: `company:${c.domain}`, group: "Go to", label: c.name, icon: <Icons.folder />, keywords: `company ${c.domain}`, run: () => goTo({ type: "company", domain: c.domain }) }));
+    allPeople.forEach((p) => commands.push({ id: `person:${p.key}`, group: "Go to", label: p.name, icon: <Icons.account />, keywords: `person people ${p.email ?? ""}`, run: () => goTo({ type: "person", key: p.key }) }));
+    allCompanies.forEach((c) => {
+      const cid = c.id || `co_dom_${c.domain}`;
+      commands.push({ id: `company:${cid}`, group: "Go to", label: c.name, icon: <Icons.folder />, keywords: `company ${c.domain}`, run: () => goTo({ type: "company", domain: cid }) });
+    });
     (snap?.tags ?? []).forEach((t) => commands.push({ id: `tag:${t.name}`, group: "Go to", label: `#${t.name}`, icon: <Icons.tag />, keywords: "tag", run: () => goTo({ type: "tag", name: t.name }) }));
     commands.push(
-      { id: "space", group: "Go to", label: "Space", icon: <Icons.space />, run: () => legacy("space") },
       { id: "ai-apps", group: "Go to", label: "AI apps (MCP)", icon: <Icons.mcpLogo />, keywords: "settings mcp claude codex cursor connect local ai", run: openAIApps },
       { id: "insights", group: "Go to", label: "Insights", icon: <Icons.insights />, keywords: "stats apps speaking time words", run: openInsights },
       { id: "vault", group: "Go to", label: "Vault", icon: <Icons.vault />, keywords: "transcripts archive", run: openVault },
-      { id: "vocabulary", group: "Go to", label: "Vocabulary", icon: <Icons.words />, keywords: "settings dictionary words", run: () => openSettings("vocabulary") },
-      { id: "account", group: "Go to", label: "Backup & Support", icon: <Icons.download />, keywords: "backup vault export import support offline", run: () => openSettings("account") },
+      { id: "writing", group: "Go to", label: "Dictation › Writing", icon: <Icons.pen />, keywords: "polish smart links personalization style writing", run: () => openSettings("writing") },
+      { id: "privacy", group: "Go to", label: "Privacy", icon: <Icons.shield />, keywords: "retention excluded apps hipaa local api personalization memory share correction examples reset learned memory", run: () => openSettings("privacy") },
+      { id: "privacy:share-correction-examples", group: "Go to", label: "Share correction examples", icon: <Icons.shield />, keywords: "personalization privacy cloud correction examples snippets redaction hipaa", run: () => openSettings("privacy", { anchor: "personalization" }) },
+      { id: "privacy:reset-learned-memory", group: "Go to", label: "Reset learned memory", icon: <Icons.shield />, keywords: "personalization clear reset memory habits formatting privacy", run: () => openSettings("privacy", { anchor: "personalization" }) },
+      { id: "vocabulary", group: "Go to", label: "Dictation › Vocabulary", icon: <Icons.words />, keywords: "settings dictionary words vocabulary auto-learn learned terms suppress restore", run: () => openSettings("vocabulary") },
+      { id: "vocabulary:learned-terms", group: "Go to", label: "Learned terms", icon: <Icons.words />, keywords: "personalization dictionary vocabulary learned from your use suppress turn off restore", run: () => openSettings("vocabulary", { anchor: "learned-terms" }) },
+      { id: "account", group: "Go to", label: "Support & Backup", icon: <Icons.support />, keywords: "backup vault export import support offline diagnostics", run: () => openSettings("account") },
     );
   }
   const mcpActive = Boolean(mcpStatus?.active);
@@ -552,13 +2079,26 @@ export function App() {
     : mcpHealth === "ok" ? "AI apps connected" : mcpHealth === "warn" ? "An AI app needs a refresh" : mcpHealth === "error" ? "Resonant's MCP server isn't answering" : "AI apps (MCP)";
   const effectiveMicName = activeMicName ?? (meetings.recording ? live?.micName ?? null : null);
 
+  const visibleNav = nav.filter(
+    ([key]) =>
+      key === "all" ||
+      !hiddenShortcuts.includes(key) ||
+      key === pinnedHiddenShortcut
+  );
+
   return (
-    <Tooltip.Provider delay={250}>
+    <AppContextMenuHost resolveMenu={resolveMenu}>
       <div className={"win" + (sidebarInline ? "" : " no-side") + (drawerOpen ? " drawer-open" : "")}>
         {drawerOpen && <div className="drawer-scrim" onClick={() => setDrawerOpen(false)} aria-hidden="true" />}
         <aside className="side" ref={sideRef} aria-label="Sidebar" {...(!sidebarInline && !drawerOpen ? { inert: true } : {})}>
           <div className="titlebar side-tb" data-drag>
-            <button className="tb-btn" onClick={toggleSidebar} aria-label={drawerOpen ? "Close sidebar" : "Hide sidebar"} title={`${drawerOpen ? "Close" : "Hide"} sidebar (⌘\\)`}><Icons.sidebar /></button>
+            {onWindows && (
+              <span className="win-brand" aria-hidden="true">
+                <Mark size={18} />
+                <span>Resonant</span>
+              </span>
+            )}
+            <button className="tb-btn" onClick={toggleSidebar} aria-label={drawerOpen ? "Close sidebar" : "Hide sidebar"} title={`${drawerOpen ? "Close" : "Hide"} sidebar (${sidebarKey})`}><Icons.sidebar /></button>
           </div>
           {sideMode === "settings" ? (
             <>
@@ -568,8 +2108,8 @@ export function App() {
               <div className={"side-scroll side-mode" + (sideAnim ? ` in-${sideAnim}` : "")} key="settings">
                 <div className="nav-h eyebrow" id="side-settings-h">Settings</div>
                 <nav className="nav" aria-labelledby="side-settings-h">
-                  {SETTINGS_PAGES.map((pg) => (
-                    <button key={pg.id} aria-current={settingsPage === pg.id ? "page" : undefined} onClick={() => openSettings(pg.id)}>
+                  {SETTINGS_PAGES.filter((pg) => !pg.hidden).map((pg) => (
+                    <button key={pg.id} aria-current={sidebarPageFor(settingsPage) === pg.id ? "page" : undefined} onClick={() => openSettings(pg.id)}>
                       {pg.icon()}<span className="nav-l">{pg.label}</span>
                     </button>
                   ))}
@@ -583,45 +2123,156 @@ export function App() {
                 <input
                   placeholder="Search"
                   value={query}
-                  onChange={(e) => { setQuery(e.target.value); if (view !== "feed") setView("feed"); }}
+                  onChange={(e) => {
+                    const nextQuery = e.target.value;
+                    setQuery(nextQuery);
+                    if (nextQuery) {
+                      if (view !== "feed") setView("feed");
+                    } else if (view === "feed") {
+                      if (scope.type === "folder") setView("project");
+                      else if (scope.type === "company") setView("company");
+                      else if (scope.type === "person") setView("person");
+                      else if (scope.type === "unfiled") setView("unfiled");
+                    }
+                  }}
                   aria-label="Search everything"
                 />
-                {!query && <button className="search-k kbd" onClick={() => setCmdkOpen(true)} aria-label="⌘K, open command menu" title="Command menu (⌘K)">⌘K</button>}
+                {!query && <button className="search-k" onClick={() => setCmdkOpen(true)} aria-label={`${modShortcut("K")}, open command menu`} title={`Command menu (${modShortcut("K")})`}><Keys size="inline" compact keys={[onWindows ? "Ctrl" : "⌘ Command", "K"]} /></button>}
               </label>
-              <div className={"side-scroll side-mode" + (sideAnim ? ` in-${sideAnim}` : "")} key="home">
+              <div className={"side-scroll side-mode" + (sideAnim ? ` in-${sideAnim}` : "")} key="home" data-ctx="sidebar">
+                {onWindows && live && live.phase && (
+                  <button
+                    type="button"
+                    className={"side-live" + (live.paused ? " paused" : live.phase === "processing" ? " processing" : live.phase === "saved" ? " saved" : "")}
+                    onClick={() => {
+                      if (live.phase === "processing" || live.phase === "error") {
+                        setScope({ type: "all" });
+                        setFilter("meeting");
+                      } else {
+                        void call("companion.mode", { mode: "panel" });
+                      }
+                    }}
+                    data-tip={live.phase === "recording" ? "Open Meeting Companion" : "View live meeting"}
+                  >
+                    <span className="side-live-top">
+                      <span className="side-live-dot" aria-hidden="true" />
+                      <span>
+                        {live.phase === "detecting" ? "Meeting detected"
+                          : live.phase === "starting" ? "Starting meeting…"
+                          : live.phase === "recording" ? (live.paused ? "Meeting paused" : "Recording meeting")
+                          : live.phase === "processing" ? "Saving meeting…"
+                          : live.phase === "saved" ? "Meeting saved"
+                          : "Meeting issue"}
+                      </span>
+                      <span className="side-live-time">
+                        {live.phase === "recording" ? liveElapsed(live, meetings.now)
+                          : live.phase === "processing" ? (live.processing?.find((p) => p.state === "active")?.title ?? "Processing")
+                          : live.phase === "saved" ? "Open"
+                          : live.phase === "detecting" ? "Start" : ""}
+                      </span>
+                    </span>
+                    <span className="side-live-title">{live.title || live.appName || "Current meeting"}</span>
+                  </button>
+                )}
                 <nav className="nav" aria-label="Browse">
-                  {nav.map(([key, label, Icon, count]) => (
-                    <button key={key} aria-current={view === "feed" && scope.type === "all" && filter === key ? "page" : undefined} onClick={() => { setScope({ type: "all" }); setFilter(key); }}>
-                      <Icon />{label}{count != null && <span className="c">{count}</span>}
+                  {visibleNav.map(([key, label, Icon, count]) => (
+                    <button
+                      key={key}
+                      data-ctx="shortcut"
+                      data-ctx-id={key}
+                      data-tip={key === "command" && commandConnection ? commandSidebarTooltip(commandConnection) : undefined}
+                      aria-current={view === "feed" && scope.type === "all" && filter === key ? "page" : undefined}
+                      onClick={() => { setScope({ type: "all" }); setFilter(key); }}
+                    >
+                      <Icon />
+                      {onWindows && key === "meeting" && liveOn
+                        ? <span className="nav-l">{label}<span className="nav-live-dot" aria-hidden="true" /></span>
+                        : label}
+                      {count != null && <span className="c">{count}</span>}
                     </button>
                   ))}
                 </nav>
                 <SidebarLibrary
-                  folders={folders}
+                  folders={sidebarFolders}
+                  projectMeetingCount={projectMeetingsTotal}
+                  templates={templates}
+                  rules={rules}
+                  unfiledCount={unfiledMeetings.length}
                   companies={snap?.companies ?? []}
                   people={snap?.people ?? []}
                   tags={snap?.tags ?? []}
                   scope={scope}
                   setScope={setScope}
-                  active={view === "feed"}
+                  active={view === "feed" || view === "project" || view === "company" || view === "person" || view === "unfiled"}
+                  sidebarOrder={snap?.sidebarOrder}
+                  onSidebarOrderChange={handleSidebarOrderChange}
+                  pendingSortSections={pendingSortSections}
+                  sidebarOrderError={sidebarOrderError}
+                  onRetrySidebarOrder={() => refreshSidebarOrder()}
+                  onDismissSidebarOrderError={() => setSidebarOrderError(null)}
                   onNewFolder={() => setNewFolderFor("sidebar")}
+                  onCreateTemplate={(t) => { void createProjectFromTemplate(t); }}
+                  onNewCompany={() => setCreatingCompanyFor("sidebar")}
                   onRename={(f) => setRenaming(f)}
+                  onRules={(f) => setRulesFolder(f)}
                   onDelete={(f) => setDeleting(f)}
+                  collapsedSections={collapsedSections}
+                  onToggleSection={toggleSectionCollapse}
+                  collapsedFolders={collapsedProjectFolders}
+                  onToggleFolderExpand={toggleProjectFolderExpand}
+                  onDropCompanyToFolder={(co, fo) => requestAssignCompanyToProject(co, fo.id)}
+                  onDropCompanyToUnassign={(co) => requestAssignCompanyToProject(co, null)}
+                  sidebarNotice={
+                    sidebarRuleNotice
+                      ? {
+                          message: sidebarRuleNotice.message,
+                          undoBusy: sidebarRuleNotice.undoBusy,
+                          onUndo: sidebarRuleNotice.undo ? () => { void handleUndoSidebarRuleNotice(); } : undefined,
+                          onDismiss: () => setSidebarRuleNotice(null),
+                        }
+                      : null
+                  }
+                  hiddenCompanies={snap?.hiddenCompanies ?? []}
+                  hiddenPeople={snap?.hiddenPeople ?? []}
+                  onSetHidden={handleSetHidden}
+                  onDeleteTag={(t) => setDeletingTag(t)}
                 />
               </div>
             </>
           )}
           {/* Utilities live in one quiet strip above you, the same in both modes. */}
-          <div className="side-tools" role="toolbar" aria-label="Insights, Vault and Settings">
-            <SideTool label="Insights" onClick={openInsights}><Icons.insights /></SideTool>
+          <div className="side-tools" role="toolbar" aria-label="Insights, Vault, Support, Discord and Settings">
+            <SideTool label="Insights" current={view === "insights"} onClick={openInsights}><Icons.insights /></SideTool>
             <SideTool label="Vault" current={view === "vault"} onClick={openVault}><Icons.vault /></SideTool>
-            <SideTool label="Settings" current={view === "settings"} onClick={() => openSettings(view === "settings" ? settingsPage : "general", { keepDrawer: true })}><Icons.gear /></SideTool>
+            <SideTool label="Support" current={view === "settings" && sidebarPageFor(settingsPage) === "account"} onClick={() => openSettings("account", { keepDrawer: true })}><Icons.support /></SideTool>
+            <SideTool label="Discord community" onClick={() => void call("app.openCommunity")}><Icons.discord /></SideTool>
+            <SideTool label="Settings" current={view === "settings" && sidebarPageFor(settingsPage) !== "account"} onClick={() => openSettings(view === "settings" ? settingsPage : "general", { keepDrawer: true })}><Icons.gear /></SideTool>
           </div>
+          {appUpdate?.available && (
+            <div className="side-upd" role="status">
+              <span className="side-upd-txt">
+                {appUpdate.canRelaunch
+                  ? "Update ready"
+                  : appUpdate.phase === "downloading"
+                    ? "Downloading update…"
+                    : `Update ${appUpdate.displayVersion ?? ""}`.trim()}
+              </span>
+              {appUpdate.canRelaunch ? (
+                <button type="button" className="btn p sm" onClick={() => void call("app.relaunchForUpdate")}>
+                  Restart
+                </button>
+              ) : (
+                <button type="button" className="btn g sm" onClick={() => openSettings("general")}>
+                  View
+                </button>
+              )}
+            </div>
+          )}
           <div className="side-foot">
             <Menu.Root>
               <Menu.Trigger className="who">
                 <span className="av">{(snap?.firstName ?? "R").slice(0, 1).toUpperCase()}</span>
-                <span className="who-t"><b>{snap?.firstName ?? "Resonant"}</b><small>On this Mac</small></span>
+                <span className="who-t"><b>{snap?.firstName ?? "Resonant"}</b><small>On {thisDevice()}</small></span>
               </Menu.Trigger>
               <Menu.Portal>
                 <Menu.Positioner side="top" align="start" sideOffset={6}>
@@ -630,7 +2281,7 @@ export function App() {
                     <div className="msep" />
                     <Menu.Item className="mi" onClick={() => openSettings("general")}><Icons.gear />Settings…</Menu.Item>
                     <Menu.Item className="mi" onClick={() => setImportOpen(true)}><Icons.download />Import from…</Menu.Item>
-                    <Menu.Item className="mi" onClick={() => openSettings("account")}><Icons.download />Backup &amp; Support</Menu.Item>
+                    <Menu.Item className="mi" onClick={() => openSettings("account")}><Icons.support />Support &amp; Backup</Menu.Item>
                     <Menu.Item className="mi" onClick={() => call("vault.reveal")}><Icons.folder />Reveal Local Vault</Menu.Item>
                     <div className="msep" />
                     <Menu.Item className="mi" onClick={() => call("app.exportDiagnostics")}>Export diagnostic report</Menu.Item>
@@ -644,36 +2295,32 @@ export function App() {
         <main className="main" {...(drawerOpen ? { inert: true } : {})}>
           <div className="titlebar" data-drag>
             <span className="tb-left">
-              {!sidebarInline && <button className="tb-btn" ref={showSidebarRef} onClick={toggleSidebar} aria-label="Show sidebar" aria-expanded={drawerOpen} title="Show sidebar (⌘\)"><Icons.sidebar /></button>}
+              {!sidebarInline && <button className="tb-btn" ref={showSidebarRef} onClick={toggleSidebar} aria-label="Show sidebar" aria-expanded={drawerOpen} title={`Show sidebar (${sidebarKey})`}><Icons.sidebar /></button>}
+              {onWindows && !sidebarInline && (
+                <span className="win-brand" aria-hidden="true">
+                  <Mark size={18} />
+                  <span>Resonant</span>
+                </span>
+              )}
             </span>
             <MeetingController
-              panelOpen={panelOpen}
-              onTogglePanel={togglePanel}
               onOpenMeetings={() => { setScope({ type: "all" }); setFilter("meeting"); }}
+              audioRecording={recording}
+              audioSource={audioSource}
+              audioStartedAt={recordingSince}
             />
             <span className="tb-right">
-              <Tooltip.Root>
-                <Tooltip.Trigger
-                  render={
-                    <button
-                      className={"mcp-pill" + (mcpActive ? " active" : "")}
-                      aria-current={view === "settings" && settingsPage === "mcp" ? "page" : undefined}
-                      onClick={() => openAIApps()}
-                      aria-label={`AI apps (MCP): ${mcpTip}`}
-                    >
-                      <Icons.mcpLogo size={16} />
-                      {mcpActive && mcpHealth !== "unknown" && mcpHealth !== "off" && <span className={"mcp-dot h-" + mcpHealth} aria-hidden="true" />}
-                    </button>
-                  }
-                />
-                <Tooltip.Portal>
-                  <Tooltip.Positioner side="bottom" align="end" sideOffset={8}>
-                    <Tooltip.Popup className="tip">
-                      {mcpTip}
-                    </Tooltip.Popup>
-                  </Tooltip.Positioner>
-                </Tooltip.Portal>
-              </Tooltip.Root>
+              <AIStatusPill compact task="meetings" onOpenSettings={() => openSettings("ai")} />
+              <button
+                className={"mcp-pill" + (mcpActive ? " active" : "")}
+                aria-current={view === "settings" && settingsPage === "mcp" ? "page" : undefined}
+                onClick={() => openAIApps()}
+                aria-label={`AI apps (MCP): ${mcpTip}`}
+                data-tip={mcpTip}
+              >
+                <Icons.mcpLogo size={16} />
+                {mcpActive && mcpHealth !== "unknown" && mcpHealth !== "off" && <span className={"mcp-dot h-" + mcpHealth} aria-hidden="true" />}
+              </button>
               <DictationStatus
                 recording={recording}
                 startedAt={recordingSince}
@@ -681,44 +2328,168 @@ export function App() {
                 micName={effectiveMicName}
                 meetingRecording={meetings.recording && !live?.paused}
               />
+              <WinCaption />
             </span>
           </div>
-          <div className={"main-body" + (panelOpen ? " with-panel" : "")}>
-            <div className={"content" + (view === "settings" ? " is-settings" : "") + (view === "meeting" && meetingId ? " is-meeting" : "")} ref={mainScroll}>
+          <div className="main-body">
+            <div
+              className={
+                "content" +
+                (view === "settings" ? " is-settings" : "") +
+                ((view === "meeting" && meetingId) || view === "project" || view === "company" || view === "person" || view === "unfiled" ? " is-meeting" : "")
+              }
+              ref={mainScroll}
+            >
               {view === "settings" ? (
-                settingsPage === "vocabulary" ? <VocabularyScreen onBack={sidebarInline ? undefined : goHome} />
-                : settingsPage === "mcp" ? <AIAppsScreen onBack={sidebarInline ? undefined : goHome} />
+                settingsPage === "mcp" ? <AIAppsScreen onBack={sidebarInline ? undefined : goHome} />
+                : settingsPage === "speech-models" ? <SpeechModelsScreen onBack={sidebarInline ? undefined : goHome} />
+                : settingsPage === "commands" ? <CommandsScreen onBack={sidebarInline ? undefined : goHome} />
                 : settingsPage === "ai" ? <AIProcessingScreen onBack={sidebarInline ? undefined : goHome} onOpenMCP={() => openAIApps()} />
+                : settingsPage === "indicators" ? <IndicatorsScreen onBack={sidebarInline ? undefined : goHome} initialAnchor={settingsAnchor} />
                 : (
                   <SettingsScreen
                     page={settingsPage}
                     onBack={sidebarInline ? undefined : goHome}
                     onOpenImport={() => setImportOpen(true)}
+                    onNavigate={(pg) => openSettings(pg)}
+                    initialAnchor={settingsAnchor}
+                    onClearedWorkspace={() => {
+                      setScope({ type: "all" });
+                      setFilter("all");
+                      void load();
+                    }}
                   />
                 )
+              ) : view === "insights" ? (
+                <InsightsScreen
+                  onBack={sidebarInline ? undefined : goHome}
+                  onOpenMeetings={() => { setScope({ type: "all" }); setFilter("meeting"); }}
+                />
               ) : view === "vault" ? (
                 <VaultScreen
                   onOpenImport={() => setImportOpen(true)}
                   onOpenMcp={() => openAIApps()}
                   onOpenSettings={() => openSettings("general")}
+                  onOpenPrivacy={() => openSettings("privacy")}
                 />
               ) : view === "meeting" && meetingId ? (
                 <MeetingDetailScreen
                   id={meetingId}
                   item={snap?.items.find((i) => i.id === meetingId)}
                   folders={folders}
+                  projectTemplates={templates}
+                  companies={allCompanies}
+                  allTags={allTags}
+                  selfEmails={selfEmailSet}
+                  initialTab={meetingOpenTab}
+                  initialQuery={meetingOpenQuery}
                   backLabel={scope.type === "folder" ? scopeFolder?.name ?? "Back"
+                    : scope.type === "unfiled" ? "Unfiled"
                     : scope.type === "person" ? scopePerson?.name ?? "Back"
                     : scope.type === "app" ? scopeApp?.name ?? "Back"
                     : scope.type === "company" ? scopeCompany?.name ?? "Back"
                     : scope.type === "tag" ? `#${scope.name}`
                     : filter === "meeting" ? "Meetings" : "Home"}
                   onBack={closeMeeting}
-                  onOpenPerson={(key) => { if (snap?.people?.some((p) => p.key === key)) goTo({ type: "person", key }); }}
+                  onOpenPerson={(key) => goTo({ type: "person", key })}
+                  onOpenScope={goTo}
+                  onAutoTagged={load}
                   onNewFolder={(x) => setNewFolderFor(x)}
                   onEditTags={(x) => setTagging(x)}
                   onDelete={handleDeleteItem}
                   onOpenSettings={() => openSettings("meetings")}
+                  onOpenAISettings={() => openSettings("ai")}
+                />
+              ) : view === "project" && scopeFolder ? (
+                <ProjectScreen
+                  key={scopeFolder.id}
+                  folder={scopeFolder}
+                  folders={sidebarFolders}
+                  rules={rules}
+                  companies={allCompanies}
+                  sidebarCompanies={snap?.companies ?? []}
+                  items={snap?.items ?? []}
+                  selfEmails={selfEmailSet}
+                  headerMenu={buildProjectMenuSpec(scopeFolder, {
+                    onOpen: () => setScope({ type: "folder", id: scopeFolder.id }),
+                    onRename: (fo) => setRenaming(fo),
+                    onRules: (fo) => setRulesFolder(fo),
+                    onDelete: (fo) => setDeleting(fo),
+                  })}
+                  rowMenuSpec={(it) => rowMenuSpecFor(it)}
+                  onBack={goHome}
+                  onOpenCompany={(cid) => setScope({ type: "company", domain: cid })}
+                  onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
+                  onAsk={(mtgs) => askAboutItems(mtgs)}
+                  onAddCompany={(co) => requestAssignCompanyToProject(co, scopeFolder.id)}
+                  onRemoveCompany={(co) => requestAssignCompanyToProject(co, null)}
+                  onOpenRules={() => setRulesFolder(scopeFolder)}
+                />
+              ) : view === "company" && scopeCompany ? (
+                <CompanyScreen
+                  key={scopeCompany.id || `co_dom_${scopeCompany.domain}`}
+                  company={scopeCompany}
+                  companies={allCompanies}
+                  people={allPeople}
+                  items={snap?.items ?? []}
+                  folders={folders}
+                  assignedFolder={(() => {
+                    const r = findCompanyProjectRule(scopeCompany, rules, liveFolderIds);
+                    return r ? folders.find((f) => f.id === r.folderId) ?? null : null;
+                  })()}
+                  selfEmails={selfEmailSet}
+                  ownDomains={snap?.ownDomains ?? []}
+                  headerMenu={companyMenuSpec(scopeCompany)}
+                  rowMenuSpec={(it) => rowMenuSpecFor(it)}
+                  pendingAction={
+                    pendingCompanyAction?.companyId === (scopeCompany.id || `co_dom_${scopeCompany.domain}`)
+                      ? pendingCompanyAction.action
+                      : null
+                  }
+                  onClearPendingAction={() => setPendingCompanyAction(null)}
+                  onBack={goHome}
+                  onOpenPerson={(key) => setScope({ type: "person", key })}
+                  onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
+                  onRemoveDomain={(dom) => handleRemoveCompanyDomain(scopeCompany.id || `co_dom_${scopeCompany.domain}`, dom)}
+                  onAssignToProject={(folderId) => requestAssignCompanyToProject(scopeCompany, folderId)}
+                  onAsk={() => {
+                    const cid = scopeCompany.id || `co_dom_${scopeCompany.domain}`;
+                    askAboutItems((snap?.items ?? []).filter((it) => (it.companyIds ?? []).includes(cid)));
+                  }}
+                />
+              ) : view === "person" && scopePerson ? (
+                <PersonScreen
+                  key={scopePerson.key.toLowerCase()}
+                  person={scopePerson}
+                  allPeople={allPeople}
+                  companies={allCompanies}
+                  items={snap?.items ?? []}
+                  folders={folders}
+                  selfEmails={selfEmailSet}
+                  headerMenu={personMenuSpec(scopePerson)}
+                  rowMenuSpec={(it) => rowMenuSpecFor(it)}
+                  onBack={goHome}
+                  onOpenPerson={(key) => setScope({ type: "person", key })}
+                  onOpenCompany={(cid) => setScope({ type: "company", domain: cid })}
+                  onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
+                  onAsk={() => {
+                    askAboutItems(
+                      (snap?.items ?? []).filter((it) =>
+                        (it.people ?? []).some((p) => (p.email?.toLowerCase() ?? p.name?.toLowerCase()) === scopePerson.key.toLowerCase())
+                      )
+                    );
+                  }}
+                />
+              ) : view === "unfiled" ? (
+                <UnfiledScreen
+                  meetings={unfiledMeetings}
+                  folders={folders}
+                  templates={templates}
+                  selfEmails={selfEmailSet}
+                  rowMenuSpec={(it) => rowMenuSpecFor(it)}
+                  onBack={goHome}
+                  onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
+                  onNewProjectForItem={(it) => setNewFolderFor(it)}
                 />
               ) : (
                 <section className="col">
@@ -726,67 +2497,100 @@ export function App() {
                     <>
                       <span className="eyebrow">{new Date().toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}</span>
                       <h1>{greeting()}{snap?.firstName ? `, ${snap.firstName}` : ""}. <span>{(snap?.wordsToday ?? 0).toLocaleString()} words today.</span></h1>
+                      {showCommands && commandConnection && (
+                        <div className="home-cmd-wrap">
+                          <button
+                            type="button"
+                            className={"home-cmd-pill" + (commandConnection.status === "warn" ? " warn" : "")}
+                            onClick={() => openSettings("commands")}
+                            data-tip={commandConnectionTooltip(commandConnection, hotkey.commandKeys)}
+                            aria-label={`Commands connected to ${commandConnection.name}${commandConnection.statusNote ? `, ${commandConnection.statusNote}` : commandConnection.detail ? `, ${commandConnection.detail}` : ""}. Open Command settings`}
+                          >
+                            <span className={"home-cmd-dot s-" + commandConnection.status} aria-hidden="true" />
+                            <span className="home-cmd-k">Commands</span>
+                            <span className="home-cmd-sep" aria-hidden="true">→</span>
+                            <span className="home-cmd-target">
+                              <BotLogo id={commandConnection.targetId} name={commandConnection.name} preset={commandConnection.preset} size={14} />
+                              <span className="home-cmd-name">{commandConnection.name}</span>
+                            </span>
+                            {(commandConnection.statusNote || commandConnection.detail) && (
+                              <span className={"home-cmd-meta" + (commandConnection.statusNote ? " warn" : "")}>
+                                {commandConnection.statusNote ?? commandConnection.detail}
+                              </span>
+                            )}
+                            {commandConnection.extraCount > 0 && (
+                              <span className="home-cmd-more">+{commandConnection.extraCount}</span>
+                            )}
+                            <span className="home-cmd-chev" aria-hidden="true"><Icons.chev /></span>
+                          </button>
+                          {filter === "command" && (
+                            <span className="home-cmd-hk">
+                              <Keys verb={hotkey.verb} keys={hotkey.commandKeys} size="inline" />
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {!query && isYoungVault(snap?.counts) && (
+                        <HomeWelcome onOpenVault={openVault} onOpenSupport={() => openSettings("account")} />
+                      )}
                     </>
                   ) : (
                     <>
-                      {scope.type !== "person" && (
-                        <span className="eyebrow">{scope.type === "folder" ? "Folder" : scope.type === "app" ? "App" : scope.type === "company" ? "Company" : "Tag"}</span>
-                      )}
+                      <span className="eyebrow">{scope.type === "folder" ? "Project" : scope.type === "app" ? "App" : "Tag"}</span>
                       <h1>
-                        {scope.type === "person" && scopePerson && <PersonFace className="face h1-face" name={scopePerson.name} email={scopePerson.email} letters={2} />}
-                        {scope.type === "company" && scopeCompany && <CompanyMark className="h1-co" size={28} domain={scopeCompany.domain} name={scopeCompany.name} />}
-                        {scope.type === "folder" ? scopeFolder?.name : scope.type === "app" ? scopeApp?.name : scope.type === "tag" ? `#${scope.name}` : scope.type === "company" ? scopeCompany?.name : scopePerson?.name}{" "}
-                        <span>{itemCount(groups.reduce((n, g) => n + g.items.length, 0))}</span>
+                        {scope.type === "folder" ? scopeFolder?.name : scope.type === "app" ? scopeApp?.name : `#${scope.type === "tag" ? scope.name : ""}`}{" "}
+                        <span>
+                          {(() => {
+                            const n = groups.reduce((acc, g) => acc + g.items.length, 0);
+                            return scope.type === "folder" ? `${n} ${n === 1 ? "meeting" : "meetings"}` : itemCount(n);
+                          })()}
+                        </span>
                       </h1>
-                      {scope.type === "person" && scopePerson?.email && <p className="person-email">{scopePerson.email}</p>}
-                      {scope.type === "company" && scopeCompany && (
-                        <>
-                          <p className="person-email">{scopeCompany.domain}</p>
-                          {companyPeople.length > 0 && (
-                            <ul className="co-people" aria-label={`People at ${scopeCompany.name}`}>
-                              {companyPeople.map((p) => {
-                                const known = snap?.people?.some((x) => x.key === p.key);
-                                const body = <><PersonFace className="face" name={p.name} email={p.email} letters={2} /><span className="co-p-n">{p.name ?? p.email}</span><span className="co-p-c">{p.count}</span></>;
-                                return (
-                                  <li key={p.key}>
-                                    {known ? <button onClick={() => goTo({ type: "person", key: p.key })} title={p.email ?? undefined}>{body}</button>
-                                      : <span className="co-p" title={p.email ?? undefined}>{body}</span>}
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          )}
-                        </>
-                      )}
+                      {scope.type === "tag" && <SectionWelcome section="tags" />}
                     </>
                   )}
 
-                  <div className="tabs-bar">
-                    <Tabs.Root value={filter} onValueChange={(v) => setFilter(v as Filter)}>
-                      <Tabs.List className="tabs">
-                        <Tabs.Tab className="tab" value="all">All</Tabs.Tab>
-                        <Tabs.Tab className="tab" value="dictation">Dictations</Tabs.Tab>
-                        <Tabs.Tab className="tab" value="meeting">Meetings</Tabs.Tab>
-                        <Tabs.Tab className="tab" value="memo">Memos</Tabs.Tab>
-                        <Tabs.Indicator className="tab-ind" />
-                      </Tabs.List>
-                    </Tabs.Root>
-                    {filter !== "all" && (
-                      <IconTip label={FILTER_SETTINGS[filter].label} side="top">
-                        <button type="button" className="tabs-gear" aria-label={FILTER_SETTINGS[filter].label} onClick={() => openSettings(FILTER_SETTINGS[filter].page)}>
-                          <Icons.gear />
-                        </button>
-                      </IconTip>
-                    )}
-                  </div>
+                  {scope.type !== "folder" && (
+                    <div className="tabs-bar">
+                      <Tabs.Root value={filter} onValueChange={(v) => setFilter(v as Filter)}>
+                        <Tabs.List className="tabs">
+                          <Tabs.Tab className="tab" value="all">All</Tabs.Tab>
+                          <Tabs.Tab className="tab" value="dictation">Dictations</Tabs.Tab>
+                          {showCommands && <Tabs.Tab className="tab" value="command">Commands</Tabs.Tab>}
+                          <Tabs.Tab className="tab" value="meeting">Meetings</Tabs.Tab>
+                          <Tabs.Tab className="tab" value="memo">Memos</Tabs.Tab>
+                          <Tabs.Indicator className="tab-ind" />
+                        </Tabs.List>
+                      </Tabs.Root>
+                      {filter !== "all" && (
+                        <IconTip label={FILTER_SETTINGS[filter].label}>
+                          <button type="button" className="tabs-gear" aria-label={FILTER_SETTINGS[filter].label} onClick={() => openSettings(FILTER_SETTINGS[filter].page)}>
+                            <Icons.gear />
+                          </button>
+                        </IconTip>
+                      )}
+                    </div>
+                  )}
 
                   {snap && groups.length === 0 && (
                     <div className="empty">
                       {query ? <>Nothing matches “{query}”.</>
                         : tagQuery(query) !== null ? <>No items tagged “{query.trim()}”.</>
-                        : scope.type === "folder" ? <>No meetings here yet. Drag a meeting onto the folder in the sidebar, or pick it in a meeting’s ⋯ menu.</>
+                        : scope.type === "folder" ? <>No meetings here yet. Drag a meeting or a company onto the project in the sidebar, or pick it in a meeting’s ⋯ menu.</>
+                        : scope.type === "all" && filter === "meeting" ? (
+                          <div className="empty-action">
+                            <span>No meetings yet.</span>
+                            {!liveOn && <button className="mc-btn rec" onClick={() => meetings.record()} disabled={meetings.busy}><span className="dot" />Record a meeting</button>}
+                          </div>
+                        )
                         : scope.type !== "all" ? <>Nothing here yet.</>
-                        : <>Nothing here yet. Hold <span className="kbd">fn</span> anywhere and start talking.</>}
+                        : filter === "command" ? (
+                          <>No commands yet. {hotkey.verb === "Tap" ? "Press" : "Hold"} <Keys size="inline" keys={hotkey.commandKeys} /> anywhere to send a voice command{commandConnection ? ` to ${commandConnection.name}` : ""}.</>
+                        )
+                        : filter === "memo" ? (hotkey.memoAvailable
+                          ? <>No memos yet. {hotkey.verb === "Tap" ? "Press" : "Hold"} <Keys size="inline" keys={hotkey.memoKeys} /> anywhere and start talking.</>
+                          : <>No memos yet. The memo shortcut is off while Control is a trigger key; choose another trigger in Dictation settings.</>)
+                        : <>Nothing here yet. {hotkey.verb} <Keys size="inline" keys={[hotkey.trigger]} /> anywhere and start talking.</>}
                     </div>
                   )}
                   {groups.map((g) => (
@@ -794,10 +2598,30 @@ export function App() {
                       <div className="group-h eyebrow"><span>{g.label}</span><span>{g.items.length}</span></div>
                       <div className="rows">
                         {g.items.map((it) => (
-                          <Row key={it.id} it={it} open={openId === it.id} onToggle={() => it.kind === "meeting" ? openMeeting(it.id) : setOpenId(openId === it.id ? null : it.id)}
-                            folders={folders} onNewFolder={(x) => setNewFolderFor(x)} onEditTags={(x) => setTagging(x)}
-                            onDelete={handleDeleteItem} onAutoTagged={load}
-                            dismissed={dismissedSugg.has(it.id)} onDismiss={() => setDismissedSugg(new Set(dismissedSugg).add(it.id))} />
+                          <Row
+                            key={it.id}
+                            it={it}
+                            open={openId === it.id}
+                            onToggle={() => (it.kind === "meeting" ? openMeeting(it.id, "notes") : setOpenId(openId === it.id ? null : it.id))}
+                            onOpenTranscript={it.kind === "meeting" ? () => openMeeting(it.id, "transcript") : undefined}
+                            onAsk={it.kind === "meeting" && it.hasTranscript ? () => {
+                              openMeeting(it.id, "transcript");
+                              requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("resonant:focus-ask"))));
+                            } : undefined}
+                            folders={folders}
+                            companies={allCompanies}
+                            allTags={allTags}
+                            selfEmails={selfEmailSet}
+                            showCompanyLabels={scope.type === "folder"}
+                            hideFolderId={scope.type === "folder" ? scope.id : undefined}
+                            commandTargets={commandTargets ?? undefined}
+                            commandsEnabled={showCommands}
+                            onOpenScope={goTo}
+                            onNewFolder={(x) => setNewFolderFor(x)}
+                            onEditTags={(x) => setTagging(x)}
+                            onDelete={handleDeleteItem}
+                            onAutoTagged={load}
+                          />
                         ))}
                       </div>
                     </div>
@@ -805,23 +2629,86 @@ export function App() {
                 </section>
               )}
             </div>
-            {panelOpen && <MeetingPanel onClose={togglePanel} onOpenMcp={() => openAIApps()} />}
           </div>
         </main>
       </div>
       <CommandPalette open={cmdkOpen} onOpenChange={setCmdkOpen} commands={commands} items={snap?.items ?? []} onOpenItem={openItem} />
-      <FolderNameDialog open={newFolderFor !== null} onOpenChange={(o) => !o && setNewFolderFor(null)} title="New folder" submitLabel="Create folder"
-        onSubmit={(name) => call("org.createFolder", { name, ...(newFolderFor && newFolderFor !== "sidebar" ? { itemId: newFolderFor.id } : {}) })} />
+      <FolderNameDialog
+        open={newFolderFor !== null}
+        onOpenChange={(o) => !o && setNewFolderFor(null)}
+        title="New project"
+        submitLabel="Create project"
+        onSubmit={(name) => call("org.createFolder", { name, ...(newFolderFor && newFolderFor !== "sidebar" ? { itemId: newFolderFor.id } : {}) })}
+      />
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImported={load} />
-      <FolderNameDialog open={renaming !== null} onOpenChange={(o) => !o && setRenaming(null)} title="Rename folder" submitLabel="Rename" initial={renaming?.name ?? ""}
-        onSubmit={(name) => call("org.renameFolder", { folderId: renaming!.id, name })} />
+      <FolderNameDialog
+        open={renaming !== null}
+        onOpenChange={(o) => !o && setRenaming(null)}
+        title="Rename project"
+        submitLabel="Rename"
+        initial={renaming?.name ?? ""}
+        onSubmit={(name) => call("org.renameFolder", { folderId: renaming!.id, name })}
+      />
       <DeleteFolderDialog folder={deleting} onOpenChange={(o) => !o && setDeleting(null)} />
-      <DeleteItemDialog item={deletingItem} onOpenChange={(o) => !o && setDeletingItem(null)} onDeleted={() => {
-        if (deletingItem && openId === deletingItem.id) setOpenId(null);
-        if (deletingItem && view === "meeting" && meetingId === deletingItem.id) closeMeeting();
-        load();
-      }} />
-      <TagDialog item={tagging} allTags={snap?.tags ?? []} onOpenChange={(o) => !o && setTagging(null)} />
-    </Tooltip.Provider>
+      <FilingRulesDialog
+        folder={rulesFolder}
+        rules={rules}
+        templates={templates}
+        companies={allCompanies}
+        people={allPeople}
+        items={snap?.items ?? []}
+        onOpenChange={(o) => !o && setRulesFolder(null)}
+      />
+      <TagRenameDialog tag={renamingTag} onOpenChange={(o) => !o && setRenamingTag(null)} />
+      <DeleteTagDialog tag={deletingTag} onOpenChange={(o) => { if (!o) { setDeletingTag(null); void load().catch(() => {}); } }} />
+      <NewCompanyDialog
+        target={creatingCompanyFor}
+        people={allPeople}
+        onOpenChange={(o) => !o && setCreatingCompanyFor(null)}
+        onCreated={(cid) => { void openCompanyAfterRefresh(cid); }}
+      />
+      <MergeCompanyDialog
+        source={mergingCompany}
+        companies={allCompanies}
+        onOpenChange={(o) => !o && setMergingCompany(null)}
+        onMerged={(intoId) => {
+          if (scope.type === "company") void openCompanyAfterRefresh(intoId);
+          else void load();
+        }}
+      />
+      <AssignCompanyToProjectDialog
+        company={pendingCompanyAssign?.company ?? null}
+        targetFolder={pendingCompanyAssign?.targetFolder ?? null}
+        previousFolder={pendingCompanyAssign?.previousFolder ?? null}
+        impact={pendingCompanyAssign?.impact ?? null}
+        busy={assignCompanyBusy}
+        onConfirm={(opts) => {
+          if (!pendingCompanyAssign) return;
+          void executeAssignCompanyToProject(
+            pendingCompanyAssign.company,
+            pendingCompanyAssign.targetFolder.id,
+            opts.applyToExisting && !pendingCompanyAssign.impact.isLargeImpact
+              ? { ...opts, maxAffectedCount: LARGE_IMPACT_THRESHOLD - 1 }
+              : opts,
+          );
+        }}
+        onCancel={() => setPendingCompanyAssign(null)}
+      />
+      <DeleteItemDialog
+        item={deletingItem}
+        onOpenChange={(o) => !o && setDeletingItem(null)}
+        onDeleted={() => {
+          if (deletingItem && openId === deletingItem.id) setOpenId(null);
+          if (deletingItem && view === "meeting" && meetingId === deletingItem.id) closeMeeting();
+          load();
+        }}
+      />
+      <TagDialog
+        item={tagging ? snap?.items.find((i) => i.id === tagging.id) ?? tagging : null}
+        allTags={snap?.tags ?? []}
+        onChanged={load}
+        onOpenChange={(o) => !o && setTagging(null)}
+      />
+    </AppContextMenuHost>
   );
 }

@@ -182,7 +182,7 @@ final class LocalAIMeetingRefinerTests: XCTestCase {
         **Alice** (00:00:14)
         Thanks for having me.
         """
-        let lines = MeetingTranscriptPanelView.parseUtteranceLines(from: content, speakerAliases: [:])
+        let lines = MeetingTranscriptSupport.parseUtteranceLines(from: content, speakerAliases: [:])
         XCTAssertEqual(lines.count, 2)
         XCTAssertEqual(lines[0].speakerLabel(using: [:]), "You")
         XCTAssertEqual(lines[1].speakerLabel(using: [:]), "Alice")

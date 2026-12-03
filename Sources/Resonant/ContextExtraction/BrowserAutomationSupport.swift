@@ -1,11 +1,145 @@
 import AppKit
 import Carbon
 import Foundation
+import os
+
+final class BoundedSerialExecutor: @unchecked Sendable {
+    enum BusyPolicy: Sendable {
+        case dropWhenBusy
+        case waitWhenBusy
+    }
+
+    private let queue: DispatchQueue
+    private let condition = NSCondition()
+    private let defaultBusyPolicy: BusyPolicy
+    private let onIdleBeforePriorityWakeForTesting: (@Sendable () -> Void)?
+    private var isInFlight = false
+    private var waitingPriorityCount = 0
+
+    init(
+        label: String,
+        dropsWhenBusy: Bool = true,
+        onIdleBeforePriorityWakeForTesting: (@Sendable () -> Void)? = nil
+    ) {
+        self.queue = DispatchQueue(label: label, qos: .utility, autoreleaseFrequency: .workItem)
+        self.defaultBusyPolicy = dropsWhenBusy ? .dropWhenBusy : .waitWhenBusy
+        self.onIdleBeforePriorityWakeForTesting = onIdleBeforePriorityWakeForTesting
+    }
+
+    func run(
+        timeout: TimeInterval,
+        busyPolicy: BusyPolicy? = nil,
+        operation: @escaping @Sendable () -> String?
+    ) -> String? {
+        execute(
+            timeout: timeout,
+            busyPolicy: busyPolicy ?? defaultBusyPolicy,
+            waitForCompletionAfterAdmission: false,
+            operation: operation
+        )
+    }
+
+    func runAfterAdmitting(
+        admissionTimeout: TimeInterval,
+        busyPolicy: BusyPolicy = .waitWhenBusy,
+        operation: @escaping @Sendable () -> String?
+    ) -> String? {
+        execute(
+            timeout: admissionTimeout,
+            busyPolicy: busyPolicy,
+            waitForCompletionAfterAdmission: true,
+            operation: operation
+        )
+    }
+
+    private func execute(
+        timeout: TimeInterval,
+        busyPolicy: BusyPolicy,
+        waitForCompletionAfterAdmission: Bool,
+        operation: @escaping @Sendable () -> String?
+    ) -> String? {
+        let clampedTimeout = max(0, timeout)
+        let deadlineDate = Date(timeIntervalSinceNow: clampedTimeout)
+        condition.lock()
+        switch busyPolicy {
+        case .dropWhenBusy:
+            guard !isInFlight && waitingPriorityCount == 0 else {
+                condition.unlock()
+                return nil
+            }
+        case .waitWhenBusy:
+            waitingPriorityCount += 1
+            while isInFlight {
+                if !condition.wait(until: deadlineDate) {
+                    waitingPriorityCount -= 1
+                    condition.unlock()
+                    return nil
+                }
+            }
+            waitingPriorityCount -= 1
+        }
+        isInFlight = true
+        condition.unlock()
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let resultBox = OSAllocatedUnfairLock<String?>(initialState: nil)
+        queue.async { [condition] in
+            let output = operation()
+            resultBox.withLock { $0 = output }
+            condition.lock()
+            self.isInFlight = false
+            let hook = self.onIdleBeforePriorityWakeForTesting
+            if hook == nil {
+                condition.broadcast()
+            }
+            condition.unlock()
+            if let hook {
+                hook()
+                condition.lock()
+                condition.broadcast()
+                condition.unlock()
+            }
+            semaphore.signal()
+        }
+
+        if waitForCompletionAfterAdmission {
+            semaphore.wait()
+        } else {
+            let remaining = max(0, deadlineDate.timeIntervalSinceNow)
+            guard semaphore.wait(timeout: .now() + remaining) == .success else {
+                return nil
+            }
+        }
+        return resultBox.withLock { $0 }
+    }
+
+    var waitingPriorityCountForTesting: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return waitingPriorityCount
+    }
+
+    func waitForIdleForTesting() {
+        queue.sync {}
+    }
+}
 
 enum BrowserAutomationSupport {
     struct TabContext: Equatable {
         let windowTitle: String?
         let browserURL: String?
+    }
+
+    struct AllTabSnapshot: Equatable {
+        let tabs: [TabContext]
+        let readableTabCount: Int
+        let hadUnreadableTabs: Bool
+
+        init(tabs: [TabContext], readableTabCount: Int? = nil, hadUnreadableTabs: Bool) {
+            self.tabs = tabs
+            self.readableTabCount = readableTabCount ?? tabs.count
+            self.hadUnreadableTabs = hadUnreadableTabs
+        }
     }
 
     struct MediaTabSession: Equatable, Hashable {
@@ -31,7 +165,9 @@ enum BrowserAutomationSupport {
     }
 
     private static let fieldSeparator = "\u{1F}"
+    static let unreadableTabSentinel = "__RESONANT_UNREADABLE_TAB__"
     private static let chromiumBundleIDs: Set<String> = [
+        "com.aircbrowser.airc",
         "com.brave.browser",
         "com.brave.browser.beta",
         "com.duckduckgo.macos.browser",
@@ -47,9 +183,13 @@ enum BrowserAutomationSupport {
         "com.apple.safari",
         "com.apple.safaritechnologypreview",
     ]
-    private static let appleScriptQueue = DispatchQueue(
-        label: "com.resonance.resonant.browser-automation"
+    private static let scriptExecutor = BoundedSerialExecutor(
+        label: "com.resonance.resonant.browser-automation.script",
+        dropsWhenBusy: true
     )
+    private static let activeTabScriptTimeoutSeconds = 2
+    private static let multiTabScriptTimeoutSeconds = 3
+    private static let callerTimeoutSeconds: TimeInterval = 3.5
 
     static func fallbackContext(
         bundleId: String?,
@@ -77,14 +217,14 @@ enum BrowserAutomationSupport {
     }
 
     static func activeTabContext(bundleId: String?) -> TabContext? {
-        activeTabContext(bundleId: bundleId, allowUserPrompt: true, runner: runAppleScript)
+        activeTabContext(bundleId: bundleId, allowUserPrompt: true, runner: runInteractiveAppleScript)
     }
 
     static func activeTabContext(bundleId: String?, allowUserPrompt: Bool) -> TabContext? {
         activeTabContext(
             bundleId: bundleId,
             allowUserPrompt: allowUserPrompt,
-            runner: runAppleScript
+            runner: allowUserPrompt ? runInteractiveAppleScript : runBackgroundAppleScript
         )
     }
 
@@ -117,7 +257,11 @@ enum BrowserAutomationSupport {
     }
 
     static func allTabContexts(bundleId: String?, allowUserPrompt: Bool = true) -> [TabContext] {
-        allTabContexts(bundleId: bundleId, allowUserPrompt: allowUserPrompt, runner: runAppleScript)
+        allTabContexts(
+            bundleId: bundleId,
+            allowUserPrompt: allowUserPrompt,
+            runner: allowUserPrompt ? runInteractiveAppleScript : runBackgroundAppleScript
+        )
     }
 
     static func allTabContexts(
@@ -125,22 +269,38 @@ enum BrowserAutomationSupport {
         allowUserPrompt: Bool = true,
         runner: (String) -> String?
     ) -> [TabContext] {
+        allTabSnapshot(bundleId: bundleId, allowUserPrompt: allowUserPrompt, runner: runner).tabs
+    }
+
+    static func allTabSnapshot(bundleId: String?, allowUserPrompt: Bool = true) -> AllTabSnapshot {
+        allTabSnapshot(
+            bundleId: bundleId,
+            allowUserPrompt: allowUserPrompt,
+            runner: allowUserPrompt ? runInteractiveAppleScript : runBackgroundAppleScript
+        )
+    }
+
+    static func allTabSnapshot(
+        bundleId: String?,
+        allowUserPrompt: Bool = true,
+        runner: (String) -> String?
+    ) -> AllTabSnapshot {
         guard let browser = scriptableBrowser(for: bundleId) else {
-            return []
+            return AllTabSnapshot(tabs: [], hadUnreadableTabs: true)
         }
         guard allowUserPrompt || hasAutomationConsent(for: browser) else {
-            return []
+            return AllTabSnapshot(tabs: [], hadUnreadableTabs: true)
         }
 
         guard let output = runner(allTabsScriptSource(for: browser)) else {
-            return []
+            return AllTabSnapshot(tabs: [], hadUnreadableTabs: true)
         }
 
-        return parseTabContexts(output)
+        return parseAllTabSnapshot(output)
     }
 
     static func mediaPlaybackState(bundleId: String?) -> MediaPlaybackState {
-        mediaPlaybackState(bundleId: bundleId, runner: runAppleScript)
+        mediaPlaybackState(bundleId: bundleId, runner: runInteractiveAppleScript)
     }
 
     static func mediaPlaybackState(
@@ -159,7 +319,7 @@ enum BrowserAutomationSupport {
     }
 
     static func pauseMedia(bundleId: String?) -> Bool {
-        pauseMedia(bundleId: bundleId, runner: runAppleScript)
+        pauseMedia(bundleId: bundleId, runner: runInteractiveMutationAppleScript)
     }
 
     static func pauseMedia(
@@ -171,7 +331,7 @@ enum BrowserAutomationSupport {
     }
 
     static func resumeMedia(bundleId: String?) -> Bool {
-        resumeMedia(bundleId: bundleId, runner: runAppleScript)
+        resumeMedia(bundleId: bundleId, runner: runInteractiveMutationAppleScript)
     }
 
     static func resumeMedia(
@@ -183,7 +343,7 @@ enum BrowserAutomationSupport {
     }
 
     static func pauseSupportedMediaTabs(bundleId: String?) -> [MediaTabSession] {
-        pauseSupportedMediaTabs(bundleId: bundleId, runner: runAppleScript)
+        pauseSupportedMediaTabs(bundleId: bundleId, runner: runInteractiveMutationAppleScript)
     }
 
     static func pauseSupportedMediaTabs(
@@ -203,7 +363,7 @@ enum BrowserAutomationSupport {
     }
 
     static func resumeMediaTab(bundleId: String?, browserURL: String) -> Bool {
-        resumeMediaTab(bundleId: bundleId, browserURL: browserURL, runner: runAppleScript)
+        resumeMediaTab(bundleId: bundleId, browserURL: browserURL, runner: runInteractiveMutationAppleScript)
     }
 
     static func resumeMediaTab(
@@ -230,20 +390,96 @@ enum BrowserAutomationSupport {
     }
 
     static func parseTabContext(_ output: String) -> TabContext? {
-        let fields = output.components(separatedBy: fieldSeparator)
-        guard fields.count == 2 else { return nil }
+        guard let (rawTitle, rawURL) = splitTabRow(output) else { return nil }
 
-        let title = normalizedField(fields[0])
-        let browserURL = normalizedURL(fields[1])
+        let title = normalizedField(rawTitle)
+        let browserURL = normalizedURL(rawURL)
         guard title != nil || browserURL != nil else { return nil }
 
         return TabContext(windowTitle: title, browserURL: browserURL)
     }
 
     static func parseTabContexts(_ output: String) -> [TabContext] {
-        output
-            .split(whereSeparator: \.isNewline)
-            .compactMap { parseTabContext(String($0)) }
+        parseAllTabSnapshot(output).tabs
+    }
+
+    static func parseAllTabSnapshot(_ output: String) -> AllTabSnapshot {
+        var tabs: [TabContext] = []
+        var readableTabCount = 0
+        var hadUnreadableTabs = false
+        var pendingTitleLines: [String] = []
+
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = String(rawLine)
+            if line == unreadableTabSentinel {
+                if !pendingTitleLines.isEmpty {
+                    pendingTitleLines.removeAll(keepingCapacity: true)
+                }
+                hadUnreadableTabs = true
+                continue
+            }
+
+            guard let (rawTitlePart, rawURLField) = splitTabRow(line) else {
+                // A tab title containing an embedded LF splits across lines before the field separator.
+                pendingTitleLines.append(line)
+                continue
+            }
+
+            let rawTitle: String
+            if pendingTitleLines.isEmpty {
+                rawTitle = rawTitlePart
+            } else {
+                pendingTitleLines.append(rawTitlePart)
+                rawTitle = pendingTitleLines.joined(separator: "\n")
+                pendingTitleLines.removeAll(keepingCapacity: true)
+            }
+
+            let title = normalizedField(rawTitle)
+            if let rawURL = normalizedField(rawURLField),
+               isReadableNonWebTabURL(rawURL) {
+                // Readable internal/local browser pages (chrome://newtab/, about:blank, file://, etc.)
+                // cannot host a web meeting and must not mark the snapshot unreadable.
+                readableTabCount += 1
+            } else if let webURL = normalizedURL(rawURLField) {
+                readableTabCount += 1
+                tabs.append(TabContext(windowTitle: title, browserURL: webURL))
+            } else {
+                hadUnreadableTabs = true
+                if let title {
+                    tabs.append(TabContext(windowTitle: title, browserURL: nil))
+                }
+            }
+        }
+
+        if !pendingTitleLines.isEmpty {
+            hadUnreadableTabs = true
+        }
+
+        return AllTabSnapshot(
+            tabs: tabs,
+            readableTabCount: readableTabCount,
+            hadUnreadableTabs: hadUnreadableTabs
+        )
+    }
+
+    private static func splitTabRow(_ row: String) -> (title: String, url: String)? {
+        guard let separatorRange = row.range(of: fieldSeparator, options: .backwards) else {
+            return nil
+        }
+        return (
+            String(row[..<separatorRange.lowerBound]),
+            String(row[separatorRange.upperBound...])
+        )
+    }
+
+    private static func isReadableNonWebTabURL(_ rawURL: String) -> Bool {
+        guard let scheme = URL(string: rawURL)?.scheme?.lowercased(),
+              !scheme.isEmpty,
+              !scheme.contains(".")
+        else {
+            return false
+        }
+        return scheme != "http" && scheme != "https"
     }
 
     private static func scriptableBrowser(for bundleId: String?) -> ScriptableBrowser? {
@@ -290,61 +526,90 @@ enum BrowserAutomationSupport {
         }
 
         return """
-        tell application id "\(browser.bundleId)"
-            set tabTitle to ""
-            set tabURL to ""
+        with timeout of \(activeTabScriptTimeoutSeconds) seconds
+            tell application id "\(browser.bundleId)"
+                set tabTitle to ""
+                set tabURL to ""
         \(body)
-            return tabTitle & (ASCII character 31) & tabURL
-        end tell
+                return tabTitle & (ASCII character 31) & tabURL
+            end tell
+        end timeout
         """
     }
 
     private static func allTabsScriptSource(for browser: ScriptableBrowser) -> String {
-        let loopBody: String = switch browser.family {
-        case .chromium:
-            """
-                    repeat with tabRef in tabs of browserWindow
-                        try
-                            set tabTitle to title of tabRef
-                            set tabURL to URL of tabRef
-                            if tabTitle is not missing value or tabURL is not missing value then
-                                set end of tabContexts to ((tabTitle as text) & fieldSeparator & (tabURL as text))
+        let titleProperty = browser.family == .safari ? "name" : "title"
+        let loopBody = """
+                    try
+                        repeat with tabRef in tabs of browserWindow
+                            if (current date) >= deadlineDate then
+                                set end of tabContexts to "\(unreadableTabSentinel)"
+                                exit repeat
                             end if
-                        end try
-                    end repeat
-            """
-        case .safari:
-            """
-                    repeat with tabRef in tabs of browserWindow
-                        try
-                            set tabTitle to name of tabRef
-                            set tabURL to URL of tabRef
-                            if tabTitle is not missing value or tabURL is not missing value then
-                                set end of tabContexts to ((tabTitle as text) & fieldSeparator & (tabURL as text))
+                            set tabTitle to ""
+                            set tabURL to ""
+                            set tabReadError to false
+                            try
+                                set rawTitle to \(titleProperty) of tabRef
+                                if rawTitle is not missing value then
+                                    set tabTitle to rawTitle as text
+                                else
+                                    set tabReadError to true
+                                end if
+                            on error
+                                set tabReadError to true
+                            end try
+                            try
+                                set rawURL to URL of tabRef
+                                if rawURL is not missing value then
+                                    set tabURL to rawURL as text
+                                else
+                                    set tabReadError to true
+                                end if
+                            on error
+                                set tabReadError to true
+                            end try
+                            if (not tabReadError) and (tabTitle is not "" or tabURL is not "") then
+                                set AppleScript's text item delimiters to linefeed
+                                set titleParts to text items of tabTitle
+                                set AppleScript's text item delimiters to " "
+                                set tabTitle to titleParts as text
+                                set AppleScript's text item delimiters to ""
+                                set end of tabContexts to (tabTitle & fieldSeparator & tabURL)
+                            else
+                                set end of tabContexts to "\(unreadableTabSentinel)"
                             end if
-                        end try
-                    end repeat
+                        end repeat
+                    on error
+                        set end of tabContexts to "\(unreadableTabSentinel)"
+                    end try
             """
-        }
 
         return """
         -- resonant_all_browser_tabs
-        tell application id "\(browser.bundleId)"
-            set fieldSeparator to (ASCII character 31)
-            set tabContexts to {}
-            if (count of windows) > 0 then
-                repeat with browserWindow in windows
+        with timeout of \(multiTabScriptTimeoutSeconds) seconds
+            tell application id "\(browser.bundleId)"
+                set deadlineDate to (current date) + \(multiTabScriptTimeoutSeconds)
+                set fieldSeparator to (ASCII character 31)
+                set tabContexts to {}
+                if (count of windows) > 0 then
+                    repeat with browserWindow in windows
+                        if (current date) >= deadlineDate then
+                            set end of tabContexts to "\(unreadableTabSentinel)"
+                            exit repeat
+                        end if
         \(loopBody)
-                end repeat
-            end if
-            if (count of tabContexts) > 0 then
-                set AppleScript's text item delimiters to linefeed
-                set joinedContexts to tabContexts as text
-                set AppleScript's text item delimiters to ""
-                return joinedContexts
-            end if
-            return ""
-        end tell
+                    end repeat
+                end if
+                if (count of tabContexts) > 0 then
+                    set AppleScript's text item delimiters to linefeed
+                    set joinedContexts to tabContexts as text
+                    set AppleScript's text item delimiters to ""
+                    return joinedContexts
+                end if
+                return ""
+            end tell
+        end timeout
         """
     }
 
@@ -391,25 +656,30 @@ enum BrowserAutomationSupport {
 
         return """
         -- resonant_media_pause_supported_tabs
-        tell application id "\(browser.bundleId)"
-            set pausedURLs to {}
-            if (count of windows) > 0 then
-                repeat with browserWindow in windows
-                    repeat with tabRef in tabs of browserWindow
-                        try
+        with timeout of \(multiTabScriptTimeoutSeconds) seconds
+            tell application id "\(browser.bundleId)"
+                set deadlineDate to (current date) + \(multiTabScriptTimeoutSeconds)
+                set pausedURLs to {}
+                if (count of windows) > 0 then
+                    repeat with browserWindow in windows
+                        if (current date) >= deadlineDate then exit repeat
+                        repeat with tabRef in tabs of browserWindow
+                            if (current date) >= deadlineDate then exit repeat
+                            try
         \(loopBody)
-                        end try
+                            end try
+                        end repeat
                     end repeat
-                end repeat
-            end if
-            if (count of pausedURLs) > 0 then
-                set AppleScript's text item delimiters to linefeed
-                set joinedURLs to pausedURLs as text
-                set AppleScript's text item delimiters to ""
-                return joinedURLs
-            end if
-            return ""
-        end tell
+                end if
+                if (count of pausedURLs) > 0 then
+                    set AppleScript's text item delimiters to linefeed
+                    set joinedURLs to pausedURLs as text
+                    set AppleScript's text item delimiters to ""
+                    return joinedURLs
+                end if
+                return ""
+            end tell
+        end timeout
         """
     }
 
@@ -434,19 +704,24 @@ enum BrowserAutomationSupport {
 
         return """
         -- resonant_media_resume_matching_url
-        tell application id "\(browser.bundleId)"
-            set targetURL to "\(appleScriptQuoted(browserURL))"
-            if (count of windows) > 0 then
-                repeat with browserWindow in windows
-                    repeat with tabRef in tabs of browserWindow
-                        try
+        with timeout of \(multiTabScriptTimeoutSeconds) seconds
+            tell application id "\(browser.bundleId)"
+                set deadlineDate to (current date) + \(multiTabScriptTimeoutSeconds)
+                set targetURL to "\(appleScriptQuoted(browserURL))"
+                if (count of windows) > 0 then
+                    repeat with browserWindow in windows
+                        if (current date) >= deadlineDate then exit repeat
+                        repeat with tabRef in tabs of browserWindow
+                            if (current date) >= deadlineDate then exit repeat
+                            try
         \(loopBody)
-                        end try
+                            end try
+                        end repeat
                     end repeat
-                end repeat
-            end if
-            return "noop"
-        end tell
+                end if
+                return "noop"
+            end tell
+        end timeout
         """
     }
 
@@ -529,21 +804,51 @@ enum BrowserAutomationSupport {
         }
 
         return """
-        tell application id "\(browser.bundleId)"
+        with timeout of \(activeTabScriptTimeoutSeconds) seconds
+            tell application id "\(browser.bundleId)"
         \(body)
-            return "unknown"
-        end tell
+                return "unknown"
+            end tell
+        end timeout
         """
     }
 
-    private static func runAppleScript(_ source: String) -> String? {
-        appleScriptQueue.sync {
+    private static func runInteractiveAppleScript(_ source: String) -> String? {
+        runAppleScript(source, busyPolicy: .waitWhenBusy)
+    }
+
+    private static func runInteractiveMutationAppleScript(_ source: String) -> String? {
+        runAppleScript(source, busyPolicy: .waitWhenBusy, waitForCompletionAfterAdmission: true)
+    }
+
+    private static func runBackgroundAppleScript(_ source: String) -> String? {
+        runAppleScript(source, busyPolicy: .dropWhenBusy)
+    }
+
+    private static func runAppleScript(
+        _ source: String,
+        busyPolicy: BoundedSerialExecutor.BusyPolicy,
+        waitForCompletionAfterAdmission: Bool = false
+    ) -> String? {
+        let operation: @Sendable () -> String? = {
             var error: NSDictionary?
             guard let script = NSAppleScript(source: source) else { return nil }
             let descriptor = script.executeAndReturnError(&error)
             guard error == nil else { return nil }
             return descriptor.stringValue
         }
+        if waitForCompletionAfterAdmission {
+            return scriptExecutor.runAfterAdmitting(
+                admissionTimeout: callerTimeoutSeconds,
+                busyPolicy: busyPolicy,
+                operation: operation
+            )
+        }
+        return scriptExecutor.run(
+            timeout: callerTimeoutSeconds,
+            busyPolicy: busyPolicy,
+            operation: operation
+        )
     }
 
     private static func hasAutomationConsent(for browser: ScriptableBrowser) -> Bool {
@@ -586,6 +891,7 @@ enum BrowserAutomationSupport {
 
     private static func normalizedURL(_ field: String) -> String? {
         guard let normalizedField = normalizedField(field),
+              !isReadableNonWebTabURL(normalizedField),
               ContextExtractor.looksLikeURL(normalizedField)
         else {
             return nil

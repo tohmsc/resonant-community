@@ -7,6 +7,13 @@ final class SettingsManagerTests: XCTestCase {
 
     private let jwtToken = "header.payload.signature"
 
+    func testKeycapNameKeepsTheSideOfRightOption() {
+        XCTAssertEqual(HotkeyTrigger.rightOption.keycapName, "Right Option")
+        XCTAssertEqual(HotkeyTrigger.rightOption.shortName, "Option")
+        XCTAssertEqual(HotkeyTrigger.fn.keycapName, HotkeyTrigger.fn.shortName)
+        XCTAssertEqual(HotkeyTrigger.custom(keyCode: 62).keycapName, "Right Ctrl")
+    }
+
     func testResolvePersistedAuthStatePrefersUnifiedSession() {
         let resolved = SettingsManager.resolvePersistedAuthState(
             unifiedSession: KeychainAuthSession(
@@ -119,50 +126,6 @@ final class SettingsManagerTests: XCTestCase {
         XCTAssertFalse(Defaults[.workspaceCloudUploadEnabled])
     }
 
-    func testWebhookSecretMigratesLegacyDefaultsValueToKeychain() {
-        let originalKeychainValue = KeychainHelper.read(key: SettingsManager.meetingWebhookSecretKey)
-        let originalDefaultsValue = Defaults[.meetingWebhookSecret]
-        defer {
-            if let originalKeychainValue {
-                KeychainHelper.save(key: SettingsManager.meetingWebhookSecretKey, value: originalKeychainValue)
-            } else {
-                KeychainHelper.delete(key: SettingsManager.meetingWebhookSecretKey)
-            }
-            Defaults[.meetingWebhookSecret] = originalDefaultsValue
-        }
-
-        KeychainHelper.delete(key: SettingsManager.meetingWebhookSecretKey)
-        Defaults[.meetingWebhookSecret] = " legacy-secret "
-
-        let resolved = SettingsManager.resolvedMeetingWebhookSecret(legacyDefaultsValue: Defaults[.meetingWebhookSecret])
-
-        XCTAssertEqual(resolved, "legacy-secret")
-        XCTAssertEqual(KeychainHelper.read(key: SettingsManager.meetingWebhookSecretKey), "legacy-secret")
-        XCTAssertEqual(Defaults[.meetingWebhookSecret], "")
-    }
-
-    func testWebhookSecretPrefersKeychainAndClearsLegacyDefaultsValue() {
-        let originalKeychainValue = KeychainHelper.read(key: SettingsManager.meetingWebhookSecretKey)
-        let originalDefaultsValue = Defaults[.meetingWebhookSecret]
-        defer {
-            if let originalKeychainValue {
-                KeychainHelper.save(key: SettingsManager.meetingWebhookSecretKey, value: originalKeychainValue)
-            } else {
-                KeychainHelper.delete(key: SettingsManager.meetingWebhookSecretKey)
-            }
-            Defaults[.meetingWebhookSecret] = originalDefaultsValue
-        }
-
-        KeychainHelper.save(key: SettingsManager.meetingWebhookSecretKey, value: "keychain-secret")
-        Defaults[.meetingWebhookSecret] = "legacy-secret"
-
-        let resolved = SettingsManager.resolvedMeetingWebhookSecret(legacyDefaultsValue: Defaults[.meetingWebhookSecret])
-
-        XCTAssertEqual(resolved, "keychain-secret")
-        XCTAssertEqual(KeychainHelper.read(key: SettingsManager.meetingWebhookSecretKey), "keychain-secret")
-        XCTAssertEqual(Defaults[.meetingWebhookSecret], "")
-    }
-
     func testHotkeyAlternatesPersistAndNormalizeAgainstPrimary() {
         let settings = SettingsManager.shared
         let suite = AppDefaults.suite
@@ -260,6 +223,41 @@ final class SettingsManagerTests: XCTestCase {
 
         XCTAssertEqual(settings.pasteDeliveryMode, .directTyping)
         XCTAssertEqual(suite.string(forKey: "pasteDeliveryMode"), PasteDeliveryMode.directTyping.rawValue)
+    }
+
+    func testLiveFieldStreamingDefaultsFalsePersistsAndPostsNotification() {
+        let settings = SettingsManager.shared
+        let suite = AppDefaults.suite
+        let original = settings.liveFieldStreamingEnabled
+        defer {
+            settings.liveFieldStreamingEnabled = original
+            settings.persistUserDefaultsBackedValues()
+        }
+
+        XCTAssertFalse(Defaults.Keys.liveFieldStreamingEnabled.defaultValue)
+        XCTAssertTrue(SettingsManager.defaultsBackedKeys.contains("liveFieldStreamingEnabled"))
+        XCTAssertTrue(AppDefaults.managedKeys.contains("liveFieldStreamingEnabled"))
+
+        let expectation = expectation(description: "liveFieldStreamingChanged posted")
+        let observer = NotificationCenter.default.addObserver(
+            forName: .liveFieldStreamingChanged,
+            object: nil,
+            queue: .main
+        ) { _ in
+            expectation.fulfill()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        settings.liveFieldStreamingEnabled = true
+        wait(for: [expectation], timeout: 1.0)
+
+        XCTAssertTrue(settings.liveFieldStreamingEnabled)
+        XCTAssertTrue(Defaults[.liveFieldStreamingEnabled])
+        XCTAssertTrue(suite.bool(forKey: "liveFieldStreamingEnabled"))
+
+        suite.set(false, forKey: "liveFieldStreamingEnabled")
+        settings.persistUserDefaultsBackedValues()
+        XCTAssertTrue(suite.bool(forKey: "liveFieldStreamingEnabled"))
     }
 
     func testMeetingTimelineAutoRecordEventIDsPostChangeNotification() {

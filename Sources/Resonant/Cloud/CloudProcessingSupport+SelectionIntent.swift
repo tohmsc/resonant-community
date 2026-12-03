@@ -74,7 +74,7 @@ extension CloudProcessingSupport {
     }
 
     /// Words that point at the selected text or a part of it.
-    private static let selectedTextReference = #"this|it|that|these|those|them|everything|all of it|selected text|the (?:text|selection|selected text|sentence|sentences|paragraph|paragraphs|line|lines|word|words|wording|phrase|bullet|bullets|bullet points|list|title|heading|headings|header|intro|introduction|opening|ending|conclusion|closing|greeting|sign[\s-]?off|subject(?: line)?|tone|grammar|spelling|typos?|punctuation|formatting|capitali[sz]ation|order|first|second|third|fourth|last|final|next|previous|other)|all (?:the |of the )?(?:em|en)?[\s-]?dash(?:es)?|(?:em|en)[\s-]?dash(?:es)?|emojis?|typos|grammar|spelling|punctuation|filler|jargon|exclamation(?: marks?| points?)?|hashtags?|(?:a |an )?(?:greeting|sign[\s-]?off|subject line|title|heading|intro|summary|tl;?dr|call to action|cta)"#
+    private static let selectedTextReference = #"this|it|that|these|those|them|everything|all of it|selected text|the (?:text|selection|selected text|sentence|sentences|paragraph|paragraphs|line|lines|word|words|wording|phrase|bullet|bullets|bullet points|list|title|heading|headings|header|intro|introduction|opening|ending|conclusion|closing|greeting|sign[\s-]?off|subject(?: line)?|tone|grammar|spelling|typos?|punctuation|formatting|capitali[sz]ation|order|first|second|third|fourth|last|final|next|previous|other)|all (?:the |of the )?(?:em|en)?[\s-]?dash(?:es)?|(?:em|en)[\s-]?dash(?:es)?|line breaks?|emojis?|typos|grammar|spelling|punctuation|filler|jargon|exclamation(?: marks?| points?)?|hashtags?|(?:a |an )?(?:greeting|sign[\s-]?off|subject line|title|heading|intro|summary|tl;?dr|call to action|cta)"#
 
     private static func refersToSelectedTextEarly(_ command: String) -> Bool {
         command.matches(
@@ -100,8 +100,12 @@ extension CloudProcessingSupport {
         let wholeFragment = #"[\s.!?]*$"#
 
         // Bare style fragments: "Shorter.", "More formal.", "A bit warmer please."
+        // and verb-only "make ..." style commands ("make shorter", "make longer").
         if command.matches(
             #"^(?:(?:much|a bit|a little|slightly|even|way|bit)\s+)?(?:short(?:er)?|long(?:er)?|simpler|clearer|warmer|friendlier|punchier|tighter|crisper|snappier|softer|stronger|smoother|formal|informal|casual|professional|concise|polite|politer|(?:more|less)\s+(?:"# + writingQuality + #"))(?:,?\s+please)?"# + wholeFragment,
+            options: options
+        ) || command.matches(
+            #"^make\s+(?:(?:this|it|that|them|these|the\s+(?:text|selection|message|email))\s+)?(?:(?:a\s+bit|a\s+little|much|slightly|even|way|bit)\s+)?(?:short(?:er)?|long(?:er)?|simpler|clearer|warmer|friendlier|punchier|tighter|crisper|snappier|softer|stronger|smoother|formal|informal|casual|professional|concise|polite|politer|better|readable|to\s+the\s+point|(?:more|less)\s+(?:"# + writingQuality + #"))(?:,?\s+please)?"# + wholeFragment,
             options: options
         ) {
             return "style_fragment"
@@ -112,7 +116,11 @@ extension CloudProcessingSupport {
             return "language_fragment"
         }
 
-        if command.matches(#"^(?:tl;?\s?dr|all caps|bullet points|bulleted list|numbered list|one line|one sentence|plain english)(?:\s+(?:this|it|please))?"# + wholeFragment, options: options) {
+        if command.matches(#"^(?:tl;?\s?dr|all caps|bullet points|bulleted list|numbered list|one line|one sentence|one paragraph|unbullet|remove line breaks?|remove bullet(?: points?|s)?|plain english)(?:\s+(?:this|it|please))?"# + wholeFragment, options: options)
+            || command.matches(
+                #"^(?:make|turn|convert|format|reformat|put|join|merge|combine)\s+(?:(?:this|it|that|them|these|the\s+(?:text|selection))\s+)?(?:(?:into|in|as|to)\s+)?(?:(?:a|an|one)\s+|a\s+single\s+)?(?:bullet(?:ed)?\s*(?:points?|list)|bullets?|numbered\s*list|one[\s-]?liner|single\s+(?:sentence|paragraph)|paragraph|table|haiku|tweet|checklist|summary|tl;?\s?dr)(?:,?\s+please)?[\s.!?]*$"#,
+                options: options
+            ) {
             return "format_fragment"
         }
 
@@ -136,10 +144,13 @@ extension CloudProcessingSupport {
         }
 
         // Directions about wording: "instead of we, say I", "use partner
-        // instead of client", "don't mention the price", "just say ...".
-        if command.matches(#"\binstead of\b.{1,60}\b(?:say|use|write|call)\b"#, options: options)
+        // instead of client", "don't mention the price", "change it instead of high to dear".
+        if command.matches(#"\binstead of\b.{1,60}\b(?:say|use|write|call|put|make\s+it)\b"#, options: options)
+            || command.matches(#"^(?:change|replace|swap|switch)\s+(?:it|this|that)\s+instead\s+of\b"#, options: options)
             || command.matches(#"^(?:use|say|write|call it)\b.{1,60}\binstead of\b"#, options: options)
+            || insteadOfToTargetIsSelected(command, selectedText: selectedText)
             || negatedWordingTargetIsSelected(command, selectedText: selectedText)
+            || commaSeparatedInsteadTargetIsSelected(command, selectedText: selectedText)
             || command.matches(#"^(?:i don't|i do not|i didn't)\s+(?:want|wanna|like)\b.{0,80}\b(?:just|instead)\s+(?:say|use|write|call)\b"#, options: options)
             || command.matches(#"^say (?:it|this|that)\b"#, options: options)
             || command.matches(#"^use\s+(?:simpler|plainer|shorter|fewer|more|less|easier|bigger|smaller|active|passive)\b"#, options: options) {
@@ -167,14 +178,47 @@ extension CloudProcessingSupport {
             return "german_instruction"
         }
 
-        // Substitutions that name text from the selection: "change Tuesday to
-        // Wednesday" only counts when "Tuesday" is actually selected.
+        // Substitutions that name text from the selection (including ASR
+        // homophones like "high" for "Hi"): "change Tuesday to Wednesday" only
+        // counts when "Tuesday" (or its homophone) is actually selected.
         if let target = substitutionTarget(command),
-           selectedText.range(of: target, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+           SelectionTransformSupport.findPhoneticTargetRange(for: target, in: selectedText) != nil {
             return "substitution"
         }
 
+        // Catch remaining deterministic mechanical commands (e.g. "sort alphabetically",
+        // "title case") so they classify as .edit before falling back to .ask/.replace.
+        if SelectionTransformSupport.matchesMechanicalFastPathCommand(command, selectedText: selectedText) {
+            return "mechanical_fast_path"
+        }
+
         return nil
+    }
+
+    /// "Instead of high, dear" counts as an edit only when the target is in `selectedText`.
+    private static func commaSeparatedInsteadTargetIsSelected(_ command: String, selectedText: String) -> Bool {
+        let pattern = #"^instead\s+of\s+["“']?(.{1,30}?)["”']?\s*,\s*["“']?\S+(?:\s+\S+){0,2}["”']?[\s.!?]*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)),
+              let range = Range(match.range(at: 1), in: command) else {
+            return false
+        }
+        let target = command[range].trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        guard target.count >= 2 else { return false }
+        return SelectionTransformSupport.findPhoneticTargetRange(for: target, in: selectedText) != nil
+    }
+
+    /// "Instead of high to dear" counts as an edit only when the target is in `selectedText`.
+    private static func insteadOfToTargetIsSelected(_ command: String, selectedText: String) -> Bool {
+        let pattern = #"^instead\s+of\s+["“']?(.{1,30}?)["”']?\s+to\s+["“']?\S+(?:\s+\S+){0,2}["”']?[\s.!?]*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)),
+              let range = Range(match.range(at: 1), in: command) else {
+            return false
+        }
+        let target = command[range].trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        guard target.count >= 2 else { return false }
+        return SelectionTransformSupport.findPhoneticTargetRange(for: target, in: selectedText) != nil
     }
 
     /// "Don't mention the price" is an edit only when the price is in the
@@ -186,7 +230,7 @@ extension CloudProcessingSupport {
               let range = Range(match.range(at: 1), in: command) else {
             return false
         }
-        return selectedText.range(of: String(command[range]), options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        return SelectionTransformSupport.findPhoneticTargetRange(for: String(command[range]), in: selectedText) != nil
     }
 
     private static func substitutionTarget(_ command: String) -> String? {

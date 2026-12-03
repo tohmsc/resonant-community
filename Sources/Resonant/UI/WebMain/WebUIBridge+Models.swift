@@ -16,6 +16,10 @@ final class SpeakerModelDownloadTracker {
     private(set) var recordingProgress: Double = 0
     private(set) var recordingError: String?
 
+    private(set) var offlineDownloading = false
+    private(set) var offlineProgress: Double = 0
+    private(set) var offlineError: String?
+
     func downloadRoom() {
         guard !roomDownloading, !MeetingSpeakerDiarizer.isDownloaded() else { return }
         roomDownloading = true
@@ -55,6 +59,38 @@ final class SpeakerModelDownloadTracker {
             }
         }
     }
+
+    func downloadOffline() {
+        guard MeetingOfflineDiarizer.isSupportedOS else {
+            offlineError = "Enhanced speaker & voice recognition requires macOS 15 or newer."
+            return
+        }
+        guard !offlineDownloading, !MeetingOfflineDiarizer.isDownloaded() else { return }
+        offlineDownloading = true
+        offlineProgress = 0
+        offlineError = nil
+        Task { @MainActor in
+            defer { self.offlineDownloading = false }
+            do {
+                try await MeetingOfflineDiarizer.downloadModels { progress in
+                    Task { @MainActor in
+                        self.offlineProgress = max(0, min(1, progress))
+                    }
+                }
+                self.offlineProgress = 1
+            } catch {
+                self.offlineError = error.localizedDescription
+            }
+        }
+    }
+
+    func ensureAllDownloaded() {
+        downloadRoom()
+        downloadRecording()
+        if MeetingOfflineDiarizer.isSupportedOS {
+            downloadOffline()
+        }
+    }
 }
 
 /// Bridge handlers and observers for local dictation speech models, meeting
@@ -79,6 +115,8 @@ extension WebUIBridge {
         let modelUrl: String?
         let supportedLanguageCount: Int
         let supportsAutoLanguage: Bool
+        var maker: String = ""
+        var supportedLanguages: [String] = []
     }
 
     struct MeetingModelDTO: Encodable, Equatable {
@@ -95,6 +133,8 @@ extension WebUIBridge {
         let unavailableReason: String?
         let note: String?
         let error: String?
+        var maker: String = ""
+        var supportedLanguages: [String] = []
     }
 
     struct SpeakerModelDTO: Encodable, Equatable {
@@ -117,6 +157,24 @@ extension WebUIBridge {
         let isMeetingDownloading: Bool
         let meeting: [MeetingModelDTO]
         let speakers: [SpeakerModelDTO]
+    }
+
+    struct VoiceProfileStatusDTO: Encodable, Equatable {
+        let hasVoiceProfile: Bool
+        let isRecording: Bool
+        let isSaving: Bool
+        let level: Double
+        let elapsed: Double
+        let progress: Double
+        let canStopAndSave: Bool
+        let minimumDuration: Double
+        let errorMessage: String?
+        let voiceprintCount: Int
+        let isVaultCorrupt: Bool
+        let learningEnabled: Bool
+        let saveAudioEnabled: Bool
+        let speakerModelReady: Bool
+        let selectedInputDeviceAvailable: Bool
     }
 
     private struct ModelIDParams: Decodable {
@@ -219,8 +277,29 @@ extension WebUIBridge {
                 throw BridgeError(errorDescription: "This model is already downloading in Dictation settings.")
             }
             let downloader = appState.meetingBackendDownloader
-            Task { @MainActor in
+            Task { @MainActor [weak appState] in
                 await downloader.download(kind)
+                guard let appState,
+                      downloader.lastError == nil,
+                      MeetingBackendDownloader.isDownloaded(kind),
+                      appState.notchCoordinator.state == .idle,
+                      !appState.isRecording,
+                      !appState.isStartingRecording,
+                      !appState.isFinishingCapture,
+                      !appState.isInCommandMode else { return }
+                let cleanName = DictationModelDownloadGuidance.cleanModelName(kind.displayName)
+                    ?? kind.displayName
+                if let indicatorRouter = appState.indicatorRouter {
+                    indicatorRouter.presentModelReady(
+                        title: "\(cleanName) is ready",
+                        detail: nil,
+                        source: .settings,
+                        duration: .seconds(3.5),
+                        isQuietSettingsCompletion: false
+                    )
+                } else if appState.settingsManager.dictationIndicatorStyle == .bottomPill {
+                    appState.notchCoordinator.showDone("\(cleanName) is ready", timeout: .seconds(3.5))
+                }
             }
             return modelsSnapshot(appState: appState)
 
@@ -231,13 +310,127 @@ extension WebUIBridge {
                 SpeakerModelDownloadTracker.shared.downloadRoom()
             case "recording":
                 SpeakerModelDownloadTracker.shared.downloadRecording()
+            case "offline":
+                SpeakerModelDownloadTracker.shared.downloadOffline()
             default:
                 throw BridgeError(errorDescription: "Unknown speaker model \(id)")
             }
             return modelsSnapshot(appState: appState)
 
+        case "models.ensureSpeakers":
+            SpeakerModelDownloadTracker.shared.ensureAllDownloaded()
+            return modelsSnapshot(appState: appState)
+
+        case "voice.status":
+            voiceEnrollmentController?.refresh()
+            return voiceStatusSnapshot(appState: appState)
+
+        case "voice.enrollStart":
+            SpeakerModelDownloadTracker.shared.ensureAllDownloaded()
+            await appState.audioInputDeviceManager.refresh()
+            let controller = ensureVoiceEnrollmentController()
+            guard let uid = preferredVoiceEnrollmentDeviceUID(appState: appState) else {
+                throw BridgeError(errorDescription: "No microphone available for Voice ID enrollment.")
+            }
+            appState.analyticsManager.capture("voice_profile_recording_started", properties: ["source": "settings"])
+            await controller.start(selectedInputDeviceUID: uid)
+            startVoiceEnrollmentPolling(appState: appState)
+            let snap = voiceStatusSnapshot(appState: appState)
+            push("voice.enrollState", payload: snap)
+            return snap
+
+        case "voice.enrollSave":
+            let controller = ensureVoiceEnrollmentController()
+            await controller.stopAndSave()
+            voiceEnrollmentPollTask?.cancel()
+            voiceEnrollmentPollTask = nil
+            if controller.hasEnrollment {
+                appState.analyticsManager.capture("voice_profile_saved", properties: ["source": "settings"])
+            }
+            let snap = voiceStatusSnapshot(appState: appState)
+            push("voice.enrollState", payload: snap)
+            return snap
+
+        case "voice.enrollCancel":
+            voiceEnrollmentPollTask?.cancel()
+            voiceEnrollmentPollTask = nil
+            await voiceEnrollmentController?.cancel()
+            let snap = voiceStatusSnapshot(appState: appState)
+            push("voice.enrollState", payload: snap)
+            return snap
+
+        case "voice.deleteProfile":
+            try MeetingVoiceProfileStore().deleteEnrollment()
+            voiceEnrollmentController?.refresh()
+            let snap = voiceStatusSnapshot(appState: appState)
+            push("voice.enrollState", payload: snap)
+            return snap
+
+        case "voice.resetVoiceprints":
+            try await appState.resetMeetingVoiceprints()
+            let snap = voiceStatusSnapshot(appState: appState)
+            push("voice.enrollState", payload: snap)
+            return snap
+
         default:
             throw BridgeError(errorDescription: "Unknown models method \(method)")
+        }
+    }
+
+    private func ensureVoiceEnrollmentController() -> MeetingVoiceProfileEnrollmentController {
+        if let existing = voiceEnrollmentController { return existing }
+        let created = MeetingVoiceProfileEnrollmentController()
+        voiceEnrollmentController = created
+        return created
+    }
+
+    private func preferredVoiceEnrollmentDeviceUID(appState: AppState) -> String? {
+        MicrophoneRoutingPolicy.candidates(
+            devices: appState.audioInputDeviceManager.devices,
+            selection: appState.settingsManager.meetingUseSelectedMicrophone
+                ? appState.settingsManager.microphoneSelection : .systemDefault,
+            priorityUIDs: appState.settingsManager.microphonePriorityUIDs,
+            lidClosed: appState.audioInputDeviceManager.isLidClosed
+        ).first?.id
+    }
+
+    func voiceStatusSnapshot(appState: AppState) -> VoiceProfileStatusDTO {
+        let controller = voiceEnrollmentController
+        let hasProfile = controller?.hasEnrollment ?? MeetingVoiceProfileStore().hasEnrollment
+        let vault = MeetingVoiceprintVault()
+        let count = vault.voiceprintCount
+        let corrupt = vault.isVaultCorrupt
+        let levelNormalized = controller.map { Self.perceptualMicLevel($0.level) } ?? 0
+        return VoiceProfileStatusDTO(
+            hasVoiceProfile: hasProfile,
+            isRecording: controller?.isRecording ?? false,
+            isSaving: controller?.isSaving ?? false,
+            level: levelNormalized,
+            elapsed: controller?.elapsed ?? 0,
+            progress: controller?.progress ?? 0,
+            canStopAndSave: controller?.canStopAndSave ?? false,
+            minimumDuration: MeetingVoiceProfileEnrollmentController.minimumDuration,
+            errorMessage: controller?.errorMessage,
+            voiceprintCount: count,
+            isVaultCorrupt: corrupt,
+            learningEnabled: appState.settingsManager.meetingVoiceprintLearningEnabled,
+            saveAudioEnabled: appState.settingsManager.saveAudioEnabled,
+            speakerModelReady: MeetingSpeakerDiarizer.isDownloaded(),
+            selectedInputDeviceAvailable: preferredVoiceEnrollmentDeviceUID(appState: appState) != nil
+        )
+    }
+
+    private func startVoiceEnrollmentPolling(appState: AppState) {
+        voiceEnrollmentPollTask?.cancel()
+        voiceEnrollmentPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, !self.lifecycle.isTornDown, self.lifecycle.isVisible else { break }
+                guard let appState = self.appState else { break }
+                let snap = self.voiceStatusSnapshot(appState: appState)
+                self.push("voice.enrollState", payload: snap)
+                if !snap.isRecording && !snap.isSaving { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
         }
     }
 
@@ -265,6 +458,9 @@ extension WebUIBridge {
             _ = tracker.recordingDownloading
             _ = tracker.recordingProgress
             _ = tracker.recordingError
+            _ = tracker.offlineDownloading
+            _ = tracker.offlineProgress
+            _ = tracker.offlineError
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.lifecycle.isCurrent(generation: generation), let appState = self.appState else { return }
@@ -293,7 +489,12 @@ extension WebUIBridge {
             recordingSpeakerDownloaded: MeetingNemotronDiarizer.isDownloaded(),
             recordingSpeakerDownloading: tracker.recordingDownloading,
             recordingSpeakerProgress: tracker.recordingProgress,
-            recordingSpeakerError: tracker.recordingError
+            recordingSpeakerError: tracker.recordingError,
+            offlineSpeakerSupported: MeetingOfflineDiarizer.isSupportedOS,
+            offlineSpeakerDownloaded: MeetingOfflineDiarizer.isDownloaded(),
+            offlineSpeakerDownloading: tracker.offlineDownloading,
+            offlineSpeakerProgress: tracker.offlineProgress,
+            offlineSpeakerError: tracker.offlineError
         )
     }
 
@@ -313,6 +514,11 @@ extension WebUIBridge {
         recordingSpeakerDownloading: Bool,
         recordingSpeakerProgress: Double,
         recordingSpeakerError: String?,
+        offlineSpeakerSupported: Bool = MeetingOfflineDiarizer.isSupportedOS,
+        offlineSpeakerDownloaded: Bool = false,
+        offlineSpeakerDownloading: Bool = false,
+        offlineSpeakerProgress: Double = 0,
+        offlineSpeakerError: String? = nil,
         meetingDownloadedLookup: @MainActor (MeetingBackendKind) -> Bool = { MeetingBackendDownloader.isDownloaded($0) }
     ) -> ModelsSnapshot {
         let activeID = registry.active?.id
@@ -342,8 +548,15 @@ extension WebUIBridge {
                 error: isActive ? registry.downloadError : nil,
                 modelUrl: model.modelURL?.absoluteString,
                 supportedLanguageCount: model.supportedLanguageCodes.count,
-                supportsAutoLanguage: model.supportsAutoLanguageDetection
+                supportsAutoLanguage: model.supportsAutoLanguageDetection,
+                maker: Self.modelMaker(forModelID: model.id),
+                supportedLanguages: model.supportedLanguageCodes.sorted()
             )
+        }
+
+        var languagesByModelID: [String: [String]] = [:]
+        for model in registry.all {
+            languagesByModelID[model.id] = model.supportedLanguageCodes.sorted()
         }
 
         let listedMeetingKinds = MeetingBackendKind.allCases.filter(\.isListedInPicker)
@@ -362,6 +575,7 @@ extension WebUIBridge {
             } else {
                 unavailableReason = nil
             }
+            let supportedLangs = kind.sharedDictationModelID.flatMap { languagesByModelID[$0] } ?? []
             return MeetingModelDTO(
                 id: kind.rawValue,
                 displayName: kind.displayName,
@@ -377,11 +591,13 @@ extension WebUIBridge {
                 note: kind == .cohere
                     ? "Uses your macOS system locale (falls back to English when unsupported)."
                     : nil,
-                error: meetingDownloadingKind == nil && meetingDownloadErrorKind == kind ? meetingDownloadError : nil
+                error: meetingDownloadingKind == nil && meetingDownloadErrorKind == kind ? meetingDownloadError : nil,
+                maker: Self.meetingBackendMaker(kind),
+                supportedLanguages: supportedLangs
             )
         }
 
-        let speakers: [SpeakerModelDTO] = [
+        var speakers: [SpeakerModelDTO] = [
             SpeakerModelDTO(
                 id: "room",
                 displayName: "Room speaker model",
@@ -403,6 +619,20 @@ extension WebUIBridge {
                 error: recordingSpeakerError
             ),
         ]
+        if offlineSpeakerSupported {
+            speakers.append(
+                SpeakerModelDTO(
+                    id: "offline",
+                    displayName: "Enhanced speaker & voice recognition",
+                    description: "Pyannote + WeSpeaker VBx. Unlimited speakers and eliminates long-call drift on Zoom, Teams, Meet, and imported audio.",
+                    sizeLabel: "~50 MB",
+                    isDownloaded: offlineSpeakerDownloaded,
+                    isDownloading: offlineSpeakerDownloading,
+                    downloadProgress: offlineSpeakerDownloading ? max(0, min(1, offlineSpeakerProgress)) : (offlineSpeakerDownloaded ? 1 : 0),
+                    error: offlineSpeakerError
+                )
+            )
+        }
 
         let dictationSharedBusy = meetingDownloadingKind?.sharedDictationModelID != nil
         let meetingSharedBusy = registry.isDownloading
@@ -445,6 +675,25 @@ extension WebUIBridge {
             return "14 languages with highest local accuracy on supported languages."
         case .deepgram:
             return "Cloud transcription through Deepgram Nova-3."
+        }
+    }
+
+    static func modelMaker(forModelID id: String) -> String {
+        let lower = id.lowercased()
+        if lower.contains("parakeet") || lower.contains("nemotron") { return "nvidia" }
+        if lower.contains("qwen") { return "qwen" }
+        if lower.contains("cohere") { return "cohere" }
+        if lower.contains("deepgram") { return "deepgram" }
+        if lower.contains("apple") { return "apple" }
+        return "fluid"
+    }
+
+    static func meetingBackendMaker(_ kind: MeetingBackendKind) -> String {
+        switch kind {
+        case .parakeet, .parakeetUltra, .nemotron35Lite: return "nvidia"
+        case .qwen3: return "qwen"
+        case .cohere: return "cohere"
+        case .deepgram: return "deepgram"
         }
     }
 }

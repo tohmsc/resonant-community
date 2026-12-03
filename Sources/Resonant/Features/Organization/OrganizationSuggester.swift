@@ -86,7 +86,8 @@ struct MeetingPerson: Codable, Equatable, Hashable {
 ///
 /// - A folder already holding meetings with the same people or the same company
 ///   domain is suggested, strongest match first ("3 meetings with acme.com").
-/// - With no such folder, a company domain suggests a new folder named after it.
+/// - With no such folder there is no suggestion: Companies in the sidebar already
+///   groups every external company's meetings automatically.
 /// - Personal mail domains and your own company's domain never count.
 enum OrganizationSuggester {
 
@@ -96,10 +97,12 @@ enum OrganizationSuggester {
         let name: String
         let order: Int
         let itemIDs: [String]
+        var origin: String = "user"
     }
 
     struct Suggestion: Codable, Equatable {
-        /// "folder" = add to an existing folder; "newFolder" = create one.
+        /// "folder" = add to an existing folder. ("newFolder" is no longer produced;
+        /// the field stays a string so older payloads still decode.)
         let kind: String
         let folderID: String?
         let name: String
@@ -109,8 +112,8 @@ enum OrganizationSuggester {
     static let personalDomains: Set<String> = [
         "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "icloud.com",
         "me.com", "mac.com", "yahoo.com", "ymail.com", "aol.com", "proton.me", "protonmail.com", "pm.me",
-        "gmx.com", "gmx.de", "gmx.net", "web.de", "hey.com", "fastmail.com", "tuta.com", "tutanota.com",
-        "zoho.com", "mail.com", "yandex.com", "qq.com", "163.com",
+        "gmx.com", "gmx.de", "gmx.net", "web.de", "hey.com", "fastmail.com", "tuta.com", "tuta.io", "tutanota.com",
+        "zoho.com", "mail.com", "yandex.com", "qq.com", "163.com", "duck.com",
         // calendar plumbing, not people
         "resource.calendar.google.com", "group.calendar.google.com",
     ]
@@ -149,31 +152,81 @@ enum OrganizationSuggester {
 
     static func suggestions(
         forItem itemID: String,
+        title: String = "",
         people: [MeetingPerson],
         folders: [FolderMembers],
         peopleByItem: [String: [MeetingPerson]],
         ownDomains own: Set<String>,
+        companyByEmail: [String: OrganizationStore.ResolvedCompany] = [:],
+        excludedCompanyEmails: Set<String> = [],
+        selfEmails: Set<String> = [],
+        templates: [MeetingFolder.ProjectTemplate] = [],
+        dismissedItemIDs: Set<String> = [],
         limit: Int = 2
     ) -> [Suggestion] {
-        let emails = Set(people.compactMap { $0.email?.lowercased() })
-        let domains = companyDomains(people, own: own)
-        guard !emails.isEmpty || !domains.isEmpty else { return [] }
+        guard !dismissedItemIDs.contains(itemID) else { return [] }
 
-        struct Score { var folder: FolderMembers; var points = 0; var sharedPerson: String?; var domainHits: [String: Int] = [:] }
+        let externalPeople = people.filter { p in
+            guard let email = p.email?.lowercased() else { return true }
+            return !selfEmails.contains(email)
+        }
+        let emails = Set(externalPeople.compactMap { $0.email?.lowercased() })
+
+        func resolvedDomainsAndNames(for group: [MeetingPerson]) -> [(id: String, name: String, domain: String)] {
+            var seen: Set<String> = []
+            var out: [(id: String, name: String, domain: String)] = []
+            for p in group {
+                if let email = p.email?.lowercased() {
+                    if selfEmails.contains(email) { continue }
+                    if let resolved = companyByEmail[email] {
+                        if seen.insert(resolved.id).inserted {
+                            out.append((resolved.id, resolved.name, resolved.primaryDomain))
+                        }
+                        continue
+                    }
+                    if excludedCompanyEmails.contains(email) { continue }
+                }
+                if let d = p.domain?.lowercased(), !OrganizationStore.isGenericDomain(d), !own.contains(d) {
+                    let cid = OrganizationStore.implicitCompanyID(forDomain: d)
+                    if seen.insert(cid).inserted {
+                        out.append((cid, companyName(forDomain: d), d))
+                    }
+                }
+            }
+            return out
+        }
+
+        let itemCompanies = resolvedDomainsAndNames(for: externalPeople)
+        let itemCompanyIDs = Set(itemCompanies.map(\.id))
+
+        struct Score { var folder: FolderMembers; var points = 0; var sharedPerson: String?; var companyHits: [String: (label: String, count: Int)] = [:]; var keywordHit: String? }
         var scored: [Score] = []
         for folder in folders where !folder.itemIDs.contains(itemID) {
             var s = Score(folder: folder)
             for other in folder.itemIDs {
                 guard let otherPeople = peopleByItem[other], !otherPeople.isEmpty else { continue }
-                if let shared = otherPeople.first(where: { p in p.email.map { emails.contains($0.lowercased()) } ?? false }),
-                   !(shared.domain.map(own.contains) ?? false) {
+                if let shared = otherPeople.first(where: { p in
+                    guard let e = p.email?.lowercased(), emails.contains(e), !selfEmails.contains(e) else { return false }
+                    if companyByEmail[e] != nil { return true }
+                    return !(p.domain.map { own.contains($0.lowercased()) } ?? false)
+                }) {
                     s.points += 2
                     s.sharedPerson = s.sharedPerson ?? shared.displayName
                 }
-                for d in companyDomains(otherPeople, own: own).intersection(domains) {
+                for co in resolvedDomainsAndNames(for: otherPeople) where itemCompanyIDs.contains(co.id) {
                     s.points += 1
-                    s.domainHits[d, default: 0] += 1
+                    var cur = s.companyHits[co.id] ?? (co.domain.isEmpty ? co.name : co.domain, 0)
+                    cur.count += 1
+                    s.companyHits[co.id] = cur
                 }
+            }
+            if !title.isEmpty,
+               let tmpl = templates.first(where: {
+                   folder.origin == "template:\($0.id)" || $0.id == folder.id || $0.name.caseInsensitiveCompare(folder.name) == .orderedSame
+               }),
+               let kw = tmpl.suggestedKeywords.first(where: { title.localizedCaseInsensitiveContains($0) }) {
+                s.points += 1
+                s.keywordHit = kw
             }
             if s.points > 0 { scored.append(s) }
         }
@@ -183,24 +236,22 @@ enum OrganizationSuggester {
             .prefix(limit)
             .map { s -> Suggestion in
                 let reason: String
-                if let (domain, n) = s.domainHits.max(by: { $0.value < $1.value }) {
-                    reason = n == 1 ? "1 meeting with \(domain) is here" : "\(n) meetings with \(domain) are here"
+                if let (_, hit) = s.companyHits.max(by: { $0.value.count < $1.value.count }) {
+                    reason = hit.count == 1 ? "1 meeting with \(hit.label) is here" : "\(hit.count) meetings with \(hit.label) are here"
+                } else if let sharedPerson = s.sharedPerson {
+                    reason = "\(sharedPerson) is in meetings here"
+                } else if let kw = s.keywordHit {
+                    reason = "Title matches “\(kw)”"
                 } else {
-                    reason = "\(s.sharedPerson ?? "Someone from this meeting") is in meetings here"
+                    reason = "Matches this project"
                 }
                 return Suggestion(kind: "folder", folderID: s.folder.id, name: s.folder.name, reason: reason)
             }
-        if !folderSuggestions.isEmpty { return Array(folderSuggestions) }
-
-        // No folder yet: offer one per company in the meeting (largest group first).
-        var counts: [String: Int] = [:]
-        for p in people { if let d = p.domain, domains.contains(d) { counts[d, default: 0] += 1 } }
-        let existingNames = Set(folders.map { $0.name.lowercased() })
-        return counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .map { (companyName(forDomain: $0.key), $0.key) }
-            .filter { !existingNames.contains($0.0.lowercased()) }
-            .prefix(1)
-            .map { Suggestion(kind: "newFolder", folderID: nil, name: $0.0, reason: "People from \($0.1) are in this meeting") }
+        // Only existing folders are suggested. A company with no folder needs no
+        // "New folder <Company>" offer: Companies in the sidebar is already an
+        // automatic folder for every external domain, and a folder you create by
+        // hand still auto-files later meetings (MeetingAutoFiler).
+        return Array(folderSuggestions)
     }
 
     // MARK: - Auto-tagging
@@ -260,13 +311,18 @@ enum OrganizationSuggester {
     private static func domainAutoTag(host: String, kind: String) -> String? {
         let rules: [(tag: String, hosts: [String])] = [
             ("email", ["mail.google.com", "mail.proton.me", "outlook.live.com", "outlook.office.com", "superhuman.com", "fastmail.com", "app.hey.com", "hey.com"]),
-            ("chat", ["slack.com", "discord.com", "teams.microsoft.com", "web.whatsapp.com", "web.telegram.org", "messages.google.com"]),
+            ("chat", ["slack.com", "discord.com", "web.whatsapp.com", "web.telegram.org", "messages.google.com"]),
             ("code", ["github.com", "gitlab.com", "bitbucket.org", "stackoverflow.com", "vercel.com", "replit.com", "codesandbox.io"]),
             ("design", ["figma.com", "framer.com", "dribbble.com", "miro.com"]),
             ("docs", ["docs.google.com", "notion.so", "notion.site", "coda.io", "craft.do", "confluence"]),
             ("tasks", ["linear.app", "atlassian.net", "jira", "asana.com", "trello.com", "shortcut.com", "height.app"]),
             ("calendar", ["calendar.google.com", "cal.com", "calendly.com"]),
         ]
+        // Teams hosts both chat and calls: a Teams link on a meeting is the call
+        // itself, so it says nothing about the topic (like Zoom or Meet).
+        if host == "teams.microsoft.com" || host.hasSuffix(".teams.microsoft.com") {
+            return kind == "meeting" ? nil : "chat"
+        }
         let labels = host.split(separator: ".")
         for rule in rules {
             if rule.hosts.contains(where: { ruleHost in
@@ -297,8 +353,11 @@ enum OrganizationSuggester {
         ]
         if matchesAny(codeTokens, in: name, bundle: bundle) { return "code" }
 
+        // Teams is a chat app, but a meeting recorded in it was a call, not a chat.
+        if kind != "meeting", matchesAny(["teams"], in: name, bundle: bundle) { return "chat" }
+
         let chatTokens = [
-            "slack", "discord", "teams", "whatsapp", "telegram", "signal",
+            "slack", "discord", "whatsapp", "telegram", "signal",
             "messages", "imessage", "messenger", "beeper", "zulip", "element",
         ]
         if matchesAny(chatTokens, in: name, bundle: bundle) { return "chat" }

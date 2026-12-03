@@ -88,4 +88,75 @@ final class NotchIssuePresentationTests: XCTestCase {
         XCTAssertEqual(presentation.actionLabel, "Settings")
         XCTAssertFalse(presentation.performsRetry)
     }
+
+    func testDownloadingRecentlyChosenModelShowsWaitAndNotifyGuidance() {
+        let message = DictationModelDownloadGuidance.downloadingMessage(
+            modelName: "Cohere Transcribe (Beta)",
+            progress: 0.42,
+            recentlyChosen: true
+        )
+        let presentation = notchIssuePresentation(
+            message: message,
+            subtype: .model,
+            offersRetry: true
+        )
+
+        XCTAssertEqual(presentation.icon, "arrow.down.circle.fill")
+        XCTAssertEqual(presentation.title, "Cohere Transcribe is still downloading · 42%")
+        XCTAssertEqual(
+            presentation.detail,
+            "Can't dictate until your new model finishes. Please wait — we'll notify you when it's done."
+        )
+        XCTAssertEqual(presentation.actionLabel, "Models")
+        XCTAssertFalse(presentation.performsRetry, "Downloading model must not offer stale clip retry")
+    }
+
+    func testDownloadingModelAtZeroPercentOmitsPercentage() {
+        let message = DictationModelDownloadGuidance.downloadingMessage(
+            modelName: "Parakeet Ultra",
+            progress: 0,
+            recentlyChosen: true
+        )
+        let presentation = notchIssuePresentation(
+            message: message,
+            subtype: .model
+        )
+
+        XCTAssertEqual(presentation.title, "Parakeet Ultra is still downloading")
+        XCTAssertEqual(presentation.actionLabel, "Models")
+    }
+
+    func testFailedModelDownloadKeepsModelsActionEvenWhenRetryableClipExists() {
+        let presentation = notchIssuePresentation(
+            message: DictationModelDownloadGuidance.preparationFailedMessage(
+                modelName: "Parakeet Ultra",
+                phase: .download,
+                errorMessage: "Network connection lost"
+            ),
+            subtype: .model,
+            offersRetry: true
+        )
+
+        XCTAssertEqual(presentation.title, "Model download failed")
+        XCTAssertEqual(presentation.detail, "Open Speech Models to try again.")
+        XCTAssertEqual(presentation.actionLabel, "Models")
+        XCTAssertFalse(presentation.performsRetry, "Model download failure must not replay an unrelated failed clip")
+    }
+
+    func testFailedModelLoadShowsSetupFailureAndKeepsModelsAction() {
+        let presentation = notchIssuePresentation(
+            message: DictationModelDownloadGuidance.preparationFailedMessage(
+                modelName: "Parakeet Ultra",
+                phase: .load,
+                errorMessage: "CoreML compilation timed out"
+            ),
+            subtype: .model,
+            offersRetry: true
+        )
+
+        XCTAssertEqual(presentation.title, "Model couldn't finish setup")
+        XCTAssertEqual(presentation.detail, "Open Speech Models to try again.")
+        XCTAssertEqual(presentation.actionLabel, "Models")
+        XCTAssertFalse(presentation.performsRetry, "Model load failure must not replay an unrelated failed clip")
+    }
 }

@@ -24,7 +24,7 @@ enum ProFeature: CaseIterable, Identifiable {
         case .memoDistillation:   "text.redaction"
         case .cloudSync:          "icloud.and.arrow.up.fill"
         case .meetingSummaries:   "person.2.wave.2.fill"
-        case .cohereModel:        "sparkles"
+        case .cohereModel:        "waveform"
         case .meetingWebhook:     "arrow.up.forward.app.fill"
         }
     }

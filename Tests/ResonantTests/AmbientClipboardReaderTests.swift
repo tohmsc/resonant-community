@@ -160,6 +160,242 @@ final class AmbientClipboardReaderTests: XCTestCase {
         XCTAssertEqual(afterRelease, .baseline(changeCount: 5))
         XCTAssertEqual(changeCountReads.value, 2)
     }
+
+    func testReadResultDistinguishesUnchangedFromBusyUnavailable() async {
+        let entered = expectation(description: "first read is blocked")
+        let release = DispatchSemaphore(value: 0)
+        let queue = DispatchQueue(label: "AmbientClipboardReaderTests.pollResult")
+        let reader = AmbientClipboardReader(
+            pasteboard: AmbientClipboardReader.Pasteboard(
+                changeCount: {
+                    entered.fulfill()
+                    release.wait()
+                    return 7
+                },
+                readString: { _ in (nil, 7, false) }
+            ),
+            queue: queue
+        )
+
+        let first = Task { await reader.readResult(since: 7) }
+        await fulfillment(of: [entered], timeout: 5)
+
+        let busyResult = await reader.readResult(since: 7)
+        XCTAssertEqual(busyResult, .unavailable)
+
+        release.signal()
+        let settledResult = await first.value
+        XCTAssertEqual(settledResult, .unchanged)
+    }
+
+    func testClipboardPollBackoffScheduleAndReset() {
+        var backoff = AmbientClipboardPollBackoff()
+        XCTAssertTrue(backoff.shouldPollOnTick(hasBaseline: false))
+        backoff.recordPollResult(didChange: false)
+
+        // Step 2 -> skip 1 tick, poll on tick 2.
+        XCTAssertFalse(backoff.shouldPollOnTick(hasBaseline: true))
+        XCTAssertTrue(backoff.shouldPollOnTick(hasBaseline: true))
+        backoff.recordPollResult(didChange: false)
+
+        // Step 4 -> skip 3 ticks, poll on tick 4.
+        XCTAssertFalse(backoff.shouldPollOnTick(hasBaseline: true))
+        XCTAssertFalse(backoff.shouldPollOnTick(hasBaseline: true))
+        XCTAssertFalse(backoff.shouldPollOnTick(hasBaseline: true))
+        XCTAssertTrue(backoff.shouldPollOnTick(hasBaseline: true))
+        backoff.recordPollResult(didChange: false)
+
+        // Step 6 (cap) -> skip 5 ticks, poll on tick 6.
+        for _ in 0..<5 {
+            XCTAssertFalse(backoff.shouldPollOnTick(hasBaseline: true))
+        }
+        XCTAssertTrue(backoff.shouldPollOnTick(hasBaseline: true))
+
+        // Clipboard change resets immediately to next-tick polling.
+        backoff.recordPollResult(didChange: true)
+        XCTAssertTrue(backoff.shouldPollOnTick(hasBaseline: true))
+    }
+
+    @MainActor
+    func testLockedScreenSkipsClipboardReaderAndIdleBacksOff() async {
+        let settings = SettingsManager.shared
+        let prevAmbient = settings.ambientContextEnabled
+        let prevMetadata = settings.contextMetadataEnabled
+        let prevHipaa = settings.hipaaMode
+        settings.ambientContextEnabled = true
+        settings.contextMetadataEnabled = true
+        settings.hipaaMode = false
+        defer {
+            settings.ambientContextEnabled = prevAmbient
+            settings.contextMetadataEnabled = prevMetadata
+            settings.hipaaMode = prevHipaa
+        }
+
+        let clipboardReads = ClipboardTestValue(0)
+        let locked = ClipboardTestValue(true)
+        let reader = AmbientClipboardReader(pasteboard: AmbientClipboardReader.Pasteboard(
+            changeCount: {
+                _ = clipboardReads.increment()
+                return 10
+            },
+            readString: { _ in (nil, 10, false) }
+        ))
+        let supportRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AmbientBackoffTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: supportRoot) }
+
+        let collector = AmbientContextCollector(
+            contextExtractor: ContextExtractor(),
+            dataStore: DataStore(storeURLOverride: supportRoot.appendingPathComponent("unused.store")),
+            settingsManager: settings,
+            activityStreamWriter: ActivityStreamWriter(supportRoot: supportRoot),
+            clipboardReader: reader,
+            pollSnapshotProvider: { _, _ in
+                AmbientContextCollector.PollSnapshot(
+                    isScreenLocked: locked.value,
+                    windowTitle: "Editor",
+                    browserURL: ""
+                )
+            }
+        )
+        collector.seedSnapshotKeyForTesting(
+            bundleId: "com.example.editor",
+            windowTitle: "Editor",
+            browserURL: ""
+        )
+
+        // Locked screen never invokes clipboardReader.
+        await collector.runPollTickForTesting()
+        await collector.runPollTickForTesting()
+        XCTAssertEqual(clipboardReads.value, 0)
+
+        // Unlocked idle context polls baseline (1), skips 1, polls (2), skips 3, polls (3).
+        locked.set(false)
+        for _ in 0..<7 {
+            await collector.runPollTickForTesting()
+        }
+        XCTAssertEqual(clipboardReads.value, 3)
+    }
+
+    @MainActor
+    func testUnmatchedNotificationHintAndMismatchedPersistedKeyDoNotRepeatedlyResetBackoff() async {
+        let settings = SettingsManager.shared
+        let prevAmbient = settings.ambientContextEnabled
+        let prevMetadata = settings.contextMetadataEnabled
+        let prevHipaa = settings.hipaaMode
+        settings.ambientContextEnabled = true
+        settings.contextMetadataEnabled = true
+        settings.hipaaMode = false
+        defer {
+            settings.ambientContextEnabled = prevAmbient
+            settings.contextMetadataEnabled = prevMetadata
+            settings.hipaaMode = prevHipaa
+        }
+
+        let clipboardReads = ClipboardTestValue(0)
+        let reader = AmbientClipboardReader(pasteboard: AmbientClipboardReader.Pasteboard(
+            changeCount: {
+                _ = clipboardReads.increment()
+                return 4
+            },
+            readString: { _ in (nil, 4, false) }
+        ))
+        let supportRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AmbientHintBackoffTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: supportRoot) }
+
+        let collector = AmbientContextCollector(
+            contextExtractor: ContextExtractor(),
+            dataStore: DataStore(storeURLOverride: supportRoot.appendingPathComponent("unused.store")),
+            settingsManager: settings,
+            activityStreamWriter: ActivityStreamWriter(supportRoot: supportRoot),
+            clipboardReader: reader,
+            pollSnapshotProvider: { _, _ in
+                AmbientContextCollector.PollSnapshot(
+                    isScreenLocked: false,
+                    windowTitle: "Live Tab",
+                    browserURL: "https://example.com"
+                )
+            }
+        )
+        // Intentionally seed a different persisted key + an unmatched hint.
+        // Backoff must reset only on recordNotificationHint/first poll, not on every tick.
+        collector.seedSnapshotKeyForTesting(
+            bundleId: "com.example.editor",
+            windowTitle: "Different Title",
+            browserURL: ""
+        )
+        collector.recordNotificationHint(.init(
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            title: "Ping",
+            body: nil,
+            url: nil,
+            receivedAt: Date()
+        ))
+
+        for _ in 0..<7 {
+            await collector.runPollTickForTesting()
+        }
+        XCTAssertEqual(clipboardReads.value, 3)
+
+        // New notification hint resets backoff once so the next tick polls right away.
+        collector.recordNotificationHint(.init(
+            appName: "Messages",
+            bundleId: "com.apple.MobileSMS",
+            title: "Ping 2",
+            body: nil,
+            url: nil,
+            receivedAt: Date()
+        ))
+        await collector.runPollTickForTesting()
+        XCTAssertEqual(clipboardReads.value, 4)
+    }
+
+    @MainActor
+    func testUnavailableClipboardReadDoesNotAdvanceBackoff() async {
+        let settings = SettingsManager.shared
+        let prevAmbient = settings.ambientContextEnabled
+        let prevMetadata = settings.contextMetadataEnabled
+        let prevHipaa = settings.hipaaMode
+        settings.ambientContextEnabled = true
+        settings.contextMetadataEnabled = true
+        settings.hipaaMode = false
+        defer {
+            settings.ambientContextEnabled = prevAmbient
+            settings.contextMetadataEnabled = prevMetadata
+            settings.hipaaMode = prevHipaa
+        }
+
+        let workerCalls = ClipboardTestValue(0)
+        // Missing executable causes worker.pollResult(since:) to return .unavailable.
+        let unavailableReader = AmbientClipboardReader(
+            worker: AmbientClipboardWorker(executableURL: nil)
+        )
+        let supportRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AmbientUnavailableBackoffTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: supportRoot) }
+
+        let collector = AmbientContextCollector(
+            contextExtractor: ContextExtractor(),
+            dataStore: DataStore(storeURLOverride: supportRoot.appendingPathComponent("unused.store")),
+            settingsManager: settings,
+            activityStreamWriter: ActivityStreamWriter(supportRoot: supportRoot),
+            clipboardReader: unavailableReader,
+            pollSnapshotProvider: { _, _ in
+                _ = workerCalls.increment()
+                return AmbientContextCollector.PollSnapshot(
+                    isScreenLocked: false,
+                    windowTitle: "Editor",
+                    browserURL: ""
+                )
+            }
+        )
+
+        await collector.runPollTickForTesting()
+        await collector.runPollTickForTesting()
+        XCTAssertEqual(workerCalls.value, 2)
+    }
 }
 
 /// Scripted stand-in for the general pasteboard; it never touches AppKit.

@@ -32,7 +32,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Resonant uses AppleScript to paste transcribed text into apps.</string>
+	<string>Resonant uses Apple Events to paste transcribed text into apps and back up your meeting notes to Apple Notes.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Resonant captures system audio to transcribe the other side of meetings.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
@@ -41,8 +41,14 @@
 	<string>Resonant optionally reads your calendar to improve meeting detection and prefill meeting titles.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Resonant reads contact names and photos (on this Mac only) so dictation recognizes people you talk about and displays attendee photos in People.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_resonant-sync._tcp</string>
+	</array>
 	<key>NSInputMonitoringUsageDescription</key>
 	<string>Resonant monitors your trigger key so you can start and stop dictation from anywhere.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Resonant uses your local network and peer-to-peer Wi-Fi to sync meetings and audio directly with your paired iPhone without cloud servers.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Resonant needs microphone access to transcribe your voice.</string>
 	<key>NSPrincipalClass</key>

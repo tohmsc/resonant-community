@@ -251,7 +251,7 @@ struct MeetingsHarnessSuite: HarnessSuite {
             summary: "Built \(people.count) person profile(s), \(folderStore.folders.count) folders, \(templateStore.allTemplates.count) templates, reconstructed \(reconstructed.count) JSONL utterance(s)",
             assertions: [
                 HarnessAssertionResult(name: "people_excludes_self", passed: people.count == 1 && people[0].displayName == "Maya Lin", expected: "Maya Lin", actual: people.map(\.displayName).joined(separator: ",")),
-                HarnessAssertionResult(name: "built_in_folders_loaded", passed: folderStore.folders.count >= 4, expected: ">= 4", actual: "\(folderStore.folders.count)"),
+                HarnessAssertionResult(name: "built_in_folders_loaded", passed: folderStore.folders.isEmpty && MeetingFolder.projectTemplates.count >= 6, expected: "0 folders, >= 6 templates", actual: "\(folderStore.folders.count) folders, \(MeetingFolder.projectTemplates.count) templates"),
                 HarnessAssertionResult(name: "built_in_templates_loaded", passed: !templateStore.allTemplates.isEmpty, expected: ">= 1", actual: "\(templateStore.allTemplates.count)"),
                 HarnessAssertionResult(name: "jsonl_crash_reconstruction", passed: reconstructed.count == 1 && reconstructed[0].text == "Recovered meeting line", expected: "1 utterance", actual: "\(reconstructed.count)"),
                 HarnessAssertionResult(name: "missing_wispr_returns_nil", passed: missingWispr == nil, expected: "nil", actual: "\(String(describing: missingWispr))"),

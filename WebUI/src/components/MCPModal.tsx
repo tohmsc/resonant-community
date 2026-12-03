@@ -1,18 +1,34 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Tooltip } from "@base-ui/react/tooltip";
 import { Dialog } from "@base-ui/react/dialog";
 import { Switch } from "@base-ui/react/switch";
 import { Tabs } from "@base-ui/react/tabs";
-import { call, onPush, type MCPCheck, type MCPClientState, type MCPStatus } from "../bridge";
+import { call, onPush, type ClientLaunchResult, type MCPCheck, type MCPClientState, type MCPStatus } from "../bridge";
 import { AppLogo } from "./AppLogo";
 import { Icons } from "./Icons";
-import logoRex from "../logos/mcp/rex.png";
+import { BotLogo, botPng } from "./BrandLogos";
 import "../screens.css";
+import "./mcp-extra.css";
+import { thisDevice } from "../platform";
 
 const KNOWN_CLIENTS = ["Claude Code", "Claude Desktop", "Codex", "Cursor", "Windsurf"];
 
 /** Problems first, then working, then the ones you add by hand. */
 const ORDER: Record<MCPClientState, number> = { serverFailed: 0, wrongPath: 1, notRegistered: 2, ok: 3, disabled: 4, manual: 5, notInstalled: 6 };
+
+/** Claude Code and Claude Desktop lead the list; everyone else keeps their order. */
+const PINNED: Record<string, number> = { "claude-code": 0, "Claude Code": 0, "claude-desktop": 1, "Claude Desktop": 1 };
+const pinRank = (r: { id: string; name: string }) => PINNED[r.id] ?? PINNED[r.name] ?? 2;
+
+/** Ids with a glyph in BrandLogos but no bundled PNG. */
+const GLYPH_ONLY = new Set(["grok"]);
+
+type LaunchNote = { id: string; ok: boolean; text: string };
+
+function launchText(r: ClientLaunchResult): string {
+  if (r.message?.trim()) return r.message.trim();
+  if (!r.opened) return `Couldn’t open ${r.clientName}`;
+  return r.copiedToClipboard ? `Opened ${r.clientName} · prompt copied` : `Opened ${r.clientName}`;
+}
 
 /** Apps without their own Mac app borrow their maker's logo. */
 const LOGO_ALIAS: Record<string, string> = {
@@ -20,7 +36,7 @@ const LOGO_ALIAS: Record<string, string> = {
 };
 const logoName = (name: string) => LOGO_ALIAS[name] ?? name;
 
-type ClientRow = { id: string; name: string; bundleId?: string; installed: boolean; auto: boolean; configPath?: string | null; manualHint?: string | null; i: number };
+type ClientRow = { id: string; name: string; bundleId?: string; installed: boolean; auto: boolean; configPath?: string | null; manualHint?: string | null; supportsDeepLink?: boolean; i: number };
 
 const checkedLabel = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
@@ -139,7 +155,7 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
   const latest = check ?? status?.lastCheck ?? null;
   const checks = new Map((latest?.clients ?? []).map((c) => [c.name, c]));
   const rows: ClientRow[] = status?.clients?.length
-    ? status.clients.map((c, i) => ({ id: c.id, name: c.name, bundleId: c.bundleIds[0], installed: c.installed, auto: c.auto, configPath: c.configPath, manualHint: c.manualHint, i }))
+    ? status.clients.map((c, i) => ({ id: c.id, name: c.name, bundleId: c.bundleIds[0], installed: c.installed, auto: c.auto, configPath: c.configPath, manualHint: c.manualHint, supportsDeepLink: c.supportsDeepLink, i }))
     : (status?.knownClients?.length ? status.knownClients : KNOWN_CLIENTS).map((name, i) => ({ id: name, name, installed: installedNames ? installedNames.has(name) : true, auto: true, i }));
   const stateOf = (r: ClientRow): MCPClientState => {
     const c = checks.get(r.name);
@@ -149,10 +165,31 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
     return registered.has(r.name) ? "ok" : "notRegistered";
   };
   const withState = rows.map((r) => ({ ...r, state: stateOf(r) }));
-  const onMac = withState.filter((r) => r.state !== "notInstalled").sort((a, b) => ORDER[a.state] - ORDER[b.state] || a.i - b.i);
+  const onMac = withState.filter((r) => r.state !== "notInstalled").sort((a, b) => pinRank(a) - pinRank(b) || ORDER[a.state] - ORDER[b.state] || a.i - b.i);
   const elsewhere = withState.filter((r) => r.state === "notInstalled");
   const [showAll, setShowAll] = useState(false);
   const [howFor, setHowFor] = useState<string | null>(null);
+  const [launching, setLaunching] = useState<string | null>(null);
+  const [note, setNote] = useState<LaunchNote | null>(null);
+  const noteTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (noteTimer.current !== null) window.clearTimeout(noteTimer.current); }, []);
+
+  // Open / chat: deep link, app or CLI, whichever Swift can reach.
+  const openClient = async (r: ClientRow) => {
+    setLaunching(r.id);
+    let next: LaunchNote;
+    try {
+      const res = await call("mcp.openClient", { id: r.id });
+      next = { id: r.id, ok: res.opened, text: launchText(res) };
+    } catch (e) {
+      next = { id: r.id, ok: false, text: errorText(e) };
+    } finally {
+      setLaunching(null);
+    }
+    setNote(next);
+    if (noteTimer.current !== null) window.clearTimeout(noteTimer.current);
+    noteTimer.current = window.setTimeout(() => setNote((n) => (n === next ? null : n)), 2500);
+  };
 
 
   const snippets: { id: SnippetTab; label: string; hint: string; code: string }[] = [
@@ -184,12 +221,32 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
     const c = checks.get(r.name);
     const pending = checking && !c && r.auto && !faded;
     const open = howFor === r.id;
+    const isRex = r.id === "rex";
+    const canOpen = !faded && r.state !== "serverFailed";
+    const rowNote = note?.id === r.id ? note : null;
     return (
       <li key={r.id} className={"mcp-row s-" + r.state + (faded ? " faded" : "") + (open ? " open" : "")}>
         <ClientLogo id={r.id} name={r.name} bundleId={r.bundleId} />
-        <span className="mcp-row-name">{r.name}</span>
+        <span className="mcp-row-name">
+          {r.name}
+          {rowNote && <small className={"mcp-launch-note" + (rowNote.ok ? "" : " bad")} role="status">{rowNote.text}</small>}
+        </span>
         <span className="mcp-row-end">
-          {faded || off ? null
+          {canOpen && (
+            <button
+              className="mcp-row-btn mcp-open"
+              type="button"
+              onClick={() => void openClient(r)}
+              disabled={launching !== null}
+              aria-label={`Open ${r.name}`}
+              title={r.supportsDeepLink ? `Open a chat in ${r.name}` : `Open ${r.name}`}
+            >
+              <Icons.chat />{launching === r.id ? "Opening…" : r.supportsDeepLink ? "Chat" : "Open"}
+            </button>
+          )}
+          {off ? null
+            : isRex ? <button className="mcp-row-btn" type="button" aria-expanded={open} onClick={() => setHowFor(open ? null : r.id)}>How</button>
+            : faded ? null
             : pending ? <span className="mcp-row-note">…</span>
             : r.state === "ok" ? <span className="mcp-row-ok" title="Ready: set up, and Resonant answers"><Icons.check /></span>
             : r.state === "manual" ? <button className="mcp-row-btn" type="button" aria-expanded={open} onClick={() => setHowFor(open ? null : r.id)}>How</button>
@@ -198,7 +255,12 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
             : r.state === "disabled" ? <span className="mcp-row-note" title={c?.detail}>Off</span>
             : null}
         </span>
-        {open && (
+        {open && isRex && (
+          <div className="mcp-row-how">
+            <RexHow scriptPath={status?.scriptPath ?? null} copiedKey={copiedKey} copy={copy} />
+          </div>
+        )}
+        {open && !isRex && (
           <div className="mcp-row-how">
             <p>{c?.state === "manual" && r.auto ? c.detail : r.manualHint ?? "Add a local (stdio) MCP server in its settings with this command."}</p>
             <button className="btn s sm" type="button" onClick={() => copy(`how:${r.id}`, status?.scriptPath ?? "")} disabled={!status?.scriptPath}>
@@ -215,14 +277,9 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
       <div className="mcp-bar">
         {title ?? <span className="mcp-bar-l">Let AI apps search Resonant</span>}
         <span className="mcp-bar-r">
-          <Tooltip.Root>
-            <Tooltip.Trigger render={
-              <button className="mcp-icon-btn" type="button" onClick={() => void runCheck()} disabled={checking || !status || off} aria-label={`Refresh. ${refreshTip}`}>
-                <span className={"mcp-refresh-ic" + (checking ? " spin" : "")}><RefreshGlyph /></span>
-              </button>
-            } />
-            <Tooltip.Portal><Tooltip.Positioner side="bottom" sideOffset={6}><Tooltip.Popup className="tip">{refreshTip}</Tooltip.Popup></Tooltip.Positioner></Tooltip.Portal>
-          </Tooltip.Root>
+          <button className="mcp-icon-btn" type="button" onClick={() => void runCheck()} disabled={checking || !status || off} aria-label={`Refresh. ${refreshTip}`} data-tip={refreshTip}>
+            <span className={"mcp-refresh-ic" + (checking ? " spin" : "")}><RefreshGlyph /></span>
+          </button>
           <Switch.Root className="sw" checked={!!status?.enabled} disabled={!status || busy} onCheckedChange={toggleEnabled} aria-label="Let AI apps search Resonant">
             <Switch.Thumb className="sw-th" />
           </Switch.Root>
@@ -243,11 +300,9 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
           <button className="mcp-link" type="button" onClick={() => void runCheck()} disabled={checking}>Set up all</button></p>
       )}
 
-      {!off && <RexCard scriptPath={status?.scriptPath ?? null} copiedKey={copiedKey} copy={copy} />}
-
       {off && <p className="mcp-empty">Off. Turn it on and Resonant adds itself to these apps.</p>}
       {onMac.length === 0 ? (
-        <p className="mcp-empty">No AI apps on this Mac yet.</p>
+        <p className="mcp-empty">No AI apps on {thisDevice()} yet.</p>
       ) : (
         <ul className="mcp-list" aria-busy={checking}>{onMac.map((r) => row(r))}</ul>
       )}
@@ -301,42 +356,37 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
  * setup is that agent's own command, at user scope so it works in every folder.
  */
 type RexAgent = "claude" | "codex";
-function RexCard({ scriptPath, copiedKey, copy }: { scriptPath: string | null; copiedKey: string | null; copy: (key: string, text: string) => void }) {
+function RexHow({ scriptPath, copiedKey, copy }: { scriptPath: string | null; copiedKey: string | null; copy: (key: string, text: string) => void }) {
   const [agent, setAgent] = useState<RexAgent>("claude");
   const path = scriptPath ? (scriptPath.includes(" ") ? `"${scriptPath}"` : scriptPath) : null;
   const cmd = !path ? "" : agent === "claude" ? `claude mcp add -s user resonant -- ${path}` : `codex mcp add resonant -- ${path}`;
   const key = `rex:${agent}`;
   return (
-    <section className="mcp-rex" aria-labelledby="mcp-rex-t">
-      <div className="mcp-rex-h">
-        <span className="mcp-logo" aria-hidden="true"><img src={logoRex} width={24} height={24} alt="" draggable={false} /></span>
-        <span className="mcp-rex-w">
-          <b id="mcp-rex-t">Rex</b>
-          <small>Agents in Rex use their own setup. Run this once in any Rex pane.</small>
-        </span>
-        <div className="set-seg" role="group" aria-label="Agent in Rex">
-          <button type="button" className="set-seg-btn" aria-pressed={agent === "claude"} onClick={() => setAgent("claude")}>Claude Code</button>
-          <button type="button" className="set-seg-btn" aria-pressed={agent === "codex"} onClick={() => setAgent("codex")}>Codex</button>
-        </div>
+    <>
+      <p>Agents in Rex use their own setup. Run this once in any Rex pane.</p>
+      <div className="set-seg" role="group" aria-label="Agent in Rex">
+        <button type="button" className="set-seg-btn" aria-pressed={agent === "claude"} onClick={() => setAgent("claude")}>Claude Code</button>
+        <button type="button" className="set-seg-btn" aria-pressed={agent === "codex"} onClick={() => setAgent("codex")}>Codex</button>
       </div>
-      <div className="mcp-rex-cmd">
+      <div className="mcp-rex-cmd mcp-rex-inline">
         <code>{cmd || "Turn this on to install the command"}</code>
         <button className="btn g sm mcp-copy" type="button" disabled={!cmd} onClick={() => copy(key, cmd)}>
           {copiedKey === key ? <><Icons.check />Copied</> : <><Icons.copy />Copy</>}
         </button>
       </div>
-    </section>
+    </>
   );
 }
 
 /** The app's official icon, bundled; brand glyph as a fallback. */
-const LOGOS = import.meta.glob("../logos/mcp/*.png", { eager: true, import: "default" }) as Record<string, string>;
 const MONO = new Set(["codex", "cline", "zed", "pi", "kilo-code", "continue", "anythingllm", "void", "goose"]);
 function ClientLogo({ id, name, bundleId }: { id: string; name: string; bundleId?: string }) {
-  const src = LOGOS[`../logos/mcp/${id}.png`];
+  const src = botPng(id);
   return (
-    <span className={"mcp-logo" + (MONO.has(id) ? " mono" : "")} aria-hidden="true">
-      {src ? <img src={src} width={24} height={24} alt="" draggable={false} /> : <AppLogo source={{ bundleId, appName: logoName(name) }} size={24} />}
+    <span className={"mcp-logo" + (MONO.has(id) || GLYPH_ONLY.has(id) ? " mono" : "")} aria-hidden="true">
+      {src ? <img src={src} width={24} height={24} alt="" draggable={false} />
+        : GLYPH_ONLY.has(id) ? <BotLogo id={id} name={name} size={20} />
+        : <AppLogo source={{ bundleId, appName: logoName(name) }} size={24} />}
     </span>
   );
 }
@@ -364,9 +414,9 @@ export function MCPModal({ open, onOpenChange }: { open: boolean; onOpenChange: 
         >
           <div className="mcp-head">
             <div>
-              <Dialog.Title className="h2 sm">Connect Local AI (MCP)</Dialog.Title>
+              <Dialog.Title className="h2 sm">Connect AI apps (MCP)</Dialog.Title>
               <Dialog.Description className="mcp-sub">
-                Let local AI assistants search your Resonant vault without uploading your history.
+                Let AI apps search your Resonant vault over a local connection. Anything an app reads may be sent to its AI servers.
               </Dialog.Description>
             </div>
             <Dialog.Close className="btn g sm icon" aria-label="Close">

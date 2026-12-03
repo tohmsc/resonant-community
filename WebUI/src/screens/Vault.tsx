@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { call, onPush, type VaultInfo } from "../bridge";
 import { Icons } from "../components/Icons";
+import { VaultWelcome } from "../components/Welcome";
+import { revealLabel, thisDevice } from "../platform";
 import "../screens.css";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
@@ -18,10 +20,12 @@ export function VaultScreen({
   onOpenImport,
   onOpenMcp,
   onOpenSettings,
+  onOpenPrivacy,
 }: {
   onOpenImport: () => void;
   onOpenMcp: () => void;
   onOpenSettings: () => void;
+  onOpenPrivacy?: () => void;
 }) {
   const [info, setInfo] = useState<VaultInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -60,10 +64,10 @@ export function VaultScreen({
     }
   };
 
-  const openClassicVault = async () => {
+  const revealArchive = async () => {
     setError(null);
     try {
-      await call("app.openLegacy", { tab: "vault" });
+      await call("vault.revealArchive");
     } catch (e) {
       setError(errorText(e));
     }
@@ -83,7 +87,7 @@ export function VaultScreen({
         <div className="scr-head-main">
           <h1>Vault</h1>
           <p className="scr-sub">
-            Your dictations, meetings, and voice memos are stored locally on this Mac.
+            Your dictations, meetings, and voice memos are stored locally on {thisDevice()}.
           </p>
         </div>
       </div>
@@ -94,6 +98,8 @@ export function VaultScreen({
           <button className="btn g sm" type="button" onClick={load}>Retry</button>
         </div>
       )}
+
+      <VaultWelcome onReveal={reveal} />
 
       <div className="vault-grid">
         <div className="vault-stat">
@@ -128,7 +134,7 @@ export function VaultScreen({
             <span className="vault-path">{info?.workspacePath ?? "Loading…"}</span>
             <button className="btn s sm" type="button" disabled={!info} onClick={reveal}>
               <Icons.folder />
-              Reveal in Finder
+              {revealLabel()}
             </button>
           </div>
 
@@ -138,7 +144,7 @@ export function VaultScreen({
               <b>{retentionText}</b>
             </div>
             <div className="vault-meta-cell">
-              <small>Local AI (MCP)</small>
+              <small>AI apps (MCP)</small>
               <span className={"set-badge" + (info?.mcpActive ? " on" : "")}>
                 <span className="set-dot" aria-hidden="true" />
                 {mcpLabel}
@@ -147,8 +153,8 @@ export function VaultScreen({
           </div>
         </div>
 
-        <div>
-          <div className="group-h eyebrow"><span>Quick actions</span></div>
+        <div className="set-card">
+          <span className="eyebrow">Quick actions</span>
           <div className="vault-actions">
             <button type="button" className="vault-action" onClick={onOpenImport}>
               <span className="vault-action-ico"><Icons.download /></span>
@@ -162,7 +168,7 @@ export function VaultScreen({
             <button type="button" className="vault-action" onClick={onOpenMcp}>
               <span className="vault-action-ico"><PlugGlyph /></span>
               <span className="vault-action-w">
-                <b>Connect Local AI (MCP)</b>
+                <b>Connect AI apps (MCP)</b>
                 <small>Claude Code, Codex, Cursor, Windsurf</small>
               </span>
               <span className="vault-action-chev"><Icons.chev /></span>
@@ -177,11 +183,20 @@ export function VaultScreen({
               <span className="vault-action-chev"><Icons.chev /></span>
             </button>
 
-            <button type="button" className="vault-action" onClick={openClassicVault}>
-              <span className="vault-action-ico"><Icons.space /></span>
+            <button type="button" className="vault-action" onClick={revealArchive}>
+              <span className="vault-action-ico"><Icons.folder /></span>
               <span className="vault-action-w">
-                <b>Browse Classic Vault</b>
-                <small>Open the legacy vault browser window</small>
+                <b>Open Archive Folder</b>
+                <small>Browse saved markdown transcripts on disk</small>
+              </span>
+              <span className="vault-action-chev"><Icons.chev /></span>
+            </button>
+
+            <button type="button" className="vault-action" onClick={onOpenPrivacy ?? onOpenSettings}>
+              <span className="vault-action-ico"><Icons.shield /></span>
+              <span className="vault-action-w">
+                <b>Privacy &amp; Local API</b>
+                <small>Retention ({retentionText}), excluded apps, local server</small>
               </span>
               <span className="vault-action-chev"><Icons.chev /></span>
             </button>

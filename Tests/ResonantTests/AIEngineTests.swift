@@ -177,16 +177,19 @@ final class AIEngineTests: XCTestCase {
         )
     }
 
-    func testExplicitCLIModeKeepsDictationInstantAndRejectsCodex() {
+    func testExplicitCLIModeKeepsDictationInstantAndSupportsClaudeCodexAndGemini() {
         let claude = DetectedCLI(id: "claude", name: "Claude Code", path: "/usr/local/bin/claude")
         let codex = DetectedCLI(id: "codex", name: "Codex CLI", path: "/usr/local/bin/codex")
-        let caps = makeCapabilities(appleAvailable: true, detectedCLIs: [claude], preferredCLI: .claude)
+        let gemini = DetectedCLI(id: "gemini", name: "Gemini CLI", path: "/usr/local/bin/gemini")
+        let caps = makeCapabilities(appleAvailable: true, detectedCLIs: [claude, codex, gemini], preferredCLI: .claude)
 
         XCTAssertEqual(AIEngineResolver.resolve(mode: .cli, task: .meetingNotes, capabilities: caps).engineId, "cli")
         XCTAssertEqual(AIEngineResolver.resolve(mode: .cli, task: .dictationCleanup, capabilities: caps).engineId, "apple")
 
-        XCTAssertNil(AIEngineResolver.selectedCLI(from: [codex], preferred: .auto))
-        XCTAssertNil(AIEngineResolver.selectedCLI(from: [claude, codex], preferred: .codex))
+        XCTAssertEqual(AIEngineResolver.selectedCLI(from: [codex, gemini], preferred: .auto)?.id, "codex")
+        XCTAssertEqual(AIEngineResolver.selectedCLI(from: [claude, codex, gemini], preferred: .gemini)?.id, "gemini")
+        XCTAssertNil(AIEngineResolver.selectedCLI(from: [claude, gemini], preferred: .codex))
+        XCTAssertTrue(Defaults.Keys.aiUseCLIInAuto.defaultValue)
     }
 
     func testHipaaModeBlocksRemoteEnginesAndAllowsLoopbackLocalAndApple() {
@@ -229,6 +232,14 @@ final class AIEngineTests: XCTestCase {
         XCTAssertEqual(
             AIEngineProviderResolutionCheck.resolved(provider: .openai, custom: staleCustom),
             "https://api.openai.com/v1"
+        )
+        XCTAssertEqual(
+            AIEngineProviderResolutionCheck.resolved(provider: .gemini, custom: staleCustom),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        )
+        XCTAssertEqual(
+            LocalAIMeetingRefiner.chatCompletionsURL(from: AIBYOKProvider.gemini.defaultBaseURL)?.absoluteString,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         )
         XCTAssertEqual(
             AIEngineProviderResolutionCheck.resolved(provider: .openrouter, custom: staleCustom),
@@ -290,16 +301,38 @@ final class AIEngineTests: XCTestCase {
         XCTAssertTrue(AIEngineService.safeHTTPStatusMessage(status: 503).contains("503"))
     }
 
-    func testSubscriptionCLIRunnerRejectsCodex() async {
+    func testSubscriptionCLIRunnerBuildsIsolatedArgsForSupportedCLIsAndRejectsUnknown() async throws {
+        let claude = DetectedCLI(id: "claude", name: "Claude Code", path: "/usr/local/bin/claude")
         let codex = DetectedCLI(id: "codex", name: "Codex CLI", path: "/usr/local/bin/codex")
+        let gemini = DetectedCLI(id: "gemini", name: "Gemini CLI", path: "/usr/local/bin/gemini")
+        let unknown = DetectedCLI(id: "unknown", name: "Unknown CLI", path: "/usr/local/bin/unknown")
+
+        let claudeArgs = try SubscriptionCLIRunner.commandArguments(for: claude, systemPrompt: "sys")
+        XCTAssertTrue(claudeArgs.contains("--tools"))
+        XCTAssertTrue(claudeArgs.contains("--no-session-persistence"))
+
+        let codexArgs = try SubscriptionCLIRunner.commandArguments(for: codex, systemPrompt: "sys")
+        XCTAssertEqual(codexArgs, ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"])
+        XCTAssertEqual(
+            SubscriptionCLIRunner.formattedStdinPayload(for: codex, systemPrompt: "sys", userPrompt: "hi"),
+            "sys\n\nhi"
+        )
+
+        let geminiArgs = try SubscriptionCLIRunner.commandArguments(for: gemini, systemPrompt: "sys")
+        XCTAssertEqual(geminiArgs, ["-p", ""])
+        XCTAssertEqual(
+            SubscriptionCLIRunner.formattedStdinPayload(for: gemini, systemPrompt: "sys", userPrompt: "hi"),
+            "sys\n\nhi"
+        )
+
         do {
-            _ = try await SubscriptionCLIRunner.run(cli: codex, systemPrompt: "sys", userPrompt: "hi")
-            XCTFail("Expected invalidCLI error for codex")
+            _ = try await SubscriptionCLIRunner.run(cli: unknown, systemPrompt: "sys", userPrompt: "hi")
+            XCTFail("Expected invalidCLI error for unknown CLI")
         } catch let error as SubscriptionCLIRunner.CLIError {
             guard case .invalidCLI(let name) = error else {
                 return XCTFail("Unexpected CLIError: \(error)")
             }
-            XCTAssertEqual(name, "codex")
+            XCTAssertEqual(name, "unknown")
         } catch {
             XCTFail("Unexpected error: \(error)")
         }

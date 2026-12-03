@@ -127,6 +127,50 @@ final class MeetingEchoSuppressorTests: XCTestCase {
         XCTAssertEqual(mic.count, 1)
     }
 
+    func testDoesNotSuppressOnEmptyOrSingleWordSystemUtterance() {
+        var mic = [utterance("the quarterly roadmap review starts right now", speaker: .you, at: 10.0)]
+        let system = [
+            utterance("...", speaker: .them, at: 10.1),
+            utterance("the", speaker: .them, at: 10.2),
+            utterance("now", speaker: .them, at: 10.3),
+        ]
+
+        MeetingEchoSuppressor.suppress(micUtterances: &mic, systemUtterances: system)
+
+        XCTAssertEqual(mic.count, 1)
+    }
+
+    func testDoesNotSuppressRepeatedSingleWordBelowSystemMinimumEvidence() {
+        var mic = [utterance("no no no no", speaker: .you, at: 10.0)]
+        let system = [utterance("no", speaker: .them, at: 10.2)]
+
+        MeetingEchoSuppressor.suppress(micUtterances: &mic, systemUtterances: system)
+
+        XCTAssertEqual(mic.count, 1)
+    }
+
+    func testDoesNotSuppressLongMicUtteranceOnShortSystemSubsetBelowRatio() {
+        var mic = [utterance(
+            "the project timeline looks good and we should review architecture deployment capacity tomorrow morning",
+            speaker: .you,
+            at: 10.0
+        )]
+        let system = [utterance("the project timeline looks good", speaker: .them, at: 10.2)]
+
+        MeetingEchoSuppressor.suppress(micUtterances: &mic, systemUtterances: system)
+
+        XCTAssertEqual(mic.count, 1)
+    }
+
+    func testSuppressesFourWordEchoWithRepeatedToken() {
+        var mic = [utterance("I think I can", speaker: .you, at: 10.0)]
+        let system = [utterance("I think I can", speaker: .them, at: 10.2)]
+
+        MeetingEchoSuppressor.suppress(micUtterances: &mic, systemUtterances: system)
+
+        XCTAssertTrue(mic.isEmpty)
+    }
+
     // MARK: - Acoustic Short-Utterance Gate
 
     func testAcousticGateSuppressesShortEchoBleedButKeepsDirectUserBackchannel() {

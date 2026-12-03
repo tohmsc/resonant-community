@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import Resonant
 
@@ -170,5 +171,26 @@ final class WorkspaceAmbientIncrementalSyncTests: XCTestCase {
         let modificationDate = try XCTUnwrap(FileModificationDate.read(file))
         XCTAssertTrue(ledger.isOwnWrite(file, modificationDate: modificationDate))
         XCTAssertTrue(WorkspaceSyncEngine.isAmbientHistoryFile(file.standardizedFileURL))
+    }
+
+    func testPrecomputedLedgerRecordMatchesStatRead() throws {
+        let ledger = AmbientStreamWriteLedger()
+        let file = ambientFile("2026-10-29")
+        try Data("precomputed\n".utf8).write(to: file)
+
+        var st = stat()
+        XCTAssertEqual(stat(file.path, &st), 0)
+        let statDate = FileModificationDate.from(
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+        let readDate = try XCTUnwrap(FileModificationDate.read(file))
+        XCTAssertEqual(statDate, readDate)
+
+        let precomputedKey = file.standardizedFileURL.path.lowercased()
+        ledger.recordWrite(precomputedKey: precomputedKey, modificationDate: statDate)
+        XCTAssertTrue(ledger.isOwnWrite(file, modificationDate: readDate))
+        let upperCased = URL(fileURLWithPath: file.path.replacingOccurrences(of: "stream/ambient", with: "stream/AMBIENT"))
+        XCTAssertTrue(ledger.isOwnWrite(upperCased, modificationDate: readDate))
     }
 }

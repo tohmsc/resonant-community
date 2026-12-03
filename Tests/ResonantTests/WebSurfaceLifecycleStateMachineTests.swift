@@ -5,7 +5,7 @@ final class WebSurfaceLifecycleStateMachineTests: XCTestCase {
 
     typealias Machine = WebSurfaceLifecycleStateMachine
 
-    private let mainTopics: Set<Machine.ObserverTopic> = [.feed, .recording, .meetings, .mcp, .models, .organization]
+    private let mainTopics: Set<Machine.ObserverTopic> = [.feed, .recording, .meetings, .mcp, .models, .organization, .updates, .appleNotes, .localSync]
 
     // MARK: Topics
 
@@ -13,6 +13,7 @@ final class WebSurfaceLifecycleStateMachineTests: XCTestCase {
         XCTAssertEqual(Machine.requiredTopics(for: .main), mainTopics)
         XCTAssertEqual(Machine.requiredTopics(for: .companion), [.meetings])
         XCTAssertEqual(Machine.requiredTopics(for: .auth), [.authClose])
+        XCTAssertEqual(Machine.requiredTopics(for: .onboarding), [.models, .recording, .onboarding])
     }
 
     func testStartsIdleWithNothingRunning() {
@@ -28,7 +29,7 @@ final class WebSurfaceLifecycleStateMachineTests: XCTestCase {
     // MARK: Show / hide
 
     func testShowStartsTheSurfacesObserversUnderANewGeneration() {
-        for surface in [Machine.Surface.main, .companion, .auth] {
+        for surface in [Machine.Surface.main, .companion, .auth, .onboarding] {
             var machine = Machine(surface: surface)
             let commands = machine.handle(.show)
             XCTAssertEqual(commands, [.startObservers(Machine.requiredTopics(for: surface), generation: 1), .pushRefreshAll], "\(surface)")

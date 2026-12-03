@@ -15,7 +15,7 @@ final class WebSignInView {
         let proxy = WeakScriptMessageHandlerProxy(target: bridge)
         let config = WKWebViewConfiguration()
         config.userContentController.addScriptMessageHandler(proxy, contentWorld: .page, name: WebMainWindow.scriptMessageHandlerName)
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = ResonantWebView(frame: .zero, configuration: config)
         webView.setValue(false, forKey: "drawsBackground")
         webView.navigationDelegate = bridge
         bridge.webView = webView
@@ -49,13 +49,6 @@ final class WebSignInView {
 
     /// Start fresh each time the window opens (no half-typed code from last time).
     func reload() {
-        let query = "view=auth"
-        if let dev = WebMainWindow.devServerURL(), var c = URLComponents(url: dev, resolvingAgainstBaseURL: false) {
-            c.query = query
-            if let url = c.url { webView.load(URLRequest(url: url)) }
-        } else if let index = WebMainWindow.bundledIndexURL(), var c = URLComponents(url: index, resolvingAgainstBaseURL: false) {
-            c.query = query
-            if let url = c.url { webView.loadFileURL(url, allowingReadAccessTo: index.deletingLastPathComponent()) }
-        }
+        WebMainWindow.load(view: "auth", into: webView)
     }
 }

@@ -48,11 +48,22 @@ final class FeedManager {
         let dictations = await dataStore.fetchInBackground(dictDescriptor)
         result += dictations.map(feedItem(from:))
 
-        // Memos
+        // Commands (fetched separately so 200+ recent dictations don't starve older commands)
+        var cmdDescriptor = FetchDescriptor<DictationEntry>(
+            predicate: #Predicate<DictationEntry> { $0.mode == "command" },
+            sortBy: [SortDescriptor(\.date, order: .reverse)]
+        )
+        cmdDescriptor.fetchLimit = 1_000
+        let seenDictationIDs = Set(dictations.map(\.id))
+        let extraCommands = await dataStore.fetchInBackground(cmdDescriptor)
+            .filter { !seenDictationIDs.contains($0.id) }
+        result += extraCommands.map(feedItem(from:))
+
+        // Memos (client filters by kind, so load full history up to the meeting cap)
         var memoDescriptor = FetchDescriptor<MemoEntry>(
             sortBy: [SortDescriptor(\.date, order: .reverse)]
         )
-        memoDescriptor.fetchLimit = 100
+        memoDescriptor.fetchLimit = 5_000
         let memos = await dataStore.fetchInBackground(memoDescriptor)
         result += memos.map(feedItem(from:))
 
@@ -94,20 +105,15 @@ final class FeedManager {
     }
 
     func record(_ entry: DictationEntry) {
-        if let index = items.firstIndex(where: { $0.id == entry.id }) {
-            items[index] = feedItem(from: entry)
-            bumpVersion()
-            return
-        }
-        prepend(feedItem(from: entry))
+        upsert(feedItem(from: entry))
     }
 
     func record(_ memo: MemoEntry) {
-        prepend(feedItem(from: memo))
+        upsert(feedItem(from: memo))
     }
 
     func record(_ meeting: MeetingEntry) {
-        prepend(feedItem(from: meeting))
+        upsert(feedItem(from: meeting))
     }
 
     func remove(id: UUID) {
@@ -161,13 +167,63 @@ final class FeedManager {
         bumpVersion()
     }
 
+    func refreshMeeting(_ meeting: MeetingEntry) {
+        guard let index = items.firstIndex(where: { $0.id == meeting.id }) else { return }
+        items[index] = feedItem(from: meeting)
+        bumpVersion()
+    }
+
+    func updateCommandOutput(id: UUID, replyText: String?, steps: [String]) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let old = items[index]
+        guard old.kind == .command else { return }
+        var metadata = old.metadata
+        if let cleanReply = replyText?.nilIfEmpty {
+            metadata["commandReply"] = cleanReply
+        }
+        let cleanSteps = steps.compactMap(\.nilIfEmpty)
+        if !cleanSteps.isEmpty,
+           let data = try? JSONEncoder().encode(cleanSteps),
+           let json = String(data: data, encoding: .utf8) {
+            metadata["commandStepsJSON"] = json
+        }
+        items[index] = FeedItem(
+            id: old.id,
+            kind: old.kind,
+            text: old.text,
+            date: old.date,
+            appName: old.appName,
+            bundleId: old.bundleId,
+            contextLabel: old.contextLabel,
+            windowTitle: old.windowTitle,
+            browserURL: old.browserURL,
+            audioPath: old.audioPath,
+            metadata: metadata
+        )
+        bumpVersion()
+    }
+
     func clearWorkspaceData() {
         items = []
         isLoading = false
         bumpVersion()
     }
 
+    private func upsert(_ item: FeedItem) {
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index] = item
+            bumpVersion()
+            return
+        }
+        prepend(item)
+    }
+
     private func prepend(_ item: FeedItem) {
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index] = item
+            bumpVersion()
+            return
+        }
         items.insert(item, at: 0)
         bumpVersion()
     }
@@ -192,9 +248,33 @@ final class FeedManager {
 
     private func feedItem(from entry: DictationEntry) -> FeedItem {
         let durationSeconds = max(Int(entry.duration.rounded()), 0)
+        var metadata: [String: String] = [
+            "wordCount": "\(entry.wordCount)",
+            "duration": "\(durationSeconds)s",
+            "durationSeconds": "\(durationSeconds)"
+        ]
+        if entry.dictationMode == .command, let folder = entry.windowTitle?.nilIfEmpty {
+            metadata["folderPath"] = folder
+        }
+        if entry.dictationMode == .command,
+           let rawContext = entry.focusedFieldContent?.nilIfEmpty,
+           let data = rawContext.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let reply = (obj["commandReply"] as? String)?.nilIfEmpty {
+                metadata["commandReply"] = reply
+            }
+            if let steps = obj["commandSteps"] as? [String] {
+                let cleanSteps = steps.compactMap(\.nilIfEmpty)
+                if !cleanSteps.isEmpty,
+                   let stepsData = try? JSONEncoder().encode(cleanSteps),
+                   let stepsJSON = String(data: stepsData, encoding: .utf8) {
+                    metadata["commandStepsJSON"] = stepsJSON
+                }
+            }
+        }
         return FeedItem(
             id: entry.id,
-            kind: .dictation,
+            kind: entry.dictationMode == .command ? .command : .dictation,
             text: entry.text,
             date: entry.date,
             appName: entry.appName.nilIfEmpty,
@@ -203,11 +283,7 @@ final class FeedManager {
             windowTitle: entry.windowTitle?.nilIfEmpty,
             browserURL: entry.browserURL?.nilIfEmpty,
             audioPath: entry.audioPath,
-            metadata: [
-                "wordCount": "\(entry.wordCount)",
-                "duration": "\(durationSeconds)s",
-                "durationSeconds": "\(durationSeconds)"
-            ]
+            metadata: metadata
         )
     }
 
@@ -234,6 +310,13 @@ final class FeedManager {
 
     private func feedItem(from meeting: MeetingEntry) -> FeedItem {
         let durationSeconds = max(Int(meeting.durationSeconds.rounded()), 0)
+        let rawNotes = [meeting.summary, meeting.enhancedNotes, meeting.userNotes, meeting.postMeetingNotes]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let notesPreview = rawNotes.map(Self.cleanNotesPreview) ?? ""
+        let hasNotes = rawNotes != nil || !meeting.actionItems.isEmpty
+        let hasTranscript = meeting.wordCount > 0 || meeting.markdownPath?.isEmpty == false || meeting.refinedTranscriptPath?.isEmpty == false
+
         return FeedItem(
             id: meeting.id,
             kind: .meeting,
@@ -243,7 +326,7 @@ final class FeedManager {
             bundleId: nil,
             contextLabel: "Meeting",
             windowTitle: nil,
-            browserURL: nil,
+            browserURL: meeting.conferencingURL,
             audioPath: meeting.audioPath,
             metadata: [
                 "duration": "\(durationSeconds)s",
@@ -253,9 +336,36 @@ final class FeedManager {
                 // One per line; used for People, folders and suggestions.
                 "attendeeNames": meeting.attendeeNames.joined(separator: "\n"),
                 "attendeeEmails": meeting.attendeeEmails.joined(separator: "\n"),
-                "folderID": meeting.folderID ?? ""
+                "folderID": meeting.folderID ?? "",
+                "notesPreview": notesPreview,
+                "hasNotes": hasNotes ? "1" : "0",
+                "hasTranscript": hasTranscript ? "1" : "0",
+                "calendarEventID": meeting.calendarEventID ?? "",
             ]
         )
+    }
+
+    private static func cleanNotesPreview(_ raw: String) -> String {
+        for line in raw.components(separatedBy: .newlines) {
+            var cleaned = line.trimmingCharacters(in: .whitespaces)
+            if cleaned.isEmpty || cleaned.hasPrefix("#") || cleaned == "---" {
+                continue
+            }
+            if cleaned.hasPrefix("- [ ] ") || cleaned.hasPrefix("- [x] ") || cleaned.hasPrefix("- [X] ") {
+                cleaned = String(cleaned.dropFirst(6))
+            } else if cleaned.hasPrefix("- ") || cleaned.hasPrefix("* ") || cleaned.hasPrefix("• ") {
+                cleaned = String(cleaned.dropFirst(2))
+            }
+            cleaned = cleaned.replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            if !cleaned.isEmpty {
+                return cleaned.count > 180 ? String(cleaned.prefix(177)).trimmingCharacters(in: .whitespaces) + "…" : cleaned
+            }
+        }
+        return ""
     }
 
     private func contextLabel(for entry: DictationEntry) -> String? {

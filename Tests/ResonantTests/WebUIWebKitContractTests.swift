@@ -1,3 +1,4 @@
+import AppKit
 import WebKit
 import XCTest
 @testable import Resonant
@@ -13,6 +14,8 @@ final class WebUIWebKitContractTests: XCTestCase {
     final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         let folders = MeetingFolderStore(storageURL: FileManager.default.temporaryDirectory.appendingPathComponent("folders-\(UUID().uuidString).json"))
         let tags = TagStore(fileURL: nil)
+        let orgStore = OrganizationStore(fileURL: nil)
+        let sidebarOrder = SidebarOrderStore(fileURL: nil)
         let ledger = MeetingAutoFileLedger(storageURL: FileManager.default.temporaryDirectory.appendingPathComponent("autofile-\(UUID().uuidString).json"))
         lazy var assigner = FakeFolderAssigner(meetings: Set(items.filter { $0.kind == "meeting" }.map(\.id)))
         var items: [WebUIBridge.Item] = []
@@ -40,10 +43,10 @@ final class WebUIWebKitContractTests: XCTestCase {
                         counts: .init(dictation: 1, meeting: 2, memo: 0),
                         items: current, isRecording: false, recordingStartedAt: nil
                     )
-                    WebUIBridge.autoFile(&snapshot, folders: folders.folders, userEmail: "ada@resonant.test", ledger: ledger) { itemID, folderID in
+                    WebUIBridge.autoFile(&snapshot, folders: folders.folders, userEmail: "ada@resonant.test", orgStore: orgStore, ledger: ledger) { itemID, folderID in
                         (try? assigner.assign(folderID: folderID, toMeeting: itemID)) != nil
                     }
-                    WebUIBridge.organize(&snapshot, folders: folders.folders, tags: tags, userEmail: "ada@resonant.test")
+                    WebUIBridge.organize(&snapshot, folders: folders.folders, tags: tags, userEmail: "ada@resonant.test", orgStore: orgStore, sidebarOrder: sidebarOrder.snapshot)
                     result = snapshot
                 case "meetings.today":
                     result = WebUIBridge.MeetingsToday(calendarAccess: true, events: [], live: nil)
@@ -53,7 +56,7 @@ final class WebUIWebKitContractTests: XCTestCase {
                     result = [String: String]()
                 default:
                     if method.hasPrefix("org.") {
-                        result = try WebUIBridge.applyOrganization(method: method, params: params, folders: folders, assigner: assigner, tags: tags)
+                        result = try WebUIBridge.applyOrganization(method: method, params: params, folders: folders, assigner: assigner, tags: tags, orgStore: orgStore, sidebarOrder: sidebarOrder, ledger: ledger)
                         // What the app does on organizationChanged.
                         webView?.evaluateJavaScript("window.__resonantPush('feed.changed', null)")
                     } else {
@@ -106,12 +109,14 @@ final class WebUIWebKitContractTests: XCTestCase {
         ]
 
         let config = WKWebViewConfiguration()
-        // Collect JS errors so a broken render fails loudly.
+        // Base UI's useUnmountAfterClose waits on requestAnimationFrame unless disabled,
+        // and WebKit suspends rAF in offscreen (-4000, -4000) NSWindows.
+        // Collect JS errors too so a broken render fails loudly.
         config.userContentController.addUserScript(WKUserScript(
-            source: "window.__errors=[];addEventListener('error',e=>window.__errors.push(String(e.message)));addEventListener('unhandledrejection',e=>window.__errors.push(String(e.reason)));",
+            source: "window.BASE_UI_ANIMATIONS_DISABLED=true;window.__errors=[];addEventListener('error',e=>window.__errors.push(String(e.message)));addEventListener('unhandledrejection',e=>window.__errors.push(String(e.reason)));",
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "resonant")
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 760), configuration: config)
+        let webView = ResonantWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 760), configuration: config)
         bridge.webView = webView
         let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 1100, height: 760), styleMask: [.borderless], backing: .buffered, defer: false)
         // Not released on close: we own it (a released-on-close window is
@@ -145,25 +150,44 @@ final class WebUIWebKitContractTests: XCTestCase {
             try await waitFor(webView, "document.querySelectorAll('.menu .mi').length > 0")
         }
 
-        // 2. People and suggestions computed in Swift show up.
+        // 2. People computed in Swift show up. No "New folder <Company>" suggestion:
+        // Companies in the sidebar already groups each company's meetings.
         let side: String = try await js(webView, "document.querySelector('.side').textContent") ?? ""
         XCTAssertTrue(side.contains("Gus Globex") && side.contains("Hal Globex"), side)
         XCTAssertFalse(side.contains("Ada2"), "you are not listed as a person")
-        // The hover rail is fixed: no suggestion there; it is the first item in ⋯.
+        // The hover rail is fixed: nothing wide is ever added to it.
         let railPill: Bool? = try await js(webView, "!!document.querySelector('.row-act.wide')")
         XCTAssertEqual(railPill, false)
         try await openRowMenu("Pricing call")
-        let suggestion: String? = try await js(webView, "[...document.querySelectorAll('.menu .mi')].find(m=>m.textContent.includes('Suggested'))?.textContent")
-        XCTAssertEqual(suggestion, "New folder “Globex”Suggested")
+        let suggested: Bool? = try await js(webView, "[...document.querySelectorAll('.menu .mi')].some(m=>m.textContent.includes('Suggested'))")
+        XCTAssertEqual(suggested, false, "no new-folder suggestion in ⋯")
 
-        // 3. Accepting it goes through Swift's org.createFolder and comes back via the push.
-        _ = try await js(webView, "[...document.querySelectorAll('.menu .mi')].find(m=>m.textContent.includes('Suggested')).click(), true") as Bool?
+        // 3. Tags and folders › New folder… names a project for this meeting through Swift's org.createFolder,
+        // and the result comes back via the push.
+        _ = try await js(webView, "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true") as Bool?
+        try await waitFor(webView, "document.querySelectorAll('.menu .mi').length === 0")
+        _ = try await js(webView, "[...document.querySelectorAll('.row')].find(r=>r.textContent.includes('Pricing call')).querySelector('[aria-label=\"Tags and folders\"]').click(), true") as Bool?
+        try await waitFor(webView, "!!document.querySelector('.org-pop .org-pill.ghost')")
+        _ = try await js(webView, "document.querySelector('.org-pop .org-pill.ghost').click(), true") as Bool?
+        try await waitFor(webView, "!!document.querySelector('.mini-dialog input')")
+        _ = try await js(webView, """
+          (() => { const input = document.querySelector('.mini-dialog input');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Globex');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            return true; })()
+        """) as Bool?
+        try await waitFor(webView, "document.querySelector('.mini-dialog input').value === 'Globex'")
+        _ = try await js(webView, "document.querySelector('.mini-dialog button[type=submit]').click(), true") as Bool?
         try await waitFor(webView, "[...document.querySelectorAll('.nav-folder')].some(f=>f.textContent.includes('Globex'))")
         let globex = try XCTUnwrap(bridge.folders.folders.first { $0.name == "Globex" })
         XCTAssertEqual(bridge.assigner.folderByMeeting["m1"], globex.id, "the meeting's folder was set through Swift")
-        // The other Globex meeting is filed automatically: its company now has a folder.
+        // Strict auto-filing: m2 stays unfiled until a rule exists for Globex.
+        XCTAssertNil(bridge.assigner.folderByMeeting["m2"] ?? nil)
+
+        // Adding a company filing rule auto-files m2 on the resulting push.
+        _ = try await js(webView, "void window.webkit.messageHandlers.resonant.postMessage({ method: 'org.addRule', params: { folderId: '\(globex.id)', kind: 'company', value: 'co_dom_globex.com' } }), true") as Bool?
         try await waitFor(webView, "[...document.querySelectorAll('.row')].find(r=>r.textContent.includes('Globex follow-up'))?.querySelector('.sub-folder')?.textContent === 'Globex'")
-        XCTAssertEqual(bridge.assigner.folderByMeeting["m2"], globex.id, "auto-filed through Swift")
+        XCTAssertEqual(bridge.assigner.folderByMeeting["m2"], globex.id, "auto-filed through Swift once a rule exists")
         XCTAssertTrue(bridge.ledger.handled.contains("m2"))
 
         // 4. Tags set in Swift render on the row and in the sidebar.
@@ -171,11 +195,135 @@ final class WebUIWebKitContractTests: XCTestCase {
         _ = try await js(webView, "window.__resonantPush('feed.changed', null), true") as Bool?
         try await waitFor(webView, "[...document.querySelectorAll('.sub-tags')].some(t=>t.textContent==='#deal')")
 
-        // 5. The calls the UI made, and no JS errors.
+        // 5. Opening the Projects + template menu renders without Base UI Menu.GroupLabel errors.
+        _ = try await js(webView, """
+          (() => { const t = document.querySelector('[aria-label="New project or template"]');
+            for (const type of ['pointerdown','mousedown','pointerup','mouseup','click']) t.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' }));
+            return true; })()
+        """) as Bool?
+        try await waitFor(webView, "[...document.querySelectorAll('.menu .mi')].some(m=>m.textContent.includes('Sales Calls'))")
+
+        // 6. The calls the UI made, and no JS errors.
         XCTAssertTrue(bridge.calls.contains("home.snapshot"))
         XCTAssertTrue(bridge.calls.contains("meetings.today"))
         XCTAssertTrue(bridge.calls.contains("org.createFolder"))
+        XCTAssertTrue(bridge.calls.contains("org.addRule"))
         let errors: String? = try await js(webView, "JSON.stringify(window.__errors)")
         XCTAssertEqual(errors, "[]")
+    }
+}
+
+@MainActor
+final class ResonantWebViewContextMenuTests: XCTestCase {
+
+    private func makeMenu(items: [(title: String, id: String?, isSeparator: Bool)]) -> NSMenu {
+        let menu = NSMenu(title: "Context")
+        for spec in items {
+            if spec.isSeparator {
+                menu.addItem(.separator())
+            } else {
+                let item = NSMenuItem(title: spec.title, action: nil, keyEquivalent: "")
+                if let id = spec.id {
+                    item.identifier = NSUserInterfaceItemIdentifier(id)
+                }
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    func testFilterContextMenuDropsBrowserChromeAndInspectInReleaseMode() {
+        let menu = makeMenu(items: [
+            ("Back", "WKMenuItemIdentifierGoBack", false),
+            ("Forward", "WKMenuItemIdentifierGoForward", false),
+            ("Reload", "WKMenuItemIdentifierReload", false),
+            ("", nil, true),
+            ("Copy Link", "WKMenuItemIdentifierCopyLink", false),
+            ("Download Image", "WKMenuItemIdentifierDownloadImage", false),
+            ("Share", "WKMenuItemIdentifierShareMenu", false),
+            ("", nil, true),
+            ("Cut", nil, false),
+            ("Copy", nil, false),
+            ("Paste", nil, false),
+            ("", nil, true),
+            ("Look Up", nil, false),
+            ("", nil, true),
+            ("Inspect Element", "WKMenuItemIdentifierInspectElement", false),
+            ("", nil, true),
+        ])
+
+        ResonantWebView.filterContextMenu(menu, allowInspector: false)
+
+        let titles = menu.items.map { $0.isSeparatorItem ? "---" : $0.title }
+        XCTAssertEqual(titles, ["Cut", "Copy", "Paste", "---", "Look Up"])
+    }
+
+    func testFilterContextMenuKeepsInspectElementWhenAllowed() {
+        let menu = makeMenu(items: [
+            ("Reload Page", "WKMenuItemIdentifierReload", false),
+            ("", nil, true),
+            ("Copy", nil, false),
+            ("", nil, true),
+            ("Inspect Element", "WKMenuItemIdentifierInspectElement", false),
+        ])
+
+        ResonantWebView.filterContextMenu(menu, allowInspector: true)
+
+        let titles = menu.items.map { $0.isSeparatorItem ? "---" : $0.title }
+        XCTAssertEqual(titles, ["Copy", "---", "Inspect Element"])
+    }
+}
+
+@MainActor
+final class SettingsManagerSidebarPrefsTests: XCTestCase {
+
+    func testSidebarPrefsDefaultsPatchAndFullSettingsRoundTrip() throws {
+        XCTAssertTrue(SettingsManager.defaultsBackedKeys.contains("sidebarCollapsedSections"))
+        XCTAssertTrue(SettingsManager.defaultsBackedKeys.contains("sidebarHiddenShortcuts"))
+        XCTAssertTrue(AppDefaults.managedKeys.contains("sidebarCollapsedSections"))
+        XCTAssertTrue(AppDefaults.managedKeys.contains("sidebarHiddenShortcuts"))
+
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        let prevCollapsed = settings.sidebarCollapsedSections
+        let prevHidden = settings.sidebarHiddenShortcuts
+        defer {
+            settings.sidebarCollapsedSections = prevCollapsed
+            settings.sidebarHiddenShortcuts = prevHidden
+        }
+
+        WebUIBridge.applySettingsPatch([
+            "sidebarCollapsedSections": ["companies", "tags"],
+            "sidebarHiddenShortcuts": ["home", "vault", "insights"],
+        ], to: settings)
+
+        XCTAssertEqual(settings.sidebarCollapsedSections, ["companies", "tags"])
+        XCTAssertEqual(settings.sidebarHiddenShortcuts, ["vault", "insights"], "home cannot be hidden")
+
+        let full = WebUIBridge.makeFullSettings(
+            settings: settings,
+            mics: [],
+            templates: [],
+            calendarAuthorized: false,
+            isLoggedIn: false,
+            selfEmails: ["me@resonant.test", "personal@gmail.com"],
+            detectedSelfEmails: ["me@resonant.test"]
+        )
+        XCTAssertEqual(full.sidebarHiddenShortcuts, ["vault", "insights"])
+        XCTAssertEqual(full.selfEmails, ["me@resonant.test", "personal@gmail.com"])
+        XCTAssertEqual(full.detectedSelfEmails, ["me@resonant.test"])
+
+        let json = try WebUIBridge.json(full)
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(dict["sidebarHiddenShortcuts"] as? [String], ["vault", "insights"])
+        XCTAssertEqual(dict["selfEmails"] as? [String], ["me@resonant.test", "personal@gmail.com"])
     }
 }

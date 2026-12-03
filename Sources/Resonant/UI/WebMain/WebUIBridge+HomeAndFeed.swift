@@ -21,16 +21,26 @@ extension WebUIBridge {
         let url: String?
         let durationSeconds: Int?
         let wordCount: Int?
+        var folderPath: String? = nil
         var people: [MeetingPerson] = []
+        var companyIds: [String] = []
         var folderIds: [String] = []
         var tags: [String] = []
         var suggestions: [OrganizationSuggester.Suggestion] = []
+        var notesPreview: String? = nil
+        var hasNotes: Bool = false
+        var hasTranscript: Bool = false
+        var calendarEventID: String? = nil
+        var filedReason: String? = nil
+        var replyText: String? = nil
+        var commandSteps: [String]? = nil
     }
 
     struct Counts: Encodable, Equatable {
         let dictation: Int
         let meeting: Int
         let memo: Int
+        var command: Int = 0
     }
 
     struct HomeSnapshot: Encodable {
@@ -39,9 +49,19 @@ extension WebUIBridge {
         let counts: Counts
         var items: [Item]
         var folders: [FolderSummary] = []
+        var templates: [ProjectTemplateSummary] = []
+        var rules: [FilingRuleDTO] = []
         var people: [PersonSummary] = []
         var companies: [CompanySummary] = []
+        /// Hidden from the sidebar; listed so its right-click menu can show them again.
+        var hiddenPeople: [PersonSummary] = []
+        var hiddenCompanies: [CompanySummary] = []
         var tags: [TagSummary] = []
+        var selfEmails: [String] = []
+        var ownDomains: [String] = []
+        var sidebarCollapsedSections: [String] = []
+        var sidebarHiddenShortcuts: [String] = []
+        var sidebarOrder: SidebarOrderSnapshot? = nil
         let isRecording: Bool
         let recordingStartedAt: String?
         var activeMicName: String? = nil
@@ -102,7 +122,17 @@ extension WebUIBridge {
         let showInDock: Bool
         let launchAtLogin: Bool
         let betaUpdates: Bool
-        var dictationAtBottom: Bool = false
+        var dictationAtBottom: Bool = true
+    }
+
+    struct AppUpdateStateDTO: Encodable, Equatable {
+        let available: Bool
+        let version: String?
+        let displayVersion: String?
+        let phase: String?
+        let title: String?
+        let subtitle: String?
+        let canRelaunch: Bool
     }
 
     // MARK: Params
@@ -114,10 +144,6 @@ extension WebUIBridge {
 
     private struct ItemParams: Decodable {
         var id: String?
-    }
-
-    private struct LegacyTabParams: Decodable {
-        var tab: String?
     }
 
     private struct ImportRunParams: Decodable {
@@ -133,6 +159,11 @@ extension WebUIBridge {
         var bundleIds: [String]?
     }
 
+    private struct SidebarPrefsParams: Decodable {
+        var collapsedSections: [String]?
+        var hiddenShortcuts: [String]?
+    }
+
     // MARK: Dispatch
 
     func handleHomeAndFeed(_ rpc: RPCMethod, params: [String: Any]) async throws -> any Encodable {
@@ -146,6 +177,15 @@ extension WebUIBridge {
             let p = try BridgeParams.decode(SettingsSetParams.self, from: params, errorDescription: "settings.set needs key and value")
             applySetting(key: p.key, value: p.value, appState: appState)
             return quickSettings(appState: appState)
+        case .uiSetSidebarPrefs:
+            let p = try BridgeParams.decode(SidebarPrefsParams.self, from: params)
+            if let collapsed = p.collapsedSections {
+                appState.settingsManager.sidebarCollapsedSections = collapsed
+            }
+            if let hidden = p.hiddenShortcuts {
+                appState.settingsManager.sidebarHiddenShortcuts = hidden.filter { $0 != "home" }
+            }
+            return OK(ok: true)
         case .itemCopy:
             let p = try BridgeParams.decode(ItemParams.self, from: params)
             guard let id = p.id,
@@ -157,18 +197,27 @@ extension WebUIBridge {
         case .itemDelete:
             let p = try BridgeParams.decode(ItemParams.self, from: params)
             return await deleteItem(rawId: p.id, appState: appState)
-        case .appOpenLegacy:
-            let p = try BridgeParams.decode(LegacyTabParams.self, from: params)
-            guard let raw = p.tab, let tab = Self.legacyTab(raw) else {
-                throw BridgeError(errorDescription: "Unknown tab")
-            }
-            openLegacyTab?(tab)
-            return OK(ok: true)
         case .appExportDiagnostics:
-            let sent = NSApp.sendAction(Selector(("exportDiagnosticReport")), to: nil, from: nil)
+            let sent = NSApp.sendAction(#selector(AppDelegate.exportDiagnosticReport), to: nil, from: nil)
             return OK(ok: sent)
+        case .appOpenCommunity:
+            return OK(ok: NSWorkspace.shared.open(AppRuntime.communityURL))
         case .appReady:
+            isWebReady = true
             onReady?()
+            syncAudioFacts()
+            if let route = pendingNavigation {
+                pendingNavigation = nil
+                push("nav.open", payload: route)
+            }
+            return OK(ok: true)
+        case .appUpdateState:
+            return appUpdateState(appState: appState)
+        case .appCheckForUpdates:
+            let sent = NSApp.sendAction(#selector(AppDelegate.checkForUpdates), to: nil, from: nil)
+            return OK(ok: sent)
+        case .appRelaunchForUpdate:
+            appState.onRelaunchForUpdate?()
             return OK(ok: true)
         case .windowDrag:
             // Called on mousedown in a [data-drag] region; the mousedown is still current.
@@ -211,12 +260,18 @@ extension WebUIBridge {
     }()
 
     /// Maps feed items to what the web UI shows. Achievements and journal
-    /// entries are left out; the new Home is dictations, meetings and memos.
-    /// The newest `limit` items are kept, plus every older meeting, so
-    /// folders, people and the Meetings filter reach your whole meeting history.
+    /// entries are left out; the new Home is dictations, commands, meetings and memos.
+    /// The newest `limit` items are kept, plus every older meeting, memo and
+    /// command, so folders, people, and the Meetings/Memos/Commands filters
+    /// reach your full history even after hundreds of newer dictations.
     static func items(from feed: [FeedItem], limit: Int = 120) -> [Item] {
         mapped(feed).enumerated()
-            .filter { $0.offset < limit || $0.element.kind == "meeting" }
+            .filter {
+                $0.offset < limit
+                    || $0.element.kind == "meeting"
+                    || $0.element.kind == "memo"
+                    || $0.element.kind == "command"
+            }
             .map { $0.element }
     }
 
@@ -225,12 +280,23 @@ extension WebUIBridge {
             let kind: String
             switch item.kind {
             case .dictation: kind = "dictation"
+            case .command: kind = "command"
             case .meeting: kind = "meeting"
             case .memo: kind = "memo"
             case .achievement, .journal: return nil
             }
             let words = item.wordCount
-                ?? (item.kind == .memo ? item.text.split(whereSeparator: \.isWhitespace).count : nil)
+                ?? ((item.kind == .memo || item.kind == .command) ? item.text.split(whereSeparator: \.isWhitespace).count : nil)
+            let decodedSteps: [String]? = {
+                guard item.kind == .command,
+                      let raw = item.metadata["commandStepsJSON"],
+                      let data = raw.data(using: .utf8),
+                      let parsed = try? JSONDecoder().decode([String].self, from: data),
+                      !parsed.isEmpty else {
+                    return nil
+                }
+                return parsed
+            }()
             return Item(
                 id: item.id.uuidString,
                 kind: kind,
@@ -242,8 +308,15 @@ extension WebUIBridge {
                 url: item.browserURL,
                 durationSeconds: item.durationSeconds,
                 wordCount: words,
+                folderPath: item.kind == .command ? (item.metadata["folderPath"] ?? item.windowTitle) : nil,
                 people: Self.people(of: item),
-                folderIds: (item.metadata["folderID"]).flatMap { $0.isEmpty ? nil : [$0] } ?? []
+                folderIds: (item.metadata["folderID"]).flatMap { $0.isEmpty ? nil : [$0] } ?? [],
+                notesPreview: item.kind == .meeting ? (item.metadata["notesPreview"]).flatMap { $0.isEmpty ? nil : $0 } : nil,
+                hasNotes: item.kind == .meeting && item.metadata["hasNotes"] == "1",
+                hasTranscript: item.kind == .meeting && item.metadata["hasTranscript"] == "1",
+                calendarEventID: item.kind == .meeting ? (item.metadata["calendarEventID"]).flatMap { $0.isEmpty ? nil : $0 } : nil,
+                replyText: item.kind == .command ? (item.metadata["commandReply"]).flatMap { $0.isEmpty ? nil : $0 } : nil,
+                commandSteps: decodedSteps
             )
         }
     }
@@ -265,81 +338,423 @@ extension WebUIBridge {
         return MeetingPerson.pair(names: split("attendeeNames"), emails: split("attendeeEmails"))
     }
 
+    static func migrateLegacyBuiltInFoldersIfNeeded(
+        dataStore: DataStore,
+        folders: MeetingFolderStore,
+        orgStore: OrganizationStore
+    ) async {
+        guard dataStore.isReady else { return }
+        do {
+            try orgStore.reloadIfLoadFailed()
+            guard !orgStore.state.hasMigratedBuiltInFolders else { return }
+            let entries = try await dataStore.fetchInBackgroundChecked(FetchDescriptor<MeetingEntry>())
+            let used = Set(entries.compactMap(\.folderID))
+            _ = try folders.pruneEmptyLegacyBuiltInsOrThrow(usedFolderIDs: used)
+            try orgStore.markMigratedBuiltInFoldersOrThrow()
+        } catch {
+            // Keep migration pending if reading existing files, SwiftData, or persisting fails.
+        }
+    }
+
+    @discardableResult
+    static func finalizeHomeSnapshot(
+        _ snapshot: inout HomeSnapshot,
+        dataStore: DataStore,
+        folders: MeetingFolderStore,
+        tags: TagStore,
+        userEmail: String?,
+        detectedSelfEmails: Set<String> = [],
+        orgStore: OrganizationStore,
+        sidebarOrder: SidebarOrderStore,
+        ledger: MeetingAutoFileLedger,
+        allItemDates: [String: String] = [:],
+        assign: (_ itemID: String, _ folderID: String) -> Bool,
+        commit: () -> Bool = { true },
+        rollback: () -> Void = {}
+    ) async -> Int {
+        // One-time migration from legacy built-in folders: reconstruct referenced
+        // defaults when migrating without a folder file and drop untouched empty ones.
+        await migrateLegacyBuiltInFoldersIfNeeded(
+            dataStore: dataStore,
+            folders: folders,
+            orgStore: orgStore
+        )
+        // Reload stores whose initial read failed so repaired files recover even
+        // after built-in migration has completed.
+        try? folders.reloadIfLoadFailed()
+        try? orgStore.reloadIfLoadFailed()
+        try? tags.reloadIfLoadFailed()
+        try? sidebarOrder.reloadIfLoadFailed()
+
+        let filed = autoFile(
+            &snapshot,
+            folders: folders.folders,
+            userEmail: userEmail,
+            detectedSelfEmails: detectedSelfEmails,
+            orgStore: orgStore,
+            ledger: ledger,
+            assign: assign,
+            commit: commit,
+            rollback: rollback
+        )
+        organize(
+            &snapshot,
+            folders: folders.folders,
+            tags: tags,
+            userEmail: userEmail,
+            detectedSelfEmails: detectedSelfEmails,
+            orgStore: orgStore,
+            sidebarOrder: sidebarOrder.snapshot,
+            allItemDates: allItemDates
+        )
+        return filed
+    }
+
     private func homeSnapshot(appState: AppState) async -> HomeSnapshot {
-        let feed = appState.feedManager.items
         let store = appState.dataStore
+        let orgStore = OrganizationStore.shared
+
+        let feed = appState.feedManager.items
         async let dictations = store.countInBackground(FetchDescriptor<DictationEntry>())
+        async let commands = store.countInBackground(
+            FetchDescriptor<DictationEntry>(predicate: #Predicate<DictationEntry> { $0.mode == "command" })
+        )
         async let meetings = store.countInBackground(FetchDescriptor<MeetingEntry>())
         async let memos = store.countInBackground(FetchDescriptor<MemoEntry>())
+        async let detectedSelfEmails = appState.calendarHintSource.currentUserEmails()
         let audio = activeAudioState(of: appState)
+        let commandCount = await commands
+        let dictationCount = max(0, (await dictations) - commandCount)
+        let resolvedDetectedSelf = await detectedSelfEmails
         var snapshot = HomeSnapshot(
             firstName: Self.firstName(),
             wordsToday: Self.wordsToday(in: feed),
-            counts: Counts(dictation: await dictations, meeting: await meetings, memo: await memos),
+            counts: Counts(dictation: dictationCount, meeting: await meetings, memo: await memos, command: commandCount),
             items: Self.items(from: feed),
+            sidebarCollapsedSections: appState.settingsManager.sidebarCollapsedSections,
+            sidebarHiddenShortcuts: appState.settingsManager.sidebarHiddenShortcuts,
             isRecording: appState.isRecording,
             recordingStartedAt: appState.isRecording ? appState.recordingStartedAt.map { Self.iso.string(from: $0) } : nil,
             activeMicName: audio.micName,
             activeAudioSource: audio.source
         )
-        autoFileMeetings(&snapshot, appState: appState)
-        Self.organize(&snapshot, folders: appState.meetingFolderStore.folders, tags: TagStore.shared, userEmail: appState.settingsManager.userEmail)
-        return snapshot
-    }
-
-    /// Puts unfiled meetings into the folder named after their company (see
-    /// MeetingAutoFiler) through the data store, saving once for the batch.
-    private func autoFileMeetings(_ snapshot: inout HomeSnapshot, appState: AppState) {
-        var pending: [MeetingEntry] = []
-        let filed = Self.autoFile(
-            &snapshot, folders: appState.meetingFolderStore.folders,
-            userEmail: appState.settingsManager.userEmail, ledger: .shared
+        var pending: [(meeting: MeetingEntry, previousUpdatedAt: Date?, previousSourceDeviceID: String?)] = []
+        let autoFileTimestamp = Date()
+        let autoFileSourceDeviceID = appState.localMeetingSyncManager.localDeviceID
+        let filed = await Self.finalizeHomeSnapshot(
+            &snapshot,
+            dataStore: store,
+            folders: appState.meetingFolderStore,
+            tags: TagStore.shared,
+            userEmail: appState.settingsManager.userEmail,
+            detectedSelfEmails: resolvedDetectedSelf,
+            orgStore: orgStore,
+            sidebarOrder: SidebarOrderStore.shared,
+            ledger: MeetingAutoFileLedger.shared,
+            allItemDates: Self.itemDatesByID(from: feed)
         ) { itemID, folderID in
             guard let uuid = UUID(uuidString: itemID) else { return false }
             var descriptor = FetchDescriptor<MeetingEntry>(predicate: #Predicate { $0.id == uuid })
             descriptor.fetchLimit = 1
             guard let meeting = appState.dataStore.fetch(descriptor).first, meeting.folderID == nil else { return false }
+            let previousUpdatedAt = meeting.syncUpdatedAt
+            let previousSourceDeviceID = meeting.sourceDeviceID
             appState.meetingFolderStore.assign(folderID: folderID, to: meeting)
-            pending.append(meeting)
+            meeting.syncUpdatedAt = autoFileTimestamp
+            meeting.sourceDeviceID = autoFileSourceDeviceID
+            pending.append((meeting, previousUpdatedAt, previousSourceDeviceID))
             return true
         } commit: {
             if appState.dataStore.saveChanges() { return true }
-            pending.forEach { $0.folderID = nil } // don't leave unsaved changes in the context
+            for item in pending {
+                item.meeting.folderID = nil
+                item.meeting.syncUpdatedAt = item.previousUpdatedAt
+                item.meeting.sourceDeviceID = item.previousSourceDeviceID
+            } // don't leave unsaved changes in the context
+            pending.removeAll()
             return false
+        } rollback: {
+            for item in pending {
+                item.meeting.folderID = nil
+                item.meeting.syncUpdatedAt = item.previousUpdatedAt
+                item.meeting.sourceDeviceID = item.previousSourceDeviceID
+            }
+            pending.removeAll()
         }
-        guard filed > 0 else { return }
-        // Folder IDs travel in feed metadata: refresh it once for the batch.
-        let feedManager = appState.feedManager
-        Task { await feedManager.reload() }
+        if filed > 0 {
+            // Folder IDs travel in feed metadata: refresh it once for the batch.
+            let feedManager = appState.feedManager
+            Task { await feedManager.reload() }
+        }
+        return snapshot
     }
 
-    /// The auto-filing step on a snapshot: plans, assigns each meeting with
-    /// `assign`, then `commit`s once. On success the ledger remembers the
-    /// meetings and the snapshot shows their folder. Returns how many were filed.
+    static func planSavedMeetingAutoFile(
+        entryID: String,
+        title: String,
+        date: String,
+        calendarEventID: String?,
+        people: [MeetingPerson],
+        feedMeetings: [Item],
+        userEmail: String?,
+        detectedSelfEmails: Set<String>,
+        folderStore: MeetingFolderStore,
+        orgStore: OrganizationStore,
+        ledger: MeetingAutoFileLedger
+    ) -> MeetingAutoFiler.PlannedFile? {
+        guard (try? orgStore.reloadIfLoadFailed()) != nil,
+              (try? ledger.reloadIfLoadFailed()) != nil,
+              (try? folderStore.reloadIfLoadFailed()) != nil else {
+            return nil
+        }
+        let folders = folderStore.folders
+        let liveIDs = Set(folders.map(\.id))
+        guard !liveIDs.isEmpty else { return nil }
+        let selfEmails = orgStore.effectiveSelfEmails(userEmail: userEmail, detectedEmails: detectedSelfEmails)
+        let own = orgStore.effectiveOwnDomains(selfEmails: selfEmails, meetings: feedMeetings.map(\.people))
+        let companyByEmail = resolvedCompanyByEmail(in: feedMeetings, selfEmails: selfEmails, ownDomains: own, orgStore: orgStore)
+        let excluded = orgStore.excludedEmails()
+        let rules = orgStore.state.rules.filter { liveIDs.contains($0.folderId) }.map {
+            MeetingAutoFiler.Rule(id: $0.id, folderID: $0.folderId, kind: $0.kind, value: $0.value)
+        }
+        var candidates: [MeetingAutoFiler.Candidate] = [
+            .init(itemID: entryID, title: title, date: date, calendarEventID: calendarEventID, people: people, folderID: nil)
+        ]
+        candidates += feedMeetings.filter { $0.id != entryID }.map {
+            .init(itemID: $0.id, title: $0.title, date: $0.date, calendarEventID: $0.calendarEventID, people: $0.people, folderID: $0.folderIds.first(where: liveIDs.contains))
+        }
+        let plan = MeetingAutoFiler.plan(
+            meetings: candidates,
+            folders: folders.map { .init(id: $0.id, name: $0.name) },
+            rules: rules,
+            companyByEmail: companyByEmail,
+            excludedCompanyEmails: excluded,
+            ownDomains: own,
+            handled: ledger.handled
+        )
+        return plan.first(where: { $0.itemID == entryID })
+    }
+
+    static func hasSavedMeetingFilingSuggestion(
+        entryID: String,
+        folderID: String?,
+        title: String,
+        people: [MeetingPerson],
+        feedMeetings: [Item],
+        userEmail: String?,
+        detectedSelfEmails: Set<String> = [],
+        folderStore: MeetingFolderStore,
+        orgStore: OrganizationStore
+    ) -> Bool {
+        guard (try? orgStore.reloadIfLoadFailed()) != nil,
+              (try? folderStore.reloadIfLoadFailed()) != nil else {
+            return false
+        }
+        let dismissed = Set(orgStore.state.dismissedFilingSuggestions)
+        guard folderID == nil, !dismissed.contains(entryID) else {
+            return false
+        }
+        let folders = folderStore.folders
+        let selfEmails = orgStore.effectiveSelfEmails(userEmail: userEmail, detectedEmails: detectedSelfEmails)
+        let own = orgStore.effectiveOwnDomains(selfEmails: selfEmails, meetings: feedMeetings.map(\.people))
+        let companyByEmail = resolvedCompanyByEmail(in: feedMeetings, selfEmails: selfEmails, ownDomains: own, orgStore: orgStore)
+        let excluded = orgStore.excludedEmails()
+        let peopleByItem = Dictionary(feedMeetings.map { ($0.id, $0.people) }, uniquingKeysWith: { first, _ in first })
+        let members = folders.enumerated().map { offset, folder in
+            OrganizationSuggester.FolderMembers(
+                id: folder.id, name: folder.name, order: offset,
+                itemIDs: feedMeetings.filter { $0.folderIds.contains(folder.id) }.map(\.id),
+                origin: folder.origin
+            )
+        }
+        let suggestions = OrganizationSuggester.suggestions(
+            forItem: entryID,
+            title: title,
+            people: people,
+            folders: members,
+            peopleByItem: peopleByItem,
+            ownDomains: own,
+            companyByEmail: companyByEmail,
+            excludedCompanyEmails: excluded,
+            selfEmails: selfEmails,
+            templates: MeetingFolder.projectTemplates,
+            dismissedItemIDs: dismissed,
+            limit: 1
+        )
+        return !suggestions.isEmpty
+    }
+
+    /// Persists organization auto-file metadata, commits the meeting's folder
+    /// assignment, and records the ledger entry last so interrupted or failed
+    /// saves never mark an unfiled meeting as permanently handled.
+    @discardableResult
+    static func commitSavedMeetingAutoFile(
+        entry: MeetingEntry,
+        match: MeetingAutoFiler.PlannedFile,
+        folderStore: MeetingFolderStore,
+        dataStore: DataStore,
+        orgStore: OrganizationStore,
+        ledger: MeetingAutoFileLedger,
+        save: (() -> Bool)? = nil
+    ) -> Bool {
+        guard (try? orgStore.reloadIfLoadFailed()) != nil,
+              (try? ledger.reloadIfLoadFailed()) != nil else {
+            return false
+        }
+        let itemID = entry.id.uuidString
+        let previousOrgState = orgStore.state
+        do {
+            try orgStore.recordAutoFiledOrThrow([(itemID: itemID, reason: match.reason)])
+        } catch {
+            return false
+        }
+        let previousFolderID = entry.folderID
+        folderStore.assign(folderID: match.folderID, to: entry)
+        let saved = save?() ?? dataStore.saveChanges()
+        guard saved else {
+            entry.folderID = previousFolderID
+            try? orgStore.restoreState(previousOrgState)
+            return false
+        }
+        try? ledger.markHandledOrThrow([itemID])
+        return true
+    }
+
+    /// Runs strict auto-filing for one just-saved meeting and returns whether a
+    /// triage prompt has a concrete suggestion to show.
+    @MainActor
+    static func prepareSavedMeetingFiling(entry: MeetingEntry, appState: AppState) async -> Bool {
+        let orgStore = OrganizationStore.shared
+        let ledger = MeetingAutoFileLedger.shared
+        let folderStore = appState.meetingFolderStore
+        let detectedSelf = await appState.calendarHintSource.currentUserEmails()
+        let feedMeetings = items(from: appState.feedManager.items).filter { $0.kind == "meeting" }
+        let entryPeople = MeetingPerson.pair(names: entry.attendeeNames, emails: entry.attendeeEmails)
+
+        if entry.folderID == nil,
+           let match = planSavedMeetingAutoFile(
+               entryID: entry.id.uuidString,
+               title: entry.displayTitle,
+               date: iso.string(from: entry.startedAt),
+               calendarEventID: entry.calendarEventID,
+               people: entryPeople,
+               feedMeetings: feedMeetings,
+               userEmail: appState.settingsManager.userEmail,
+               detectedSelfEmails: detectedSelf,
+               folderStore: folderStore,
+               orgStore: orgStore,
+               ledger: ledger
+           ) {
+            if commitSavedMeetingAutoFile(
+                entry: entry,
+                match: match,
+                folderStore: folderStore,
+                dataStore: appState.dataStore,
+                orgStore: orgStore,
+                ledger: ledger
+            ) {
+                appState.feedManager.refreshMeeting(entry)
+                NotificationCenter.default.post(name: .organizationChanged, object: nil)
+                return false
+            }
+        }
+
+        return hasSavedMeetingFilingSuggestion(
+            entryID: entry.id.uuidString,
+            folderID: entry.folderID,
+            title: entry.displayTitle,
+            people: entryPeople,
+            feedMeetings: feedMeetings,
+            userEmail: appState.settingsManager.userEmail,
+            detectedSelfEmails: detectedSelf,
+            folderStore: folderStore,
+            orgStore: orgStore
+        )
+    }
+
+    /// The auto-filing step on a snapshot: reconciles any previously committed
+    /// auto-filings missing from the ledger, plans remaining meetings, writes
+    /// filing-reason metadata before `commit`ting assignments, and marks the ledger
+    /// only after `commit` succeeds so failures stay retryable. Returns how many were filed.
     @discardableResult
     static func autoFile(
         _ snapshot: inout HomeSnapshot,
         folders: [MeetingFolder],
         userEmail: String?,
+        detectedSelfEmails: Set<String> = [],
+        orgStore: OrganizationStore? = nil,
         ledger: MeetingAutoFileLedger,
         assign: (_ itemID: String, _ folderID: String) -> Bool,
-        commit: () -> Bool = { true }
+        commit: () -> Bool = { true },
+        rollback: () -> Void = {}
     ) -> Int {
+        let orgStore = orgStore ?? OrganizationStore(fileURL: nil)
+        guard (try? ledger.reloadIfLoadFailed()) != nil,
+              (try? orgStore.reloadIfLoadFailed()) != nil else {
+            return 0
+        }
         let live = Set(folders.map(\.id))
         let meetings = snapshot.items.filter { $0.kind == "meeting" }
-        let own = OrganizationSuggester.ownDomains(userEmail: userEmail, meetings: meetings.map(\.people))
+        let handledKeys = Set(ledger.handled.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let missingFromLedger = meetings.compactMap { item -> String? in
+            let key = item.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard item.folderIds.contains(where: live.contains),
+                  orgStore.state.filedByRuleMeetings[item.id] != nil,
+                  !handledKeys.contains(key) else {
+                return nil
+            }
+            return item.id
+        }
+        if !missingFromLedger.isEmpty {
+            try? ledger.markHandledOrThrow(missingFromLedger)
+        }
+        let selfEmails = orgStore.effectiveSelfEmails(userEmail: userEmail, detectedEmails: detectedSelfEmails)
+        let own = orgStore.effectiveOwnDomains(selfEmails: selfEmails, meetings: meetings.map(\.people))
+        let companyByEmail = resolvedCompanyByEmail(in: meetings, selfEmails: selfEmails, ownDomains: own, orgStore: orgStore)
+        let excluded = orgStore.excludedEmails()
+        let rules = orgStore.state.rules
+            .filter { live.contains($0.folderId) }
+            .map { MeetingAutoFiler.Rule(id: $0.id, folderID: $0.folderId, kind: $0.kind, value: $0.value) }
         let plan = MeetingAutoFiler.plan(
-            meetings: meetings.map { .init(itemID: $0.id, people: $0.people, folderID: $0.folderIds.first(where: live.contains)) },
+            meetings: meetings.map {
+                .init(
+                    itemID: $0.id,
+                    title: $0.title,
+                    date: $0.date,
+                    calendarEventID: $0.calendarEventID,
+                    people: $0.people,
+                    folderID: $0.folderIds.first(where: live.contains)
+                )
+            },
             folders: folders.map { .init(id: $0.id, name: $0.name) },
+            rules: rules,
+            companyByEmail: companyByEmail,
+            excludedCompanyEmails: excluded,
             ownDomains: own,
             handled: ledger.handled
         )
-        var filed: [String: String] = [:]
-        for entry in plan where assign(entry.itemID, entry.folderID) { filed[entry.itemID] = entry.folderID }
-        guard !filed.isEmpty, commit() else { return 0 }
-        ledger.markHandled(Array(filed.keys))
+        var filed: [String: (folderID: String, reason: String)] = [:]
+        for entry in plan where assign(entry.itemID, entry.folderID) {
+            filed[entry.itemID] = (entry.folderID, entry.reason)
+        }
+        guard !filed.isEmpty else { return 0 }
+        let previousOrgState = orgStore.state
+        do {
+            try orgStore.recordAutoFiledOrThrow(filed.map { (itemID: $0.key, reason: $0.value.reason) })
+        } catch {
+            rollback()
+            return 0
+        }
+        guard commit() else {
+            try? orgStore.restoreState(previousOrgState)
+            return 0
+        }
+        try? ledger.markHandledOrThrow(Array(filed.keys))
         for i in snapshot.items.indices {
-            if let folderID = filed[snapshot.items[i].id] { snapshot.items[i].folderIds = [folderID] }
+            if let entry = filed[snapshot.items[i].id] {
+                snapshot.items[i].folderIds = [entry.folderID]
+                snapshot.items[i].filedReason = entry.reason
+            }
         }
         return filed.count
     }
@@ -371,13 +786,17 @@ extension WebUIBridge {
                     ) else {
                         return OK(ok: false)
                     }
-                    await appState.deleteMeetings([meeting])
+                    guard await appState.deleteMeetings([meeting]) else {
+                        return OK(ok: false)
+                    }
                 } else {
                     guard item.id != activeSessionID else { return OK(ok: false) }
                     appState.feedManager.remove(id: item.id)
                 }
             } else {
-                await appState.deleteFeedItem(item)
+                guard await appState.deleteFeedItem(item) else {
+                    return OK(ok: false)
+                }
             }
             Self.clearTags(for: item.id.uuidString, alternateId: rawId, in: TagStore.shared)
             return OK(ok: true)
@@ -392,12 +811,16 @@ extension WebUIBridge {
                 ) else {
                     return OK(ok: false)
                 }
-                await appState.deleteMeetings([meeting])
+                guard await appState.deleteMeetings([meeting]) else {
+                    return OK(ok: false)
+                }
                 Self.clearTags(for: uuid.uuidString, alternateId: rawId, in: TagStore.shared)
                 return OK(ok: true)
             }
             if let dictation = appState.feedManager.itemForDetail(id: uuid) {
-                await appState.deleteFeedItem(dictation)
+                guard await appState.deleteFeedItem(dictation) else {
+                    return OK(ok: false)
+                }
                 Self.clearTags(for: uuid.uuidString, alternateId: rawId, in: TagStore.shared)
                 return OK(ok: true)
             }
@@ -407,7 +830,9 @@ extension WebUIBridge {
                     appName: nil, bundleId: nil, contextLabel: nil, windowTitle: nil,
                     browserURL: nil, audioPath: memo.audioPath, metadata: [:]
                 )
-                await appState.deleteFeedItem(feedItem)
+                guard await appState.deleteFeedItem(feedItem) else {
+                    return OK(ok: false)
+                }
                 Self.clearTags(for: uuid.uuidString, alternateId: rawId, in: TagStore.shared)
                 return OK(ok: true)
             }
@@ -425,17 +850,36 @@ extension WebUIBridge {
         }
     }
 
-    static func legacyTab(_ raw: String) -> SettingsTab? {
-        switch raw {
-        case "settings": .dictation
-        case "dictionary": .dictionary
-        case "meetings": .meetings
-        case "insights": .insights
-        case "space", "vault": .space
-        case "account": .account
-        case "support": .support
-        default: nil
+    // MARK: App Updates
+
+    func appUpdateState(appState: AppState) -> AppUpdateStateDTO {
+        guard let update = appState.availableUpdate else {
+            return AppUpdateStateDTO(
+                available: false,
+                version: nil,
+                displayVersion: nil,
+                phase: nil,
+                title: nil,
+                subtitle: nil,
+                canRelaunch: false
+            )
         }
+        let phaseString: String
+        switch update.phase {
+        case .available: phaseString = "available"
+        case .downloading: phaseString = "downloading"
+        case .preparingToInstall: phaseString = "preparingToInstall"
+        case .readyToRestart: phaseString = "readyToRestart"
+        }
+        return AppUpdateStateDTO(
+            available: true,
+            version: update.version,
+            displayVersion: update.displayVersion,
+            phase: phaseString,
+            title: update.sidebarTitle,
+            subtitle: update.sidebarSubtitle,
+            canRelaunch: update.phase == .readyToRestart && appState.onRelaunchForUpdate != nil
+        )
     }
 
     // MARK: Quick settings

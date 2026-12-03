@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The modification date that each of this process's own ambient-stream
@@ -22,6 +23,11 @@ final class AmbientStreamWriteLedger: @unchecked Sendable {
         lock.withLock { datesByPath[key] = date }
     }
 
+    /// Fast path when the caller has already verified `stat` on `fileURL` and normalized its cache key.
+    func recordWrite(precomputedKey key: String, modificationDate: Date) {
+        lock.withLock { datesByPath[key] = modificationDate }
+    }
+
     /// Whether `fileURL` still has the date of this process's last write to it.
     func isOwnWrite(_ fileURL: URL, modificationDate: Date) -> Bool {
         let key = Self.key(for: fileURL)
@@ -36,12 +42,18 @@ final class AmbientStreamWriteLedger: @unchecked Sendable {
 /// Modification dates for workspace mirror files, read the same way by sync
 /// and by the writers it compares against.
 enum FileModificationDate {
-    /// `FileManager.attributesOfItem` also reads every extended attribute
-    /// (listxattr plus getxattr for each file). Across the ~200 mirror files
-    /// sync checks every 5 s, that cost about a second of CPU per pass.
+    /// Reads the modification timestamp via POSIX `stat` (following symlinks,
+    /// without `FileManager.attributesOfItem`'s `listxattr`/`getxattr` overhead
+    /// or `URL.resourceValues`'s `getattrlist` + `NSURL` cache churn).
     static func read(_ url: URL) -> Date? {
-        var url = url
-        url.removeAllCachedResourceValues()
-        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        guard url.isFileURL else { return nil }
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return from(mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec)
+    }
+
+    static func from(mtimeSec: Int, mtimeNsec: Int) -> Date {
+        let secondsSinceReferenceDate = Double(mtimeSec) - Date.timeIntervalBetween1970AndReferenceDate
+        return Date(timeIntervalSinceReferenceDate: secondsSinceReferenceDate + Double(mtimeNsec) / 1_000_000_000.0)
     }
 }

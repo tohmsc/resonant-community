@@ -236,6 +236,57 @@ final class MeetingVoiceprintVaultTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: crashTemp.path))
     }
 
+    /// Round 5 P1-5: `deleteAll()` MUST NOT gate removals or temp-sweeps on `fileExists`,
+    /// which returns `false` on `EACCES`. An inaccessible vault directory (`0o000`) or
+    /// untraversable parent directory (`0o000`) MUST throw rather than falsely reporting wipe success,
+    /// while a genuinely absent vault directory (`ENOENT`) still succeeds cleanly.
+    func testDeleteAllFailsClosedOnInaccessibleVaultAndParentDirectory() throws {
+        let parent = try makeTempRoot()
+        let root = parent.appendingPathComponent("VoiceProfile", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+            try? FileManager.default.removeItem(at: parent)
+        }
+
+        let vault = MeetingVoiceprintVault(rootURL: root)
+        try vault.enrollOrUpdate(
+            displayName: "Alice",
+            email: "alice@acme.com",
+            embedding: basisVector(primaryIndex: 2),
+            speechSeconds: 10
+        )
+        let vaultFileURL = root.appendingPathComponent("speaker-voiceprints.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultFileURL.path))
+
+        // 1. Inaccessible vault directory (`0o000` -> `fileExists(vaultURL)` returns `false`, `removeItem` gets `EACCES`).
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
+        XCTAssertThrowsError(
+            try vault.deleteAll(),
+            "deleteAll must throw on EACCES when vault directory is 0o000 rather than reporting wipe success"
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultFileURL.path))
+
+        // 2. Untraversable parent directory (`0o000` -> `fileExists(root)` itself returns `false`, FS ops get `EACCES`).
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: parent.path)
+        XCTAssertThrowsError(
+            try vault.deleteAll(),
+            "deleteAll must throw on EACCES when parent directory is untraversable"
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultFileURL.path))
+
+        // 3. Restored permissions wipe cleanly, and deleting a genuinely absent vault (`ENOENT`) succeeds.
+        try vault.deleteAll()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultFileURL.path))
+
+        let absentVault = MeetingVoiceprintVault(
+            rootURL: parent.appendingPathComponent("NeverCreatedVoiceProfile", isDirectory: true)
+        )
+        XCTAssertNoThrow(try absentVault.deleteAll())
+    }
+
     func testReplaceMeetingContributionAndRemoveAllContributions() throws {
         let root = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }

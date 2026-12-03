@@ -300,3 +300,102 @@ final class MeetingTemplateStore {
         }
     }
 }
+
+/// Customizable quick-question ("Ask") prompt templates for meetings.
+struct MeetingAskTemplate: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var title: String
+    var prompt: String
+    let isBuiltIn: Bool
+
+    static let builtInTemplates: [MeetingAskTemplate] = [
+        MeetingAskRecipe.whatDidIMiss,
+        .summarizeKeyDecisions,
+        .extractActionItems,
+        .objectionsAndRisks,
+    ].map { recipe in
+        MeetingAskTemplate(
+            id: recipe.rawValue,
+            title: recipe.title,
+            prompt: recipe.prompt,
+            isBuiltIn: true
+        )
+    }
+}
+
+@MainActor
+@Observable
+final class MeetingAskTemplateStore {
+    static let shared = MeetingAskTemplateStore()
+
+    private(set) var customTemplates: [MeetingAskTemplate] = []
+    private let storageURL: URL
+
+    init(storageURL: URL? = nil) {
+        self.storageURL = storageURL
+            ?? AppSupportPaths.resonantRoot().appendingPathComponent("ask-templates.json")
+        load()
+    }
+
+    var allTemplates: [MeetingAskTemplate] {
+        MeetingAskTemplate.builtInTemplates + customTemplates
+    }
+
+    func template(for id: String?) -> MeetingAskTemplate? {
+        guard let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+            return nil
+        }
+        return allTemplates.first(where: { $0.id == id })
+    }
+
+    @discardableResult
+    func addTemplate(title: String, prompt: String) -> MeetingAskTemplate {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let template = MeetingAskTemplate(
+            id: "ask_\(UUID().uuidString.lowercased())",
+            title: trimmedTitle.isEmpty ? "Custom Ask" : trimmedTitle,
+            prompt: trimmedPrompt.isEmpty ? (trimmedTitle.isEmpty ? "Summarize this meeting." : trimmedTitle) : trimmedPrompt,
+            isBuiltIn: false
+        )
+        customTemplates.append(template)
+        persist()
+        return template
+    }
+
+    func updateCustomTemplate(_ template: MeetingAskTemplate) {
+        guard !template.isBuiltIn,
+              let index = customTemplates.firstIndex(where: { $0.id == template.id }) else { return }
+        customTemplates[index] = template
+        persist()
+    }
+
+    func deleteCustomTemplate(id: String) {
+        customTemplates.removeAll { $0.id == id && !$0.isBuiltIn }
+        persist()
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: storageURL),
+              let decoded = try? JSONDecoder().decode([MeetingAskTemplate].self, from: data) else {
+            customTemplates = []
+            return
+        }
+        customTemplates = decoded.filter { !$0.isBuiltIn }
+    }
+
+    private func persist() {
+        do {
+            try FileManager.default.createDirectory(
+                at: storageURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(customTemplates)
+            try data.write(to: storageURL, options: .atomic)
+        } catch {
+            // Keep UI responsive even if disk write fails transiently.
+        }
+    }
+}

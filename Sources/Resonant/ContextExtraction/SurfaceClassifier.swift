@@ -82,6 +82,7 @@ enum SurfaceClassifier {
         host: String,
         combined: String
     ) -> SurfaceKind {
+        // Tier 1: Native app bundle IDs and explicit desktop app names.
         if bundleId == "com.apple.finder" || appName == "finder" {
             return .finder
         }
@@ -91,24 +92,54 @@ enum SurfaceClassifier {
         if terminalBundles.contains(bundleId) || terminalApps.contains(appName) {
             return .terminal
         }
-        if emailBundles.contains(bundleId) || emailHosts.contains(host) || containsAny(combined, emailNeedles)
-            || EmailContextSupport.isWebmailAccountWindowTitle(windowTitle) {
+        if emailBundles.contains(bundleId) {
             return .email
         }
-        if chatBundles.contains(bundleId) || chatHosts.contains(host) || containsAny(combined, chatNeedles) {
+        if chatBundles.contains(bundleId) {
             return .chat
         }
-        if socialHosts.contains(host) || containsAny(combined, socialNeedles) {
-            return .social
-        }
-        if taskHosts.contains(host) || containsAny(combined, taskNeedles) {
-            return .task
-        }
-        if docsBundles.contains(bundleId) || docsHosts.contains(host) || containsAny(combined, docsNeedles) {
+        if docsBundles.contains(bundleId) {
             return .docs
         }
-        if searchHosts.contains(host) {
-            return .search
+
+        // Tier 2: Known browser hosts outrank arbitrary page titles.
+        if !host.isEmpty {
+            if matchesHost(host, in: emailHosts) {
+                return .email
+            }
+            if matchesHost(host, in: chatHosts) {
+                return .chat
+            }
+            if matchesHost(host, in: socialHosts) {
+                return .social
+            }
+            if matchesHost(host, in: taskHosts) {
+                return .task
+            }
+            if matchesHost(host, in: docsHosts) {
+                return .docs
+            }
+            if searchHosts.contains(host) {
+                return .search
+            }
+        }
+
+        // Tier 3: Window-title and generic metadata fallback.
+        if containsAny(combined, emailNeedles) || EmailContextSupport.isWebmailAccountWindowTitle(windowTitle) {
+            return .email
+        }
+        let lowercasedWindowTitle = windowTitle.lowercased()
+        if matchesChatFallback(appName: appName, windowTitle: lowercasedWindowTitle, combined: combined) {
+            return .chat
+        }
+        if matchesSocialFallback(appName: appName, windowTitle: lowercasedWindowTitle, combined: combined) {
+            return .social
+        }
+        if containsAny(combined, taskNeedles) {
+            return .task
+        }
+        if containsAny(combined, docsNeedles) {
+            return .docs
         }
         if !host.isEmpty {
             return .browser
@@ -214,6 +245,50 @@ enum SurfaceClassifier {
         return host.split(separator: ".").first.map(String.init)
     }
 
+    private static func matchesHost(_ host: String, in hosts: Set<String>) -> Bool {
+        guard !host.isEmpty else { return false }
+        return hosts.contains { host == $0 || host.hasSuffix(".\($0)") }
+    }
+
+    private static func matchesChatFallback(
+        appName: String,
+        windowTitle: String,
+        combined: String
+    ) -> Bool {
+        if containsAny(combined, chatNeedles) {
+            return true
+        }
+        if appName == "messages" || combined.contains("apple messages") || combined.contains("google messages") {
+            return true
+        }
+        if appName == "signal" || combined.contains("signal desktop") {
+            return true
+        }
+        if appName == "microsoft teams" || combined.contains("microsoft teams") {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesSocialFallback(
+        appName: String,
+        windowTitle: String,
+        combined: String
+    ) -> Bool {
+        if containsAny(combined, socialNeedles) {
+            return true
+        }
+        if appName == "threads"
+            || combined.contains("threads.net")
+            || windowTitle == "threads"
+            || windowTitle.hasSuffix(" - threads")
+            || windowTitle.hasSuffix(" — threads")
+            || windowTitle.hasSuffix(" | threads") {
+            return true
+        }
+        return false
+    }
+
     private static func containsAny(_ haystack: String, _ needles: Set<String>) -> Bool {
         needles.contains(where: { haystack.contains($0) })
     }
@@ -244,11 +319,13 @@ enum SurfaceClassifier {
     private static let chatBundles: Set<String> = [
         "com.tinyspeck.slackmacgap",
         "com.microsoft.teams",
+        "com.microsoft.teams2",
         "com.hnc.discord",
         "org.whispersystems.signal-desktop",
         "ru.keepcoder.telegram",
         "net.whatsapp.whatsapp",
         "com.apple.messages",
+        "com.apple.mobilesms",
     ]
     private static let chatHosts: Set<String> = [
         "app.slack.com",
@@ -260,7 +337,7 @@ enum SurfaceClassifier {
         "chat.google.com",
     ]
     private static let chatNeedles: Set<String> = [
-        "slack", "teams", "discord", "telegram", "whatsapp", "signal", "messages", "google chat"
+        "slack", "discord", "telegram", "whatsapp", "google chat"
     ]
 
     private static let socialHosts: Set<String> = [
@@ -274,7 +351,7 @@ enum SurfaceClassifier {
         "threads.net",
     ]
     private static let socialNeedles: Set<String> = [
-        "reddit", "twitter", "x.com", "linkedin", "hacker news", "mastodon", "bluesky", "threads"
+        "reddit", "twitter", "x.com", "linkedin", "hacker news", "mastodon", "bluesky"
     ]
 
     private static let codeBundles: Set<String> = [
@@ -300,6 +377,7 @@ enum SurfaceClassifier {
     private static let docsBundles: Set<String> = [
         "com.microsoft.word",
         "com.apple.pages",
+        "com.apple.iwork.pages",
         "md.obsidian",
         "notion.id",
     ]
@@ -309,7 +387,7 @@ enum SurfaceClassifier {
         "notion.so",
     ]
     private static let docsNeedles: Set<String> = [
-        "google docs", "notion", "obsidian", "word", "pages"
+        "google docs", "notion", "obsidian", "microsoft word", "apple pages"
     ]
 
     private static let taskHosts: Set<String> = [

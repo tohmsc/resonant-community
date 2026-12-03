@@ -202,18 +202,29 @@ final class MemoHotkeyAndStreamingTests: XCTestCase {
     }
 
     func testHoldModeTriggerSlightlyBeforeControlWithoutCommandGracePromotesToMemoWithinWindow() async {
-        let manager = HotkeyManager()
+        var now: TimeInterval = 100
+        let manager = HotkeyManager(now: { now })
+        let started = expectation(description: "dictation started")
+        let promoted = expectation(description: "dictation promoted to memo")
+        let ended = expectation(description: "memo ended")
         var events: [String] = []
         var promoteCalls = 0
 
         manager.debugConfigure(trigger: .rightOption, mode: .hold)
-        manager.onDictationStart = { events.append("dictationStart") }
+        manager.onDictationStart = {
+            events.append("dictationStart")
+            started.fulfill()
+        }
         manager.onDictationEnd = { events.append("dictationEnd") }
         manager.onMemoStart = { events.append("memoStart") }
-        manager.onMemoEnd = { events.append("memoEnd") }
+        manager.onMemoEnd = {
+            events.append("memoEnd")
+            ended.fulfill()
+        }
         manager.onPromoteDictationToMemo = {
             promoteCalls += 1
             events.append("promotedToMemo")
+            promoted.fulfill()
             return true
         }
 
@@ -222,16 +233,16 @@ final class MemoHotkeyAndStreamingTests: XCTestCase {
             function: false, shift: false, control: false, option: true,
             keyCode: 61, deviceKeyCodes: [61]
         )
-        await flushCallbacks()
+        await fulfillment(of: [started], timeout: 2)
         XCTAssertEqual(events, ["dictationStart"])
 
-        // Press Control ~20ms later (within the 120ms chord window)
-        try? await Task.sleep(for: .milliseconds(20))
+        // Press Control 20 ms after the trigger within the 120 ms chord window.
+        now += 0.020
         manager.debugSimulateFlagsChanged(
             function: false, shift: false, control: true, option: true,
             keyCode: 59, deviceKeyCodes: [59, 61]
         )
-        await flushCallbacks()
+        await fulfillment(of: [promoted], timeout: 2)
 
         XCTAssertEqual(promoteCalls, 1)
         XCTAssertEqual(manager.debugActiveMode, .memo)
@@ -245,7 +256,7 @@ final class MemoHotkeyAndStreamingTests: XCTestCase {
             function: false, shift: false, control: false, option: false,
             keyCode: 61, deviceKeyCodes: []
         )
-        await flushCallbacks()
+        await fulfillment(of: [ended], timeout: 2)
 
         XCTAssertEqual(events, ["dictationStart", "promotedToMemo", "memoEnd"])
     }

@@ -440,6 +440,204 @@ final class DictationCaptureSinkTests: XCTestCase {
         sink.disarm()
     }
 
+    func testArmDoesNotBlockWhileDiskWriteHoldsIOLock() throws {
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = DictationCaptureSink()
+        let writeEntered = DispatchSemaphore(value: 0)
+        let releaseWrite = DispatchSemaphore(value: 0)
+        let firstFlush = LockedBool(false)
+        sink.onBeforeDiskWriteForTesting = {
+            if firstFlush.exchangeTrue() {
+                writeEntered.signal()
+                _ = releaseWrite.wait(timeout: .now() + 5)
+            }
+        }
+
+        let token = try sink.beginRecording(to: url)
+        let firstChunk = ramp(0..<1_600)
+        let tailChunk = ramp(1_600..<2_000)
+        let writerDone = expectation(description: "writer finished")
+        DispatchQueue.global(qos: .userInitiated).async {
+            sink.append(firstChunk, arrivalUptime: 1.0)
+            sink.append(tailChunk, arrivalUptime: 1.1)
+            writerDone.fulfill()
+        }
+
+        XCTAssertEqual(writeEntered.wait(timeout: .now() + 2), .success)
+        let armFinishedBeforeWriteReleased = LockedBool(false)
+        let armDone = expectation(description: "arm completed off ioLock")
+        DispatchQueue.global(qos: .userInteractive).async {
+            sink.arm(expiresAfter: 10)
+            armFinishedBeforeWriteReleased.setTrue()
+            armDone.fulfill()
+        }
+        wait(for: [armDone], timeout: 1.0)
+        XCTAssertTrue(armFinishedBeforeWriteReleased.value)
+
+        releaseWrite.signal()
+        wait(for: [writerDone], timeout: 2.0)
+        let summary = try XCTUnwrap(sink.finish(token))
+        XCTAssertEqual(summary.frameCount, 2_000)
+        XCTAssertEqual(try readInt16Samples(url), ramp(0..<2_000))
+    }
+
+    @MainActor
+    func testPreRollSyncsToStreamingBufferBeforeAndAfterBeginRecording() async throws {
+        let preRoll = (0..<4_000).map { Int16(truncatingIfNeeded: (($0 * 73 + 19) % 16_384) - 8_192) }
+        let active = (0..<28_000).map { Int16(truncatingIfNeeded: ((($0 + 4_000) * 73 + 19) % 16_384) - 8_192) }
+        let fullExpected = preRoll + active
+
+        for enableBeforeBeginRecording in [true, false] {
+            let url = temporaryCaptureURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+
+            let sink = DictationCaptureSink()
+            let buffer = DictationStreamingAudioBuffer()
+            let decoder = SinkTestStreamDecoder()
+            let transcriber = SinkTestStreamingTranscriber(decoder: decoder)
+            let controller = DictationStreamingController()
+
+            sink.arm(expiresAfter: 10)
+            sink.append(preRoll, arrivalUptime: 10.0)
+
+            let token: UInt64
+            if enableBeforeBeginRecording {
+                sink.enableStreaming(buffer)
+                controller.begin(buffer: buffer, transcriber: transcriber, language: "en")
+                token = try sink.beginRecording(to: url)
+            } else {
+                token = try sink.beginRecording(to: url)
+                sink.enableStreaming(buffer)
+                controller.begin(buffer: buffer, transcriber: transcriber, language: "en")
+            }
+
+            for offset in stride(from: 0, to: active.count, by: 800) {
+                let end = min(offset + 800, active.count)
+                sink.append(Array(active[offset..<end]), arrivalUptime: 10.25 + Double(offset) / 16_000.0)
+            }
+            let reachedThreshold = await decoder.waitUntilAppended(atLeast: 16_000)
+            XCTAssertTrue(reachedThreshold)
+            let summary = try XCTUnwrap(sink.finish(token))
+            XCTAssertEqual(summary.preRollFrameCount, 4_000)
+            XCTAssertEqual(try readInt16Samples(url), fullExpected)
+
+            let result = await controller.finish(canonicalSamples: nil, audioURL: url)
+            XCTAssertEqual(result?.text, "Complete")
+            XCTAssertEqual(controller.lastOutcome, "reused_stream")
+            let decoded = await decoder.samples
+            XCTAssertEqual(decoded.count, fullExpected.count)
+            XCTAssertEqual(decoded, fullExpected.map { Float($0) / 32_768 })
+        }
+    }
+
+    @MainActor
+    func testNormalStopSequenceFinishSealDisarmReusesNemotronStream() async throws {
+        let preRoll = (0..<4_000).map { Int16(truncatingIfNeeded: (($0 * 73 + 19) % 16_384) - 8_192) }
+        let active = (0..<28_000).map { Int16(truncatingIfNeeded: ((($0 + 4_000) * 73 + 19) % 16_384) - 8_192) }
+        let fullExpected = preRoll + active
+
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let sink = DictationCaptureSink()
+        let buffer = DictationStreamingAudioBuffer()
+        let decoder = SinkTestStreamDecoder()
+        let transcriber = SinkTestStreamingTranscriber(decoder: decoder)
+        let controller = DictationStreamingController()
+
+        sink.arm(expiresAfter: 10)
+        sink.append(preRoll, arrivalUptime: 10.0)
+
+        let token = try sink.beginRecording(to: url)
+        sink.enableStreaming(buffer)
+        controller.begin(buffer: buffer, transcriber: transcriber, language: "en")
+
+        for offset in stride(from: 0, to: active.count, by: 800) {
+            let end = min(offset + 800, active.count)
+            sink.append(Array(active[offset..<end]), arrivalUptime: 10.25 + Double(offset) / 16_000.0)
+        }
+        let reachedThreshold = await decoder.waitUntilAppended(atLeast: 16_000)
+        XCTAssertTrue(reachedThreshold)
+
+        // Exact production AudioRecorder.completeFinalization sequence:
+        // finish(token) -> buffer.seal() -> retirePreRoll()/disarm() -> controller.finish(...)
+        let summary = try XCTUnwrap(sink.finish(token))
+        buffer.seal()
+        sink.disarm()
+
+        XCTAssertTrue(buffer.isValid, "disarm() after finish(token) must not reset detached streaming buffer")
+        XCTAssertTrue(buffer.isSealed)
+        XCTAssertEqual(summary.preRollFrameCount, 4_000)
+
+        let result = await controller.finish(canonicalSamples: nil, audioURL: url)
+        XCTAssertEqual(result?.text, "Complete")
+        XCTAssertEqual(controller.lastOutcome, "reused_stream")
+        let decoded = await decoder.samples
+        XCTAssertEqual(decoded, fullExpected.map { Float($0) / 32_768 })
+    }
+
+    func testFinishSeesFinalNonZeroChunkMetadataAndWaitsForCommittedDelivery() async throws {
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let sink = DictationCaptureSink()
+        let writeEntered = DispatchSemaphore(value: 0)
+        let releaseWrite = DispatchSemaphore(value: 0)
+        let pauseFinalChunk = LockedBool(false)
+        sink.onBeforeDiskWriteForTesting = {
+            if pauseFinalChunk.value {
+                pauseFinalChunk.setValue(false)
+                writeEntered.signal()
+                _ = releaseWrite.wait(timeout: .now() + 5)
+            }
+        }
+
+        let token = try sink.beginRecording(to: url)
+        let silencePrefix = [Int16](repeating: 0, count: 1_600)
+        sink.append(silencePrefix, arrivalUptime: 50.0)
+        XCTAssertEqual(sink.lastCommittedDeliveryUptime(for: token), 50.0)
+
+        // Next chunk triggers DictationCAFWriter.flush() (>= 3200 bytes) and holds the ONLY non-zero samples.
+        let finalNonZeroChunk = ramp(1..<2_401)
+        let finalUptime = 50.5
+        pauseFinalChunk.setValue(true)
+
+        let appendDone = expectation(description: "final chunk committed")
+        DispatchQueue.global(qos: .userInitiated).async {
+            sink.append(finalNonZeroChunk, arrivalUptime: finalUptime)
+            appendDone.fulfill()
+        }
+
+        XCTAssertEqual(writeEntered.wait(timeout: .now() + 2), .success)
+        // Before ioLock releases and commits metadata, committed delivery must still reflect 50.0 (not 50.5).
+        XCTAssertEqual(sink.lastCommittedDeliveryUptime(for: token), 50.0)
+
+        releaseWrite.signal()
+        await fulfillment(of: [appendDone], timeout: 2)
+        XCTAssertEqual(sink.lastCommittedDeliveryUptime(for: token), finalUptime)
+
+        let summary = try XCTUnwrap(sink.finish(token))
+        XCTAssertEqual(summary.frameCount, 4_000)
+        XCTAssertTrue(summary.hasNonZeroAudio)
+        XCTAssertEqual(try readInt16Samples(url), silencePrefix + finalNonZeroChunk)
+    }
+
+    func testExpiredPreRollResetsAttachedStreamingBuffer() {
+        let sink = DictationCaptureSink()
+        let buffer = DictationStreamingAudioBuffer()
+        let now = ProcessInfo.processInfo.systemUptime
+        sink.arm(expiresAfter: 0.05)
+        sink.enableStreaming(buffer)
+        sink.append(ramp(0..<400), arrivalUptime: now)
+        XCTAssertTrue(buffer.isValid)
+
+        sink.append(ramp(400..<800), arrivalUptime: now + 1.0)
+        XCTAssertFalse(sink.isArmed)
+        XCTAssertFalse(buffer.isValid)
+        XCTAssertFalse(buffer.isEnabled)
+    }
+
     func testFinishWithEffectiveEndUptimeTrimsPostReleaseGapAudio() throws {
         let url = temporaryCaptureURL()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -513,6 +711,84 @@ final class DictationCaptureSinkTests: XCTestCase {
             XCTAssertEqual(try readInt16Samples(url), ramp(1..<481))
         }
     }
+}
+
+private final class LockedBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Bool
+    init(_ value: Bool) { storage = value }
+    var value: Bool { lock.withLock { storage } }
+    func setTrue() { lock.withLock { storage = true } }
+    func setValue(_ newValue: Bool) { lock.withLock { storage = newValue } }
+    func exchangeTrue() -> Bool {
+        lock.withLock {
+            if storage { return false }
+            storage = true
+            return true
+        }
+    }
+}
+
+private actor SinkTestStreamDecoder: DictationStreamingDecoder {
+    private(set) var samples: [Float] = []
+    private var waiters: [(id: UUID, target: Int, cont: CheckedContinuation<Bool, Never>)] = []
+
+    func append(_ samples: [Float]) async throws -> String {
+        self.samples.append(contentsOf: samples)
+        let current = self.samples.count
+        var remaining: [(id: UUID, target: Int, cont: CheckedContinuation<Bool, Never>)] = []
+        for entry in waiters {
+            if current >= entry.target { entry.cont.resume(returning: true) }
+            else { remaining.append(entry) }
+        }
+        waiters = remaining
+        return "Partial"
+    }
+
+    func waitUntilAppended(atLeast target: Int, timeout: Duration = .seconds(3)) async -> Bool {
+        if samples.count >= target { return true }
+        let waiterID = UUID()
+        return await withCheckedContinuation { cont in
+            waiters.append((waiterID, target, cont))
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                await self?.expireWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func expireWaiter(id: UUID) {
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let entry = waiters.remove(at: idx)
+        entry.cont.resume(returning: samples.count >= entry.target)
+    }
+
+    func finish() async throws -> DetailedTranscription {
+        DetailedTranscription(text: "Complete", tokenTimings: [])
+    }
+
+    func cancel() async {}
+}
+
+private final class SinkTestStreamingTranscriber: StreamingDictationTranscriber, @unchecked Sendable {
+    let decoder: SinkTestStreamDecoder
+    init(decoder: SinkTestStreamDecoder) { self.decoder = decoder }
+    let id = "sink-test-stream"
+    let displayName = "SinkTestStream"
+    let description = "SinkTestStream"
+    let isLoaded = true
+    let isDownloaded = true
+    let requiresDownload = false
+    let downloadSizeBytes: Int64 = 0
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = ["en"]
+    let supportsAutoLanguageDetection = false
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+    func load() async throws {}
+    func unload() {}
+    func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder { decoder }
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "Batch" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "Batch" }
 }
 
 final class CaptureStallPolicyTests: XCTestCase {

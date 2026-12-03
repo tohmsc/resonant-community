@@ -16,6 +16,105 @@ protocol MeetingSpeakerAttributing: AnyObject, Sendable {
     func cleanup()
 }
 
+protocol MeetingSpeakerDiarizerBackend: AnyObject, Sendable {
+    func addAudio(_ samples: [Float])
+    func process() throws
+    func enrollSpeakerIndex(
+        withAudio samples: [Float],
+        sourceSampleRate: Double,
+        named name: String,
+        overwritingAssignedSpeakerName: Bool
+    ) throws -> Int?
+    func speakerName(for speakerIndex: Int) -> String?
+    func dominantSpeakerIndex(from startTime: Float, to endTime: Float) -> Int?
+    func speakerOverlaps(from startTime: Float, to endTime: Float) -> [Int: Float]
+    func timelineCounts() -> (speakers: Int, finalizedSegments: Int, tentativeSegments: Int)
+    func cleanup()
+}
+
+private final class SortformerDiarizerBackend: MeetingSpeakerDiarizerBackend, @unchecked Sendable {
+    private let diarizer: SortformerDiarizer
+
+    init(diarizer: SortformerDiarizer) {
+        self.diarizer = diarizer
+    }
+
+    func addAudio(_ samples: [Float]) {
+        diarizer.addAudio(samples)
+    }
+
+    func process() throws {
+        try diarizer.process()
+    }
+
+    func enrollSpeakerIndex(
+        withAudio samples: [Float],
+        sourceSampleRate: Double,
+        named name: String,
+        overwritingAssignedSpeakerName: Bool
+    ) throws -> Int? {
+        let speaker = try diarizer.enrollSpeaker(
+            withAudio: samples,
+            sourceSampleRate: sourceSampleRate,
+            named: name,
+            overwritingAssignedSpeakerName: overwritingAssignedSpeakerName
+        )
+        return speaker?.index
+    }
+
+    func speakerName(for speakerIndex: Int) -> String? {
+        diarizer.timeline.speakers[speakerIndex]?.name
+    }
+
+    func dominantSpeakerIndex(from startTime: Float, to endTime: Float) -> Int? {
+        speakerOverlaps(from: startTime, to: endTime)
+            .max { lhs, rhs in
+                if lhs.value != rhs.value {
+                    return lhs.value < rhs.value
+                }
+                return lhs.key > rhs.key
+            }?
+            .key
+    }
+
+    func speakerOverlaps(from startTime: Float, to endTime: Float) -> [Int: Float] {
+        guard endTime > startTime else { return [:] }
+        let timeline = diarizer.timeline
+        var overlaps: [Int: Float] = [:]
+
+        for (speakerIndex, speaker) in timeline.speakers {
+            var overlap: Float = 0
+            for seg in speaker.finalizedSegments + speaker.tentativeSegments {
+                let overlapStart = max(seg.startTime, startTime)
+                let overlapEnd = min(seg.endTime, endTime)
+                if overlapEnd > overlapStart {
+                    overlap += overlapEnd - overlapStart
+                }
+            }
+            if overlap > 0 {
+                overlaps[speakerIndex] = overlap
+            }
+        }
+
+        return overlaps
+    }
+
+    func timelineCounts() -> (speakers: Int, finalizedSegments: Int, tentativeSegments: Int) {
+        let timeline = diarizer.timeline
+        let finalizedSegments = timeline.speakers.values.reduce(0) { count, speaker in
+            count + speaker.finalizedSegments.count
+        }
+        let tentativeSegments = timeline.speakers.values.reduce(0) { count, speaker in
+            count + speaker.tentativeSegments.count
+        }
+        return (timeline.speakers.count, finalizedSegments, tentativeSegments)
+    }
+
+    func cleanup() {
+        diarizer.cleanup()
+    }
+}
+
 extension MeetingSpeakerAttributing {
     func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float] {
         [:]
@@ -41,12 +140,17 @@ final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendab
     private static let diagnosticsIntervalSamples = Int(sampleRate * 60 * 5)
     private static let repeatedIssueLogInterval = 10
 
-    private var diarizer: SortformerDiarizer?
+    private let lock = NSLock()
+    private var diarizer: (any MeetingSpeakerDiarizerBackend)?
     private var processedSampleCount = 0
     private var nextDiagnosticsSampleCount = diagnosticsIntervalSamples
     private var processErrorCount = 0
     private var slowProcessCount = 0
     private let log = Logger.resonant("MeetingSpeakerDiarizer")
+
+    init(backend: (any MeetingSpeakerDiarizerBackend)? = nil) {
+        self.diarizer = backend
+    }
 
     static func isDownloaded(config: SortformerConfig = .default) -> Bool {
         guard let bundle = ModelNames.Sortformer.bundle(for: config) else { return false }
@@ -127,7 +231,10 @@ final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendab
         )
         let d = SortformerDiarizer(config: config)
         d.initialize(models: models)
-        diarizer = d
+        let backend = SortformerDiarizerBackend(diarizer: d)
+        lock.withLock {
+            diarizer = backend
+        }
         log.info("Sortformer diarization ready")
     }
 
@@ -136,52 +243,55 @@ final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendab
     ///
     /// - Parameter samples: 16kHz mono Float32 audio samples.
     func feedAudio(_ samples: [Float]) {
-        guard let diarizer else { return }
-        diarizer.addAudio(samples)
+        lock.withLock {
+            guard let diarizer else { return }
+            diarizer.addAudio(samples)
 
-        let startedAt = DispatchTime.now().uptimeNanoseconds
-        do {
-            try diarizer.process()
-        } catch {
-            processErrorCount += 1
-            if Self.shouldLogRepeatedIssue(count: processErrorCount) {
-                log.error(
-                    "Sortformer diarization process failed count=\(self.processErrorCount, privacy: .public): \(error.localizedDescription)"
-                )
+            let startedAt = DispatchTime.now().uptimeNanoseconds
+            do {
+                try diarizer.process()
+            } catch {
+                processErrorCount += 1
+                if Self.shouldLogRepeatedIssue(count: processErrorCount) {
+                    log.error(
+                        "Sortformer diarization process failed count=\(self.processErrorCount, privacy: .public): \(error.localizedDescription)"
+                    )
+                }
             }
-        }
 
-        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
-        if elapsedMs > Self.slowProcessThresholdMs {
-            slowProcessCount += 1
-            if Self.shouldLogRepeatedIssue(count: slowProcessCount) {
-                log.warning(
-                    "Sortformer diarization process slow elapsed_ms=\(elapsedMs, privacy: .public) threshold_ms=\(Self.slowProcessThresholdMs, privacy: .public) count=\(self.slowProcessCount, privacy: .public) samples=\(samples.count, privacy: .public)"
-                )
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
+            if elapsedMs > Self.slowProcessThresholdMs {
+                slowProcessCount += 1
+                if Self.shouldLogRepeatedIssue(count: slowProcessCount) {
+                    log.warning(
+                        "Sortformer diarization process slow elapsed_ms=\(elapsedMs, privacy: .public) threshold_ms=\(Self.slowProcessThresholdMs, privacy: .public) count=\(self.slowProcessCount, privacy: .public) samples=\(samples.count, privacy: .public)"
+                    )
+                }
             }
-        }
 
-        processedSampleCount += samples.count
-        logTimelineDiagnosticsIfNeeded(for: diarizer)
+            processedSampleCount += samples.count
+            logTimelineDiagnosticsIfNeeded(for: diarizer)
+        }
     }
 
     /// Prime Sortformer with the user's local Voice ID sample so that Room Mode
     /// can emit `.you` instead of a generic speaker slot for matching speech.
     @discardableResult
     func enrollLocalUserVoice(samples: [Float]) throws -> Bool {
-        guard let diarizer else { return false }
-        let speaker = try diarizer.enrollSpeaker(
-            withAudio: samples,
-            sourceSampleRate: MeetingVoiceProfileStore.targetSampleRate,
-            named: Self.enrolledLocalSpeakerName,
-            overwritingAssignedSpeakerName: true
-        )
-        if let speaker {
-            log.info("Enrolled local Voice ID into diarizer slot=\(speaker.index, privacy: .public)")
-            return true
+        try lock.withLock {
+            guard let diarizer else { return false }
+            if let speakerIndex = try diarizer.enrollSpeakerIndex(
+                withAudio: samples,
+                sourceSampleRate: MeetingVoiceProfileStore.targetSampleRate,
+                named: Self.enrolledLocalSpeakerName,
+                overwritingAssignedSpeakerName: true
+            ) {
+                log.info("Enrolled local Voice ID into diarizer slot=\(speakerIndex, privacy: .public)")
+                return true
+            }
+            log.warning("Local Voice ID enrollment did not produce a speaker slot")
+            return false
         }
-        log.warning("Local Voice ID enrollment did not produce a speaker slot")
-        return false
     }
 
     /// Query the timeline to find the dominant speaker in a time range.
@@ -191,28 +301,9 @@ final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendab
     ///   - to: End time in seconds from session start.
     /// - Returns: A speaker index (0-3), or nil if no speaker found.
     func dominantSpeaker(from startTime: Float, to endTime: Float) -> Int? {
-        guard let diarizer else { return nil }
-        let timeline = diarizer.timeline
-
-        var bestSpeaker: Int?
-        var bestDuration: Float = 0
-
-        for (speakerIndex, speaker) in timeline.speakers {
-            var overlap: Float = 0
-            for seg in speaker.finalizedSegments + speaker.tentativeSegments {
-                let overlapStart = max(seg.startTime, startTime)
-                let overlapEnd = min(seg.endTime, endTime)
-                if overlapEnd > overlapStart {
-                    overlap += overlapEnd - overlapStart
-                }
-            }
-            if overlap > bestDuration {
-                bestDuration = overlap
-                bestSpeaker = speakerIndex
-            }
+        lock.withLock {
+            dominantSpeakerLocked(from: startTime, to: endTime)
         }
-
-        return bestSpeaker
     }
 
     func dominantMeetingSpeaker(
@@ -220,47 +311,55 @@ final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendab
         to endTime: Float,
         fallback: MeetingSpeaker
     ) -> MeetingSpeaker {
-        guard let speakerIndex = dominantSpeaker(from: startTime, to: endTime) else {
-            return fallback
+        lock.withLock {
+            guard let speakerIndex = dominantSpeakerLocked(from: startTime, to: endTime) else {
+                return fallback
+            }
+            return meetingSpeakerLocked(for: speakerIndex)
         }
-        return meetingSpeaker(for: speakerIndex)
     }
 
     func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float] {
-        guard let diarizer, endTime > startTime else { return [:] }
-        let timeline = diarizer.timeline
-        let windowDuration = max(endTime - startTime, 0.001)
-        var scores: [MeetingSpeaker: Float] = [:]
+        guard endTime > startTime else { return [:] }
+        return lock.withLock {
+            guard let diarizer else { return [:] }
+            let overlaps = diarizer.speakerOverlaps(from: startTime, to: endTime)
+            guard !overlaps.isEmpty else { return [:] }
+            let windowDuration = max(endTime - startTime, 0.001)
+            var scores: [MeetingSpeaker: Float] = [:]
 
-        for (speakerIndex, speaker) in timeline.speakers {
-            var overlap: Float = 0
-            for seg in speaker.finalizedSegments + speaker.tentativeSegments {
-                let overlapStart = max(seg.startTime, startTime)
-                let overlapEnd = min(seg.endTime, endTime)
-                if overlapEnd > overlapStart {
-                    overlap += overlapEnd - overlapStart
-                }
-            }
-            if overlap > 0 {
-                let mapped = meetingSpeaker(for: speakerIndex)
+            for (speakerIndex, overlap) in overlaps where overlap > 0 {
+                let mapped = meetingSpeakerLocked(for: speakerIndex)
                 scores[mapped, default: 0] += overlap / windowDuration
             }
-        }
 
-        return scores
+            return scores
+        }
     }
 
     func meetingSpeaker(for speakerIndex: Int) -> MeetingSpeaker {
-        guard let diarizer,
-              diarizer.timeline.speakers[speakerIndex]?.name == Self.enrolledLocalSpeakerName else {
-            return .participant(id: "SPEAKER_\(speakerIndex)")
+        lock.withLock {
+            meetingSpeakerLocked(for: speakerIndex)
         }
-        return .you
     }
 
     func cleanup() {
-        diarizer?.cleanup()
-        diarizer = nil
+        lock.withLock {
+            diarizer?.cleanup()
+            diarizer = nil
+        }
+    }
+
+    private func dominantSpeakerLocked(from startTime: Float, to endTime: Float) -> Int? {
+        diarizer?.dominantSpeakerIndex(from: startTime, to: endTime)
+    }
+
+    private func meetingSpeakerLocked(for speakerIndex: Int) -> MeetingSpeaker {
+        guard let diarizer,
+              diarizer.speakerName(for: speakerIndex) == Self.enrolledLocalSpeakerName else {
+            return .participant(id: "SPEAKER_\(speakerIndex)")
+        }
+        return .you
     }
 
     private static func modelsDirectory() -> URL {
@@ -289,19 +388,13 @@ final class MeetingSpeakerDiarizer: MeetingSpeakerAttributing, @unchecked Sendab
         count == 1 || count.isMultiple(of: repeatedIssueLogInterval)
     }
 
-    private func logTimelineDiagnosticsIfNeeded(for diarizer: SortformerDiarizer) {
+    private func logTimelineDiagnosticsIfNeeded(for diarizer: any MeetingSpeakerDiarizerBackend) {
         guard processedSampleCount >= nextDiagnosticsSampleCount else { return }
 
-        let timeline = diarizer.timeline
-        let finalizedSegments = timeline.speakers.values.reduce(0) { count, speaker in
-            count + speaker.finalizedSegments.count
-        }
-        let tentativeSegments = timeline.speakers.values.reduce(0) { count, speaker in
-            count + speaker.tentativeSegments.count
-        }
+        let counts = diarizer.timelineCounts()
 
         log.info(
-            "Sortformer diarization timeline audio_s=\(Double(self.processedSampleCount) / Self.sampleRate, privacy: .public) speakers=\(timeline.speakers.count, privacy: .public) finalized_segments=\(finalizedSegments, privacy: .public) tentative_segments=\(tentativeSegments, privacy: .public) process_errors=\(self.processErrorCount, privacy: .public) slow_processes=\(self.slowProcessCount, privacy: .public)"
+            "Sortformer diarization timeline audio_s=\(Double(self.processedSampleCount) / Self.sampleRate, privacy: .public) speakers=\(counts.speakers, privacy: .public) finalized_segments=\(counts.finalizedSegments, privacy: .public) tentative_segments=\(counts.tentativeSegments, privacy: .public) process_errors=\(self.processErrorCount, privacy: .public) slow_processes=\(self.slowProcessCount, privacy: .public)"
         )
 
         while nextDiagnosticsSampleCount <= processedSampleCount {

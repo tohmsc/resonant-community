@@ -83,10 +83,14 @@ final class DictationLatencyLogger {
         return telemetryEvent
     }
 
+    func formattedSummaryForTesting() -> String {
+        formatSummary()
+    }
+
     private func formatSummary() -> String {
-        let metrics = makeMetrics()
-        let target = targetBundleId ?? "unknown"
-        return "stop→txStart=\(format(metrics.stopToTranscriptionStartMs)) captureStop=\(format(metrics.captureStopMs)) captureDiagnostics=\(format(metrics.captureDiagnosticsMs)) preTx=\(format(metrics.preTranscriptionMs)) tx=\(format(metrics.transcriptionMs)) recovery=\(format(metrics.segmentRecoveryMs)) ctxAwait=\(format(metrics.contextAwaitMs)) postProc=\(format(metrics.postProcessMs)) resolve=\(format(metrics.resolveDeliveryMs)) cloudCleanup=\(format(metrics.cloudCleanupMs)) transform=\(format(metrics.transformMs)) pasteSetup=\(format(metrics.pasteSetupMs)) paste=\(format(metrics.pasteMs)) pasteDispatch=\(format(metrics.pasteDispatchMs)) total=\(format(metrics.totalMs)) outcome=\(outcome ?? "unknown") target=\(target)"
+        let event = makeTelemetryEvent()
+        let target = event.targetBundleId ?? "unknown"
+        return "stop→txStart=\(format(event.stopToTranscriptionStartMs)) captureStop=\(format(event.captureStopMs)) captureDiagnostics=\(format(event.captureDiagnosticsMs)) preTx=\(format(event.preTranscriptionMs)) tx=\(format(event.transcriptionMs)) recovery=\(format(event.segmentRecoveryMs)) ctxAwait=\(format(event.contextAwaitMs)) postProc=\(format(event.postProcessMs)) resolve=\(format(event.resolveDeliveryMs)) cloudCleanup=\(format(event.cloudCleanupMs)) transform=\(format(event.transformMs)) pasteSetup=\(format(event.pasteSetupMs)) paste=\(format(event.pasteMs)) pasteDispatch=\(format(event.pasteDispatchMs)) total=\(format(event.totalMs)) outcome=\(event.outcome ?? "unknown") target=\(target) trig→audio=\(format(event.triggerToAudioMs)) trig→partial=\(format(event.triggerToPartialMs)) stop→final=\(format(event.stopToFinalTextMs)) stop→delivery=\(format(event.stopToDeliveryMs)) stream=\(event.streamingOutcome ?? "none") evidence=\(event.deliveryEvidence ?? "none")"
     }
 
     private func makeTelemetryEvent() -> PerformanceExperiments.DictationLatencyEvent {

@@ -76,8 +76,45 @@ enum AIEngineService {
         }
     }
 
+    private struct CachedCapabilities {
+        let capabilities: AICapabilities
+        let recordedAt: Date
+        let fingerprint: String
+    }
+
+    @MainActor private static var probeCache: CachedCapabilities?
+    private static let probeCacheTTL: TimeInterval = 10
+
     @MainActor
-    static func probeCapabilities(settings: SettingsManager) async -> AICapabilities {
+    static func invalidateProbeCache() {
+        probeCache = nil
+    }
+
+    @MainActor
+    private static func probeFingerprint(for settings: SettingsManager) -> String {
+        [
+            settings.aiProcessingMode,
+            settings.localAIProviderPreset,
+            settings.localAIEndpointURL,
+            settings.localAIModelName,
+            settings.aiBYOKProvider,
+            settings.aiBYOKModel,
+            settings.aiBYOKBaseURL,
+            settings.aiPreferredCLI,
+            settings.aiUseCLIInAuto ? "1" : "0",
+            settings.hipaaMode ? "1" : "0",
+        ].joined(separator: "|")
+    }
+
+    @MainActor
+    static func probeCapabilities(settings: SettingsManager, allowCache: Bool = false) async -> AICapabilities {
+        let fingerprint = probeFingerprint(for: settings)
+        if allowCache,
+           let cached = probeCache,
+           cached.fingerprint == fingerprint,
+           Date().timeIntervalSince(cached.recordedAt) < probeCacheTTL {
+            return cached.capabilities
+        }
         let initialMode = settings.aiProcessingModeEnum
         let initialPreset = LocalAIProviderPreset(rawValue: settings.localAIProviderPreset) ?? .ollama
         let configuredEndpoint = settings.localAIEndpointURL
@@ -143,7 +180,7 @@ enum AIEngineService {
             SubscriptionCLIRunner.detectInstalled()
         }.value
 
-        return AICapabilities(
+        let result = AICapabilities(
             appleIntelligenceAvailable: AppleFoundationModelProvider.isAvailable,
             appleIntelligenceReason: AppleFoundationModelProvider.unavailableReason,
             byokConfigured: byokConfigured,
@@ -161,6 +198,13 @@ enum AIEngineService {
             hipaaMode: settings.hipaaMode,
             localAIUsedAutodetectedLoopback: usedAutodetectedLoopback
         )
+        probeCache = CachedCapabilities(capabilities: result, recordedAt: Date(), fingerprint: fingerprint)
+        return result
+    }
+
+    struct SelectionTransformDirectResult: Equatable, Sendable {
+        let outcome: SelectionTransformOutcome
+        let engineLabel: String
     }
 
     @MainActor
@@ -178,7 +222,27 @@ enum AIEngineService {
         let initialMode = settings.aiProcessingModeEnum
         let capabilities = await probeCapabilities(settings: settings)
         let resolved = AIEngineResolver.resolve(mode: initialMode, task: task, capabilities: capabilities)
+        return await completeWithResolved(
+            system: system,
+            user: user,
+            task: task,
+            settings: settings,
+            capabilities: capabilities,
+            resolved: resolved,
+            maxTokens: maxTokens
+        )
+    }
 
+    @MainActor
+    private static func completeWithResolved(
+        system: String,
+        user: String,
+        task: AITaskKind,
+        settings: SettingsManager,
+        capabilities: AICapabilities,
+        resolved: AIEngineResolution,
+        maxTokens: Int
+    ) async -> (text: String, engineLabel: String)? {
         // Re-check live privacy, mode, cleanup toggle, credentials, and task cancellation immediately
         // before every dispatch so mid-flight changes never leak a subsequent request.
         func isAllowedNow(_ engine: String) -> Bool {
@@ -196,6 +260,7 @@ enum AIEngineService {
             case "cli":
                 return !settings.hipaaMode
                     && task != .dictationCleanup
+                    && task != .selectionTransform
                     && (liveMode == .cli || (liveMode == .auto && settings.aiUseCLIInAuto))
             case "apple":
                 return liveMode != .offline
@@ -377,6 +442,301 @@ enum AIEngineService {
     }
 
     @MainActor
+    static func transformSelection(
+        command: String,
+        selectedText: String,
+        surroundingBefore: String? = nil,
+        surroundingAfter: String? = nil,
+        appKey: String? = nil,
+        windowTitle: String? = nil,
+        intentMode: SelectionTransformIntentMode,
+        forceEdit: Bool = false,
+        lengthPolicy: CloudProcessingSupport.SelectionTransformLengthPolicy,
+        settings: SettingsManager,
+        completionOverride: (@MainActor (_ system: String, _ user: String, _ maxTokens: Int) async -> (text: String, engineLabel: String)?)? = nil
+    ) async -> Result<SelectionTransformDirectResult, TransformFailure>? {
+        guard !Task.isCancelled else { return nil }
+        let normalizedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedSelected = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedCommand.isEmpty, !normalizedSelected.isEmpty else {
+            return .failure(.emptyInput)
+        }
+
+        var resolvedEngine: (capabilities: AICapabilities, resolved: AIEngineResolution)?
+        if completionOverride == nil {
+            guard settings.selectionTransformEnabled,
+                  settings.aiProcessingModeEnum != .offline else {
+                return nil
+            }
+            let capabilities = await probeCapabilities(settings: settings)
+            let resolved = AIEngineResolver.resolve(
+                mode: settings.aiProcessingModeEnum,
+                task: .selectionTransform,
+                capabilities: capabilities
+            )
+            guard resolved.engineId != "offline" else {
+                return nil
+            }
+            resolvedEngine = (capabilities, resolved)
+        }
+
+        let maxTokens = max(256, min(4_096, lengthPolicy.approximateMaxOutputTokens))
+        let system = selectionTransformSystemPrompt(
+            intentMode: intentMode,
+            forceEdit: forceEdit,
+            lengthPolicy: lengthPolicy
+        )
+        let user = selectionTransformUserPrompt(
+            command: normalizedCommand,
+            selectedText: selectedText,
+            surroundingBefore: surroundingBefore,
+            surroundingAfter: surroundingAfter,
+            appKey: appKey,
+            windowTitle: windowTitle
+        )
+
+        func runAttempt(systemPrompt: String, userPrompt: String) async -> (text: String, engineLabel: String)? {
+            if let completionOverride {
+                return await completionOverride(systemPrompt, userPrompt, maxTokens)
+            }
+            guard let resolvedEngine else { return nil }
+            return await completeWithResolved(
+                system: systemPrompt,
+                user: userPrompt,
+                task: .selectionTransform,
+                settings: settings,
+                capabilities: resolvedEngine.capabilities,
+                resolved: resolvedEngine.resolved,
+                maxTokens: maxTokens
+            )
+        }
+
+        guard let firstReply = await runAttempt(systemPrompt: system, userPrompt: user) else {
+            return .failure(.serverError("AI provider did not return a response."))
+        }
+
+        let firstParsed = parseSelectionTransformResponse(
+            firstReply.text,
+            selectedText: selectedText,
+            command: normalizedCommand,
+            intentMode: intentMode,
+            forceEdit: forceEdit,
+            lengthPolicy: lengthPolicy
+        )
+        switch firstParsed {
+        case .success(let outcome):
+            return .success(SelectionTransformDirectResult(outcome: outcome, engineLabel: firstReply.engineLabel))
+        case .failure(.outputRejected(let reason))
+            where ConvexClient.shouldRetrySelectionTransformSanitizerFailure(reason) || reason == "invalid-format":
+            let retryForceEdit = reason == "invalid-format" ? forceEdit : true
+            let retrySystem = selectionTransformSystemPrompt(
+                intentMode: intentMode,
+                forceEdit: retryForceEdit,
+                lengthPolicy: lengthPolicy
+            )
+            let retryInstruction = reason == "invalid-format"
+                ? "\(normalizedCommand)\n\nRespond ONLY with a single valid JSON object matching {\"intent\":\"edit\"|\"replace\"|\"unclear\",\"text\":\"...\"}."
+                : ConvexClient.strictSelectionTransformRetryCommand(
+                    command: normalizedCommand,
+                    reason: reason,
+                    maxOutputCharacters: lengthPolicy.maxOutputCharacters
+                )
+            let retryUser = selectionTransformUserPrompt(
+                command: retryInstruction,
+                selectedText: selectedText,
+                surroundingBefore: surroundingBefore,
+                surroundingAfter: surroundingAfter,
+                appKey: appKey,
+                windowTitle: windowTitle
+            )
+            guard let retryReply = await runAttempt(systemPrompt: retrySystem, userPrompt: retryUser) else {
+                return .failure(.outputRejected(reason))
+            }
+            let retryParsed = parseSelectionTransformResponse(
+                retryReply.text,
+                selectedText: selectedText,
+                command: normalizedCommand,
+                intentMode: intentMode,
+                forceEdit: retryForceEdit,
+                lengthPolicy: lengthPolicy
+            )
+            switch retryParsed {
+            case .success(let outcome):
+                return .success(SelectionTransformDirectResult(outcome: outcome, engineLabel: retryReply.engineLabel))
+            case .failure(let retryFailure):
+                return .failure(retryFailure)
+            }
+        case .failure(let failure):
+            return .failure(failure)
+        }
+    }
+
+    nonisolated static func selectionTransformSystemPrompt(
+        intentMode: SelectionTransformIntentMode,
+        forceEdit: Bool,
+        lengthPolicy: CloudProcessingSupport.SelectionTransformLengthPolicy
+    ) -> String {
+        let intentInstructions: String
+        if forceEdit {
+            intentInstructions = """
+            The user wants to transform <selected_text> according to <spoken_command>.
+            Always return {"intent":"edit","text":"<replacement>"}.
+            """
+        } else {
+            let hintLine = intentMode == .likelyEdit
+                ? "The spoken utterance is very likely an edit instruction for <selected_text>, unless it is unmistakably new unrelated dictation meant to replace it."
+                : "Decide from <selected_text> and <spoken_command> whether the speaker is giving an instruction about <selected_text> (\"edit\"), dictating new wording to replace <selected_text> (\"replace\"), or if it is genuinely ambiguous (\"unclear\"). When unsure between overwriting the user's text and asking, prefer \"unclear\"."
+            intentInstructions = """
+            \(hintLine)
+            JSON values:
+            - "edit": put the exact replacement for <selected_text> in "text".
+            - "replace": put "" in "text" (the speaker dictated new text to type over the selection).
+            - "unclear": put "" in "text" (could not tell edit vs dictation).
+            """
+        }
+
+        return """
+        You transform highlighted text based on a user's spoken instruction.
+        Respond ONLY with a single JSON object matching {"intent":"edit"|"replace"|"unclear","text":"..."} with no markdown fences, preamble, or explanation.
+        \(intentInstructions)
+
+        Rules for "edit":
+        - Return ONLY the exact replacement for <selected_text> in "text". Never repeat <before_selection> or <after_selection>.
+        - Speech-to-text homophones & mishearings: <spoken_command> comes from speech recognition. Resolve phonetic near-matches against words actually present in <selected_text> (for example "high" -> "Hi", "deer" -> "Dear", "4"/"four" -> "for", "there"/"their", "to"/"too"/"two").
+        - Preserve existing formatting, markdown, language, and casing unless asked to change them.
+        - When asked for bullet points or a list, return clean markdown bullets starting with "- ".
+        - Keep "text" under \(lengthPolicy.maxOutputCharacters) characters unless the selected text itself requires that space.
+        - Never wrap plain prose in quotes or code blocks, and never emit labels or explanations ("Here is...", "Rewritten text:", etc.).
+        """
+    }
+
+    nonisolated static func selectionTransformUserPrompt(
+        command: String,
+        selectedText: String,
+        surroundingBefore: String? = nil,
+        surroundingAfter: String? = nil,
+        appKey: String? = nil,
+        windowTitle: String? = nil
+    ) -> String {
+        var sections: [String] = []
+        let appDetails = [appKey, windowTitle]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "other" }
+            .joined(separator: " | ")
+        if !appDetails.isEmpty {
+            sections.append("<app>\(appDetails)</app>")
+        }
+        if let surroundingBefore, !surroundingBefore.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("<before_selection>\n\(surroundingBefore)\n</before_selection>")
+        }
+        sections.append("<selected_text>\n\(selectedText)\n</selected_text>")
+        if let surroundingAfter, !surroundingAfter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("<after_selection>\n\(surroundingAfter)\n</after_selection>")
+        }
+        sections.append("<spoken_command>\n\(command)\n</spoken_command>")
+        return sections.joined(separator: "\n\n")
+    }
+
+    private struct SelectionTransformJSONPayload: Decodable {
+        let intent: String?
+        let text: String?
+    }
+
+    nonisolated static func parseSelectionTransformResponse(
+        _ raw: String,
+        selectedText: String,
+        command: String,
+        intentMode: SelectionTransformIntentMode,
+        forceEdit: Bool,
+        lengthPolicy: CloudProcessingSupport.SelectionTransformLengthPolicy
+    ) -> Result<SelectionTransformOutcome, TransformFailure> {
+        var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        working = working.replacingOccurrences(
+            of: #"^(?:\s*<think>[\s\S]*?</think>)+\s*"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        working = strippingOuterCodeFence(working)
+
+        if let payload = decodeSelectionTransformJSON(from: working) {
+            let normalizedIntent = payload.intent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if forceEdit {
+                if let normalizedIntent, normalizedIntent != "edit" {
+                    return .failure(.outputRejected("invalid-format"))
+                }
+            } else {
+                if normalizedIntent == "replace" {
+                    return .success(.replace)
+                }
+                if normalizedIntent == "unclear" {
+                    return .success(.unclear)
+                }
+                if let normalizedIntent, normalizedIntent != "edit" {
+                    return .failure(.outputRejected("invalid-format"))
+                }
+                if normalizedIntent == nil && intentMode == .uncertain {
+                    return .failure(.outputRejected("invalid-format"))
+                }
+            }
+            let sanitized = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+                selectedText: selectedText,
+                result: payload.text,
+                command: command,
+                lengthPolicy: lengthPolicy,
+                structuredReply: true
+            )
+            if sanitized.accepted {
+                return .success(.edited(sanitized.text))
+            }
+            return .failure(.outputRejected(sanitized.reason ?? "unknown"))
+        }
+
+        if working.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+            return .failure(.outputRejected("invalid-format"))
+        }
+
+        guard intentMode == .likelyEdit || forceEdit else {
+            return .failure(.outputRejected("invalid-format"))
+        }
+
+        let sanitized = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: selectedText,
+            result: working,
+            command: command,
+            lengthPolicy: lengthPolicy,
+            structuredReply: false
+        )
+        if sanitized.accepted {
+            return .success(.edited(sanitized.text))
+        }
+        return .failure(.outputRejected(sanitized.reason ?? "unknown"))
+    }
+
+    private nonisolated static func strippingOuterCodeFence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("```") else { return trimmed }
+        let lines = trimmed.components(separatedBy: "\n")
+        guard lines.count >= 2,
+              lines.first?.trimmingCharacters(in: .whitespaces).hasPrefix("```") == true,
+              lines.last?.trimmingCharacters(in: .whitespaces) == "```" else {
+            return trimmed
+        }
+        return lines.dropFirst().dropLast().joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private nonisolated static func decodeSelectionTransformJSON(from text: String) -> SelectionTransformJSONPayload? {
+        guard let firstBrace = text.firstIndex(of: "{"),
+              let lastBrace = text.lastIndex(of: "}"),
+              firstBrace < lastBrace else {
+            return nil
+        }
+        let candidate = String(text[firstBrace...lastBrace])
+        guard let data = candidate.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(SelectionTransformJSONPayload.self, from: data)
+    }
+
+    @MainActor
     static func testConfiguration(
         settings: SettingsManager
     ) async throws -> (engine: String, latencyMs: Int, models: [String], message: String) {
@@ -427,7 +787,10 @@ enum AIEngineService {
                 throw ServiceError.unavailable("HIPAA mode keeps processing on this Mac — subscription CLIs are disabled.")
             }
             guard let cli = AIEngineResolver.selectedCLI(from: capabilities.detectedCLIs, preferred: settings.aiPreferredCLIEnum) else {
-                throw ServiceError.unavailable("Claude Code CLI (`claude`) was not found on this Mac.")
+                let message = settings.aiPreferredCLIEnum == .auto
+                    ? "No supported subscription CLI (Claude Code, Codex CLI, or Gemini CLI) was found on this Mac."
+                    : "\(settings.aiPreferredCLIEnum.displayName) was not found on this Mac."
+                throw ServiceError.unavailable(message)
             }
             _ = try await SubscriptionCLIRunner.run(
                 cli: cli,
@@ -439,7 +802,7 @@ enum AIEngineService {
                 engine: "\(cli.name) (Subscription)",
                 latencyMs: elapsedMs(),
                 models: capabilities.detectedLocalModels,
-                message: "\(cli.name) responded cleanly in zero-tool single-turn mode."
+                message: "\(cli.name) responded cleanly in isolated single-turn mode."
             )
         case .apple:
             guard capabilities.appleIntelligenceAvailable else {
@@ -518,7 +881,7 @@ enum AIEngineService {
                 engine: "\(cli.name) (Subscription)",
                 latencyMs: elapsedMs(),
                 models: capabilities.detectedLocalModels,
-                message: "\(cli.name) responded cleanly in zero-tool single-turn mode."
+                message: "\(cli.name) responded cleanly in isolated single-turn mode."
             )
         }
 

@@ -139,6 +139,8 @@ extension WebUIBridge {
             if let rawCLI = p.preferredCLI, let cli = AISubscriptionCLI(rawValue: rawCLI) {
                 settings.aiPreferredCLI = cli.rawValue
             }
+            AIEngineService.invalidateProbeCache()
+            push("meeting.changed", payload: nil)
             return await aiStatusDTO(appState: appState)
 
         case "ai.clearKey":
@@ -151,6 +153,8 @@ extension WebUIBridge {
             default:
                 throw BridgeError(errorDescription: "Unknown key target \(p.target)")
             }
+            AIEngineService.invalidateProbeCache()
+            push("meeting.changed", payload: nil)
             return await aiStatusDTO(appState: appState)
 
         case "ai.test":

@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import Foundation
 import os
 import XCTest
 @testable import Resonant
@@ -26,6 +27,105 @@ final class MeetingAudioRecorderTests: XCTestCase {
         let samples = buffer.floatChannelData![0]
         XCTAssertEqual(samples[0], 0.3, accuracy: 0.001)       // both tracks
         XCTAssertEqual(samples[15_000], 0.2, accuracy: 0.001)  // mic only, halved
+    }
+
+    @MainActor
+    func testFinishRunsOffMainActorAndCleansStemFiles() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MeetingAudioRecorderFinishTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sessionID = UUID()
+        let started = ProcessInfo.processInfo.systemUptime
+        let recorder = try MeetingAudioRecorder(sessionID: sessionID, directory: tempDir)
+        let mixRanOffMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        recorder.onBeforeMixForTesting = {
+            let offMain = !Thread.isMainThread
+            mixRanOffMain.withLock { $0 = offMain }
+        }
+        recorder.append([Float](repeating: 0.6, count: 16_000), channel: .mic, uptime: started)
+        recorder.append([Float](repeating: -0.2, count: 16_000), channel: .system, uptime: started)
+
+        let finishedMixURL = await recorder.finish()
+        let mixURL = try XCTUnwrap(finishedMixURL)
+        XCTAssertEqual(mixRanOffMain.withLock { $0 }, true)
+        let baseName = sessionID.uuidString.lowercased()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(baseName)-mic.wav").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(baseName)-system.wav").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mixURL.path))
+
+        let mix = try AVAudioFile(forReading: mixURL)
+        XCTAssertEqual(mix.length, 16_000)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: mix.processingFormat, frameCapacity: 16_000))
+        try mix.read(into: buffer)
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        XCTAssertEqual(samples[0], 0.2, accuracy: 0.001)
+    }
+
+    func testDiscardRemovesStemFiles() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MeetingAudioRecorderDiscardTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sessionID = UUID()
+        let started = ProcessInfo.processInfo.systemUptime
+        let recorder = try MeetingAudioRecorder(sessionID: sessionID, directory: tempDir)
+        recorder.append([Float](repeating: 0.25, count: 8_000), channel: .mic, uptime: started)
+        recorder.append([Float](repeating: 0.25, count: 8_000), channel: .system, uptime: started)
+
+        await recorder.discard()
+
+        let baseName = sessionID.uuidString.lowercased()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(baseName)-mic.wav").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(baseName)-system.wav").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(baseName)-mix.wav").path))
+        let secondFinish = await recorder.finish()
+        XCTAssertNil(secondFinish)
+    }
+
+    @MainActor
+    func testWaitForFinalizationWaitsThroughArchiveCallbackAndUnblocksOnCancellation() async {
+        let manager = MeetingRecorderManager()
+        manager.beginRecordingForTesting()
+
+        let archiveEntered = expectation(description: "archive callback entered")
+        var archiveContinuation: CheckedContinuation<Void, Never>?
+        manager.onSessionEnded = { _ in
+            archiveEntered.fulfill()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                archiveContinuation = continuation
+            }
+        }
+
+        let endTask = Task {
+            await manager.endSession()
+        }
+        await fulfillment(of: [archiveEntered], timeout: 2.0)
+        XCTAssertTrue(manager.isFinalizing)
+
+        var waitCompleted = false
+        let waiterTask = Task { @MainActor in
+            await manager.waitForFinalization()
+            waitCompleted = true
+        }
+
+        let cancelledWaitExited = expectation(description: "cancelled wait exited")
+        let cancellableWaiter = Task { @MainActor in
+            await manager.waitForFinalization()
+            cancelledWaitExited.fulfill()
+        }
+        await Task.yield()
+        cancellableWaiter.cancel()
+        await fulfillment(of: [cancelledWaitExited], timeout: 2.0)
+        XCTAssertFalse(waitCompleted)
+
+        archiveContinuation?.resume()
+        await waiterTask.value
+        await endTask.value
+        XCTAssertTrue(waitCompleted)
+        XCTAssertFalse(manager.isFinalizing)
     }
 
     func testFinishWithStemsRetainMixFalseSkipsMixAndDeletesEphemeralStems() async throws {

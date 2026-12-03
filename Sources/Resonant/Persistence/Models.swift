@@ -214,6 +214,13 @@ final class MeetingEntry {
     var bookmarksJSON: String?
     var chatHistoryJSON: String?
     var isPinned: Bool?
+    var syncUpdatedAt: Date?
+    var syncDeletedAt: Date?
+    var sourceDeviceID: String?
+    var needsRemoteTranscription: Bool?
+    var offlineSyncOnly: Bool?
+    var expectedAudioSHA256: String?
+    var audioOmittedByPolicy: Bool?
 
     init(id: UUID, startedAt: Date, endedAt: Date? = nil,
          detectedApp: String? = nil, customTitle: String? = nil, durationSeconds: Double = 0,
@@ -242,7 +249,14 @@ final class MeetingEntry {
          actionItemsJSON: String? = nil,
          bookmarksJSON: String? = nil,
          chatHistoryJSON: String? = nil,
-         isPinned: Bool? = nil) {
+         isPinned: Bool? = nil,
+         syncUpdatedAt: Date? = nil,
+         syncDeletedAt: Date? = nil,
+         sourceDeviceID: String? = nil,
+         needsRemoteTranscription: Bool? = nil,
+         offlineSyncOnly: Bool? = nil,
+         expectedAudioSHA256: String? = nil,
+         audioOmittedByPolicy: Bool? = nil) {
         self.id = id
         self.startedAt = startedAt
         self.endedAt = endedAt
@@ -278,6 +292,13 @@ final class MeetingEntry {
         self.bookmarksJSON = bookmarksJSON
         self.chatHistoryJSON = chatHistoryJSON
         self.isPinned = isPinned
+        self.syncUpdatedAt = syncUpdatedAt
+        self.syncDeletedAt = syncDeletedAt
+        self.sourceDeviceID = sourceDeviceID
+        self.needsRemoteTranscription = needsRemoteTranscription
+        self.offlineSyncOnly = offlineSyncOnly
+        self.expectedAudioSHA256 = expectedAudioSHA256
+        self.audioOmittedByPolicy = audioOmittedByPolicy
     }
 
     var hasRefinedTranscript: Bool {
@@ -449,6 +470,8 @@ final class DictionaryWord {
     var isSuppressed: Bool           // user rejected this auto-correction
     var spokenIsRealWord: Bool       // tier 1 (non-word) vs tier 2 (real word)
     var lastSeenAt: Date
+    /// Originating device ID preserved across multi-Mac offline sync to prevent LWW ping-pong.
+    var syncSourceDeviceID: String?
 
     init(
         id: UUID = UUID(),
@@ -460,7 +483,8 @@ final class DictionaryWord {
         isAutoLearned: Bool = false,
         isSuppressed: Bool = false,
         spokenIsRealWord: Bool = false,
-        lastSeenAt: Date = Date()
+        lastSeenAt: Date = Date(),
+        syncSourceDeviceID: String? = nil
     ) {
         self.id = id
         self.spoken = spoken
@@ -472,6 +496,7 @@ final class DictionaryWord {
         self.isSuppressed = isSuppressed
         self.spokenIsRealWord = spokenIsRealWord
         self.lastSeenAt = lastSeenAt
+        self.syncSourceDeviceID = syncSourceDeviceID
     }
 }
 

@@ -404,6 +404,20 @@ struct MeetingSessionInfo: Sendable {
     var selectedTemplateID: String? = nil
 }
 
+/// The metadata revision and recording used by an offline transcription attempt.
+struct MobileTranscriptionInput: Sendable {
+    let updatedAt: Date
+    let sourceDeviceID: String?
+    let audioPath: String
+    let expectedSHA256: String?
+
+    func matches(_ entry: MeetingEntry) -> Bool {
+        updatedAt == (entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt)
+            && sourceDeviceID == entry.sourceDeviceID && audioPath == entry.audioPath
+            && expectedSHA256 == entry.expectedAudioSHA256
+    }
+}
+
 /// Completed session with all data needed for markdown export.
 struct CompletedMeetingSession: Sendable {
     let id: UUID
@@ -421,6 +435,11 @@ struct CompletedMeetingSession: Sendable {
     let bookmarks: [MeetingBookmark]
     let selectedTemplateID: String?
     let pausedDurationSeconds: TimeInterval
+    /// True when this session came from local offline iPhone sync transcription.
+    /// Prevents transcript/summary egress to Convex, email, remote AI providers, or webhooks.
+    let isOfflineSyncOnly: Bool
+    /// Checked against the live meeting before the offline result commits.
+    let mobileInput: MobileTranscriptionInput?
 
     init(
         id: UUID,
@@ -437,7 +456,9 @@ struct CompletedMeetingSession: Sendable {
         shouldDeleteRecordingAfterSave: Bool,
         bookmarks: [MeetingBookmark] = [],
         selectedTemplateID: String? = nil,
-        pausedDurationSeconds: TimeInterval = 0
+        pausedDurationSeconds: TimeInterval = 0,
+        isOfflineSyncOnly: Bool = false,
+        mobileInput: MobileTranscriptionInput? = nil
     ) {
         self.id = id
         self.startedAt = startedAt
@@ -454,6 +475,8 @@ struct CompletedMeetingSession: Sendable {
         self.bookmarks = bookmarks
         self.selectedTemplateID = selectedTemplateID
         self.pausedDurationSeconds = max(0, pausedDurationSeconds)
+        self.isOfflineSyncOnly = isOfflineSyncOnly
+        self.mobileInput = mobileInput
     }
 
     var durationSeconds: Double {

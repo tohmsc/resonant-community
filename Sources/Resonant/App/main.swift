@@ -12,7 +12,7 @@ if firstArgument == AmbientClipboardWorker.argument {
 // When launched with --mcp, run as a headless MCP stdio server instead of the GUI.
 } else if firstArgument == "--mcp" {
     Task { @MainActor in
-        let dataStore = DataStore()
+        let dataStore = DataStore(storeURLOverride: AppRuntime.developmentStoreOverride())
         await dataStore.setup()
         let server = MCPServer(dataStore: dataStore)
         await server.run()

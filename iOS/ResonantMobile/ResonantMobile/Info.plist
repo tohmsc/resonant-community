@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>Resonant</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.resonance.resonant.mobile</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>resonantmobile</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_resonant-sync._tcp</string>
+	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Resonant optionally reads upcoming calendar meetings to pre-fill meeting titles and participants when you tap Record.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Resonant uses the camera to scan the one-time QR pairing code shown on your Mac.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Resonant discovers and syncs meetings directly with your paired Mac over local Wi-Fi and peer-to-peer AWDL without cloud servers.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Optional. When turned on, Resonant uses Apple Location Services as you start a recording to name the venue or neighborhood if no calendar meeting matches.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Resonant needs microphone access to record in-person meetings in Room Mode and power offline voice typing.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Resonant uses on-device speech recognition for 100% offline voice typing without sending audio to any server.</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+</dict>
+</plist>

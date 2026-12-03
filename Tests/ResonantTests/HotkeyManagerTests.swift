@@ -1,7 +1,9 @@
+import AppKit
 import XCTest
 import CoreGraphics
 @testable import Resonant
 
+#if DEBUG
 @MainActor
 final class HotkeyManagerTests: XCTestCase {
     func testHoldAndToggleDeliverOneStartAndOneStopWithIndependentGestureTimes() async {
@@ -74,6 +76,59 @@ final class HotkeyManagerTests: XCTestCase {
         manager.debugSimulateTriggerDown()
         XCTAssertEqual(preparations, 1)
         manager.debugSimulateTriggerUp()
+    }
+
+    func testOnCapturePreparationCancelledFiresOnlyWhenSpeculativePressAbortsWithoutStart() async {
+        // 1. Hold mode with command chord enabled: tap + intervening key during gap cancels without starting.
+        let holdManager = HotkeyManager()
+        holdManager.debugConfigure(trigger: .fn, mode: .hold, holdToTalkLockEnabled: true, doubleTapLockEnabled: true)
+        var holdPreparations = 0
+        var holdCancellations = 0
+        var holdStarts = 0
+        holdManager.onCommandStart = {}
+        holdManager.onCapturePreparation = { holdPreparations += 1 }
+        holdManager.onCapturePreparationCancelled = { holdCancellations += 1 }
+        holdManager.onDictationStart = { holdStarts += 1 }
+
+        holdManager.debugSimulateTriggerDown()
+        XCTAssertEqual(holdPreparations, 1)
+        XCTAssertEqual(holdCancellations, 0)
+        holdManager.debugSimulateTriggerUp()
+        XCTAssertEqual(holdCancellations, 0)
+        holdManager.debugSimulateOtherKeyDown(keyCode: 0)
+        XCTAssertEqual(holdCancellations, 1)
+        XCTAssertEqual(holdStarts, 0)
+
+        // 2. Promoting speculative press into Fn+Shift command chord hands off instead of cancelling.
+        var commandStarts = 0
+        holdManager.onCommandStart = { commandStarts += 1 }
+        holdManager.debugSimulateTriggerDown()
+        XCTAssertEqual(holdPreparations, 2)
+        holdManager.debugSimulateCommandChord(function: true, shift: true)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(holdCancellations, 1)
+        XCTAssertEqual(commandStarts, 1)
+        holdManager.debugSimulateCommandChord(function: false, shift: false)
+        holdManager.teardown()
+
+        // 3. Toggle mode: intervening key invalidates tap candidate and fires onCapturePreparationCancelled once.
+        let toggleManager = HotkeyManager()
+        toggleManager.debugConfigure(trigger: .rightOption, mode: .toggle)
+        var togglePreparations = 0
+        var toggleCancellations = 0
+        var toggleStarts = 0
+        toggleManager.onCapturePreparation = { togglePreparations += 1 }
+        toggleManager.onCapturePreparationCancelled = { toggleCancellations += 1 }
+        toggleManager.onDictationStart = { toggleStarts += 1 }
+
+        toggleManager.debugSimulateTriggerDown()
+        XCTAssertEqual(togglePreparations, 1)
+        XCTAssertEqual(toggleCancellations, 0)
+        toggleManager.debugSimulateOtherKeyDown(keyCode: 0)
+        XCTAssertEqual(toggleCancellations, 1)
+        toggleManager.debugSimulateTriggerUp()
+        XCTAssertEqual(toggleStarts, 0)
+        toggleManager.teardown()
     }
 
 
@@ -175,7 +230,8 @@ final class HotkeyManagerTests: XCTestCase {
         let manager = HotkeyManager()
         var toggleCount = 0
 
-        manager.debugConfigure(trigger: .rightOption, mode: .hold)
+        // The command chord is the dictation trigger + Shift (#154), so Fn must be the trigger here.
+        manager.debugConfigure(trigger: .fn, mode: .hold)
         manager.onCommandToggle = { toggleCount += 1 }
 
         manager.debugSimulateCommandChord(function: true, shift: false)
@@ -197,7 +253,8 @@ final class HotkeyManagerTests: XCTestCase {
         let manager = HotkeyManager()
         var events: [String] = []
 
-        manager.debugConfigure(trigger: .rightOption, mode: .hold)
+        // The command chord is the dictation trigger + Shift (#154), so Fn must be the trigger here.
+        manager.debugConfigure(trigger: .fn, mode: .hold)
         manager.onCommandStart = { events.append("start") }
         manager.onCommandEnd = { events.append("end") }
 
@@ -207,6 +264,48 @@ final class HotkeyManagerTests: XCTestCase {
         await flushCallbacks()
 
         XCTAssertEqual(events, ["start", "end"])
+    }
+
+    func testNonFnTriggerCommandChordUsesConfiguredTriggerAndIgnoresFnShift() async {
+        let manager = HotkeyManager()
+        var toggleCount = 0
+
+        manager.debugConfigure(trigger: .rightOption, mode: .hold)
+        manager.onCommandToggle = { toggleCount += 1 }
+
+        // Fn+Shift must not trigger command mode when the active trigger is Right Option (#154).
+        manager.debugSimulateCommandChord(function: true, shift: true)
+        await flushCallbacks()
+        manager.debugSimulateCommandChord(function: false, shift: false)
+        await flushCallbacks()
+        XCTAssertEqual(toggleCount, 0)
+
+        // Right Option + Shift uses flagsChanged trigger state to toggle command mode.
+        manager.debugSimulateFlagsChanged(
+            function: false,
+            shift: false,
+            option: true,
+            keyCode: 61,
+            deviceKeyCodes: [61]
+        )
+        manager.debugSimulateFlagsChanged(
+            function: false,
+            shift: true,
+            option: true,
+            keyCode: 56,
+            deviceKeyCodes: [61, 56]
+        )
+        await flushCallbacks()
+        XCTAssertEqual(toggleCount, 1)
+
+        manager.debugSimulateFlagsChanged(
+            function: false,
+            shift: false,
+            option: false,
+            keyCode: 61,
+            deviceKeyCodes: []
+        )
+        await flushCallbacks()
     }
 
     func testFnShiftCommandChordDoesNotStartFnDictation() async {
@@ -463,6 +562,7 @@ final class HotkeyManagerTests: XCTestCase {
         manager.debugSimulateObservedTriggerDrop()
         await flushCallbacks()
         await clock.advance(by: 0.07)
+        await drainCaptureQueue(manager)
 
         XCTAssertEqual(events, ["start"])
 
@@ -470,6 +570,7 @@ final class HotkeyManagerTests: XCTestCase {
         manager.debugSimulateObservedTriggerDrop()
         await flushCallbacks()
         await clock.advance(by: 0.07)
+        await drainCaptureQueue(manager)
 
         XCTAssertEqual(events, ["start", "end"])
     }
@@ -1177,6 +1278,59 @@ final class HotkeyManagerTests: XCTestCase {
         XCTAssertEqual(cancelCount, 2)
     }
 
+    func testEscapeClosingAnOpenPickerDoesNotCancelTheRecording() async {
+        let manager = HotkeyManager()
+        var cancelCount = 0
+        var pickerOpen = true
+        var offered = 0
+
+        manager.debugConfigure(trigger: .rightOption, mode: .hold)
+        manager.onCancel = { cancelCount += 1 }
+        manager.escapeInterceptor = {
+            offered += 1
+            guard pickerOpen else { return false }
+            pickerOpen = false
+            return true
+        }
+        await beginLockedDictation(with: manager)
+
+        // The press closes the picker; its duplicate (other event source) and
+        // its release don't reach the gesture machine either.
+        manager.debugSimulateEscapeKeyDown()
+        manager.debugSimulateEscapeKeyDown()
+        manager.debugSimulateEscapeKeyUp()
+        await flushCallbacks()
+        XCTAssertFalse(pickerOpen)
+        XCTAssertEqual(offered, 1)
+        XCTAssertEqual(cancelCount, 0, "closing the picker keeps the recording")
+        XCTAssertTrue(manager.isRecordingLocked)
+    }
+
+    func testEscapeAfterThePickerClosedCancelsAsUsual() async {
+        var now: TimeInterval = 1_000
+        let manager = HotkeyManager(now: { now })
+        var cancelCount = 0
+        var pickerOpen = true
+
+        manager.debugConfigure(trigger: .rightOption, mode: .hold)
+        manager.onCancel = { cancelCount += 1 }
+        manager.escapeInterceptor = {
+            guard pickerOpen else { return false }
+            pickerOpen = false
+            return true
+        }
+
+        manager.debugSimulateEscapeKeyDown()
+        manager.debugSimulateEscapeKeyUp()
+        await flushCallbacks()
+        XCTAssertEqual(cancelCount, 0)
+
+        now += 1
+        manager.debugSimulateEscapeKeyDown()
+        await flushCallbacks()
+        XCTAssertEqual(cancelCount, 1, "a later Escape with no picker open still cancels")
+    }
+
     func testEscapeCancelsLockedSpaceChordRecording() async {
         let manager = HotkeyManager()
         var cancelCount = 0
@@ -1345,6 +1499,7 @@ final class HotkeyManagerTests: XCTestCase {
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
             await clock.advance(by: 0.07)
+            await drainCaptureQueue(manager)
             XCTAssertEqual(events, ["start", "start", "end"])
         }
 
@@ -1390,6 +1545,7 @@ final class HotkeyManagerTests: XCTestCase {
             manager.debugSimulateFlagsChanged(function: false, shift: false, keyCode: 63)
             await flushCallbacks()
             await clock.advance(by: 0.07)
+            await drainCaptureQueue(manager)
             XCTAssertEqual(events, ["start", "start", "end"])
         }
     }
@@ -1434,11 +1590,20 @@ final class HotkeyManagerTests: XCTestCase {
         XCTAssertTrue(immediateSpaceEval.mustDispatch)
         XCTAssertFalse(immediateSpaceEval.shouldSuppress)
 
-        let expiredKeyEval = manager.debugEvaluateTapEvent(
+        let stillActiveKeyEval = manager.debugEvaluateTapEvent(
             eventType: .keyDown,
             keyCode: 0,
             flags: [],
             eventUptime: 100.451
+        )
+        XCTAssertTrue(stillActiveKeyEval.mustDispatch)
+        XCTAssertFalse(stillActiveKeyEval.shouldSuppress)
+
+        let expiredKeyEval = manager.debugEvaluateTapEvent(
+            eventType: .keyDown,
+            keyCode: 0,
+            flags: [],
+            eventUptime: 100.601
         )
         XCTAssertFalse(expiredKeyEval.mustDispatch)
         XCTAssertFalse(expiredKeyEval.shouldSuppress)
@@ -1504,7 +1669,7 @@ final class HotkeyManagerTests: XCTestCase {
             }
         }
 
-        let gaps: [TimeInterval] = [0.030, 0.059, 0.150, 0.349]
+        let gaps: [TimeInterval] = [0.030, 0.059, 0.150, 0.349, 0.499]
 
         for path in TriggerPath.allCases {
             for (index, gap) in gaps.enumerated() {
@@ -1558,7 +1723,7 @@ final class HotkeyManagerTests: XCTestCase {
                     }
                 }
 
-                // Tap 1 (< 0.25s) keeps a single capture open across the gap.
+                // Tap 1 (< 0.35s) keeps a single capture open across the gap.
                 pressTrigger()
                 await clock.advance(by: 0.08)
                 releaseTrigger()
@@ -1611,7 +1776,7 @@ final class HotkeyManagerTests: XCTestCase {
         }
     }
 
-    func testDoubleTapGapExpiryEndsSingleCaptureAt351msAndAllowsFreshCapture() async {
+    func testDoubleTapGapExpiryEndsSingleCaptureAt501msAndAllowsFreshCapture() async {
         for useRealFnHID in [false, true] {
             let clock = TestAsyncClock(startAt: 100.0)
             let manager = HotkeyManager(
@@ -1652,8 +1817,9 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(events, ["start"])
             XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
 
-            // Advancing past 350ms ends Tap 1 BEFORE Tap 2 goes down.
-            await clock.advance(by: 0.351)
+            // Advancing past 500ms ends Tap 1 BEFORE Tap 2 goes down.
+            await clock.advance(by: 0.501)
+            await drainCaptureQueue(manager)
             XCTAssertEqual(events, ["start", "end"])
             XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
             XCTAssertFalse(manager.isRecordingLocked)
@@ -1665,7 +1831,8 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(events, ["start", "end", "start"])
             XCTAssertFalse(manager.isRecordingLocked)
 
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
+            await drainCaptureQueue(manager)
             XCTAssertEqual(events, ["start", "end", "start", "end"])
             XCTAssertFalse(manager.isRecordingLocked)
             XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
@@ -1721,7 +1888,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(events, ["start", "end", "start"])
             XCTAssertFalse(manager.isRecordingLocked)
 
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
             await flushCallbacks()
             XCTAssertFalse(events.contains("lock"))
             XCTAssertEqual(events, ["start", "end", "start", "end"])
@@ -1766,7 +1933,7 @@ final class HotkeyManagerTests: XCTestCase {
             await clock.advance(by: 0.08)
             manager.debugSimulateTriggerUp()
             await flushCallbacks()
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
             await flushCallbacks()
 
             XCTAssertFalse(manager.isRecordingLocked)
@@ -1812,7 +1979,7 @@ final class HotkeyManagerTests: XCTestCase {
             await clock.advance(by: 0.08)
             manager.debugSimulateTriggerUp()
             await flushCallbacks()
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
             await flushCallbacks()
 
             XCTAssertFalse(manager.isRecordingLocked)
@@ -1872,7 +2039,7 @@ final class HotkeyManagerTests: XCTestCase {
             await clock.advance(by: 0.08)
             if useRealFnHID { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
             await flushCallbacks()
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
             await flushCallbacks()
 
             XCTAssertFalse(manager.isRecordingLocked)
@@ -1882,7 +2049,7 @@ final class HotkeyManagerTests: XCTestCase {
     }
 
     func testDoubleTapTapThenHoldAndLongFirstTapBehavior() async {
-        // 1. Tap 1 (0.10s), gap (0.10s), Tap 2 held 0.251s -> stays active while held and ends on release without locking.
+        // 1. Tap 1 (0.10s), gap (0.10s), Tap 2 held 0.451s -> stays active while held and ends on release without locking.
         for isRealFn in [false, true] {
             let clock = TestAsyncClock(startAt: 100.0)
             let manager = HotkeyManager(
@@ -1916,7 +2083,7 @@ final class HotkeyManagerTests: XCTestCase {
 
             await clock.advance(by: 0.10)
             if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
-            await clock.advance(by: 0.251)
+            await clock.advance(by: 0.451)
 
             XCTAssertEqual(events, ["start"])
             XCTAssertFalse(manager.isRecordingLocked)
@@ -1927,13 +2094,14 @@ final class HotkeyManagerTests: XCTestCase {
             if isRealFn {
                 await clock.advance(by: 0.07)
             }
+            await drainCaptureQueue(manager)
 
             XCTAssertEqual(events, ["start", "end"])
             XCTAssertFalse(manager.isRecordingLocked)
             XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
         }
 
-        // 2. Tap 1 held 0.251s -> never arms 350ms gap timer; ends cleanly after release confirmation.
+        // 2. Tap 1 held 0.351s -> never arms 500ms gap timer; ends cleanly after release confirmation.
         for isRealFn in [false, true] {
             let clock = TestAsyncClock(startAt: 100.0)
             var scheduledDurations: [Duration] = []
@@ -1963,7 +2131,7 @@ final class HotkeyManagerTests: XCTestCase {
             } else {
                 manager.debugSimulateTriggerDown()
             }
-            await clock.advance(by: 0.251)
+            await clock.advance(by: 0.351)
             if isRealFn {
                 manager.debugSimulateFlagsChanged(function: false, shift: false, keyCode: 63)
                 await flushCallbacks()
@@ -1976,7 +2144,268 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(events, ["start", "end"])
             XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
             XCTAssertFalse(manager.isRecordingLocked)
-            XCTAssertFalse(scheduledDurations.contains(.milliseconds(350)))
+            XCTAssertFalse(scheduledDurations.contains(.milliseconds(500)))
+        }
+    }
+
+    func testRelaxedDoubleTapLocksAndLongSecondTapEndsWithoutLocking() async {
+        for isRealFn in [false, true] {
+            // 1. Slow Tap 1 (0.30s), gap (0.40s), and slow Tap 2 (0.40s) locks cleanly, then Tap 3 stops after 0.25s.
+            do {
+                let clock = TestAsyncClock(startAt: 100.0)
+                let manager = HotkeyManager(
+                    doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                    releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                    now: { clock.now() }
+                )
+                var events: [String] = []
+
+                manager.debugConfigure(trigger: isRealFn ? .fn : .rightOption, mode: .hold, doubleTapLockEnabled: true)
+                manager.debugSetCurrentKeyState(false, for: 63)
+                manager.debugSetCurrentKeyState(false, for: 0xB3)
+                manager.onDictationStart = {
+                    events.append("start")
+                    manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+                }
+                manager.onRecordingLock = {
+                    events.append("lock")
+                    manager.syncRecordingState(isActive: true, isLocked: true)
+                }
+                manager.onDictationEnd = {
+                    events.append("end")
+                    manager.syncRecordingState(isActive: false, isLocked: false)
+                }
+
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.30)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+                XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
+
+                await clock.advance(by: 0.40)
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.40)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+
+                XCTAssertEqual(events, ["start", "lock"])
+                XCTAssertTrue(manager.isRecordingLocked)
+                XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
+
+                await clock.advance(by: 0.25)
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+
+                XCTAssertEqual(events, ["start", "lock", "end"])
+                XCTAssertFalse(manager.isRecordingLocked)
+            }
+
+            // 2. Slow Tap 1 (0.30s), gap (0.40s), Tap 2 held 0.451s ends without locking.
+            do {
+                let clock = TestAsyncClock(startAt: 100.0)
+                let manager = HotkeyManager(
+                    doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                    releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                    now: { clock.now() }
+                )
+                var events: [String] = []
+
+                manager.debugConfigure(trigger: isRealFn ? .fn : .rightOption, mode: .hold, doubleTapLockEnabled: true)
+                manager.debugSetCurrentKeyState(false, for: 63)
+                manager.debugSetCurrentKeyState(false, for: 0xB3)
+                manager.onDictationStart = {
+                    events.append("start")
+                    manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+                }
+                manager.onRecordingLock = {
+                    events.append("lock")
+                    manager.syncRecordingState(isActive: true, isLocked: true)
+                }
+                manager.onDictationEnd = {
+                    events.append("end")
+                    manager.syncRecordingState(isActive: false, isLocked: false)
+                }
+
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.30)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+
+                await clock.advance(by: 0.40)
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.451)
+                XCTAssertEqual(events, ["start"])
+                XCTAssertFalse(manager.isRecordingLocked)
+
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+                if isRealFn {
+                    await clock.advance(by: 0.07)
+                }
+                await drainCaptureQueue(manager)
+
+                XCTAssertEqual(events, ["start", "end"])
+                XCTAssertFalse(manager.isRecordingLocked)
+            }
+        }
+    }
+
+    func testDoubleTapPostLockBounceGuardIgnoresImmediateBounceButAllowsTap3After200msAndImmediateChordOrEscape() async {
+        for isRealFn in [false, true] {
+            // 1. Plain bounce within 200ms of double-tap lock is ignored; Tap 3 at >= 200ms stops cleanly.
+            do {
+                let clock = TestAsyncClock(startAt: 100.0)
+                let manager = HotkeyManager(
+                    doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                    releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                    now: { clock.now() }
+                )
+                var events: [String] = []
+
+                manager.debugConfigure(trigger: isRealFn ? .fn : .rightOption, mode: .hold, doubleTapLockEnabled: true)
+                manager.debugSetCurrentKeyState(false, for: 63)
+                manager.debugSetCurrentKeyState(false, for: 0xB3)
+                manager.onDictationStart = {
+                    events.append("start")
+                    manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+                }
+                manager.onRecordingLock = {
+                    events.append("lock")
+                    manager.syncRecordingState(isActive: true, isLocked: true)
+                }
+                manager.onDictationEnd = {
+                    events.append("end")
+                    manager.syncRecordingState(isActive: false, isLocked: false)
+                }
+
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+                XCTAssertEqual(events, ["start", "lock"])
+                XCTAssertTrue(manager.isRecordingLocked)
+
+                await clock.advance(by: 0.05)
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+                XCTAssertEqual(events, ["start", "lock"])
+                XCTAssertTrue(manager.isRecordingLocked)
+
+                await clock.advance(by: 0.10) // Total +0.23s since lock (>= 0.20s).
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+                XCTAssertEqual(events, ["start", "lock", "end"])
+                XCTAssertFalse(manager.isRecordingLocked)
+            }
+
+            // 2. Immediate trigger+Space chord inside 200ms still stops locked recording right away.
+            do {
+                let clock = TestAsyncClock(startAt: 100.0)
+                let manager = HotkeyManager(
+                    doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                    releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                    now: { clock.now() }
+                )
+                var events: [String] = []
+
+                manager.debugConfigure(trigger: isRealFn ? .fn : .rightOption, mode: .hold, doubleTapLockEnabled: true)
+                manager.debugSetCurrentKeyState(false, for: 63)
+                manager.debugSetCurrentKeyState(false, for: 0xB3)
+                manager.onDictationStart = {
+                    events.append("start")
+                    manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+                }
+                manager.onRecordingLock = {
+                    events.append("lock")
+                    manager.syncRecordingState(isActive: true, isLocked: true)
+                }
+                manager.onDictationEnd = {
+                    events.append("end")
+                    manager.syncRecordingState(isActive: false, isLocked: false)
+                }
+
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+                XCTAssertEqual(events, ["start", "lock"])
+
+                await clock.advance(by: 0.05)
+                if isRealFn {
+                    manager.debugSimulateHIDFnDown()
+                    manager.debugSimulateHIDSpaceDown()
+                    await flushCallbacks()
+                    manager.debugSimulateHIDSpaceUp()
+                    manager.debugSimulateHIDFnUp()
+                } else {
+                    manager.debugSimulateTriggerDown()
+                    manager.debugSimulateLockChordKeyDown()
+                    await flushCallbacks()
+                    manager.debugSimulateLockChordKeyUp()
+                    manager.debugSimulateTriggerUp()
+                }
+                await flushCallbacks()
+                XCTAssertEqual(events, ["start", "lock", "end"])
+                XCTAssertFalse(manager.isRecordingLocked)
+            }
+
+            // 3. Immediate Escape inside 200ms still cancels locked recording right away.
+            do {
+                let clock = TestAsyncClock(startAt: 100.0)
+                let manager = HotkeyManager(
+                    doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                    releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                    now: { clock.now() }
+                )
+                var events: [String] = []
+
+                manager.debugConfigure(trigger: isRealFn ? .fn : .rightOption, mode: .hold, doubleTapLockEnabled: true)
+                manager.debugSetCurrentKeyState(false, for: 63)
+                manager.debugSetCurrentKeyState(false, for: 0xB3)
+                manager.onDictationStart = {
+                    events.append("start")
+                    manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+                }
+                manager.onRecordingLock = {
+                    events.append("lock")
+                    manager.syncRecordingState(isActive: true, isLocked: true)
+                }
+                manager.onCancel = {
+                    events.append("cancel")
+                    manager.syncRecordingState(isActive: false, isLocked: false)
+                }
+
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnDown() } else { manager.debugSimulateTriggerDown() }
+                await clock.advance(by: 0.08)
+                if isRealFn { manager.debugSimulateHIDFnUp() } else { manager.debugSimulateTriggerUp() }
+                await flushCallbacks()
+                XCTAssertEqual(events, ["start", "lock"])
+
+                await clock.advance(by: 0.05)
+                manager.debugSimulateEscapeKeyDown()
+                await flushCallbacks()
+                manager.debugSimulateEscapeKeyUp()
+                XCTAssertEqual(events, ["start", "lock", "cancel"])
+                XCTAssertFalse(manager.isRecordingLocked)
+            }
         }
     }
 
@@ -2210,7 +2639,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertFalse(manager.isRecordingLocked)
         }
 
-        // 3. Disabling during the 350ms gap invalidates the candidate and ends Tap 1 cleanly.
+        // 3. Disabling during the 500ms gap invalidates the candidate and ends Tap 1 cleanly.
         do {
             let clock = TestAsyncClock(startAt: 100.0)
             let manager = HotkeyManager(
@@ -2331,7 +2760,7 @@ final class HotkeyManagerTests: XCTestCase {
             await clock.advance(by: 0.10)
             manager.debugSimulateTriggerKeyUp(keyCode: 122)
             await flushCallbacks()
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
             await flushCallbacks()
 
             XCTAssertFalse(manager.isRecordingLocked)
@@ -2499,7 +2928,7 @@ final class HotkeyManagerTests: XCTestCase {
 
         XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
         XCTAssertEqual(events, ["start", "end"])
-        XCTAssertFalse(scheduledDurations.contains(.milliseconds(350)))
+        XCTAssertFalse(scheduledDurations.contains(.milliseconds(500)))
 
         await clock.advance(by: 0.10)
         manager.debugSimulateTriggerDown()
@@ -2805,7 +3234,7 @@ final class HotkeyManagerTests: XCTestCase {
     }
 
     func testLoneQuickTapEndsWithTap1EffectiveEndUptimeAndLockedStopIsUnaffected() async throws {
-        // 1. 180ms tap whose gap expires at 100.53 captures stopUptime == 100.18 and effectiveEndUptime == 100.18.
+        // 1. 180ms tap whose gap expires at 100.68 captures stopUptime == 100.18 and effectiveEndUptime == 100.18.
         do {
             let clock = TestAsyncClock(startAt: 100.0)
             let manager = HotkeyManager(
@@ -2838,7 +3267,7 @@ final class HotkeyManagerTests: XCTestCase {
             await flushCallbacks()
             XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
 
-            await clock.advance(to: 100.53)
+            await clock.advance(to: 100.68)
             await flushCallbacks()
             XCTAssertEqual(events, ["start", "end"])
             XCTAssertEqual(try XCTUnwrap(capturedStopUptime), 100.18, accuracy: 1e-6)
@@ -3173,7 +3602,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
 
             manager.debugSimulateTriggerDown()
-            await clock.advance(by: 0.30)
+            await clock.advance(by: 0.40)
             manager.debugSimulateTriggerUp()
             await flushCallbacks()
             XCTAssertEqual(events, ["start", "end", "start", "end"])
@@ -3339,7 +3768,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(try XCTUnwrap(capturedEffectiveEndUptime), 100.10, accuracy: 1e-6)
         }
 
-        // Subcase C: full reconfigure during an active unlocked hold (> 0.25s, trigger held).
+        // Subcase C: full reconfigure during an active unlocked hold (> 0.35s, trigger held).
         do {
             let clock = TestAsyncClock(startAt: 100.0)
             let manager = HotkeyManager(
@@ -3364,7 +3793,7 @@ final class HotkeyManagerTests: XCTestCase {
             }
 
             manager.debugSimulateHIDFnDown()
-            await clock.advance(by: 0.30)
+            await clock.advance(by: 0.40)
             await flushCallbacks()
             XCTAssertEqual(events, ["start"])
 
@@ -3432,6 +3861,170 @@ final class HotkeyManagerTests: XCTestCase {
         }
     }
 
+    func testTriggerOnlyReconfigureBetweenNonFnTriggersRetiresAndPreservesSessions() async throws {
+        // 2(a). Trigger-only reconfigure during held Right Option fires onDictationEnd immediately and allows F1 (122).
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            var lastEffectiveEndUptime: TimeInterval?
+
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 61)
+            manager.debugSetCurrentKeyState(false, for: 122)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onDictationEnd = {
+                lastEffectiveEndUptime = manager.consumeCaptureEffectiveEndUptime()
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDRightOptionDown()
+            await clock.advance(by: 0.30)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.reconfigure(trigger: .custom(keyCode: 122), mode: .hold)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+            XCTAssertNil(lastEffectiveEndUptime)
+
+            manager.debugSimulateTriggerKeyDown(keyCode: 122)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end", "start"])
+
+            await clock.advance(by: 0.30)
+            manager.debugSimulateTriggerKeyUp(keyCode: 122)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end", "start", "end"])
+            XCTAssertNil(lastEffectiveEndUptime)
+        }
+
+        // 2(b). Trigger-only reconfigure between custom keys during .gap retires A's capture and B starts a fresh capture.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            var lastEffectiveEndUptime: TimeInterval?
+
+            manager.debugConfigure(trigger: .custom(keyCode: 122), mode: .hold, doubleTapLockEnabled: true)
+            manager.debugSetCurrentKeyState(false, for: 122)
+            manager.debugSetCurrentKeyState(false, for: 120)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                events.append("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                lastEffectiveEndUptime = manager.consumeCaptureEffectiveEndUptime()
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateTriggerKeyDown(keyCode: 122)
+            await flushCallbacks()
+            await clock.advance(to: 100.10)
+            manager.debugSimulateTriggerKeyUp(keyCode: 122)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+            XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
+
+            await clock.advance(to: 100.15)
+            manager.reconfigure(trigger: .custom(keyCode: 120), mode: .hold, doubleTapLockEnabled: true)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+            XCTAssertEqual(try XCTUnwrap(lastEffectiveEndUptime), 100.10, accuracy: 1e-6)
+            XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
+
+            await clock.advance(to: 100.20)
+            manager.debugSimulateTriggerKeyDown(keyCode: 120)
+            await clock.advance(to: 100.28)
+            manager.debugSimulateTriggerKeyUp(keyCode: 120)
+            await flushCallbacks()
+            XCTAssertFalse(manager.isRecordingLocked)
+            XCTAssertEqual(events, ["start", "end", "start"])
+            XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
+
+            await clock.advance(by: 0.51)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end", "start", "end"])
+            XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
+            XCTAssertEqual(try XCTUnwrap(lastEffectiveEndUptime), 100.28, accuracy: 1e-6)
+        }
+
+        // 2(c). Trigger-only reconfigure from lockedStopPending preserves lock without premature end and stops cleanly on F1 (122).
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 61)
+            manager.debugSetCurrentKeyState(false, for: 122)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                events.append("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDRightOptionDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceUp()
+            manager.debugSimulateHIDRightOptionUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock"])
+            XCTAssertTrue(manager.isRecordingLocked)
+
+            await clock.advance(by: 0.20)
+            manager.debugSimulateHIDRightOptionDown()
+            await flushCallbacks()
+            if case .lockedStopPending = manager.gestureState.state {
+            } else {
+                XCTFail("Expected .lockedStopPending, got \(manager.gestureState.state)")
+            }
+
+            manager.reconfigure(trigger: .custom(keyCode: 122), mode: .hold)
+            await flushCallbacks()
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertFalse(manager.gestureState.isTriggerHeld)
+            XCTAssertEqual(events, ["start", "lock"])
+
+            manager.debugSimulateTriggerKeyDown(keyCode: 122)
+            await clock.advance(by: 0.08)
+            manager.debugSimulateTriggerKeyUp(keyCode: 122)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock", "end"])
+            XCTAssertFalse(manager.isRecordingLocked)
+        }
+    }
+
     func testLateSecondPressDuringInFlightStartEndsGen1BeforeStartingGen2() async throws {
         // 1. Gap expires while gen-1 onDictationStart is suspended, then Tap 2 presses.
         do {
@@ -3484,9 +4077,9 @@ final class HotkeyManagerTests: XCTestCase {
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
 
-            await clock.advance(to: 100.50)
+            await clock.advance(to: 100.60)
             await flushCallbacks()
-            await clock.advance(to: 100.55)
+            await clock.advance(to: 100.65)
             manager.debugSimulateHIDFnDown()
             await flushCallbacks()
             XCTAssertEqual(startCount, 1)
@@ -3498,7 +4091,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(events, ["start-1", "end-1", "start-2"])
             XCTAssertEqual(try XCTUnwrap(gen1EffectiveEndUptime), 100.10, accuracy: 1e-6)
 
-            await clock.advance(to: 100.85)
+            await clock.advance(to: 101.05)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
             await clock.advance(by: 0.07)
@@ -3506,7 +4099,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(events, ["start-1", "end-1", "start-2", "end-2"])
         }
 
-        // 2. Late Tap 2 at 100.46 BEFORE gap timer fires while gen-1 onDictationStart is suspended.
+        // 2. Late Tap 2 at 100.61 BEFORE gap timer fires while gen-1 onDictationStart is suspended.
         do {
             var currentNow: TimeInterval = 100.0
             let gapClock = TestAsyncClock(startAt: 100.0)
@@ -3559,8 +4152,8 @@ final class HotkeyManagerTests: XCTestCase {
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
 
-            // Advance clock past 350ms without firing gap timer yet, then press Tap 2 at 100.46.
-            currentNow = 100.46
+            // Advance clock past 500ms without firing gap timer yet, then press Tap 2 at 100.61.
+            currentNow = 100.61
             manager.debugSimulateHIDFnDown()
             await flushCallbacks()
             XCTAssertEqual(startCount, 1)
@@ -3572,11 +4165,11 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(events, ["start-1", "end-1", "start-2"])
             XCTAssertEqual(try XCTUnwrap(gen1EffectiveEndUptime), 100.10, accuracy: 1e-6)
 
-            currentNow = 100.76
-            await releaseClock.advance(to: 100.76)
+            currentNow = 101.01
+            await releaseClock.advance(to: 101.01)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
-            currentNow = 100.83
+            currentNow = 101.08
             await releaseClock.advance(by: 0.07)
             await flushCallbacks()
             XCTAssertEqual(events, ["start-1", "end-1", "start-2", "end-2"])
@@ -3702,7 +4295,7 @@ final class HotkeyManagerTests: XCTestCase {
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
 
-            await clock.advance(to: 100.50)
+            await clock.advance(to: 100.60)
             await fulfillment(of: [gen1EndEntered], timeout: 2)
             defer {
                 gen1EndContinuation?.resume()
@@ -3710,7 +4303,7 @@ final class HotkeyManagerTests: XCTestCase {
             }
             XCTAssertEqual(events, ["start-1"])
 
-            await clock.advance(to: 100.55)
+            await clock.advance(to: 100.65)
             manager.debugSimulateHIDFnDown()
             await flushCallbacks()
             XCTAssertEqual(startCount, 1)
@@ -3722,7 +4315,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertEqual(startCount, 2)
             XCTAssertEqual(events, ["start-1", "end-1", "start-2"])
 
-            await clock.advance(to: 100.85)
+            await clock.advance(to: 101.05)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
             await clock.advance(by: 0.07)
@@ -3791,7 +4384,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertFalse(events.contains("lock"))
             XCTAssertEqual(events, ["start", "end", "start"])
 
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
             await flushCallbacks()
             XCTAssertFalse(manager.isRecordingLocked)
             XCTAssertFalse(events.contains("lock"))
@@ -3833,7 +4426,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertNil(effectiveEndUptime)
         }
 
-        // 2. .fn short tap and plain hold with double-tap disabled end after 60 ms confirmation, never waiting 350 ms.
+        // 2. .fn short tap and plain hold with double-tap disabled end after 60 ms confirmation, never waiting 500 ms.
         do {
             let clock = TestAsyncClock(startAt: 100.0)
             let manager = HotkeyManager(
@@ -3928,12 +4521,12 @@ final class HotkeyManagerTests: XCTestCase {
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
 
-            // Gap expires at 100.45..100.50 while start is still suspended.
-            await clock.advance(to: 100.50)
+            // Gap expires at 100.60 while start is still suspended.
+            await clock.advance(to: 100.60)
             await flushCallbacks()
             XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
 
-            await clock.advance(to: 100.55)
+            await clock.advance(to: 100.65)
             manager.reconfigure(trigger: .rightOption, mode: .hold)
             await flushCallbacks()
             XCTAssertEqual(events, ["start"])
@@ -4242,7 +4835,7 @@ final class HotkeyManagerTests: XCTestCase {
             await clock.advance(by: 0.08)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
-            await clock.advance(by: 0.351)
+            await clock.advance(by: 0.501)
             await flushCallbacks()
 
             XCTAssertFalse(manager.isRecordingLocked)
@@ -4485,7 +5078,7 @@ final class HotkeyManagerTests: XCTestCase {
 
             await clock.advance(to: 100.37)
             manager.debugSimulateHIDFnDown()
-            await clock.advance(by: 0.30)
+            await clock.advance(by: 0.40)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
             await clock.advance(by: 0.07)
@@ -4547,7 +5140,7 @@ final class HotkeyManagerTests: XCTestCase {
             XCTAssertFalse(manager.isRecordingLocked)
             XCTAssertEqual(lockCount, 0)
 
-            await clock.advance(to: 100.60)
+            await clock.advance(to: 100.65)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
             await clock.advance(by: 0.07)
@@ -4660,7 +5253,7 @@ final class HotkeyManagerTests: XCTestCase {
 
             await clock.advance(to: 100.37)
             manager.debugSimulateHIDFnDown()
-            await clock.advance(by: 0.30)
+            await clock.advance(by: 0.40)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
             await clock.advance(by: 0.07)
@@ -4763,7 +5356,7 @@ final class HotkeyManagerTests: XCTestCase {
             await flushCallbacks()
             XCTAssertFalse(manager.isRecordingLocked)
 
-            await clock.advance(to: 106.80)
+            await clock.advance(to: 106.90)
             manager.debugSimulateHIDFnUp()
             await flushCallbacks()
             await clock.advance(by: 0.07)
@@ -4843,6 +5436,308 @@ final class HotkeyManagerTests: XCTestCase {
         }
     }
 
+    func testSameSourceHIDSpaceCopyWithinExactToleranceAfterUpNeverLocks() async {
+        func makeManager(_ clock: TestAsyncClock) -> HotkeyManager {
+            HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+        }
+        func wire(_ manager: HotkeyManager, onEvent: @escaping (String) -> Void) {
+            manager.debugConfigure(trigger: .fn, mode: .hold, doubleTapLockEnabled: true)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                onEvent("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                onEvent("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                onEvent("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+        }
+
+        // 1. +1 ms same-source HID copy after 1 ms consumed gap Space release must dedupe -> no lock.
+        // 2. +2 ms boundary same-source HID copy must also dedupe -> no lock.
+        for copyOffset in [0.001, 0.002] {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = makeManager(clock)
+            var events: [String] = []
+            var lockCount = 0
+            wire(manager) { event in
+                if event == "lock" {
+                    lockCount += 1
+                }
+                events.append(event)
+            }
+
+            manager.debugSimulateHIDFnDown()
+            await clock.advance(to: 100.100)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
+
+            await clock.advance(to: 100.150)
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.150)
+            await clock.advance(to: 100.151)
+            manager.debugSimulateHIDSpaceUp(eventUptime: 100.151)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+
+            await clock.advance(to: 100.152)
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.150 + copyOffset)
+            await flushCallbacks()
+            XCTAssertFalse(manager.isRecordingLocked, "copyOffset=\(copyOffset)")
+            XCTAssertEqual(lockCount, 0, "copyOffset=\(copyOffset)")
+
+            await clock.advance(by: 0.400)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.070)
+            await flushCallbacks()
+
+            XCTAssertFalse(manager.isRecordingLocked, "copyOffset=\(copyOffset)")
+            XCTAssertEqual(lockCount, 0, "copyOffset=\(copyOffset)")
+            XCTAssertEqual(events, ["start", "end", "start", "end"], "copyOffset=\(copyOffset)")
+        }
+
+        // 3. Contrast: +3 ms same-source HID Space down after release is outside 2 ms tolerance -> locks.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = makeManager(clock)
+            var events: [String] = []
+            var lockCount = 0
+            wire(manager) { event in
+                if event == "lock" {
+                    lockCount += 1
+                }
+                events.append(event)
+            }
+
+            manager.debugSimulateHIDFnDown()
+            await clock.advance(to: 100.100)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+
+            await clock.advance(to: 100.150)
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.150)
+            await clock.advance(to: 100.151)
+            manager.debugSimulateHIDSpaceUp(eventUptime: 100.151)
+            await flushCallbacks()
+
+            await clock.advance(to: 100.152)
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+            await clock.advance(to: 100.153)
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.153)
+            await flushCallbacks()
+
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertEqual(lockCount, 1)
+            XCTAssertEqual(events, ["start", "end", "start", "lock"])
+        }
+    }
+
+    func testDelayedSpaceCopyPredatingLockUpDoesNotStopWhileNewerSpaceStops() async {
+        for trigger in [HotkeyTrigger.fn, .rightOption] {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            var endCount = 0
+
+            manager.debugConfigure(trigger: trigger, mode: .hold, holdToTalkLockEnabled: true, doubleTapLockEnabled: false)
+            if trigger == .fn {
+                manager.debugSetCurrentKeyState(false, for: 63)
+                manager.debugSetCurrentKeyState(false, for: 0xB3)
+            } else {
+                manager.debugSetCurrentKeyState(false, for: 61)
+            }
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                events.append("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                endCount += 1
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            if trigger == .fn {
+                manager.debugSimulateHIDFnDown()
+            } else {
+                manager.debugSimulateHIDRightOptionDown()
+            }
+            await drainCaptureQueue(manager)
+            XCTAssertEqual(events, ["start"])
+
+            // HID Space down locks, HID Space up releases while trigger remains held.
+            await clock.advance(to: 100.150)
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.150)
+            await drainCaptureQueue(manager)
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertEqual(events, ["start", "lock"])
+
+            await clock.advance(to: 100.190)
+            manager.debugSimulateHIDSpaceUp(eventUptime: 100.190)
+            await drainCaptureQueue(manager)
+
+            // Delayed CG and AppKit copies stamped before 100.190 must not stop the locked recording.
+            let flags: CGEventFlags = trigger == .fn ? .maskSecondaryFn : .maskAlternate
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 49, flags: flags, eventUptime: 100.150)
+            manager.debugSimulateRawEvent(eventType: .keyUp, keyCode: 49, flags: flags, eventUptime: 100.190)
+            manager.debugSimulateKeyEvent(type: .keyDown, keyCode: 49, source: .appKit, eventUptime: 100.152)
+            manager.debugSimulateKeyEvent(type: .keyUp, keyCode: 49, source: .appKit, eventUptime: 100.190)
+            await drainCaptureQueue(manager)
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertEqual(endCount, 0)
+            XCTAssertEqual(events, ["start", "lock"])
+
+            // A genuinely newer Space press while trigger is still held stops the locked capture cleanly.
+            await clock.advance(to: 100.250)
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.250)
+            await clock.advance(to: 100.280)
+            manager.debugSimulateHIDSpaceUp(eventUptime: 100.280)
+            await drainCaptureQueue(manager)
+            XCTAssertFalse(manager.isRecordingLocked)
+            XCTAssertEqual(endCount, 1)
+            XCTAssertEqual(events, ["start", "lock", "end"])
+        }
+    }
+
+    func testUnflaggedRepeatSpaceDownWhileLockedDoesNotStopCapture() async {
+        func makeManager(_ clock: TestAsyncClock) -> HotkeyManager {
+            HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+        }
+        func wire(_ manager: HotkeyManager, onEvent: @escaping (String) -> Void) {
+            manager.debugConfigure(trigger: .fn, mode: .hold, doubleTapLockEnabled: true)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                onEvent("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                onEvent("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                onEvent("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+        }
+
+        // 1. HID path: consumed gap Space held (no up) -> fresh fn hold -> unflagged HID Space downs at +300 ms and +500 ms.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = makeManager(clock)
+            var events: [String] = []
+            wire(manager) { events.append($0) }
+
+            manager.debugSimulateHIDFnDown()
+            await clock.advance(to: 100.10)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+
+            await clock.advance(to: 100.15)
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.15) // consumed in gap, held without up
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+
+            await clock.advance(to: 100.30)
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+
+            await clock.advance(to: 100.45) // +300 ms from consumed gap down -> locks
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.45)
+            await flushCallbacks()
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertEqual(events, ["start", "end", "start", "lock"])
+
+            await clock.advance(to: 100.65) // +500 ms unflagged repeat while Space is still down -> ignored
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.65)
+            await flushCallbacks()
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertEqual(events, ["start", "end", "start", "lock"])
+
+            await clock.advance(to: 100.80)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertEqual(events, ["start", "end", "start", "lock"])
+        }
+
+        // 2. Mixed HID gap + unflagged keyEvent repeats, then Space up and fn+Space stop works cleanly.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = makeManager(clock)
+            var events: [String] = []
+            wire(manager) { events.append($0) }
+
+            manager.debugSimulateHIDFnDown()
+            await clock.advance(to: 100.10)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+
+            await clock.advance(to: 100.15)
+            manager.debugSimulateHIDSpaceDown(eventUptime: 100.15)
+            await flushCallbacks()
+
+            await clock.advance(to: 100.30)
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+
+            await clock.advance(to: 100.45)
+            manager.debugSimulateSpaceKeyDown(eventUptime: 100.45, isAutorepeat: false)
+            await flushCallbacks()
+            XCTAssertTrue(manager.isRecordingLocked)
+
+            await clock.advance(to: 100.65)
+            manager.debugSimulateSpaceKeyDown(eventUptime: 100.65, isAutorepeat: false)
+            await flushCallbacks()
+            XCTAssertTrue(manager.isRecordingLocked)
+
+            await clock.advance(to: 100.80)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertTrue(manager.isRecordingLocked)
+            XCTAssertEqual(events, ["start", "end", "start", "lock"])
+
+            await clock.advance(to: 100.85)
+            manager.debugSimulateHIDSpaceUp(eventUptime: 100.85)
+            await clock.advance(to: 101.00)
+            manager.debugSimulateHIDFnDown()
+            manager.debugSimulateHIDSpaceDown(eventUptime: 101.00)
+            await flushCallbacks()
+
+            XCTAssertFalse(manager.isRecordingLocked)
+            XCTAssertEqual(events, ["start", "end", "start", "lock", "end"])
+        }
+    }
+
     func testDoubleTapDisabledShortFnTapInsideCommandGraceFiresStartThenEnd() async throws {
         let clock = TestAsyncClock(startAt: 100.0)
         let manager = HotkeyManager(
@@ -4887,7 +5782,7 @@ final class HotkeyManagerTests: XCTestCase {
 
         // Command-chord grace expires at 100.25 -> fires start then end.
         await clock.advance(to: 100.26)
-        await flushCallbacks()
+        await drainCaptureQueue(manager)
         XCTAssertEqual(events, ["start", "end"])
         XCTAssertEqual(try XCTUnwrap(capturedStopUptime), 100.10, accuracy: 1e-6)
         XCTAssertNil(capturedEffectiveEndUptime)
@@ -5073,6 +5968,313 @@ final class HotkeyManagerTests: XCTestCase {
         }
     }
 
+    func testHoldToToggleLateInactiveSyncAfterToggleActiveReSyncsAndStopsCleanly() async {
+        let clock = TestAsyncClock(startAt: 100.0)
+        let manager = HotkeyManager(
+            doubleTapGapSleep: { try await clock.sleep(for: $0) },
+            releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+            now: { clock.now() }
+        )
+        var events: [String] = []
+        var startCount = 0
+        var endCount = 0
+        var busyStartCount = 0
+        var isAppRecording = false
+        let gen1StartEntered = expectation(description: "gen1 hold start entered")
+        let gen1EndEntered = expectation(description: "gen1 hold end finalizing")
+        let gen2StartEntered = expectation(description: "gen2 toggle start entered")
+        let gen2EndCompleted = expectation(description: "gen2 toggle end completed")
+        var gen1StartContinuation: CheckedContinuation<Void, Never>?
+        var gen1EndContinuation: CheckedContinuation<Void, Never>?
+
+        manager.debugConfigure(trigger: .fn, mode: .hold)
+        manager.debugSetCurrentKeyState(false, for: 63)
+        manager.debugSetCurrentKeyState(false, for: 0xB3)
+        manager.onDictationStart = {
+            if isAppRecording {
+                busyStartCount += 1
+                events.append("busyStart")
+                manager.syncRecordingState(isActive: true, isLocked: false, startRejected: true)
+                return
+            }
+            isAppRecording = true
+            startCount += 1
+            let gen = startCount
+            events.append("start-\(gen)")
+            if gen == 1 {
+                gen1StartEntered.fulfill()
+                await withCheckedContinuation { continuation in
+                    gen1StartContinuation = continuation
+                }
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            } else {
+                manager.syncRecordingState(isActive: true, isLocked: false)
+                gen2StartEntered.fulfill()
+            }
+        }
+        manager.onDictationEnd = {
+            endCount += 1
+            let gen = endCount
+            if gen == 1 {
+                manager.syncRecordingState(isActive: false, isLocked: false, isFinishing: true)
+                gen1EndEntered.fulfill()
+                await withCheckedContinuation { continuation in
+                    gen1EndContinuation = continuation
+                }
+                isAppRecording = false
+                events.append("end-1")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            } else {
+                isAppRecording = false
+                events.append("end-\(gen)")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+                gen2EndCompleted.fulfill()
+            }
+        }
+
+        manager.debugSimulateHIDFnDown()
+        await fulfillment(of: [gen1StartEntered], timeout: 2)
+        defer {
+            gen1StartContinuation?.resume()
+            gen1StartContinuation = nil
+            gen1EndContinuation?.resume()
+            gen1EndContinuation = nil
+        }
+
+        // Switch hold -> toggle while gen 1 start is suspended (retiring gen 1).
+        await clock.advance(to: 100.10)
+        manager.reconfigure(trigger: .fn, mode: .toggle)
+        await flushCallbacks()
+
+        // Tap toggle while gen 1 is retiring; queues gen 2 behind gen 1's end.
+        manager.debugSimulateHIDFnDown()
+        await clock.advance(by: 0.08)
+        manager.debugSimulateHIDFnUp()
+        await flushCallbacks()
+        XCTAssertEqual(startCount, 1)
+
+        // Resume gen 1 start -> enters gen 1 end -> finish gen 1 end -> gen 2 toggle starts.
+        gen1StartContinuation?.resume()
+        gen1StartContinuation = nil
+        await fulfillment(of: [gen1EndEntered], timeout: 2)
+        gen1EndContinuation?.resume()
+        gen1EndContinuation = nil
+        await fulfillment(of: [gen2StartEntered], timeout: 2)
+        await flushCallbacks()
+
+        XCTAssertEqual(startCount, 2)
+        XCTAssertEqual(endCount, 1)
+        XCTAssertEqual(events, ["start-1", "end-1", "start-2"])
+
+        // Retired generation's late inactive sync arrives after toggle session is already active.
+        manager.syncRecordingState(isActive: false, isLocked: false)
+        await flushCallbacks()
+
+        // App re-syncs active toggle session.
+        manager.syncRecordingState(isActive: true, isLocked: false)
+        await flushCallbacks()
+
+        // Advance past the 0.18s tap bounce cooldown (under 0.65s stop arm delay so we also verify
+        // toggleStartActionAt stayed nil) and tap trigger to stop.
+        await clock.advance(by: 0.25)
+        manager.debugSimulateHIDFnDown()
+        await clock.advance(by: 0.08)
+        manager.debugSimulateHIDFnUp()
+        await fulfillment(of: [gen2EndCompleted], timeout: 2)
+
+        XCTAssertEqual(startCount, 2)
+        XCTAssertEqual(endCount, 2)
+        XCTAssertEqual(busyStartCount, 0)
+        XCTAssertEqual(events, ["start-1", "end-1", "start-2", "end-2"])
+    }
+
+    func testSyncRecordingStateAuditCasesAcrossQueuedStartLockedReSyncAndRejectedRetiredHold() async {
+        // 1. Non-rejected inactive sync while .start is queued in CaptureCommandQueue does not drop hold, memo, or toggle.
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.onDictationStart = {
+                events.append("dictStart")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("dictEnd")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+            manager.onMemoStart = {
+                events.append("memoStart")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onMemoEnd = {
+                events.append("memoEnd")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateTriggerDown()
+            manager.syncRecordingState(isActive: false, isLocked: false)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["dictStart"])
+            manager.debugSimulateTriggerUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["dictStart", "dictEnd"])
+
+            manager.debugSimulateTriggerDown(controlHeld: true)
+            manager.syncRecordingState(isActive: false, isLocked: false)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["dictStart", "dictEnd", "memoStart"])
+            manager.debugSimulateTriggerUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["dictStart", "dictEnd", "memoStart", "memoEnd"])
+
+            manager.reconfigure(trigger: .rightOption, mode: .toggle)
+            manager.debugSimulateTriggerDown()
+            manager.debugSimulateTriggerUp()
+            manager.syncRecordingState(isActive: false, isLocked: false)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["dictStart", "dictEnd", "memoStart", "memoEnd", "dictStart"])
+        }
+
+        // 2. Locked dictation & locked memo dropped by stale inactive sync restore locked state on active re-sync.
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                events.append("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            await beginLockedDictation(with: manager)
+            manager.syncRecordingState(isActive: false, isLocked: false)
+            XCTAssertFalse(manager.isRecordingLocked)
+
+            manager.syncRecordingState(isActive: true, isLocked: true)
+            XCTAssertTrue(manager.isRecordingLocked)
+
+            manager.debugSimulateTriggerDown()
+            manager.debugSimulateTriggerUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock", "end"])
+            XCTAssertFalse(manager.isRecordingLocked)
+        }
+
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.onMemoStart = {
+                events.append("memoStart")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                events.append("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onMemoEnd = {
+                events.append("memoEnd")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            await beginLockedMemo(with: manager)
+            manager.syncRecordingState(isActive: false, isLocked: false)
+            XCTAssertFalse(manager.isRecordingLocked)
+
+            manager.syncRecordingState(isActive: true, isLocked: true)
+            XCTAssertTrue(manager.isRecordingLocked)
+
+            manager.debugSimulateTriggerDown()
+            manager.debugSimulateTriggerUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["memoStart", "lock", "memoEnd"])
+            XCTAssertFalse(manager.isRecordingLocked)
+        }
+
+        // 3. Retired hold start rejecting during .ending purges its queued .end before starting the pending toggle tap.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            var startCount = 0
+            var endCount = 0
+            let gen1StartEntered = expectation(description: "gen1 hold start entered for rejection")
+            let gen2StartEntered = expectation(description: "gen2 toggle start entered after rejection")
+            let gen2EndCompleted = expectation(description: "gen2 toggle end completed after rejection")
+            var gen1StartContinuation: CheckedContinuation<Void, Never>?
+
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                startCount += 1
+                let gen = startCount
+                events.append("start-\(gen)")
+                if gen == 1 {
+                    gen1StartEntered.fulfill()
+                    await withCheckedContinuation { continuation in
+                        gen1StartContinuation = continuation
+                    }
+                    manager.syncRecordingState(isActive: false, isLocked: false, startRejected: true)
+                } else {
+                    manager.syncRecordingState(isActive: true, isLocked: false)
+                    gen2StartEntered.fulfill()
+                }
+            }
+            manager.onDictationEnd = {
+                endCount += 1
+                events.append("end-\(startCount)")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+                gen2EndCompleted.fulfill()
+            }
+
+            manager.debugSimulateHIDFnDown()
+            await fulfillment(of: [gen1StartEntered], timeout: 2)
+            defer {
+                gen1StartContinuation?.resume()
+                gen1StartContinuation = nil
+            }
+
+            await clock.advance(to: 100.10)
+            manager.reconfigure(trigger: .fn, mode: .toggle)
+            await flushCallbacks()
+
+            manager.debugSimulateHIDFnDown()
+            await clock.advance(by: 0.08)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+
+            gen1StartContinuation?.resume()
+            gen1StartContinuation = nil
+            await fulfillment(of: [gen2StartEntered], timeout: 2)
+            XCTAssertEqual(startCount, 2)
+            XCTAssertEqual(endCount, 0)
+            XCTAssertEqual(events, ["start-1", "start-2"])
+
+            await clock.advance(by: 0.70)
+            manager.debugSimulateHIDFnDown()
+            await clock.advance(by: 0.08)
+            manager.debugSimulateHIDFnUp()
+            await fulfillment(of: [gen2EndCompleted], timeout: 2)
+            XCTAssertEqual(endCount, 1)
+            XCTAssertEqual(events, ["start-1", "start-2", "end-2"])
+        }
+    }
+
     func testOffMainHIDTriggerSetsAndClearsObservedDownStateForDispatchAndSpaceSuppression() {
         let manager = HotkeyManager()
         manager.debugConfigure(trigger: .fn, mode: .hold, doubleTapLockEnabled: true)
@@ -5142,14 +6344,1316 @@ final class HotkeyManagerTests: XCTestCase {
         )
         XCTAssertFalse(spaceDuringGapUp.shouldSuppress)
 
-        let letterAfterExpiry = manager.debugEvaluateTapEvent(
+        let letterStillInGap = manager.debugEvaluateTapEvent(
             eventType: .keyDown,
             keyCode: 0,
             flags: [],
             eventUptime: 100.46
         )
+        XCTAssertTrue(letterStillInGap.mustDispatch)
+        XCTAssertFalse(letterStillInGap.shouldSuppress)
+
+        let letterAfterExpiry = manager.debugEvaluateTapEvent(
+            eventType: .keyDown,
+            keyCode: 0,
+            flags: [],
+            eventUptime: 100.61
+        )
         XCTAssertFalse(letterAfterExpiry.mustDispatch)
         XCTAssertFalse(letterAfterExpiry.shouldSuppress)
+    }
+
+    func testTwoSourceSamePathReleasesOnFirstUpAcrossCustomAndModifierTriggers() async {
+        // 1. Non-modifier custom key (F1 = 122): CG raw .keyDown + AppKit .keyDown -> AppKit .keyUp ends hold (shared .customKey).
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+            manager.debugConfigure(trigger: .custom(keyCode: 122), mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 122)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 122, flags: [])
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyDown, keyCode: 122, source: .appKit)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyUp, keyCode: 122, source: .appKit)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+
+        // 2a. Custom modifier key (Right Command = 54): CG raw .keyDown + AppKit .keyDown -> AppKit .keyUp ends hold (shared .keyEvent).
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+            manager.debugConfigure(trigger: .custom(keyCode: 54), mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 54)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 54, flags: .maskCommand)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyDown, keyCode: 54, source: .appKit)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyUp, keyCode: 54, source: .appKit)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+
+        // 2b. Custom modifier key (Right Command = 54): CG raw .flagsChanged + AppKit flagsChanged -> AppKit flagsChanged up ends hold (shared .flags).
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+            manager.debugConfigure(trigger: .custom(keyCode: 54), mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 54)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            let rightCommandFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x0000_0010)
+            manager.debugSimulateRawEvent(eventType: .flagsChanged, keyCode: 54, flags: rightCommandFlags)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            simulateModifierFlagsChanged(manager, keyCode: 54, familyDown: true, deviceKeyCodes: [54])
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            simulateModifierFlagsChanged(manager, keyCode: 54, familyDown: false, deviceKeyCodes: [])
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+
+        // 3a. fn (63 / 0xB3): CG raw .keyDown + AppKit .keyDown -> AppKit .keyUp ends hold (shared .keyEvent).
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 63, flags: .maskSecondaryFn)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyDown, keyCode: 63, source: .appKit)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyUp, keyCode: 63, source: .appKit)
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 0xB3, flags: .maskSecondaryFn)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end", "start"])
+
+            manager.debugSimulateKeyEvent(type: .keyDown, keyCode: 63, source: .appKit)
+            await flushCallbacks()
+            manager.debugSimulateKeyEvent(type: .keyUp, keyCode: 63, source: .appKit)
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end", "start", "end"])
+        }
+
+        // 3b. fn (63): CG raw .flagsChanged + AppKit flagsChanged -> AppKit flagsChanged up ends hold (shared .flags).
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateRawEvent(eventType: .flagsChanged, keyCode: 63, flags: .maskSecondaryFn)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateFlagsChanged(function: true, shift: false, keyCode: 63)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateFlagsChanged(function: false, shift: false, keyCode: 63)
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+
+        // 4. rightOption (61): CG raw .keyDown(61) + AppKit .keyDown(61) -> AppKit .keyUp(61) ends hold (shared .keyEvent).
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 61)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 61, flags: .maskAlternate)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyDown, keyCode: 61, source: .appKit)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateKeyEvent(type: .keyUp, keyCode: 61, source: .appKit)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+    }
+
+    func testIndependentTriggerSourcesStayActiveUntilAllSourcesRelease() async {
+        // 1. fn: HID fn down + Flags fn down -> Flags fn up keeps hold active until HID fn up.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+            manager.debugSimulateFlagsChanged(function: true, shift: false, keyCode: 63)
+            await flushCallbacks()
+            manager.debugSimulateFlagsChanged(function: false, shift: false, keyCode: 63)
+            await flushCallbacks()
+            await clock.advance(by: 0.10)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+
+        // 2. fn: HID fn down + SystemDefined fn down -> SystemDefined fn up keeps hold active until HID fn up.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+            manager.debugSimulateSystemDefinedFn(isDown: true)
+            await flushCallbacks()
+            manager.debugSimulateSystemDefinedFn(isDown: false)
+            await flushCallbacks()
+            await clock.advance(by: 0.10)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+
+        // 3. rightOption: HID rightOption down + Flags rightOption down -> Flags rightOption up keeps hold active until HID rightOption up.
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 61)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDRightOptionDown()
+            await flushCallbacks()
+            simulateModifierFlagsChanged(manager, keyCode: 61, familyDown: true, deviceKeyCodes: [61])
+            await flushCallbacks()
+            simulateModifierFlagsChanged(manager, keyCode: 61, familyDown: false, deviceKeyCodes: [])
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start"])
+
+            manager.debugSimulateHIDRightOptionUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "end"])
+        }
+    }
+
+    func testControlMemoChordGroupingAcrossHIDFlagsAndCGAppKit() async {
+        // 1. HID control down + Flags control down -> Flags control up keeps control active so fn starts .memo until HID control up.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                events.append("dictationStart")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("dictationEnd")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+            manager.onMemoStart = {
+                events.append("memoStart")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onMemoEnd = {
+                events.append("memoEnd")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDControlDown()
+            manager.debugSimulateFlagsChanged(function: false, shift: false, control: true, keyCode: 59)
+            manager.debugSimulateFlagsChanged(function: false, shift: false, control: false, keyCode: 59)
+
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["memoStart"])
+
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["memoStart", "memoEnd"])
+
+            manager.debugSimulateHIDControlUp()
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["memoStart", "memoEnd", "dictationStart"])
+
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["memoStart", "memoEnd", "dictationStart", "dictationEnd"])
+        }
+
+        // 2. CG flagsChanged control down + AppKit flagsChanged control down -> AppKit flagsChanged control up releases control.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            var events: [String] = []
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                events.append("dictationStart")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                events.append("dictationEnd")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+            manager.onMemoStart = {
+                events.append("memoStart")
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+
+            manager.debugSimulateRawEvent(eventType: .flagsChanged, keyCode: 59, flags: .maskControl)
+            manager.debugSimulateFlagsChanged(function: false, shift: false, control: true, keyCode: 59)
+            manager.debugSimulateFlagsChanged(function: false, shift: false, control: false, keyCode: 59)
+
+            manager.debugSimulateHIDFnDown()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["dictationStart"])
+
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await clock.advance(by: 0.07)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["dictationStart", "dictationEnd"])
+        }
+    }
+
+    func testFreshTriggerDownAfterDroppedTriggerUpClearsSuppressNextTriggerUpAndStartsCapture() async {
+        // 1. Trigger+Space stop followed by clearObservedTriggerState (dropped up without .up transition):
+        //    fresh trigger-down clears suppressNextTriggerUp and immediately starts a new capture.
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 61)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                events.append("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDRightOptionDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceUp()
+            manager.debugSimulateHIDRightOptionUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock"])
+            XCTAssertTrue(manager.isRecordingLocked)
+
+            manager.debugSimulateHIDRightOptionDown()
+            manager.debugSimulateHIDSpaceDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceUp()
+            XCTAssertEqual(events, ["start", "lock", "end"])
+            XCTAssertFalse(manager.isRecordingLocked)
+            XCTAssertTrue(manager.gestureState.suppressNextTriggerUp)
+
+            manager.clearObservedTriggerState()
+            XCTAssertTrue(manager.gestureState.suppressNextTriggerUp)
+
+            manager.debugSimulateHIDRightOptionDown()
+            await flushCallbacks()
+            XCTAssertFalse(manager.gestureState.suppressNextTriggerUp)
+            XCTAssertEqual(events, ["start", "lock", "end", "start"])
+
+            manager.debugSimulateHIDRightOptionUp()
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock", "end", "start", "end"])
+        }
+
+        // 2. Trigger+Space stop followed by debugSimulateObservedTriggerDrop emits .up and allows fresh raw CG capture.
+        do {
+            let manager = HotkeyManager()
+            var events: [String] = []
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 61)
+            manager.onDictationStart = {
+                events.append("start")
+                manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+            }
+            manager.onRecordingLock = {
+                events.append("lock")
+                manager.syncRecordingState(isActive: true, isLocked: true)
+            }
+            manager.onDictationEnd = {
+                events.append("end")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 61, flags: .maskAlternate)
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceUp()
+            manager.debugSimulateRawEvent(eventType: .keyUp, keyCode: 61, flags: [])
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock"])
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 61, flags: .maskAlternate)
+            manager.debugSimulateHIDSpaceDown()
+            await flushCallbacks()
+            manager.debugSimulateHIDSpaceUp()
+            XCTAssertEqual(events, ["start", "lock", "end"])
+            XCTAssertTrue(manager.gestureState.suppressNextTriggerUp)
+
+            manager.debugSimulateObservedTriggerDrop()
+            await flushCallbacks()
+            XCTAssertFalse(manager.gestureState.suppressNextTriggerUp)
+
+            manager.debugSimulateRawEvent(eventType: .keyDown, keyCode: 61, flags: .maskAlternate)
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock", "end", "start"])
+
+            manager.debugSimulateRawEvent(eventType: .keyUp, keyCode: 61, flags: [])
+            await flushCallbacks()
+            XCTAssertEqual(events, ["start", "lock", "end", "start", "end"])
+        }
+    }
+
+    func testEscapeWhilePreStartSuspendedEndsRecordingOnceEscapedStartSyncsActiveAcrossModes() async {
+        for mode in [DictationMode.dictation, .memo] {
+            let manager = HotkeyManager()
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+
+            var events: [String] = []
+            var isRecording = false
+            var startCount = 0
+            var endCount = 0
+
+            let start1Entered = expectation(description: "start-1 entered (\(mode.rawValue))")
+            let end1Completed = expectation(description: "end-1 completed (\(mode.rawValue))")
+            let start2Completed = expectation(description: "start-2 completed (\(mode.rawValue))")
+            let end2Completed = expectation(description: "end-2 completed (\(mode.rawValue))")
+            var start1Continuation: CheckedContinuation<Void, Never>?
+            defer {
+                start1Continuation?.resume()
+                start1Continuation = nil
+            }
+
+            let handleStart: @MainActor (DictationMode) async -> Void = { startedMode in
+                startCount += 1
+                let index = startCount
+                events.append("start-\(index):\(startedMode.rawValue)")
+                if index == 1 {
+                    await withCheckedContinuation { continuation in
+                        start1Continuation = continuation
+                        start1Entered.fulfill()
+                    }
+                    isRecording = true
+                    manager.syncRecordingState(isActive: true, isLocked: false)
+                } else {
+                    isRecording = true
+                    manager.syncRecordingState(isActive: true, isLocked: false)
+                    start2Completed.fulfill()
+                }
+            }
+            let handleEnd: @MainActor (DictationMode) async -> Void = { endedMode in
+                endCount += 1
+                let index = endCount
+                events.append("end-\(index):\(endedMode.rawValue)")
+                isRecording = false
+                manager.syncRecordingState(isActive: false, isLocked: false)
+                if index == 1 {
+                    end1Completed.fulfill()
+                } else {
+                    end2Completed.fulfill()
+                }
+            }
+
+            manager.onDictationStart = { await handleStart(.dictation) }
+            manager.onMemoStart = { await handleStart(.memo) }
+            manager.onDictationEnd = { await handleEnd(.dictation) }
+            manager.onMemoEnd = { await handleEnd(.memo) }
+            manager.onCancel = {
+                // Intentionally a no-op because AppState has not set isStartingRecording/isRecording yet.
+            }
+
+            manager.debugSimulateTriggerDown(controlHeld: mode == .memo)
+            await fulfillment(of: [start1Entered], timeout: 2)
+
+            manager.debugSimulateTriggerUp()
+            await flushCallbacks()
+            XCTAssertTrue(manager.captureQueue.hasPendingWork(for: 1))
+
+            manager.debugSimulateEscapeKeyDown()
+            await flushCallbacks()
+            manager.debugSimulateEscapeKeyUp()
+            XCTAssertEqual(manager.captureQueue.cancelledInFlightStartMode, mode)
+            XCTAssertNil(manager.captureQueue.currentDrainTask)
+
+            start1Continuation?.resume()
+            start1Continuation = nil
+            await fulfillment(of: [end1Completed], timeout: 2)
+            await flushCallbacks()
+
+            XCTAssertFalse(isRecording)
+            XCTAssertNil(manager.captureQueue.cancelledInFlightStartMode)
+            XCTAssertEqual(events, ["start-1:\(mode.rawValue)", "end-1:\(mode.rawValue)"])
+
+            manager.debugSimulateTriggerDown(controlHeld: mode == .memo)
+            await fulfillment(of: [start2Completed], timeout: 2)
+            XCTAssertTrue(isRecording)
+
+            manager.debugSimulateTriggerUp()
+            await fulfillment(of: [end2Completed], timeout: 2)
+            XCTAssertFalse(isRecording)
+            XCTAssertEqual(
+                events,
+                [
+                    "start-1:\(mode.rawValue)",
+                    "end-1:\(mode.rawValue)",
+                    "start-2:\(mode.rawValue)",
+                    "end-2:\(mode.rawValue)"
+                ]
+            )
+        }
+    }
+
+    func testEscapeCancelsSuspendedStartImmediatelyAndAllowsSubsequentGenerationWithoutBlocking() async {
+        let manager = HotkeyManager()
+        manager.debugConfigure(trigger: .rightOption, mode: .hold)
+
+        var events: [String] = []
+        var startCount = 0
+        let start1Entered = expectation(description: "start-1 entered")
+        let start1CancelledExpectation = expectation(description: "start-1 cancelled")
+        let start2Entered = expectation(description: "start-2 entered")
+        let end2Completed = expectation(description: "end-2 completed")
+        let start1Gate = TestCancellableGate()
+        start1Gate.onEntered = { start1Entered.fulfill() }
+        start1Gate.onCancel = { start1CancelledExpectation.fulfill() }
+        defer { start1Gate.resume() }
+
+        manager.onDictationStart = {
+            startCount += 1
+            let index = startCount
+            events.append("start-\(index)")
+            if index == 1 {
+                await start1Gate.suspend()
+            } else {
+                manager.syncRecordingState(isActive: true, isLocked: false)
+                start2Entered.fulfill()
+            }
+        }
+        manager.onDictationEnd = {
+            events.append("end-\(startCount)")
+            manager.syncRecordingState(isActive: false, isLocked: false)
+            end2Completed.fulfill()
+        }
+
+        manager.debugSimulateTriggerDown()
+        await fulfillment(of: [start1Entered], timeout: 2)
+
+        manager.debugSimulateEscapeKeyDown()
+        await fulfillment(of: [start1CancelledExpectation], timeout: 2)
+        XCTAssertTrue(start1Gate.wasCancelled)
+        manager.debugSimulateEscapeKeyUp()
+
+        manager.debugSimulateTriggerDown()
+        await fulfillment(of: [start2Entered], timeout: 2)
+        manager.debugSimulateTriggerUp()
+        await fulfillment(of: [end2Completed], timeout: 2)
+
+        XCTAssertEqual(events, ["start-1", "start-2", "end-2"])
+        XCTAssertEqual(manager.gestureState.nextGeneration, 2)
+    }
+
+    func testEscapedStartLateRejectionOrInactiveSyncDoesNotCancelNextRecording() async {
+        // Subcase 1: Escaped gen-1 unwinding calls syncRecordingState(startRejected: true) while gen-2 is suspended in onDictationStart.
+        do {
+            let manager = HotkeyManager()
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+
+            var events: [String] = []
+            var startCount = 0
+            let start1Entered = expectation(description: "start-1 entered")
+            let start1Unwound = expectation(description: "start-1 unwound")
+            let start2Entered = expectation(description: "start-2 entered")
+            let start2Completed = expectation(description: "start-2 completed")
+            let end2Completed = expectation(description: "end-2 completed")
+            var start1Continuation: CheckedContinuation<Void, Never>?
+            var start2Continuation: CheckedContinuation<Void, Never>?
+            defer {
+                start1Continuation?.resume()
+                start1Continuation = nil
+                start2Continuation?.resume()
+                start2Continuation = nil
+            }
+
+            manager.onDictationStart = {
+                startCount += 1
+                let index = startCount
+                events.append("start-\(index)")
+                if index == 1 {
+                    await withCheckedContinuation { continuation in
+                        start1Continuation = continuation
+                        start1Entered.fulfill()
+                    }
+                    manager.syncRecordingState(isActive: false, isLocked: false, startRejected: true)
+                    start1Unwound.fulfill()
+                } else {
+                    await withCheckedContinuation { continuation in
+                        start2Continuation = continuation
+                        start2Entered.fulfill()
+                    }
+                    manager.syncRecordingState(isActive: true, isLocked: false)
+                    start2Completed.fulfill()
+                }
+            }
+            manager.onDictationEnd = {
+                events.append("end-\(startCount)")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+                end2Completed.fulfill()
+            }
+
+            manager.debugSimulateTriggerDown()
+            await fulfillment(of: [start1Entered], timeout: 2)
+
+            manager.debugSimulateEscapeKeyDown()
+            await flushCallbacks()
+            manager.debugSimulateEscapeKeyUp()
+
+            manager.debugSimulateTriggerDown()
+            await fulfillment(of: [start2Entered], timeout: 2)
+
+            start1Continuation?.resume()
+            start1Continuation = nil
+            await fulfillment(of: [start1Unwound], timeout: 2)
+            await flushCallbacks()
+            XCTAssertEqual(manager.gestureState.activeGeneration, 2)
+
+            start2Continuation?.resume()
+            start2Continuation = nil
+            await fulfillment(of: [start2Completed], timeout: 2)
+
+            manager.debugSimulateTriggerUp()
+            await fulfillment(of: [end2Completed], timeout: 2)
+            XCTAssertEqual(events, ["start-1", "start-2", "end-2"])
+        }
+
+        // Subcase 2: Unstructured child Task from escaped gen-1 calls non-rejected inactive sync while gen-2 is active with executingGeneration == nil.
+        do {
+            let manager = HotkeyManager()
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+
+            var events: [String] = []
+            var startCount = 0
+            let start1TaskEntered = expectation(description: "start-1 task entered")
+            let gen1LateSyncDone = expectation(description: "gen-1 late sync done")
+            let start2Completed = expectation(description: "start-2 completed")
+            let end2Completed = expectation(description: "end-2 completed")
+            var gen1TaskContinuation: CheckedContinuation<Void, Never>?
+            var gen1Task: Task<Void, Never>?
+            defer {
+                gen1TaskContinuation?.resume()
+                gen1TaskContinuation = nil
+                gen1Task?.cancel()
+            }
+
+            manager.onDictationStart = {
+                startCount += 1
+                let index = startCount
+                events.append("start-\(index)")
+                if index == 1 {
+                    gen1Task = Task { @MainActor in
+                        await withCheckedContinuation { continuation in
+                            gen1TaskContinuation = continuation
+                            start1TaskEntered.fulfill()
+                        }
+                        manager.syncRecordingState(isActive: false, isLocked: false)
+                        gen1LateSyncDone.fulfill()
+                    }
+                } else {
+                    manager.syncRecordingState(isActive: true, isLocked: false)
+                    start2Completed.fulfill()
+                }
+            }
+            manager.onDictationEnd = {
+                events.append("end-\(startCount)")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+                end2Completed.fulfill()
+            }
+
+            manager.debugSimulateTriggerDown()
+            await fulfillment(of: [start1TaskEntered], timeout: 2)
+            await drainCaptureQueue(manager)
+
+            manager.debugSimulateEscapeKeyDown()
+            await flushCallbacks()
+            manager.debugSimulateEscapeKeyUp()
+
+            manager.debugSimulateTriggerDown()
+            await fulfillment(of: [start2Completed], timeout: 2)
+            await drainCaptureQueue(manager)
+            XCTAssertNil(manager.captureQueue.executingGeneration)
+
+            gen1TaskContinuation?.resume()
+            gen1TaskContinuation = nil
+            await fulfillment(of: [gen1LateSyncDone], timeout: 2)
+            await flushCallbacks()
+            XCTAssertEqual(manager.gestureState.activeGeneration, 2)
+
+            manager.debugSimulateTriggerUp()
+            await fulfillment(of: [end2Completed], timeout: 2)
+            XCTAssertEqual(events, ["start-1", "start-2", "end-2"])
+        }
+
+        // Subcase 3: Gen-2 awaiting fn 250ms command-chord grace survives escaped gen-1 rejection sync.
+        do {
+            let clock = TestAsyncClock(startAt: 100.0)
+            let manager = HotkeyManager(
+                commandChordSleep: { try await clock.sleep(for: $0) },
+                doubleTapGapSleep: { try await clock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+                now: { clock.now() }
+            )
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+
+            var events: [String] = []
+            var startCount = 0
+            let start1Entered = expectation(description: "fn start-1 entered")
+            let start1Unwound = expectation(description: "fn start-1 unwound")
+            let start2Completed = expectation(description: "fn start-2 completed")
+            let end2Completed = expectation(description: "fn end-2 completed")
+            var start1Continuation: CheckedContinuation<Void, Never>?
+            var nextSleepExpectation: XCTestExpectation?
+            clock.onSleepScheduled = { _ in
+                let expectation = nextSleepExpectation
+                nextSleepExpectation = nil
+                expectation?.fulfill()
+            }
+            defer {
+                start1Continuation?.resume()
+                start1Continuation = nil
+            }
+
+            manager.onCommandToggle = {}
+            manager.onDictationStart = {
+                startCount += 1
+                let index = startCount
+                events.append("start-\(index)")
+                if index == 1 {
+                    await withCheckedContinuation { continuation in
+                        start1Continuation = continuation
+                        start1Entered.fulfill()
+                    }
+                    manager.syncRecordingState(isActive: false, isLocked: false, startRejected: true)
+                    start1Unwound.fulfill()
+                } else {
+                    manager.syncRecordingState(isActive: true, isLocked: false)
+                    start2Completed.fulfill()
+                }
+            }
+            manager.onDictationEnd = {
+                events.append("end-\(startCount)")
+                manager.syncRecordingState(isActive: false, isLocked: false)
+                end2Completed.fulfill()
+            }
+
+            let grace1Scheduled = expectation(description: "fn grace-1 scheduled")
+            nextSleepExpectation = grace1Scheduled
+            manager.debugSimulateHIDFnDown()
+            await fulfillment(of: [grace1Scheduled], timeout: 2)
+            await clock.advance(by: 0.251)
+            await fulfillment(of: [start1Entered], timeout: 2)
+
+            manager.debugSimulateEscapeKeyDown()
+            await flushCallbacks()
+            manager.debugSimulateEscapeKeyUp()
+
+            let grace2Scheduled = expectation(description: "fn grace-2 scheduled")
+            nextSleepExpectation = grace2Scheduled
+            manager.debugSimulateHIDFnDown()
+            await fulfillment(of: [grace2Scheduled], timeout: 2)
+            XCTAssertEqual(manager.gestureState.activeGeneration, 2)
+
+            start1Continuation?.resume()
+            start1Continuation = nil
+            await fulfillment(of: [start1Unwound], timeout: 2)
+            await flushCallbacks()
+            XCTAssertEqual(manager.gestureState.activeGeneration, 2)
+            XCTAssertEqual(events, ["start-1"])
+
+            await clock.advance(by: 0.251)
+            await fulfillment(of: [start2Completed], timeout: 2)
+
+            let release2Scheduled = expectation(description: "fn release-2 scheduled")
+            nextSleepExpectation = release2Scheduled
+            manager.debugSimulateHIDFnUp()
+            await fulfillment(of: [release2Scheduled], timeout: 2)
+            await clock.advance(by: 0.07)
+            await fulfillment(of: [end2Completed], timeout: 2)
+            await drainCaptureQueue(manager)
+            XCTAssertEqual(events, ["start-1", "start-2", "end-2"])
+        }
+    }
+
+    func testEscapeDuringPromoteFallbackMemoStartEndsMemoOnceEscapedStartSyncsActive() async {
+        let clock = TestAsyncClock(startAt: 100.0)
+        let manager = HotkeyManager(
+            doubleTapGapSleep: { try await clock.sleep(for: $0) },
+            releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+            now: { clock.now() }
+        )
+        manager.debugConfigure(trigger: .rightOption, mode: .hold)
+        manager.debugSetCurrentKeyState(false, for: 61)
+
+        var events: [String] = []
+        var isRecording = false
+        var memoEndCount = 0
+
+        let dictationStarted = expectation(description: "dictation started")
+        let memoStartEntered = expectation(description: "fallback memo start entered")
+        let memoEndCompleted = expectation(description: "fallback memo end completed")
+        var memoStartContinuation: CheckedContinuation<Void, Never>?
+        defer {
+            memoStartContinuation?.resume()
+            memoStartContinuation = nil
+        }
+
+        manager.onDictationStart = {
+            events.append("dictation-start")
+            manager.syncRecordingState(isActive: true, isLocked: false)
+            dictationStarted.fulfill()
+        }
+        manager.onPromoteDictationToMemo = {
+            events.append("promote:false")
+            return false
+        }
+        manager.onMemoStart = {
+            events.append("memo-start")
+            await withCheckedContinuation { continuation in
+                memoStartContinuation = continuation
+                memoStartEntered.fulfill()
+            }
+            isRecording = true
+            manager.syncRecordingState(isActive: true, isLocked: false)
+        }
+        manager.onMemoEnd = {
+            memoEndCount += 1
+            events.append("memo-end")
+            isRecording = false
+            manager.syncRecordingState(isActive: false, isLocked: false)
+            memoEndCompleted.fulfill()
+        }
+        manager.onDictationEnd = {
+            events.append("dictation-end")
+        }
+        manager.onCancel = {
+            // Intentionally a no-op before AppState marks the fallback memo start active.
+        }
+
+        manager.debugSimulateFlagsChanged(
+            function: false,
+            shift: false,
+            control: false,
+            option: true,
+            keyCode: 61,
+            deviceKeyCodes: [61]
+        )
+        await fulfillment(of: [dictationStarted], timeout: 2)
+
+        await clock.advance(by: 0.020)
+        manager.debugSimulateFlagsChanged(
+            function: false,
+            shift: false,
+            control: true,
+            option: true,
+            keyCode: 59,
+            deviceKeyCodes: [59, 61]
+        )
+        await fulfillment(of: [memoStartEntered], timeout: 2)
+        let drain1 = manager.captureQueue.currentDrainTask
+        XCTAssertNotNil(drain1)
+
+        manager.debugSimulateEscapeKeyDown()
+        await flushCallbacks()
+        manager.debugSimulateEscapeKeyUp()
+        XCTAssertEqual(manager.captureQueue.cancelledInFlightStartMode, .memo)
+        XCTAssertNil(manager.captureQueue.currentDrainTask)
+
+        memoStartContinuation?.resume()
+        memoStartContinuation = nil
+        await fulfillment(of: [memoEndCompleted], timeout: 2)
+        await drain1?.value
+        await drainCaptureQueue(manager)
+
+        XCTAssertEqual(memoEndCount, 1)
+        XCTAssertFalse(isRecording)
+        XCTAssertNil(manager.captureQueue.cancelledInFlightStartMode)
+        XCTAssertEqual(events, ["dictation-start", "promote:false", "memo-start", "memo-end"])
+    }
+
+    func testCommandGraceDefersUntilPriorEndFinishesAcrossInEndAndDuringGraceCommandChords() async {
+        // Subcase 1: fn pressed while end-1 is suspended does not start commandChordSleep;
+        // fn+Shift while end-1 is still suspended toggles command and never fires start-2.
+        do {
+            let commandClock = CommandChordClock()
+            let releaseClock = TestAsyncClock(startAt: 100.0)
+            var commandSleepCalls = 0
+            commandClock.onSleep = { commandSleepCalls += 1 }
+
+            let manager = HotkeyManager(
+                commandChordSleep: { await commandClock.sleep(for: $0) },
+                doubleTapGapSleep: { try await releaseClock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await releaseClock.sleep(for: $0) },
+                now: { releaseClock.now() }
+            )
+            defer { commandClock.advance(by: .seconds(1)) }
+
+            var startCount = 0
+            var toggleCount = 0
+            let start1Completed = expectation(description: "start-1 completed")
+            let end1Entered = expectation(description: "end-1 entered")
+            let toggled = expectation(description: "command toggled")
+            var end1Continuation: CheckedContinuation<Void, Never>?
+            defer {
+                end1Continuation?.resume()
+                end1Continuation = nil
+            }
+
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                startCount += 1
+                manager.syncRecordingState(isActive: true, isLocked: false)
+                if startCount == 1 {
+                    start1Completed.fulfill()
+                }
+            }
+            manager.onDictationEnd = {
+                await withCheckedContinuation { continuation in
+                    end1Continuation = continuation
+                    end1Entered.fulfill()
+                }
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDFnDown()
+            await fulfillment(of: [start1Completed], timeout: 2)
+
+            await releaseClock.advance(by: 0.20)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await releaseClock.advance(by: 0.07)
+            await fulfillment(of: [end1Entered], timeout: 2)
+
+            manager.onCommandToggle = {
+                toggleCount += 1
+                toggled.fulfill()
+            }
+
+            manager.debugSimulateFlagsChanged(function: true, shift: false, keyCode: 63)
+            await flushCallbacks()
+            XCTAssertEqual(commandSleepCalls, 0)
+            XCTAssertNil(commandClock.requestedDuration)
+            XCTAssertEqual(startCount, 1)
+
+            manager.debugSimulateFlagsChanged(function: true, shift: true, keyCode: 56)
+            await fulfillment(of: [toggled], timeout: 2)
+            XCTAssertEqual(toggleCount, 1)
+
+            end1Continuation?.resume()
+            end1Continuation = nil
+            await flushCallbacks()
+            commandClock.advance(by: .milliseconds(300))
+            await flushCallbacks()
+
+            XCTAssertEqual(startCount, 1)
+            XCTAssertEqual(commandSleepCalls, 0)
+            manager.debugSimulateFlagsChanged(function: false, shift: false, keyCode: 63)
+        }
+
+        // Subcase 2: fn pressed while end-1 is suspended waits until end-1 finishes before
+        // starting the full 250 ms commandChordSleep; Shift during that grace cancels start-2.
+        do {
+            let commandClock = CommandChordClock()
+            let releaseClock = TestAsyncClock(startAt: 100.0)
+            var commandSleepCalls = 0
+            let commandSleepStarted = expectation(description: "command grace sleep started")
+            commandClock.onSleep = {
+                commandSleepCalls += 1
+                commandSleepStarted.fulfill()
+            }
+
+            let manager = HotkeyManager(
+                commandChordSleep: { await commandClock.sleep(for: $0) },
+                doubleTapGapSleep: { try await releaseClock.sleep(for: $0) },
+                releaseConfirmationSleep: { try await releaseClock.sleep(for: $0) },
+                now: { releaseClock.now() }
+            )
+            defer { commandClock.advance(by: .seconds(1)) }
+
+            var startCount = 0
+            var toggleCount = 0
+            let start1Completed = expectation(description: "start-1 completed")
+            let end1Entered = expectation(description: "end-1 entered")
+            let toggled = expectation(description: "command toggled")
+            var end1Continuation: CheckedContinuation<Void, Never>?
+            defer {
+                end1Continuation?.resume()
+                end1Continuation = nil
+            }
+
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+            manager.debugSetCurrentKeyState(false, for: 63)
+            manager.debugSetCurrentKeyState(false, for: 0xB3)
+            manager.onDictationStart = {
+                startCount += 1
+                manager.syncRecordingState(isActive: true, isLocked: false)
+                if startCount == 1 {
+                    start1Completed.fulfill()
+                }
+            }
+            manager.onDictationEnd = {
+                await withCheckedContinuation { continuation in
+                    end1Continuation = continuation
+                    end1Entered.fulfill()
+                }
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateHIDFnDown()
+            await fulfillment(of: [start1Completed], timeout: 2)
+
+            await releaseClock.advance(by: 0.20)
+            manager.debugSimulateHIDFnUp()
+            await flushCallbacks()
+            await releaseClock.advance(by: 0.07)
+            await fulfillment(of: [end1Entered], timeout: 2)
+
+            manager.onCommandToggle = {
+                toggleCount += 1
+                toggled.fulfill()
+            }
+
+            manager.debugSimulateFlagsChanged(function: true, shift: false, keyCode: 63)
+            await flushCallbacks()
+            XCTAssertEqual(commandSleepCalls, 0)
+            XCTAssertNil(commandClock.requestedDuration)
+            XCTAssertEqual(startCount, 1)
+
+            end1Continuation?.resume()
+            end1Continuation = nil
+            await fulfillment(of: [commandSleepStarted], timeout: 2)
+
+            XCTAssertEqual(commandSleepCalls, 1)
+            XCTAssertEqual(commandClock.requestedDuration, .milliseconds(250))
+            XCTAssertEqual(startCount, 1)
+
+            commandClock.advance(by: .milliseconds(200))
+            await flushCallbacks()
+            XCTAssertEqual(startCount, 1)
+
+            manager.debugSimulateFlagsChanged(function: true, shift: true, keyCode: 56)
+            await fulfillment(of: [toggled], timeout: 2)
+            XCTAssertEqual(toggleCount, 1)
+
+            commandClock.advance(by: .milliseconds(100))
+            await flushCallbacks()
+            XCTAssertEqual(startCount, 1)
+            manager.debugSimulateFlagsChanged(function: false, shift: false, keyCode: 63)
+        }
+    }
+
+    func testEscapeClearsOffMainDoubleTapWindowDeadlineEvenWhenIdle() async {
+        let clock = TestAsyncClock(startAt: 100.0)
+        let manager = HotkeyManager(now: { clock.now() })
+        manager.debugConfigure(trigger: .fn, mode: .hold, doubleTapLockEnabled: true)
+
+        _ = manager.debugEvaluateTapEvent(
+            eventType: .flagsChanged,
+            keyCode: 63,
+            flags: .maskSecondaryFn,
+            eventUptime: 100.00
+        )
+        _ = manager.debugEvaluateTapEvent(
+            eventType: .flagsChanged,
+            keyCode: 63,
+            flags: [],
+            eventUptime: 100.08
+        )
+
+        XCTAssertEqual(manager.gestureState.state, .idle(spaceChordArm: .none))
+        XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
+
+        manager.debugSimulateEscapeKeyDown()
+        await flushCallbacks()
+
+        XCTAssertFalse(manager.debugIsDoubleTapWindowActive)
+        XCTAssertEqual(manager.gestureState.state, .idle(spaceChordArm: .none))
+    }
+
+    func testDebugPendingStartTaskResolvesWhenStartFinishesWhileEndSuspendsAndPrefersActiveOrHighestGraceTimer() async throws {
+        // 1. Scoped to start completion even when .end(1) is queued and suspends on onDictationEnd.
+        do {
+            let manager = HotkeyManager()
+            manager.debugConfigure(trigger: .rightOption, mode: .hold)
+
+            let start1Entered = expectation(description: "start-1 entered")
+            let end1Entered = expectation(description: "end-1 entered")
+            var start1Continuation: CheckedContinuation<Void, Never>?
+            var end1Continuation: CheckedContinuation<Void, Never>?
+            defer {
+                start1Continuation?.resume()
+                start1Continuation = nil
+                end1Continuation?.resume()
+                end1Continuation = nil
+            }
+
+            manager.onDictationStart = {
+                await withCheckedContinuation { continuation in
+                    start1Continuation = continuation
+                    start1Entered.fulfill()
+                }
+                manager.syncRecordingState(isActive: true, isLocked: false)
+            }
+            manager.onDictationEnd = {
+                await withCheckedContinuation { continuation in
+                    end1Continuation = continuation
+                    end1Entered.fulfill()
+                }
+                manager.syncRecordingState(isActive: false, isLocked: false)
+            }
+
+            manager.debugSimulateTriggerDown()
+            await fulfillment(of: [start1Entered], timeout: 2)
+
+            manager.debugSimulateTriggerUp()
+            await flushCallbacks()
+
+            let pendingStart = try XCTUnwrap(manager.debugPendingStartTask)
+
+            start1Continuation?.resume()
+            start1Continuation = nil
+            await fulfillment(of: [end1Entered], timeout: 2)
+
+            await pendingStart.value
+            XCTAssertNil(manager.debugPendingStartTask)
+
+            end1Continuation?.resume()
+            end1Continuation = nil
+            await manager.captureQueue.currentDrainTask?.value
+        }
+
+        // 2. Deterministically prefers activeGeneration, or highest-generation .commandGrace timer otherwise.
+        do {
+            let manager = HotkeyManager()
+            manager.debugConfigure(trigger: .fn, mode: .hold)
+
+            let gate1 = TestCancellableGate()
+            let gate2 = TestCancellableGate()
+            let gate5 = TestCancellableGate()
+            defer {
+                gate1.resume()
+                gate2.resume()
+                gate5.resume()
+                manager.timerTasks.removeAll()
+            }
+
+            let task1Entered = expectation(description: "task1 entered")
+            let task2Entered = expectation(description: "task2 entered")
+            let task5Entered = expectation(description: "task5 entered")
+            gate1.onEntered = { task1Entered.fulfill() }
+            gate2.onEntered = { task2Entered.fulfill() }
+            gate5.onEntered = { task5Entered.fulfill() }
+
+            let task1 = Task<Void, Never> { @MainActor in
+                await gate1.suspend()
+            }
+            let task2 = Task<Void, Never> { @MainActor in
+                await gate2.suspend()
+            }
+            let task5 = Task<Void, Never> { @MainActor in
+                await gate5.suspend()
+            }
+            await fulfillment(of: [task1Entered, task2Entered, task5Entered], timeout: 2)
+
+            manager.timerTasks[.commandGrace(generation: 2)] = (id: UUID(), task: task2)
+            manager.timerTasks[.commandGrace(generation: 5)] = (id: UUID(), task: task5)
+            manager.timerTasks[.commandGrace(generation: 1)] = (id: UUID(), task: task1)
+
+            // With activeGeneration == 2, returns generation 2's task even though generation 5 exists.
+            manager.gestureState.state = .hold(
+                generation: 2,
+                triggerDownAt: 100.0,
+                startPhase: .awaitingCommandGrace,
+                holdStartUptime: 100.0,
+                releaseConfirmationPending: false
+            )
+            let activeMatch = try XCTUnwrap(manager.debugPendingStartTask)
+            gate2.resume()
+            await activeMatch.value
+
+            // With activeGeneration == nil, falls back to the highest-generation .commandGrace timer (5).
+            manager.gestureState.state = .idle(spaceChordArm: .none)
+            let highestMatch = try XCTUnwrap(manager.debugPendingStartTask)
+            gate5.resume()
+            await highestMatch.value
+
+            gate1.resume()
+            await task1.value
+            manager.timerTasks.removeAll()
+        }
     }
 
     private func beginLockedDictation(with manager: HotkeyManager) async {
@@ -5220,9 +7724,75 @@ final class HotkeyManagerTests: XCTestCase {
         }
     }
 
+    private func drainCaptureQueue(_ manager: HotkeyManager) async {
+        while let drainTask = manager.captureQueue.currentDrainTask {
+            await drainTask.value
+        }
+    }
+
     private func waitForToggleTapRescue() async {
         try? await Task.sleep(for: .milliseconds(650))
         await flushCallbacks()
+    }
+
+    func testSourceUptimePreservesHardwareTimestampAndOffMainTriggerDownGuardsStallReleaseRescue() async {
+        XCTAssertEqual(
+            HotkeyManager.sourceUptime(ofAppKitTimestamp: 99.85, now: 100.0),
+            99.85,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            HotkeyManager.sourceUptime(ofAppKitTimestamp: 0, now: 100.0),
+            100.0,
+            accuracy: 0.0001
+        )
+
+        let clock = TestAsyncClock(startAt: 100.0)
+        let manager = HotkeyManager(
+            doubleTapGapSleep: { try await clock.sleep(for: $0) },
+            releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+            now: { clock.now() }
+        )
+        var locked = false
+        let started = expectation(description: "locked start")
+        manager.debugConfigure(trigger: .fn, mode: .hold, holdToTalkLockEnabled: true, doubleTapLockEnabled: true)
+        manager.onDictationStart = {
+            manager.syncRecordingState(isActive: true, isLocked: false)
+            started.fulfill()
+        }
+        manager.onRecordingLock = {
+            locked = true
+            manager.syncRecordingState(isActive: true, isLocked: true)
+        }
+
+        // Simulate hardware saying FN is currently held (as if Tap 2 already began while Tap 1 UP waited).
+        manager.debugSetCurrentKeyState(true, for: 63)
+        manager.debugSetCurrentKeyState(false, for: 0xB3)
+
+        // Tap 1 DOWN at 100.000, followed by Tap 1 UP at 100.090 delivered after a 40ms MainActor hitch
+        // AND after off-main input already saw Tap 2 DOWN at 100.120.
+        manager.handleFlagsChanged(modifierFlags: [.function], keyCode: 63, eventUptime: 100.000)
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 1, eventUptime: 100.001)
+        await fulfillment(of: [started], timeout: 2)
+
+        await clock.advance(to: 100.130)
+        _ = manager.evaluateHIDEvent(usagePage: 0xFF, usage: 0x03, intValue: 1, eventUptime: 100.120)
+        XCTAssertTrue(manager.spaceChordSuppressionState.hasTriggerDownAfter(100.090))
+
+        // Tap 1 UP at 100.090 clears mirrored .flags FN subkey and is NOT falsely rescued.
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 0, eventUptime: 100.090)
+        await flushCallbacks()
+        XCTAssertTrue(manager.debugIsDoubleTapWindowActive)
+
+        // Tap 2 DOWN + UP locks cleanly.
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 1, eventUptime: 100.120)
+        await clock.advance(to: 100.200)
+        manager.debugSetCurrentKeyState(false, for: 63)
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 0, eventUptime: 100.200)
+        await drainCaptureQueue(manager)
+        await flushCallbacks()
+
+        XCTAssertTrue(locked)
     }
 }
 
@@ -5262,6 +7832,8 @@ private final class TestAsyncClock {
     private(set) var currentTime: TimeInterval
     var onSleepScheduled: ((Duration) -> Void)?
     private var waiters: [Waiter] = []
+    private var pendingResumedWaiterIDs: Set<UUID> = []
+    private var advanceWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(startAt: TimeInterval = 100.0) {
         self.currentTime = startAt
@@ -5274,6 +7846,7 @@ private final class TestAsyncClock {
         let seconds = TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
         let id = UUID()
         let wakeAt = currentTime + seconds
+        defer { finishResumedWaiter(id: id) }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 if Task.isCancelled {
@@ -5291,9 +7864,11 @@ private final class TestAsyncClock {
     }
 
     func advance(to targetTime: TimeInterval) async {
+        // Yield once so any timer Task spawned synchronously before `advance` registers its waiter first.
+        await Task.yield()
         currentTime = targetTime
-        resumeDueWaiters()
-        for _ in 0..<4 {
+        while resumeDueWaiters() {
+            await waitForPendingResumedWaiters()
             await Task.yield()
         }
     }
@@ -5308,11 +7883,87 @@ private final class TestAsyncClock {
         waiter.continuation.resume(throwing: CancellationError())
     }
 
-    private func resumeDueWaiters() {
+    private func resumeDueWaiters() -> Bool {
         let due = waiters.filter { $0.wakeAt <= currentTime + 1e-9 }
+        guard !due.isEmpty else { return false }
         waiters.removeAll { $0.wakeAt <= currentTime + 1e-9 }
         for waiter in due {
+            pendingResumedWaiterIDs.insert(waiter.id)
             waiter.continuation.resume()
+        }
+        return true
+    }
+
+    private func finishResumedWaiter(id: UUID) {
+        guard pendingResumedWaiterIDs.remove(id) != nil else { return }
+        if pendingResumedWaiterIDs.isEmpty {
+            let waiting = advanceWaiters
+            advanceWaiters.removeAll()
+            for continuation in waiting {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func waitForPendingResumedWaiters() async {
+        while !pendingResumedWaiterIDs.isEmpty {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if pendingResumedWaiterIDs.isEmpty {
+                    continuation.resume()
+                } else {
+                    advanceWaiters.append(continuation)
+                }
+            }
         }
     }
 }
+
+@MainActor
+private final class TestCancellableGate {
+    var onEntered: (() -> Void)?
+    var onCancel: (() -> Void)?
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var wasCancelled = false
+
+    func suspend() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    self.wasCancelled = true
+                    let callback = self.onCancel
+                    self.onCancel = nil
+                    self.onEntered = nil
+                    callback?()
+                    continuation.resume()
+                    return
+                }
+                self.continuation = continuation
+                let entered = self.onEntered
+                self.onEntered = nil
+                entered?()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
+    }
+
+    func resume() {
+        onCancel = nil
+        onEntered = nil
+        guard let continuation else { return }
+        self.continuation = nil
+        continuation.resume()
+    }
+
+    private func cancel() {
+        wasCancelled = true
+        let callback = onCancel
+        onCancel = nil
+        onEntered = nil
+        callback?()
+        resume()
+    }
+}
+#endif

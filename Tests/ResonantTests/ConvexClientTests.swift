@@ -520,7 +520,7 @@ final class ConvexClientSessionTests: XCTestCase {
         let client = ConvexClient(authManager: authManager)
         answerEverythingWithExpiredSession(client)
         try await signIn("a", on: authManager)
-        authManager.refreshSessionOverride = { _ in throw URLError(.userAuthenticationRequired) }
+        authManager.refreshSessionOverride = { _ in throw ConvexAuthRemoteError.missingTokens }
 
         await client.syncStatus()
 
@@ -530,6 +530,138 @@ final class ConvexClientSessionTests: XCTestCase {
         XCTAssertNil(SettingsManager.shared.authToken)
         XCTAssertEqual(authManager.sessionExpiredMessage, "Your session expired. Sign in again.")
         XCTAssertEqual(client.lastStatusSyncError, "Session expired. Sign in again to continue.")
+    }
+
+    func testSyncStatusDoesNotLogOutWhenRefreshFailsTransientlyAndRecovers() async throws {
+        let snapshot = takeSnapshot()
+        defer { restore(snapshot) }
+
+        let authManager = AuthManager()
+        let client = ConvexClient(authManager: authManager)
+        try await signIn("a", on: authManager)
+        let sessionA = try XCTUnwrap(authManager.activeSessionID)
+        let tokensA2 = tokens("a2")
+        let userA = user("a")
+
+        client.performRequestOverride = { request in
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer \(tokensA2.token)" {
+                switch self.path(of: request) {
+                case "usage:getQuotaLimits":
+                    return self.ok(request, #"{"status":"success","value":{"isTrial":false,"isSubscribed":true,"subscriptionTier":"pro"}}"#)
+                default:
+                    return self.ok(request, #"{"status":"success","value":{"dictationCount":12,"wordCount":400,"limit":5000}}"#)
+                }
+            }
+            return self.expired(request)
+        }
+        authManager.refreshSessionOverride = { _ in throw URLError(.notConnectedToInternet) }
+        authManager.currentUserOverride = { _ in userA }
+
+        await client.syncStatus()
+
+        XCTAssertTrue(authManager.isLoggedIn)
+        XCTAssertEqual(authManager.activeSessionID, sessionA)
+        XCTAssertEqual(authManager.refreshToken, "refresh-a")
+        XCTAssertEqual(SettingsManager.shared.refreshToken, "refresh-a")
+        XCTAssertNil(authManager.sessionExpiredMessage)
+        XCTAssertEqual(client.lastStatusSyncError, ConvexClient.transientRefreshErrorMessage)
+
+        // Once connectivity returns, the preserved refresh token recovers automatically.
+        authManager.refreshSessionOverride = { _ in tokensA2 }
+        await client.syncStatus()
+
+        XCTAssertTrue(authManager.isLoggedIn)
+        XCTAssertEqual(authManager.activeSessionID, sessionA)
+        XCTAssertEqual(authManager.authToken, tokensA2.token)
+        XCTAssertEqual(authManager.refreshToken, tokensA2.refreshToken)
+        XCTAssertTrue(client.hasCloudAccess)
+        XCTAssertEqual(client.subscriptionTier, "pro")
+        XCTAssertNil(client.lastStatusSyncError)
+    }
+
+    func testSyncStatusPreflightTransientRefreshFailureDoesNotLogOut() async throws {
+        let snapshot = takeSnapshot()
+        defer { restore(snapshot) }
+
+        let authManager = AuthManager()
+        let client = ConvexClient(authManager: authManager)
+        let userA = user("a")
+        try await authManager.applyAuthenticatedSession(
+            ConvexAuthTokens(token: "opaque-a", refreshToken: "refresh-a")
+        ) { _ in userA }
+        let sessionA = try XCTUnwrap(authManager.activeSessionID)
+        XCTAssertNil(client.resolvedCloudBearerToken)
+
+        authManager.refreshSessionOverride = { _ in
+            throw ConvexAuthRemoteError.httpError("Bad Gateway", statusCode: 502)
+        }
+
+        await client.syncStatus()
+
+        XCTAssertTrue(authManager.isLoggedIn)
+        XCTAssertEqual(authManager.activeSessionID, sessionA)
+        XCTAssertEqual(authManager.refreshToken, "refresh-a")
+        XCTAssertEqual(SettingsManager.shared.refreshToken, "refresh-a")
+        XCTAssertNil(authManager.sessionExpiredMessage)
+        XCTAssertEqual(client.lastStatusSyncError, ConvexClient.transientRefreshErrorMessage)
+    }
+
+    func testWorkspaceSyncPreflightTransientRefreshFailureDoesNotReportSessionExpired() async throws {
+        let snapshot = takeSnapshot()
+        defer { restore(snapshot) }
+
+        let authManager = AuthManager()
+        let client = ConvexClient(authManager: authManager)
+        client.workspaceCloudSyncEnabledOverride = true
+        client.hasCloudAccess = true
+        let userA = user("a")
+        try await authManager.applyAuthenticatedSession(
+            ConvexAuthTokens(token: "opaque-a", refreshToken: "refresh-a")
+        ) { _ in userA }
+        XCTAssertNil(client.resolvedCloudBearerToken)
+
+        authManager.refreshSessionOverride = { _ in throw URLError(.timedOut) }
+
+        let result = await client.syncWorkspaceTextBatch(
+            dictations: [Self.dictation(0)],
+            voiceNotes: [],
+            meetings: []
+        )
+        guard case .failure(.serverError(let message)) = result else {
+            return XCTFail("Expected transient .serverError, got \(result)")
+        }
+        XCTAssertEqual(message, ConvexClient.transientRefreshErrorMessage)
+        XCTAssertTrue(authManager.isLoggedIn)
+        XCTAssertEqual(authManager.refreshToken, "refresh-a")
+        XCTAssertNil(authManager.sessionExpiredMessage)
+    }
+
+    func testSyncStatusDoesNotLogOutWhenPostRefreshRetryGetsTransient401() async throws {
+        let snapshot = takeSnapshot()
+        defer { restore(snapshot) }
+
+        let authManager = AuthManager()
+        let client = ConvexClient(authManager: authManager)
+        try await signIn("a", on: authManager)
+        let sessionA = try XCTUnwrap(authManager.activeSessionID)
+        let tokensA2 = tokens("a2")
+        let userA = user("a")
+
+        // Both the initial request and the immediate retry get a 401 (e.g. proxy
+        // or key-propagation blip), even though token refresh just succeeded.
+        answerEverythingWithExpiredSession(client)
+        authManager.refreshSessionOverride = { _ in tokensA2 }
+        authManager.currentUserOverride = { _ in userA }
+
+        await client.syncStatus()
+
+        XCTAssertTrue(authManager.isLoggedIn)
+        XCTAssertEqual(authManager.activeSessionID, sessionA)
+        XCTAssertEqual(authManager.authToken, tokensA2.token)
+        XCTAssertEqual(authManager.refreshToken, tokensA2.refreshToken)
+        XCTAssertEqual(SettingsManager.shared.refreshToken, tokensA2.refreshToken)
+        XCTAssertNil(authManager.sessionExpiredMessage)
+        XCTAssertEqual(client.lastStatusSyncError, ConvexClient.transientRefreshErrorMessage)
     }
 
     /// A request issued for a session that has already ended is never sent
@@ -3936,11 +4068,9 @@ final class ConvexClientSessionTests: XCTestCase {
             switch testCase {
             case .dictationRecovered:
                 XCTAssertNotNil(dataStore.dictationEntry(id: entryID), "the interrupted dictation was saved")
-                // Post-processing may capitalize or punctuate it.
+                // Post-processing may capitalize it and add closing punctuation.
                 XCTAssertEqual(
-                    pasteboard.string(forType: .string)?
-                        .lowercased()
-                        .trimmingCharacters(in: CharacterSet(charactersIn: ".!?")),
+                    pasteboard.string(forType: .string)?.lowercased().trimmingCharacters(in: .punctuationCharacters),
                     recoveredText
                 )
                 XCTAssertFalse(FileManager.default.fileExists(atPath: audioURL.path))

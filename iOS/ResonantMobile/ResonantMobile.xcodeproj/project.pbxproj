@@ -1,0 +1,565 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA1000010000000000000001 /* ResonantMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000010000000000000001 /* ResonantMobileApp.swift */; };
+		AA1000020000000000000002 /* MobileMeetingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000020000000000000002 /* MobileMeetingStore.swift */; };
+		AA1000030000000000000003 /* MobileAudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000030000000000000003 /* MobileAudioRecorder.swift */; };
+		AA1000040000000000000004 /* MobileCalendarService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000040000000000000004 /* MobileCalendarService.swift */; };
+		AA1000140000000000000014 /* MobileLocationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000120000000000000012 /* MobileLocationService.swift */; };
+		AA1000050000000000000005 /* MobileSyncController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000050000000000000005 /* MobileSyncController.swift */; };
+		AA1000060000000000000006 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000060000000000000006 /* ContentView.swift */; };
+		AA1000070000000000000007 /* MeetingsListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000070000000000000007 /* MeetingsListView.swift */; };
+		AA1000080000000000000008 /* RecordMeetingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000080000000000000008 /* RecordMeetingView.swift */; };
+		AA1000090000000000000009 /* MeetingDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000090000000000000009 /* MeetingDetailView.swift */; };
+		AA10000A000000000000000A /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA20000A000000000000000A /* PairingView.swift */; };
+		AA10000B000000000000000B /* SyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA20000B000000000000000B /* SyncSettingsView.swift */; };
+		AA10000C000000000000000C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA20000C000000000000000C /* Assets.xcassets */; };
+		AA10000D000000000000000D /* ResonantSync in Frameworks */ = {isa = PBXBuildFile; productRef = AA8000020000000000000002 /* ResonantSync */; };
+		AA10000E000000000000000E /* OnDeviceDictationEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA20000E000000000000000E /* OnDeviceDictationEngine.swift */; };
+		AA10000F000000000000000F /* WarmDictationSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA20000F000000000000000F /* WarmDictationSessionManager.swift */; };
+		AA1000100000000000000010 /* SharedDictationIPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000010000000000000001 /* SharedDictationIPC.swift */; };
+		AA1000110000000000000011 /* DictationActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000020000000000000002 /* DictationActivityAttributes.swift */; };
+		DD1000010000000000000001 /* ResonantDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000030000000000000003 /* ResonantDesign.swift */; };
+		AA1000120000000000000012 /* ResonantKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BB2000000000000000000000 /* ResonantKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA1000130000000000000013 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA2000110000000000000011 /* PrivacyInfo.xcprivacy */; };
+		BB1000010000000000000001 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB2000010000000000000001 /* KeyboardViewController.swift */; };
+		BB1000020000000000000002 /* KeyboardRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB2000020000000000000002 /* KeyboardRootView.swift */; };
+		BB1000030000000000000003 /* SharedDictationIPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000010000000000000001 /* SharedDictationIPC.swift */; };
+		BB1000040000000000000004 /* DictationActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000020000000000000002 /* DictationActivityAttributes.swift */; };
+		DD1000020000000000000002 /* ResonantDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000030000000000000003 /* ResonantDesign.swift */; };
+		BB1000050000000000000005 /* ResonantSync in Frameworks */ = {isa = PBXBuildFile; productRef = BB8000020000000000000002 /* ResonantSync */; };
+		BB1000060000000000000006 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BB2000050000000000000005 /* PrivacyInfo.xcprivacy */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		BB9000010000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA5000000000000000000000 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BB5000010000000000000001;
+			remoteInfo = ResonantKeyboard;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA6000030000000000000003 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AA1000120000000000000012 /* ResonantKeyboard.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		AA2000000000000000000000 /* ResonantMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ResonantMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA2000010000000000000001 /* ResonantMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResonantMobileApp.swift; sourceTree = "<group>"; };
+		AA2000020000000000000002 /* MobileMeetingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMeetingStore.swift; sourceTree = "<group>"; };
+		AA2000030000000000000003 /* MobileAudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAudioRecorder.swift; sourceTree = "<group>"; };
+		AA2000040000000000000004 /* MobileCalendarService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileCalendarService.swift; sourceTree = "<group>"; };
+		AA2000120000000000000012 /* MobileLocationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLocationService.swift; sourceTree = "<group>"; };
+		AA2000050000000000000005 /* MobileSyncController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileSyncController.swift; sourceTree = "<group>"; };
+		AA2000060000000000000006 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		AA2000070000000000000007 /* MeetingsListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingsListView.swift; sourceTree = "<group>"; };
+		AA2000080000000000000008 /* RecordMeetingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordMeetingView.swift; sourceTree = "<group>"; };
+		AA2000090000000000000009 /* MeetingDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDetailView.swift; sourceTree = "<group>"; };
+		AA20000A000000000000000A /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
+		AA20000B000000000000000B /* SyncSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSettingsView.swift; sourceTree = "<group>"; };
+		AA20000C000000000000000C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AA20000D000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AA20000E000000000000000E /* OnDeviceDictationEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceDictationEngine.swift; sourceTree = "<group>"; };
+		AA20000F000000000000000F /* WarmDictationSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarmDictationSessionManager.swift; sourceTree = "<group>"; };
+		AA2000100000000000000010 /* ResonantMobile.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ResonantMobile.entitlements; sourceTree = "<group>"; };
+		AA2000110000000000000011 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		BB2000000000000000000000 /* ResonantKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ResonantKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB2000010000000000000001 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewController.swift; sourceTree = "<group>"; };
+		BB2000020000000000000002 /* KeyboardRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardRootView.swift; sourceTree = "<group>"; };
+		BB2000030000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB2000040000000000000004 /* ResonantKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ResonantKeyboard.entitlements; sourceTree = "<group>"; };
+		BB2000050000000000000005 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		CC2000010000000000000001 /* SharedDictationIPC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedDictationIPC.swift; sourceTree = "<group>"; };
+		CC2000020000000000000002 /* DictationActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationActivityAttributes.swift; sourceTree = "<group>"; };
+		CC2000030000000000000003 /* ResonantDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResonantDesign.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA3000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA10000D000000000000000D /* ResonantSync in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BB3000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB1000050000000000000005 /* ResonantSync in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA4000000000000000000000 = {
+			isa = PBXGroup;
+			children = (
+				CC4000010000000000000001 /* Shared */,
+				AA4000010000000000000001 /* ResonantMobile */,
+				BB4000010000000000000001 /* ResonantKeyboard */,
+				AA4000020000000000000002 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		CC4000010000000000000001 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				CC2000010000000000000001 /* SharedDictationIPC.swift */,
+				CC2000020000000000000002 /* DictationActivityAttributes.swift */,
+				CC2000030000000000000003 /* ResonantDesign.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		AA4000010000000000000001 /* ResonantMobile */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000010000000000000001 /* ResonantMobileApp.swift */,
+				AA4000030000000000000003 /* Store */,
+				AA4000040000000000000004 /* Services */,
+				AA4000050000000000000005 /* Views */,
+				AA20000C000000000000000C /* Assets.xcassets */,
+				AA20000D000000000000000D /* Info.plist */,
+				AA2000100000000000000010 /* ResonantMobile.entitlements */,
+				AA2000110000000000000011 /* PrivacyInfo.xcprivacy */,
+			);
+			path = ResonantMobile;
+			sourceTree = "<group>";
+		};
+		BB4000010000000000000001 /* ResonantKeyboard */ = {
+			isa = PBXGroup;
+			children = (
+				BB2000010000000000000001 /* KeyboardViewController.swift */,
+				BB2000020000000000000002 /* KeyboardRootView.swift */,
+				BB2000030000000000000003 /* Info.plist */,
+				BB2000040000000000000004 /* ResonantKeyboard.entitlements */,
+				BB2000050000000000000005 /* PrivacyInfo.xcprivacy */,
+			);
+			path = ResonantKeyboard;
+			sourceTree = "<group>";
+		};
+		AA4000020000000000000002 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000000000000000000000 /* ResonantMobile.app */,
+				BB2000000000000000000000 /* ResonantKeyboard.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		AA4000030000000000000003 /* Store */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000020000000000000002 /* MobileMeetingStore.swift */,
+			);
+			path = Store;
+			sourceTree = "<group>";
+		};
+		AA4000040000000000000004 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000030000000000000003 /* MobileAudioRecorder.swift */,
+				AA2000040000000000000004 /* MobileCalendarService.swift */,
+				AA2000120000000000000012 /* MobileLocationService.swift */,
+				AA2000050000000000000005 /* MobileSyncController.swift */,
+				AA20000E000000000000000E /* OnDeviceDictationEngine.swift */,
+				AA20000F000000000000000F /* WarmDictationSessionManager.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		AA4000050000000000000005 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000060000000000000006 /* ContentView.swift */,
+				AA2000070000000000000007 /* MeetingsListView.swift */,
+				AA2000080000000000000008 /* RecordMeetingView.swift */,
+				AA2000090000000000000009 /* MeetingDetailView.swift */,
+				AA20000A000000000000000A /* PairingView.swift */,
+				AA20000B000000000000000B /* SyncSettingsView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA5000010000000000000001 /* ResonantMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA7000020000000000000002 /* Build configuration list for PBXNativeTarget "ResonantMobile" */;
+			buildPhases = (
+				AA6000010000000000000001 /* Sources */,
+				AA3000010000000000000001 /* Frameworks */,
+				AA6000020000000000000002 /* Resources */,
+				AA6000030000000000000003 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				BB9000020000000000000002 /* PBXTargetDependency */,
+			);
+			name = ResonantMobile;
+			packageProductDependencies = (
+				AA8000020000000000000002 /* ResonantSync */,
+			);
+			productName = ResonantMobile;
+			productReference = AA2000000000000000000000 /* ResonantMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+		BB5000010000000000000001 /* ResonantKeyboard */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB7000020000000000000002 /* Build configuration list for PBXNativeTarget "ResonantKeyboard" */;
+			buildPhases = (
+				BB6000010000000000000001 /* Sources */,
+				BB3000010000000000000001 /* Frameworks */,
+				BB6000020000000000000002 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ResonantKeyboard;
+			packageProductDependencies = (
+				BB8000020000000000000002 /* ResonantSync */,
+			);
+			productName = ResonantKeyboard;
+			productReference = BB2000000000000000000000 /* ResonantKeyboard.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA5000000000000000000000 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					AA5000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					BB5000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = AA7000010000000000000001 /* Build configuration list for PBXProject "ResonantMobile" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AA4000000000000000000000;
+			packageReferences = (
+				AA8000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/ResonantSync" */,
+			);
+			productRefGroup = AA4000020000000000000002 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA5000010000000000000001 /* ResonantMobile */,
+				BB5000010000000000000001 /* ResonantKeyboard */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AA6000020000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA10000C000000000000000C /* Assets.xcassets in Resources */,
+				AA1000130000000000000013 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BB6000020000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB1000060000000000000006 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA6000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000010000000000000001 /* ResonantMobileApp.swift in Sources */,
+				AA1000020000000000000002 /* MobileMeetingStore.swift in Sources */,
+				AA1000030000000000000003 /* MobileAudioRecorder.swift in Sources */,
+				AA1000040000000000000004 /* MobileCalendarService.swift in Sources */,
+				AA1000140000000000000014 /* MobileLocationService.swift in Sources */,
+				AA1000050000000000000005 /* MobileSyncController.swift in Sources */,
+				AA10000E000000000000000E /* OnDeviceDictationEngine.swift in Sources */,
+				AA10000F000000000000000F /* WarmDictationSessionManager.swift in Sources */,
+				AA1000100000000000000010 /* SharedDictationIPC.swift in Sources */,
+				AA1000110000000000000011 /* DictationActivityAttributes.swift in Sources */,
+				DD1000010000000000000001 /* ResonantDesign.swift in Sources */,
+				AA1000060000000000000006 /* ContentView.swift in Sources */,
+				AA1000070000000000000007 /* MeetingsListView.swift in Sources */,
+				AA1000080000000000000008 /* RecordMeetingView.swift in Sources */,
+				AA1000090000000000000009 /* MeetingDetailView.swift in Sources */,
+				AA10000A000000000000000A /* PairingView.swift in Sources */,
+				AA10000B000000000000000B /* SyncSettingsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BB6000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB1000010000000000000001 /* KeyboardViewController.swift in Sources */,
+				BB1000020000000000000002 /* KeyboardRootView.swift in Sources */,
+				BB1000030000000000000003 /* SharedDictationIPC.swift in Sources */,
+				BB1000040000000000000004 /* DictationActivityAttributes.swift in Sources */,
+				DD1000020000000000000002 /* ResonantDesign.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		BB9000020000000000000002 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BB5000010000000000000001 /* ResonantKeyboard */;
+			targetProxy = BB9000010000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AA7000110000000000000011 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		AA7000120000000000000012 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		AA7000210000000000000021 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = ResonantMobile/ResonantMobile.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ResonantMobile/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.resonance.resonant.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA7000220000000000000022 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = ResonantMobile/ResonantMobile.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ResonantMobile/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.resonance.resonant.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		BB7000210000000000000021 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ResonantKeyboard/ResonantKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ResonantKeyboard/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.resonance.resonant.mobile.keyboard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		BB7000220000000000000022 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ResonantKeyboard/ResonantKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ResonantKeyboard/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.resonance.resonant.mobile.keyboard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA7000010000000000000001 /* Build configuration list for PBXProject "ResonantMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA7000110000000000000011 /* Debug */,
+				AA7000120000000000000012 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA7000020000000000000002 /* Build configuration list for PBXNativeTarget "ResonantMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA7000210000000000000021 /* Debug */,
+				AA7000220000000000000022 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		BB7000020000000000000002 /* Build configuration list for PBXNativeTarget "ResonantKeyboard" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB7000210000000000000021 /* Debug */,
+				BB7000220000000000000022 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AA8000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/ResonantSync" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Packages/ResonantSync;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA8000020000000000000002 /* ResonantSync */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA8000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/ResonantSync" */;
+			productName = ResonantSync;
+		};
+		BB8000020000000000000002 /* ResonantSync */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA8000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/ResonantSync" */;
+			productName = ResonantSync;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = AA5000000000000000000000 /* Project object */;
+}

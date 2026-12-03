@@ -2,10 +2,14 @@
 useDefault = true
 
 [allowlist]
-description = "Build output and one exact known-fake key"
+description = "Build output and known non-secret identifiers and test fixtures"
 paths = [
     '''\.build/.*''',
 ]
 regexes = [
     '''^phc_exampleProjectKey$''',
+    '''^Curve25519\.Signing\.PrivateKey$''',
+    '''^X-Signature-256$''',
+    '''^secret-abc-1234$''',
+    '''^hdr-secret-4321$''',
 ]

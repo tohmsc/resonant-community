@@ -1,0 +1,17 @@
+/* AI apps: open / chat from a row, and the inline launch note. */
+.mcp-row-end { gap: var(--s-2); }
+.mcp-row-name { display: flex; align-items: baseline; gap: var(--s-2); min-width: 0; }
+.mcp-launch-note {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; font-weight: 400; color: var(--ink-3);
+  animation: mcp-note-in .16s ease-out;
+}
+.mcp-launch-note.bad { color: var(--light-bad); }
+.mcp-row-btn.mcp-open { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-2); box-shadow: none; opacity: 0; transition: opacity .12s, background .12s, color .12s; }
+.mcp-row-btn.mcp-open .ico { width: 13px; height: 13px; }
+.mcp-row:hover .mcp-open, .mcp-row:focus-within .mcp-open, .mcp-row-btn.mcp-open:disabled { opacity: 1; }
+.mcp-row-btn.mcp-open:hover:not(:disabled) { color: var(--ink); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
+@media (hover: none) { .mcp-row-btn.mcp-open { opacity: 1; } }
+.mcp-rex-inline { width: 100%; box-sizing: border-box; }
+@keyframes mcp-note-in { from { opacity: 0; translate: -2px 0; } to { opacity: 1; translate: none; } }
+@media (prefers-reduced-motion: reduce) { .mcp-launch-note { animation: none; } .mcp-row-btn.mcp-open { transition: none; } }

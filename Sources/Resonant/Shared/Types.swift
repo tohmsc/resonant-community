@@ -8,6 +8,142 @@ enum DictationMode: String, Codable, Sendable {
     case command
 }
 
+enum DictationIndicatorStyle: String, Codable, CaseIterable, Sendable {
+    /// Default dictation indicator for new installs and users who have never picked one.
+    static let defaultStyle: DictationIndicatorStyle = .bottomPill
+
+    case notch
+    case bottomPill
+    case glassOrb
+    case caretDot
+    case bezelSlit
+    case menuBarGlyph
+    case leftMarginSliver
+    case cornerChamfer
+    case windowCornerPip
+
+    var displayName: String {
+        switch self {
+        case .notch: "Top Notch"
+        case .bottomPill: "Bottom Pill"
+        case .glassOrb: "Glass Orb"
+        case .caretDot: "Caret Dot"
+        case .bezelSlit: "Bezel Slit"
+        case .menuBarGlyph: "Menu Bar Glyph"
+        case .leftMarginSliver: "Left Margin Sliver"
+        case .cornerChamfer: "Corner Chamfer"
+        case .windowCornerPip: "Window Corner Pip"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .notch: "Notch"
+        case .bottomPill: "Bottom Pill"
+        case .glassOrb: "Glass Orb"
+        case .caretDot: "Caret Dot"
+        case .bezelSlit: "Bezel Slit"
+        case .menuBarGlyph: "Menu Bar"
+        case .leftMarginSliver: "Left Sliver"
+        case .cornerChamfer: "Chamfer"
+        case .windowCornerPip: "Window Pip"
+        }
+    }
+
+    var sizeLabel: String? {
+        switch self {
+        case .notch, .bottomPill: nil
+        case .glassOrb: "24–44 pt"
+        case .caretDot, .windowCornerPip: "16×16 pt"
+        case .bezelSlit: "68×2.5 pt"
+        case .menuBarGlyph: "38×22 pt"
+        case .leftMarginSliver: "4→22×36 pt"
+        case .cornerChamfer: "22×22 pt"
+        }
+    }
+
+    /// True whenever dictation, memos, and commands render outside the notch
+    /// (leaving Hot Mic, meetings, and notices at the notch).
+    var usesExternalDictationSurface: Bool {
+        self != .notch
+    }
+
+    /// True for styles drawn inside `MicroDictationIndicatorController`'s
+    /// floating `NSPanel`.
+    var usesFloatingMicroPanel: Bool {
+        switch self {
+        case .glassOrb, .caretDot, .bezelSlit, .leftMarginSliver, .cornerChamfer, .windowCornerPip:
+            return true
+        case .notch, .bottomPill, .menuBarGlyph:
+            return false
+        }
+    }
+
+    /// True for styles whose panel follows a moving anchor (the text caret or
+    /// the focused window) and so needs per-frame anchor refresh.
+    var tracksDynamicAnchor: Bool {
+        switch self {
+        case .caretDot, .windowCornerPip:
+            return true
+        case .notch, .bottomPill, .glassOrb, .bezelSlit, .menuBarGlyph, .leftMarginSliver, .cornerChamfer:
+            return false
+        }
+    }
+}
+
+/// Glass Orb diameter presets (Settings › Dictation › Microphone indicator).
+enum GlassOrbSize: String, Codable, CaseIterable, Sendable {
+    case small
+    case medium
+    case large
+
+    var diameter: Double {
+        switch self {
+        case .small: 24
+        case .medium: 32
+        case .large: 44
+        }
+    }
+}
+
+/// Glass Orb tint presets. `.clear` keeps the glass neutral and lets the
+/// voice core carry the state color.
+enum GlassOrbTint: String, Codable, CaseIterable, Sendable {
+    case clear
+    case blue
+    case violet
+    case pink
+    case amber
+    case mint
+    case graphite
+
+    /// sRGB components, or nil for untinted glass.
+    var rgb: (red: Double, green: Double, blue: Double)? {
+        switch self {
+        case .clear: nil
+        case .blue: (0.24, 0.52, 1.00)
+        case .violet: (0.55, 0.38, 0.98)
+        case .pink: (0.98, 0.36, 0.62)
+        case .amber: (0.98, 0.66, 0.16)
+        case .mint: (0.20, 0.83, 0.60)
+        case .graphite: (0.36, 0.37, 0.40)
+        }
+    }
+}
+
+/// How much the bottom pill shows while recording. Errors, processing and
+/// results look the same in every layout. `classic` is the default.
+enum BottomPillLayout: String, Codable, CaseIterable, Sendable {
+    /// One calm row: orb, live words (or the hold hint), a mic chip that
+    /// collapses to its glyph, and the timer.
+    case compact
+    /// The default. Two rows: live words above, hold hint and the mic chip
+    /// (always named, capped by `MicLabelFormatter`) below.
+    case classic
+    /// Orb, mic glyph and timer only.
+    case minimal
+}
+
 enum HotkeyTrigger: Hashable, Equatable {
     case fn
     case rightOption
@@ -48,6 +184,16 @@ enum HotkeyTrigger: Hashable, Equatable {
         case .fn: "FN"
         case .rightOption: "Option"
         case .custom(let keyCode): KeyCodeNames.shortName(for: keyCode)
+        }
+    }
+
+    /// Name for shortcut legends, where the key is drawn as a keycap. Unlike
+    /// `shortName` (sized for the notch), it keeps the side: "Option" alone
+    /// would send people to the left Option key.
+    var keycapName: String {
+        switch self {
+        case .rightOption: "Right Option"
+        default: shortName
         }
     }
 
@@ -453,6 +599,7 @@ enum ExpressionType: Sendable {
 
 enum FeedItemKind: String, Codable {
     case dictation
+    case command
     case memo
     case achievement
     case journal

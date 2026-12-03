@@ -1,0 +1,1163 @@
+use anyhow::Context;
+use image::RgbaImage;
+use std::collections::HashMap;
+use std::ffi::{c_void, OsStr};
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CAPTUREBLT, SRCCOPY, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM,
+    ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnableMenuItem, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW, GetWindowRect, IsIconic,
+    IsWindowVisible, IsZoomed, MessageBoxW, PostMessageW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTMAXBUTTON, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOPMOST, MB_ICONERROR, MB_OK, MF_BYCOMMAND,
+    MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS, PW_RENDERFULLCONTENT, SC_CLOSE, SC_KEYMENU,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE,
+    WM_SYSCOMMAND, WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_THICKFRAME,
+};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use winreg::RegKey;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCornerStyle {
+    Round,
+    RoundSmall,
+    DoNotRound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBackdropStyle {
+    None,
+    Mica,
+    Acrylic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorWorkArea {
+    pub monitor_x_phys: i32,
+    pub monitor_y_phys: i32,
+    pub monitor_w_phys: i32,
+    pub monitor_h_phys: i32,
+    pub work_x: f64,
+    pub work_y: f64,
+    pub work_w: f64,
+    pub work_h: f64,
+    pub full_x: f64,
+    pub full_y: f64,
+    pub full_w: f64,
+    pub full_h: f64,
+    pub scale: f64,
+}
+
+/// Returns the Windows NT build number from `CurrentBuildNumber` (cached per process).
+pub fn windows_build_number() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let Ok(key) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") else {
+            return 0;
+        };
+        let s: String = key.get_value("CurrentBuildNumber").unwrap_or_default();
+        s.trim().parse::<u32>().unwrap_or(0)
+    })
+}
+
+/// Returns `true` on Windows 11 (build >= 22000).
+pub fn is_windows_11() -> bool {
+    windows_build_number() >= 22000
+}
+
+/// Returns `true` on Windows 11 22H2+ (build >= 22621) supporting `DWMWA_SYSTEMBACKDROP_TYPE`.
+pub fn supports_system_backdrop() -> bool {
+    windows_build_number() >= 22621
+}
+
+/// Returns WebView2 initial/dynamic background RGBA matching WebUI's exact dark/light `--bg`.
+pub fn theme_background_rgba(dark_mode: bool) -> (u8, u8, u8, u8) {
+    if dark_mode {
+        // Exact sRGB conversion of `oklch(0.215 0.013 256)`.
+        (22, 26, 31, 255)
+    } else {
+        (255, 255, 255, 255)
+    }
+}
+
+/// Applies DWM dark mode, Windows 11 rounded corners, and optional Mica/Acrylic backdrop
+/// with clean solid fallback on Windows 10. Returns `true` if a system backdrop was applied.
+pub fn apply_window_chrome(
+    hwnd_raw: isize,
+    dark_mode: bool,
+    corners: WindowCornerStyle,
+    backdrop: WindowBackdropStyle,
+) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let dark: i32 = if dark_mode { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        );
+
+        if is_windows_11() {
+            let corner_val: i32 = match corners {
+                WindowCornerStyle::Round => DWMWCP_ROUND.0,
+                WindowCornerStyle::RoundSmall => DWMWCP_ROUNDSMALL.0,
+                WindowCornerStyle::DoNotRound => DWMWCP_DONOTROUND.0,
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_val as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+
+        if supports_system_backdrop() && backdrop != WindowBackdropStyle::None {
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let sb_type: i32 = match backdrop {
+                WindowBackdropStyle::Mica => DWMSBT_MAINWINDOW.0,
+                WindowBackdropStyle::Acrylic => DWMSBT_TRANSIENTWINDOW.0,
+                WindowBackdropStyle::None => DWMSBT_NONE.0,
+            };
+            let ok = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&sb_type as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            )
+            .is_ok();
+            return ok;
+        }
+
+        if corners != WindowCornerStyle::DoNotRound {
+            // Preserve subtle DWM shadow on frameless non-transparent windows.
+            let shadow_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 1,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow_margins);
+        }
+    }
+    false
+}
+
+/// Applies Windows 11 DWM rounded corners and dark/light caption hint.
+pub fn apply_rounded_corners_and_theme(hwnd_raw: isize, dark_mode: bool) {
+    let _ = apply_window_chrome(
+        hwnd_raw,
+        dark_mode,
+        WindowCornerStyle::Round,
+        WindowBackdropStyle::None,
+    );
+}
+
+/// Requests Windows dark/light titlebar attribute when theme changes dynamically.
+pub fn set_window_dark_attribute(hwnd_raw: isize, dark_mode: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let dark: i32 = if dark_mode { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// Excludes or includes a window (such as overlays and Companion) from screen capture/sharing.
+pub fn set_exclude_from_capture(hwnd_raw: isize, exclude: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
+}
+
+/// Toggles Win32 `WS_EX_TRANSPARENT` + `WS_EX_LAYERED` so non-interactive overlays pass mouse
+/// clicks cleanly through to underlying applications.
+pub fn set_window_click_through(hwnd_raw: isize, click_through: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED.0 as isize;
+        let transparent = WS_EX_TRANSPARENT.0 as isize;
+        let next_style = if click_through {
+            ex_style | layered | transparent
+        } else {
+            ex_style & !(layered | transparent)
+        };
+        if next_style != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    true
+}
+
+/// Ensures an overlay window stays topmost without stealing keyboard focus.
+pub fn set_topmost_noactivate(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Restores if minimized and brings a window to the foreground.
+pub fn restore_or_focus_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Work-area-aware multi-monitor + PerMonitorV2 DPI resolution
+// ---------------------------------------------------------------------------
+
+fn monitor_work_area_from_hmonitor(hmon: HMONITOR) -> Option<MonitorWorkArea> {
+    if hmon.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        return None;
+    }
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let scale = (dpi_x as f64 / 96.0).max(1.0);
+
+    let mr = info.rcMonitor;
+    let wr = info.rcWork;
+    Some(MonitorWorkArea {
+        monitor_x_phys: mr.left,
+        monitor_y_phys: mr.top,
+        monitor_w_phys: (mr.right - mr.left).max(1),
+        monitor_h_phys: (mr.bottom - mr.top).max(1),
+        work_x: wr.left as f64 / scale,
+        work_y: wr.top as f64 / scale,
+        work_w: (wr.right - wr.left).max(1) as f64 / scale,
+        work_h: (wr.bottom - wr.top).max(1) as f64 / scale,
+        full_x: mr.left as f64 / scale,
+        full_y: mr.top as f64 / scale,
+        full_w: (mr.right - mr.left).max(1) as f64 / scale,
+        full_h: (mr.bottom - mr.top).max(1) as f64 / scale,
+        scale,
+    })
+}
+
+/// Returns the monitor work area (`rcWork`, respecting taskbar position/auto-hide and DPI) for `hwnd`.
+pub fn monitor_work_area_for_hwnd(hwnd_raw: isize) -> Option<MonitorWorkArea> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area_from_hmonitor(hmon)
+}
+
+/// Resolves the active user monitor work area from the foreground window (skipping `ignore_hwnd`),
+/// falling back to cursor monitor, then primary display.
+pub fn monitor_work_area_for_active_context(ignore_hwnd: isize) -> Option<MonitorWorkArea> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && (fg.0 as isize) != ignore_hwnd && IsWindowVisible(fg).as_bool() {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if let Some(area) = monitor_work_area_from_hmonitor(hmon) {
+                return Some(area);
+            }
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if let Some(area) = monitor_work_area_from_hmonitor(hmon) {
+                return Some(area);
+            }
+        }
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        monitor_work_area_from_hmonitor(primary)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frameless Win32 subclassing: resize borders, HTMAXBUTTON, Alt+Space, theme
+// ---------------------------------------------------------------------------
+
+type HoverCb = Arc<dyn Fn(bool) + Send + Sync>;
+type ThemeCb = Arc<dyn Fn(bool) + Send + Sync>;
+
+struct FramelessChromeState {
+    resizable: bool,
+    max_btn_rect_dip: Option<(f64, f64, f64, f64)>,
+    pressing_max: bool,
+    max_hovered: bool,
+    on_max_hover: Option<HoverCb>,
+    on_theme_changed: Option<ThemeCb>,
+}
+
+static CHROME_STATES: OnceLock<Mutex<HashMap<isize, Arc<Mutex<FramelessChromeState>>>>> =
+    OnceLock::new();
+
+fn chrome_map() -> &'static Mutex<HashMap<isize, Arc<Mutex<FramelessChromeState>>>> {
+    CHROME_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const SUBCLASS_ID_MAIN: usize = 0x5245_5301;
+const SUBCLASS_ID_CHILD: usize = 0x5245_5302;
+
+#[inline]
+fn signed_x_lparam(lp: LPARAM) -> i32 {
+    ((lp.0 as u32) & 0xFFFF) as i16 as i32
+}
+
+#[inline]
+fn signed_y_lparam(lp: LPARAM) -> i32 {
+    (((lp.0 as u32) >> 16) & 0xFFFF) as i16 as i32
+}
+
+/// Pure, unit-testable frameless window non-client hit-test helper.
+pub fn hit_test_frameless_rect(
+    client_x: i32,
+    client_y: i32,
+    client_w: i32,
+    client_h: i32,
+    border_px: i32,
+    is_maximized: bool,
+    resizable: bool,
+    max_btn_rect: Option<(i32, i32, i32, i32)>,
+) -> Option<isize> {
+    if client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    if resizable && !is_maximized && border_px > 0 {
+        let b = border_px;
+        // Over caption controls, keep top resize hit sliver tighter so Close/Max stay easy to hit.
+        let top_b = max_btn_rect
+            .map(|(l, t, r, _)| if client_x >= l && client_x <= r + 52 && t <= b + 2 { (b / 2).max(3) } else { b })
+            .unwrap_or(b);
+        let left = client_x < b;
+        let right = client_x >= client_w - b;
+        let top = client_y < top_b;
+        let bottom = client_y >= client_h - b;
+        match (left, top, right, bottom) {
+            (true, true, _, _) => return Some(HTTOPLEFT as isize),
+            (_, true, true, _) => return Some(HTTOPRIGHT as isize),
+            (true, _, _, true) => return Some(HTBOTTOMLEFT as isize),
+            (_, _, true, true) => return Some(HTBOTTOMRIGHT as isize),
+            (true, _, _, _) => return Some(HTLEFT as isize),
+            (_, _, true, _) => return Some(HTRIGHT as isize),
+            (_, true, _, _) => return Some(HTTOP as isize),
+            (_, _, _, true) => return Some(HTBOTTOM as isize),
+            _ => {}
+        }
+    }
+    if let Some((l, t, r, b)) = max_btn_rect {
+        if client_x >= l && client_x < r && client_y >= t && client_y < b {
+            return Some(HTMAXBUTTON as isize);
+        }
+    }
+    None
+}
+
+fn scaled_max_rect(
+    hwnd: HWND,
+    rect_dip: Option<(f64, f64, f64, f64)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let (x, y, w, h) = rect_dip?;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+    let l = (x * scale).round() as i32;
+    let t = (y * scale).round() as i32;
+    let r = ((x + w) * scale).round() as i32;
+    let b = ((y + h) * scale).round() as i32;
+    Some((l, t, r, b))
+}
+
+fn compute_hit_test(hwnd: HWND, state: &FramelessChromeState, lparam: LPARAM) -> Option<isize> {
+    let mut pt = POINT {
+        x: signed_x_lparam(lparam),
+        y: signed_y_lparam(lparam),
+    };
+    if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+    let border_px = (6.0 * scale).round() as i32;
+    let is_max = unsafe { IsZoomed(hwnd) }.as_bool();
+    let max_rect = scaled_max_rect(hwnd, state.max_btn_rect_dip);
+    hit_test_frameless_rect(
+        pt.x,
+        pt.y,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        border_px,
+        is_max,
+        state.resizable,
+        max_rect,
+    )
+}
+
+fn adjust_maximized_client_rect(hwnd: HWND, rect: &mut RECT) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let eff_dpi = if dpi > 0 { dpi } else { 96 };
+        let padded = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, eff_dpi);
+        let cx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, eff_dpi) + padded;
+        let cy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, eff_dpi) + padded;
+        rect.left += cx;
+        rect.top += cy;
+        rect.right -= cx;
+        rect.bottom -= cy;
+
+        // If the taskbar auto-hides on this monitor, reserve 1px on that edge so moving
+        // the cursor to the edge still reveals the taskbar cleanly.
+        let mut abd = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        let state_flags = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+        if (state_flags & (ABS_AUTOHIDE as usize)) != 0 {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let mut edge_data = APPBARDATA {
+                    cbSize: size_of::<APPBARDATA>() as u32,
+                    rc: mi.rcMonitor,
+                    uEdge: ABE_BOTTOM,
+                    ..Default::default()
+                };
+                if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut edge_data) != 0 {
+                    rect.bottom -= 1;
+                }
+                edge_data.uEdge = ABE_TOP;
+                if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut edge_data) != 0 {
+                    rect.top += 1;
+                }
+                edge_data.uEdge = ABE_LEFT;
+                if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut edge_data) != 0 {
+                    rect.left += 1;
+                }
+                edge_data.uEdge = ABE_RIGHT;
+                if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut edge_data) != 0 {
+                    rect.right -= 1;
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn main_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    let key = hwnd.0 as isize;
+    let entry = chrome_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).cloned());
+
+    match msg {
+        WM_NCCALCSIZE => {
+            let resizable = entry
+                .as_ref()
+                .and_then(|s| s.lock().ok().map(|g| g.resizable))
+                .unwrap_or(false);
+            if resizable && wparam.0 != 0 {
+                let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                if unsafe { IsZoomed(hwnd) }.as_bool() {
+                    adjust_maximized_client_rect(hwnd, &mut params.rgrc[0]);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_NCHITTEST => {
+            if let Some(ref st_arc) = entry {
+                if let Ok(st) = st_arc.lock() {
+                    if let Some(ht) = compute_hit_test(hwnd, &st, lparam) {
+                        return LRESULT(ht);
+                    }
+                }
+            }
+        }
+        WM_NCMOUSEMOVE => {
+            if wparam.0 as u32 == HTMAXBUTTON {
+                if let Some(ref st_arc) = entry {
+                    let cb = st_arc.lock().ok().and_then(|mut st| {
+                        if !st.max_hovered {
+                            st.max_hovered = true;
+                            st.on_max_hover.clone()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(cb) = cb {
+                        cb(true);
+                    }
+                }
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_NONCLIENT | TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            } else if let Some(ref st_arc) = entry {
+                let cb = st_arc.lock().ok().and_then(|mut st| {
+                    if st.max_hovered {
+                        st.max_hovered = false;
+                        st.on_max_hover.clone()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cb) = cb {
+                    cb(false);
+                }
+            }
+        }
+        WM_NCMOUSELEAVE => {
+            if let Some(ref st_arc) = entry {
+                let cb = st_arc.lock().ok().and_then(|mut st| {
+                    st.pressing_max = false;
+                    if st.max_hovered {
+                        st.max_hovered = false;
+                        st.on_max_hover.clone()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cb) = cb {
+                    cb(false);
+                }
+            }
+        }
+        WM_NCLBUTTONDOWN => {
+            if wparam.0 as u32 == HTMAXBUTTON {
+                if let Some(ref st_arc) = entry {
+                    if let Ok(mut st) = st_arc.lock() {
+                        st.pressing_max = true;
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_NCLBUTTONUP => {
+            if wparam.0 as u32 == HTMAXBUTTON {
+                let should_toggle = entry
+                    .as_ref()
+                    .and_then(|s| {
+                        s.lock().ok().map(|mut st| {
+                            let p = st.pressing_max;
+                            st.pressing_max = false;
+                            p
+                        })
+                    })
+                    .unwrap_or(false);
+                if should_toggle {
+                    let cmd = if unsafe { IsZoomed(hwnd) }.as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    unsafe {
+                        let _ = ShowWindow(hwnd, cmd);
+                    }
+                    return LRESULT(0);
+                }
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some(ref st_arc) = entry {
+                if let Ok(mut st) = st_arc.lock() {
+                    st.pressing_max = false;
+                }
+            }
+        }
+        WM_SYSCOMMAND => {
+            if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize && lparam.0 == (' ' as isize) {
+                show_window_system_menu(key);
+                return LRESULT(0);
+            }
+        }
+        WM_SETTINGCHANGE => {
+            if lparam.0 != 0 {
+                if let Ok(changed_key) = unsafe { PCWSTR(lparam.0 as *const u16).to_string() } {
+                    if changed_key.eq_ignore_ascii_case("ImmersiveColorSet") {
+                        if let Some(ref st_arc) = entry {
+                            if let Some(cb) = st_arc.lock().ok().and_then(|s| s.on_theme_changed.clone()) {
+                                cb(is_windows_dark_mode());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        WM_NCDESTROY => {
+            if let Ok(mut m) = chrome_map().lock() {
+                m.remove(&key);
+            }
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(main_subclass_proc), uid_subclass);
+            }
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn child_webview_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    parent_raw: usize,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        let parent_key = parent_raw as isize;
+        let entry = chrome_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&parent_key).cloned());
+        if let Some(st_arc) = entry {
+            if let Ok(st) = st_arc.lock() {
+                let parent_hwnd = HWND(parent_raw as *mut c_void);
+                if compute_hit_test(parent_hwnd, &st, lparam).is_some() {
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
+            }
+        }
+    } else if msg == WM_NCDESTROY {
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(child_webview_subclass_proc), uid_subclass);
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Installs Win32 frameless chrome subclassing on `hwnd_raw` (resize borders, `HTMAXBUTTON`
+/// Snap Layouts, taskbar-safe maximize, `Alt+Space` system menu, and live theme change events).
+pub fn install_frameless_window_chrome(
+    hwnd_raw: isize,
+    resizable: bool,
+    on_max_hover: Option<HoverCb>,
+    on_theme_changed: Option<ThemeCb>,
+) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let state = Arc::new(Mutex::new(FramelessChromeState {
+        resizable,
+        max_btn_rect_dip: None,
+        pressing_max: false,
+        max_hovered: false,
+        on_max_hover,
+        on_theme_changed,
+    }));
+    if let Ok(mut m) = chrome_map().lock() {
+        m.insert(hwnd_raw, state);
+    }
+
+    unsafe {
+        let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        style |= (WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CAPTION.0) as isize;
+        if resizable {
+            style |= (WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0) as isize;
+        }
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowSubclass(hwnd, Some(main_subclass_proc), SUBCLASS_ID_MAIN, 0);
+    }
+}
+
+/// Subclasses WebView2 `Chrome_WidgetWin_*` child windows so edge resize hits and `HTMAXBUTTON`
+/// delegate cleanly up to the parent window without interfering with normal web clicks/drags.
+pub fn subclass_webview_children_for_nchittest(parent_hwnd_raw: isize) {
+    if parent_hwnd_raw == 0 {
+        return;
+    }
+    unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let parent_raw = lparam.0 as usize;
+        let mut cls = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+        if len > 0 {
+            let name = String::from_utf16_lossy(&cls[..len as usize]);
+            if name.starts_with("Chrome_WidgetWin_") || name.contains("D3D Window") {
+                unsafe {
+                    let _ = SetWindowSubclass(
+                        hwnd,
+                        Some(child_webview_subclass_proc),
+                        SUBCLASS_ID_CHILD,
+                        parent_raw,
+                    );
+                }
+            }
+        }
+        true.into()
+    }
+
+    let parent = HWND(parent_hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = EnumChildWindows(Some(parent), Some(enum_child_proc), LPARAM(parent_hwnd_raw));
+    }
+}
+
+/// Updates the Maximize button client rect (in logical DIPs) used by `WM_NCHITTEST` -> `HTMAXBUTTON`.
+pub fn update_maximize_button_rect(
+    hwnd_raw: isize,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Ok(m) = chrome_map().lock() {
+        if let Some(st_arc) = m.get(&hwnd_raw) {
+            if let Ok(mut st) = st_arc.lock() {
+                st.max_btn_rect_dip = if width > 0.0 && height > 0.0 {
+                    Some((x, y, width, height))
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    subclass_webview_children_for_nchittest(hwnd_raw);
+}
+
+/// Shows the native Win32 Alt+Space system menu for a frameless window.
+pub fn show_window_system_menu(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let hmenu = GetSystemMenu(hwnd, false);
+        if hmenu.0.is_null() {
+            return;
+        }
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let resizable = chrome_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&hwnd_raw).and_then(|s| s.lock().ok().map(|g| g.resizable)))
+            .unwrap_or(false);
+
+        let _ = EnableMenuItem(
+            hmenu,
+            SC_RESTORE,
+            MF_BYCOMMAND | if zoomed { MF_ENABLED } else { MF_GRAYED },
+        );
+        let _ = EnableMenuItem(
+            hmenu,
+            SC_MOVE,
+            MF_BYCOMMAND | if zoomed { MF_GRAYED } else { MF_ENABLED },
+        );
+        let _ = EnableMenuItem(
+            hmenu,
+            SC_SIZE,
+            MF_BYCOMMAND | if resizable && !zoomed { MF_ENABLED } else { MF_GRAYED },
+        );
+        let _ = EnableMenuItem(
+            hmenu,
+            SC_MAXIMIZE,
+            MF_BYCOMMAND | if resizable && !zoomed { MF_ENABLED } else { MF_GRAYED },
+        );
+        let _ = EnableMenuItem(hmenu, SC_MINIMIZE, MF_BYCOMMAND | MF_ENABLED);
+        let _ = EnableMenuItem(hmenu, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+        let x = wr.left + (8.0 * scale).round() as i32;
+        let y = wr.top + (34.0 * scale).round() as i32;
+        let cmd = TrackPopupMenu(hmenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, x, y, Some(0), hwnd, None);
+        if cmd.0 != 0 {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
+        }
+    }
+}
+
+/// Captures an HWND's rendered content (including WebView2 / DirectComposition layers) to PNG.
+pub fn capture_hwnd_png(hwnd_raw: isize, out_path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(hwnd_raw != 0, "Cannot capture null HWND");
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.context("GetWindowRect failed")?;
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+
+    let screen_dc = unsafe { GetDC(None) };
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    if mem_dc.is_invalid() {
+        unsafe {
+            ReleaseDC(None, screen_dc);
+        }
+        anyhow::bail!("CreateCompatibleDC failed");
+    }
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width,
+        biHeight: -height, // top-down DIB
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let dib: HBITMAP = unsafe {
+        CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+    }
+    .context("CreateDIBSection failed")?;
+
+    let old_obj = unsafe { SelectObject(mem_dc, dib.into()) };
+    let printed = unsafe { PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) };
+
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let rgba = if !bits_ptr.is_null() {
+        let raw = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, byte_len) };
+        let mut out = vec![0u8; byte_len];
+        for (dst, src) in out.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+            // DIB is BGRA; normalize alpha to opaque when GDI leaves 0 over solid surfaces.
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = if src[3] == 0 { 255 } else { src[3] };
+        }
+        out
+    } else {
+        vec![0u8; byte_len]
+    };
+
+    unsafe {
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+
+    anyhow::ensure!(printed.as_bool(), "PrintWindow returned FALSE");
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut img = RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .context("Failed to construct RgbaImage")?;
+    // GetWindowRect includes DWM's invisible resize borders; crop to what is on screen
+    // so a screenshot never shows them as a black margin.
+    let mut vis = RECT::default();
+    let got = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut vis as *mut RECT).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if got.is_ok() {
+        let x = (vis.left - rect.left).clamp(0, width - 1);
+        let y = (vis.top - rect.top).clamp(0, height - 1);
+        let w = (vis.right - vis.left).clamp(1, width - x);
+        let h = (vis.bottom - vis.top).clamp(1, height - y);
+        if (x, y, w, h) != (0, 0, width, height) {
+            img = image::imageops::crop_imm(&img, x as u32, y as u32, w as u32, h as u32).to_image();
+        }
+    }
+    img.save(out_path)?;
+    Ok(())
+}
+
+/// Captures what is actually on screen around `hwnd` (its window rect grown by `margin_dip`
+/// on every side), composited by DWM: transparency, shadows and whatever sits behind.
+/// Used for transparent, topmost surfaces, where `PrintWindow` has no real alpha.
+pub fn capture_screen_around_hwnd_png(hwnd_raw: isize, margin_dip: i32, out_path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(hwnd_raw != 0, "Cannot capture null HWND");
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.context("GetWindowRect failed")?;
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let m = (margin_dip as f64 * if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 }).round() as i32;
+    let (x, y) = (rect.left - m, rect.top - m);
+    let width = (rect.right - rect.left + 2 * m).max(1);
+    let height = (rect.bottom - rect.top + 2 * m).max(1);
+
+    let screen_dc = unsafe { GetDC(None) };
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width,
+        biHeight: -height,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let dib: HBITMAP = unsafe {
+        CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+    }
+    .context("CreateDIBSection failed")?;
+    let old_obj = unsafe { SelectObject(mem_dc, dib.into()) };
+    let blt = unsafe {
+        BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), x, y, SRCCOPY | CAPTUREBLT)
+    };
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let rgba = if !bits_ptr.is_null() {
+        let raw = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, byte_len) };
+        let mut out = vec![0u8; byte_len];
+        for (dst, src) in out.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        out
+    } else {
+        vec![0u8; byte_len]
+    };
+    unsafe {
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+    blt.context("BitBlt from the screen failed")?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .context("Failed to construct RgbaImage")?
+        .save(out_path)?;
+    Ok(())
+}
+
+/// Returns `true` when Windows apps should use dark mode (`AppsUseLightTheme == 0`),
+/// defaulting to dark mode if the personalization registry key cannot be read.
+pub fn is_windows_dark_mode() -> bool {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+    else {
+        return true;
+    };
+    let light: u32 = key.get_value("AppsUseLightTheme").unwrap_or(0);
+    light == 0
+}
+
+/// Shows a modal native Win32 error dialog so fatal GUI startup failures are visible even under
+/// `windows_subsystem = "windows"` without an attached console.
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    let msg_w: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_hmodule_used(_: HMODULE) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_hwnd_helpers_are_safe() {
+        apply_rounded_corners_and_theme(0, true);
+        let _ = apply_window_chrome(
+            0,
+            true,
+            WindowCornerStyle::RoundSmall,
+            WindowBackdropStyle::Mica,
+        );
+        set_window_dark_attribute(0, false);
+        assert!(!set_exclude_from_capture(0, true));
+        restore_or_focus_hwnd(0);
+        update_maximize_button_rect(0, 10.0, 0.0, 46.0, 32.0);
+        show_window_system_menu(0);
+    }
+
+    #[test]
+    fn detects_windows_theme_and_build_without_panicking() {
+        let _dark = is_windows_dark_mode();
+        let build = windows_build_number();
+        assert!(build > 0 || build == 0);
+        assert_eq!(theme_background_rgba(true), (22, 26, 31, 255));
+        assert_eq!(theme_background_rgba(false), (255, 255, 255, 255));
+    }
+
+    #[test]
+    fn monitor_work_area_for_primary_resolves() {
+        let area = monitor_work_area_for_active_context(0);
+        if let Some(a) = area {
+            assert!(a.work_w > 0.0 && a.work_h > 0.0);
+            assert!(a.full_w >= a.work_w && a.full_h >= a.work_h);
+            assert!(a.scale >= 1.0);
+        }
+    }
+
+    #[test]
+    fn frameless_hit_test_handles_edges_corners_and_max_button() {
+        let max_rect = Some((982, 0, 1028, 32));
+        // Resize corners
+        assert_eq!(
+            hit_test_frameless_rect(2, 2, 1080, 740, 6, false, true, max_rect),
+            Some(HTTOPLEFT as isize)
+        );
+        assert_eq!(
+            hit_test_frameless_rect(1078, 738, 1080, 740, 6, false, true, max_rect),
+            Some(HTBOTTOMRIGHT as isize)
+        );
+        // Resize edges
+        assert_eq!(
+            hit_test_frameless_rect(1, 200, 1080, 740, 6, false, true, max_rect),
+            Some(HTLEFT as isize)
+        );
+        assert_eq!(
+            hit_test_frameless_rect(500, 738, 1080, 740, 6, false, true, max_rect),
+            Some(HTBOTTOM as isize)
+        );
+        // Maximize button returns HTMAXBUTTON even when maximized
+        assert_eq!(
+            hit_test_frameless_rect(1000, 16, 1080, 740, 6, false, true, max_rect),
+            Some(HTMAXBUTTON as isize)
+        );
+        assert_eq!(
+            hit_test_frameless_rect(1000, 16, 1080, 740, 6, true, true, max_rect),
+            Some(HTMAXBUTTON as isize)
+        );
+        // Maximized disables edge resizing
+        assert_eq!(
+            hit_test_frameless_rect(1, 200, 1080, 740, 6, true, true, max_rect),
+            None
+        );
+        // Client interior returns None
+        assert_eq!(
+            hit_test_frameless_rect(400, 200, 1080, 740, 6, false, true, max_rect),
+            None
+        );
+    }
+}

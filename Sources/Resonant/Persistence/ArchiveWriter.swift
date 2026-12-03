@@ -86,7 +86,7 @@ final class ArchiveWriter {
     /// Tests pause a summary render here, before it takes the day lock.
     var beforeDailySummaryGenerationForTesting: (@Sendable () async -> Void)?
 
-    private let appSupportRoot: URL
+    let appSupportRoot: URL
     private let archiveRoot: URL
 
     /// Tests pin the time zone that day folders and file names use.
@@ -237,7 +237,10 @@ final class ArchiveWriter {
     @discardableResult
     func writeMeeting(session: CompletedMeetingSession, entry: MeetingEntry, summary: String? = nil) async -> MeetingWriteResult {
         let parts = DateParts(session.startedAt, calendar: activeCalendar)
-        let baseName = baseName(for: session.startedAt, id: session.id)
+        // An offline import can lose its revision while these files are being written.
+        // Its cleanup must only ever remove files created by this transcription attempt.
+        let archiveID = session.mobileInput == nil ? session.id : UUID()
+        let baseName = baseName(for: session.startedAt, id: archiveID)
         let dayDir = parts.dayDirectory(under: archiveRoot)
         let target = PendingSummaryTarget(dayDir: dayDir, dateString: parts.dateString)
 
@@ -299,32 +302,392 @@ final class ArchiveWriter {
         return markdownRelativePath
     }
 
+    struct StagedSyncMarkdown: Sendable {
+        let temporaryURL: URL
+        let relativePath: String
+        fileprivate let dateString: String
+    }
+
+    /// The temporary file has no archive entry name and is on the destination volume.
+    func stageSyncMarkdown(meetingID: UUID, startedAt: Date, markdown: String) async throws -> StagedSyncMarkdown {
+        let parts = DateParts(startedAt, calendar: activeCalendar)
+        let day = parts.dayDirectory(under: archiveRoot)
+        let name = baseName(for: startedAt, id: meetingID) + ".md"
+        let staged = StagedSyncMarkdown(
+            temporaryURL: day.appendingPathComponent(".sync-" + UUID().uuidString),
+            relativePath: parts.relativePath + "/" + name,
+            dateString: parts.dateString
+        )
+        try await Task.detached(priority: .utility) {
+            try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+            try markdown.write(to: staged.temporaryURL, atomically: true, encoding: .utf8)
+        }.value
+        return staged
+    }
+
+    /// Called synchronously after the revision check. Keep the prior file until the row is durable.
+    func commitSyncMarkdown(_ staged: StagedSyncMarkdown, saveRow: () throws -> Void) throws {
+        let destination = resolveAppSupportPath(staged.relativePath)
+        let day = destination.deletingLastPathComponent()
+        let original = resolveAppSupportPath(Self.originalTranscriptRelativePath(for: staged.relativePath))
+        let backup = day.appendingPathComponent(".sync-backup-" + UUID().uuidString)
+        try Self.dayMutationLock.withLock {
+            let hadPrevious = fm.fileExists(atPath: destination.path)
+            if hadPrevious {
+                try fm.linkItem(at: destination, to: backup)
+            }
+            guard rename(staged.temporaryURL.path, destination.path) == 0 else {
+                let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                if hadPrevious { try? fm.removeItem(at: backup) }
+                throw error
+            }
+            var createdOriginal = false
+            do {
+                if !fm.fileExists(atPath: original.path) {
+                    try fm.copyItem(at: destination, to: original)
+                    createdOriginal = true
+                }
+                try saveRow()
+            } catch {
+                if hadPrevious {
+                    guard rename(backup.path, destination.path) == 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                } else {
+                    try fm.removeItem(at: destination)
+                }
+                if createdOriginal { try fm.removeItem(at: original) }
+                throw error
+            }
+            Self.lockImmutableFile(at: original)
+            if hadPrevious { try? fm.removeItem(at: backup) }
+        }
+        scheduleDailySummaryUpdate(for: PendingSummaryTarget(dayDir: day, dateString: staged.dateString))
+    }
+
     // MARK: - Immutable original & refined meeting transcripts
 
+    nonisolated static let originalTranscriptSuffix = ".original.md"
+    nonisolated static let refinedTranscriptSuffix = ".refined.md"
+
+    struct RefinedOverlayStem: Hashable, Sendable {
+        let directoryURL: URL
+        let exactStem: String
+    }
+
+    nonisolated static func resolveAppSupportPath(
+        _ path: String,
+        appSupportRoot: URL = AppSupportPaths.resonantRoot()
+    ) -> URL {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("file://"), let fileURL = URL(string: trimmed), fileURL.isFileURL {
+            return fileURL
+        }
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed)
+        }
+        return appSupportRoot.appendingPathComponent(trimmed)
+    }
+
+    /// Strictly validates a UUID overlay version token (`<stem>.<uuid>.refined.md`),
+    /// rejecting any dots, path separators, or whitespace in addition to requiring
+    /// `UUID(uuidString:) != nil`.
+    nonisolated static func isValidRefinedOverlayUUIDToken(_ token: String) -> Bool {
+        guard !token.isEmpty,
+              !token.contains("."),
+              !token.contains("/"),
+              !token.contains("\\"),
+              token.trimmingCharacters(in: .whitespacesAndNewlines) == token
+        else {
+            return false
+        }
+        return UUID(uuidString: token) != nil
+    }
+
+    /// Extracts the exact meeting filename stem (without directory) from a meeting archive
+    /// filename (`.md`, `.original.md`, or bare stem) or from a refined overlay filename
+    /// (`<stem>.refined.md` or `<stem>.<UUID>.refined.md`, stripping `.<UUID>` ONLY when
+    /// the middle token strictly parses via `UUID(uuidString:)`).
+    nonisolated static func exactMeetingStem(fromFileName fileName: String) -> String {
+        if fileName.hasSuffix(refinedTranscriptSuffix) {
+            let withoutSuffix = String(fileName.dropLast(refinedTranscriptSuffix.count))
+            if let lastDot = withoutSuffix.lastIndex(of: ".") {
+                let candidateToken = String(withoutSuffix[withoutSuffix.index(after: lastDot)...])
+                let candidateStem = String(withoutSuffix[..<lastDot])
+                if !candidateStem.isEmpty, isValidRefinedOverlayUUIDToken(candidateToken) {
+                    return candidateStem
+                }
+            }
+            return withoutSuffix
+        }
+        if fileName.hasSuffix(originalTranscriptSuffix) {
+            return String(fileName.dropLast(originalTranscriptSuffix.count))
+        }
+        if fileName.hasSuffix(".md") {
+            return String(fileName.dropLast(".md".count))
+        }
+        return fileName
+    }
+
+    /// Strips `.original.md`, `.<UUID>.refined.md`, `.refined.md`, or `.md` from a relative
+    /// or absolute path while preserving its directory prefix verbatim.
+    private nonisolated static func exactMeetingPathStem(for path: String) -> String {
+        if path.hasSuffix(refinedTranscriptSuffix) {
+            let withoutSuffix = String(path.dropLast(refinedTranscriptSuffix.count))
+            let lastSlash = withoutSuffix.lastIndex(of: "/")
+            let fileNameStart = lastSlash.map { withoutSuffix.index(after: $0) } ?? withoutSuffix.startIndex
+            let fileNamePart = withoutSuffix[fileNameStart...]
+            if let lastDot = fileNamePart.lastIndex(of: ".") {
+                let candidateToken = String(fileNamePart[fileNamePart.index(after: lastDot)...])
+                let candidateStem = fileNamePart[..<lastDot]
+                if !candidateStem.isEmpty, isValidRefinedOverlayUUIDToken(candidateToken) {
+                    return String(withoutSuffix[..<lastDot])
+                }
+            }
+            return withoutSuffix
+        }
+        if path.hasSuffix(originalTranscriptSuffix) {
+            return String(path.dropLast(originalTranscriptSuffix.count))
+        }
+        if path.hasSuffix(".md") {
+            return String(path.dropLast(".md".count))
+        }
+        return path
+    }
+
     nonisolated static func originalTranscriptRelativePath(for markdownPath: String) -> String {
-        if markdownPath.hasSuffix(".original.md") {
-            return markdownPath
-        }
-        if markdownPath.hasSuffix(".refined.md") {
-            return String(markdownPath.dropLast(".refined.md".count)) + ".original.md"
-        }
-        if markdownPath.hasSuffix(".md") {
-            return String(markdownPath.dropLast(".md".count)) + ".original.md"
-        }
-        return markdownPath + ".original.md"
+        "\(exactMeetingPathStem(for: markdownPath))\(originalTranscriptSuffix)"
     }
 
     nonisolated static func refinedTranscriptRelativePath(for markdownPath: String) -> String {
-        if markdownPath.hasSuffix(".refined.md") {
-            return markdownPath
+        "\(exactMeetingPathStem(for: markdownPath))\(refinedTranscriptSuffix)"
+    }
+
+    /// Generates a unique refined transcript overlay path (`<stem>.<uuid>.refined.md`)
+    /// so repeat refinements never clobber a previously committed refined overlay in place
+    /// before SwiftData commits the updated pointer.
+    nonisolated static func uniqueRefinedTranscriptRelativePath(
+        for markdownPath: String,
+        id: UUID = UUID()
+    ) -> String {
+        "\(exactMeetingPathStem(for: markdownPath)).\(id.uuidString.lowercased())\(refinedTranscriptSuffix)"
+    }
+
+    /// Resolves the directory and exact meeting stem used to match refined overlays on disk.
+    /// Prefers `archivePath` (`MeetingEntry.markdownPath`), falling back to `refinedTranscriptPath`
+    /// when `archivePath` is nil or empty (stripping `.<UUID>.refined.md` only when the middle
+    /// token strictly parses via `UUID(uuidString:)`, or `.refined.md`), and finally to
+    /// `originalTranscriptPath` if both are nil/empty.
+    nonisolated static func exactRefinedOverlayStem(
+        archivePath: String?,
+        refinedTranscriptPath: String?,
+        originalTranscriptPath: String? = nil,
+        appSupportRoot: URL = AppSupportPaths.resonantRoot()
+    ) -> RefinedOverlayStem? {
+        if let trimmedArchive = archivePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedArchive.isEmpty {
+            let url = resolveAppSupportPath(trimmedArchive, appSupportRoot: appSupportRoot)
+            let stem = exactMeetingStem(fromFileName: url.lastPathComponent)
+            if !stem.isEmpty {
+                return RefinedOverlayStem(
+                    directoryURL: url.deletingLastPathComponent(),
+                    exactStem: stem
+                )
+            }
         }
-        if markdownPath.hasSuffix(".original.md") {
-            return String(markdownPath.dropLast(".original.md".count)) + ".refined.md"
+        if let trimmedRefined = refinedTranscriptPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedRefined.isEmpty,
+           trimmedRefined.hasSuffix(refinedTranscriptSuffix) {
+            let url = resolveAppSupportPath(trimmedRefined, appSupportRoot: appSupportRoot)
+            let stem = exactMeetingStem(fromFileName: url.lastPathComponent)
+            if !stem.isEmpty {
+                return RefinedOverlayStem(
+                    directoryURL: url.deletingLastPathComponent(),
+                    exactStem: stem
+                )
+            }
         }
-        if markdownPath.hasSuffix(".md") {
-            return String(markdownPath.dropLast(".md".count)) + ".refined.md"
+        if let trimmedOriginal = originalTranscriptPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedOriginal.isEmpty {
+            let url = resolveAppSupportPath(trimmedOriginal, appSupportRoot: appSupportRoot)
+            let stem = exactMeetingStem(fromFileName: url.lastPathComponent)
+            if !stem.isEmpty {
+                return RefinedOverlayStem(
+                    directoryURL: url.deletingLastPathComponent(),
+                    exactStem: stem
+                )
+            }
         }
-        return markdownPath + ".refined.md"
+        return nil
+    }
+
+    /// Returns `true` iff `fileName` is a refined overlay belonging to `exactStem`:
+    /// - Legacy: `<exactStem>.refined.md`
+    /// - UUID-versioned: `<exactStem>.<uuid>.refined.md` where `<uuid>` strictly parses via
+    ///   `UUID(uuidString:)` and contains no dots or path separators.
+    nonisolated static func matchesRefinedOverlayFileName(
+        _ fileName: String,
+        forExactStem exactStem: String
+    ) -> Bool {
+        guard !exactStem.isEmpty else { return false }
+        if fileName == "\(exactStem)\(refinedTranscriptSuffix)" {
+            return true
+        }
+        let prefix = "\(exactStem)."
+        guard fileName.hasPrefix(prefix), fileName.hasSuffix(refinedTranscriptSuffix) else {
+            return false
+        }
+        let middleStart = fileName.index(fileName.startIndex, offsetBy: prefix.count)
+        let middleEnd = fileName.index(fileName.endIndex, offsetBy: -refinedTranscriptSuffix.count)
+        guard middleStart < middleEnd else { return false }
+        let middle = String(fileName[middleStart..<middleEnd])
+        return isValidRefinedOverlayUUIDToken(middle)
+    }
+
+    nonisolated static func isFileNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain,
+           nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain,
+           nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isFileNotFoundError(underlying)
+        }
+        return false
+    }
+
+    /// Lists all refined transcript overlays on disk belonging to this exact meeting stem,
+    /// plus any explicit `refinedTranscriptPath` (in case it resides outside the derived
+    /// archive directory). Missing directories (`ENOENT` / `NSFileReadNoSuchFileError`)
+    /// are treated as clean; any other directory-listing error throws.
+    ///
+    /// To prevent filename ambiguity when a sibling meeting literally has a stem ending in
+    /// `.<UUID>` (e.g. `a.<UUID>.md` with legacy overlay `a.<UUID>.refined.md`), any
+    /// `<exactStem>.<UUID>.refined.md` candidate is skipped if a sibling archive
+    /// `<exactStem>.<UUID>.md` or `<exactStem>.<UUID>.original.md` exists in the directory,
+    /// or if its resolved path matches another surviving meeting's active `refinedTranscriptPath`.
+    nonisolated static func refinedOverlayURLs(
+        archivePath: String?,
+        refinedTranscriptPath: String?,
+        originalTranscriptPath: String? = nil,
+        survivingRefinedPaths: Set<String> = [],
+        protectedFiles: ProtectedFileSet? = nil,
+        appSupportRoot: URL = AppSupportPaths.resonantRoot(),
+        fileManager: FileManager = .default
+    ) throws -> [URL] {
+        var urlsByStandardizedPath: [String: URL] = [:]
+        let protectedStandardizedPaths = Set(
+            survivingRefinedPaths.compactMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                return resolveAppSupportPath(trimmed, appSupportRoot: appSupportRoot).standardizedFileURL.path
+            }
+        )
+
+        if let stem = exactRefinedOverlayStem(
+            archivePath: archivePath,
+            refinedTranscriptPath: refinedTranscriptPath,
+            originalTranscriptPath: originalTranscriptPath,
+            appSupportRoot: appSupportRoot
+        ) {
+            do {
+                let entries = try fileManager.contentsOfDirectory(
+                    at: stem.directoryURL,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                let siblingFileNames = Set(entries.map(\.lastPathComponent))
+                let legacyExactFileName = "\(stem.exactStem)\(refinedTranscriptSuffix)"
+                for entryURL in entries {
+                    let fileName = entryURL.lastPathComponent
+                    guard matchesRefinedOverlayFileName(fileName, forExactStem: stem.exactStem) else {
+                        continue
+                    }
+                    let standardizedPath = entryURL.standardizedFileURL.path
+                    if protectedStandardizedPaths.contains(standardizedPath)
+                        || protectedFiles?.contains(entryURL) == true {
+                        continue
+                    }
+                    if fileName != legacyExactFileName {
+                        let candidateLiteralStem = String(fileName.dropLast(refinedTranscriptSuffix.count))
+                        if siblingFileNames.contains("\(candidateLiteralStem).md")
+                            || siblingFileNames.contains("\(candidateLiteralStem)\(originalTranscriptSuffix)") {
+                            continue
+                        }
+                    }
+                    urlsByStandardizedPath[standardizedPath] = entryURL
+                }
+            } catch {
+                if !isFileNotFoundError(error) {
+                    throw error
+                }
+            }
+        }
+
+        if let trimmedRefined = refinedTranscriptPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedRefined.isEmpty,
+           trimmedRefined.hasSuffix(refinedTranscriptSuffix) {
+            let explicitURL = resolveAppSupportPath(trimmedRefined, appSupportRoot: appSupportRoot)
+            let standardizedPath = explicitURL.standardizedFileURL.path
+            if !protectedStandardizedPaths.contains(standardizedPath)
+                && protectedFiles?.contains(explicitURL) != true {
+                urlsByStandardizedPath[standardizedPath] = explicitURL
+            }
+        }
+
+        return urlsByStandardizedPath.values.sorted { $0.path < $1.path }
+    }
+
+    /// Removes all refined transcript overlays belonging to this exact meeting stem (active,
+    /// legacy, superseded UUID, and staged UUID overlays) plus any explicit `refinedTranscriptPath`
+    /// outside the derived archive directory. Never touches `.original.md` or `<stem>.md`.
+    /// Missing files/directories (`ENOENT`) are treated as already clean; any other listing or
+    /// removal error throws.
+    nonisolated static func removeRefinedOverlays(
+        archivePath: String?,
+        refinedTranscriptPath: String?,
+        originalTranscriptPath: String? = nil,
+        excludingPath: String? = nil,
+        survivingRefinedPaths: Set<String> = [],
+        appSupportRoot: URL = AppSupportPaths.resonantRoot(),
+        fileManager: FileManager = .default,
+        beforeRemoveItem: (@Sendable (URL) throws -> Void)? = nil
+    ) throws {
+        let excludedStandardizedPath: String? = {
+            guard let trimmed = excludingPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { return nil }
+            return resolveAppSupportPath(trimmed, appSupportRoot: appSupportRoot).standardizedFileURL.path
+        }()
+
+        let overlayURLs = try refinedOverlayURLs(
+            archivePath: archivePath,
+            refinedTranscriptPath: refinedTranscriptPath,
+            originalTranscriptPath: originalTranscriptPath,
+            survivingRefinedPaths: survivingRefinedPaths,
+            appSupportRoot: appSupportRoot,
+            fileManager: fileManager
+        )
+
+        for url in overlayURLs {
+            if let excludedStandardizedPath,
+               url.standardizedFileURL.path == excludedStandardizedPath {
+                continue
+            }
+            guard url.lastPathComponent.hasSuffix(refinedTranscriptSuffix) else { continue }
+            try beforeRemoveItem?(url)
+            restoreWritePermissionsIfNeeded(at: url)
+            do {
+                try fileManager.removeItem(at: url)
+            } catch {
+                if !isFileNotFoundError(error) {
+                    throw error
+                }
+            }
+        }
     }
 
     /// Writes the immutable `.original.md` vault snapshot once and locks it
@@ -371,13 +734,16 @@ final class ArchiveWriter {
         }.value
     }
 
-    /// Writes a refined meeting transcript overlay (`<stem>.refined.md`) while
-    /// guaranteeing that `<stem>.original.md` is preserved immutably.
+    /// Writes a refined meeting transcript overlay (`<stem>.<uuid>.refined.md` by default,
+    /// or `<stem>.refined.md` when `useUniquePath` is `false`) while guaranteeing that
+    /// `<stem>.original.md` is preserved immutably and any previously committed refined
+    /// overlay remains intact until SwiftData commits the new path.
     func writeRefinedMeetingTranscript(
         markdownPath: String,
         existingOriginalPath: String? = nil,
         refinedTranscriptBody: String,
-        modelLabel: String
+        modelLabel: String,
+        useUniquePath: Bool = true
     ) async -> MeetingRefinementWriteResult {
         let normalizedBody = Self.normalizedRefinedTranscriptBody(refinedTranscriptBody)
         guard !normalizedBody.isEmpty else {
@@ -399,7 +765,9 @@ final class ArchiveWriter {
             )
         }
 
-        let refinedRelativePath = Self.refinedTranscriptRelativePath(for: markdownPath)
+        let refinedRelativePath = useUniquePath
+            ? Self.uniqueRefinedTranscriptRelativePath(for: markdownPath)
+            : Self.refinedTranscriptRelativePath(for: markdownPath)
         let refinedURL = resolveAppSupportPath(refinedRelativePath)
         let trimmedModel = modelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveModel = trimmedModel.isEmpty ? "Local AI" : trimmedModel
@@ -446,17 +814,49 @@ final class ArchiveWriter {
     @discardableResult
     func removeRefinedMeetingTranscript(refinedPath: String) async -> Bool {
         let trimmed = refinedPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasSuffix(".refined.md") else { return false }
+        guard trimmed.hasSuffix(Self.refinedTranscriptSuffix) else { return false }
         let url = resolveAppSupportPath(trimmed)
         return await Task.detached(priority: .utility) { () -> Bool in
             let fm = FileManager.default
-            guard fm.fileExists(atPath: url.path) else { return true }
+            Self.restoreWritePermissionsIfNeeded(at: url)
             do {
                 try fm.removeItem(at: url)
                 return true
             } catch {
+                if Self.isFileNotFoundError(error) {
+                    return true
+                }
                 Logger.resonant("ArchiveWriter")
                     .error("Failed to remove refined transcript: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+        }.value
+    }
+
+    /// Deletes all `.refined.md` overlays belonging to the exact meeting stem (active,
+    /// legacy, superseded UUID, and staged UUID overlays) plus any explicit `refinedPath`
+    /// outside the derived archive directory. Never touches `.original.md` or `<stem>.md`.
+    @discardableResult
+    func removeAllRefinedMeetingTranscripts(
+        archivePath: String?,
+        refinedPath: String?,
+        originalTranscriptPath: String? = nil,
+        excludingPath: String? = nil
+    ) async -> Bool {
+        let root = appSupportRoot
+        return await Task.detached(priority: .utility) { () -> Bool in
+            do {
+                try Self.removeRefinedOverlays(
+                    archivePath: archivePath,
+                    refinedTranscriptPath: refinedPath,
+                    originalTranscriptPath: originalTranscriptPath,
+                    excludingPath: excludingPath,
+                    appSupportRoot: root
+                )
+                return true
+            } catch {
+                Logger.resonant("ArchiveWriter")
+                    .error("Failed to remove refined transcript overlays: \(error.localizedDescription, privacy: .public)")
                 return false
             }
         }.value
@@ -1069,10 +1469,7 @@ final class ArchiveWriter {
     }
 
     private func resolveAppSupportPath(_ relativePath: String) -> URL {
-        if relativePath.hasPrefix("/") {
-            return URL(fileURLWithPath: relativePath)
-        }
-        return appSupportRoot.appendingPathComponent(relativePath)
+        Self.resolveAppSupportPath(relativePath, appSupportRoot: appSupportRoot)
     }
 
     private func formatDuration(_ seconds: Double) -> String {

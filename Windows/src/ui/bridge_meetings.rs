@@ -1,0 +1,726 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use crate::app_state::{play_wav_file_background, AppState, HostEvent, Surface};
+use crate::db::{ActionItem, WebhookDeliveryDTO};
+use crate::meetings::{
+    detect_running_meeting, parse_transcript_markdown, CompanionMode,
+    MeetingSummaryStyle, SectionKind, SectionSpec,
+};
+use crate::organization::{add_to_folder, create_folder, ensure_built_in_folders};
+use crate::settings::SECRET_MEETING_WEBHOOK;
+use crate::ui::bridge::{opt_bool, opt_str, req_str, BridgeError};
+use crate::win32::shell::{
+    open_url, open_windows_calendar_settings, pick_open_files, reveal_in_explorer, FileDialogFilter,
+};
+
+pub async fn handle(
+    state: Arc<AppState>,
+    _surface: Surface,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, BridgeError> {
+    match method {
+        "companion.mode" => {
+            let mode = req_str(params, "mode")?;
+            let is_active_capture = state
+                .meeting
+                .lock()
+                .map(|m| m.is_active_or_starting())
+                .unwrap_or(false);
+            let s = state.settings.snapshot();
+            let normalized = if mode == "close" {
+                if is_active_capture && s.meeting_indicator_style == "screenEdge" {
+                    "dock".to_string()
+                } else {
+                    "closed".to_string()
+                }
+            } else {
+                mode.clone()
+            };
+            if let Ok(mut c) = state.companion.lock() {
+                c.set_mode(&normalized);
+            }
+            state.emit_host(HostEvent::SetCompanionMode(normalized.clone()));
+            if normalized != "closed" {
+                state.push_to(
+                    Surface::Companion,
+                    "companion.mode",
+                    json!({ "mode": normalized }),
+                );
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "meetings.today" => {
+            let mut today = state.meetings_today_dto();
+            if today.get("live").is_some_and(|v| v.is_object()) {
+                let (eid, elabel) = state.live_ai_engine_summary().await;
+                if let Some(obj) = today.get_mut("live").and_then(Value::as_object_mut) {
+                    obj.insert("aiEngineId".to_string(), json!(eid));
+                    obj.insert("aiEngineLabel".to_string(), json!(elabel));
+                }
+            }
+            Ok(today)
+        }
+        "meetings.record" => {
+            let event_id = opt_str(params, "eventId");
+            let st = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || st.start_meeting(event_id.as_deref(), false))
+                .await
+                .map_err(|e| BridgeError::new(e.to_string()))?
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(res)
+        }
+        "meetings.joinAndRecord" => {
+            let event_id = opt_str(params, "eventId");
+            if let Some(ref eid) = event_id {
+                if let Some(url) = state
+                    .calendar
+                    .todays_events()
+                    .into_iter()
+                    .find(|e| e.id == *eid)
+                    .and_then(|e| e.url)
+                {
+                    let _ = open_url(&url);
+                }
+            } else if let Some(det) = detect_running_meeting().and_then(|d| d.conferencing_url) {
+                let _ = open_url(&det);
+            }
+            let st = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || st.start_meeting(event_id.as_deref(), false))
+                .await
+                .map_err(|e| BridgeError::new(e.to_string()))?
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(res)
+        }
+        "meetings.stop" => {
+            let st = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || st.stop_meeting())
+                .await
+                .map_err(|e| BridgeError::new(e.to_string()))?
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(res)
+        }
+        "meetings.dismiss" => {
+            let mut close_companion = false;
+            if let Ok(mut m) = state.meeting.lock() {
+                if m.phase == Some(crate::meetings::MeetingPhase::Error) {
+                    m.clear_error();
+                } else if m.phase == Some(crate::meetings::MeetingPhase::Saved) {
+                    *m = crate::meetings::MeetingRecorderState::default();
+                    close_companion = true;
+                }
+            }
+            if let Some(det) = detect_running_meeting() {
+                if let Ok(mut d) = state.dismissed_meeting_keys.lock() {
+                    if !d.contains(&det.app_name) {
+                        d.push(det.app_name);
+                    }
+                }
+            }
+            let close_detect = state
+                .companion
+                .lock()
+                .map(|mut c| {
+                    if c.mode == CompanionMode::Detect || close_companion {
+                        c.set_mode("closed");
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if close_detect {
+                state.emit_host(HostEvent::SetCompanionMode("closed".to_string()));
+            }
+            state.push("meeting.changed", Value::Null);
+            Ok(state.meetings_today_dto())
+        }
+        "meetings.join" => {
+            let event_id = req_str(params, "eventId")?;
+            let url = state
+                .calendar
+                .todays_events()
+                .into_iter()
+                .find(|e| e.id == event_id)
+                .and_then(|e| e.url);
+            let opened = match url {
+                Some(u) => open_url(&u).is_ok(),
+                None => false,
+            };
+            Ok(json!({ "ok": opened }))
+        }
+        "meetings.startRoom" => {
+            let event_id = opt_str(params, "eventId");
+            let st = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || st.start_meeting(event_id.as_deref(), true))
+                .await
+                .map_err(|e| BridgeError::new(e.to_string()))?
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(res)
+        }
+        "meetings.pause" => {
+            state.toggle_meeting_pause();
+            Ok(state.meetings_today_dto())
+        }
+        "meetings.keepRecording" => {
+            let mut cleared_auto_stop = false;
+            let has_retry = state
+                .meeting
+                .lock()
+                .map(|mut m| {
+                    if m.auto_stop_at.is_some() {
+                        m.auto_stop_at = None;
+                        m.suppress_auto_stop = true;
+                        cleared_auto_stop = true;
+                    }
+                    m.phase == Some(crate::meetings::MeetingPhase::Error)
+                        && m.pending_retry.is_some()
+                })
+                .unwrap_or(false);
+            if has_retry {
+                let st = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || st.stop_meeting())
+                    .await
+                    .map_err(|e| BridgeError::new(e.to_string()))?
+                    .map_err(|e| BridgeError::new(e.to_string()))?;
+                return Ok(res);
+            }
+            if cleared_auto_stop {
+                state.push("meeting.changed", Value::Null);
+            } else {
+                state.push("meeting.changed", Value::Null);
+            }
+            Ok(state.meetings_today_dto())
+        }
+        "meetings.bookmark" => {
+            let ok = if let Ok(mut m) = state.meeting.lock() {
+                if m.is_recording() {
+                    m.add_bookmark(opt_str(params, "label"));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if ok {
+                state.push("meeting.changed", Value::Null);
+            }
+            Ok(json!({ "ok": ok }))
+        }
+        "meetings.selectMic" => {
+            let uid = opt_str(params, "uid");
+            state.settings.update(|s| {
+                s.input_device_uid = uid.clone();
+                s.follow_system_microphone = uid.is_none();
+            })?;
+            if let Ok(mut m) = state.meeting.lock() {
+                m.mic_uid = uid;
+            }
+            state.push("meeting.changed", Value::Null);
+            Ok(state.meetings_today_dto())
+        }
+        "meetings.audioSettings" => {
+            state.emit_host(HostEvent::OpenSettingsAudio);
+            Ok(json!({ "ok": true }))
+        }
+        "calendar.state" => {
+            let s = state.settings.snapshot();
+            let cs = state.calendar.load_state(s.meeting_use_calendar_hints);
+            Ok(serde_json::to_value(cs)?)
+        }
+        "calendar.connect" => {
+            state.settings.update(|s| {
+                s.meeting_use_calendar_hints = true;
+            })?;
+            let cs = state.calendar.load_state(true);
+            Ok(serde_json::to_value(cs)?)
+        }
+        "calendar.openAccounts" => {
+            let _ = open_windows_calendar_settings();
+            Ok(json!({ "ok": true }))
+        }
+        "meetings.detail" => {
+            let id = req_str(params, "id")?;
+            let rec = state
+                .store
+                .get_meeting(&id)?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            let mut detail = rec.to_detail();
+            detail.is_enhancing_notes = state
+                .enhancing_meeting_ids
+                .lock()
+                .map(|s| s.contains(&id))
+                .unwrap_or(false);
+            Ok(serde_json::to_value(detail)?)
+        }
+        "meetings.openInCalendar" => {
+            let id = req_str(params, "id")?;
+            let _target = opt_str(params, "target");
+            let rec = state
+                .store
+                .get_meeting(&id)?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            if let Some(ref url) = rec.conferencing_url {
+                let _ = open_url(url);
+                return Ok(json!({ "ok": true }));
+            }
+            Ok(json!({ "ok": false }))
+        }
+        "meetings.revealFile" => {
+            let id = req_str(params, "id")?;
+            let md = state.paths.meeting_archive_file(&id).map_err(|e| BridgeError::new(e.to_string()))?;
+            if md.exists() {
+                let _ = reveal_in_explorer(&md);
+                return Ok(json!({ "ok": true }));
+            }
+            Ok(json!({ "ok": false }))
+        }
+        "meetings.openAudio" => {
+            let id = req_str(params, "id")?;
+            let rec = state
+                .store
+                .get_meeting(&id)?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            if let Some(ref path_str) = rec.audio_path {
+                let p = PathBuf::from(path_str);
+                if p.exists() {
+                    play_wav_file_background(&p);
+                    return Ok(json!({ "ok": true }));
+                }
+            }
+            Ok(json!({ "ok": false }))
+        }
+        "meetings.recipes" => {
+            let list = state
+                .ask_template_store
+                .read()
+                .map(|s| s.all_templates())
+                .unwrap_or_default();
+            Ok(serde_json::to_value(list)?)
+        }
+        "meetings.saveRecipe" => {
+            let id = opt_str(params, "id");
+            let title = req_str(params, "title")?;
+            let prompt = req_str(params, "prompt")?;
+            let mut store = state
+                .ask_template_store
+                .write()
+                .map_err(|_| BridgeError::new("Ask template store unavailable"))?;
+            store
+                .save_custom_template(id, title, prompt)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let all = store.all_templates();
+            drop(store);
+            state.push("meeting.changed", Value::Null);
+            Ok(serde_json::to_value(all)?)
+        }
+        "meetings.deleteRecipe" => {
+            let id = req_str(params, "id")?;
+            let mut store = state
+                .ask_template_store
+                .write()
+                .map_err(|_| BridgeError::new("Ask template store unavailable"))?;
+            store
+                .delete_custom_template(&id)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let all = store.all_templates();
+            drop(store);
+            state.push("meeting.changed", Value::Null);
+            Ok(serde_json::to_value(all)?)
+        }
+        "meetings.ask" => {
+            let question = opt_str(params, "question");
+            let recipe = opt_str(params, "recipe");
+            let meeting_id = opt_str(params, "meetingId");
+            let ans = state
+                .ask_meeting(question.as_deref(), recipe.as_deref(), meeting_id.as_deref())
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(serde_json::to_value(ans)?)
+        }
+        "meetings.notes" => {
+            let text = req_str(params, "text")?;
+            let session = opt_str(params, "session");
+            let ok = state
+                .meeting
+                .lock()
+                .map(|mut m| m.update_notes(session.as_deref(), text))
+                .unwrap_or(false);
+            Ok(json!({ "ok": ok }))
+        }
+        "meetings.fileSaved" => {
+            if let Some(meeting_id) = opt_str(params, "meetingId") {
+                let dismiss = opt_bool(params, "dismiss").unwrap_or(false);
+                if dismiss {
+                    if let Ok(mut m) = state.meeting.lock() {
+                        if m.saved_meeting_id.as_deref() == Some(&meeting_id) {
+                            m.saved_filing_dismissed = true;
+                        }
+                    }
+                    state.push("meeting.changed", Value::Null);
+                } else if let Some(new_name) = opt_str(params, "newFolderName")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(folder) = create_folder(&state.store, &new_name, Some(&meeting_id)) {
+                        if let Ok(mut m) = state.meeting.lock() {
+                            if m.saved_meeting_id.as_deref() == Some(&meeting_id) {
+                                m.saved_folder_id = Some(folder.id);
+                                m.saved_folder_name = Some(folder.name);
+                                m.saved_filed_reason = None;
+                            }
+                        }
+                    }
+                    state.push("feed.changed", Value::Null);
+                    state.push("meeting.changed", Value::Null);
+                } else if let Some(folder_id) = opt_str(params, "folderId").filter(|s| !s.is_empty()) {
+                    let _ = add_to_folder(&state.store, &meeting_id, &folder_id);
+                    let fname = ensure_built_in_folders(&state.store)
+                        .ok()
+                        .and_then(|fs| fs.into_iter().find(|f| f.id == folder_id).map(|f| f.name));
+                    if let Ok(mut m) = state.meeting.lock() {
+                        if m.saved_meeting_id.as_deref() == Some(&meeting_id) {
+                            m.saved_folder_id = Some(folder_id);
+                            m.saved_folder_name = fname;
+                            m.saved_filed_reason = None;
+                        }
+                    }
+                    state.push("feed.changed", Value::Null);
+                    state.push("meeting.changed", Value::Null);
+                }
+            }
+            Ok(serde_json::to_value(state.meetings_today_dto())?)
+        }
+        "meetings.update" => {
+            let id = req_str(params, "id")?;
+            let mut rec = state
+                .store
+                .get_meeting(&id)?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            if let Some(v) = params.get("customTitle") {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        rec.title = t.to_string();
+                    }
+                }
+            }
+            if let Some(v) = params.get("userNotes") {
+                rec.user_notes = v.as_str().map(String::from);
+            }
+            if let Some(v) = params.get("postMeetingNotes") {
+                rec.post_meeting_notes = v.as_str().map(String::from);
+            }
+            if let Some(pinned) = opt_bool(params, "pinned") {
+                rec.pinned = pinned;
+            }
+            if let Some(v) = params.get("folderId") {
+                let fid = v.as_str().filter(|s| !s.is_empty()).map(String::from);
+                if let Some(ref f) = fid {
+                    let folders = ensure_built_in_folders(&state.store)
+                        .map_err(|e| BridgeError::new(e.to_string()))?;
+                    if !folders.iter().any(|x| x.id == *f) {
+                        return Err(BridgeError::new("Folder not found"));
+                    }
+                }
+                rec.folder_id = fid;
+            }
+            state.store.insert_meeting(&rec)?;
+            let _ = state.archive.write_meeting(&rec);
+            state.memory.index_meeting(&rec);
+            state.push("feed.changed", Value::Null);
+            Ok(serde_json::to_value(rec.to_detail())?)
+        }
+        "meetings.toggleActionItem" => {
+            let id = req_str(params, "id")?;
+            let mut rec = state
+                .store
+                .get_meeting(&id)?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            let item_id = opt_str(params, "actionItemId");
+            let text = req_str(params, "text")?;
+            let done_override = opt_bool(params, "done");
+
+            let mut matched = false;
+            for ai in &mut rec.action_items {
+                let id_match = item_id
+                    .as_deref()
+                    .and_then(|aid| ai.id.as_deref().map(|existing| existing == aid))
+                    .unwrap_or(false);
+                if id_match || ai.text == text {
+                    ai.done = done_override.unwrap_or(!ai.done);
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                rec.action_items.push(ActionItem {
+                    id: item_id.or_else(|| Some(Uuid::new_v4().to_string())),
+                    text,
+                    owner: opt_str(params, "owner"),
+                    due: opt_str(params, "due"),
+                    done: done_override.unwrap_or(true),
+                    seconds: params.get("seconds").and_then(Value::as_f64),
+                });
+            }
+            state.store.insert_meeting(&rec)?;
+            let _ = state.archive.write_meeting(&rec);
+            state.memory.index_meeting(&rec);
+            Ok(serde_json::to_value(rec.to_detail())?)
+        }
+        "meetings.renameSpeaker" => {
+            let id = req_str(params, "id")?;
+            let key = req_str(params, "speakerKey")?;
+            let label = req_str(params, "label")?;
+            let mut rec = state
+                .store
+                .get_meeting(&id)?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                rec.speaker_aliases.remove(&key);
+            } else {
+                rec.speaker_aliases.insert(key, trimmed.to_string());
+            }
+            state.store.insert_meeting(&rec)?;
+            let _ = state.archive.write_meeting(&rec);
+            state.memory.index_meeting(&rec);
+            Ok(serde_json::to_value(rec.to_detail())?)
+        }
+        "meetings.regenerateNotes" => {
+            let id = req_str(params, "id")?;
+            let template_id = opt_str(params, "templateId");
+            let mut rec = state
+                .store
+                .get_meeting(&id)?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            let s = state.settings.snapshot();
+            let tpl = state
+                .template_store
+                .read()
+                .map(|ts| {
+                    ts.template_for(
+                        template_id
+                            .as_deref()
+                            .or(rec.template_id.as_deref())
+                            .or(Some(&s.meeting_default_template_id)),
+                    )
+                })
+                .unwrap_or_else(|_| crate::meetings::MeetingTemplate::built_in_templates().remove(0));
+            let lines = rec
+                .refined_transcript_md
+                .as_deref()
+                .or(rec.transcript_md.as_deref())
+                .map(|md| parse_transcript_markdown(md, &rec.speaker_aliases))
+                .unwrap_or_default();
+            struct EnhancingGuard {
+                state: Arc<AppState>,
+                id: String,
+            }
+            impl Drop for EnhancingGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut set) = self.state.enhancing_meeting_ids.lock() {
+                        set.remove(&self.id);
+                    }
+                    self.state.push("meeting.changed", Value::Null);
+                }
+            }
+            if let Ok(mut set) = state.enhancing_meeting_ids.lock() {
+                set.insert(id.clone());
+            }
+            state.push("meeting.changed", Value::Null);
+            let _enhancing_guard = EnhancingGuard {
+                state: Arc::clone(&state),
+                id: id.clone(),
+            };
+            let synth = state
+                .synthesize_meeting_notes_async(
+                    &rec.title,
+                    &lines,
+                    rec.user_notes.as_deref().unwrap_or(""),
+                    &tpl,
+                    MeetingSummaryStyle::from_wire(&s.meeting_summary_style),
+                )
+                .await;
+            rec.template_id = Some(tpl.id);
+            rec.summary = Some(synth.summary);
+            rec.enhanced_notes = Some(synth.enhanced_notes);
+            rec.enhanced_notes_engine = synth.engine_name;
+            rec.action_items = synth
+                .action_items
+                .into_iter()
+                .map(|a| ActionItem {
+                    id: Some(a.id),
+                    text: a.text,
+                    owner: a.owner,
+                    due: a.due,
+                    done: a.done,
+                    seconds: a.seconds,
+                })
+                .collect();
+            state.store.insert_meeting(&rec)?;
+            let _ = state.archive.write_meeting(&rec);
+            state.memory.index_meeting(&rec);
+            let detail = rec.to_detail();
+            drop(_enhancing_guard);
+            Ok(serde_json::to_value(detail)?)
+        }
+        "meetings.importAudio" => {
+            let files = pick_open_files(
+                0,
+                "Import Meeting Audio",
+                &[FileDialogFilter {
+                    name: "WAV Audio (*.wav)".to_string(),
+                    spec: "*.wav".to_string(),
+                }],
+                false,
+            )
+            .unwrap_or_default();
+            let Some(path) = files.into_iter().next() else {
+                return Ok(json!({ "ok": false }));
+            };
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || st.import_audio_meeting_from_path(&path))
+                .await
+                .map_err(|e| BridgeError::new(e.to_string()))?
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "templates.list" => {
+            let all = state
+                .template_store
+                .read()
+                .map(|ts| ts.all_templates())
+                .unwrap_or_default();
+            Ok(serde_json::to_value(all)?)
+        }
+        "templates.save" => {
+            let id = opt_str(params, "id");
+            let name = req_str(params, "name")?;
+            let summary = opt_str(params, "summary").unwrap_or_default();
+            let raw_sections = params
+                .get("sections")
+                .and_then(Value::as_array)
+                .ok_or_else(|| BridgeError::new("Malformed parameters"))?;
+            let sections: Vec<SectionSpec> = raw_sections
+                .iter()
+                .filter_map(|v| {
+                    let obj = v.as_object()?;
+                    let title = obj.get("title")?.as_str()?.to_string();
+                    let guidance = obj
+                        .get("guidance")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sid = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("section")
+                        .to_string();
+                    let kind = match obj.get("kind").and_then(Value::as_str).unwrap_or("custom") {
+                        "overview" => SectionKind::Overview,
+                        "topics" => SectionKind::Topics,
+                        "key_points" => SectionKind::KeyPoints,
+                        "decisions" => SectionKind::Decisions,
+                        "action_items" => SectionKind::ActionItems,
+                        "questions" => SectionKind::Questions,
+                        "blockers" => SectionKind::Blockers,
+                        _ => SectionKind::Custom,
+                    };
+                    Some(SectionSpec {
+                        id: sid,
+                        title,
+                        guidance,
+                        kind,
+                    })
+                })
+                .collect();
+            let mut ts = state
+                .template_store
+                .write()
+                .map_err(|_| BridgeError::new("Template store locked"))?;
+            ts.save_custom_template(id, name, summary, sections)?;
+            Ok(serde_json::to_value(ts.all_templates())?)
+        }
+        "templates.delete" => {
+            let id = req_str(params, "id")?;
+            let mut ts = state
+                .template_store
+                .write()
+                .map_err(|_| BridgeError::new("Template store locked"))?;
+            ts.delete_custom_template(&id)?;
+            Ok(serde_json::to_value(ts.all_templates())?)
+        }
+        "webhooks.deliveries" => {
+            let list = state.store.list_webhook_deliveries(Some(50))?;
+            Ok(serde_json::to_value(list)?)
+        }
+        "webhooks.retry" => {
+            let id = req_str(params, "id")?;
+            let s = state.settings.snapshot();
+            if s.hipaa_mode || !s.meeting_webhook_enabled || s.meeting_webhook_url.trim().is_empty() {
+                return Err(BridgeError::new(
+                    "Meeting webhooks are disabled or blocked in HIPAA Mode.",
+                ));
+            }
+            if let Some(prev) = state.store.get_webhook_delivery(&id)? {
+                if prev.webhook_url.trim() != s.meeting_webhook_url.trim() {
+                    return Err(BridgeError::new(
+                        "Webhook destination changed since the original attempt.",
+                    ));
+                }
+                let Some(ref mid) = prev.meeting_id else {
+                    return Err(BridgeError::new(
+                        "Original meeting reference is unavailable for this delivery.",
+                    ));
+                };
+                let Some(meeting) = state.store.get_meeting(mid)? else {
+                    return Err(BridgeError::new(
+                        "Original meeting record no longer exists to reconstruct webhook payload.",
+                    ));
+                };
+                let secret = state
+                    .settings
+                    .get_secret(SECRET_MEETING_WEBHOOK)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let payload = json!({
+                    "event": prev.event,
+                    "meeting": meeting.to_detail(),
+                    "retriedFromDeliveryId": prev.id,
+                    "timestamp": Utc::now().to_rfc3339(),
+                });
+                let res = state
+                    .webhooks
+                    .deliver(&s.meeting_webhook_url, &secret, &prev.event, &payload)
+                    .await;
+                let updated = WebhookDeliveryDTO {
+                    id: prev.id,
+                    meeting_id: prev.meeting_id,
+                    event: prev.event,
+                    webhook_url: s.meeting_webhook_url,
+                    state: res.state,
+                    attempts: prev.attempts + 1,
+                    last_error: res.last_error,
+                    last_status_code: res.last_status_code.map(|c| c as i64),
+                    created_at: prev.created_at,
+                    last_attempt_at: res.last_attempt_at,
+                    next_attempt_at: None,
+                };
+                state.store.upsert_webhook_delivery(&updated)?;
+            }
+            let _keep: HashMap<String, String> = HashMap::new();
+            let list = state.store.list_webhook_deliveries(Some(50))?;
+            Ok(serde_json::to_value(list)?)
+        }
+        _ => Err(BridgeError::new("Unhandled meetings bridge method")),
+    }
+}

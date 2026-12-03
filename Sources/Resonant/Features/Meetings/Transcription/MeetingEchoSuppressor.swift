@@ -49,11 +49,9 @@ enum MeetingEchoSuppressor {
         similarityThreshold: Double = 0.78,
         minimumWordCount: Int = 4
     ) -> Bool {
-        let words = mic.text.split(separator: " ")
-        guard words.count >= minimumWordCount else { return false }
-
-        let micWords = normalizedWords(mic.text)
-        guard !micWords.isEmpty else { return false }
+        let micTokens = normalizedTokens(mic.text)
+        guard micTokens.count >= minimumWordCount else { return false }
+        let micWords = Set(micTokens)
 
         // Search system utterances in reverse (most recent first) for efficiency
         for sys in systemUtterances.reversed() {
@@ -66,13 +64,23 @@ enum MeetingEchoSuppressor {
                 continue
             }
 
-            let sysWords = normalizedWords(sys.text)
+            let sysTokens = normalizedTokens(sys.text)
+            // Enforce minimum word evidence on both sides before similarity
+            // or subset checks so 1-word system utterances (e.g. "no") never
+            // erase repeated mic phrases like "no no no no".
+            guard sysTokens.count >= minimumWordCount else { continue }
+            let sysWords = Set(sysTokens)
+
+            // Check Jaccard similarity
             if jaccard(micWords, sysWords) >= similarityThreshold {
                 return true
             }
 
-            if micWords.isSubset(of: sysWords)
-                || (sysWords.count >= minimumWordCount && sysWords.isSubset(of: micWords)) {
+            // Also check subset containment with overlap ratio
+            let smaller = min(micWords.count, sysWords.count)
+            let larger = max(micWords.count, sysWords.count)
+            if smaller * 2 >= larger,
+               micWords.isSubset(of: sysWords) || sysWords.isSubset(of: micWords) {
                 return true
             }
         }
@@ -82,12 +90,10 @@ enum MeetingEchoSuppressor {
 
     // MARK: - Private
 
-    private static func normalizedWords(_ text: String) -> Set<String> {
-        Set(
-            text.lowercased()
-                .components(separatedBy: .alphanumerics.inverted)
-                .filter { !$0.isEmpty }
-        )
+    private static func normalizedTokens(_ text: String) -> [String] {
+        text.lowercased()
+            .components(separatedBy: .alphanumerics.inverted)
+            .filter { !$0.isEmpty }
     }
 
     private static func jaccard(_ a: Set<String>, _ b: Set<String>) -> Double {

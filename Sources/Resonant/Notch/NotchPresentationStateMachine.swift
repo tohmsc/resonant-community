@@ -8,10 +8,16 @@ struct NotchAutoDismiss {
 struct NotchPresentationRequest {
     let state: NotchOverlayState
     let autoDismiss: NotchAutoDismiss?
+    let bypassesErrorHold: Bool
 
-    init(state: NotchOverlayState, autoDismiss: NotchAutoDismiss? = nil) {
+    init(
+        state: NotchOverlayState,
+        autoDismiss: NotchAutoDismiss? = nil,
+        bypassesErrorHold: Bool = false
+    ) {
         self.state = state
         self.autoDismiss = autoDismiss
+        self.bypassesErrorHold = bypassesErrorHold
     }
 }
 
@@ -30,7 +36,7 @@ enum NotchErrorPresentationPolicy {
         case .transcription, .microphone:
             .seconds(7)
         case .model:
-            .seconds(4)
+            .seconds(6)
         case .generic:
             .seconds(3)
         case .meetingSystemAudio:
@@ -66,7 +72,7 @@ struct NotchPresentationStateMachine {
             return .display(request)
         }
 
-        if request.state.interruptsVisibleError {
+        if request.bypassesErrorHold || request.state.interruptsVisibleError {
             clearErrorHold()
             return .display(request)
         }
@@ -112,7 +118,16 @@ private extension NotchOverlayState {
         switch self {
         case .recording:
             return true
-        case .idle, .processing, .done, .notice, .error, .hotMic, .command:
+        case .processing(_, let stage):
+            return stage.hasPrefix("Opening")
+        case .command(let stage):
+            switch stage {
+            case .listening, .awaitingFollowUp:
+                return true
+            case .thinking, .result:
+                return false
+            }
+        case .idle, .done, .notice, .error, .hotMic:
             return false
         }
     }

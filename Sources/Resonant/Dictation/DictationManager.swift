@@ -140,7 +140,7 @@ final class DictationManager {
             let retirement = streaming.cancel()
             await retirement?.value
             releaseCaptureModel()
-            audioRecorder.streamingAudio.reset()
+            audioRecorder.prepareStreamingCapture(enabled: false)
             throw error
         }
         recordingURL = url
@@ -340,23 +340,29 @@ final class DictationManager {
         modelRegistry.retainForUse(transcriber)
         defer { modelRegistry.releaseAfterUse(transcriber) }
         // The capture was accepted while the model was still preparing (launch/
-        // wake bursts). The audio is safely on disk — wait briefly for the
-        // in-flight registry load instead of failing the user's words, and
-        // avoid racing it with the transcriber's own self-load.
-        if !transcriber.isLoaded, modelRegistry.preparationState.isPreparing {
-            onModelWaitBegan?()
-            latencyLogger?.mark("modelWaitStart")
-            let deadline = Date().addingTimeInterval(DictationModelReadinessPolicy.stopWaitSeconds)
-            while DictationModelReadinessPolicy.shouldKeepWaiting(
-                isLoaded: transcriber.isLoaded,
-                isPreparing: modelRegistry.preparationState.isPreparing,
-                now: Date(),
-                deadline: deadline
-            ) {
-                try cancellationToken.check()
-                try? await Task.sleep(nanoseconds: DictationModelReadinessPolicy.pollIntervalNanoseconds)
+        // wake bursts or right after switching models). The audio is safely on
+        // disk — join or kick the single serialized ModelRegistry preparation so
+        // stop-time waits for it cleanly instead of racing a duplicate self-load.
+        if !transcriber.isLoaded, transcriber.id == modelRegistry.active?.id {
+            if !modelRegistry.preparationState.isPreparing, transcriber.isDownloaded {
+                Task { try? await self.modelRegistry.prepareActive(source: .dictationStart, joinInFlight: true) }
+                await Task.yield()
             }
-            latencyLogger?.mark("modelWaitEnd")
+            if modelRegistry.preparationState.isPreparing {
+                onModelWaitBegan?()
+                latencyLogger?.mark("modelWaitStart")
+                let deadline = Date().addingTimeInterval(DictationModelReadinessPolicy.stopWaitSeconds)
+                while DictationModelReadinessPolicy.shouldKeepWaiting(
+                    isLoaded: transcriber.isLoaded,
+                    isPreparing: modelRegistry.preparationState.isPreparing,
+                    now: Date(),
+                    deadline: deadline
+                ) {
+                    try cancellationToken.check()
+                    try? await Task.sleep(nanoseconds: DictationModelReadinessPolicy.pollIntervalNanoseconds)
+                }
+                latencyLogger?.mark("modelWaitEnd")
+            }
         }
         let canonicalSamples: [Float]?
         do {
@@ -501,6 +507,7 @@ final class DictationManager {
                 throw DictationError.transcriptionTimedOut
             }
             try cancellationToken.check()
+            modelRegistry.noteModelLoadedIfReady(transcriber)
             latencyLogger?.mark("txEnd")
             latencyLogger?.streamingOutcome = streaming.lastOutcome
             // An empty full-clip decode on a short capture gets one voiced-window
@@ -768,7 +775,7 @@ final class DictationManager {
         let pendingAudioFinalization: Task<Void, Never>? = (recorderRetirement != nil || streamingRetirement != nil) ? Task {
             await recorderRetirement?.value
             await streamingRetirement?.value
-            self.audioRecorder.streamingAudio.reset()
+            self.audioRecorder.prepareStreamingCapture(enabled: false)
             self.releaseCaptureModel()
         } : nil
         if pendingAudioFinalization == nil { releaseCaptureModel() }

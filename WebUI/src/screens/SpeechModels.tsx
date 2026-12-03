@@ -1,0 +1,623 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { call, type DictationModel, type FullSettings, type MeetingModel } from "../bridge";
+import { Icons } from "../components/Icons";
+import { byNewest, formatReleased, releasedOn, sharedWeightsOf } from "../modelCatalog";
+import {
+  languageCoverage,
+  languageLabel,
+  modelSupportsLanguage,
+  normalizeLanguage,
+  recommendDictationModels,
+  recommendMeetingModel,
+} from "../modelRecommend";
+import { SettingsHead } from "./Settings";
+import {
+  CardError,
+  ListSkeleton,
+  MakerLogo,
+  RemoveButton,
+  cleanDescription,
+  dictationAction,
+  meetingAction,
+  pct,
+  splitName,
+  useMeetingSwitch,
+  useModels,
+  type ModelsApi,
+} from "./SettingsModels";
+import "../screens.css";
+import "./speech-models.css";
+import { thisDevice } from "../platform";
+
+// Settings › Speech Models.
+//  1. Your setup: the language you speak, the one recommended setup for it,
+//     and which model does each job (dictation, meetings) with a switcher.
+//  2. Dictation models and Meeting models: every model, newest first, on one
+//     column grid (model · languages · released · size · action). Models that
+//     don't officially support your language fold away under the list.
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
+
+const LANGUAGE_CHOICES = [
+  "auto", "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "fi", "pl", "cs", "el", "hu", "ro", "tr", "ru",
+  "ar", "hi", "ja", "ko", "zh", "yue", "th", "vi", "id", "ms", "fil", "fa",
+];
+
+type AnyModel = DictationModel | MeetingModel;
+
+const modelName = (m: AnyModel) => splitName(m.displayName).name;
+const isBetaName = (m: AnyModel) => splitName(m.displayName).beta;
+const unavailable = (m: AnyModel) => ("unavailableReason" in m ? m.unavailableReason ?? null : null);
+
+/** "~600 MB" → 600 (MB), for the "x to download" total. */
+function sizeInMB(label: string): number {
+  const m = /([\d.,]+)\s*(MB|GB)/i.exec(label);
+  if (!m) return 0;
+  const n = parseFloat(m[1].replace(",", "."));
+  return /gb/i.test(m[2]) ? n * 1000 : n;
+}
+
+function formatMB(mb: number): string {
+  return mb >= 1000 ? `${(mb / 1000).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`;
+}
+
+/** A model's languages as labels, the spoken one first, then A–Z. */
+function languageNames(m: AnyModel, lang: string): string[] {
+  const codes = Array.from(new Set((m.supportedLanguages ?? []).map((c) => normalizeLanguage(c))));
+  return codes
+    .sort((a, b) => (a === lang ? -1 : b === lang ? 1 : languageLabel(a).localeCompare(languageLabel(b))))
+    .map((c) => languageLabel(c));
+}
+
+/** "English", "18 languages", or "—" when the app doesn't know. */
+function languageSummary(m: AnyModel): string {
+  const langs = m.supportedLanguages ?? [];
+  if (langs.length === 1) return languageLabel(langs[0]);
+  return languageCoverage(m) || "—";
+}
+
+// ── 1. Your setup ─────────────────────────────────────────────────────────
+
+/** A "Switch" button over a native model menu. Models for other languages are
+ *  grouped last so the menu reads as "what fits you" first. */
+function Switcher({
+  label,
+  value,
+  models,
+  recId,
+  lang,
+  disabled,
+  onPick,
+}: {
+  label: string;
+  value: string;
+  models: AnyModel[];
+  recId?: string;
+  lang: string;
+  disabled?: boolean;
+  onPick: (id: string) => void;
+}) {
+  const text = (m: AnyModel) => {
+    const parts = [modelName(m)];
+    if (m.id === recId) parts.push("best fit");
+    if (unavailable(m)) parts.push(`unavailable on ${thisDevice()}`);
+    else if (!m.isDownloaded) parts.push(`${m.sizeLabel.replace(/^~\s?/, "")} download`);
+    return parts.join(" · ");
+  };
+  const sorted = byNewest(models);
+  const fits = lang === "auto" ? sorted : sorted.filter((m) => modelSupportsLanguage(m, lang));
+  const rest = lang === "auto" ? [] : sorted.filter((m) => !modelSupportsLanguage(m, lang));
+  const option = (m: AnyModel) => <option key={m.id} value={m.id} disabled={Boolean(unavailable(m))}>{text(m)}</option>;
+
+  return (
+    <span className={"sm-switch btn s sm" + (disabled ? " off" : "")}>
+      Switch<Icons.chevDown />
+      <select
+        aria-label={label}
+        value={value}
+        disabled={disabled}
+        onChange={(e) => { if (e.target.value && e.target.value !== value) onPick(e.target.value); }}
+      >
+        {!value && <option value="">Choose a model</option>}
+        {rest.length > 0 ? (
+          <>
+            <optgroup label={`Supports ${languageLabel(lang)}`}>{fits.map(option)}</optgroup>
+            <optgroup label="Other languages">{rest.map(option)}</optgroup>
+          </>
+        ) : (
+          fits.map(option)
+        )}
+      </select>
+    </span>
+  );
+}
+
+/** One job on the controller: which model does it, its state, and a switcher. */
+export function SlotRow({
+  kind,
+  model,
+  isBest,
+  meta,
+  progress,
+  error,
+  switcher,
+}: {
+  kind: string;
+  model: AnyModel | null;
+  isBest: boolean;
+  meta: string;
+  progress: number | null;
+  error?: string | null;
+  switcher: ReactNode;
+}) {
+  return (
+    <div className="sm-slot">
+      <span className="sm-slot-k eyebrow">{kind}</span>
+      {model ? <MakerLogo model={model} /> : <span className="mdl-logo" aria-hidden="true" />}
+      <div className="sm-slot-w">
+        <b>
+          {model ? modelName(model) : "No model chosen"}
+          {isBest && <span className="mdl-tag best is-active">Best fit</span>}
+          {model && isBetaName(model) && <span className="mdl-tag beta">Beta</span>}
+        </b>
+        <small>{meta}</small>
+        {progress !== null && (
+          <span className="mdl-bar" role="progressbar" aria-label={`${kind} model download`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
+            <span style={{ width: pct(progress) }} />
+          </span>
+        )}
+        {error && <small className="sm-slot-err" role="alert">{error}</small>}
+      </div>
+      {switcher}
+    </div>
+  );
+}
+
+// ── 2. The catalog ────────────────────────────────────────────────────────
+
+function CatalogHead() {
+  return (
+    <div className="cat-head" aria-hidden="true">
+      <span />
+      <span>Model</span>
+      <span>Languages</span>
+      <span>Released</span>
+      <span className="r">Size</span>
+      <span />
+      <span />
+    </div>
+  );
+}
+
+export function CatalogRow({
+  m,
+  lang,
+  best,
+  action,
+  remove,
+  progress,
+  error,
+}: {
+  m: AnyModel;
+  lang: string;
+  best: boolean;
+  action: ReactNode;
+  remove?: ReactNode;
+  progress: { value: number; text?: string | null } | null;
+  error?: string | null;
+}) {
+  const [open, setOpen] = useState(false);
+  const name = modelName(m);
+  const names = languageNames(m, lang);
+  const fits = lang === "auto" || modelSupportsLanguage(m, lang);
+  const off = unavailable(m);
+  const released = formatReleased(releasedOn(m.id));
+  const detailId = `cat-langs-${m.id}`;
+  const desc = off ?? cleanDescription(m.description);
+
+  return (
+    <li className={"cat-row" + (m.isActive ? " active" : "") + (off ? " off" : "")} aria-current={m.isActive ? "true" : undefined}>
+      <MakerLogo model={m} />
+      <div className="cat-w">
+        <b className="mdl-name">
+          {name}
+          {best && <span className={"mdl-tag best" + (m.isActive ? " is-active" : "")}>Best fit</span>}
+          {isBetaName(m) && <span className="mdl-tag beta">Beta</span>}
+          {!fits && <span className="mdl-tag mismatch">No {languageLabel(lang)}</span>}
+        </b>
+        {desc && <small className="mdl-desc">{desc}</small>}
+        <small className="cat-meta-narrow">{released} · {m.sizeLabel}</small>
+      </div>
+      <span className="cat-langs-cell">
+        {names.length > 1 ? (
+          <button
+            type="button"
+            className="cat-langs-btn"
+            aria-label={`${languageSummary(m)} for ${name}`}
+            aria-expanded={open}
+            aria-controls={open ? detailId : undefined}
+            onClick={() => setOpen((o) => !o)}
+          >
+            {languageSummary(m)}
+            <span className={"sm-chev" + (open ? " open" : "")} aria-hidden="true"><Icons.chev /></span>
+          </button>
+        ) : (
+          <span className="cat-langs-one">{languageSummary(m)}</span>
+        )}
+      </span>
+      <span className="cat-date">{released}</span>
+      <span className="mdl-size">{m.sizeLabel}</span>
+      <span className="mdl-act">{action}</span>
+      <span className="mdl-rm-cell">{remove}</span>
+      {open && (
+        <p className="cat-langs" id={detailId}>
+          {names.map((n, i) => (
+            <span key={n} className={i === 0 && lang !== "auto" && fits ? "on" : undefined}>{n}</span>
+          ))}
+        </p>
+      )}
+      {progress && (
+        <div className="mdl-prog" role="progressbar" aria-label={`${name} download`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.value * 100)}>
+          <span className="mdl-bar"><span style={{ width: pct(progress.value) }} /></span>
+          <small className="mdl-status">{progress.text || "Downloading…"}</small>
+        </div>
+      )}
+      {error && !progress && <small className="mdl-err" role="alert">{error}</small>}
+    </li>
+  );
+}
+
+/** One catalog card: newest first; models that don't cover `lang` fold away. */
+function Catalog<M extends AnyModel>({
+  title,
+  desc,
+  models,
+  lang,
+  recId,
+  row,
+}: {
+  title: string;
+  desc: string;
+  models: M[] | null;
+  lang: string;
+  recId?: string;
+  row: (m: M, best: boolean) => ReactNode;
+}) {
+  const [showOthers, setShowOthers] = useState(false);
+  const sorted = models ? byNewest(models) : [];
+  // The model in use always stays visible, even when it doesn't fit.
+  const fits = lang === "auto" ? sorted : sorted.filter((m) => m.isActive || modelSupportsLanguage(m, lang));
+  const others = lang === "auto" ? [] : sorted.filter((m) => !m.isActive && !modelSupportsLanguage(m, lang));
+
+  return (
+    <div className="set-card">
+      <span className="eyebrow">{title}</span>
+      <p className="set-card-desc">{desc}</p>
+      {!models ? (
+        <ListSkeleton rows={4} />
+      ) : (
+        <>
+          <CatalogHead />
+          <ul className="cat-list">{fits.map((m) => row(m, m.id === recId))}</ul>
+          {others.length > 0 && (
+            <div className="sm-more">
+              <button type="button" className="sm-disclose" aria-expanded={showOthers} onClick={() => setShowOthers((o) => !o)}>
+                <span className={"sm-chev" + (showOthers ? " open" : "")} aria-hidden="true"><Icons.chev /></span>
+                {showOthers
+                  ? "Hide models for other languages"
+                  : `${others.length} more ${others.length === 1 ? "model doesn’t" : "models don’t"} support ${languageLabel(lang)}`}
+              </button>
+              {showOthers && <ul className="cat-list">{others.map((m) => row(m, false))}</ul>}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function dictationRow(m: DictationModel, best: boolean, lang: string, api: ModelsApi) {
+  const busy = api.models?.isDictationBusy ?? false;
+  return (
+    <CatalogRow
+      key={m.id}
+      m={m}
+      lang={lang}
+      best={best}
+      action={dictationAction(m, api)}
+      remove={
+        m.isDownloaded && !m.isDownloading && m.sizeBytes > 0 ? (
+          <RemoveButton
+            label={`Remove ${modelName(m)} download`}
+            disabled={busy || api.pending !== null}
+            onClick={() => api.run("models.deleteDictation", m.id)}
+          />
+        ) : null
+      }
+      progress={m.isDownloading ? { value: m.downloadProgress, text: m.statusText } : null}
+      error={m.error}
+    />
+  );
+}
+
+function meetingRow(m: MeetingModel, best: boolean, lang: string, api: ModelsApi) {
+  return (
+    <CatalogRow
+      key={m.id}
+      m={m}
+      lang={lang}
+      best={best}
+      action={meetingAction(m, api)}
+      progress={m.isDownloading ? { value: m.downloadProgress, text: "Downloading…" } : null}
+      error={m.error}
+    />
+  );
+}
+
+// ── the screen ────────────────────────────────────────────────────────────
+
+export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
+  const api = useModels();
+  const { models, error, reload, pending, run } = api;
+  const { switchTo, waitingFor } = useMeetingSwitch(api);
+  const [s, setS] = useState<FullSettings | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  /** "Use recommended" in progress: the models it still has to put in place,
+   *  dictation first, then meetings. */
+  const [setup, setSetup] = useState<{ dict: string | null; meet: string | null } | null>(null);
+  /** The last meeting command the setup sent, so each is sent once. */
+  const sent = useRef<string | null>(null);
+
+  const loadSettings = useCallback(() => {
+    call("settings.full")
+      .then((next) => { setS(next); setSettingsError(null); })
+      .catch((e) => setSettingsError(errorText(e)));
+  }, []);
+
+  useEffect(loadSettings, [loadSettings]);
+
+  const setLanguage = useCallback(async (code: string) => {
+    setS((prev) => (prev ? { ...prev, transcriptionLanguage: code } : prev));
+    try {
+      const next = await call("settings.update", { patch: { transcriptionLanguage: code } });
+      setS({ ...next, transcriptionLanguage: code });
+    } catch (e) {
+      setSettingsError(errorText(e));
+    }
+  }, []);
+
+  const lang = normalizeLanguage(s?.transcriptionLanguage);
+  const label = languageLabel(lang);
+  const dictRec = models ? recommendDictationModels(models.dictation, lang) : null;
+  const meetRec = models ? recommendMeetingModel(models.meeting, lang) : null;
+  const dictBusy = models?.isDictationBusy ?? false;
+  const meetingBusy = Boolean(models?.isMeetingDownloading);
+  const locked = Boolean(models?.isMeetingRecording);
+  const choices = LANGUAGE_CHOICES.includes(lang) ? LANGUAGE_CHOICES : [lang, ...LANGUAGE_CHOICES];
+
+  const activeDict = models?.dictation.find((m) => m.isActive) ?? null;
+  const activeMeet = models?.meeting.find((m) => m.isActive) ?? null;
+  const dictIsBest = Boolean(dictRec && activeDict?.id === dictRec.model.id && activeDict.isDownloaded);
+  const meetIsBest = Boolean(meetRec && activeMeet?.id === meetRec.model.id && activeMeet.isDownloaded);
+  const needsDict = Boolean(dictRec && !dictIsBest);
+  const needsMeet = Boolean(meetRec && !meetIsBest);
+
+  // Drive "Use recommended" from the live snapshot, never from a command's
+  // reply: Swift answers a download before it has started, so a reply can look
+  // idle. Dictation must be active and on disk before meetings move, since both
+  // can share one set of weights and Swift runs one download at a time.
+  useEffect(() => {
+    if (!setup || !models || pending !== null) return;
+    if (setup.dict) {
+      const d = models.dictation.find((x) => x.id === setup.dict);
+      if (!d || (d.error && !d.isDownloading)) { setSetup(null); return; }
+      if (d.isActive && d.isDownloaded && !d.isDownloading && !models.isDictationBusy) setSetup({ ...setup, dict: null });
+      return;
+    }
+    const m = setup.meet ? models.meeting.find((x) => x.id === setup.meet) : null;
+    if (!m || m.unavailableReason) { setSetup(null); return; }
+    if (m.isActive && m.isDownloaded) { setSetup(null); return; }
+    if (m.error && sent.current && !m.isDownloading) { setSetup(null); return; }
+    if (m.isDownloading || models.isMeetingDownloading || models.isDictationBusy) return;
+    const step = m.isDownloaded ? `select:${m.id}` : `download:${m.id}`;
+    if (sent.current === step) return;
+    // Switching waits for the recording to end; the setup stays queued until then.
+    if (m.isDownloaded && models.isMeetingRecording) return;
+    sent.current = step;
+    void run(m.isDownloaded ? "models.selectMeeting" : "models.downloadMeeting", m.id).then((ok) => {
+      if (!ok) setSetup(null);
+    });
+  }, [setup, models, pending, run]);
+
+  const pickDictation = useCallback((id: string) => {
+    const m = models?.dictation.find((x) => x.id === id);
+    if (m) void run(m.isDownloaded ? "models.selectDictation" : "models.downloadDictation", m.id);
+  }, [models, run]);
+
+  const pickMeeting = useCallback((id: string) => {
+    const m = models?.meeting.find((x) => x.id === id);
+    if (m) switchTo(m);
+  }, [models, switchTo]);
+
+  const applyRecommended = useCallback(() => {
+    if (!dictRec && !meetRec) return;
+    sent.current = null;
+    setSetup({ dict: needsDict && dictRec ? dictRec.model.id : null, meet: needsMeet && meetRec ? meetRec.model.id : null });
+    if (needsDict && dictRec) {
+      const d = dictRec.model;
+      void run(d.isDownloaded ? "models.selectDictation" : "models.downloadDictation", d.id).then((ok) => {
+        if (!ok) setSetup(null);
+      });
+    }
+  }, [needsDict, needsMeet, dictRec, meetRec, run]);
+
+  const applying = setup !== null;
+  // Nothing can run now: only meetings need changing and a recording is on.
+  const blocked = !needsDict && locked;
+  const missingDict = needsDict && dictRec && !dictRec.model.isDownloaded ? dictRec.model : null;
+  const missingMeet = needsMeet && meetRec && !meetRec.model.isDownloaded ? meetRec.model : null;
+  const toDownloadMB = (missingDict ? sizeInMB(missingDict.sizeLabel) : 0)
+    + (missingMeet && !(missingDict && sharedWeightsOf(missingMeet.id) === missingDict.id) ? sizeInMB(missingMeet.sizeLabel) : 0);
+
+  let banner: ReactNode = null;
+  if (models) {
+    if (!dictRec && !meetRec) {
+      banner = (
+        <div className="sm-best">
+          <div className="sm-best-w">
+            <b>No local model supports {label} yet</b>
+            <small>Choose Auto-detect to use a model that recognizes many languages.</small>
+          </div>
+        </div>
+      );
+    } else if (!needsDict && !needsMeet) {
+      banner = (
+        <div className="sm-best done" role="status">
+          <span className="sm-best-ic" aria-hidden="true"><Icons.check /></span>
+          <div className="sm-best-w">
+            <b>You’re on the best setup for {label}</b>
+            <small>{dictRec?.reason ?? meetRec?.reason}</small>
+          </div>
+        </div>
+      );
+    } else {
+      const picks = [
+        needsDict && dictRec ? `${modelName(dictRec.model)} for dictation` : null,
+        needsMeet && meetRec ? `${modelName(meetRec.model)} for meetings` : null,
+      ].filter(Boolean).join(" and ");
+      banner = (
+        <div className="sm-best">
+          <div className="sm-best-w">
+            <b>Recommended for {label}</b>
+            <small>
+              {picks}.{toDownloadMB > 0 ? ` ${formatMB(toDownloadMB)} to download.` : ""}
+              {needsMeet && locked ? " Meetings can switch once the recording ends." : ""}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="btn p sm"
+            disabled={applying || blocked || !s || dictBusy || meetingBusy || pending !== null}
+            onClick={applyRecommended}
+          >
+            {applying ? "Setting up…" : "Use recommended"}
+          </button>
+        </div>
+      );
+    }
+  }
+
+  const dictMeta = (() => {
+    if (!activeDict) return "Pick a model to start dictating.";
+    if (activeDict.isDownloading) return activeDict.statusText || `Downloading… ${pct(activeDict.downloadProgress)}`;
+    if (!activeDict.isDownloaded) return `Not downloaded · ${activeDict.sizeLabel}`;
+    return [languageSummary(activeDict), activeDict.sizeLabel, activeDict.isLoaded ? "Ready" : null].filter(Boolean).join(" · ");
+  })();
+
+  const switchingId = waitingFor ?? (setup && !setup.dict ? setup.meet : null);
+  const switching = switchingId ? models?.meeting.find((m) => m.id === switchingId) ?? null : null;
+  const meetMeta = (() => {
+    if (switching) {
+      return switching.isDownloading
+        ? `Downloading ${modelName(switching)}… ${pct(switching.downloadProgress)}`
+        : `Switching to ${modelName(switching)}…`;
+    }
+    if (!activeMeet) return "Pick a model for meeting transcripts.";
+    if (locked) return "Recording now. You can switch once it ends.";
+    if (activeMeet.isDownloading) return `Downloading… ${pct(activeMeet.downloadProgress)}`;
+    return [languageSummary(activeMeet), activeMeet.sizeLabel].filter(Boolean).join(" · ");
+  })();
+
+  return (
+    <section className="col set-page sm-page">
+      <SettingsHead title="Speech Models" sub={`Local models for dictation and meeting transcripts. Free, offline, and on ${thisDevice()}.`} onBack={onBack} />
+
+      {(error || settingsError) && (
+        <CardError text={error ?? settingsError ?? ""} onRetry={() => { reload(); if (settingsError) loadSettings(); }} />
+      )}
+
+      <div className="set-body">
+        <div className="set-card">
+          <div className="sm-setup-h">
+            <span className="eyebrow">Your setup</span>
+            <label className="sm-lang">
+              <span>I speak</span>
+              <span className="set-select-wrap">
+                <select className="set-select" disabled={!s} value={lang} onChange={(e) => void setLanguage(e.target.value)}>
+                  {choices.map((c) => <option key={c} value={c}>{languageLabel(c)}</option>)}
+                </select>
+                <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+              </span>
+            </label>
+          </div>
+
+          {!models ? (
+            <ListSkeleton rows={2} />
+          ) : (
+            <>
+              {banner}
+              <div className="sm-slots">
+                <SlotRow
+                  kind="Dictation"
+                  model={activeDict}
+                  isBest={dictIsBest}
+                  meta={dictMeta}
+                  progress={activeDict?.isDownloading ? activeDict.downloadProgress : null}
+                  error={activeDict?.error}
+                  switcher={
+                    <Switcher
+                      label="Dictation model"
+                      value={activeDict?.id ?? ""}
+                      models={models.dictation}
+                      recId={dictRec?.model.id}
+                      lang={lang}
+                      disabled={applying || dictBusy || pending !== null}
+                      onPick={pickDictation}
+                    />
+                  }
+                />
+                <SlotRow
+                  kind="Meetings"
+                  model={activeMeet}
+                  isBest={meetIsBest && !switching}
+                  meta={meetMeta}
+                  progress={switching?.isDownloading ? switching.downloadProgress : null}
+                  error={activeMeet?.error}
+                  switcher={
+                    <Switcher
+                      label="Meeting transcription model"
+                      value={activeMeet?.id ?? ""}
+                      models={models.meeting}
+                      recId={meetRec?.model.id}
+                      lang={lang}
+                      disabled={applying || locked || meetingBusy || waitingFor !== null || pending !== null}
+                      onPick={pickMeeting}
+                    />
+                  }
+                />
+              </div>
+            </>
+          )}
+        </div>
+
+        <Catalog
+          title="Dictation models"
+          desc="Turn what you say into text while you hold the key. Keep as many as you like and switch any time."
+          models={models?.dictation ?? null}
+          lang={lang}
+          recId={dictRec?.model.id}
+          row={(m, best) => dictationRow(m, best, lang, api)}
+        />
+
+        <Catalog
+          title="Meeting models"
+          desc={locked ? "Stop the current recording to switch models." : "Write live captions and the final transcript for meetings and memos."}
+          models={models?.meeting ?? null}
+          lang={lang}
+          recId={meetRec?.model.id}
+          row={(m, best) => meetingRow(m, best, lang, api)}
+        />
+      </div>
+    </section>
+  );
+}

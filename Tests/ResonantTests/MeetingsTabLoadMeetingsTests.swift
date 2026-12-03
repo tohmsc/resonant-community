@@ -24,7 +24,7 @@ final class MeetingsTabLoadMeetingsTests: XCTestCase {
             XCTAssertTrue(saved)
         }
 
-        let fetched = await store.fetchInBackground(MeetingsTabView.archivedMeetingsDescriptor)
+        let fetched = await store.fetchInBackground(MeetingListSupport.archivedMeetingsDescriptor)
         XCTAssertEqual(fetched.map(\.id), [newer.id, older.id])
     }
 
@@ -46,7 +46,7 @@ final class MeetingsTabLoadMeetingsTests: XCTestCase {
         let backgroundID = deletedInBackground.persistentModelID
 
         // The background half of `DataStore.fetchInBackground`.
-        let descriptor = MeetingsTabView.archivedMeetingsDescriptor
+        let descriptor = MeetingListSupport.archivedMeetingsDescriptor
         let ids: [PersistentIdentifier] = try await Task.detached {
             try ModelContext(container).fetch(descriptor).map(\.persistentModelID)
         }.value
@@ -68,8 +68,8 @@ final class MeetingsTabLoadMeetingsTests: XCTestCase {
         let resolved = ids.compactMap { main.model(for: $0) as? MeetingEntry }
         XCTAssertEqual(resolved.count, 3, "stale IDs still resolve to models that look live")
 
-        let liveIDs = try XCTUnwrap(MeetingsTabView.archivedMeetingIDs(in: main))
-        let listed = MeetingsTabView.listableMeetings(resolved, liveIDs: liveIDs)
+        let liveIDs = try XCTUnwrap(MeetingListSupport.archivedMeetingIDs(in: main))
+        let listed = MeetingListSupport.listableMeetings(resolved, liveIDs: liveIDs)
         // persistentModelID is safe to read on a stale model; `id` is not.
         XCTAssertEqual(listed.map(\.persistentModelID), [keptID])
     }
@@ -87,14 +87,14 @@ final class MeetingsTabLoadMeetingsTests: XCTestCase {
             XCTAssertTrue(saved)
         }
 
-        let fetched = await store.fetchInBackground(MeetingsTabView.archivedMeetingsDescriptor)
+        let fetched = await store.fetchInBackground(MeetingListSupport.archivedMeetingsDescriptor)
         main.delete(pending)
 
         // The identifier fetch must work with pending changes in the context.
-        let liveIDs = try XCTUnwrap(MeetingsTabView.archivedMeetingIDs(in: main))
+        let liveIDs = try XCTUnwrap(MeetingListSupport.archivedMeetingIDs(in: main))
         for ids in [liveIDs, nil] {
             XCTAssertEqual(
-                MeetingsTabView.listableMeetings(fetched, liveIDs: ids).map(\.persistentModelID),
+                MeetingListSupport.listableMeetings(fetched, liveIDs: ids).map(\.persistentModelID),
                 [kept.persistentModelID]
             )
         }

@@ -7,15 +7,23 @@ import Foundation
 /// the main thread) stuck waiting on this thread turns into system-wide
 /// keyboard latency, so timing out and limping on beats freezing.
 final class InputRunLoopThread {
-    private static let syncTimeout: TimeInterval = 2
+    enum SyncOutcome: Equatable {
+        case executed
+        case timedOutQueued
+        case notScheduled
+    }
+
+    private static let defaultSyncTimeout: TimeInterval = 2
 
     private let name: String
+    private let syncTimeout: TimeInterval
     private let condition = NSCondition()
     private var thread: Thread?
     private var runLoop: CFRunLoop?
 
-    init(name: String) {
+    init(name: String, syncTimeout: TimeInterval = InputRunLoopThread.defaultSyncTimeout) {
         self.name = name
+        self.syncTimeout = syncTimeout
     }
 
     /// Runs `block` on the input run loop and waits for it to finish.
@@ -23,7 +31,12 @@ final class InputRunLoopThread {
     /// the block stays queued and may still execute later.
     @discardableResult
     func performSync(_ block: @escaping (CFRunLoop) -> Void) -> Bool {
-        guard let runLoop = startIfNeeded() else { return false }
+        performSyncWithOutcome(block) == .executed
+    }
+
+    @discardableResult
+    func performSyncWithOutcome(_ block: @escaping (CFRunLoop) -> Void) -> SyncOutcome {
+        guard let runLoop = startIfNeeded() else { return .notScheduled }
         let semaphore = DispatchSemaphore(value: 0)
 
         CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) {
@@ -31,7 +44,7 @@ final class InputRunLoopThread {
             semaphore.signal()
         }
         CFRunLoopWakeUp(runLoop)
-        return semaphore.wait(timeout: .now() + Self.syncTimeout) == .success
+        return semaphore.wait(timeout: .now() + syncTimeout) == .success ? .executed : .timedOutQueued
     }
 
     func stop() {
@@ -47,10 +60,10 @@ final class InputRunLoopThread {
             semaphore.signal()
         }
         CFRunLoopWakeUp(currentRunLoop)
-        guard semaphore.wait(timeout: .now() + Self.syncTimeout) == .success else { return }
+        guard semaphore.wait(timeout: .now() + syncTimeout) == .success else { return }
 
         condition.lock()
-        let deadline = Date().addingTimeInterval(Self.syncTimeout)
+        let deadline = Date().addingTimeInterval(syncTimeout)
         while runLoop != nil {
             if !condition.wait(until: deadline) { break }
         }
@@ -69,7 +82,7 @@ final class InputRunLoopThread {
             newThread.start()
         }
 
-        let deadline = Date().addingTimeInterval(Self.syncTimeout)
+        let deadline = Date().addingTimeInterval(syncTimeout)
         while runLoop == nil {
             if !condition.wait(until: deadline) { break }
         }

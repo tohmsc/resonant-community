@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import Resonant
 
@@ -317,6 +318,98 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
             "download_failed"
         )
     }
+
+    @MainActor
+    func testConcurrentPrepareActiveWithJoinInFlightAwaitsCompletionAndSharesProgress() async throws {
+        let model = GatedReadyTranscriber()
+        var events: [(String, [String: Any])] = []
+        let registry = ModelRegistry(
+            adapters: [model],
+            downloadStallPolicy: ModelDownloadStallPolicy(
+                downloadTimeoutSeconds: 5,
+                preparingTimeoutSeconds: 5,
+                pollIntervalNanoseconds: 5_000_000,
+                loadTimeoutSeconds: 5
+            ),
+            captureAnalytics: { events.append(($0, $1)) }
+        )
+
+        let firstProgress = OSAllocatedUnfairLock<[(String, Double)]>(initialState: [])
+        let joinedProgress = OSAllocatedUnfairLock<[(String, Double)]>(initialState: [])
+        let firstTask = Task {
+            try await registry.prepareActive(source: .onboardingPrefetch, joinInFlight: true) { stage, progress in
+                firstProgress.withLock { $0.append((stage, progress)) }
+            }
+        }
+        while !registry.isDownloading {
+            await Task.yield()
+        }
+
+        let joinedTask = Task {
+            try await registry.prepareActive(source: .appLaunch, joinInFlight: true) { stage, progress in
+                joinedProgress.withLock { $0.append((stage, progress)) }
+            }
+        }
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        XCTAssertFalse(registry.activeIsReady)
+        XCTAssertEqual(events.map(\.0), ["model_prepare_started"])
+
+        model.unblockDownload()
+        try await firstTask.value
+        try await joinedTask.value
+
+        XCTAssertTrue(registry.activeIsReady)
+        XCTAssertEqual(model.downloadCallCount, 1)
+        XCTAssertEqual(events.map(\.0), ["model_prepare_started", "model_prepare_succeeded"])
+        XCTAssertFalse(firstProgress.withLock { $0.isEmpty })
+        XCTAssertFalse(joinedProgress.withLock { $0.isEmpty })
+    }
+
+    @MainActor
+    func testCancellingOneJoinedPrepareActiveWaiterLeavesRemainingWaiterActive() async throws {
+        let model = GatedReadyTranscriber()
+        var events: [(String, [String: Any])] = []
+        let registry = ModelRegistry(
+            adapters: [model],
+            downloadStallPolicy: ModelDownloadStallPolicy(
+                downloadTimeoutSeconds: 5,
+                preparingTimeoutSeconds: 5,
+                pollIntervalNanoseconds: 5_000_000,
+                loadTimeoutSeconds: 5
+            ),
+            captureAnalytics: { events.append(($0, $1)) }
+        )
+
+        let firstTask = Task {
+            try await registry.prepareActive(source: .onboardingPrefetch, joinInFlight: true)
+        }
+        while !registry.isDownloading {
+            await Task.yield()
+        }
+
+        let secondTask = Task {
+            try await registry.prepareActive(source: .appLaunch, joinInFlight: true)
+        }
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        secondTask.cancel()
+        do {
+            try await secondTask.value
+            XCTFail("Expected cancelled joined waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        XCTAssertTrue(registry.isDownloading, "Cancelling one waiter must not cancel another active waiter")
+        model.unblockDownload()
+        try await firstTask.value
+        XCTAssertTrue(registry.activeIsReady)
+        XCTAssertEqual(events.map(\.0), ["model_prepare_started", "model_prepare_succeeded"])
+    }
 }
 
 private final class ReadyTranscriber: Transcriber, @unchecked Sendable {
@@ -425,6 +518,52 @@ private final class StalledDownloadTranscriber: Transcriber, @unchecked Sendable
     }
 
     func unload() {}
+
+    func unblockDownload() {
+        gate.open()
+    }
+}
+
+private final class GatedReadyTranscriber: Transcriber, @unchecked Sendable {
+    let id = "gated-ready"
+    let displayName = "Gated Ready"
+    let description = "Blocks download until released, then becomes ready"
+    var isLoaded: Bool { lock.withLock { loaded } }
+    var isDownloaded: Bool { lock.withLock { downloaded } }
+    let requiresDownload = true
+    let downloadSizeBytes: Int64 = 1
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = []
+    let supportsAutoLanguageDetection = true
+
+    private let lock = NSLock()
+    private let gate = StalledDownloadGate()
+    private var downloaded = false
+    private var loaded = false
+    private var downloadCallCountStorage = 0
+
+    var downloadCallCount: Int { lock.withLock { downloadCallCountStorage } }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
+        lock.withLock { downloadCallCountStorage += 1 }
+        onProgress(ModelDownloadProgress(fraction: 0.2, phase: .downloading))
+        await gate.wait()
+        try Task.checkCancellation()
+        lock.withLock { downloaded = true }
+        onProgress(ModelDownloadProgress(fraction: 1.0, phase: .downloading))
+    }
+
+    func load() async throws {
+        try Task.checkCancellation()
+        lock.withLock { loaded = true }
+    }
+
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "" }
+
+    func unload() {
+        lock.withLock { loaded = false }
+    }
 
     func unblockDownload() {
         gate.open()

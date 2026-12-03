@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import LaunchAtLogin
 import KeyboardShortcuts
+import Observation
 import os
 import Sparkle
 import UserNotifications
@@ -45,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var pendingAutomaticUpdateInstall: (() -> Void)?
     private var didStartUpdater = false
     private var didPresentInstallLocationAlert = false
+    private var isDeferringTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyDockVisibility(showInDock: appState.settingsManager.showInDock, preserveKeyWindow: false)
@@ -156,6 +158,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Task { await appState.launch() }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard appState.needsDeferredTerminationForMeetingFinalization else {
+            return .terminateNow
+        }
+        if !isDeferringTermination {
+            isDeferringTermination = true
+            Task { @MainActor [weak self] in
+                await self?.appState.waitForMeetingFinalizationBeforeTermination(timeout: .seconds(15))
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MainThreadStallMonitor.shared.stop()
         devHarnessSupervisor.stop()
@@ -191,6 +207,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard let button = statusItem?.button else { return }
         button.setAccessibilityLabel("Resonant")
         updateStatusItemIcon(isRecording: appState.isRecording)
+        let anchorRect: @MainActor () -> CGRect? = { [weak self] in
+            IndicatorOverlayWindowSupport.statusBarItemAnchorRect(for: self?.statusItem?.button)
+        }
+        appState.statusItemAnchorRectProvider = anchorRect
+        appState.menuBarGlyphHost = StatusItemGlyphHost(
+            attachGlyph: { [weak self] glyph, size in
+                guard let self, let statusItem = self.statusItem, let button = statusItem.button else { return }
+                statusItem.length = size.width
+                StatusItemAppearance(
+                    image: nil,
+                    title: "",
+                    toolTip: "Resonant"
+                ).apply(to: button)
+                let yOffset = max(0, round((button.bounds.height - size.height) / 2))
+                glyph.frame = NSRect(x: 0, y: yOffset, width: size.width, height: size.height)
+                glyph.autoresizingMask = [.minYMargin, .maxYMargin]
+                if glyph.superview !== button {
+                    button.addSubview(glyph)
+                }
+            },
+            detachGlyph: { [weak self] glyph, restoreIcon in
+                glyph.removeFromSuperview()
+                guard let self else { return }
+                self.statusItem?.length = NSStatusItem.variableLength
+                if restoreIcon {
+                    self.updateStatusItemIcon(
+                        isRecording: self.appState.isRecording || self.appState.settingsManager.lowLatencyMode
+                    )
+                }
+            },
+            anchorRectProvider: anchorRect
+        )
 
         let menu = NSMenu()
         menu.delegate = self
@@ -347,10 +395,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         menu.addItem(microphoneItem)
 
-        let bottomItem = NSMenuItem(title: "Show Dictation at Bottom", action: #selector(toggleDictationAtBottom), keyEquivalent: "")
-        bottomItem.target = self
-        bottomItem.state = appState.settingsManager.dictationIndicatorAtBottom ? .on : .off
-        menu.addItem(bottomItem)
+        let indicatorItem = NSMenuItem(title: "Microphone Indicator", action: nil, keyEquivalent: "")
+        indicatorItem.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "Microphone Indicator")
+        indicatorItem.image?.size = NSSize(width: 14, height: 14)
+        indicatorItem.badge = NSMenuItemBadge(string: appState.settingsManager.dictationIndicatorStyle.shortName)
+        indicatorItem.submenu = buildDictationIndicatorMenu()
+        menu.addItem(indicatorItem)
         menu.addItem(.separator())
 
         if AppRuntime.appEnvironment == .development {
@@ -403,6 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Each image is made once, and unchanged fields are not re-assigned
     /// (APPLE-IOS-R3/10S).
     private func updateStatusItemIcon(isRecording: Bool) {
+        guard !(appState.indicatorRouter?.isStyleVisible(.menuBarGlyph) ?? false) else { return }
         guard let button = statusItem?.button else { return }
         let hasPendingRecovery = appState.pendingDeliveryRecoveryID != nil
         // A dictation waiting to be copied again adds no text beside the
@@ -545,9 +596,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return []
     }
 
-    @objc private func toggleDictationAtBottom() {
-        appState.settingsManager.dictationIndicatorAtBottom.toggle()
+    @objc private func selectDictationIndicatorStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = DictationIndicatorStyle(rawValue: raw) else { return }
+        appState.settingsManager.dictationIndicatorStyle = style
         rebuildMenu()
+    }
+
+    private func buildDictationIndicatorMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let current = appState.settingsManager.dictationIndicatorStyle
+        let hasNotchScreen = NSScreen.screens.contains { $0.safeAreaInsets.top > 0 }
+
+        let classicStyles: [DictationIndicatorStyle] = [.notch, .bottomPill, .glassOrb]
+        let microStyles: [DictationIndicatorStyle] = [
+            .caretDot,
+            .bezelSlit,
+            .menuBarGlyph,
+            .leftMarginSliver,
+            .cornerChamfer,
+            .windowCornerPip,
+        ]
+
+        func addStyleItem(_ style: DictationIndicatorStyle) {
+            let title = (style == .notch && !hasNotchScreen) ? "Top Bar" : style.displayName
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(selectDictationIndicatorStyle(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = (style == current) ? .on : .off
+            if let sizeLabel = style.sizeLabel {
+                item.badge = NSMenuItemBadge(string: sizeLabel)
+            }
+            menu.addItem(item)
+        }
+
+        classicStyles.forEach(addStyleItem)
+        menu.addItem(.separator())
+        microStyles.forEach(addStyleItem)
+        return menu
     }
 
     @objc private func fixLastIssueFromMenu() {
@@ -688,6 +779,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return
         }
 
+        if ModelDownloadNotifier.handlesNotification(identifier: notification.request.identifier) {
+            completionHandler([.banner, .list, .sound])
+            return
+        }
+
         if WordLearnPromptNotifier.isLearnPromptIdentifier(notification.request.identifier) {
             completionHandler([.banner, .list])
             return
@@ -714,6 +810,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if MicrophoneSwitchNotifier.handlesNotification(identifier: response.notification.request.identifier) {
                 if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
                     self.appState.showPrimaryWindow(selectedTab: .dictation)
+                }
+                return
+            }
+
+            if ModelDownloadNotifier.handlesNotification(identifier: response.notification.request.identifier) {
+                if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+                    self.appState.showPrimaryWindow(selectedTab: .models)
                 }
                 return
             }
@@ -818,71 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func detectedMeeting(from notification: UNNotification) -> MeetingContextDetector.DetectedMeeting? {
-        guard let appName = notification.request.content.userInfo[MeetingPromptNotifier.userInfoAppNameKey] as? String,
-              let bundleID = notification.request.content.userInfo[MeetingPromptNotifier.userInfoBundleIDKey] as? String
-        else {
-            return nil
-        }
-
-        let windowTitle =
-            (notification.request.content.userInfo[MeetingPromptNotifier.userInfoWindowTitleKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let browserURL =
-            (notification.request.content.userInfo[MeetingPromptNotifier.userInfoBrowserURLKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let calendarTitle =
-            (notification.request.content.userInfo[MeetingPromptNotifier.userInfoCalendarTitleKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let calendarID =
-            (notification.request.content.userInfo[MeetingPromptNotifier.userInfoCalendarIDKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let calendarStartTime =
-            notification.request.content.userInfo[MeetingPromptNotifier.userInfoCalendarStartDateKey] as? Double
-        let calendarEndTime =
-            notification.request.content.userInfo[MeetingPromptNotifier.userInfoCalendarEndDateKey] as? Double
-        let calendarURL =
-            (notification.request.content.userInfo[MeetingPromptNotifier.userInfoCalendarURLKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let calendarName =
-            (notification.request.content.userInfo[MeetingPromptNotifier.userInfoCalendarNameKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let organizerName =
-            (notification.request.content.userInfo[MeetingPromptNotifier.userInfoOrganizerNameKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let attendeeNames =
-            notification.request.content.userInfo[MeetingPromptNotifier.userInfoAttendeeNamesKey] as? [String] ?? []
-        let attendeeEmails =
-            notification.request.content.userInfo[MeetingPromptNotifier.userInfoAttendeeEmailsKey] as? [String] ?? []
-
-        let calendarHint: MeetingCalendarHint?
-        if let calendarTitle, !calendarTitle.isEmpty,
-           let calendarStartTime, let calendarEndTime {
-            let resolvedCalendarID = (calendarID?.isEmpty == false ? calendarID : nil) ?? UUID().uuidString
-            calendarHint = MeetingCalendarHint(
-                id: resolvedCalendarID,
-                title: calendarTitle,
-                startDate: Date(timeIntervalSince1970: calendarStartTime),
-                endDate: Date(timeIntervalSince1970: calendarEndTime),
-                organizerName: organizerName?.isEmpty == false ? organizerName : nil,
-                attendeeNames: attendeeNames,
-                attendeeEmails: attendeeEmails,
-                conferencingURL: calendarURL?.isEmpty == false ? calendarURL : nil,
-                calendarName: calendarName?.isEmpty == false ? calendarName : nil,
-                searchableText: [calendarTitle.lowercased(), calendarURL?.lowercased()]
-                    .compactMap { $0 }
-                    .joined(separator: " ")
-            )
-        } else {
-            calendarHint = nil
-        }
-
-        return MeetingContextDetector.DetectedMeeting(
-            app: MeetingApp(bundleID: bundleID, name: appName),
-            windowTitle: windowTitle?.isEmpty == false ? windowTitle : nil,
-            browserURL: browserURL?.isEmpty == false ? browserURL : nil,
-            calendarHint: calendarHint,
-            autoStartEligible: false
-        )
+        MeetingPromptNotifier.detectedMeeting(from: notification.request.content.userInfo)
     }
 
     @objc private func openHome() {
@@ -913,7 +952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         rebuildMenu()
     }
 
-    @objc private func checkForUpdates() {
+    @objc func checkForUpdates() {
         guard let updaterController else { return }
         updaterController.checkForUpdates(nil)
     }
@@ -1013,16 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return
         }
 
-        appState.settingsManager.setHotkeyBindings(
-            primary: trigger,
-            alternates: appState.settingsManager.hotkeyAlternateTriggers
-        )
-        appState.hotkeyManager.reconfigure(
-            triggers: appState.settingsManager.hotkeyTriggers,
-            mode: appState.settingsManager.hotkeyMode,
-            holdToTalkLockEnabled: appState.settingsManager.hotkeyHoldLockEnabled,
-            doubleTapLockEnabled: appState.settingsManager.hotkeyDoubleTapLockEnabled
-        )
+        appState.selectPrimaryHotkeyTrigger(trigger)
         rebuildMenu()
     }
 
@@ -1150,7 +1180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return true
     }
 
-    @objc private func exportDiagnosticReport() {
+    @objc func exportDiagnosticReport() {
         Task { @MainActor in
             let outcome = await SupportDiagnostics.exportReportInteractively()
             switch outcome {

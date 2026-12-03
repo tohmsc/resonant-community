@@ -663,12 +663,414 @@ final class AuthManagerTests: XCTestCase {
         try await authManager.applyAuthenticatedSession(tokens("a")) { _ in userA }
 
         let refreshed = await authManager.refreshSessionIfPossible(
-            refreshSession: { _ in throw URLError(.userAuthenticationRequired) },
+            refreshSession: { _ in throw ConvexAuthRemoteError.missingTokens },
             currentUser: { _ in userA }
         )
 
         XCTAssertFalse(refreshed)
         XCTAssertFalse(authManager.hasActiveRefresh)
+        XCTAssertEqual(authManager.sessionExpiredMessage, "Your session expired. Sign in again.")
+        assertNotSignedIn(authManager)
+    }
+
+    func testShouldInvalidateSessionAfterRefreshErrorClassification() {
+        // Transport, proxy/WAF HTTP, and generic server errors must NOT wipe the session.
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: CancellationError()))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: URLError(.notConnectedToInternet)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: URLError(.timedOut)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: URLError(.networkConnectionLost)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: URLError(.cannotFindHost)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: URLError(.dnsLookupFailed)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: URLError(.badServerResponse)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: URLError(.userAuthenticationRequired)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError(#"{"code":"Unauthorized"}"#, statusCode: 401)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("Unauthorized", statusCode: 401)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("Bad Gateway", statusCode: 502)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("Service Unavailable", statusCode: 503)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("Too Many Requests", statusCode: 429)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("Invalid auth server response.")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("<!DOCTYPE html><html><body>Access Denied</body></html>", statusCode: 403)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("error code: 1020", statusCode: 403)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.httpError("Bad request", statusCode: 400)))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("[Request ID: abc123] Server Error")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Internal server error")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Function execution timed out")))
+        // Non-refresh-token JWT/auth-header infra errors must not wipe the refresh token.
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Could not parse JWT")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("JWT expired")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("InvalidAuthHeader")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Unauthorized")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexError.httpError("HTTP 503")))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexError.serverError("Server Error")))
+
+        // Non-refresh error cases must not be misclassified as refresh rejections.
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.missingCurrentUser))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.invalidCredentials))
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.invalidVerificationCode))
+
+        // Definitive Convex Auth rejections MUST invalidate the session.
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.missingTokens))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.invalidRefreshToken))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Can't parse refresh token: bad")))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Invalid refresh token")))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Session expired")))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Session revoked")))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Revoked session")))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.serverError("Authenticated account not found")))
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexError.sessionExpired("expired")))
+    }
+
+    func testRefreshServerErrorClassificationTreatsMalformedTokenAsTerminalAndWellFormedAsTransient() {
+        XCTAssertTrue(ConvexAuthRemoteClient.isMalformedRefreshToken("invalid-token"))
+        XCTAssertTrue(ConvexAuthRemoteClient.isMalformedRefreshToken(""))
+        XCTAssertTrue(ConvexAuthRemoteClient.isMalformedRefreshToken("only-left|"))
+        XCTAssertTrue(ConvexAuthRemoteClient.isMalformedRefreshToken("|only-right"))
+        XCTAssertTrue(ConvexAuthRemoteClient.isMalformedRefreshToken("a|b|c"))
+        XCTAssertTrue(ConvexAuthRemoteClient.isMalformedRefreshToken("a b|session"))
+        XCTAssertFalse(ConvexAuthRemoteClient.isMalformedRefreshToken("rt_123|sess_456"))
+
+        let malformedError = ConvexAuthRemoteClient.classifyRefreshServerError(
+            refreshToken: "invalid-token",
+            errorMessage: "[Request ID: req123] Server Error"
+        )
+        XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: malformedError))
+
+        let wellFormedError = ConvexAuthRemoteClient.classifyRefreshServerError(
+            refreshToken: "rt_123|sess_456",
+            errorMessage: "[Request ID: req123] Server Error"
+        )
+        XCTAssertFalse(AuthManager.shouldInvalidateSession(afterRefreshError: wellFormedError))
+    }
+
+    func testRefreshResponseDecodingDistinguishesExplicitNullTokensFromShapeDrift() throws {
+        // Explicit `{"tokens": null}` is Convex Auth's definitive rejection signal.
+        let explicitNullData = Data(#"{"tokens":null}"#.utf8)
+        do {
+            _ = try ConvexAuthRemoteClient.decodeRefreshTokens(from: explicitNullData)
+            XCTFail("Expected missingTokens for explicit tokens:null")
+        } catch ConvexAuthRemoteError.missingTokens {
+            XCTAssertTrue(AuthManager.shouldInvalidateSession(afterRefreshError: ConvexAuthRemoteError.missingTokens))
+        }
+
+        // Absent `"tokens"` key (response-shape drift) must be treated as transient
+        // so it never wipes a valid saved refresh token.
+        let shapeDriftData = Data(#"{"session":{"id":"sess_1"}}"#.utf8)
+        do {
+            _ = try ConvexAuthRemoteClient.decodeRefreshTokens(from: shapeDriftData)
+            XCTFail("Expected transient error when tokens key is absent")
+        } catch let error as ConvexAuthRemoteError {
+            XCTAssertFalse(
+                AuthManager.shouldInvalidateSession(afterRefreshError: error),
+                "Response-shape drift without tokens key must not invalidate the session"
+            )
+        }
+
+        // Valid token payload decodes cleanly.
+        let validData = Data(#"{"tokens":{"token":"h.p.s","refreshToken":"rt_1|sess_1"}}"#.utf8)
+        let decoded = try ConvexAuthRemoteClient.decodeRefreshTokens(from: validData)
+        XCTAssertEqual(decoded, ConvexAuthTokens(token: "h.p.s", refreshToken: "rt_1|sess_1"))
+    }
+
+    func testFallbackAccessTokenToleratesClientClockSkewAndAcceptsConvexAuthAudience() {
+        let cloudURL = AppRuntime.appEnvironment.convexCloudURL()
+        let expectedIssuer = cloudURL.absoluteString.replacingOccurrences(of: ".convex.cloud", with: ".convex.site")
+        let clientNow = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // Client clock fast by 2 hours (server minted exp 1 hour ahead of server time = 1 hour behind client clock).
+        let skewedJWT = makeJWT(
+            issuer: expectedIssuer,
+            subject: "user-a|session-2",
+            algorithm: "RS256",
+            audience: "convex",
+            expiration: Int(clientNow.timeIntervalSince1970) - 3_600
+        )
+        XCTAssertTrue(
+            AuthManager.isUsableFallbackRefreshAccessToken(
+                skewedJWT,
+                expectedUserID: "user-a",
+                expectedConvexCloudURL: cloudURL,
+                now: clientNow
+            )
+        )
+
+        // Tokens expired far beyond clock-skew tolerance (e.g. 2 days ago or epoch 1) remain rejected.
+        let staleJWT = makeJWT(
+            issuer: expectedIssuer,
+            subject: "user-a|session-2",
+            algorithm: "RS256",
+            audience: "convex",
+            expiration: Int(clientNow.timeIntervalSince1970) - (48 * 3_600)
+        )
+        XCTAssertFalse(
+            AuthManager.isUsableFallbackRefreshAccessToken(
+                staleJWT,
+                expectedUserID: "user-a",
+                expectedConvexCloudURL: cloudURL,
+                now: clientNow
+            )
+        )
+
+        // Forward-compatible "convex-auth" audience is accepted.
+        let v2AudienceJWT = makeJWT(
+            issuer: expectedIssuer,
+            subject: "user-a|session-2",
+            algorithm: "RS256",
+            audience: "convex-auth",
+            expiration: Int(clientNow.timeIntervalSince1970) + 3_600
+        )
+        XCTAssertTrue(
+            AuthManager.isUsableFallbackRefreshAccessToken(
+                v2AudienceJWT,
+                expectedUserID: "user-a",
+                expectedConvexCloudURL: cloudURL,
+                now: clientNow
+            )
+        )
+    }
+
+    func testTransientRefreshFailurePreservesSessionAndRecoversLater() async throws {
+        let snapshot = snapshotAuthSettings()
+        let pending = snapshotPendingAuthDefaults()
+        defer {
+            AuthManager().logout()
+            restoreAuthSettings(snapshot)
+            restorePendingAuthDefaults(pending)
+        }
+        clearStoredAuthSettings()
+
+        let authManager = AuthManager()
+        let userA = user("a")
+        try await authManager.applyAuthenticatedSession(tokens("a")) { _ in userA }
+        let sessionA = try XCTUnwrap(authManager.activeSessionID)
+
+        let transientErrors: [Error] = [
+            URLError(.notConnectedToInternet),
+            URLError(.userAuthenticationRequired),
+            ConvexAuthRemoteError.httpError(#"{"error":"Proxy auth required"}"#, statusCode: 401),
+            ConvexAuthRemoteError.httpError("Service Unavailable", statusCode: 503),
+            ConvexAuthRemoteError.serverError("[Request ID: abc] Server Error"),
+        ]
+
+        for error in transientErrors {
+            let outcome = await authManager.refreshSessionOutcome(
+                forSessionID: sessionA,
+                refreshSession: { _ in throw error },
+                currentUser: { _ in userA }
+            )
+            XCTAssertEqual(outcome, .transientFailure, "Expected .transientFailure for \(error)")
+            XCTAssertTrue(authManager.isLoggedIn)
+            XCTAssertEqual(authManager.activeSessionID, sessionA)
+            XCTAssertEqual(authManager.userId, "user-a")
+            XCTAssertEqual(authManager.refreshToken, "refresh-a")
+            XCTAssertEqual(SettingsManager.shared.refreshToken, "refresh-a")
+            XCTAssertNil(authManager.sessionExpiredMessage)
+        }
+
+        let tokensA2 = tokens("a2")
+        let recoveredOutcome = await authManager.refreshSessionOutcome(
+            forSessionID: sessionA,
+            refreshSession: { _ in tokensA2 },
+            currentUser: { _ in userA }
+        )
+        XCTAssertEqual(recoveredOutcome, .refreshed)
+        XCTAssertTrue(authManager.isLoggedIn)
+        XCTAssertEqual(authManager.activeSessionID, sessionA)
+        XCTAssertEqual(authManager.authToken, "token-a2")
+        XCTAssertEqual(authManager.refreshToken, "refresh-a2")
+        XCTAssertEqual(SettingsManager.shared.refreshToken, "refresh-a2")
+    }
+
+    func testDefinitiveRefreshRejectionsStillSignOutCurrentSession() async throws {
+        let snapshot = snapshotAuthSettings()
+        let pending = snapshotPendingAuthDefaults()
+        defer {
+            AuthManager().logout()
+            restoreAuthSettings(snapshot)
+            restorePendingAuthDefaults(pending)
+        }
+
+        let terminalErrors: [Error] = [
+            ConvexAuthRemoteError.missingTokens,
+            ConvexAuthRemoteError.invalidRefreshToken,
+            ConvexAuthRemoteError.serverError("Can't parse refresh token: invalid-token"),
+            ConvexAuthRemoteError.serverError("Invalid refresh token"),
+        ]
+
+        for error in terminalErrors {
+            clearStoredAuthSettings()
+            let authManager = AuthManager()
+            let userA = user("a")
+            try await authManager.applyAuthenticatedSession(tokens("a")) { _ in userA }
+            let sessionA = try XCTUnwrap(authManager.activeSessionID)
+
+            let outcome = await authManager.refreshSessionOutcome(
+                forSessionID: sessionA,
+                refreshSession: { _ in throw error },
+                currentUser: { _ in userA }
+            )
+            XCTAssertEqual(outcome, .failed, "Expected .failed for \(error)")
+            XCTAssertEqual(authManager.sessionExpiredMessage, "Your session expired. Sign in again.")
+            assertNotSignedIn(authManager)
+        }
+    }
+
+    func testTransientCurrentUserLookupFailureStillPersistsRotatedRefreshTokens() async throws {
+        let snapshot = snapshotAuthSettings()
+        let pending = snapshotPendingAuthDefaults()
+        defer {
+            AuthManager().logout()
+            restoreAuthSettings(snapshot)
+            restorePendingAuthDefaults(pending)
+        }
+        clearStoredAuthSettings()
+
+        let authManager = AuthManager()
+        let userA = user("a")
+        try await authManager.applyAuthenticatedSession(tokens("a")) { _ in userA }
+        let sessionA = try XCTUnwrap(authManager.activeSessionID)
+
+        let expectedIssuer = AppRuntime.appEnvironment.convexCloudURL()
+            .absoluteString
+            .replacingOccurrences(of: ".convex.cloud", with: ".convex.site")
+        let futureExp = Int(Date().timeIntervalSince1970) + 3600
+        let validJWT = makeJWT(
+            issuer: expectedIssuer,
+            subject: "user-a|session-2",
+            algorithm: "RS256",
+            audience: "convex",
+            expiration: futureExp
+        )
+        let rotatedTokens = ConvexAuthTokens(token: validJWT, refreshToken: "rt_2|session-2")
+
+        // Both transport timeouts AND intermediary/rollout 401s on `currentUser`
+        // must preserve the newly rotated refresh token instead of logging out.
+        let postRotationErrors: [Error] = [
+            URLError(.timedOut),
+            ConvexAuthRemoteError.httpError("Unauthorized", statusCode: 401),
+            ConvexAuthRemoteError.httpError("Service Unavailable", statusCode: 503),
+        ]
+
+        for (index, lookupError) in postRotationErrors.enumerated() {
+            let rotated = ConvexAuthTokens(token: validJWT, refreshToken: "rt_\(index + 2)|session-2")
+            let outcome = await authManager.refreshSessionOutcome(
+                forSessionID: sessionA,
+                refreshSession: { _ in rotated },
+                currentUser: { _ in throw lookupError }
+            )
+
+            XCTAssertEqual(outcome, .refreshed, "Expected .refreshed for \(lookupError)")
+            XCTAssertTrue(authManager.isLoggedIn)
+            XCTAssertEqual(authManager.activeSessionID, sessionA)
+            XCTAssertEqual(authManager.userId, "user-a")
+            XCTAssertEqual(authManager.authToken, rotatedTokens.token)
+            XCTAssertEqual(authManager.cloudAuthToken, rotatedTokens.token)
+            XCTAssertNotNil(ConvexClient.convexBearerToken(from: authManager.cloudAuthToken))
+            XCTAssertEqual(authManager.refreshToken, rotated.refreshToken)
+            XCTAssertEqual(SettingsManager.shared.authToken, rotatedTokens.token)
+            XCTAssertEqual(SettingsManager.shared.refreshToken, rotated.refreshToken)
+            XCTAssertNil(authManager.sessionExpiredMessage)
+        }
+    }
+
+    func testTransientCurrentUserLookupRejectsUnusableOrMismatchedTokens() async throws {
+        let snapshot = snapshotAuthSettings()
+        let pending = snapshotPendingAuthDefaults()
+        defer {
+            AuthManager().logout()
+            restoreAuthSettings(snapshot)
+            restorePendingAuthDefaults(pending)
+        }
+        clearStoredAuthSettings()
+
+        let authManager = AuthManager()
+        let userA = user("a")
+        try await authManager.applyAuthenticatedSession(tokens("a")) { _ in userA }
+        let sessionA = try XCTUnwrap(authManager.activeSessionID)
+
+        let expectedIssuer = AppRuntime.appEnvironment.convexCloudURL()
+            .absoluteString
+            .replacingOccurrences(of: ".convex.cloud", with: ".convex.site")
+        let futureExp = Int(Date().timeIntervalSince1970) + 3600
+        let badTokens: [(String, ConvexAuthTokens)] = [
+            ("opaque token", ConvexAuthTokens(token: "opaque-token-a2", refreshToken: "rt_opaque|session-2")),
+            ("unparseable payload", ConvexAuthTokens(token: "header.not-valid-base64-json.sig", refreshToken: "rt_badjwt|session-2")),
+            ("alg none", ConvexAuthTokens(
+                token: makeJWT(issuer: expectedIssuer, subject: "user-a|session-2", algorithm: "none", audience: "convex", expiration: futureExp),
+                refreshToken: "rt_algnone|session-2"
+            )),
+            ("missing iss", ConvexAuthTokens(
+                token: makeJWT(issuer: nil, subject: "user-a|session-2", algorithm: "RS256", audience: "convex", expiration: futureExp),
+                refreshToken: "rt_noiss|session-2"
+            )),
+            ("non-URL iss", ConvexAuthTokens(
+                token: makeJWT(issuer: "not a url", subject: "user-a|session-2", algorithm: "RS256", audience: "convex", expiration: futureExp),
+                refreshToken: "rt_badiss|session-2"
+            )),
+            ("wrong iss", ConvexAuthTokens(
+                token: makeJWT(issuer: "https://example.invalid", subject: "user-a|session-2", algorithm: "RS256", audience: "convex", expiration: futureExp),
+                refreshToken: "rt_wrongiss|session-2"
+            )),
+            ("wrong sub", ConvexAuthTokens(
+                token: makeJWT(issuer: expectedIssuer, subject: "user-b|session-2", algorithm: "RS256", audience: "convex", expiration: futureExp),
+                refreshToken: "rt_wrongsub|session-2"
+            )),
+            ("missing aud", ConvexAuthTokens(
+                token: makeJWT(issuer: expectedIssuer, subject: "user-a|session-2", algorithm: "RS256", audience: nil, expiration: futureExp),
+                refreshToken: "rt_noaud|session-2"
+            )),
+            ("wrong aud", ConvexAuthTokens(
+                token: makeJWT(issuer: expectedIssuer, subject: "user-a|session-2", algorithm: "RS256", audience: "other", expiration: futureExp),
+                refreshToken: "rt_wrongaud|session-2"
+            )),
+            ("expired exp", ConvexAuthTokens(
+                token: makeJWT(issuer: expectedIssuer, subject: "user-a|session-2", algorithm: "RS256", audience: "convex", expiration: 1),
+                refreshToken: "rt_expired|session-2"
+            )),
+            ("missing exp", ConvexAuthTokens(
+                token: makeJWT(issuer: expectedIssuer, subject: "user-a|session-2", algorithm: "RS256", audience: "convex", expiration: nil),
+                refreshToken: "rt_noexp|session-2"
+            )),
+        ]
+
+        for (label, candidate) in badTokens {
+            let outcome = await authManager.refreshSessionOutcome(
+                forSessionID: sessionA,
+                refreshSession: { _ in candidate },
+                currentUser: { _ in throw URLError(.timedOut) }
+            )
+
+            XCTAssertEqual(outcome, .transientFailure, "Expected .transientFailure for \(label)")
+            XCTAssertTrue(authManager.isLoggedIn, "Session dropped for \(label)")
+            XCTAssertEqual(authManager.activeSessionID, sessionA)
+            XCTAssertEqual(authManager.userId, "user-a")
+            XCTAssertEqual(authManager.refreshToken, "refresh-a")
+            XCTAssertNil(authManager.sessionExpiredMessage)
+        }
+    }
+
+    func testDefinitiveCurrentUserRejectionAfterRefreshSignsOut() async throws {
+        let snapshot = snapshotAuthSettings()
+        let pending = snapshotPendingAuthDefaults()
+        defer {
+            AuthManager().logout()
+            restoreAuthSettings(snapshot)
+            restorePendingAuthDefaults(pending)
+        }
+        clearStoredAuthSettings()
+
+        let authManager = AuthManager()
+        let userA = user("a")
+        try await authManager.applyAuthenticatedSession(tokens("a")) { _ in userA }
+        let sessionA = try XCTUnwrap(authManager.activeSessionID)
+
+        let tokensA2 = tokens("a2")
+        let outcome = await authManager.refreshSessionOutcome(
+            forSessionID: sessionA,
+            refreshSession: { _ in tokensA2 },
+            currentUser: { _ in throw ConvexAuthRemoteError.missingCurrentUser }
+        )
+
+        XCTAssertEqual(outcome, .failed)
         XCTAssertEqual(authManager.sessionExpiredMessage, "Your session expired. Sign in again.")
         assertNotSignedIn(authManager)
     }
@@ -2193,13 +2595,25 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(AppDefaults.suite.object(forKey: "pendingDesktopAuthStartedAt") as? Date, startedAt)
     }
 
-    private func makeJWT(issuer: String) -> String {
-        let encoder = JSONEncoder()
-        let headerData = try! encoder.encode(["alg": "none", "typ": "JWT"])
-        let payloadData = try! encoder.encode([
-            "iss": issuer,
-            "sub": "user-123"
-        ])
+    private func makeJWT(
+        issuer: String?,
+        subject: String = "user-123",
+        algorithm: String = "RS256",
+        audience: String? = "convex",
+        expiration: Int? = nil
+    ) -> String {
+        let headerData = try! JSONSerialization.data(withJSONObject: ["alg": algorithm, "typ": "JWT"])
+        var payload: [String: Any] = ["sub": subject]
+        if let issuer {
+            payload["iss"] = issuer
+        }
+        if let audience {
+            payload["aud"] = audience
+        }
+        if let expiration {
+            payload["exp"] = expiration
+        }
+        let payloadData = try! JSONSerialization.data(withJSONObject: payload)
 
         func base64URL(_ data: Data) -> String {
             data.base64EncodedString()

@@ -1,6 +1,7 @@
 import { MCPSetupContent } from "../components/MCPModal";
 import { Icons } from "../components/Icons";
 import "../screens.css";
+import { thisDevice } from "../platform";
 
 /** Settings › AI apps (MCP): every AI app on this Mac that can search your
  *  Resonant history over MCP. */
@@ -17,9 +18,10 @@ export function AIAppsScreen({ onBack }: { onBack?: () => void } = {}) {
         active
         title={
           <div className="mcp-title">
-            <span className="eyebrow">Settings</span>
             <h1>AI apps</h1>
-            <p className="scr-sub">Let them search what you've said. It all stays on this Mac.</p>
+            <p className="scr-sub">
+              Let them search what you’ve said. Resonant connects locally on {thisDevice()}, but anything an app reads may be sent to its AI servers.
+            </p>
           </div>
         }
       />

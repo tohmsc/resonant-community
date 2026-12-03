@@ -1,4 +1,5 @@
 import Accelerate
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -184,8 +185,49 @@ struct MeetingVoiceprintVault: Sendable {
         rootURL.appendingPathComponent("meeting-clusters", isDirectory: true)
     }
 
+    struct VaultStateFingerprint: Sendable, Equatable {
+        let clearGeneration: UInt64
+        let fileExists: Bool
+        let contentDigestHex: String?
+    }
+
     func currentClearGeneration() -> UInt64 {
         coordinator.currentGeneration()
+    }
+
+    /// Captures a thread-safe fingerprint of both the in-process monotonic clear generation
+    /// and the on-disk `speaker-voiceprints.json` file contents so workspace-clear abort
+    /// recovery can detect ANY vault revocation or mutation that happened during quiescence.
+    func stateFingerprint() -> VaultStateFingerprint {
+        let (_, fingerprint) = coordinator.withLock { currentGen -> VaultStateFingerprint in
+            do {
+                let data = try Data(contentsOf: vaultURL)
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                return VaultStateFingerprint(
+                    clearGeneration: currentGen,
+                    fileExists: true,
+                    contentDigestHex: digest
+                )
+            } catch where Self.isExplicitNoSuchFileError(error) {
+                return VaultStateFingerprint(
+                    clearGeneration: currentGen,
+                    fileExists: false,
+                    contentDigestHex: nil
+                )
+            } catch {
+                // Any unreadable/permission state conservatively forces a refresh.
+                return VaultStateFingerprint(
+                    clearGeneration: currentGen,
+                    fileExists: true,
+                    contentDigestHex: "unreadable:\(UUID().uuidString)"
+                )
+            }
+        }
+        return fingerprint ?? VaultStateFingerprint(
+            clearGeneration: currentClearGeneration(),
+            fileExists: false,
+            contentDigestHex: nil
+        )
     }
 
     var voiceprintCount: Int {
@@ -642,16 +684,60 @@ struct MeetingVoiceprintVault: Sendable {
         }
     }
 
-    func deleteAll() throws {
-        try coordinator.withLock { _ in
+    @discardableResult
+    func deleteVoiceprint(personKey: String) throws -> Bool {
+        let normalizedKey = personKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedKey.isEmpty else { return false }
+        let (_, removed) = try coordinator.withLock { _ -> Bool in
+            var payload: VaultPayload
+            switch readVaultPayloadState() {
+            case .missing:
+                return false
+            case .valid(let existing):
+                payload = existing
+            case .corrupt:
+                throw MeetingVoiceprintVaultError.corruptVault
+            }
+            var didRemove = payload.voiceprints.removeValue(forKey: normalizedKey) != nil
+            if !didRemove {
+                let matchingKeys = payload.voiceprints.compactMap { key, vp -> String? in
+                    if vp.personKey.lowercased() == normalizedKey || vp.email?.lowercased() == normalizedKey {
+                        return key
+                    }
+                    return nil
+                }
+                for key in matchingKeys {
+                    payload.voiceprints.removeValue(forKey: key)
+                    didRemove = true
+                }
+            }
+            guard didRemove else { return false }
             coordinator.bumpClearGeneration()
-            if fileManager.fileExists(atPath: vaultURL.path) {
-                try fileManager.removeItem(at: vaultURL)
+            try writeVaultPayload(payload)
+            return true
+        }
+        return removed ?? false
+    }
+
+    func deleteAll() throws {
+        _ = try coordinator.withLock { _ in
+            coordinator.bumpClearGeneration()
+            var firstError: Error?
+            for target in [vaultURL, meetingClustersDirectoryURL] {
+                do {
+                    try removeItemAllowingConfirmedAbsence(at: target)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
             }
-            if fileManager.fileExists(atPath: meetingClustersDirectoryURL.path) {
-                try fileManager.removeItem(at: meetingClustersDirectoryURL)
+            do {
+                try sweepTemporaryFilesUnlockedStrict()
+            } catch {
+                if firstError == nil { firstError = error }
             }
-            sweepTemporaryFilesUnlocked()
+            if let firstError {
+                throw firstError
+            }
         }
     }
 
@@ -659,23 +745,61 @@ struct MeetingVoiceprintVault: Sendable {
     /// `meeting-clusters/` under the per-root lock.
     func sweepTemporaryFiles() {
         _ = coordinator.withLock { _ in
-            sweepTemporaryFilesUnlocked()
+            try? sweepTemporaryFilesUnlockedStrict()
         }
     }
 
-    private func sweepTemporaryFilesUnlocked() {
+    private func removeItemAllowingConfirmedAbsence(at url: URL) throws {
+        do {
+            try fileManager.removeItem(at: url)
+        } catch where Self.isExplicitNoSuchFileError(error) {
+            return
+        }
+    }
+
+    private static func isExplicitNoSuchFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && (
+            nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError
+        ) {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isExplicitNoSuchFileError(underlying)
+        }
+        return false
+    }
+
+    private func sweepTemporaryFilesUnlockedStrict() throws {
+        var firstError: Error?
         for directory in [rootURL, meetingClustersDirectoryURL] {
-            guard let items = try? fileManager.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: nil,
-                options: []
-            ) else { continue }
-            for item in items {
-                let name = item.lastPathComponent
-                if name.hasPrefix(".") && name.contains(".tmp-") {
-                    try? fileManager.removeItem(at: item)
+            do {
+                let items = try fileManager.contentsOfDirectory(
+                    at: directory,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                for item in items {
+                    let name = item.lastPathComponent
+                    if name.hasPrefix(".") && name.contains(".tmp-") {
+                        do {
+                            try removeItemAllowingConfirmedAbsence(at: item)
+                        } catch {
+                            if firstError == nil { firstError = error }
+                        }
+                    }
                 }
+            } catch where Self.isExplicitNoSuchFileError(error) {
+                continue
+            } catch {
+                if firstError == nil { firstError = error }
             }
+        }
+        if let firstError {
+            throw firstError
         }
     }
 

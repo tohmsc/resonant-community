@@ -1,0 +1,189 @@
+import type { DictationModel, MeetingModel } from "./bridge";
+import { byPlatform, thisDevice } from "./platform";
+
+// Which local speech model fits the language you speak. Pure functions so the
+// Speech Models screen and Settings › Meetings agree, and tests can pin them.
+
+/** The fields a recommendation reads; DictationModel and MeetingModel both fit. */
+export interface SpeechModelLike {
+  id: string;
+  displayName: string;
+  description?: string;
+  maker?: string;
+  supportedLanguages?: string[];
+  supportedLanguageCount?: number;
+  supportsAutoLanguage?: boolean;
+  isDownloaded: boolean;
+  isDefault?: boolean;
+  unavailableReason?: string | null;
+}
+
+export interface Recommendation<M extends SpeechModelLike> {
+  model: M;
+  /** One plain-English line on why it fits. */
+  reason: string;
+  /** The next best fits, best first (at most two). */
+  alternatives: M[];
+}
+
+export type LanguageGroup = "auto" | "english" | "european" | "global";
+
+const LABELS: Record<string, string> = {
+  auto: "Auto-detect", en: "English", de: "German", fr: "French", es: "Spanish", it: "Italian",
+  pt: "Portuguese", nl: "Dutch", sv: "Swedish", da: "Danish", fi: "Finnish", nb: "Norwegian", no: "Norwegian",
+  pl: "Polish", cs: "Czech", sk: "Slovak", sl: "Slovenian", hr: "Croatian", bg: "Bulgarian", et: "Estonian",
+  lt: "Lithuanian", lv: "Latvian", el: "Greek", hu: "Hungarian", ro: "Romanian", ru: "Russian", uk: "Ukrainian",
+  mk: "Macedonian", tr: "Turkish", ar: "Arabic", hi: "Hindi", ja: "Japanese", ko: "Korean", zh: "Chinese",
+  yue: "Cantonese", th: "Thai", vi: "Vietnamese", id: "Indonesian", ms: "Malay", fil: "Filipino", fa: "Persian",
+  he: "Hebrew", bs: "Bosnian", be: "Belarusian", sr: "Serbian", mt: "Maltese", is: "Icelandic", ga: "Irish",
+  ca: "Catalan", gl: "Galician", eu: "Basque", sq: "Albanian",
+};
+
+const EUROPEAN = new Set([
+  "de", "fr", "es", "it", "pt", "nl", "sv", "da", "fi", "nb", "no", "pl", "cs", "sk", "sl", "hr", "bg",
+  "et", "lt", "lv", "el", "hu", "ro", "ru", "uk", "mk", "bs", "be", "sr", "mt", "is", "ga", "ca", "gl", "eu", "sq",
+]);
+
+/** "en-US" → "en", "" / null → "auto". */
+export function normalizeLanguage(code: string | null | undefined): string {
+  const c = (code ?? "").trim().toLowerCase();
+  if (!c || c === "auto") return "auto";
+  return c.split(/[-_]/)[0] || "auto";
+}
+
+export function languageLabel(code: string | null | undefined): string {
+  const c = normalizeLanguage(code);
+  return LABELS[c] ?? c.toUpperCase();
+}
+
+export function languageGroup(code: string | null | undefined): LanguageGroup {
+  const c = normalizeLanguage(code);
+  if (c === "auto") return "auto";
+  if (c === "en") return "english";
+  if (EUROPEAN.has(c)) return "european";
+  return "global";
+}
+
+/** How many languages a model covers (0 when unknown). */
+export function languageCount(m: SpeechModelLike): number {
+  if (m.supportedLanguages?.length) return m.supportedLanguages.length;
+  return m.supportedLanguageCount ?? 0;
+}
+
+const isEnglishOnly = (m: SpeechModelLike) => {
+  const langs = m.supportedLanguages;
+  if (langs?.length) return langs.length === 1 && normalizeLanguage(langs[0]) === "en";
+  return m.supportedLanguageCount === 1;
+};
+
+/** "English only", "25 languages", or "" when unknown. */
+export function languageCoverage(m: SpeechModelLike): string {
+  if (isEnglishOnly(m)) return "English only";
+  const n = languageCount(m);
+  return n > 1 ? `${n} languages` : "";
+}
+
+export const isBeta = (m: SpeechModelLike) => /\(beta\)/i.test(m.displayName);
+
+const isStreaming = (m: SpeechModelLike) =>
+  /stream|while you speak|latency|ultra-fast|unified/i.test(`${m.displayName} ${m.description ?? ""}`);
+
+/** Can this model transcribe `lang`? "auto" needs a multilingual model with detection. */
+export function modelSupportsLanguage(m: SpeechModelLike, lang: string | null | undefined): boolean {
+  const c = normalizeLanguage(lang);
+  if (c === "auto") {
+    if (m.supportsAutoLanguage !== undefined) return m.supportsAutoLanguage;
+    return languageCount(m) > 1;
+  }
+  if (m.supportedLanguages?.length) return m.supportedLanguages.some((l) => normalizeLanguage(l) === c);
+  if (m.supportedLanguageCount === 1) return c === "en";
+  // Unknown coverage: don't rule it out.
+  return true;
+}
+
+const usable = (m: SpeechModelLike) => !m.unavailableReason;
+
+function makerOf(m: SpeechModelLike): string {
+  if (m.maker) return m.maker.toLowerCase();
+  const s = `${m.id} ${m.displayName}`.toLowerCase();
+  if (/parakeet|nemotron|canary/.test(s)) return "nvidia";
+  if (/qwen/.test(s)) return "qwen";
+  if (/cohere/.test(s)) return "cohere";
+  return "";
+}
+
+/** Higher is a better fit for `lang`; -Infinity when it can't do the job. */
+export function fitScore(m: SpeechModelLike, lang: string | null | undefined): number {
+  if (!usable(m) || !modelSupportsLanguage(m, lang)) return -Infinity;
+  const group = languageGroup(lang);
+  const maker = makerOf(m);
+  let score = 0;
+  if (isBeta(m)) score -= 30;
+  if (m.isDownloaded) score += 8;
+  if (m.isDefault) score += 2;
+  switch (group) {
+    case "english":
+      if (isEnglishOnly(m)) score += 20;
+      if (isStreaming(m)) score += 6;
+      if (maker === "nvidia") score += 4;
+      break;
+    case "european":
+      if (maker === "nvidia") score += 15;
+      if (/ultra|higher accuracy/i.test(`${m.displayName} ${m.description ?? ""}`)) score += 3;
+      break;
+    case "global":
+      if (maker === "qwen") score += 15;
+      if (maker === "cohere") score += 10;
+      break;
+    case "auto":
+      score += Math.min(languageCount(m), 30) / 3;
+      if (maker === "nvidia") score += 4;
+      if (/ultra|higher accuracy/i.test(`${m.displayName} ${m.description ?? ""}`)) score += 3;
+      break;
+  }
+  return score;
+}
+
+function reasonFor(m: SpeechModelLike, lang: string | null | undefined): string {
+  const label = languageLabel(lang);
+  const n = languageCount(m);
+  let why: string;
+  switch (languageGroup(lang)) {
+    case "english":
+      why = isEnglishOnly(m) && isStreaming(m)
+        ? "Built for English and writes as you speak, with the lowest lag."
+        : isEnglishOnly(m)
+          ? "Tuned for English only, so it’s fast and precise."
+          : byPlatform("Fast, accurate English on the Neural Engine.", "Fast, accurate English, right on your PC.");
+      break;
+    case "european":
+      why = `Strong ${label} accuracy${n > 1 ? `, with ${n} European languages covered` : ""}.`;
+      break;
+    case "global":
+      why = `Understands ${label}${n > 1 ? ` among ${n} languages` : ""}, including Asian and Middle Eastern languages.`;
+      break;
+    default:
+      why = `Detects the language on its own${n > 1 ? ` across ${n} languages` : ""}.`;
+  }
+  return m.isDownloaded ? `${why} Already on ${thisDevice()}.` : why;
+}
+
+function recommend<M extends SpeechModelLike>(models: M[], lang: string | null | undefined): Recommendation<M> | null {
+  const ranked = models
+    .map((m, i) => ({ m, i, s: fitScore(m, lang) }))
+    .filter((x) => x.s > -Infinity)
+    .sort((a, b) => b.s - a.s || Number(b.m.isDownloaded) - Number(a.m.isDownloaded) || a.i - b.i);
+  const best = ranked[0];
+  if (!best) return null;
+  return { model: best.m, reason: reasonFor(best.m, lang), alternatives: ranked.slice(1, 3).map((x) => x.m) };
+}
+
+/** The best dictation model for the spoken language, or null when none covers it. */
+export function recommendDictationModels<M extends DictationModel>(models: M[], lang: string | null | undefined): Recommendation<M> | null {
+  return recommend(models, lang);
+}
+
+/** The best meeting transcription model for the spoken language, or null when none covers it. */
+export function recommendMeetingModel<M extends MeetingModel>(models: M[], lang: string | null | undefined): Recommendation<M> | null {
+  return recommend(models, lang);
+}

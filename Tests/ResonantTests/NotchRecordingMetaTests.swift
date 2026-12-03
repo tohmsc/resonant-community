@@ -375,24 +375,41 @@ final class NotchRecordingMetaTests: XCTestCase {
     func testBottomPillGeometryPlacesAboveDockAndConvertsHitRect() {
         let visibleFrame = CGRect(x: 0, y: 76, width: 1512, height: 868)
         let panelSize = BottomDictationPillController.panelSize
-        XCTAssertEqual(panelSize, CGSize(width: 560, height: 170))
+        XCTAssertEqual(panelSize, CGSize(width: 600, height: 210))
+        XCTAssertEqual(BottomDictationPillController.shadowBottomPadding, 34)
+
+        let shadowBottomReach = BottomDictationPillController.shadowOffsetY
+            + (3 * BottomDictationPillController.shadowRadius)
+        XCTAssertLessThanOrEqual(shadowBottomReach, BottomDictationPillController.shadowBleed)
+        XCTAssertLessThanOrEqual(
+            BottomDictationPillController.shadowBleed,
+            BottomDictationPillController.shadowBottomPadding
+        )
+        XCTAssertLessThanOrEqual(
+            shadowBottomReach + BottomDictationPillController.insertionOffsetY,
+            BottomDictationPillController.shadowBottomPadding
+        )
+        XCTAssertLessThanOrEqual(
+            BottomDictationPillController.shadowBleed,
+            (panelSize.width - 520) / 2
+        )
 
         let origin = BottomDictationPillController.panelOrigin(for: visibleFrame)
-        XCTAssertEqual(origin, CGPoint(x: 476, y: 94))
+        XCTAssertEqual(origin, CGPoint(x: 456, y: 76))
 
         let customOrigin = BottomDictationPillController.panelOrigin(
             for: CGRect(x: 1920, y: 40, width: 1440, height: 860),
             panelSize: panelSize,
             bottomMargin: 24
         )
-        XCTAssertEqual(customOrigin, CGPoint(x: 2360, y: 64))
+        XCTAssertEqual(customOrigin, CGPoint(x: 2340, y: 64))
 
-        let pillFrameInHost = CGRect(x: 130, y: 120, width: 300, height: 40)
+        let pillFrameInHost = CGRect(x: 150, y: 136, width: 300, height: 40)
         let viewRect = BottomDictationPillController.pillRectInAppKitView(
             pillFrameInTopLeftHost: pillFrameInHost,
             containerHeight: panelSize.height
         )
-        XCTAssertEqual(viewRect, CGRect(x: 130, y: 10, width: 300, height: 40))
+        XCTAssertEqual(viewRect, CGRect(x: 150, y: 34, width: 300, height: 40))
         XCTAssertEqual(
             BottomDictationPillController.pillRectInAppKitView(
                 pillFrameInTopLeftHost: .zero,
@@ -510,5 +527,213 @@ final class NotchRecordingMetaTests: XCTestCase {
         hoverView.removeFromSuperview()
         XCTAssertEqual(recordedTransitions.count, 1)
         window.contentView = nil
+    }
+
+    func testBottomPillVisibleLiveTextPreservesShortTextAndKeepsNewestWordsOnOverflow() {
+        let short = "Hello from MacBook Air"
+        XCTAssertEqual(
+            BottomDictationPill.visibleLiveText(short, maxWidth: 412, maxLines: 2),
+            short
+        )
+
+        let whitespaceNormalized = "First   line\nsecond\tline"
+        XCTAssertEqual(
+            BottomDictationPill.visibleLiveText(whitespaceNormalized, maxWidth: 412, maxLines: 2),
+            "First line second line"
+        )
+
+        // Two-line transcript that still fits stays completely visible.
+        let twoLine = "On the pill design on the MacBook Air I see the live transcript text clearly across two full lines"
+        XCTAssertEqual(
+            BottomDictationPill.visibleLiveText(twoLine, maxWidth: 412, maxLines: 2),
+            twoLine
+        )
+
+        // Long dictation overflows two lines: trims oldest words with a leading ellipsis and keeps the newest words.
+        let long = (1...40).map { "word\($0)" }.joined(separator: " ")
+        let visible = BottomDictationPill.visibleLiveText(long, maxWidth: 412, maxLines: 2)
+        XCTAssertTrue(visible.hasPrefix("\u{2026}"), "overflowing live text should start with an ellipsis")
+        XCTAssertTrue(visible.hasSuffix("word39 word40"), "newest spoken words must remain visible")
+        XCTAssertFalse(visible.contains("word1 "), "oldest words should be trimmed from the head")
+        XCTAssertLessThan(visible.count, long.count)
+
+        // Single unbroken token wider than two lines falls back to character tailing without crashing.
+        let giantToken = String(repeating: "a", count: 240) + "END"
+        let visibleToken = BottomDictationPill.visibleLiveText(giantToken, maxWidth: 200, maxLines: 2)
+        XCTAssertTrue(visibleToken.hasPrefix("\u{2026}"))
+        XCTAssertTrue(visibleToken.hasSuffix("END"))
+        XCTAssertLessThan(visibleToken.count, giantToken.count)
+    }
+
+    func testNotchOverlayIsSuppressedWhenDictationUsesExternalIndicator() {
+        // Explicit hide always suppresses the notch.
+        XCTAssertTrue(
+            NotchWindowManager.shouldSuppressNotchOverlay(
+                notchHidden: true,
+                dictationIndicatorStyle: .notch,
+                meetingIndicatorStyle: .notch,
+                isMeetingRecording: true,
+                isHotMicActive: true
+            )
+        )
+
+        // Top Notch dictation keeps the notch active when not hidden.
+        XCTAssertFalse(
+            NotchWindowManager.shouldSuppressNotchOverlay(
+                notchHidden: false,
+                dictationIndicatorStyle: .notch,
+                meetingIndicatorStyle: .screenEdge,
+                isMeetingRecording: false,
+                isHotMicActive: false
+            )
+        )
+
+        // Every external dictation indicator hides the notch by default.
+        for style in DictationIndicatorStyle.allCases where style != .notch {
+            XCTAssertTrue(
+                NotchWindowManager.shouldSuppressNotchOverlay(
+                    notchHidden: false,
+                    dictationIndicatorStyle: style,
+                    meetingIndicatorStyle: .screenEdge,
+                    isMeetingRecording: false,
+                    isHotMicActive: false
+                ),
+                "\(style.rawValue) should suppress the top notch when dictation has its own indicator"
+            )
+            // Even if meetings are configured for Top Notch, idle stays notch-free until a meeting actually records.
+            XCTAssertTrue(
+                NotchWindowManager.shouldSuppressNotchOverlay(
+                    notchHidden: false,
+                    dictationIndicatorStyle: style,
+                    meetingIndicatorStyle: .notch,
+                    isMeetingRecording: false,
+                    isHotMicActive: false
+                )
+            )
+            // Active meeting using Top Notch temporarily restores the notch ears.
+            XCTAssertFalse(
+                NotchWindowManager.shouldSuppressNotchOverlay(
+                    notchHidden: false,
+                    dictationIndicatorStyle: style,
+                    meetingIndicatorStyle: .notch,
+                    isMeetingRecording: true,
+                    isHotMicActive: false
+                )
+            )
+            // Active Hot Mic also restores the notch while listening.
+            XCTAssertFalse(
+                NotchWindowManager.shouldSuppressNotchOverlay(
+                    notchHidden: false,
+                    dictationIndicatorStyle: style,
+                    meetingIndicatorStyle: .screenEdge,
+                    isMeetingRecording: false,
+                    isHotMicActive: true
+                )
+            )
+        }
+    }
+
+    func testBottomPillScreenIndexConvertsQuartzWindowBoundsAcrossDisplays() {
+        let primary = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let external = CGRect(x: 1512, y: 0, width: 2560, height: 1440)
+        let primaryMaxY = primary.maxY
+
+        // Window on primary display (Quartz top-left y=40, h=900 -> Cocoa y=42).
+        XCTAssertEqual(
+            BottomDictationPillController.screenIndex(
+                forQuartzWindowBounds: CGRect(x: 100, y: 40, width: 1200, height: 900),
+                primaryScreenMaxY: primaryMaxY,
+                screenFrames: [primary, external]
+            ),
+            0
+        )
+
+        // Fullscreen window on external display to the right (Quartz x=1512, y=-458, w=2560, h=1440).
+        XCTAssertEqual(
+            BottomDictationPillController.screenIndex(
+                forQuartzWindowBounds: CGRect(x: 1512, y: -458, width: 2560, height: 1440),
+                primaryScreenMaxY: primaryMaxY,
+                screenFrames: [primary, external]
+            ),
+            1
+        )
+    }
+
+    func testBottomPillResolvesModelDownloadAndLoadingStates() {
+        let downloading = BottomDictationPillController.resolveModelDownloadState(
+            onboardingCompleted: true,
+            activeModelDisplayName: "Cohere Transcribe (Beta)",
+            preparationState: .downloading(progress: 0.42),
+            isDownloading: true,
+            downloadProgress: 0.42,
+            downloadPhase: .downloading,
+            activePreparationSource: .settings,
+            meetingDownloadKind: nil,
+            meetingDownloadProgress: 0
+        )
+        XCTAssertEqual(
+            downloading,
+            BottomPillModelDownloadState(
+                modelName: "Cohere Transcribe",
+                statusText: "Downloading Cohere Transcribe…",
+                detailText: nil,
+                progress: 0.42,
+                isLoading: false
+            )
+        )
+
+        // Switching to a downloaded model in Settings shows loading inside the pill.
+        let settingsLoading = BottomDictationPillController.resolveModelDownloadState(
+            onboardingCompleted: true,
+            activeModelDisplayName: "Parakeet Ultra",
+            preparationState: .loading,
+            isDownloading: true,
+            downloadProgress: 1,
+            downloadPhase: .finalizing,
+            activePreparationSource: .settings,
+            meetingDownloadKind: nil,
+            meetingDownloadProgress: 0
+        )
+        XCTAssertEqual(
+            settingsLoading,
+            BottomPillModelDownloadState(
+                modelName: "Parakeet Ultra",
+                statusText: "Loading Parakeet Ultra…",
+                detailText: nil,
+                progress: nil,
+                isLoading: true
+            )
+        )
+
+        // Quiet app-launch warmup does not pop up the download pill.
+        XCTAssertNil(
+            BottomDictationPillController.resolveModelDownloadState(
+                onboardingCompleted: true,
+                activeModelDisplayName: "Parakeet Ultra",
+                preparationState: .loading,
+                isDownloading: true,
+                downloadProgress: 1,
+                downloadPhase: .finalizing,
+                activePreparationSource: .appLaunch,
+                meetingDownloadKind: nil,
+                meetingDownloadProgress: 0
+            )
+        )
+
+        // Meeting model download appears when no dictation model download is active.
+        let meetingDownload = BottomDictationPillController.resolveModelDownloadState(
+            onboardingCompleted: true,
+            activeModelDisplayName: "Parakeet Ultra",
+            preparationState: .ready,
+            isDownloading: false,
+            downloadProgress: 1,
+            downloadPhase: .downloading,
+            activePreparationSource: nil,
+            meetingDownloadKind: .qwen3,
+            meetingDownloadProgress: 0.65
+        )
+        XCTAssertEqual(meetingDownload?.modelName, "Qwen3 ASR")
+        XCTAssertEqual(meetingDownload?.progress, 0.65)
+        XCTAssertEqual(meetingDownload?.isLoading, false)
     }
 }

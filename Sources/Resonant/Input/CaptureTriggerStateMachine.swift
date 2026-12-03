@@ -5,11 +5,24 @@ import Foundation
 /// This is intentionally small for now: it owns the fn+shift command chord
 /// state and the related trigger suppression policy while OS event capture
 /// remains in HotkeyManager.
-struct CaptureTriggerStateMachine {
+struct CaptureTriggerStateMachine: Equatable {
     struct Configuration: Equatable {
         var mode: HotkeyMode
         var observesFnTrigger: Bool
         var hasCommandShortcut: Bool
+        var observesCommandTrigger: Bool
+
+        init(
+            mode: HotkeyMode,
+            observesFnTrigger: Bool,
+            hasCommandShortcut: Bool,
+            observesCommandTrigger: Bool? = nil
+        ) {
+            self.mode = mode
+            self.observesFnTrigger = observesFnTrigger
+            self.hasCommandShortcut = hasCommandShortcut
+            self.observesCommandTrigger = observesCommandTrigger ?? observesFnTrigger
+        }
     }
 
     enum CommandChordAction: Equatable {
@@ -36,6 +49,10 @@ struct CaptureTriggerStateMachine {
     private var commandChordStartedCommand = false
     private var suppressTriggerUntilReleased = false
 
+    var isSuppressingTriggerUntilReleased: Bool {
+        suppressTriggerUntilReleased
+    }
+
     mutating func reset() {
         commandChordDown = false
         commandChordStartedCommand = false
@@ -43,7 +60,7 @@ struct CaptureTriggerStateMachine {
     }
 
     mutating func handleCommandChord(
-        functionDown: Bool,
+        triggerDown: Bool,
         shiftDown: Bool,
         configuration: Configuration
     ) -> CommandChordTransition {
@@ -52,7 +69,7 @@ struct CaptureTriggerStateMachine {
             return .none
         }
 
-        let isPressed = functionDown && shiftDown
+        let isPressed = triggerDown && shiftDown
         if isPressed {
             guard !commandChordDown else { return .none }
             commandChordDown = true
@@ -74,6 +91,18 @@ struct CaptureTriggerStateMachine {
             : .none
     }
 
+    mutating func handleCommandChord(
+        functionDown: Bool,
+        shiftDown: Bool,
+        configuration: Configuration
+    ) -> CommandChordTransition {
+        handleCommandChord(
+            triggerDown: functionDown,
+            shiftDown: shiftDown,
+            configuration: configuration
+        )
+    }
+
     mutating func handleTriggerRefresh(isPressed: Bool) -> TriggerRefreshDecision {
         guard suppressTriggerUntilReleased else { return .accept }
 
@@ -90,7 +119,7 @@ struct CaptureTriggerStateMachine {
         configuration: Configuration
     ) -> Bool {
         configuration.hasCommandShortcut
-            && configuration.observesFnTrigger
+            && configuration.observesCommandTrigger
             && configuration.mode == .hold
             && !controlHeld
     }

@@ -430,8 +430,10 @@ final class AudioInputDeviceManager {
             guard let device = devices.first(where: { $0.uniqueID == uid && $0.isConnected && !$0.isSuspended }) else {
                 return nil
             }
+            let metadata = inputDeviceMetadata()[uid]
+            if metadata?.isAlive == false { return nil }
             if MicrophoneLidObserver.readLidClosed() == true,
-               inputDeviceTransports()[uid] == kAudioDeviceTransportTypeBuiltIn { return nil }
+               metadata?.transport == kAudioDeviceTransportTypeBuiltIn { return nil }
             return device
         }
 
@@ -440,10 +442,12 @@ final class AudioInputDeviceManager {
 
     fileprivate nonisolated static func availableDevices() -> [AudioInputDevice] {
         let defaultUID = AVCaptureDevice.default(for: .audio)?.uniqueID
-        let transports = inputDeviceTransports()
+        let metadataByUID = inputDeviceMetadata()
 
         return captureDevices().map { device in
-            let transport = transports[device.uniqueID]
+            let metadata = metadataByUID[device.uniqueID]
+            let transport = metadata?.transport
+            let isAlive = metadata?.isAlive ?? true
             return AudioInputDevice(
                 id: device.uniqueID,
                 name: device.localizedName,
@@ -456,7 +460,7 @@ final class AudioInputDeviceManager {
                 isContinuity: transport == kAudioDeviceTransportTypeContinuityCaptureWired
                     || transport == kAudioDeviceTransportTypeContinuityCaptureWireless
                     || device.modelID.hasPrefix("iPhone") || device.modelID.hasPrefix("iPad"),
-                isAvailable: device.isConnected && !device.isSuspended
+                isAvailable: device.isConnected && !device.isSuspended && isAlive
             )
         }
     }
@@ -473,19 +477,27 @@ final class AudioInputDeviceManager {
         }
     }
 
+    private struct CoreAudioInputMetadata {
+        let transport: UInt32?
+        let isAlive: Bool
+    }
+
     /// CoreAudio reports the laptop's internal microphone array via
-    /// `kAudioDevicePropertyTransportType == kAudioDeviceTransportTypeBuiltIn`.
+    /// `kAudioDevicePropertyTransportType == kAudioDeviceTransportTypeBuiltIn`
+    /// and liveness via `kAudioDevicePropertyDeviceIsAlive`.
     /// More reliable than uniqueID prefix matching, which varies across hardware generations.
-    private nonisolated static func inputDeviceTransports() -> [String: UInt32] {
-        var transports: [String: UInt32] = [:]
+    private nonisolated static func inputDeviceMetadata() -> [String: CoreAudioInputMetadata] {
+        var metadata: [String: CoreAudioInputMetadata] = [:]
         for deviceID in inputCapableDeviceIDs() {
-            guard let transport = transportType(for: deviceID),
-                  let uid = deviceUID(for: deviceID) else {
+            guard let uid = deviceUID(for: deviceID) else {
                 continue
             }
-            transports[uid] = transport
+            metadata[uid] = CoreAudioInputMetadata(
+                transport: transportType(for: deviceID),
+                isAlive: isDeviceAlive(for: deviceID) ?? true
+            )
         }
-        return transports
+        return metadata
     }
 
     private nonisolated static func inputCapableDeviceIDs() -> [AudioDeviceID] {
@@ -542,6 +554,20 @@ final class AudioInputDeviceManager {
             return nil
         }
         return transport
+    }
+
+    private nonisolated static func isDeviceAlive(for deviceID: AudioDeviceID) -> Bool? {
+        var isAlive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &isAlive) == noErr else {
+            return nil
+        }
+        return isAlive != 0
     }
 
     private nonisolated static func deviceUID(for deviceID: AudioDeviceID) -> String? {

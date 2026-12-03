@@ -37,6 +37,26 @@ final class AudioWarmRequestGenerationGate: @unchecked Sendable {
         inputConstructionLock.unlock()
     }
 
+    /// Publishes a newer generation without blocking on an in-flight
+    /// `AVCaptureDeviceInput` constructor. Safe to call synchronously from `@MainActor`.
+    func publishVeto(_ generation: UInt64) {
+        stateLock.lock()
+        latestGeneration = generation
+        stateLock.unlock()
+    }
+
+    /// Suspends off-main until any `performIfCurrent` input constructor that began
+    /// before `publishVeto` has exited.
+    func waitForInFlightInputConstruction() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                self.inputConstructionLock.lock()
+                self.inputConstructionLock.unlock()
+                continuation.resume()
+            }
+        }
+    }
+
     func isCurrent(_ generation: UInt64) -> Bool {
         stateLock.lock()
         let isCurrent = latestGeneration == generation

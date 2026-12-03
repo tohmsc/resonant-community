@@ -98,6 +98,7 @@ enum KeychainHelper {
             kSecAttrAccount as String: key,
         ]
 
-        return SecItemDelete(query as CFDictionary) == errSecSuccess
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }

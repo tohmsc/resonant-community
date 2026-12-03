@@ -1,7 +1,9 @@
 import Foundation
 
-enum TransformFailure: Error, Equatable {
+enum TransformFailure: Error, Equatable, Sendable {
     case featureDisabled
+    case hipaaBlocked
+    case aiEngineUnavailable
     case signInRequired
     /// The signed-in account changed (or signed out) during the transform;
     /// it stopped without a fallback or a report.
@@ -15,6 +17,10 @@ enum TransformFailure: Error, Equatable {
         switch self {
         case .featureDisabled:
             "Selection transform is turned off in settings."
+        case .hipaaBlocked:
+            "HIPAA mode keeps processing on this Mac. Enable Apple Intelligence or a localhost Local AI server in Settings › AI & Processing."
+        case .aiEngineUnavailable:
+            "Configure Apple Intelligence, Local AI, or an API key in Settings › AI & Processing to rewrite highlighted text."
         case .signInRequired:
             "Sign in to transform selected text."
         case .sessionSuperseded:
@@ -32,7 +38,7 @@ enum TransformFailure: Error, Equatable {
 }
 
 /// What the server decided for a selection transform.
-enum SelectionTransformOutcome: Equatable {
+enum SelectionTransformOutcome: Equatable, Sendable {
     /// Replacement text for the selection.
     case edited(String)
     /// Auto mode only: the speech is new wording to type over the selection.
@@ -43,7 +49,7 @@ enum SelectionTransformOutcome: Equatable {
 
 /// How sure the local check is that the speech is an instruction. Either way
 /// the server model sees the selection and makes the final call.
-enum SelectionTransformIntentMode: String {
+enum SelectionTransformIntentMode: String, Sendable {
     /// Keyword match. Falls back to the legacy rewrite endpoints when the
     /// current endpoint is unavailable, as before.
     case likelyEdit = "likely_edit"
@@ -71,6 +77,11 @@ extension ConvexClient {
         guard settings.selectionTransformEnabled else {
             NSLog("[TransformDebug] ConvexClient.transformSelection aborted: feature disabled")
             return .failure(.featureDisabled)
+        }
+
+        guard !settings.hipaaMode else {
+            NSLog("[TransformDebug] ConvexClient.transformSelection aborted: HIPAA mode active")
+            return .failure(.hipaaBlocked)
         }
 
         guard let userID = resolvedUserID else {
@@ -104,6 +115,9 @@ extension ConvexClient {
             let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
             if outcome == .superseded || authManager.activeSessionID != sessionID {
                 return .failure(.sessionSuperseded)
+            }
+            if outcome == .transientFailure {
+                return .failure(.serverError(Self.transientRefreshErrorMessage))
             }
         }
 

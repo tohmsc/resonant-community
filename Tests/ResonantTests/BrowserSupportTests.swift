@@ -78,8 +78,11 @@ final class BrowserSupportTests: XCTestCase {
 
     func testLooksLikeURLMatchesBareDomains() {
         XCTAssertTrue(ContextExtractor.looksLikeURL("threads.net"))
-        XCTAssertTrue(ContextExtractor.looksLikeURL("linear.app/resonance/issue/PAR-1"))
+        XCTAssertTrue(ContextExtractor.looksLikeURL("linear.app/example-workspace/issue/PAR-1"))
         XCTAssertTrue(ContextExtractor.looksLikeURL("github.com"))
+        XCTAssertTrue(ContextExtractor.looksLikeURL("mail.google.com"))
+        XCTAssertTrue(ContextExtractor.looksLikeURL("docs.google.com/document/d/123"))
+        XCTAssertTrue(ContextExtractor.looksLikeURL("app.slack.com:443/client"))
     }
 
     func testLooksLikeURLRejectsNonURLs() {
@@ -87,6 +90,25 @@ final class BrowserSupportTests: XCTestCase {
         XCTAssertFalse(ContextExtractor.looksLikeURL("hello world"))
         XCTAssertFalse(ContextExtractor.looksLikeURL(""))
         XCTAssertFalse(ContextExtractor.looksLikeURL("file.3"))  // numeric TLD-like part
+        XCTAssertFalse(ContextExtractor.looksLikeURL("README.md"))
+        XCTAssertFalse(ContextExtractor.looksLikeURL("ContextExtractor.swift"))
+        XCTAssertFalse(ContextExtractor.looksLikeURL("package.json"))
+    }
+
+    func testNormalizedURLStringTrimsWhitespaceBeforeSchemeResolution() {
+        XCTAssertEqual(
+            ContextExtractor.normalizedURLString(from: "  https://example.com/path  "),
+            "https://example.com/path"
+        )
+        XCTAssertEqual(
+            ContextExtractor.normalizedURLString(from: "\nhttp://example.com "),
+            "http://example.com"
+        )
+        XCTAssertEqual(
+            ContextExtractor.normalizedURLString(from: "  linear.app/example-workspace/issue/PAR-1  "),
+            "https://linear.app/example-workspace/issue/PAR-1"
+        )
+        XCTAssertNil(ContextExtractor.normalizedURLString(from: "  not a url  "))
     }
 
     func testWebsiteDisplayFallsBackToWindowTitleWhenNoURL() {

@@ -14,7 +14,12 @@ struct AmbientClipboardWorker: Sendable {
 
     /// Called only on AmbientClipboardReader's utility queue.
     func poll(since lastChangeCount: Int?) -> AmbientClipboardReader.Outcome? {
-        guard let executableURL else { return nil }
+        pollResult(since: lastChangeCount).outcome
+    }
+
+    /// Detailed worker poll distinguishing confirmed `.unchanged` from `.unavailable`.
+    func pollResult(since lastChangeCount: Int?) -> AmbientClipboardReader.PollResult {
+        guard let executableURL else { return .unavailable }
         let process = Process()
         process.executableURL = executableURL
         process.arguments = [Self.argument, lastChangeCount.map(String.init) ?? "baseline"]
@@ -27,7 +32,7 @@ struct AmbientClipboardWorker: Sendable {
         do {
             try process.run()
         } catch {
-            return nil
+            return .unavailable
         }
 
         let lifetime = Lifetime(process)
@@ -44,8 +49,24 @@ struct AmbientClipboardWorker: Sendable {
         let data = try? output.fileHandleForReading.readToEnd()
         process.waitUntilExit()
         guard process.terminationReason == .exit, process.terminationStatus == 0,
-              let data else { return nil }
-        return (try? JSONDecoder().decode(AmbientClipboardReader.Outcome?.self, from: data)) ?? nil
+              let data
+        else {
+            return .unavailable
+        }
+        let decoded: AmbientClipboardReader.Outcome?
+        do {
+            decoded = try JSONDecoder().decode(AmbientClipboardReader.Outcome?.self, from: data)
+        } catch {
+            return .unavailable
+        }
+        switch decoded {
+        case .baseline(let changeCount):
+            return .baseline(changeCount: changeCount)
+        case .changed(let changeCount, let text):
+            return .changed(changeCount: changeCount, text: text)
+        case nil:
+            return .unchanged
+        }
     }
 
     /// Invoked synchronously on the worker's main thread, never in the GUI.

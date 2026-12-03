@@ -78,7 +78,29 @@ final class ModelRegistry {
             return downloadPhase.statusText
         }
     }
+    /// The model ID most recently chosen by the user in this session (via
+    /// Settings or a persisted switch), so dictation errors can distinguish
+    /// a newly chosen downloading model from an ordinary warm-up.
+    private(set) var lastUserSelectedModelID: String?
+    private(set) var activePreparationSource: ModelPreparationSource?
+    private(set) var lastFailurePhase: ModelPreparationFailurePhase?
+    /// Becomes `true` once a local speech model has loaded and become ready in
+    /// this session. Never resets back to `false` on mid-session model switches
+    /// so download/loading status overlays remain visible after startup.
+    private(set) var hasLoadedLocalModel: Bool
+    @ObservationIgnored var onPreparationFinished: (@MainActor (_ completion: ModelPreparationCompletion) -> Void)?
+
+    /// True when the active model was explicitly chosen in this session or is
+    /// currently being prepared from Settings.
+    var isPreparingRecentlyChosenModel: Bool {
+        guard let active else { return false }
+        return lastUserSelectedModelID == active.id || activePreparationSource == .settings
+    }
+
     private var activePreparationRunID: UUID?
+    @ObservationIgnored private var activePreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var activePreparationContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
+    @ObservationIgnored private var activePreparationProgressHandlers: [UUID: @Sendable (String, Double) -> Void] = [:]
     private var modelUseCounts: [String: Int] = [:]
     private let downloadStallPolicy: ModelDownloadStallPolicy
     private let captureAnalytics: (_ event: String, _ properties: [String: Any]) -> Void
@@ -99,6 +121,7 @@ final class ModelRegistry {
         let adapters = adapters ?? Self.makeDefaultAdapters()
         all = adapters
         active = adapters.first
+        hasLoadedLocalModel = adapters.first?.isLoaded ?? false
         self.downloadStallPolicy = downloadStallPolicy
         self.captureAnalytics = captureAnalytics ?? { event, properties in
             AnalyticsManager.shared.capture(event, properties: properties)
@@ -137,10 +160,15 @@ final class ModelRegistry {
         if let match = all.first(where: { $0.id == id }) {
             active = match
             unloadUnusedModels()
+            if match.isLoaded {
+                hasLoadedLocalModel = true
+            }
             preparationState = match.isLoaded ? .ready : .idle
             downloadProgress = match.isDownloaded ? 1 : 0
             downloadError = nil
+            lastFailurePhase = nil
             if persistSelection {
+                lastUserSelectedModelID = match.id
                 SettingsManager.shared.selectedModelId = match.id
                 if match.isDownloaded, !match.isLoaded {
                     Task { [weak self] in
@@ -182,6 +210,10 @@ final class ModelRegistry {
             preparationState = .idle
             downloadProgress = 0
             downloadError = nil
+            lastFailurePhase = nil
+        }
+        if lastUserSelectedModelID == id {
+            lastUserSelectedModelID = nil
         }
     }
 
@@ -194,14 +226,25 @@ final class ModelRegistry {
 
     /// Load the active model. Downloads first if needed.
     /// Heavy work (CoreML compilation) runs on a detached task so the main actor stays responsive.
-    /// - Parameter onProgress: Called with (stage description, progress 0…1) as loading advances.
+    /// - Parameters:
+    ///   - source: Telemetry trigger source.
+    ///   - joinInFlight: When `true`, concurrent callers await the active preparation
+    ///     (and receive its progress updates / terminal outcome) rather than returning early.
+    ///   - onProgress: Called with (stage description, progress 0…1) as loading advances.
     func prepareActive(
         source: ModelPreparationSource = .unknown,
+        joinInFlight: Bool = false,
         onProgress: (@Sendable (String, Double) -> Void)? = nil
     ) async throws {
-        guard !isDownloading else { return }
+        if let existingRunID = activePreparationRunID, activePreparationTask != nil {
+            guard joinInFlight else { return }
+            try await awaitPreparationWaiter(runID: existingRunID, onProgress: onProgress)
+            return
+        }
+        try Task.checkCancellation()
         guard let model = active else { return }
         if model.isLoaded {
+            hasLoadedLocalModel = true
             preparationState = .ready
             return
         }
@@ -209,29 +252,129 @@ final class ModelRegistry {
         let runID = UUID()
         let startedAt = monotonicTime()
         let downloadRequired = !model.isDownloaded
-        var phase = downloadRequired ? "download" : "load"
+        let initialPhase = downloadRequired ? "download" : "load"
         activePreparationRunID = runID
+        activePreparationSource = source
+        if source == .settings && downloadRequired {
+            lastUserSelectedModelID = model.id
+        }
         isDownloading = true
         preparationState = model.isDownloaded ? .loading : .downloading(progress: 0)
         downloadProgress = model.isDownloaded ? 1 : 0
         downloadPhase = .preparing
         downloadError = nil
+        lastFailurePhase = nil
         captureAnalytics(
             ModelPreparationTelemetry.Event.started.rawValue,
             ModelPreparationTelemetry.properties(
                 modelID: model.id,
                 source: source,
-                phase: phase,
+                phase: initialPhase,
                 downloadRequired: downloadRequired
             )
         )
+        activePreparationTask = Task { @MainActor [weak self] in
+            await self?.runPreparation(
+                runID: runID,
+                model: model,
+                source: source,
+                startedAt: startedAt,
+                downloadRequired: downloadRequired
+            )
+        }
+        try await awaitPreparationWaiter(runID: runID, onProgress: onProgress)
+    }
+
+    private func awaitPreparationWaiter(
+        runID: UUID,
+        onProgress: (@Sendable (String, Double) -> Void)?
+    ) async throws {
+        let waiterID = UUID()
+        if let onProgress {
+            activePreparationProgressHandlers[waiterID] = onProgress
+        }
         defer {
-            if activePreparationRunID == runID {
-                isDownloading = false
-                activePreparationRunID = nil
+            activePreparationProgressHandlers.removeValue(forKey: waiterID)
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard activePreparationRunID == runID, activePreparationTask != nil else {
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else if let downloadError, case .failed = preparationState {
+                        continuation.resume(throwing: TranscriberError.downloadFailed(downloadError))
+                    } else {
+                        continuation.resume(returning: ())
+                    }
+                    return
+                }
+                if Task.isCancelled {
+                    activePreparationContinuations[waiterID] = continuation
+                    cancelPreparationWaiter(waiterID: waiterID, runID: runID)
+                    return
+                }
+                activePreparationContinuations[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelPreparationWaiter(waiterID: waiterID, runID: runID)
             }
         }
+    }
 
+    private func cancelPreparationWaiter(waiterID: UUID, runID: UUID) {
+        activePreparationProgressHandlers.removeValue(forKey: waiterID)
+        guard activePreparationContinuations[waiterID] != nil else { return }
+        if activePreparationContinuations.count == 1,
+           activePreparationRunID == runID,
+           let task = activePreparationTask {
+            // Sole remaining waiter: cancel the underlying preparation and let
+            // `runPreparation` resume this waiter once telemetry and cleanup finish.
+            task.cancel()
+            return
+        }
+        if let continuation = activePreparationContinuations.removeValue(forKey: waiterID) {
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func broadcastPreparationProgress(runID: UUID, stage: String, progress: Double) {
+        guard activePreparationRunID == runID else { return }
+        for handler in activePreparationProgressHandlers.values {
+            handler(stage, progress)
+        }
+    }
+
+    private func finishPreparation(
+        runID: UUID,
+        result: Result<Void, Error>,
+        completion: ModelPreparationCompletion? = nil
+    ) {
+        if activePreparationRunID == runID {
+            isDownloading = false
+            activePreparationRunID = nil
+            activePreparationSource = nil
+            activePreparationTask = nil
+        }
+        activePreparationProgressHandlers.removeAll()
+        let continuations = activePreparationContinuations
+        activePreparationContinuations.removeAll()
+        for continuation in continuations.values {
+            continuation.resume(with: result)
+        }
+        if let completion {
+            onPreparationFinished?(completion)
+        }
+    }
+
+    private func runPreparation(
+        runID: UUID,
+        model: any Transcriber,
+        source: ModelPreparationSource,
+        startedAt: TimeInterval,
+        downloadRequired: Bool
+    ) async {
+        var phase = downloadRequired ? "download" : "load"
         var didAttemptRecovery = false
         var didInvokeDownload = false
         var downloadInvocationCount = 0
@@ -257,7 +400,11 @@ final class ModelRegistry {
                                     self?.downloadPhase = update.phase
                                     self?.downloadProgress = update.fraction
                                     self?.preparationState = .downloading(progress: update.fraction)
-                                    onProgress?(update.phase.statusText, update.fraction * 0.8)
+                                    self?.broadcastPreparationProgress(
+                                        runID: runID,
+                                        stage: update.phase.statusText,
+                                        progress: update.fraction * 0.8
+                                    )
                                 }
                             }
                         }
@@ -276,7 +423,11 @@ final class ModelRegistry {
                         SentryManager.shared.downloadError(modelId: model.id, error: error)
                         guard downloadInvocationCount < 3 else { throw error }
                         downloadRetryCount += 1
-                        onProgress?("Retrying download…", downloadProgress * 0.8)
+                        broadcastPreparationProgress(
+                            runID: runID,
+                            stage: "Retrying download…",
+                            progress: downloadProgress * 0.8
+                        )
                         try await waitBeforeDownloadRetry(downloadRetryCount)
                         continue
                     }
@@ -288,7 +439,11 @@ final class ModelRegistry {
                 phase = "load"
                 SentryManager.shared.modelLoad(modelId: model.id)
                 preparationState = .loading
-                onProgress?("Loading local model…", 0.9)
+                broadcastPreparationProgress(
+                    runID: runID,
+                    stage: "Loading local model…",
+                    progress: 0.9
+                )
                 do {
                     if !model.isLoaded {
                         try await runModelLoadWithTimeout(
@@ -299,6 +454,7 @@ final class ModelRegistry {
                             try await model.load()
                         }
                     }
+                    hasLoadedLocalModel = true
                     preparationState = .ready
                     SentryManager.shared.modelReady(modelId: model.id)
                     break
@@ -315,7 +471,11 @@ final class ModelRegistry {
                     downloadPhase = .preparing
                     downloadError = nil
                     preparationState = .downloading(progress: 0)
-                    onProgress?("Downloading local model…", 0)
+                    broadcastPreparationProgress(
+                        runID: runID,
+                        stage: "Downloading local model…",
+                        progress: 0
+                    )
                     continue
                 }
             }
@@ -334,11 +494,22 @@ final class ModelRegistry {
                     ]
                 )
             )
+            let completion = ModelPreparationCompletion(
+                modelID: model.id,
+                modelDisplayName: model.displayName,
+                source: source,
+                didDownload: didInvokeDownload,
+                wasCancelled: false,
+                failedPhase: nil,
+                errorMessage: nil
+            )
+            finishPreparation(runID: runID, result: .success(()), completion: completion)
         } catch {
+            let wasCancelled = AnalyticsEventSanitizer.isCancellation(error)
             // Breadcrumbs only ship attached to an event, and onboarding's
             // callers all `try?` — without a real capture here, every
             // first-run install failure is invisible in telemetry.
-            if !AnalyticsEventSanitizer.isCancellation(error) {
+            if !wasCancelled {
                 SentryManager.shared.modelError(modelId: model.id, error: error)
                 SentryManager.shared.captureException(error, context: [
                     "model_id": model.id,
@@ -362,9 +533,22 @@ final class ModelRegistry {
                     ]
                 )
             )
+            let failedPhase: ModelPreparationFailurePhase? = wasCancelled
+                ? nil
+                : (phase == "load" ? .load : .download)
+            lastFailurePhase = failedPhase
             downloadError = error.localizedDescription
             preparationState = .failed(message: error.localizedDescription)
-            throw error
+            let completion = ModelPreparationCompletion(
+                modelID: model.id,
+                modelDisplayName: model.displayName,
+                source: source,
+                didDownload: didInvokeDownload,
+                wasCancelled: wasCancelled,
+                failedPhase: failedPhase,
+                errorMessage: error.localizedDescription
+            )
+            finishPreparation(runID: runID, result: .failure(error), completion: completion)
         }
     }
 
@@ -373,6 +557,15 @@ final class ModelRegistry {
     }
 
     var activeIsReady: Bool { active?.isLoaded ?? false }
+
+    /// Refreshes `hasLoadedLocalModel` if a transcriber self-loaded outside
+    /// `prepareActive` (e.g., via a direct `transcribe` call).
+    func noteModelLoadedIfReady(_ model: (any Transcriber)? = nil) {
+        let target = model ?? active
+        if target?.isLoaded == true, !hasLoadedLocalModel {
+            hasLoadedLocalModel = true
+        }
+    }
 
     /// A 500 MB download onto a nearly-full disk fails with a raw Cocoa error
     /// and, worse, the load-phase self-heal then churns the same 500 MB

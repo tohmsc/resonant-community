@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
-import { Tooltip } from "@base-ui/react/tooltip";
-import type { AskAnswer } from "../bridge";
-import { call } from "../bridge";
+import type { AskAnswer, AskRecipe } from "../bridge";
+import { call, onPush } from "../bridge";
 import { autoStopLeft, clock, eventStatus, liveElapsed, notesDraft, relative, useMeetings } from "../meetings";
+import { isWindowsPlatform } from "../platform";
+import { AIActivityBanner, AIStatusPill } from "./AIStatusPill";
 import { BrandMark } from "./AppLogo";
 import { Icons } from "./Icons";
+import { micDescription, shortMicName } from "../micLabel";
 
 // The meeting, opened up: what's happening, the one action that matters,
 // your notes, and what's next today. Used as the window's right side panel
 // and as the floating companion's panel mode.
 
-function Notes({ initial, disabled, session }: { initial: string; disabled: boolean; session: string | null }) {
+export function Notes({ initial, disabled, session }: { initial: string; disabled: boolean; session: string | null }) {
   const [text, setText] = useState(initial);
   const ref = useRef<HTMLTextAreaElement>(null);
   // Swift's copy is the shared one (the main window and the floating panel
@@ -44,12 +46,20 @@ const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).
 
 /** Live Ask: #129's on-device Q&A over the live transcript, notes and bookmarks. Answers sit in cards with their sources. */
 function LiveAsk() {
-  const [recipes, setRecipes] = useState<{ id: string; title: string }[]>([]);
+  const [recipes, setRecipes] = useState<AskRecipe[]>([]);
   const [answers, setAnswers] = useState<AskAnswer[]>([]);
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => { call("meetings.recipes").then(setRecipes); }, []);
+  useEffect(() => {
+    const refresh = () => {
+      call("meetings.recipes").then(setRecipes).catch(() => undefined);
+    };
+    refresh();
+    return onPush((e) => {
+      if (e.name === "meeting.changed") refresh();
+    });
+  }, []);
   const ask = async (params: { question?: string; recipe?: string }) => {
     setBusy(true); setError(null);
     try { const a = await call("meetings.ask", params); setAnswers((xs) => [a, ...xs]); setQ(""); }
@@ -85,7 +95,7 @@ function LiveAsk() {
 }
 
 /** Which mic the meeting records, switchable mid-meeting (the old panel's picker). */
-function MicPicker() {
+export function MicPicker() {
   const { data, selectMic } = useMeetings();
   const live = data?.live;
   if (!live?.micName) return null;
@@ -93,14 +103,16 @@ function MicPicker() {
   const isAuto = !live.micUid;
   const activeMicUid = live.activeMicUid ?? live.micUid ?? null;
   const detectedName = (activeMicUid ? mics.find((m) => m.uid === activeMicUid)?.name : null) ?? live.micName;
+  const heard = micDescription(live.micName, live.systemAudio) ?? live.micName;
   const triggerLabel = isAuto
-    ? `Microphone: Auto (Detected — ${live.micName}). Change microphone`
-    : `Microphone: ${live.micName}. Change microphone`;
+    ? `Microphone: Auto (Detected — ${heard}). Change microphone`
+    : `Microphone: ${heard}. Change microphone`;
   return (
     <Menu.Root>
-      <Menu.Trigger className="mp-mic" aria-label={triggerLabel} title={isAuto ? `Auto (Detected): ${live.micName}` : live.micName}>
+      <Menu.Trigger className="mp-mic" aria-label={triggerLabel} title={isAuto ? `Auto (Detected): ${heard}` : heard}>
         <Icons.dictation />
-        <span className="ttl">{live.micName}</span>
+        <span className="ttl">{shortMicName(live.micName) ?? live.micName}</span>
+        {live.systemAudio && <Icons.speaker />}
         {isAuto && <span className="mp-mic-auto">Auto</span>}
         <Icons.chevDown />
       </Menu.Trigger>
@@ -136,8 +148,8 @@ function MicPicker() {
   );
 }
 
-export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: { onClose: () => void; onMini?: () => void; onOpenMcp?: () => void; floating?: boolean }) {
-  const { data, busy, now, recording, focus, focusStatus, record, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
+export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, floating = false }: { onClose: () => void; onMini?: () => void; onOpenMcp?: () => void; onOpenAISettings?: () => void; floating?: boolean }) {
+  const { data, busy, now, recording, focus, focusStatus, record, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording, applyToday } = useMeetings();
   const [marked, setMarked] = useState(false);
   useEffect(() => { if (!marked) return; const id = setTimeout(() => setMarked(false), 1600); return () => clearTimeout(id); }, [marked]);
   if (!data) return <aside className="mp" />;
@@ -151,6 +163,8 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: {
     state = <><span className={"mc-rec" + (live.paused ? " paused" : "")} aria-hidden="true" /><span className="mp-time">{liveElapsed(live, now)}</span>{live.paused && <span className="mp-dim">Paused</span>}<MicPicker /></>;
   } else if (live?.phase === "processing") {
     state = <><span className="mc-dots"><i /><i /><i /></span><span className="mp-dim">Writing up</span></>;
+  } else if (live?.phase === "error" && isWindowsPlatform()) {
+    state = <span className="mp-dim">Transcription failed</span>;
   } else if (live?.phase === "detecting") {
     state = <span className="mp-dim">Meeting detected{live.appName ? ` in ${live.appName}` : ""}</span>;
   } else if (focus) {
@@ -162,21 +176,17 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: {
       <header className="mp-h" data-drag>
         <span className="eyebrow">{recording ? "Recording" : live?.phase === "processing" ? "Processing" : "Meeting"}</span>
         <span className="mp-h-a">
+          <AIStatusPill
+            compact
+            readOnly={floating}
+            overrideLabel={floating ? (live?.aiEngineLabel ?? null) : null}
+            overrideEngineId={floating ? (live?.aiEngineId ?? null) : null}
+            onOpenSettings={floating ? undefined : onOpenAISettings}
+          />
           {!floating && onOpenMcp && (
-            <Tooltip.Root>
-              <Tooltip.Trigger
-                render={
-                  <button className="btn g sm icon" onClick={onOpenMcp} aria-label="Connect Local AI (MCP)">
-                    <Icons.mcp />
-                  </button>
-                }
-              />
-              <Tooltip.Portal>
-                <Tooltip.Positioner side="bottom" align="end" sideOffset={6}>
-                  <Tooltip.Popup className="tip">Connect Local AI (MCP)</Tooltip.Popup>
-                </Tooltip.Positioner>
-              </Tooltip.Portal>
-            </Tooltip.Root>
+            <button className="btn g sm icon" onClick={onOpenMcp} aria-label="Connect AI apps (MCP)" data-tip="Connect AI apps (MCP)">
+              <Icons.mcp />
+            </button>
           )}
           {onMini && <button className="btn g sm icon" onClick={onMini} aria-label="Dock to the screen edge"><Icons.mini /></button>}
           <button className="btn g sm icon" onClick={onClose} aria-label="Close panel"><Icons.x /></button>
@@ -200,6 +210,11 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: {
                 </button>
                 <span className="sr-only" role="status">{marked ? "Bookmarked" : ""}</span>
               </>
+            : live?.phase === "error" && isWindowsPlatform()
+              ? <>
+                  <button className="btn p" onClick={keepRecording} disabled={busy}>Retry transcription</button>
+                  <button className="btn g" onClick={dismiss} disabled={busy}>Dismiss</button>
+                </>
             : live?.phase === "detecting"
               ? <>
                   <button className="btn p" onClick={() => record()} disabled={busy}><span className="mp-dot" />Record</button>
@@ -207,7 +222,7 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: {
                   <button className="btn g" onClick={dismiss} disabled={busy}>Not now</button>
                 </>
               : live?.phase !== "processing" && <button className="btn p" onClick={() => record(focus?.id)} disabled={busy}><span className="mp-dot" />Record</button>}
-          {focus?.url && !recording && live?.phase !== "processing" && live?.phase !== "detecting" && <button className="btn s" onClick={() => join(focus.id)}>Join</button>}
+          {focus?.url && !recording && live?.phase !== "processing" && live?.phase !== "detecting" && !(isWindowsPlatform() && live?.phase === "error") && <button className="btn s" onClick={() => join(focus.id)}>Join</button>}
         </div>
 
         {recording && autoStopLeft(live, now) != null && (
@@ -216,12 +231,21 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: {
             <button className="btn s sm" onClick={keepRecording} disabled={busy}>Keep recording</button>
           </div>
         )}
+        {live?.phase === "saved" && live.savedMeetingId && (
+          <SavedMeetingFilingBar key={live.savedMeetingId} live={live} applyToday={applyToday} />
+        )}
+
         {(live?.audioHealth || live?.error) && <p className="mp-alert">{live.error ?? live.audioHealth}</p>}
 
         {live?.processing?.length ? (
-          <ol className="mp-stages">
-            {live.processing.map((st) => <li key={st.title} className={st.state}>{st.title}</li>)}
-          </ol>
+          <AIActivityBanner
+            active
+            title={live.status ?? "Writing up meeting notes"}
+            engineLabel={live.aiEngineLabel}
+            engineId={live.aiEngineId}
+            phases={live.processing}
+            onSwitchEngine={floating ? undefined : onOpenAISettings}
+          />
         ) : (
           <div className="mp-sec">
             <span className="eyebrow">Notes</span>
@@ -247,5 +271,137 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, floating = false }: {
       </div>
       {floating && <footer className="mp-f">Hidden from screen sharing</footer>}
     </aside>
+  );
+}
+
+function SavedMeetingFilingBar({
+  live,
+  applyToday,
+}: {
+  live: NonNullable<ReturnType<typeof useMeetings>["data"]>["live"];
+  applyToday: ReturnType<typeof useMeetings>["applyToday"];
+}) {
+  const [busy, setBusy] = useState(false);
+  const [ruleAdded, setRuleAdded] = useState(false);
+  if (!live || !live.savedMeetingId) return null;
+
+  const suggestion = live.savedSuggestions?.[0];
+  const folders = live.savedFolders ?? [];
+
+  if (live.savedFolderName) {
+    return (
+      <div className="mp-alert mp-file-bar" role="status">
+        <Icons.folder />
+        <span>
+          Filed to <b>{live.savedFolderName}</b>
+          {live.savedFiledReason === "rule" ? " · by rule" : live.savedFiledReason === "series" ? " · by series" : ""}
+        </span>
+        {live.savedRuleCompanyHasOffer && live.savedCompanyId && live.savedCompanyName && !ruleAdded ? (
+          <button
+            type="button"
+            className="mc-btn"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                const updated = await call("meetings.fileSaved", { meetingId: live.savedMeetingId!, createRuleCompanyId: live.savedCompanyId! });
+                applyToday(updated);
+                setRuleAdded(true);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Always file {live.savedCompanyName}
+          </button>
+        ) : folders.length > 0 ? (
+          <Menu.Root>
+            <Menu.Trigger className="btn g sm">Change<Icons.chevDown /></Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner side="bottom" align="end" sideOffset={4} collisionPadding={8}>
+                <Menu.Popup className="menu">
+                  {folders.map((f) => (
+                    <Menu.Item
+                      key={f.id}
+                      className="mi"
+                      onClick={() => void call("meetings.fileSaved", { meetingId: live.savedMeetingId!, folderId: f.id }).then(applyToday)}
+                    >
+                      <Icons.folder />{f.name}
+                    </Menu.Item>
+                  ))}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (live.savedFilingDismissed || (!suggestion && folders.length === 0)) return null;
+
+  return (
+    <div className="mp-alert mp-file-bar">
+      <Icons.folder />
+      <span>{suggestion ? <><b>{suggestion.name}</b>?</> : "File to project?"}</span>
+      {suggestion && (
+        <button
+          type="button"
+          className="mc-btn"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              const updated = await call("meetings.fileSaved", {
+                meetingId: live.savedMeetingId!,
+                ...(suggestion.folderID ? { folderId: suggestion.folderID } : { newFolderName: suggestion.name }),
+              });
+              applyToday(updated);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          Yes
+        </button>
+      )}
+      {folders.length > 0 && (
+        <Menu.Root>
+          <Menu.Trigger className="btn g sm">{suggestion ? "Other" : "Choose"}<Icons.chevDown /></Menu.Trigger>
+          <Menu.Portal>
+            <Menu.Positioner side="bottom" align="end" sideOffset={4} collisionPadding={8}>
+              <Menu.Popup className="menu">
+                {folders.map((f) => (
+                  <Menu.Item
+                    key={f.id}
+                    className="mi"
+                    onClick={() => void call("meetings.fileSaved", { meetingId: live.savedMeetingId!, folderId: f.id }).then(applyToday)}
+                  >
+                    <Icons.folder />{f.name}
+                  </Menu.Item>
+                ))}
+              </Menu.Popup>
+            </Menu.Positioner>
+          </Menu.Portal>
+        </Menu.Root>
+      )}
+      <button
+        type="button"
+        className="md-ia"
+        aria-label="Dismiss filing suggestion"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          try {
+            const updated = await call("meetings.fileSaved", { meetingId: live.savedMeetingId!, dismiss: true });
+            applyToday(updated);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <Icons.x />
+      </button>
+    </div>
   );
 }

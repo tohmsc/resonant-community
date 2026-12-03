@@ -5,6 +5,18 @@ import os
 protocol MeetingAudioSignalSource: Sendable {
     var signals: AsyncStream<Bool> { get }
     func currentValue() -> Bool
+    var activeProcessBundleIDSignals: AsyncStream<[String]> { get }
+    func currentActiveProcessBundleIDs() -> [String]
+}
+
+extension MeetingAudioSignalSource {
+    var activeProcessBundleIDSignals: AsyncStream<[String]> {
+        AsyncStream { $0.finish() }
+    }
+
+    func currentActiveProcessBundleIDs() -> [String] {
+        []
+    }
 }
 
 /// Observes whether any physical input device is currently running.
@@ -27,13 +39,18 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     private var deviceIDs: [AudioDeviceID] = []
     private var continuation: AsyncStream<Bool>.Continuation?
     private var runningUIDsContinuation: AsyncStream<[String]>.Continuation?
+    private var activeProcessBundleIDsContinuation: AsyncStream<[String]>.Continuation?
     private var lastEmittedValue = false
+    private var systemDeviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var runningListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
     private var lastEmittedRunningUIDs: [String] = []
-    private var isObservingSystemDevices = false
+    private var lastEmittedActiveProcessBundleIDs: [String] = []
+    private var isObservingProcessList = false
     private var pollTimer: DispatchSourceTimer?
 
     let signals: AsyncStream<Bool>
     let runningInputDeviceUIDSignals: AsyncStream<[String]>
+    let activeProcessBundleIDSignals: AsyncStream<[String]>
 
     init() {
         var stream: AsyncStream<Bool>!
@@ -50,18 +67,26 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             capturedUIDsContinuation = continuation
         }
 
+        var processStream: AsyncStream<[String]>!
+        var capturedProcessContinuation: AsyncStream<[String]>.Continuation!
+
+        processStream = AsyncStream<[String]>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            capturedProcessContinuation = continuation
+        }
+
         signals = stream
         runningInputDeviceUIDSignals = uidsStream
+        activeProcessBundleIDSignals = processStream
 
         listenerQueue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
 
         listenerQueue.sync {
             continuation = capturedContinuation
             runningUIDsContinuation = capturedUIDsContinuation
+            activeProcessBundleIDsContinuation = capturedProcessContinuation
             installSystemDeviceListener()
+            installProcessListListener()
             refreshObservedDevices(emitIfChanged: false)
-            lastEmittedValue = deviceIDs.contains { Self.isDeviceRunning($0) }
-            lastEmittedRunningUIDs = Self.runningInputDeviceUIDs(from: deviceIDs)
             startPollingFallback()
         }
     }
@@ -81,6 +106,7 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     private func tearDown() {
         pollTimer?.cancel()
         pollTimer = nil
+        removeProcessListListener()
         removeSystemDeviceListener()
         removeRunningListeners(for: deviceIDs)
         deviceIDs.removeAll()
@@ -88,12 +114,13 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         continuation = nil
         runningUIDsContinuation?.finish()
         runningUIDsContinuation = nil
+        activeProcessBundleIDsContinuation?.finish()
+        activeProcessBundleIDsContinuation = nil
     }
 
     func currentValue() -> Bool {
         listenerQueue.sync {
-            refreshObservedDevices(emitIfChanged: true)
-            return lastEmittedValue
+            lastEmittedValue
         }
     }
 
@@ -101,6 +128,12 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         listenerQueue.sync {
             refreshObservedDevices(emitIfChanged: true)
             return lastEmittedRunningUIDs
+        }
+    }
+
+    func currentActiveProcessBundleIDs() -> [String] {
+        listenerQueue.sync {
+            lastEmittedActiveProcessBundleIDs
         }
     }
 
@@ -125,17 +158,33 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
 
     private func checkAndEmit() {
         listenerQueue.async { [weak self] in
-            guard let self else { return }
-            let anyRunning = self.deviceIDs.contains { Self.isDeviceRunning($0) }
-            if anyRunning != self.lastEmittedValue {
-                self.lastEmittedValue = anyRunning
-                self.continuation?.yield(anyRunning)
+            self?.checkRunningStateAndEmit()
+        }
+    }
+
+    private func checkRunningStateAndEmit() {
+        let anyRunning = deviceIDs.contains { Self.isDeviceRunning($0) }
+        if anyRunning != lastEmittedValue {
+            lastEmittedValue = anyRunning
+            continuation?.yield(anyRunning)
+        }
+        let runningUIDs = Self.runningInputDeviceUIDs(from: deviceIDs)
+        if runningUIDs != lastEmittedRunningUIDs {
+            lastEmittedRunningUIDs = runningUIDs
+            runningUIDsContinuation?.yield(runningUIDs)
+        }
+        refreshActiveProcessBundleIDs(emitIfChanged: true)
+    }
+
+    private func refreshActiveProcessBundleIDs(emitIfChanged: Bool) {
+        let activeProcesses = Self.activeInputProcessBundleIDs()
+        if emitIfChanged {
+            if activeProcesses != lastEmittedActiveProcessBundleIDs {
+                lastEmittedActiveProcessBundleIDs = activeProcesses
+                activeProcessBundleIDsContinuation?.yield(activeProcesses)
             }
-            let runningUIDs = Self.runningInputDeviceUIDs(from: self.deviceIDs)
-            if runningUIDs != self.lastEmittedRunningUIDs {
-                self.lastEmittedRunningUIDs = runningUIDs
-                self.runningUIDsContinuation?.yield(runningUIDs)
-            }
+        } else {
+            lastEmittedActiveProcessBundleIDs = activeProcesses
         }
     }
 
@@ -166,6 +215,7 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             lastEmittedValue = anyRunning
             lastEmittedRunningUIDs = runningUIDs
         }
+        refreshActiveProcessBundleIDs(emitIfChanged: emitIfChanged)
     }
 
     private func startPollingFallback() {
@@ -180,9 +230,48 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     }
 
     private func installSystemDeviceListener() {
-        guard !isObservingSystemDevices else { return }
+        guard systemDeviceListenerBlock == nil else { return }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.refreshObservedDevices(emitIfChanged: true)
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            listenerQueue,
+            block
+        )
+        if status == noErr {
+            systemDeviceListenerBlock = block
+        } else {
+            log.warning("system_device_listener_add_failed status=\(status)")
+        }
+    }
+
+    private func removeSystemDeviceListener() {
+        guard let block = systemDeviceListenerBlock else { return }
+        systemDeviceListenerBlock = nil
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            listenerQueue,
+            block
+        )
+    }
+
+    private func installProcessListListener() {
+        guard #available(macOS 14.2, *), !isObservingProcessList else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -194,16 +283,16 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             selfPtr
         )
         if status == noErr {
-            isObservingSystemDevices = true
+            isObservingProcessList = true
         } else {
-            log.warning("system_device_listener_add_failed status=\(status)")
+            log.warning("process_list_listener_add_failed status=\(status)")
         }
     }
 
-    private func removeSystemDeviceListener() {
-        guard isObservingSystemDevices else { return }
+    private func removeProcessListListener() {
+        guard #available(macOS 14.2, *), isObservingProcessList else { return }
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
+            mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -214,19 +303,23 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             Self.listenerCallback,
             selfPtr
         )
-        isObservingSystemDevices = false
+        isObservingProcessList = false
     }
 
     private func addRunningListeners(for deviceIDs: [AudioDeviceID]) {
-        for deviceID in deviceIDs {
+        for deviceID in deviceIDs where runningListenerBlocks[deviceID] == nil {
             var address = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-            let status = AudioObjectAddPropertyListener(deviceID, &address, Self.listenerCallback, selfPtr)
-            if status != noErr {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.checkRunningStateAndEmit()
+            }
+            let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, listenerQueue, block)
+            if status == noErr {
+                runningListenerBlocks[deviceID] = block
+            } else {
                 log.warning("running_listener_add_failed device=\(deviceID) status=\(status)")
             }
         }
@@ -234,13 +327,13 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
 
     private func removeRunningListeners(for deviceIDs: [AudioDeviceID]) {
         for deviceID in deviceIDs {
+            guard let block = runningListenerBlocks.removeValue(forKey: deviceID) else { continue }
             var address = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-            AudioObjectRemovePropertyListener(deviceID, &address, Self.listenerCallback, selfPtr)
+            AudioObjectRemovePropertyListenerBlock(deviceID, &address, listenerQueue, block)
         }
     }
 
@@ -404,5 +497,113 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         var size = UInt32(MemoryLayout<UInt32>.size)
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &isRunning)
         return status == noErr && isRunning != 0
+    }
+
+    /// Reads CoreAudio's per-process input status (macOS 14.2+, zero permissions, no audio capture)
+    /// and returns sorted bundle identifiers of other processes currently capturing from a microphone.
+    nonisolated static func activeInputProcessBundleIDs(
+        excludingOwnPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        excludingOwnBundleID: String? = Bundle.main.bundleIdentifier
+    ) -> [String] {
+        guard #available(macOS 14.2, *) else { return [] }
+        var listAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &listAddress,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize > 0 else {
+            return []
+        }
+
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        var processIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &listAddress,
+            0,
+            nil,
+            &dataSize,
+            &processIDs
+        ) == noErr else {
+            return []
+        }
+
+        let excludedBundle = excludingOwnBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var results: Set<String> = []
+        let actualCount = min(count, Int(dataSize) / MemoryLayout<AudioObjectID>.size)
+
+        for index in 0..<actualCount {
+            let objectID = processIDs[index]
+            guard processIsRunningInput(objectID) else { continue }
+            if let pid = processPID(objectID), pid == excludingOwnPID {
+                continue
+            }
+            guard let bundleID = processBundleID(objectID)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !bundleID.isEmpty
+            else {
+                continue
+            }
+            let lowered = bundleID.lowercased()
+            if let excludedBundle, lowered == excludedBundle {
+                continue
+            }
+            if lowered == "com.resonance.resonant" || lowered.hasPrefix("com.resonance.") {
+                continue
+            }
+            results.insert(bundleID)
+        }
+
+        return results.sorted()
+    }
+
+    @available(macOS 14.2, *)
+    private nonisolated static func processIsRunningInput(_ objectID: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &running) == noErr && running != 0
+    }
+
+    @available(macOS 14.2, *)
+    private nonisolated static func processPID(_ objectID: AudioObjectID) -> pid_t? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &pid) == noErr else {
+            return nil
+        }
+        return pid
+    }
+
+    @available(macOS 14.2, *)
+    private nonisolated static func processBundleID(_ objectID: AudioObjectID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfValue: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &cfValue) { ptr in
+            AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, ptr)
+        }
+        guard status == noErr, let cfValue else { return nil }
+        return cfValue.takeRetainedValue() as String
     }
 }

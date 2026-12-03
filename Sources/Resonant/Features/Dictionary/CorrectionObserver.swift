@@ -22,6 +22,74 @@ extension AmbientFieldContentProviding {
     }
 }
 
+/// Adaptive digest-sampling schedule for `CorrectionObserver`.
+///
+/// While the field stays untouched, probes back off across the observation
+/// window so AX reads stay sparse. As soon as an edit is observed, probes
+/// tighten to a short stabilization cadence so standalone corrections finalize
+/// within a few seconds without waiting out the full window.
+struct CorrectionSamplingSchedule: Equatable, Sendable {
+    enum SampleOutcome: Equatable, Sendable {
+        case continueIdle
+        case confirmStabilization
+        case stop
+    }
+
+    static let defaultReadbackDelay: Duration = .seconds(3)
+    static let defaultStabilizationDelaySeconds: TimeInterval = 2.5
+    static let defaultMaxStabilizationProbes = 6
+    static let provisionalSampleBudget = 4
+    static let idleStepFractions: [Double] = [0.06, 0.12, 0.24, 0.38]
+
+    let firstDelaySeconds: TimeInterval
+    let horizonSeconds: TimeInterval
+    let stabilizationDelaySeconds: TimeInterval
+    let maxStabilizationProbes: Int
+
+    init(
+        firstDelaySeconds: TimeInterval,
+        horizonSeconds: TimeInterval,
+        stabilizationDelaySeconds: TimeInterval? = nil,
+        maxStabilizationProbes: Int = defaultMaxStabilizationProbes
+    ) {
+        let clampedFirst = max(0, firstDelaySeconds)
+        let clampedHorizon = max(0, horizonSeconds)
+        let remaining = max(0, clampedHorizon - clampedFirst)
+        let uniformInterval = max(clampedFirst, remaining / Double(Self.provisionalSampleBudget))
+
+        self.firstDelaySeconds = clampedFirst
+        self.horizonSeconds = clampedHorizon
+        self.stabilizationDelaySeconds = max(
+            0,
+            stabilizationDelaySeconds ?? min(Self.defaultStabilizationDelaySeconds, uniformInterval)
+        )
+        self.maxStabilizationProbes = max(0, maxStabilizationProbes)
+    }
+
+    func nextDelaySeconds(
+        elapsedSeconds: TimeInterval,
+        afterOutcome outcome: SampleOutcome,
+        idleStepIndex: Int,
+        stabilizationProbeCount: Int
+    ) -> TimeInterval? {
+        guard outcome != .stop else { return nil }
+
+        let candidateDelay: TimeInterval
+        if outcome == .confirmStabilization && stabilizationProbeCount < maxStabilizationProbes {
+            candidateDelay = stabilizationDelaySeconds
+        } else {
+            let remaining = max(0, horizonSeconds - firstDelaySeconds)
+            let clampedIndex = min(max(0, idleStepIndex), Self.idleStepFractions.count - 1)
+            let fraction = Self.idleStepFractions[clampedIndex]
+            candidateDelay = max(firstDelaySeconds, remaining * fraction)
+        }
+
+        // Leave the final stretch to the expiry task's verifying read.
+        guard elapsedSeconds + candidateDelay < horizonSeconds else { return nil }
+        return candidateDelay
+    }
+}
+
 /// Observes text fields after a paste to detect user corrections and feed them
 /// into the auto-learn dictionary.
 ///
@@ -71,10 +139,6 @@ final class CorrectionObserver {
     /// Seam for near-miss learn candidates that are too uncertain to auto-apply
     /// (wired by the orchestrator to the "Learn this word?" prompt).
     var learnSuggestionSink: ((CorrectionDiffEngine.Candidate) -> Void)?
-
-    /// Digest-only samples spread across the observation window. Frequent full
-    /// AX reads can stall large web editors, so the budget stays small.
-    private static let provisionalSampleBudget = 4
 
     private struct ProvisionalSampleState {
         let observationID: UUID
@@ -239,7 +303,7 @@ final class CorrectionObserver {
         dictionaryStore: DictionaryStore,
         pasteManager: PasteManager,
         personalizationLearningEngine: PersonalizationLearningEngine? = nil,
-        readbackDelay: Duration = .seconds(5),
+        readbackDelay: Duration = CorrectionSamplingSchedule.defaultReadbackDelay,
         maximumObservationAge: TimeInterval = defaultMaximumObservationAge,
         receiptReadback: ReceiptReadback? = nil,
         qualityRecorder: @escaping QualityRecorder = { trace, status, pastedText, editedText, correctionCount, observationAgeMs in
@@ -635,19 +699,18 @@ final class CorrectionObserver {
         provisionalSample = nil
         readbackTask = Task { [weak self] in
             guard let self else { return }
-            // Sparse digest-only samples across the window. Once an edit is
-            // evident and the field has stayed stable for a full interval, the
-            // observation finalizes early instead of waiting out the horizon,
-            // so leisurely corrections still learn promptly.
-            let firstDelaySeconds = Self.timeInterval(for: self.readbackDelay)
-            let horizonSeconds = max(0, self.maximumObservationAge)
-            let intervalSeconds = max(
-                firstDelaySeconds,
-                (horizonSeconds - firstDelaySeconds) / Double(Self.provisionalSampleBudget)
+            // Adaptive digest-only samples across the window: sparse while idle,
+            // tightening once an edit is seen so standalone corrections finalize
+            // promptly once the user stops typing.
+            let schedule = CorrectionSamplingSchedule(
+                firstDelaySeconds: Self.timeInterval(for: self.readbackDelay),
+                horizonSeconds: max(0, self.maximumObservationAge)
             )
 
             var elapsedSeconds = 0.0
-            var nextDelaySeconds = firstDelaySeconds
+            var nextDelaySeconds = schedule.firstDelaySeconds
+            var idleStepIndex = 0
+            var stabilizationProbeCount = 0
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(nanoseconds: Self.nanoseconds(nextDelaySeconds))
@@ -657,10 +720,20 @@ final class CorrectionObserver {
                 guard !Task.isCancelled else { return }
                 elapsedSeconds += nextDelaySeconds
                 let outcome = await self.recordProvisionalSample(observationID: observation.id)
-                guard outcome == .continueSampling else { return }
-                nextDelaySeconds = intervalSeconds
-                // Leave the final stretch to the expiry task's verifying read.
-                guard elapsedSeconds + nextDelaySeconds < horizonSeconds else { return }
+                guard let next = schedule.nextDelaySeconds(
+                    elapsedSeconds: elapsedSeconds,
+                    afterOutcome: outcome,
+                    idleStepIndex: idleStepIndex,
+                    stabilizationProbeCount: stabilizationProbeCount
+                ) else { return }
+
+                if outcome == .confirmStabilization
+                    && stabilizationProbeCount < schedule.maxStabilizationProbes {
+                    stabilizationProbeCount += 1
+                } else {
+                    idleStepIndex += 1
+                }
+                nextDelaySeconds = next
             }
         }
         let expiryNanoseconds = Self.nanoseconds(maximumObservationAge)
@@ -759,6 +832,11 @@ final class CorrectionObserver {
     func captureProvisionalSampleForTesting() async {
         guard let observationID = pendingObservation?.id else { return }
         _ = await recordProvisionalSample(observationID: observationID)
+    }
+
+    func captureProvisionalSampleOutcomeForTesting() async -> CorrectionSamplingSchedule.SampleOutcome? {
+        guard let observationID = pendingObservation?.id else { return nil }
+        return await recordProvisionalSample(observationID: observationID)
     }
 
     func expirePendingObservationForTesting() async {
@@ -1013,16 +1091,13 @@ final class CorrectionObserver {
         let failureStatus: CorrectionObservationStatus
     }
 
-    private enum SampleOutcome {
-        case continueSampling
-        case stop
-    }
-
     /// Timed reads retain only a digest. They never learn immediately; a fresh
     /// terminal read must match the latest sample before anything finalizes.
     /// Once an edit is evident and two consecutive samples agree, the
     /// observation finalizes early rather than waiting for expiry.
-    private func recordProvisionalSample(observationID: UUID) async -> SampleOutcome {
+    private func recordProvisionalSample(
+        observationID: UUID
+    ) async -> CorrectionSamplingSchedule.SampleOutcome {
         guard let observation = pendingObservation,
               observation.id == observationID else {
             return .stop
@@ -1040,19 +1115,20 @@ final class CorrectionObserver {
                 return .stop
             }
             log.debug("Provisional correction readback unavailable")
-            return .continueSampling
+            return .continueIdle
         }
 
         let digest = Self.readbackDigest(fieldContent)
         guard var sample = provisionalSample,
               sample.observationID == observationID else {
+            let editDetected = Self.contentSuggestsEdit(fieldContent, observation: observation)
             provisionalSample = ProvisionalSampleState(
                 observationID: observationID,
                 latestDigest: digest,
-                editObserved: false
+                editObserved: editDetected
             )
-            log.debug("Captured provisional correction readback")
-            return .continueSampling
+            log.debug("Captured provisional correction readback editDetected=\(editDetected)")
+            return editDetected ? .confirmStabilization : .continueIdle
         }
 
         if digest != sample.latestDigest {
@@ -1060,14 +1136,14 @@ final class CorrectionObserver {
             sample.editObserved = true
             provisionalSample = sample
             log.debug("Provisional correction readback changed; still editing")
-            return .continueSampling
+            return .confirmStabilization
         }
 
-        // Stable across a full interval. An edit is evident either from an
+        // Stable across a sample interval. An edit is evident either from an
         // earlier digest change or because the pasted text no longer appears.
         guard sample.editObserved
             || Self.contentSuggestsEdit(fieldContent, observation: observation) else {
-            return .continueSampling
+            return .continueIdle
         }
 
         let terminalRead = await verifiedStableContent(for: observation, digest: digest)
@@ -1082,7 +1158,7 @@ final class CorrectionObserver {
             }
             sample.editObserved = true
             provisionalSample = sample
-            return .continueSampling
+            return .confirmStabilization
         }
 
         expiryTask?.cancel()
@@ -1426,15 +1502,24 @@ final class CorrectionObserver {
             }
         }
 
+        // "Learn from your edits" (Settings › Vocabulary) covers everything
+        // learned from the user's edits: word pairs, formatting rules such as
+        // "iPhone", and the style and screen-sighting signals recorded with
+        // them. Quality and boost reporting above stay independent of it.
+        let learnsFromEdits = SettingsManager.shared.autoLearnVocabularyEnabled
+
         // Format-correction seam: fire once per observation with real edits,
         // before any word-level diff filtering narrows things down.
-        if wasEdited {
+        if wasEdited, learnsFromEdits {
             formatCorrectionSink?(original, pastedRegion, correctionContext)
         }
 
         dispatchLearnSuggestions(extraction.suggestions)
 
         guard !corrections.isEmpty else {
+            // An edit with no word fix (e.g. only "iphone" -> "iPhone") must
+            // not slip past the switch: recordFeedback learns formatting rules.
+            guard learnsFromEdits else { return }
             if !wasEdited {
                 recordUncorrectedWords(in: original)
             }
@@ -1478,6 +1563,9 @@ final class CorrectionObserver {
             )
         }
 
+        guard learnsFromEdits else {
+            return
+        }
         for candidate in uniqueCorrections {
             dictionaryStore.recordAutoCorrection(
                 spoken: candidate.spoken,
@@ -1512,6 +1600,7 @@ final class CorrectionObserver {
     /// Forwards near-miss candidates to the prompt seam, skipping pairs the
     /// dictionary already tracks (learning, applied, or declined).
     private func dispatchLearnSuggestions(_ suggestions: [CorrectionDiffEngine.Candidate]) {
+        guard SettingsManager.shared.autoLearnVocabularyEnabled else { return }
         guard let learnSuggestionSink, !suggestions.isEmpty else { return }
         for suggestion in suggestions
         where !dictionaryStore.hasEntry(spoken: suggestion.spoken) {

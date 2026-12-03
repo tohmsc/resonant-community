@@ -914,6 +914,69 @@ final class WorkspaceQueryEngine {
         return Array(results.prefix(min(params.limit, 500)))
     }
 
+    // MARK: - Personalization Memory
+
+    struct PersonalizationMemoryParams: Sendable {
+        var app: String? = nil
+        var surface: SurfaceKind? = nil
+        var includeSuppressed: Bool = false
+        var limit: Int = 50
+    }
+
+    struct PersonalizationMemoryResult: Sendable, Equatable {
+        let terms: [PersonalizationMemoryStore.EntityRecord]
+        let writingHabits: [PersonalizationMemoryStore.WritingHabitProjection]
+        let formattingRules: [PersonalizationMemoryStore.FormatPreferenceRecord]
+    }
+
+    func personalizationMemory(
+        _ params: PersonalizationMemoryParams
+    ) async -> PersonalizationMemoryResult {
+        let limit = max(1, min(params.limit, 200))
+        let rawEntityRecords = await dataStore.fetchMappedInBackground(
+            FetchDescriptor<LearnedContextEntity>()
+        ) { PersonalizationMemoryStore.record(from: $0) }
+        let rawStyleRecords = await dataStore.fetchMappedInBackground(
+            FetchDescriptor<LearnedStyleProfile>()
+        ) { PersonalizationMemoryStore.record(from: $0) }
+        let rawFormatRecords = await dataStore.fetchMappedInBackground(
+            FetchDescriptor<LearnedFormatPreference>()
+        ) { PersonalizationMemoryStore.record(from: $0) }
+
+        let entityRecords = Array(
+            PersonalizationMemoryStore.reconciledEntitiesByKey(from: rawEntityRecords).values
+        )
+        let styleRecords = Array(
+            PersonalizationMemoryStore.reconciledStylesByKey(from: rawStyleRecords).values
+        )
+        let formatRecords = Array(
+            PersonalizationMemoryStore.reconciledFormatPreferencesByKey(
+                from: rawFormatRecords.compactMap { $0 }
+            ).values
+        )
+
+        return PersonalizationMemoryResult(
+            terms: PersonalizationMemoryStore.rankedQueryEntities(
+                from: entityRecords,
+                appBundleId: params.app,
+                surfaceKind: params.surface,
+                includeSuppressed: params.includeSuppressed,
+                limit: limit
+            ),
+            writingHabits: PersonalizationMemoryStore.rankedWritingHabits(
+                from: styleRecords,
+                appBundleId: params.app,
+                surfaceKind: params.surface,
+                limit: limit
+            ),
+            formattingRules: PersonalizationMemoryStore.rankedFormatPreferences(
+                from: formatRecords,
+                includeSuppressed: params.includeSuppressed,
+                limit: limit
+            )
+        )
+    }
+
     // MARK: - Background fetch helpers
 
     private func fetchDictations(_ descriptor: FetchDescriptor<DictationEntry>) async -> [DictationSnapshot] {

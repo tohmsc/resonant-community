@@ -1,26 +1,96 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
-import { call } from "../bridge";
-import { clock, eventStatus, liveElapsed, relative, useMeetings } from "../meetings";
+import { Tooltip } from "@base-ui/react/tooltip";
+import { call, type AudioSource } from "../bridge";
+import { autoStopLeft, clock, elapsed, eventStatus, liveElapsed, relative, useMeetings } from "../meetings";
+import { isWindowsPlatform } from "../platform";
 import { BrandMark } from "./AppLogo";
 import { Icons } from "./Icons";
+import { MicPicker, Notes } from "./MeetingPanel";
 
-// Top-centre meeting controller: one pill that always answers "what's my
-// meeting situation?" — recording now, starting soon, next today, or nothing.
-// Click it for today's schedule. When a meeting is on, the panel button opens
-// the side panel.
+// Top-centre controller: one pill that answers "what's my recording situation?"
+// and starts or stops anything right there — a meeting (calendar event or
+// room), a quick memo, or the live controls of a meeting in progress. Click it
+// for today's schedule; while a meeting records, the popover holds its notes,
+// mic, pause, bookmark and stop, so nothing needs a side panel.
 
 const plural = new Intl.PluralRules();
 const meetingCount = (n: number) => (n === 0 ? "" : `${n} ${plural.select(n) === "one" ? "meeting" : "meetings"}`);
 
-export function MeetingController({ panelOpen, onTogglePanel, onOpenMeetings }: { panelOpen?: boolean; onTogglePanel?: () => void; onOpenMeetings?: () => void }) {
-  const { data, busy, now, recording, focus, focusStatus, record, stop, join } = useMeetings();
+function Tip({ label, children }: { label: string; children: React.ReactElement }) {
+  return (
+    <Tooltip.Root>
+      {/* CLAUDE.md: tooltips show instantly, never after a hover delay. */}
+      <Tooltip.Trigger render={children} delay={0} />
+      <Tooltip.Portal>
+        <Tooltip.Positioner side="bottom" align="center" sideOffset={8}>
+          <Tooltip.Popup className="tip">{label}</Tooltip.Popup>
+        </Tooltip.Positioner>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+}
+
+export function MeetingController({
+  onOpenMeetings,
+  audioRecording = false,
+  audioSource = null,
+  audioStartedAt = null,
+}: {
+  onOpenMeetings?: () => void;
+  /** Dictation/memo/command capture state from home.snapshot + recording.changed. */
+  audioRecording?: boolean;
+  audioSource?: AudioSource | null;
+  audioStartedAt?: string | null;
+}) {
+  const { data, busy, now, recording, focus, focusStatus, record, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
   const [open, setOpen] = useState(() => new URLSearchParams(location.search).get("meetings") === "open");
+  const [memoBusy, setMemoBusy] = useState(false);
+  const [memoError, setMemoError] = useState<string | null>(null);
+  const [marked, setMarked] = useState(false);
+  const [tick, setTick] = useState(() => Date.now());
   const popRef = useRef<HTMLDivElement>(null);
+
+  const memoOn = audioRecording && audioSource === "memo";
+  useEffect(() => {
+    if (!memoOn) return;
+    const id = setInterval(() => setTick(Date.now()), 500);
+    return () => clearInterval(id);
+  }, [memoOn]);
+  useEffect(() => { if (!marked) return; const id = setTimeout(() => setMarked(false), 1600); return () => clearTimeout(id); }, [marked]);
+  useEffect(() => { if (!memoError) return; const id = setTimeout(() => setMemoError(null), 4000); return () => clearTimeout(id); }, [memoError]);
 
   if (!data) return <div className="mc-slot" data-drag />;
   const live = data.live;
   const events = data.events;
+  const processing = live?.phase === "processing";
+  const winError = isWindowsPlatform() && live?.phase === "error";
+
+  const startMemo = async () => {
+    setMemoBusy(true);
+    setMemoError(null);
+    try { await call("memo.record"); } catch (e) { setMemoError(e instanceof Error ? e.message : String(e)); } finally { setMemoBusy(false); }
+  };
+  const stopMemo = async () => {
+    setMemoBusy(true);
+    try { await call("memo.stop"); } catch (e) { setMemoError(e instanceof Error ? e.message : String(e)); } finally { setMemoBusy(false); }
+  };
+  const doBookmark = async () => setMarked(await bookmark());
+  const focusNotes = () => { popRef.current?.querySelector<HTMLTextAreaElement>("textarea")?.focus(); };
+
+  /** One click each: record a meeting (the current event when there is one) or a memo. */
+  const recordPair = (eventId?: string) => (
+    <>
+      <button className="mc-btn rec" onClick={() => record(eventId)} disabled={busy || memoBusy} aria-label={eventId ? `Record ${focus?.title ?? "meeting"}` : "Record a meeting"}>
+        <span className="dot" />Record
+      </button>
+      <Tip label="Record a memo">
+        <button className="mc-btn icon" onClick={startMemo} disabled={busy || memoBusy || audioRecording} aria-label="Record a memo">
+          <Icons.memo />
+        </button>
+      </Tip>
+    </>
+  );
 
   let body: React.ReactNode;
   let action: React.ReactNode = null;
@@ -34,9 +104,35 @@ export function MeetingController({ panelOpen, onTogglePanel, onOpenMeetings }: 
         {live.paused && <span className="mc-meta">Paused</span>}
       </>
     );
-    action = <button className="mc-btn stop" onClick={stop} disabled={busy} aria-label="Stop recording"><span className="sq" />Stop</button>;
-  } else if (live?.phase === "processing") {
-    body = <><span className="mc-dots" aria-hidden="true"><i /><i /><i /></span><span className="mc-title">Writing up {live.title ?? "the meeting"}</span></>;
+    action = (
+      <>
+        <Tip label={live.paused ? "Resume" : "Pause"}>
+          <button className="mc-btn icon" onClick={togglePause} disabled={busy} aria-label={live.paused ? "Resume recording" : "Pause recording"}>
+            {live.paused ? <Icons.play /> : <Icons.pause />}
+          </button>
+        </Tip>
+        <button className="mc-btn stop" onClick={stop} disabled={busy} aria-label="Stop recording"><span className="sq" />Stop</button>
+      </>
+    );
+  } else if (memoOn) {
+    body = (
+      <>
+        <span className="mc-rec" aria-hidden="true" />
+        <span className="mc-time">{audioStartedAt ? elapsed(audioStartedAt, tick) : "0:00"}</span>
+        <span className="mc-title">Recording memo</span>
+      </>
+    );
+    action = <button className="mc-btn stop" onClick={stopMemo} disabled={memoBusy} aria-label="Stop memo"><span className="sq" />Stop</button>;
+  } else if (processing) {
+    body = <><span className="mc-dots" aria-hidden="true"><i /><i /><i /></span><span className="mc-title">Writing up {live?.title ?? "the meeting"}</span></>;
+  } else if (live?.phase === "error" && isWindowsPlatform()) {
+    body = <><BrandMark source={{ appName: live.appName }} size={14} fallback={<Icons.meeting />} /><span className="mc-title">{live.title ?? "Meeting"}</span><span className="mc-meta">failed</span></>;
+    action = (
+      <>
+        <button className="mc-btn" onClick={keepRecording} disabled={busy}>Retry</button>
+        <button className="mc-btn" onClick={dismiss} disabled={busy}>Dismiss</button>
+      </>
+    );
   } else if (live?.phase === "detecting") {
     body = <><BrandMark source={{ appName: live.appName }} size={14} fallback={<Icons.meeting />} /><span className="mc-title">{live.title ?? "Meeting detected"}</span><span className="mc-meta">detected</span></>;
     action = <button className="mc-btn rec" onClick={() => record()} disabled={busy}><span className="dot" />Record</button>;
@@ -51,35 +147,84 @@ export function MeetingController({ panelOpen, onTogglePanel, onOpenMeetings }: 
     action = (
       <>
         {focus.url && <button className="mc-btn" onClick={() => join(focus.id)}>Join</button>}
-        <button className="mc-btn rec" onClick={() => record(focus.id)} disabled={busy}><span className="dot" />Record</button>
+        {recordPair(focus.id)}
       </>
     );
   } else if (focus) {
     body = <><span className="mc-meta">Next</span><span className="mc-time">{clock(focus.start)}</span><span className="mc-title">{focus.title}</span></>;
+    action = recordPair();
   } else {
     body = <span className="mc-meta">{data.calendarAccess ? "No more meetings today" : "Meetings"}</span>;
-    action = <button className="mc-btn rec" onClick={() => record()} disabled={busy}><span className="dot" />Record</button>;
+    action = recordPair();
   }
+
+  const stopIn = recording ? autoStopLeft(live, now) : null;
 
   return (
     <div className="mc-slot" data-drag>
       <Popover.Root open={open} onOpenChange={setOpen}>
-        <div className={"mc" + (recording ? " is-rec" : "")}>
-          <Popover.Trigger className="mc-main" aria-haspopup="dialog" aria-describedby="mc-hint">{body}<span id="mc-hint" hidden>Opens today’s meetings</span></Popover.Trigger>
-          {(action || onTogglePanel) && (
-            <span className="mc-actions">
-              {action}
-              {onTogglePanel && (
-                <button className={"mc-btn icon" + (panelOpen ? " on" : "")} onClick={onTogglePanel} aria-label={panelOpen ? "Hide meeting panel" : "Show meeting panel"} aria-pressed={panelOpen}>
-                  <Icons.panel />
-                </button>
-              )}
-            </span>
-          )}
+        <div className={"mc" + (recording || memoOn ? " is-rec" : "")}>
+          <Popover.Trigger className="mc-main" aria-haspopup="dialog" aria-describedby="mc-hint">
+            {body}
+            <span id="mc-hint" hidden>{recording ? "Opens live meeting controls" : "Opens today’s meetings"}</span>
+          </Popover.Trigger>
+          {action && <span className="mc-actions">{action}</span>}
         </div>
+        {memoError && <span className="sr-only" role="alert">{memoError}</span>}
         <Popover.Portal>
           <Popover.Positioner side="bottom" align="center" sideOffset={8}>
             <Popover.Popup className="mc-pop" ref={popRef} initialFocus={(type) => (type === "keyboard" ? true : popRef.current)}>
+              {recording && live && (
+                <section className="mc-live" aria-label="Live meeting">
+                  <div className="mc-live-h">
+                    <span className={"mc-rec" + (live.paused ? " paused" : "")} aria-hidden="true" />
+                    <span className="mc-live-t">{live.title ?? "Meeting"}</span>
+                    <span className="mc-time">{liveElapsed(live, now)}</span>
+                  </div>
+                  <div className="mc-live-a">
+                    <button className="btn s sm" onClick={togglePause} disabled={busy}>{live.paused ? <><Icons.play />Resume</> : <><Icons.pause />Pause</>}</button>
+                    <button className="btn s sm" onClick={doBookmark} disabled={live.paused} aria-label="Bookmark this moment">{marked ? <><Icons.check />Marked</> : <><Icons.bookmark />Bookmark</>}</button>
+                    <button className="btn s sm" onClick={focusNotes}><Icons.notes />Notes</button>
+                    <span className="mc-live-sp" />
+                    <button className="btn p sm" onClick={stop} disabled={busy}><span className="mp-sq" />Stop</button>
+                  </div>
+                  <span className="sr-only" role="status">{marked ? "Bookmarked" : ""}</span>
+                  {stopIn != null && (
+                    <div className="mp-alert mp-autostop" role="status">
+                      <span>The call window closed. Recording stops in <b className="mp-count">{stopIn}s</b> unless you rejoin.</span>
+                      <button className="btn s sm" onClick={keepRecording} disabled={busy}>Keep recording</button>
+                    </div>
+                  )}
+                  {(live.audioHealth || live.error) && <p className="mp-alert">{live.error ?? live.audioHealth}</p>}
+                  <div className="mc-live-notes">
+                    <div className="mc-live-nh"><span className="eyebrow">Notes</span><MicPicker /></div>
+                    <Notes key={live.startedAt ?? "idle"} initial={live.notes ?? ""} disabled={false} session={live.startedAt ?? null} />
+                  </div>
+                </section>
+              )}
+              {live?.phase === "detecting" && (
+                <section className="mc-live" aria-label="Detected meeting">
+                  <div className="mc-live-h"><span className="mc-live-t">{live.title ?? "Meeting detected"}</span><span className="mc-meta">{live.appName ?? ""}</span></div>
+                  <div className="mc-live-a">
+                    <button className="btn p sm" onClick={() => record()} disabled={busy}><span className="mp-dot" />Record</button>
+                    {live.canStartRoomMode && <button className="btn s sm" onClick={startRoom} disabled={busy}>Mic only</button>}
+                    <button className="btn g sm" onClick={dismiss} disabled={busy}>Not now</button>
+                  </div>
+                </section>
+              )}
+              {winError && live && (
+                <section className="mc-live" aria-label="Failed meeting">
+                  <div className="mc-live-h">
+                    <span className="mc-live-t">{live.title ?? "Meeting"}</span>
+                    <span className="mc-meta">failed</span>
+                  </div>
+                  {live.error && <p className="mp-alert">{live.error}</p>}
+                  <div className="mc-live-a">
+                    <button className="btn p sm" onClick={() => { setOpen(false); void keepRecording(); }} disabled={busy}>Retry</button>
+                    <button className="btn g sm" onClick={() => { setOpen(false); void dismiss(); }} disabled={busy}>Dismiss</button>
+                  </div>
+                </section>
+              )}
               <div className="mc-pop-h">
                 <span className="eyebrow">Today</span>
                 <span className="eyebrow">{meetingCount(events.length)}</span>
@@ -97,7 +242,7 @@ export function MeetingController({ panelOpen, onTogglePanel, onOpenMeetings }: 
                         <span className="ttl">{ev.title}</span>
                         <span className="sub">{st === "now" ? "Now" : st === "past" ? "Ended" : relative(ev, now)}{ev.attendees > 1 ? ` · ${ev.attendees} people` : ""}</span>
                       </span>
-                      {st !== "past" && (
+                      {st !== "past" && !winError && (
                         <span className={"mc-ev-a" + (st === "now" || st === "soon" ? " show" : "")}>
                           {ev.url && <button className="mc-btn" onClick={() => join(ev.id)}>Join</button>}
                           {!recording && <button className="mc-btn rec" onClick={() => record(ev.id)} disabled={busy}><span className="dot" />Record</button>}
@@ -108,8 +253,13 @@ export function MeetingController({ panelOpen, onTogglePanel, onOpenMeetings }: 
                 })}
               </div>
               <div className="mc-pop-f">
-                {!recording && <button className="btn g sm" onClick={() => record()} disabled={busy}><span className="mc-rec small" />Record without calendar</button>}
-                <button className="btn g sm" onClick={() => { setOpen(false); if (onOpenMeetings) onOpenMeetings(); else call("app.openLegacy", { tab: "meetings" }); }}>All meetings<Icons.chev /></button>
+                <span className="mc-pop-fl">
+                  {!recording && !processing && !winError && <button className="btn g sm" onClick={() => { setOpen(false); void record(); }} disabled={busy}><span className="mc-rec small" />Record meeting</button>}
+                  {!recording && !memoOn && <button className="btn g sm" onClick={() => { setOpen(false); void startMemo(); }} disabled={memoBusy || audioRecording}><Icons.memo />Record memo</button>}
+                  {memoOn && <button className="btn g sm" onClick={() => { setOpen(false); void stopMemo(); }} disabled={memoBusy}><span className="mp-sq" />Stop memo</button>}
+                  {!recording && <button className="btn g sm" onClick={() => { setOpen(false); void call("meetings.importAudio"); }} disabled={busy}>Import audio…</button>}
+                </span>
+                {onOpenMeetings && <button className="btn g sm" onClick={() => { setOpen(false); onOpenMeetings(); }}>All meetings<Icons.chev /></button>}
               </div>
             </Popover.Popup>
           </Popover.Positioner>

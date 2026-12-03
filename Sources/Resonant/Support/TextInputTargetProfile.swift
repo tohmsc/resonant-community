@@ -129,10 +129,10 @@ struct TextInputTargetProfile: Equatable {
     ]
 
     private static let terminalBundleIDs: Set<String> = [
-        "com.apple.Terminal",
+        "com.apple.terminal",
         "com.googlecode.iterm2",
         "com.mitchellh.ghostty",
-        "dev.warp.Warp-Stable",
+        "dev.warp.warp-stable",
     ]
 
     private static func resolveKind(
@@ -213,7 +213,7 @@ struct TextInputTargetProfile: Equatable {
             if normalizedWindowTitle.contains("outlook")
                 || normalizedWindowTitle.contains("fastmail")
                 || normalizedWindowTitle.contains("yahoo mail")
-                || normalizedWindowTitle.contains("hey")
+                || isHeyMailWindowTitle(normalizedWindowTitle)
                 || normalizedWindowTitle.contains("tuta mail") || normalizedWindowTitle.contains("tutanota")
                 || normalizedWindowTitle.contains("zoho mail")
                 || normalizedWindowTitle.contains("canary mail") {
@@ -222,6 +222,20 @@ struct TextInputTargetProfile: Equatable {
         }
 
         return .unknown
+    }
+
+    private static func isHeyMailWindowTitle(_ title: String) -> Bool {
+        title == "hey"
+            || title.contains("hey mail")
+            || title.contains("hey.com")
+            || title.hasSuffix(" - hey")
+            || title.hasSuffix(" — hey")
+            || title.hasSuffix(" | hey")
+            || title.hasPrefix("hey - ")
+            || title.hasPrefix("hey — ")
+            || title.hasPrefix("hey | ")
+            || title.contains(" - hey - ")
+            || title.contains(" — hey — ")
     }
 
     private static func normalizedHost(from browserURL: String?) -> String? {

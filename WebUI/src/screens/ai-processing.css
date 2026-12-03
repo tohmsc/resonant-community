@@ -1,0 +1,103 @@
+/* Settings › AI & Processing: attribution cards, mode cards, setup disclosures. */
+
+.aip-glyph { display: inline-grid; place-items: center; width: 18px; height: 18px; color: var(--ink-2); }
+.aip-glyph .ico { width: 15px; height: 15px; }
+.aip-logo-pair { display: inline-flex; align-items: center; gap: 2px; color: var(--ink); }
+.ai-page .brand-ico { flex: none; display: block; color: var(--ink); }
+
+/* ── who handles what ─────────────────────────────────────────────── */
+.aip-who { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--s-3, 12px); }
+.aip-who-card {
+  display: grid; gap: 8px; align-content: start; min-width: 0;
+  padding: 14px 16px; border-radius: 12px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line);
+}
+.aip-who-h { font: 500 11px/1 var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
+.aip-who-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.aip-who-logo {
+  flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px;
+  background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.aip-who-w { display: grid; gap: 1px; min-width: 0; }
+.aip-who-w b { font-weight: 600; font-size: 14px; color: var(--ink); letter-spacing: -.01em; overflow-wrap: anywhere; }
+.aip-who-kind { font-size: 12px; color: var(--ink-2); }
+.aip-who-detail { font-size: 12px; line-height: 1.45; color: var(--ink-3); overflow-wrap: anywhere; }
+.aip-who-card.quiet .aip-who-w b { color: var(--ink-2); }
+
+/* ── mode cards ───────────────────────────────────────────────────── */
+.aip-modes { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin: 10px 0 6px; }
+.aip-mode {
+  display: grid; gap: 4px; align-content: start; text-align: left; min-width: 0;
+  padding: 10px 12px; border: 0; border-radius: 10px; background: var(--bg); color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line); cursor: default; font: inherit;
+  transition: box-shadow .14s ease-out, background .14s ease-out;
+}
+.aip-mode:hover:not(:disabled) { box-shadow: inset 0 0 0 1px var(--line-2); }
+.aip-mode[aria-checked="true"] { background: var(--bg-3); box-shadow: inset 0 0 0 1.5px var(--ink); }
+.aip-mode:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.aip-mode:disabled { opacity: .55; }
+.aip-mode-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.aip-mode-top b { font-weight: 500; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.aip-mode-logo { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; }
+/* Two logos (Ollama + LM Studio) need more than the 20px single-logo slot. */
+.aip-mode-logo:has(.aip-logo-pair) { width: auto; min-width: 20px; }
+.aip-mode small { font-size: 11.5px; line-height: 1.4; color: var(--ink-3); }
+.aip-mode .aip-mode-note { color: var(--ink-2); font-weight: 500; }
+.aip-rec { font: 500 10px/1 var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--ink-3); padding: 3px 5px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--line-2); }
+.aip-radio { margin-left: auto; flex: none; width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1.25px var(--ink-3); transition: box-shadow .14s ease-out; }
+.aip-mode[aria-checked="true"] .aip-radio { box-shadow: inset 0 0 0 4px var(--ink); }
+
+/* ── setup rows & disclosures ─────────────────────────────────────── */
+.aip-setup { padding-bottom: 6px; }
+.aip-row { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 10px 0; width: 100%; }
+.aip-setup > .aip-row, .aip-sec { box-shadow: inset 0 1px 0 var(--line); }
+.aip-setup > .eyebrow + .aip-row { box-shadow: none; }
+.aip-logo { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+.aip-row-w { flex: 1; min-width: 0; display: grid; gap: 2px; text-align: left; }
+.aip-row-w b { font-weight: 500; font-size: 13px; color: var(--ink); }
+.aip-row-w small { font-size: 12px; color: var(--ink-3); overflow-wrap: anywhere; }
+.aip-sec-h { border: 0; background: none; color: inherit; font: inherit; cursor: default; border-radius: 8px; }
+.aip-sec-h:hover .aip-chev { color: var(--ink); }
+.aip-sec-h:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.aip-chev { flex: none; display: inline-grid; place-items: center; width: 20px; color: var(--ink-3); transition: rotate .18s ease-out, color .14s; }
+.aip-sec.open .aip-chev { rotate: 180deg; }
+.aip-sec-body { padding: 0 0 8px 42px; }
+.aip-plain { margin: 0 0 4px; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); max-width: 60ch; }
+.aip-path { -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; }
+
+.aip-providers { display: inline-flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+.aip-prov {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 0; border-radius: 7px;
+  background: var(--bg); color: var(--ink-2); font: 500 12px var(--sans); box-shadow: inset 0 0 0 1px var(--line); cursor: default;
+}
+.aip-prov[aria-checked="true"] { color: var(--ink); background: var(--bg-3); box-shadow: inset 0 0 0 1.5px var(--ink); }
+.aip-prov:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.aip-prov:disabled { opacity: .5; }
+
+.aip-cli-grid { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+.aip-cli-chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px;
+  border-radius: 7px; background: var(--bg); color: var(--ink-2); font-size: 12px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.aip-cli-chip.on { color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2); }
+.aip-cli-chip small { font-size: 11px; color: var(--ink-3); }
+.aip-cli-chip .set-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
+.aip-cli-chip .set-dot.on { background: var(--tag-best-fg, #22c55e); }
+
+.aip-adv { margin-top: 2px; }
+.aip-adv > summary {
+  display: inline-flex; align-items: center; gap: 6px; padding: 8px 0; list-style: none;
+  font: 500 12px var(--sans); color: var(--ink-3); cursor: default;
+}
+.aip-adv > summary::-webkit-details-marker { display: none; }
+.aip-adv > summary::before { content: ""; width: 5px; height: 5px; border-right: 1.4px solid currentColor; border-bottom: 1.4px solid currentColor; rotate: -45deg; transition: rotate .16s ease-out; }
+.aip-adv[open] > summary::before { rotate: 45deg; }
+.aip-adv > summary:hover { color: var(--ink); }
+.aip-adv > summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 4px; }
+
+@media (max-width: 560px) {
+  .aip-sec-body { padding-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .aip-chev, .aip-mode, .aip-radio, .aip-adv > summary::before { transition: none; }
+}

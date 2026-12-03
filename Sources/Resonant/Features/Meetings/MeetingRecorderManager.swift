@@ -31,11 +31,41 @@ final class MeetingRecorderManager {
     var deepgramCredentialsProvider: ((UUID?) -> MeetingDeepgramBackend.CredentialsProvider)?
     var onSessionStarted: ((MeetingSessionInfo) async -> Void)?
     var onSessionEnded: ((CompletedMeetingSession) async -> Void)?
+    /// Optional durable-outcome callback for `importAudioFile(...)`. When set, its return value
+    /// determines whether `importAudioFile` succeeded (false retains staging audio & retry state).
+    var onImportSessionEnded: ((CompletedMeetingSession) async -> Bool)?
     var onError: ((String) -> Void)?
     var onWarning: ((String) -> Void)?
     var onSystemAudioSilent: (() -> Void)?
     var onSystemAudioRecovered: (() -> Void)?
     var onSystemAudioTransportDetected: ((MeetingAudioTransport) -> Void)?
+    /// Fired whenever meeting capture lifecycle transitions back to idle (startup failure,
+    /// cancellation, discard, session end, or audio import completion).
+    var onCaptureStateBecameIdle: (() -> Void)?
+
+    #if DEBUG
+    /// Optional test hook invoked immediately after `lifecycle.beginStartingSession()`
+    /// while `isStartingSession == true`.
+    var debugOnStartSessionEntered: (@Sendable () async -> Void)?
+
+    /// Places the lifecycle into a synthetic recording state for unit tests without touching audio hardware.
+    func debugBeginSyntheticRecordingForTesting(sessionID: UUID = UUID()) {
+        let info = MeetingSessionInfo(
+            id: sessionID,
+            startedAt: Date(),
+            detectedApp: nil,
+            suggestedTitle: "Synthetic Test Meeting",
+            captureContext: nil,
+            captureMode: .onlineCall,
+            transcriptionBackendAtStart: "local",
+            jsonlRelativePath: "meetings/\(sessionID.uuidString).jsonl",
+            jsonlURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(sessionID.uuidString).jsonl"),
+            selectedTemplateID: nil
+        )
+        lifecycle.markRecordingStarted(info)
+    }
+    #endif
 
     // MARK: - Observable State
 
@@ -93,10 +123,12 @@ final class MeetingRecorderManager {
 
     private var engine: MeetingTranscriptionEngine?
     private var sessionWriter: MeetingSessionWriter?
-    private var pendingWriterTask: Task<Void, Never>?
+    private var utteranceAppendContinuation: AsyncStream<MeetingUtterance>.Continuation?
+    private var utteranceAppendTask: Task<Void, Never>?
     private var audioRecorder: MeetingAudioRecorder?
     private var elapsedTimerTask: Task<Void, Never>?
     private var lifecycle = MeetingSessionLifecycle()
+    private var finalizationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var workspaceClearPrepared = false
     private var pauseStartedAt: Date?
     private var pauseStartedUptime: TimeInterval?
@@ -115,6 +147,91 @@ final class MeetingRecorderManager {
     private static let autoSwitchMicActiveThreshold: Float = 0.005
     private static let micSilenceReRouteDelaySeconds: TimeInterval = 6
     private static let autoMicrophoneSwitchCooldownSeconds: TimeInterval = 3
+
+    struct ImportPipelineOverrides: Sendable {
+        var makeBackend: @Sendable (MeetingBackendKind) throws -> any MeetingTranscriptionBackend
+        var makeVAD: (@Sendable () async throws -> any MeetingVADProvider)?
+        var decodeAudio: @Sendable (URL) throws -> AsyncThrowingStream<AVAudioPCMBuffer, Error>
+        var audioDuration: @Sendable (URL) throws -> TimeInterval
+        var makeDiarizer: @Sendable (URL) async -> (any MeetingSpeakerAttributing)?
+    }
+
+    var importOverridesForTesting: ImportPipelineOverrides?
+    var finalizeTeardownPolicyForTesting: MeetingTranscriptionEngine.TeardownPolicy = .finalize()
+    var beforeOrphanRecoveryDatabaseWriteForTesting: (@MainActor (UUID) async -> Void)?
+    var sessionWriterForTesting: MeetingSessionWriter? { sessionWriter }
+    var engineForTesting: MeetingTranscriptionEngine? { engine }
+
+    func beginRecordingForTesting(sessionID: UUID = UUID()) {
+        let info = MeetingSessionInfo(
+            id: sessionID,
+            startedAt: Date(),
+            detectedApp: nil,
+            suggestedTitle: "Test Meeting",
+            captureContext: nil,
+            captureMode: .onlineCall,
+            transcriptionBackendAtStart: "parakeet",
+            jsonlRelativePath: "",
+            jsonlURL: AppSupportPaths.resonantRoot()
+        )
+        lifecycle.markRecordingStarted(info)
+    }
+
+    func waitForFinalization() async {
+        guard isFinalizing else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard isFinalizing else {
+                    continuation.resume()
+                    return
+                }
+                finalizationWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finalizationWaiters.removeValue(forKey: waiterID)?.resume()
+            }
+        }
+    }
+
+    private func resumeFinalizationWaiters() {
+        let waiters = finalizationWaiters
+        finalizationWaiters.removeAll()
+        for continuation in waiters.values {
+            continuation.resume()
+        }
+    }
+
+    func configureForStopTesting(
+        sessionID: UUID = UUID(),
+        writer: MeetingSessionWriter,
+        engine: MeetingTranscriptionEngine
+    ) -> Bool {
+        guard lifecycle.beginStartingSession() else { return false }
+        let info = MeetingSessionInfo(
+            id: sessionID,
+            startedAt: Date(),
+            detectedApp: nil,
+            suggestedTitle: "Test Meeting",
+            captureContext: nil,
+            captureMode: .onlineCall,
+            transcriptionBackendAtStart: "parakeet",
+            jsonlRelativePath: "",
+            jsonlURL: AppSupportPaths.resonantRoot()
+        )
+        lifecycle.markRecordingStarted(info)
+        lifecycle.finishStartingSession()
+        sessionWriter = writer
+        startUtteranceAppendQueue(for: writer)
+        engine.onUtterance = { [weak self] utterance in
+            guard let self else { return }
+            self.liveUtterances.append(utterance)
+            self.utteranceAppendContinuation?.yield(utterance)
+        }
+        self.engine = engine
+        return true
+    }
 
     private let log = Logger.resonant("MeetingRecorderManager")
 
@@ -138,6 +255,12 @@ final class MeetingRecorderManager {
         }
     }
 
+    private func notifyCaptureStateIdleIfNeeded() {
+        if !lifecycle.isRecording && !lifecycle.isStartingSession && !lifecycle.isFinalizing && !lifecycle.isDiscarding {
+            onCaptureStateBecameIdle?()
+        }
+    }
+
     func startSession(
         sessionID: UUID = UUID(),
         detectedApp: MeetingApp? = nil,
@@ -151,7 +274,19 @@ final class MeetingRecorderManager {
     ) async {
         guard !workspaceClearPrepared, shouldContinue() else { return }
         guard lifecycle.beginStartingSession() else { return }
-        defer { lifecycle.finishStartingSession() }
+        defer {
+            lifecycle.finishStartingSession()
+            notifyCaptureStateIdleIfNeeded()
+        }
+        #if DEBUG
+        if let hook = debugOnStartSessionEntered {
+            await hook()
+        }
+        guard !workspaceClearPrepared, shouldContinue(), !Task.isCancelled else {
+            lifecycle.markStartFailed()
+            return
+        }
+        #endif
         // Accepted: its owner is recorded now, before any await, and any
         // cloud transcription is bound to that owner.
         onSessionAccepted?(sessionID)
@@ -182,6 +317,7 @@ final class MeetingRecorderManager {
             return
         }
         sessionWriter = writer
+        startUtteranceAppendQueue(for: writer)
 
         let saveAudio = SettingsManager.shared.meetingSaveAudio
         sessionRecordsSavedAudio = saveAudio
@@ -226,6 +362,7 @@ final class MeetingRecorderManager {
         let jsonlRelativePath = await writer.relativePath
         guard shouldContinue(), !workspaceClearPrepared else {
             lifecycle.markStartFailed()
+            await drainUtteranceAppendQueue()
             sessionRecordsSavedAudio = false
             _ = await writer.close()
             await writer.deleteFile()
@@ -278,32 +415,25 @@ final class MeetingRecorderManager {
 
         // Start transcription engine
         let transcriptionEngine = MeetingTranscriptionEngine()
-        transcriptionEngine.onUtterance = { [weak self, weak writer] utterance in
-            if let self {
-                if resolvedCaptureMode == .onlineCall {
-                    if utterance.speaker == .you {
-                        if self.liveEchoFilter.shouldSuppressMicUtterance(utterance) {
-                            return
-                        }
-                    } else {
-                        self.liveEchoFilter.recordSystemUtterance(utterance)
+        transcriptionEngine.onUtterance = { [weak self] utterance in
+            guard let self else { return }
+            if resolvedCaptureMode == .onlineCall {
+                if utterance.speaker == .you {
+                    if self.liveEchoFilter.shouldSuppressMicUtterance(utterance) {
+                        return
                     }
-                }
-                self.lastUtteranceAt = Date()
-                self.liveUtterances.append(utterance)
-                self.log.info("Live meeting utterance appended speaker=\(utterance.speaker.storageKey, privacy: .public) words=\(utterance.text.split(separator: " ").count, privacy: .public) live_count=\(self.liveUtterances.count, privacy: .public)")
-                let limit = Self.liveUtteranceLimit
-                if self.liveUtterances.count > limit {
-                    self.liveUtterances.removeFirst(self.liveUtterances.count - limit)
+                } else {
+                    self.liveEchoFilter.recordSystemUtterance(utterance)
                 }
             }
-            guard let writer else { return }
-            let previous = self?.pendingWriterTask
-            let appendTask = Task {
-                await previous?.value
-                await writer.append(utterance)
+            self.lastUtteranceAt = Date()
+            self.liveUtterances.append(utterance)
+            self.log.info("Live meeting utterance appended speaker=\(utterance.speaker.storageKey, privacy: .public) words=\(utterance.text.split(separator: " ").count, privacy: .public) live_count=\(self.liveUtterances.count, privacy: .public)")
+            let limit = Self.liveUtteranceLimit
+            if self.liveUtterances.count > limit {
+                self.liveUtterances.removeFirst(self.liveUtterances.count - limit)
             }
-            self?.pendingWriterTask = appendTask
+            self.utteranceAppendContinuation?.yield(utterance)
         }
         transcriptionEngine.onFatalError = { [weak self] message in
             self?.onError?(message)
@@ -406,8 +536,9 @@ final class MeetingRecorderManager {
             displayedElapsedSeconds = 0
             liveEchoFilter.reset()
             liveAudioMeter.reset()
-            await transcriptionEngine.teardown()
+            _ = await transcriptionEngine.teardown(policy: .discard())
             engine = nil
+            await drainUtteranceAppendQueue()
             if let writer = sessionWriter {
                 _ = await writer.close()
                 await writer.deleteFile()
@@ -521,8 +652,10 @@ final class MeetingRecorderManager {
     func endSession() async {
         guard let session = lifecycle.beginEndingSession() else {
             // Defensive cleanup even if state is inconsistent
+            notifyCaptureStateIdleIfNeeded()
             return
         }
+        defer { resumeFinalizationWaiters() }
 
         let stopDate = Date()
         if isPaused, let pauseStartedAt {
@@ -546,17 +679,22 @@ final class MeetingRecorderManager {
             : .system
         let recorderLeadingSilence = audioRecorder?.recordedLeadingSilenceSeconds(for: targetChannel) ?? 0
 
-        // Teardown transcription engine (strict order: stops capture and drains trailing speech/ASR)
+        // Teardown transcription engine (strict order: drain accepted speech before closing writer)
+        let teardownReport: MeetingTranscriptionEngine.TeardownReport
         if let transcriptionEngine = engine {
-            await transcriptionEngine.teardown(discard: false)
+            teardownReport = await transcriptionEngine.teardown(policy: finalizeTeardownPolicyForTesting)
+        } else {
+            teardownReport = MeetingTranscriptionEngine.TeardownReport(
+                completedCleanly: true,
+                allTranscriberTasksExited: true
+            )
         }
         let utteranceSpans = engine?.utteranceSpans ?? []
         let speakerTimeline = engine?.finishedSpeakerTimeline
         engine = nil
 
-        // Wait for every queued writer append before closing the JSONL file handle
-        await pendingWriterTask?.value
-        pendingWriterTask = nil
+        // Drain ordered writer queue, then close session writer and get utterances
+        await drainUtteranceAppendQueue()
 
         // Close session writer and get utterances
         var utterances: [MeetingUtterance]
@@ -564,6 +702,9 @@ final class MeetingRecorderManager {
             utterances = await writer.close()
         } else {
             utterances = []
+        }
+        if teardownReport.didTruncateTranscript {
+            onWarning?("Meeting transcript may be incomplete because final transcription did not finish in time.")
         }
 
         let expectedAudio = saveAudio && audioRecorder != nil
@@ -653,6 +794,7 @@ final class MeetingRecorderManager {
         // old one's persistence/UI mutations. `startMeetingRecording` gates
         // on this flag.
         lifecycle.finishFinalizingSession()
+        notifyCaptureStateIdleIfNeeded()
 
         // Clean up JSONL after successful finalization
         if let writer = sessionWriter {
@@ -680,8 +822,10 @@ final class MeetingRecorderManager {
         let discardedEngine = engine
         discardedEngine?.onUtterance = nil
         engine = nil
-        let discardedWriterTask = pendingWriterTask
-        pendingWriterTask = nil
+        let discardedAppendContinuation = utteranceAppendContinuation
+        utteranceAppendContinuation = nil
+        let discardedAppendTask = utteranceAppendTask
+        utteranceAppendTask = nil
         let discardedWriter = sessionWriter
         sessionWriter = nil
         let discardedRecorder = audioRecorder
@@ -709,11 +853,12 @@ final class MeetingRecorderManager {
         notepad.clear()
 
         if let discardedEngine {
-            await discardedEngine.teardown(discard: true)
+            _ = await discardedEngine.teardown(policy: .discard())
         }
 
-        discardedWriterTask?.cancel()
-        await discardedWriterTask?.value
+        discardedAppendContinuation?.finish()
+        discardedAppendTask?.cancel()
+        await discardedAppendTask?.value
 
         if let discardedWriter {
             _ = await discardedWriter.close()
@@ -722,6 +867,7 @@ final class MeetingRecorderManager {
         await discardedRecorder?.discard()
 
         lifecycle.finishDiscardingSession()
+        notifyCaptureStateIdleIfNeeded()
         log.info("Meeting session discarded")
     }
 
@@ -748,16 +894,42 @@ final class MeetingRecorderManager {
     // MARK: - Audio File Import
 
     /// Import a pre-recorded audio file and transcribe it through the meeting pipeline.
+    /// When `localOnly` is `true` (e.g. offline iPhone sync), cloud transcription backends such as
+    /// Deepgram are never selected and cloud credentials are never supplied.
     /// Returns `true` if the import produced a completed session, `false` on any failure.
     @discardableResult
-    func importAudioFile(url: URL, captureContext: MeetingCaptureContext? = nil) async -> Bool {
+    func importAudioFile(
+        url: URL,
+        captureContext: MeetingCaptureContext? = nil,
+        meetingID: UUID? = nil,
+        initialLiveNotes: String = "",
+        initialPostMeetingNotes: String = "",
+        localOnly: Bool = false,
+        mobileInput: MobileTranscriptionInput? = nil
+    ) async -> Bool {
         guard !workspaceClearPrepared else { return false }
         guard lifecycle.beginImport() else {
             onError?("Cannot import while a meeting is recording.")
             return false
         }
+        defer {
+            resumeFinalizationWaiters()
+            notifyCaptureStateIdleIfNeeded()
+        }
 
-        let backendKindAtStart = SettingsManager.shared.meetingTranscriptionBackend
+        let configuredBackend = SettingsManager.shared.meetingTranscriptionBackend
+        let backendKindAtStart: MeetingBackendKind
+        if localOnly && configuredBackend == .deepgram {
+            let localCandidates: [MeetingBackendKind] = [.parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere]
+            guard let fallbackLocal = localCandidates.first(where: { $0.isAvailable && MeetingBackendDownloader.isDownloaded($0) }) else {
+                onError?("Download a local speech model in Settings › Speech Models to transcribe iPhone recordings offline.")
+                lifecycle.finishImport()
+                return false
+            }
+            backendKindAtStart = fallbackLocal
+        } else {
+            backendKindAtStart = configuredBackend
+        }
         let transcriptionBackendAtStart = backendKindAtStart.rawValue
         let importedTitle = url.deletingPathExtension()
             .lastPathComponent
@@ -770,10 +942,10 @@ final class MeetingRecorderManager {
         let startedAt = resolvedCaptureContext.scheduledStartAt ?? Date()
         log.info("Importing audio file: \(url.lastPathComponent)")
 
-        let sessionID = UUID()
+        let sessionID = meetingID ?? UUID()
         onSessionAccepted?(sessionID)
         let ownerAuthSessionID = authSessionIDForMeeting?(sessionID)
-        let deepgramProvider = deepgramCredentialsProvider?(ownerAuthSessionID)
+        let deepgramProvider = localOnly ? nil : deepgramCredentialsProvider?(ownerAuthSessionID)
         var didDeliverEnded = false
         defer {
             if !didDeliverEnded {
@@ -791,27 +963,57 @@ final class MeetingRecorderManager {
         }
 
         do {
-            guard MeetingBackendDownloader.isDownloaded(backendKindAtStart) else {
-                throw MeetingTranscriptionBackendError.modelNotDownloaded(backendKindAtStart)
+            let backend: any MeetingTranscriptionBackend
+            if let makeOverrideBackend = importOverridesForTesting?.makeBackend {
+                backend = try makeOverrideBackend(backendKindAtStart)
+            } else {
+                guard MeetingBackendDownloader.isDownloaded(backendKindAtStart) else {
+                    throw MeetingTranscriptionBackendError.modelNotDownloaded(backendKindAtStart)
+                }
+                backend = MeetingBackendFactory.make(
+                    backendKindAtStart,
+                    deepgramCredentialsProvider: deepgramProvider
+                )
             }
-            let backend = MeetingBackendFactory.make(
-                backendKindAtStart,
-                deepgramCredentialsProvider: deepgramProvider
-            )
             try await backend.prepare { [weak self] status in
                 self?.log.info("Import backend: \(status)")
             }
             defer { Task { await backend.tearDown() } }
-            let vad = try await MeetingSharedModelStore.shared.acquireVadManager()
-            defer { Task { await MeetingSharedModelStore.shared.releaseVadManager() } }
-            let preparedImport = await prepareImportDiarizer(url: url, captureContext: resolvedCaptureContext)
-            let diarizer = preparedImport.attributor
-            let offlineTimeline = preparedImport.offlineTimeline
-            let importYouKey = preparedImport.youSpeakerKey
+            var acquiredSharedVad = false
+            defer {
+                if acquiredSharedVad {
+                    Task { await MeetingSharedModelStore.shared.releaseVadManager() }
+                }
+            }
+            let vadProvider: any MeetingVADProvider
+            if let makeOverrideVAD = importOverridesForTesting?.makeVAD {
+                vadProvider = try await makeOverrideVAD()
+            } else {
+                let vad = try await MeetingSharedModelStore.shared.acquireVadManager()
+                acquiredSharedVad = true
+                vadProvider = FluidAudioVADProvider(manager: vad)
+            }
+            let diarizer: (any MeetingSpeakerAttributing)?
+            let offlineTimeline: MeetingOfflineDiarizer.Timeline?
+            let importYouKey: String?
+            if let makeOverrideDiarizer = importOverridesForTesting?.makeDiarizer {
+                diarizer = await makeOverrideDiarizer(url)
+                offlineTimeline = nil
+                importYouKey = nil
+            } else {
+                let preparedImport = await prepareImportDiarizer(url: url, captureContext: resolvedCaptureContext)
+                diarizer = preparedImport.attributor
+                offlineTimeline = preparedImport.offlineTimeline
+                importYouKey = preparedImport.youSpeakerKey
+            }
             defer { diarizer?.cleanup() }
 
-            let bufferStream = try Self.decodeAudioFile(url: url)
-            let importedAudioDuration = try Self.audioDuration(url: url)
+            let bufferStream = try (importOverridesForTesting?.decodeAudio ?? {
+                try Self.decodeAudioFileThrowing(url: $0)
+            })(url)
+            let importedAudioDuration = try (importOverridesForTesting?.audioDuration ?? {
+                try Self.audioDuration(url: $0)
+            })(url)
             let jsonlRelativePath = await writer.relativePath
             let info = MeetingSessionInfo(
                 id: sessionID,
@@ -833,7 +1035,7 @@ final class MeetingRecorderManager {
                     forTranscriptionLanguage: SettingsManager.shared.transcriptionLanguage
                 ),
                 language: SettingsManager.shared.transcriptionLanguage,
-                vadManager: vad,
+                vadProvider: vadProvider,
                 speaker: MeetingSpeaker.participant(id: "SPEAKER_0"),
                 diarizer: diarizer
             ) { segment in
@@ -858,7 +1060,8 @@ final class MeetingRecorderManager {
             }
 
             await onSessionStarted?(info)
-            await transcriber.run(stream: bufferStream)
+            try await transcriber.run(throwingStream: bufferStream)
+            try Task.checkCancellation()
 
             var utterances = await writer.close()
             let importAliases: MeetingSpeakerAliasMap
@@ -889,22 +1092,30 @@ final class MeetingRecorderManager {
                 captureContext: resolvedCaptureContext,
                 speakerAliases: importAliases,
                 utterances: utterances,
-                liveNotes: "",
-                postMeetingNotes: "",
+                liveNotes: initialLiveNotes,
+                postMeetingNotes: initialPostMeetingNotes,
                 recordingURL: SettingsManager.shared.meetingSaveAudio ? url : nil,
-                shouldDeleteRecordingAfterSave: false
+                shouldDeleteRecordingAfterSave: false,
+                isOfflineSyncOnly: localOnly,
+                mobileInput: mobileInput
             )
 
             log.info("Import complete: \(utterances.count) utterances, \(completed.wordCount) words")
             didDeliverEnded = true
-            await onSessionEnded?(completed)
+            let didPersist: Bool
+            if let onImportSessionEnded {
+                didPersist = await onImportSessionEnded(completed)
+            } else {
+                await onSessionEnded?(completed)
+                didPersist = true
+            }
 
             // Match live session finalization: keep the lifecycle gate closed
             // until persistence/UI callbacks finish so another session cannot
             // interleave with import completion.
             lifecycle.finishImport()
             await writer.deleteFile()
-            return true
+            return didPersist
         } catch {
             lifecycle.finishImport()
             log.error("Import failed: \(error.localizedDescription)")
@@ -1191,7 +1402,7 @@ final class MeetingRecorderManager {
             let diarizer = MeetingNemotronDiarizer()
             do {
                 try await diarizer.prepare()
-                try await diarizer.diarize(Self.decodeAudioFile(url: url))
+                try await diarizer.diarize(Self.decodeAudioFileThrowing(url: url))
                 return (diarizer, nil, nil)
             } catch {
                 diarizer.cleanup()
@@ -1208,6 +1419,53 @@ final class MeetingRecorderManager {
             log.warning("Import speaker diarization unavailable: \(error.localizedDescription)")
             onWarning?(MeetingSpeakerDiarizer.unavailableWarningMessage())
             return (nil, nil, nil)
+        }
+    }
+
+    private func startUtteranceAppendQueue(for writer: MeetingSessionWriter) {
+        utteranceAppendTask?.cancel()
+        let (stream, continuation) = AsyncStream<MeetingUtterance>.makeStream(bufferingPolicy: .unbounded)
+        utteranceAppendContinuation = continuation
+        utteranceAppendTask = Task(priority: .userInitiated) {
+            for await utterance in stream {
+                await writer.append(utterance)
+            }
+        }
+    }
+
+    private func drainUtteranceAppendQueue() async {
+        utteranceAppendContinuation?.finish()
+        utteranceAppendContinuation = nil
+        if let task = utteranceAppendTask {
+            utteranceAppendTask = nil
+            await task.value
+        }
+    }
+
+    protocol AudioFileChunkReading: AnyObject {
+        var processingFormat: AVAudioFormat { get }
+        var length: AVAudioFramePosition { get }
+        var framePosition: AVAudioFramePosition { get }
+        func read(into buffer: AVAudioPCMBuffer, frameCount: AVAudioFrameCount) throws
+    }
+
+    enum MeetingAudioDecodeError: LocalizedError, Equatable {
+        case converterCreationFailed
+        case bufferAllocationFailed
+        case readFailed(String)
+        case conversionFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .converterCreationFailed:
+                return "Could not create audio format converter."
+            case .bufferAllocationFailed:
+                return "Could not allocate audio decode buffer."
+            case .readFailed(let message):
+                return "Audio file read failed: \(message)"
+            case .conversionFailed(let message):
+                return "Audio format conversion failed: \(message)"
+            }
         }
     }
 
@@ -1309,8 +1567,8 @@ final class MeetingRecorderManager {
         }.value
     }
 
-    /// Decode an audio file to a stream of 16kHz mono Float32 buffers.
-    private static func decodeAudioFile(url: URL) throws -> AsyncStream<AVAudioPCMBuffer> {
+    /// Decode an audio file lazily to a pull-based stream of 16kHz mono Float32 buffers.
+    nonisolated static func decodeAudioFile(url: URL) throws -> AsyncStream<AVAudioPCMBuffer> {
         let file = try AVAudioFile(forReading: url)
         let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -1318,69 +1576,195 @@ final class MeetingRecorderManager {
             channels: 1,
             interleaved: false
         )!
+        let decoder = AudioFileBufferDecoder(
+            file: file,
+            targetFormat: targetFormat
+        )
+        return AsyncStream(
+            unfolding: {
+                try? await decoder.nextBuffer()
+            },
+            onCancel: {
+                decoder.cancel()
+            }
+        )
+    }
 
-        return AsyncStream { continuation in
-            Task.detached(priority: .userInitiated) {
-                guard let converter = AVAudioConverter(from: file.processingFormat, to: targetFormat) else {
-                    continuation.finish()
-                    return
+    /// Decode an audio file lazily to a pull-based throwing stream of 16kHz mono Float32 buffers.
+    nonisolated static func decodeAudioFileThrowing(
+        url: URL,
+        onReadForTesting: (@Sendable () -> Void)? = nil
+    ) throws -> AsyncThrowingStream<AVAudioPCMBuffer, Error> {
+        let file = try AVAudioFile(forReading: url)
+        return decodeAudioFileThrowing(source: file, onReadForTesting: onReadForTesting)
+    }
+
+    nonisolated static func decodeAudioFileThrowing(
+        source: any AudioFileChunkReading,
+        onReadForTesting: (@Sendable () -> Void)? = nil
+    ) -> AsyncThrowingStream<AVAudioPCMBuffer, Error> {
+        let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: false
+        )!
+        let decoder = AudioFileBufferDecoder(
+            file: source,
+            targetFormat: targetFormat,
+            onReadForTesting: onReadForTesting
+        )
+        return AsyncThrowingStream {
+            try await withTaskCancellationHandler {
+                try await decoder.nextBuffer()
+            } onCancel: {
+                decoder.cancel()
+            }
+        }
+    }
+
+    private actor AudioFileBufferDecoder {
+        private let file: any AudioFileChunkReading
+        private let targetFormat: AVAudioFormat
+        private let converter: AVAudioConverter?
+        private let sourceFrameCapacity: AVAudioFrameCount = 8192
+        private let outputCapacity: AVAudioFrameCount
+        private let readBuffer: AVAudioPCMBuffer?
+        private let onReadForTesting: (@Sendable () -> Void)?
+        private var finished = false
+        private let cancelled = OSAllocatedUnfairLock(initialState: false)
+
+        init(
+            file: any AudioFileChunkReading,
+            targetFormat: AVAudioFormat,
+            onReadForTesting: (@Sendable () -> Void)? = nil
+        ) {
+            self.file = file
+            self.targetFormat = targetFormat
+            self.onReadForTesting = onReadForTesting
+            let sourceFormat = file.processingFormat
+            self.converter = AVAudioConverter(from: sourceFormat, to: targetFormat)
+            let ratio = sourceFormat.sampleRate > 0 ? (targetFormat.sampleRate / sourceFormat.sampleRate) : 1.0
+            self.outputCapacity = max(
+                AVAudioFrameCount(1024),
+                AVAudioFrameCount(ceil(Double(sourceFrameCapacity) * ratio)) + 64
+            )
+            self.readBuffer = AVAudioPCMBuffer(
+                pcmFormat: sourceFormat,
+                frameCapacity: sourceFrameCapacity
+            )
+        }
+
+        nonisolated func cancel() {
+            cancelled.withLock { $0 = true }
+        }
+
+        func nextBuffer() throws -> AVAudioPCMBuffer? {
+            if finished {
+                return nil
+            }
+            if Task.isCancelled || cancelled.withLock({ $0 }) {
+                finished = true
+                throw CancellationError()
+            }
+            guard let converter else {
+                finished = true
+                throw MeetingAudioDecodeError.converterCreationFailed
+            }
+            guard let readBuffer else {
+                finished = true
+                throw MeetingAudioDecodeError.bufferAllocationFailed
+            }
+
+            let file = self.file
+            let sourceFrameCapacity = self.sourceFrameCapacity
+            let onReadForTesting = self.onReadForTesting
+
+            while !Task.isCancelled && !cancelled.withLock({ $0 }) {
+                guard let outputBuffer = AVAudioPCMBuffer(
+                    pcmFormat: targetFormat,
+                    frameCapacity: outputCapacity
+                ) else {
+                    finished = true
+                    throw MeetingAudioDecodeError.bufferAllocationFailed
                 }
 
-                let sourceFrameCapacity: AVAudioFrameCount = 8192
-                let ratio = targetFormat.sampleRate / file.processingFormat.sampleRate
-                let outputCapacity = AVAudioFrameCount(Double(sourceFrameCapacity) * ratio) + 64
+                var error: NSError?
+                let feedState = AudioDecodeFeedState()
 
-                while file.framePosition < file.length {
-                    guard let outputBuffer = AVAudioPCMBuffer(
-                        pcmFormat: targetFormat,
-                        frameCapacity: outputCapacity
-                    ) else { break }
-
-                    var error: NSError?
-                    nonisolated(unsafe) var didProvideInput = false
-
+                let status = autoreleasepool {
                     converter.convert(to: outputBuffer, error: &error) { _, outStatus in
-                        if didProvideInput {
+                        if feedState.reachedEOF || file.framePosition >= file.length {
+                            feedState.reachedEOF = true
                             outStatus.pointee = .endOfStream
                             return nil
                         }
-                        guard let readBuffer = AVAudioPCMBuffer(
-                            pcmFormat: file.processingFormat,
-                            frameCapacity: sourceFrameCapacity
-                        ) else {
-                            outStatus.pointee = .endOfStream
+                        if feedState.didProvideInput {
+                            // Signal no more input in this convert call without latching permanent EOF.
+                            outStatus.pointee = .noDataNow
                             return nil
                         }
+                        readBuffer.frameLength = 0
+                        onReadForTesting?()
                         do {
-                            try file.read(into: readBuffer)
+                            try file.read(into: readBuffer, frameCount: sourceFrameCapacity)
                             guard readBuffer.frameLength > 0 else {
+                                feedState.reachedEOF = true
                                 outStatus.pointee = .endOfStream
                                 return nil
                             }
-                            didProvideInput = true
+                            feedState.didProvideInput = true
                             outStatus.pointee = .haveData
                             return readBuffer
                         } catch {
+                            feedState.readError = error
+                            feedState.reachedEOF = true
                             outStatus.pointee = .endOfStream
                             return nil
                         }
                     }
-
-                    if let error {
-                        print("[MeetingRecorderManager] Audio decode error: \(error)")
-                        break
-                    }
-
-                    if outputBuffer.frameLength > 0 {
-                        continuation.yield(outputBuffer)
-                    } else {
-                        break
-                    }
                 }
 
-                continuation.finish()
+                if let readError = feedState.readError {
+                    finished = true
+                    throw MeetingAudioDecodeError.readFailed(readError.localizedDescription)
+                }
+
+                if let error {
+                    print("[MeetingRecorderManager] Audio decode error: \(error)")
+                    finished = true
+                    throw MeetingAudioDecodeError.conversionFailed(error.localizedDescription)
+                }
+
+                if status == .error {
+                    finished = true
+                    throw MeetingAudioDecodeError.conversionFailed("Audio converter reported an error.")
+                }
+
+                let shouldTerminate = status == .endOfStream
+                    || (outputBuffer.frameLength == 0 && !feedState.didProvideInput && !feedState.reachedEOF)
+                if shouldTerminate {
+                    finished = true
+                }
+
+                if outputBuffer.frameLength > 0 {
+                    return outputBuffer
+                }
+
+                if finished {
+                    return nil
+                }
             }
+
+            finished = true
+            throw CancellationError()
         }
+    }
+
+    private final class AudioDecodeFeedState: @unchecked Sendable {
+        var didProvideInput = false
+        var reachedEOF = false
+        var readError: Error?
     }
 
     private static func audioDuration(url: URL) throws -> TimeInterval {
@@ -1408,125 +1792,238 @@ final class MeetingRecorderManager {
 
     // MARK: - Crash Recovery
 
-    func recoverOrphanedSessions(
-        dataStore: DataStore,
-        archiveWriter: ArchiveWriter
-    ) async -> RecoveryResult {
+    /// Captures existing persisted sessions that still carry an active JSONL
+    /// marker before new recordings can start during launch.
+    func snapshotOrphanedSessionIDs(dataStore: DataStore) async -> Set<UUID> {
         let descriptor = FetchDescriptor<MeetingEntry>(
             predicate: #Predicate { $0.activeJSONLPath != nil }
         )
-        let orphans = await dataStore.fetchInBackground(descriptor)
-        var result = RecoveryResult()
+        let entries = await dataStore.fetchInBackground(descriptor)
+        let activeID = activeSession?.id
+        return Set(entries.map(\.id)).subtracting(activeID.map { [$0] } ?? [])
+    }
 
-        if !orphans.isEmpty {
-            log.info("Found \(orphans.count) orphaned meeting session(s) — recovering")
+    func recoverOrphanedSessions(
+        dataStore: DataStore,
+        archiveWriter: ArchiveWriter,
+        onlySessionIDs: Set<UUID>? = nil,
+        appSupportRoot: URL? = nil,
+        temporaryDirectory: URL? = nil
+    ) async -> RecoveryResult {
+        guard !Task.isCancelled else { return RecoveryResult() }
+        let resolvedAppSupportRoot: URL?
+        if let appSupportRoot {
+            resolvedAppSupportRoot = appSupportRoot
+        } else if temporaryDirectory == nil {
+            resolvedAppSupportRoot = AppSupportPaths.resonantRoot()
+        } else {
+            resolvedAppSupportRoot = nil
         }
+        var result = RecoveryResult()
+        var preservedSessionIDs: Set<UUID> = []
 
-        for entry in orphans {
-            guard let path = entry.activeJSONLPath else { continue }
-            let entryID = entry.id
-            let url = AppSupportPaths.resonantRoot().appendingPathComponent(path)
+        if let resolvedAppSupportRoot, onlySessionIDs.map({ !$0.isEmpty }) ?? true {
+            let descriptor = FetchDescriptor<MeetingEntry>(
+                predicate: #Predicate { $0.activeJSONLPath != nil }
+            )
+            let orphans: [MeetingEntry]
+            do {
+                orphans = try await dataStore.fetchInBackgroundChecked(descriptor)
+            } catch {
+                log.warning("Skipping orphaned meeting recovery because active marker lookup failed: \(error.localizedDescription)")
+                return result
+            }
+            guard !Task.isCancelled else { return RecoveryResult() }
 
-            if FileManager.default.fileExists(atPath: url.path) {
-                let utterances = MeetingSessionWriter.reconstruct(from: url)
-
-                let completed = CompletedMeetingSession(
-                    id: entry.id,
-                    startedAt: entry.startedAt,
-                    endedAt: recoveredEndDate(for: entry, url: url),
-                    detectedApp: entry.detectedApp.map { MeetingApp(bundleID: "", name: $0) },
-                    suggestedTitle: entry.customTitle,
-                    captureContext: entry.captureContext,
-                    speakerAliases: entry.speakerAliases,
-                    utterances: utterances,
-                    liveNotes: entry.userNotes ?? "",
-                    postMeetingNotes: entry.postMeetingNotes ?? "",
-                    recordingURL: nil,
-                    shouldDeleteRecordingAfterSave: false,
-                    bookmarks: entry.bookmarks,
-                    selectedTemplateID: entry.templateID
-                )
-
-                let recoveredEntry = MeetingEntry(
-                    id: entryID,
-                    startedAt: entry.startedAt,
-                    endedAt: completed.endedAt,
-                    detectedApp: entry.detectedApp,
-                    customTitle: entry.customTitle,
-                    durationSeconds: completed.durationSeconds,
-                    wordCount: completed.wordCount,
-                    markdownPath: entry.markdownPath,
-                    audioPath: entry.audioPath,
-                    activeJSONLPath: nil,
-                    userNotes: entry.userNotes,
-                    postMeetingNotes: entry.postMeetingNotes,
-                    summary: entry.summary,
-                    calendarEventID: entry.calendarEventID,
-                    scheduledStartAt: entry.scheduledStartAt,
-                    scheduledEndAt: entry.scheduledEndAt,
-                    organizerName: entry.organizerName,
-                    attendeeNamesJSON: entry.attendeeNamesJSON,
-                    attendeeEmailsJSON: entry.attendeeEmailsJSON,
-                    speakerAliasesJSON: entry.speakerAliasesJSON,
-                    conferencingURL: entry.conferencingURL,
-                    calendarName: entry.calendarName,
-                    recordingOriginRaw: entry.recordingOriginRaw,
-                    templateID: entry.templateID,
-                    folderID: entry.folderID,
-                    enhancedNotes: entry.enhancedNotes,
-                    enhancedNotesEngine: entry.enhancedNotesEngine,
-                    actionItemsJSON: entry.actionItemsJSON,
-                    bookmarksJSON: entry.bookmarksJSON,
-                    chatHistoryJSON: entry.chatHistoryJSON,
-                    isPinned: entry.isPinned
-                )
-
-                await archiveWriter.writeMeeting(session: completed, entry: recoveredEntry)
-                let recoveredAudioPath = recoveredEntry.audioPath
-                let recoveredMarkdownPath = recoveredEntry.markdownPath
-                _ = await dataStore.performBackgroundWrite { context in
-                    var descriptor = FetchDescriptor<MeetingEntry>(
-                        predicate: #Predicate { $0.id == entryID }
-                    )
-                    descriptor.fetchLimit = 1
-                    guard let persisted = try? context.fetch(descriptor).first else { return }
-                    persisted.endedAt = completed.endedAt
-                    persisted.wordCount = completed.wordCount
-                    persisted.durationSeconds = completed.durationSeconds
-                    persisted.activeJSONLPath = nil
-                    persisted.audioPath = recoveredAudioPath
-                    persisted.markdownPath = recoveredMarkdownPath
+            var eligibleOrphans: [MeetingEntry] = []
+            for entry in orphans {
+                if let activeID = activeSession?.id, entry.id == activeID {
+                    preservedSessionIDs.insert(entry.id)
+                    continue
                 }
-                await Self.removeFileOffMain(url)
-                // TODO: rebuild a mixed audio file from the mic/system stems
-                // when `meetingSaveAudio` was on. For now we drop the audio
-                // (transcript already recovered) and clean the stems so they
-                // don't leak on disk.
-                Self.removeOrphanedMeetingAudioStems(sessionID: entryID)
-
-                log.info("Recovered orphaned session: \(entry.id.uuidString) — \(utterances.count) utterances")
-                result.recoveredCount += 1
-                result.recoveredWordCount += completed.wordCount
-            } else {
-                // JSONL gone — stub the entry
-                _ = await dataStore.performBackgroundWrite { context in
-                    var descriptor = FetchDescriptor<MeetingEntry>(
-                        predicate: #Predicate { $0.id == entryID }
-                    )
-                    descriptor.fetchLimit = 1
-                    guard let persisted = try? context.fetch(descriptor).first else { return }
-                    persisted.endedAt = persisted.startedAt
-                    persisted.durationSeconds = 0
-                    persisted.activeJSONLPath = nil
+                if let onlySessionIDs, !onlySessionIDs.contains(entry.id) {
+                    preservedSessionIDs.insert(entry.id)
+                    continue
                 }
-                Self.removeOrphanedMeetingAudioStems(sessionID: entryID)
-                log.warning("Orphaned session JSONL missing: \(entry.id.uuidString)")
-                result.missingCount += 1
+                eligibleOrphans.append(entry)
+            }
+
+            if !eligibleOrphans.isEmpty {
+                log.info("Found \(eligibleOrphans.count) orphaned meeting session(s) — recovering")
+
+                for entry in eligibleOrphans {
+                    guard !Task.isCancelled else { break }
+                    if let activeID = activeSession?.id, entry.id == activeID {
+                        preservedSessionIDs.insert(entry.id)
+                        continue
+                    }
+                    guard let path = entry.activeJSONLPath else { continue }
+                    let entryID = entry.id
+                    let url = resolvedAppSupportRoot.appendingPathComponent(path)
+
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        let utterances = MeetingSessionWriter.reconstruct(from: url)
+                        guard !Task.isCancelled else { break }
+
+                        let completed = CompletedMeetingSession(
+                            id: entry.id,
+                            startedAt: entry.startedAt,
+                            endedAt: recoveredEndDate(for: entry, url: url),
+                            detectedApp: entry.detectedApp.map { MeetingApp(bundleID: "", name: $0) },
+                            suggestedTitle: entry.customTitle,
+                            captureContext: entry.captureContext,
+                            speakerAliases: entry.speakerAliases,
+                            utterances: utterances,
+                            liveNotes: entry.userNotes ?? "",
+                            postMeetingNotes: entry.postMeetingNotes ?? "",
+                            recordingURL: nil,
+                            shouldDeleteRecordingAfterSave: false,
+                            bookmarks: entry.bookmarks,
+                            selectedTemplateID: entry.templateID
+                        )
+
+                        let recoveredEntry = MeetingEntry(
+                            id: entryID,
+                            startedAt: entry.startedAt,
+                            endedAt: completed.endedAt,
+                            detectedApp: entry.detectedApp,
+                            customTitle: entry.customTitle,
+                            durationSeconds: completed.durationSeconds,
+                            wordCount: completed.wordCount,
+                            markdownPath: entry.markdownPath,
+                            audioPath: entry.audioPath,
+                            activeJSONLPath: nil,
+                            userNotes: entry.userNotes,
+                            postMeetingNotes: entry.postMeetingNotes,
+                            summary: entry.summary,
+                            calendarEventID: entry.calendarEventID,
+                            scheduledStartAt: entry.scheduledStartAt,
+                            scheduledEndAt: entry.scheduledEndAt,
+                            organizerName: entry.organizerName,
+                            attendeeNamesJSON: entry.attendeeNamesJSON,
+                            attendeeEmailsJSON: entry.attendeeEmailsJSON,
+                            speakerAliasesJSON: entry.speakerAliasesJSON,
+                            conferencingURL: entry.conferencingURL,
+                            calendarName: entry.calendarName,
+                            recordingOriginRaw: entry.recordingOriginRaw,
+                            templateID: entry.templateID,
+                            folderID: entry.folderID,
+                            enhancedNotes: entry.enhancedNotes,
+                            enhancedNotesEngine: entry.enhancedNotesEngine,
+                            actionItemsJSON: entry.actionItemsJSON,
+                            bookmarksJSON: entry.bookmarksJSON,
+                            chatHistoryJSON: entry.chatHistoryJSON,
+                            isPinned: entry.isPinned
+                        )
+
+                        // Complete this session's archive + DB + cleanup commit boundary
+                        // before rechecking Task cancellation for the next orphan.
+                        await archiveWriter.writeMeeting(session: completed, entry: recoveredEntry)
+                        guard let recoveredMarkdownPath = recoveredEntry.markdownPath,
+                              !recoveredMarkdownPath.isEmpty
+                        else {
+                            preservedSessionIDs.insert(entryID)
+                            log.warning("Preserving orphaned session \(entryID.uuidString) because archive Markdown write failed")
+                            continue
+                        }
+                        let recoveredAudioPath = recoveredEntry.audioPath
+                        let recoveredOriginalTranscriptPath = recoveredEntry.originalTranscriptPath
+                        if let beforeWriteHook = beforeOrphanRecoveryDatabaseWriteForTesting {
+                            await beforeWriteHook(entryID)
+                        }
+                        let didUpdateRow = await dataStore.performBackgroundWrite { context -> Bool in
+                            var descriptor = FetchDescriptor<MeetingEntry>(
+                                predicate: #Predicate { $0.id == entryID }
+                            )
+                            descriptor.fetchLimit = 1
+                            guard let persisted = try context.fetch(descriptor).first else {
+                                return false
+                            }
+                            persisted.endedAt = completed.endedAt
+                            persisted.wordCount = completed.wordCount
+                            persisted.durationSeconds = completed.durationSeconds
+                            persisted.activeJSONLPath = nil
+                            persisted.audioPath = recoveredAudioPath
+                            persisted.markdownPath = recoveredMarkdownPath
+                            if let recoveredOriginalTranscriptPath {
+                                persisted.originalTranscriptPath = recoveredOriginalTranscriptPath
+                            }
+                            return true
+                        }
+                        guard didUpdateRow == true else {
+                            preservedSessionIDs.insert(entryID)
+                            log.warning("Preserving orphaned session \(entryID.uuidString) because database update failed")
+                            continue
+                        }
+                        await Self.removeFileOffMain(url)
+                        // TODO: rebuild a mixed audio file from the mic/system stems
+                        // when `meetingSaveAudio` was on. For now we drop the audio
+                        // (transcript already recovered) and clean the stems so they
+                        // don't leak on disk.
+                        Self.removeOrphanedMeetingAudioStems(sessionID: entryID, appSupportRoot: resolvedAppSupportRoot)
+
+                        log.info("Recovered orphaned session: \(entry.id.uuidString) — \(utterances.count) utterances")
+                        result.recoveredCount += 1
+                        result.recoveredWordCount += completed.wordCount
+                    } else {
+                        // JSONL gone — stub the entry
+                        guard !Task.isCancelled else { break }
+                        if let beforeWriteHook = beforeOrphanRecoveryDatabaseWriteForTesting {
+                            await beforeWriteHook(entryID)
+                        }
+                        let didStubRow = await dataStore.performBackgroundWrite { context -> Bool in
+                            var descriptor = FetchDescriptor<MeetingEntry>(
+                                predicate: #Predicate { $0.id == entryID }
+                            )
+                            descriptor.fetchLimit = 1
+                            guard let persisted = try context.fetch(descriptor).first else {
+                                return false
+                            }
+                            persisted.endedAt = persisted.startedAt
+                            persisted.durationSeconds = 0
+                            persisted.activeJSONLPath = nil
+                            return true
+                        }
+                        guard didStubRow == true else {
+                            preservedSessionIDs.insert(entryID)
+                            log.warning("Preserving orphaned session stems for \(entryID.uuidString) because database stub write failed")
+                            continue
+                        }
+                        Self.removeOrphanedMeetingAudioStems(sessionID: entryID, appSupportRoot: resolvedAppSupportRoot)
+                        log.warning("Orphaned session JSONL missing: \(entry.id.uuidString)")
+                        result.missingCount += 1
+                    }
+                }
             }
         }
 
-        if !lifecycle.isStartingSession, !lifecycle.isFinalizing, !lifecycle.isDiscarding {
-            Self.sweepOrphanedMeetingAudioDirectory(excludingActiveSessionID: activeSession?.id)
+        if !Task.isCancelled, !lifecycle.isStartingSession, !lifecycle.isFinalizing, !lifecycle.isDiscarding {
+            var excludedSessionIDs = preservedSessionIDs
+            if resolvedAppSupportRoot != nil {
+                let remainingActiveDescriptor = FetchDescriptor<MeetingEntry>(
+                    predicate: #Predicate { $0.activeJSONLPath != nil }
+                )
+                let remainingActiveMarkers: [MeetingEntry]
+                do {
+                    remainingActiveMarkers = try await dataStore.fetchInBackgroundChecked(remainingActiveDescriptor)
+                } catch {
+                    log.warning("Skipping orphaned meeting audio sweep because active marker lookup failed: \(error.localizedDescription)")
+                    return result
+                }
+                guard !Task.isCancelled, !lifecycle.isStartingSession, !lifecycle.isFinalizing, !lifecycle.isDiscarding else {
+                    return result
+                }
+                excludedSessionIDs.formUnion(remainingActiveMarkers.map(\.id))
+            }
+            if let activeID = activeSession?.id {
+                excludedSessionIDs.insert(activeID)
+            }
+            Self.sweepOrphanedMeetingAudioDirectory(
+                excludingActiveSessionID: activeSession?.id,
+                excludingSessionIDs: excludedSessionIDs,
+                appSupportRoot: appSupportRoot,
+                temporaryDirectory: temporaryDirectory
+            )
         }
         return result
     }
@@ -1550,27 +2047,72 @@ final class MeetingRecorderManager {
     }
 
     /// Removes any orphaned WAV files under `meetings-active/audio/` that do not
-    /// belong to the live active session (for example, crashes after `activeJSONLPath`
-    /// was cleared or before a `MeetingEntry` row existed), plus stale FluidAudio
-    /// and voiceprint vault temp files.
+    /// belong to excluded or live active sessions (for example, crashes after
+    /// `activeJSONLPath` was cleared or before a `MeetingEntry` row existed), plus
+    /// stale FluidAudio and voiceprint vault temp files within the scoped locations.
     static func sweepOrphanedMeetingAudioDirectory(
         excludingActiveSessionID: UUID? = nil,
-        audioRootDirectory: URL? = nil
+        excludingSessionIDs: Set<UUID> = [],
+        appSupportRoot: URL? = nil,
+        audioRootDirectory: URL? = nil,
+        temporaryDirectory: URL? = nil
     ) {
-        MeetingOfflineDiarizer.sweepStaleFluidAudioTempFiles()
-        MeetingVoiceprintVault().sweepTemporaryFiles()
-        let root = audioRootDirectory ?? AppSupportPaths.resonantRoot()
-            .appendingPathComponent("meetings-active/audio", isDirectory: true)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
+        let hasCustomLocation = appSupportRoot != nil || audioRootDirectory != nil || temporaryDirectory != nil
+
+        let resolvedTemporaryDirectory: URL?
+        if let temporaryDirectory {
+            resolvedTemporaryDirectory = temporaryDirectory
+        } else if !hasCustomLocation {
+            resolvedTemporaryDirectory = FileManager.default.temporaryDirectory
+        } else {
+            resolvedTemporaryDirectory = nil
+        }
+        if let resolvedTemporaryDirectory {
+            MeetingOfflineDiarizer.sweepStaleFluidAudioTempFiles(temporaryDirectory: resolvedTemporaryDirectory)
+        }
+
+        let resolvedVoiceprintRoot: URL?
+        if let appSupportRoot {
+            resolvedVoiceprintRoot = appSupportRoot.appendingPathComponent("VoiceProfile", isDirectory: true)
+        } else if !hasCustomLocation {
+            resolvedVoiceprintRoot = MeetingVoiceprintVault.defaultRootURL()
+        } else {
+            resolvedVoiceprintRoot = nil
+        }
+        if let resolvedVoiceprintRoot {
+            MeetingVoiceprintVault(rootURL: resolvedVoiceprintRoot).sweepTemporaryFiles()
+        }
+
+        let resolvedAudioRoot: URL?
+        if let audioRootDirectory {
+            resolvedAudioRoot = audioRootDirectory
+        } else if let appSupportRoot {
+            resolvedAudioRoot = appSupportRoot.appendingPathComponent("meetings-active/audio", isDirectory: true)
+        } else if !hasCustomLocation {
+            resolvedAudioRoot = AppSupportPaths.resonantRoot()
+                .appendingPathComponent("meetings-active/audio", isDirectory: true)
+        } else {
+            resolvedAudioRoot = nil
+        }
+
+        guard let root = resolvedAudioRoot,
+              let files = try? FileManager.default.contentsOfDirectory(
+                  at: root,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              )
+        else {
             return
         }
-        let excludedPrefix = excludingActiveSessionID.map { "\($0.uuidString.lowercased())-" }
+
+        var excludedIDs = excludingSessionIDs
+        if let excludingActiveSessionID {
+            excludedIDs.insert(excludingActiveSessionID)
+        }
+        let excludedPrefixes = excludedIDs.map { "\($0.uuidString.lowercased())-" }
         for file in files {
-            if let excludedPrefix, file.lastPathComponent.lowercased().hasPrefix(excludedPrefix) {
+            let fileName = file.lastPathComponent.lowercased()
+            if excludedPrefixes.contains(where: { fileName.hasPrefix($0) }) {
                 continue
             }
             try? FileManager.default.removeItem(at: file)
@@ -1580,9 +2122,12 @@ final class MeetingRecorderManager {
     /// Removes the per-channel mic/system/mix WAV files that `MeetingAudioRecorder`
     /// writes under `meetings-active/audio/` for an in-progress meeting. Called
     /// from crash recovery so a killed app doesn't leak audio stems on disk.
-    private static func removeOrphanedMeetingAudioStems(sessionID: UUID) {
+    private static func removeOrphanedMeetingAudioStems(
+        sessionID: UUID,
+        appSupportRoot: URL = AppSupportPaths.resonantRoot()
+    ) {
         let baseName = sessionID.uuidString.lowercased()
-        let root = AppSupportPaths.resonantRoot()
+        let root = appSupportRoot
             .appendingPathComponent("meetings-active/audio", isDirectory: true)
         for suffix in ["-mic.wav", "-system.wav", "-mix.wav"] {
             let url = root.appendingPathComponent(baseName + suffix)
@@ -1824,3 +2369,5 @@ private extension String {
         isEmpty ? nil : self
     }
 }
+
+extension AVAudioFile: MeetingRecorderManager.AudioFileChunkReading {}

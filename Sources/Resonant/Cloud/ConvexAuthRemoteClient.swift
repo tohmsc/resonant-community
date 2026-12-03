@@ -28,10 +28,11 @@ enum ConvexAuthRemoteError: LocalizedError {
     case invalidRedirectURL
     case missingOAuthRedirect
     case missingTokens
+    case invalidRefreshToken
     case missingCurrentUser
     case invalidCredentials
     case invalidVerificationCode
-    case httpError(String)
+    case httpError(String, statusCode: Int? = nil)
     case serverError(String)
 
     var errorDescription: String? {
@@ -42,13 +43,15 @@ enum ConvexAuthRemoteError: LocalizedError {
             return "The auth server did not return an OAuth redirect."
         case .missingTokens:
             return "The auth server did not return a session token."
+        case .invalidRefreshToken:
+            return "The saved session token is invalid."
         case .missingCurrentUser:
             return "Signed in, but could not load the current user."
         case .invalidCredentials:
             return "Incorrect email or password."
         case .invalidVerificationCode:
             return "Invalid or expired verification code."
-        case .httpError(let message), .serverError(let message):
+        case .httpError(let message, _), .serverError(let message):
             return message
         }
     }
@@ -228,22 +231,82 @@ final class ConvexAuthRemoteClient {
         }
     }
 
-    func refreshSession(refreshToken: String) async throws -> ConvexAuthTokens {
-        let response: SignInResponse = try await request(
-            type: .action,
-            path: "auth:signIn",
-            args: [
-                "refreshToken": refreshToken,
-                "calledBy": calledBy
-            ],
-            bearerToken: nil
-        )
+    /// Convex Auth refresh tokens have the shape `<refreshTokenId>|<sessionId>`.
+    /// Production Convex redacts parse errors for malformed tokens into a generic
+    /// `[Request ID: ...] Server Error`, so we check shape when a server error is
+    /// returned rather than keeping a permanently unparseable token alive forever.
+    nonisolated static func isMalformedRefreshToken(_ refreshToken: String) -> Bool {
+        let trimmed = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else {
+            return true
+        }
+        let parts = trimmed.split(separator: "|", omittingEmptySubsequences: false)
+        return parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty
+    }
 
-        guard let tokens = response.tokens else {
-            throw ConvexAuthRemoteError.missingTokens
+    nonisolated static func classifyRefreshServerError(
+        refreshToken: String,
+        errorMessage: String
+    ) -> ConvexAuthRemoteError {
+        if isMalformedRefreshToken(refreshToken) {
+            return .invalidRefreshToken
+        }
+        return .serverError(errorMessage)
+    }
+
+    private struct RefreshSignInResponse: Decodable {
+        let hasTokensKey: Bool
+        let tokens: ConvexAuthTokens?
+
+        private enum CodingKeys: String, CodingKey {
+            case tokens
         }
 
-        return tokens
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.hasTokensKey = container.contains(.tokens)
+            self.tokens = try container.decodeIfPresent(ConvexAuthTokens.self, forKey: .tokens)
+        }
+    }
+
+    nonisolated static func decodeRefreshTokens(from valueData: Data) throws -> ConvexAuthTokens {
+        let response = try JSONDecoder().decode(RefreshSignInResponse.self, from: valueData)
+        if let tokens = response.tokens {
+            return tokens
+        }
+        // Convex Auth explicitly returns `{ "tokens": null }` when a refresh token
+        // is expired, revoked, or unrecognized. If the `"tokens"` key is absent
+        // altogether, treat it as response-shape drift (transient) rather than
+        // wiping the user's saved refresh token.
+        if response.hasTokensKey {
+            throw ConvexAuthRemoteError.missingTokens
+        }
+        throw ConvexAuthRemoteError.httpError("Unexpected auth refresh response.")
+    }
+
+    func refreshSession(refreshToken: String) async throws -> ConvexAuthTokens {
+        let response: RefreshSignInResponse
+        do {
+            response = try await request(
+                type: .action,
+                path: "auth:signIn",
+                args: [
+                    "refreshToken": refreshToken,
+                    "calledBy": calledBy
+                ],
+                bearerToken: nil
+            )
+        } catch ConvexAuthRemoteError.serverError(let message) {
+            throw Self.classifyRefreshServerError(refreshToken: refreshToken, errorMessage: message)
+        }
+
+        if let tokens = response.tokens {
+            return tokens
+        }
+        if response.hasTokensKey {
+            throw ConvexAuthRemoteError.missingTokens
+        }
+        throw ConvexAuthRemoteError.httpError("Unexpected auth refresh response.")
     }
 
     func currentUser(bearerToken: String) async throws -> ConvexAuthUser {
@@ -287,7 +350,7 @@ final class ConvexAuthRemoteClient {
 
         guard (200...299).contains(httpResponse.statusCode) else {
             let message = String(data: data, encoding: .utf8) ?? "Unknown auth server error"
-            throw ConvexAuthRemoteError.httpError(message)
+            throw ConvexAuthRemoteError.httpError(message, statusCode: httpResponse.statusCode)
         }
 
         let json = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])

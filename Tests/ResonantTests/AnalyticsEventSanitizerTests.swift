@@ -224,4 +224,104 @@ final class AnalyticsEventSanitizerTests: XCTestCase {
             )
         }
     }
+
+    func testPreservesIntegerZeroAndOneWithoutCoercingToBool() throws {
+        let input: [String: Any] = [
+            "schema_version": NSNumber(value: 1),
+            "download_retry_count": NSNumber(value: 0),
+            "attempt_total_count": 1,
+            "skip_disabled_count": 0,
+            "recovery_used": false,
+            "zero_edit_proxy": true,
+            "ns_bool_true": NSNumber(value: true),
+            "ns_bool_false": NSNumber(value: false),
+        ]
+
+        let properties = AnalyticsEventSanitizer.sanitizedProperties(input)
+        let data = try JSONSerialization.data(withJSONObject: properties, options: [.sortedKeys])
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+
+        XCTAssertTrue(json.contains("\"schema_version\":1"), json)
+        XCTAssertTrue(json.contains("\"download_retry_count\":0"), json)
+        XCTAssertTrue(json.contains("\"attempt_total_count\":1"), json)
+        XCTAssertTrue(json.contains("\"skip_disabled_count\":0"), json)
+        XCTAssertTrue(json.contains("\"recovery_used\":false"), json)
+        XCTAssertTrue(json.contains("\"zero_edit_proxy\":true"), json)
+        XCTAssertTrue(json.contains("\"ns_bool_true\":true"), json)
+        XCTAssertTrue(json.contains("\"ns_bool_false\":false"), json)
+    }
+
+    func testClosedSchemasPreserveSDKMetadataAndPlatformFamily() {
+        let closedEvents = [
+            "dictation_quality_v1",
+            ModelPreparationTelemetry.Event.succeeded.rawValue,
+            OnboardingAnalytics.Event.started.rawValue,
+            VocabularyBoostAttemptTelemetry.eventName,
+            "vocabulary_boost_decision",
+        ]
+
+        for eventName in closedEvents {
+            let input: [String: Any] = [
+                "analytics_source": "resonant_swift",
+                "platform": "macOS",
+                "platform_family": "macOS",
+                "$lib": "posthog-ios",
+                "$lib_version": "4.1.1",
+                "raw_transcript": "SENTINEL_PRIVATE_TRANSCRIPT",
+                "unexpected_field": "SENTINEL_PRIVATE_EXTRA",
+            ]
+
+            let properties = AnalyticsEventSanitizer.sanitizedProperties(
+                input,
+                eventName: eventName
+            )
+
+            XCTAssertEqual(properties["analytics_source"] as? String, "resonant_swift", eventName)
+            XCTAssertEqual(properties["platform_family"] as? String, "macOS", eventName)
+            XCTAssertEqual(properties["$lib"] as? String, "posthog-ios", eventName)
+            XCTAssertEqual(properties["$lib_version"] as? String, "4.1.1", eventName)
+            XCTAssertNil(properties["raw_transcript"], eventName)
+            XCTAssertNil(properties["unexpected_field"], eventName)
+        }
+    }
+
+    func testRedactsTypedDictatedAndVaultContentKeys() {
+        let properties = AnalyticsEventSanitizer.sanitizedProperties([
+            "typed_text": "SECRET_TYPED_TEXT",
+            "dictated_text": "SECRET_DICTATED_TEXT",
+            "vault_content": "SECRET_VAULT_CONTENT",
+            "note_text": "SECRET_NOTE_TEXT",
+            "memo_text": "SECRET_MEMO_TEXT",
+            "meeting_notes": "SECRET_MEETING_NOTES",
+            "meeting_summary": "SECRET_MEETING_SUMMARY",
+            "search_query": "SECRET_SEARCH_QUERY",
+            "clipboard_text": "SECRET_CLIPBOARD_TEXT",
+            "feature": "vault",
+            "action": "reveal",
+            "surface": "main",
+            "transcription_ms": 412,
+        ])
+
+        for key in [
+            "typed_text",
+            "dictated_text",
+            "vault_content",
+            "note_text",
+            "memo_text",
+            "meeting_notes",
+            "meeting_summary",
+            "search_query",
+            "clipboard_text",
+        ] {
+            XCTAssertEqual(
+                properties[key] as? String,
+                AnalyticsEventSanitizer.redactedPlaceholder,
+                key
+            )
+        }
+        XCTAssertEqual(properties["feature"] as? String, "vault")
+        XCTAssertEqual(properties["action"] as? String, "reveal")
+        XCTAssertEqual(properties["surface"] as? String, "main")
+        XCTAssertEqual(properties["transcription_ms"] as? Int, 412)
+    }
 }

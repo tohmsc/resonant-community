@@ -26,6 +26,9 @@ extension WebUIBridge {
         var audioHealth: String? = nil
         var error: String? = nil
         var micName: String? = nil
+        /// While recording: true when the call's system audio is captured
+        /// alongside the mic, false for mic-only (Room Mode).
+        var systemAudio: Bool? = nil
         var notes: String? = nil
         var processing: [Stage]? = nil
         var paused: Bool = false
@@ -49,6 +52,20 @@ extension WebUIBridge {
         /// The meeting closed: recording stops at this time unless you go
         /// back in or choose to keep recording.
         var autoStopAt: String? = nil
+        /// Companion saved-state filing summary & triage prompt.
+        var savedMeetingId: String? = nil
+        var savedFolderId: String? = nil
+        var savedFolderName: String? = nil
+        var savedFiledReason: String? = nil
+        var savedSuggestions: [OrganizationSuggester.Suggestion]? = nil
+        var savedFolders: [FolderSummary]? = nil
+        var savedFilingDismissed: Bool? = nil
+        var savedCompanyId: String? = nil
+        var savedCompanyName: String? = nil
+        var savedCompanyDomain: String? = nil
+        var savedRuleCompanyHasOffer: Bool = false
+        var aiEngineId: String? = nil
+        var aiEngineLabel: String? = nil
     }
 
     struct Mic: Encodable, Equatable {
@@ -86,6 +103,24 @@ extension WebUIBridge {
     /// `mode` is required: a missing or null mode is a malformed request, not "close".
     private struct CompanionModeParams: Decodable {
         let mode: String
+    }
+
+    private struct FileSavedParams: Decodable {
+        var meetingId: String?
+        var folderId: String?
+        var newFolderName: String?
+        var dismiss: Bool?
+        var createRuleCompanyId: String?
+    }
+
+    private struct SaveAskRecipeParams: Decodable {
+        var id: String?
+        var title: String
+        var prompt: String
+    }
+
+    private struct DeleteAskRecipeParams: Decodable {
+        var id: String
     }
 
     // MARK: Dispatch
@@ -148,10 +183,37 @@ extension WebUIBridge {
             appState.meetingScratchpadWindowController.webActions?.selectMicrophone(uid)
             return await meetingsToday(appState: appState)
         case .meetingsAudioSettings:
-            appState.meetingScratchpadWindowController.webActions?.openAudioSettings()
+            if let openSettings = appState.meetingScratchpadWindowController.webActions?.openAudioSettings {
+                openSettings()
+            } else {
+                appState.showPrimaryWindow(selectedTab: .meetingSettings)
+            }
             return OK(ok: true)
         case .meetingsRecipes:
-            return Self.askRecipes.map { AskRecipe(id: $0.rawValue, title: $0.title) }
+            return Self.askRecipeDTOs(from: appState.meetingAskTemplateStore)
+        case .meetingsSaveRecipe:
+            let p = try BridgeParams.decode(SaveAskRecipeParams.self, from: params, errorDescription: "meetings.saveRecipe needs title and prompt")
+            let trimmedTitle = p.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPrompt = p.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTitle.isEmpty, !trimmedPrompt.isEmpty else {
+                throw BridgeError(errorDescription: "Enter both a template title and prompt.")
+            }
+            let store = appState.meetingAskTemplateStore
+            if let id = Self.nonEmpty(p.id),
+               var existing = store.customTemplates.first(where: { $0.id == id }) {
+                existing.title = trimmedTitle
+                existing.prompt = trimmedPrompt
+                store.updateCustomTemplate(existing)
+            } else {
+                store.addTemplate(title: trimmedTitle, prompt: trimmedPrompt)
+            }
+            push("meeting.changed", payload: nil)
+            return Self.askRecipeDTOs(from: store)
+        case .meetingsDeleteRecipe:
+            let p = try BridgeParams.decode(DeleteAskRecipeParams.self, from: params, errorDescription: "meetings.deleteRecipe needs id")
+            appState.meetingAskTemplateStore.deleteCustomTemplate(id: p.id)
+            push("meeting.changed", payload: nil)
+            return Self.askRecipeDTOs(from: appState.meetingAskTemplateStore)
         case .meetingsAsk:
             return try await handleAsk(params: params)
         case .meetingsNotes:
@@ -167,6 +229,33 @@ extension WebUIBridge {
             else { return OK(ok: false) }
             manager.notepad.liveNotes = text
             return OK(ok: true)
+        case .meetingsFileSaved:
+            let p = try BridgeParams.decode(FileSavedParams.self, from: params)
+            guard let meetingID = Self.nonEmpty(p.meetingId) ?? appState.lastSavedMeetingID?.uuidString else {
+                return await meetingsToday(appState: appState)
+            }
+            try Self.applyFileSaved(
+                meetingID: meetingID,
+                folderID: p.folderId,
+                newFolderName: p.newFolderName,
+                dismiss: p.dismiss == true,
+                createRuleCompanyId: p.createRuleCompanyId,
+                folders: appState.meetingFolderStore,
+                assigner: DataStoreMeetingFolderAssigner(appState: appState),
+                orgStore: OrganizationStore.shared,
+                ledger: MeetingAutoFileLedger.shared
+            )
+            NotificationCenter.default.post(name: .organizationChanged, object: nil)
+            push("meeting.changed", payload: nil)
+            return await meetingsToday(appState: appState)
+        case .memoRecord:
+            await appState.startHandsFreeMemoFromUI()
+            return recordingState(of: appState)
+        case .memoStop:
+            if (appState.isRecording || appState.isStartingRecording) && appState.currentMode == .memo {
+                await appState.endMemo()
+            }
+            return recordingState(of: appState)
         default:
             throw BridgeError(errorDescription: "Unknown method \(rpc.rawValue)")
         }
@@ -174,12 +263,109 @@ extension WebUIBridge {
 
     // MARK: Helpers
 
+    /// Atomically applies a companion `meetings.fileSaved` request (dismiss,
+    /// new-project creation, existing-project filing, suggestion dismissal, and
+    /// optional company auto-file rule), rolling back partial mutations on error.
+    static func applyFileSaved(
+        meetingID: String,
+        folderID: String?,
+        newFolderName: String?,
+        dismiss: Bool,
+        createRuleCompanyId: String?,
+        folders: MeetingFolderStore,
+        assigner: MeetingFolderAssigning,
+        orgStore: OrganizationStore,
+        ledger: MeetingAutoFileLedger
+    ) throws {
+        if dismiss {
+            try orgStore.dismissFilingSuggestion(meetingId: meetingID)
+            return
+        }
+        let companyID = Self.nonEmpty(createRuleCompanyId)
+
+        func commitManualFiling(targetFolderID: String, previousFolders: [MeetingFolder]?) throws {
+            try ledger.reloadIfLoadFailed()
+            try orgStore.reloadIfLoadFailed()
+            let previousLedger = ledger.handled
+            let previousOrgState = orgStore.state
+            var ledgerMutated = false
+            var orgStoreMutated = false
+            do {
+                try ledger.markHandledOrThrow([meetingID])
+                ledgerMutated = true
+                try orgStore.recordManualFiling(
+                    meetingId: meetingID,
+                    dismissSuggestion: true,
+                    ruleCompanyId: companyID,
+                    ruleFolderId: targetFolderID,
+                    notify: false
+                )
+                orgStoreMutated = true
+                try assigner.assign(folderID: targetFolderID, toMeeting: meetingID)
+            } catch {
+                var steps: [(String, () throws -> Void)] = []
+                if orgStoreMutated {
+                    steps.append(("organization state", { try orgStore.restoreState(previousOrgState) }))
+                }
+                if ledgerMutated {
+                    steps.append(("auto-file ledger", { try ledger.restoreHandled(previousLedger) }))
+                }
+                if let previousFolders {
+                    steps.append(("meeting folders", { try folders.restoreFolders(previousFolders) }))
+                }
+                try Self.rollbackOrThrow(steps, originalError: error)
+            }
+        }
+
+        if let rawNewName = Self.nonEmpty(newFolderName) {
+            try folders.reloadIfLoadFailed()
+            try ledger.reloadIfLoadFailed()
+            try orgStore.reloadIfLoadFailed()
+            let name = rawNewName.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !name.isEmpty else { throw OrganizationError.emptyName }
+            if let clash = folders.folders.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                throw OrganizationError.duplicateName(clash.name)
+            }
+            _ = try assigner.folderID(forMeeting: meetingID)
+            let previousFolders = folders.folders
+            let folder = try folders.addFolderOrThrow(
+                id: nil,
+                name: name,
+                origin: "user",
+                iconName: "folder.fill",
+                colorHex: "#5E6AD2"
+            )
+            try commitManualFiling(targetFolderID: folder.id, previousFolders: previousFolders)
+        } else if let fid = Self.nonEmpty(folderID) {
+            try folders.reloadIfLoadFailed()
+            try ledger.reloadIfLoadFailed()
+            try orgStore.reloadIfLoadFailed()
+            guard let folder = folders.folder(for: fid) else { throw OrganizationError.unknownFolder }
+            _ = try assigner.folderID(forMeeting: meetingID)
+            try commitManualFiling(targetFolderID: folder.id, previousFolders: nil)
+        } else if let cid = companyID {
+            do {
+                if let existingFolderID = try assigner.folderID(forMeeting: meetingID) {
+                    try orgStore.setEntityRule(kind: .company, value: cid, folderId: existingFolderID)
+                }
+            } catch OrganizationError.notAMeeting {
+                // Ignore if the saved meeting was deleted before rule creation.
+            }
+        }
+    }
+
     /// A notes write names the recording it was typed in (its start time). A
     /// write from an earlier recording, arriving late, is dropped. (Callers
     /// also require that something is recording.)
     static func notesWriteTargetsCurrentRecording(session: String?, startTimes: [Date?]) -> Bool {
         guard let session else { return true }
         return startTimes.compactMap { $0 }.contains { iso.string(from: $0) == session }
+    }
+
+    private static func askRecipeDTOs(from store: MeetingAskTemplateStore) -> [AskRecipe] {
+        store.allTemplates.map {
+            AskRecipe(id: $0.id, title: $0.title, prompt: $0.prompt, isBuiltIn: $0.isBuiltIn)
+        }
     }
 
     nonisolated static func nonEmpty(_ s: String?) -> String? {
@@ -274,10 +460,21 @@ extension WebUIBridge {
         if live != nil {
             let companion = appState.meetingCompanionState
             let manager = appState.meetingRecorderManager
+            let capabilities = await AIEngineService.probeCapabilities(settings: appState.settingsManager, allowCache: true)
+            let resolvedAI = AIEngineResolver.resolve(
+                mode: appState.settingsManager.aiProcessingModeEnum,
+                task: .meetingNotes,
+                capabilities: capabilities
+            )
+            live?.aiEngineId = resolvedAI.engineId
+            live?.aiEngineLabel = resolvedAI.label
             live?.status = companion.statusDetail
             live?.audioHealth = companion.audioHealthMessage
             live?.error = companion.errorMessage
             live?.micName = manager?.activeMicrophoneName
+            if let manager, manager.isRecording {
+                live?.systemAudio = manager.captureMode == .onlineCall
+            }
             live?.notes = manager?.notepad.liveNotes
             live?.paused = manager?.isPaused ?? false
             if let manager, manager.isRecording {
@@ -314,6 +511,69 @@ extension WebUIBridge {
                     case .complete: state = "complete"
                     }
                     return Stage(title: stage.title, state: state)
+                }
+            }
+            if companion.phase == .saved,
+               let savedID = appState.lastSavedMeetingID,
+               let entry = appState.dataStore.meetingEntry(id: savedID) {
+                let orgStore = OrganizationStore.shared
+                let foldersReady = (try? appState.meetingFolderStore.reloadIfLoadFailed()) != nil
+                let orgReady = (try? orgStore.reloadIfLoadFailed()) != nil
+                let folders = appState.meetingFolderStore.folders
+                let folderByID = Dictionary(folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let detectedSelf = await appState.calendarHintSource.currentUserEmails()
+                let selfEmails = orgStore.effectiveSelfEmails(userEmail: appState.settingsManager.userEmail, detectedEmails: detectedSelf)
+                let feedMeetings = Self.items(from: appState.feedManager.items).filter { $0.kind == "meeting" }
+                let own = orgStore.effectiveOwnDomains(selfEmails: selfEmails, meetings: feedMeetings.map(\.people))
+                let companyByEmail = Self.resolvedCompanyByEmail(in: feedMeetings, selfEmails: selfEmails, ownDomains: own, orgStore: orgStore)
+                let people = MeetingPerson.pair(names: entry.attendeeNames, emails: entry.attendeeEmails)
+                    .filter { !orgStore.isSelf($0, selfEmails: selfEmails) }
+                let resolvedCompanies = people.compactMap { p -> OrganizationStore.ResolvedCompany? in
+                    if let email = OrganizationStore.normalizeEmail(p.email), let co = companyByEmail[email] { return co }
+                    return orgStore.company(for: p, selfEmails: selfEmails, ownDomains: own)
+                }
+                let uniqueCompanyIDs = Array(Set(resolvedCompanies.map(\.id)))
+                let primaryCompany = uniqueCompanyIDs.count == 1 ? resolvedCompanies.first : nil
+
+                live?.savedMeetingId = entry.id.uuidString
+                live?.savedFilingDismissed = orgReady && orgStore.state.dismissedFilingSuggestions.contains(entry.id.uuidString)
+                live?.savedFolders = folders.map { f in
+                    FolderSummary(id: f.id, name: f.name, count: 0, builtIn: f.isBuiltIn, origin: f.origin)
+                }
+                if let fid = entry.folderID, let folder = folderByID[fid] {
+                    live?.savedFolderId = folder.id
+                    live?.savedFolderName = folder.name
+                    live?.savedFiledReason = orgReady ? orgStore.state.filedByRuleMeetings[entry.id.uuidString] : nil
+                } else if orgReady && foldersReady {
+                    let peopleByItem = Dictionary(feedMeetings.map { ($0.id, $0.people) }, uniquingKeysWith: { first, _ in first })
+                    let members = folders.enumerated().map { offset, folder in
+                        OrganizationSuggester.FolderMembers(
+                            id: folder.id, name: folder.name, order: offset,
+                            itemIDs: feedMeetings.filter { $0.folderIds.contains(folder.id) }.map(\.id),
+                            origin: folder.origin
+                        )
+                    }
+                    live?.savedSuggestions = OrganizationSuggester.suggestions(
+                        forItem: entry.id.uuidString,
+                        title: entry.displayTitle,
+                        people: people,
+                        folders: members,
+                        peopleByItem: peopleByItem,
+                        ownDomains: own,
+                        companyByEmail: companyByEmail,
+                        excludedCompanyEmails: orgStore.excludedEmails(),
+                        selfEmails: selfEmails,
+                        templates: MeetingFolder.projectTemplates,
+                        dismissedItemIDs: Set(orgStore.state.dismissedFilingSuggestions),
+                        limit: 2
+                    )
+                }
+                if let primaryCompany {
+                    live?.savedCompanyId = primaryCompany.id
+                    live?.savedCompanyName = primaryCompany.name
+                    live?.savedCompanyDomain = primaryCompany.primaryDomain
+                    let hasRule = orgStore.state.rules.contains { $0.kind == .company && $0.value.caseInsensitiveCompare(primaryCompany.id) == .orderedSame }
+                    live?.savedRuleCompanyHasOffer = orgReady && !hasRule && !orgStore.state.dismissedRuleOffers.contains(primaryCompany.id)
                 }
             }
         }

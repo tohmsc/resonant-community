@@ -13,10 +13,19 @@ enum NotchTab: Equatable {
     case screens
 }
 
+@MainActor
+@Observable
+final class NotchLiveMeterModel {
+    var audioLevel: Float = 0
+    var recordingElapsed: TimeInterval = 0
+}
+
 struct RecordingMicrophoneInfo: Equatable, Sendable {
     let name: String
     let reason: String?
     let isFallback: Bool
+    /// The chosen mic a fallback is standing in for, when known.
+    var unavailableName: String? = nil
 
     var tooltip: String {
         if let reason, !reason.isEmpty {
@@ -56,7 +65,15 @@ struct RecordingMicrophoneInfo: Equatable, Sendable {
             }
         }
 
-        return RecordingMicrophoneInfo(name: trimmedName, reason: reason, isFallback: usesFallback)
+        let unavailableName = usesFallback
+            ? unavailableDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        return RecordingMicrophoneInfo(
+            name: trimmedName,
+            reason: reason,
+            isFallback: usesFallback,
+            unavailableName: (unavailableName?.isEmpty == false) ? unavailableName : nil
+        )
     }
 }
 
@@ -136,6 +153,24 @@ struct RecordingSilenceTracker: Equatable, Sendable {
     }
 }
 
+enum CommandAgentActivity: Equatable, Sendable {
+    case thinking(
+        agentName: String,
+        preset: String?,
+        note: String,
+        stepCount: Int,
+        runId: String
+    )
+    case reply(
+        agentName: String,
+        preset: String?,
+        replyText: String,
+        itemId: String,
+        success: Bool,
+        isLong: Bool
+    )
+}
+
 /// Central state for the notch overlay. NotchWindowManager and NotchContentView observe this.
 /// No IPC — driven directly by AppState.
 @MainActor
@@ -144,7 +179,18 @@ final class NotchCoordinator {
 
     // MARK: - Primary state
 
-    private(set) var state: NotchOverlayState = .idle
+    /// Structural presentation state observed for notch sizing, labels, and layout.
+    /// High-frequency `level` and `elapsed` fields are normalized to `0` so 20 Hz
+    /// audio updates never trigger structural invalidations.
+    private var structuralState: NotchOverlayState = .idle
+    @ObservationIgnored private var latestState: NotchOverlayState = .idle
+
+    var state: NotchOverlayState {
+        _ = structuralState
+        return latestState
+    }
+
+    let liveMeter = NotchLiveMeterModel()
 
     // MARK: - Expression overlay (level up, streak, achievement)
 
@@ -161,13 +207,42 @@ final class NotchCoordinator {
         }
     }
     var recordingHint: String?
+    /// Word count of the text highlighted when dictation started, when selection
+    /// transform is active. Cleared when recording ends.
+    var recordingSelectionWordCount: Int?
+    var recordingSelectionLabel: String? {
+        guard let count = recordingSelectionWordCount, count > 0 else { return nil }
+        return count == 1 ? "Editing selection · 1 word" : "Editing selection · \(count) words"
+    }
     /// The microphone this recording captures from, read when it starts.
     var recordingMicInfo: RecordingMicrophoneInfo?
     var recordingMicName: String? { recordingMicInfo?.name }
     var micInfoProvider: (() -> RecordingMicrophoneInfo?)?
     private(set) var isAudioInputSilent = false
-    /// Dictation is drawn by the bottom-of-screen pill instead of the notch.
+    /// Dictation is drawn by an external surface (bottom pill or micro indicator)
+    /// instead of the notch.
     var dictationAtBottom = false
+    /// True for the micro indicator styles (which render no text/action UI of
+    /// their own); command results and model-ready banners still expand at
+    /// the notch.
+    var dictationUsesMicroIndicator = false
+    /// The floating micro styles (Glass Orb and friends) bring errors out of
+    /// the indicator in their own callout, so the notch stays out of it.
+    var dictationMicroIndicatorShowsIssues = false
+    /// Active local model download or loading state surfaced at the notch when
+    /// no external visualization owns dictation.
+    var activeModelTransfer: IndicatorModelTransferState? = nil
+
+    func applyVisualizationCapabilities(
+        style: DictationIndicatorStyle,
+        capabilities: IndicatorVisualizationCapabilities,
+        modelTransfer: IndicatorModelTransferState?
+    ) {
+        dictationAtBottom = capabilities.hidesTopNotchDictation
+        dictationUsesMicroIndicator = capabilities.hidesTopNotchDictation && !capabilities.ownsModelReadyBanner
+        dictationMicroIndicatorShowsIssues = capabilities.hidesTopNotchIssues
+        activeModelTransfer = capabilities.hidesTopNotchDictation ? nil : modelTransfer
+    }
 
     /// The states the bottom pill takes over from the notch: dictation, memos,
     /// and commands follow the bottom pill setting, while Hot Mic, meetings,
@@ -193,10 +268,10 @@ final class NotchCoordinator {
     /// When the last poof fired, so NotchContentView can tell a poof collapse
     /// (snap shut under the dissolving ghost) from an ordinary close.
     @ObservationIgnored private(set) var lastDismissPoofAt: ContinuousClock.Instant?
-    private var autoDismissTask: Task<Void, Never>?
-    private var deferredPresentationTask: Task<Void, Never>?
-    private var expressionDismissTask: Task<Void, Never>?
-    private var presentationStateMachine = NotchPresentationStateMachine()
+    @ObservationIgnored private var autoDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredPresentationTask: Task<Void, Never>?
+    @ObservationIgnored private var expressionDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var presentationStateMachine = NotchPresentationStateMachine()
     /// Speaks state transitions to VoiceOver users. Injectable for tests.
     @ObservationIgnored var voiceOverAnnouncer: VoiceOverAnnouncer = .shared
     @ObservationIgnored var uptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -209,9 +284,155 @@ final class NotchCoordinator {
 
     // MARK: - Meeting recording (background indicator, independent of primary state)
 
+    /// True while a meeting records and the notch carries its indicator
+    /// (`MeetingIndicatorStyle.notch`). With the screen-edge style the
+    /// companion's edge tab shows the meeting and this stays false.
     var isMeetingRecording = false
     var meetingElapsed: TimeInterval = 0
     var meetingDetectedApp: String?
+
+    // MARK: - Word-learning prompt (interactive confirm / undo)
+
+    private(set) var activeLearningPrompt: WordLearningPrompt?
+    private(set) var learningPromptSurface: LearningPromptSurface?
+    private(set) var learningPromptCountdown: WordLearningCountdown?
+    private(set) var isLearningPromptHovered = false
+    @ObservationIgnored var onLearningPromptAction: ((UUID, WordLearningPrompt.Action) -> Void)?
+    @ObservationIgnored var onLearningPromptHoverChange: ((Bool) -> Void)?
+
+    // MARK: - Command Agent Streaming / Reply sidecar state
+
+    var commandAgentActivity: CommandAgentActivity?
+    private(set) var isCommandReplyHovered = false
+    @ObservationIgnored private var commandReplyTimeout: Duration = .seconds(8)
+    @ObservationIgnored var onCancelCommandRun: (() -> Void)?
+    @ObservationIgnored var onDismissCommandReply: (() -> Void)?
+    @ObservationIgnored var onCopyCommandReply: (() -> Void)?
+    @ObservationIgnored var onPasteCommandReply: (() -> Void)?
+    @ObservationIgnored var onOpenCommandReply: ((String?) -> Void)?
+
+    var showsLearningPromptInNotch: Bool {
+        activeLearningPrompt != nil
+            && learningPromptSurface == .notch
+            && state == .idle
+            && !expressionVisible
+            && !showsHome
+    }
+
+    var showsLearningPromptInBottomPill: Bool {
+        activeLearningPrompt != nil
+            && learningPromptSurface == .bottomPill
+            && state == .idle
+    }
+
+    var showsLearningPromptInFloatingPopover: Bool {
+        guard activeLearningPrompt != nil,
+              state == .idle,
+              case .floating = learningPromptSurface else {
+            return false
+        }
+        return true
+    }
+
+    func presentLearningPrompt(
+        _ prompt: WordLearningPrompt,
+        on surface: LearningPromptSurface,
+        countdown: WordLearningCountdown
+    ) {
+        activeLearningPrompt = prompt
+        learningPromptSurface = surface
+        learningPromptCountdown = countdown
+        isLearningPromptHovered = false
+        voiceOverAnnouncer.announce(prompt.accessibilityAnnouncement)
+    }
+
+    func updateLearningPrompt(
+        _ prompt: WordLearningPrompt,
+        countdown: WordLearningCountdown?
+    ) {
+        guard activeLearningPrompt?.id == prompt.id else { return }
+        activeLearningPrompt = prompt
+        learningPromptCountdown = countdown
+    }
+
+    func clearLearningPrompt() {
+        activeLearningPrompt = nil
+        learningPromptSurface = nil
+        learningPromptCountdown = nil
+        isLearningPromptHovered = false
+    }
+
+    func triggerLearningPromptAction(_ action: WordLearningPrompt.Action, for promptID: UUID) {
+        onLearningPromptAction?(promptID, action)
+    }
+
+    func setLearningPromptHovered(_ hovered: Bool) {
+        guard isLearningPromptHovered != hovered else { return }
+        isLearningPromptHovered = hovered
+        onLearningPromptHoverChange?(hovered)
+    }
+
+    func setCommandThinking(
+        agentName: String,
+        preset: String?,
+        note: String,
+        stepCount: Int,
+        runId: String
+    ) {
+        commandAgentActivity = .thinking(
+            agentName: agentName,
+            preset: preset,
+            note: note,
+            stepCount: stepCount,
+            runId: runId
+        )
+        setState(.command(stage: .thinking(status: note)))
+    }
+
+    func setCommandReply(
+        agentName: String,
+        preset: String?,
+        replyText: String,
+        itemId: String,
+        success: Bool,
+        isLong: Bool
+    ) {
+        let timeout: Duration = .seconds(isLong ? 12 : 8)
+        commandReplyTimeout = timeout
+        isCommandReplyHovered = false
+        commandAgentActivity = .reply(
+            agentName: agentName,
+            preset: preset,
+            replyText: replyText,
+            itemId: itemId,
+            success: success,
+            isLong: isLong
+        )
+        applyPresentationRequest(NotchPresentationRequest(
+            state: .command(stage: .result(text: replyText, success: success)),
+            autoDismiss: NotchAutoDismiss(timeout: timeout, fallback: .idle)
+        ))
+    }
+
+    func setCommandReplyHovered(_ hovered: Bool) {
+        guard isCommandReplyHovered != hovered else { return }
+        isCommandReplyHovered = hovered
+        guard case .command(.result) = latestState else { return }
+        if hovered {
+            autoDismissTask?.cancel()
+            autoDismissTask = nil
+        } else {
+            scheduleAutoDismiss(
+                NotchAutoDismiss(timeout: commandReplyTimeout, fallback: .idle),
+                expectedState: latestState
+            )
+        }
+    }
+
+    func clearCommandActivity() {
+        commandAgentActivity = nil
+        isCommandReplyHovered = false
+    }
 
     // MARK: - Convenience helpers
 
@@ -249,6 +470,17 @@ final class NotchCoordinator {
     }
 
     func clearLastIssue() { lastIssue = nil }
+
+    /// Immediately clears a visible error banner without waiting for the
+    /// error-hold minimum duration (used when the user presses the trigger key
+    /// again and nothing is blocking a fresh capture).
+    func dismissErrorImmediately() {
+        clearLastIssue()
+        guard case .error = state else { return }
+        applyPresentationRequest(
+            NotchPresentationRequest(state: .idle, bypassesErrorHold: true)
+        )
+    }
 
     func showError(_ message: String, subtype: NotchOverlayState.ErrorSubtype = .generic) {
         lastIssue = LastIssue(message: message, subtype: subtype, at: Date())
@@ -296,7 +528,7 @@ final class NotchCoordinator {
     }
 
     var isCompactState: Bool {
-        switch state {
+        switch structuralState {
         case .idle, .done:
             return true
         default:
@@ -305,17 +537,17 @@ final class NotchCoordinator {
     }
 
     var isHotMicActive: Bool {
-        if case .hotMic = state { return true }
+        if case .hotMic = structuralState { return true }
         return false
     }
 
     var hotMicLiveText: String? {
-        if case .hotMic(_, let text) = state { return text }
+        if case .hotMic(_, let text) = structuralState { return text }
         return nil
     }
 
     var voiceMode: String {
-        switch state {
+        switch structuralState {
         case .idle:
             return "idle"
         case .recording(let mode, _, _):
@@ -340,11 +572,14 @@ final class NotchCoordinator {
     }
 
     var modeLabel: String {
-        switch state {
+        switch structuralState {
         case .idle:                          return ""
         case .recording(let mode, _, _):
             if let recordingHint {
                 return recordingHint
+            }
+            if mode == .dictation, let recordingSelectionLabel {
+                return recordingSelectionLabel
             }
             if isRecordingLocked {
                 return mode == .memo ? "Memo locked…" : "Locked. Keep talking…"
@@ -370,42 +605,35 @@ final class NotchCoordinator {
     }
 
     var audioLevel: Float {
-        if case .recording(_, let level, _) = state { return level }
-        if case .hotMic(let level, _) = state { return level }
-        if case .command(.listening(let level, _)) = state { return level }
-        if case .command(.awaitingFollowUp(let level, _, _)) = state { return level }
-        return 0
+        liveMeter.audioLevel
     }
 
     var isCommandThinking: Bool {
-        if case .command(.thinking(_)) = state { return true }
+        if case .command(.thinking(_)) = structuralState { return true }
         return false
     }
 
     var processingProgress: Double {
-        if case .processing(let p, _) = state { return p }
+        if case .processing(let p, _) = structuralState { return p }
         return 0
     }
 
     var doneText: String? {
-        if case .done(let text) = state { return text }
+        if case .done(let text) = structuralState { return text }
         return nil
     }
 
     var errorSubtype: NotchOverlayState.ErrorSubtype? {
-        if case .error(_, let sub) = state { return sub }
+        if case .error(_, let sub) = structuralState { return sub }
         return nil
     }
 
     var recordingElapsed: TimeInterval {
-        if case .recording(_, _, let t) = state { return t }
-        if case .command(.listening(_, let t)) = state { return t }
-        if case .command(.awaitingFollowUp(_, let t, _)) = state { return t }
-        return 0
+        liveMeter.recordingElapsed
     }
 
     var recordingMode: DictationMode? {
-        if case .recording(let m, _, _) = state { return m }
+        if case .recording(let m, _, _) = structuralState { return m }
         return nil
     }
 
@@ -437,26 +665,67 @@ final class NotchCoordinator {
         }
     }
 
+    /// When dictation uses an external indicator the notch stays out of the
+    /// dictation flow. Errors come out of the chosen indicator (the pill's
+    /// error row, the floating micro styles' callout); only the menu bar glyph,
+    /// which has no room for one, still sends them to the notch. Command
+    /// results and model-ready confirmations still expand at the notch.
+    private var isDictationDrawnElsewhere: Bool {
+        guard dictationAtBottom, Self.isDictationFlowState(state) else { return false }
+        guard dictationUsesMicroIndicator else { return true }
+        switch state {
+        case .error:
+            return dictationMicroIndicatorShowsIssues
+        case .command(.result):
+            return false
+        case .done:
+            return !isLocalModelReadyDone
+        case .idle, .recording, .processing, .notice, .hotMic,
+             .command(.listening), .command(.awaitingFollowUp), .command(.thinking):
+            return true
+        }
+    }
+
+    /// The meeting ears are on screen: a meeting records with the notch
+    /// indicator and nothing else needs the notch right now. Dictation drawn
+    /// at the bottom or by a micro indicator leaves the ears in place.
+    var showsMeetingStrip: Bool {
+        guard isMeetingRecording,
+              !expressionVisible,
+              !showsHome,
+              !isLocalModelReadyDone,
+              !showsLearningPromptInNotch else {
+            return false
+        }
+        return isCompactState || isDictationDrawnElsewhere
+    }
+
     func presentationStyle(for overlayMode: OverlayMode) -> NotchPresentationStyle {
         if expressionVisible || showsHome {
             return .panel
         }
 
-        // With the bottom pill on, dictation shows there and the notch stays closed.
-        if dictationAtBottom, Self.isDictationFlowState(state) {
-            return .compact
+        if showsLearningPromptInNotch {
+            return overlayMode == .panel ? .panel : .minimal
         }
 
-        switch state {
+        if isDictationDrawnElsewhere {
+            return isMeetingRecording ? .minimal : .compact
+        }
+
+        switch structuralState {
         case .idle:
-            // Show the meeting recording strip when a meeting is being recorded
-            // but the primary dictation state is idle.
+            // The meeting ears stay beside the notch while a meeting records
+            // and the primary dictation state is idle.
             if isMeetingRecording {
                 return .minimal
             }
+            if activeModelTransfer != nil {
+                return overlayMode == .panel ? .panel : .minimal
+            }
             return .compact
         case .done:
-            return isLocalModelReadyDone ? .minimal : .compact
+            return isLocalModelReadyDone || isMeetingRecording ? .minimal : .compact
         case .notice, .error, .recording, .processing, .hotMic, .command:
             return overlayMode == .panel ? .panel : .minimal
         }
@@ -475,8 +744,52 @@ final class NotchCoordinator {
 
     // MARK: - Private
 
+    static func normalizedStructuralState(_ state: NotchOverlayState) -> NotchOverlayState {
+        switch state {
+        case .recording(let mode, _, _):
+            return .recording(mode: mode, level: 0, elapsed: 0)
+        case .hotMic(_, let liveText):
+            return .hotMic(level: 0, liveText: liveText)
+        case .command(let stage):
+            switch stage {
+            case .listening:
+                return .command(stage: .listening(level: 0, elapsed: 0))
+            case .awaitingFollowUp(_, _, let status):
+                return .command(stage: .awaitingFollowUp(level: 0, elapsed: 0, status: status))
+            case .thinking, .result:
+                return state
+            }
+        case .idle, .processing, .done, .notice, .error:
+            return state
+        }
+    }
+
+    private static func extractLiveMeter(from state: NotchOverlayState) -> (level: Float, elapsed: TimeInterval) {
+        switch state {
+        case .recording(_, let level, let elapsed):
+            return (level, elapsed)
+        case .hotMic(let level, _):
+            return (level, 0)
+        case .command(.listening(let level, let elapsed)):
+            return (level, elapsed)
+        case .command(.awaitingFollowUp(let level, let elapsed, _)):
+            return (level, elapsed)
+        case .idle, .processing, .done, .notice, .error, .command(.thinking), .command(.result):
+            return (0, 0)
+        }
+    }
+
+    private static func isLiveMeterState(_ state: NotchOverlayState) -> Bool {
+        switch state {
+        case .recording, .hotMic, .command(.listening), .command(.awaitingFollowUp):
+            return true
+        case .idle, .processing, .done, .notice, .error, .command(.thinking), .command(.result):
+            return false
+        }
+    }
+
     private func applyPresentationRequest(_ request: NotchPresentationRequest) {
-        switch presentationStateMachine.apply(request, current: state) {
+        switch presentationStateMachine.apply(request, current: structuralState) {
         case .display(let request):
             deferredPresentationTask?.cancel()
             deferredPresentationTask = nil
@@ -487,8 +800,16 @@ final class NotchCoordinator {
     }
 
     private func display(_ request: NotchPresentationRequest) {
-        autoDismissTask?.cancel()
-        autoDismissTask = nil
+        // Keep any existing auto-dismiss countdown intact only for high-frequency
+        // meter updates in the same structural state; explicit re-presentations
+        // always cancel prior timers so `setState(.notice(n))` clears `showNotice`.
+        let preservesTimerForLiveMeterUpdate = request.autoDismiss == nil
+            && Self.isLiveMeterState(request.state)
+            && Self.normalizedStructuralState(request.state) == structuralState
+        if !preservesTimerForLiveMeterUpdate {
+            autoDismissTask?.cancel()
+            autoDismissTask = nil
+        }
         commitState(request.state)
 
         if let autoDismiss = request.autoDismiss {
@@ -497,15 +818,42 @@ final class NotchCoordinator {
     }
 
     private func commitState(_ newState: NotchOverlayState) {
-        let oldState = state
-        state = newState
+        let oldState = latestState
+        latestState = newState
+        if case .command = newState {
+            // Keep command sidecar state across listening / thinking / result transitions
+        } else {
+            if commandAgentActivity != nil {
+                commandAgentActivity = nil
+            }
+            if isCommandReplyHovered {
+                isCommandReplyHovered = false
+            }
+        }
+        let (level, elapsed) = Self.extractLiveMeter(from: newState)
+        if liveMeter.audioLevel != level {
+            liveMeter.audioLevel = level
+        }
+        if liveMeter.recordingElapsed != elapsed {
+            liveMeter.recordingElapsed = elapsed
+        }
+
+        let newStructural = Self.normalizedStructuralState(newState)
+        guard newStructural != structuralState else {
+            if Self.listeningAudioLevel(for: newState) != nil {
+                updateSilenceTracking(old: oldState, new: newState)
+            }
+            return
+        }
+        structuralState = newStructural
         onStateChanged(old: oldState, new: newState)
     }
 
     private func scheduleAutoDismiss(_ autoDismiss: NotchAutoDismiss, expectedState: NotchOverlayState) {
+        let expectedStructural = Self.normalizedStructuralState(expectedState)
         autoDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: autoDismiss.timeout)
-            guard let self, !Task.isCancelled, self.state == expectedState else { return }
+            guard let self, !Task.isCancelled, self.structuralState == expectedStructural else { return }
             self.setState(autoDismiss.fallback)
         }
     }
@@ -519,7 +867,7 @@ final class NotchCoordinator {
             }
             guard let self,
                   !Task.isCancelled,
-                  let request = self.presentationStateMachine.releaseDeferredRequestIfReady(current: self.state)
+                  let request = self.presentationStateMachine.releaseDeferredRequestIfReady(current: self.structuralState)
             else { return }
             self.display(request)
         }
@@ -532,7 +880,7 @@ final class NotchCoordinator {
             return NotchSizes.idleOpenWidth
         }
 
-        if expressionVisible && state == .idle {
+        if expressionVisible && structuralState == .idle {
             return NotchSizes.idleOpenWidth
         }
 
@@ -540,16 +888,25 @@ final class NotchCoordinator {
         case .compact:
             return closedSize.width
         case .minimal:
+            if showsMeetingStrip {
+                return NotchSizes.meetingStripSize(for: closedSize).width
+            }
+            if showsLearningPromptInNotch {
+                return max(NotchSizes.minimalStripWidth(for: closedSize), 460)
+            }
+            if structuralState == .idle && activeModelTransfer != nil {
+                return max(NotchSizes.minimalStripWidth(for: closedSize), 420)
+            }
             if isLocalModelReadyDone {
                 return NotchSizes.minimalStripWidth(for: closedSize)
             }
             if hasBelowNotchTextRow {
                 return max(NotchSizes.minimalStripWidth(for: closedSize), 460)
             }
-            if case .error = state {
+            if case .error = structuralState {
                 return max(NotchSizes.minimalStripWidth(for: closedSize), 460)
             }
-            if case .notice = state {
+            if case .notice = structuralState {
                 return max(NotchSizes.minimalStripWidth(for: closedSize), 460)
             }
             return NotchSizes.minimalStripWidth(for: closedSize)
@@ -565,7 +922,7 @@ final class NotchCoordinator {
             return NotchSizes.idleOpenHeight
         }
 
-        if expressionVisible && state == .idle {
+        if expressionVisible && structuralState == .idle {
             return NotchSizes.idleOpenHeight
         }
 
@@ -575,15 +932,24 @@ final class NotchCoordinator {
             // hardware notch and doesn't peek below it.
             return closedSize.height - 4
         case .minimal:
+            if showsMeetingStrip {
+                return NotchSizes.meetingStripSize(for: closedSize).height
+            }
+            if showsLearningPromptInNotch {
+                return closedSize.height + 76
+            }
+            if structuralState == .idle && activeModelTransfer != nil {
+                return closedSize.height + 64
+            }
             if hasBelowNotchTextRow {
                 // Words or a warning above the mode line need a little more room.
                 return closedSize.height + NotchSizes.minimalTextRowHeight
                     + (hasRecordingTextAboveMeta ? NotchSizes.recordingMetaLineHeight : 0)
             }
-            if case .error = state {
+            if case .error = structuralState {
                 return closedSize.height + 70
             }
-            if case .notice = state {
+            if case .notice = structuralState {
                 return closedSize.height + 70
             }
             return closedSize.height + 1
@@ -594,17 +960,16 @@ final class NotchCoordinator {
 
     private var hasRecordingTextAboveMeta: Bool {
         guard case .recording = state else { return false }
-        return recordingLiveText?.trimmedNilIfEmpty != nil || recordingHint?.trimmedNilIfEmpty != nil
+        return recordingLiveText?.trimmedNilIfEmpty != nil
+            || recordingHint?.trimmedNilIfEmpty != nil
+            || recordingSelectionLabel != nil
     }
 
     private var hasBelowNotchTextRow: Bool {
-        if isMeetingRecording && isCompactState {
-            return true
-        }
         if isLocalModelReadyDone {
             return true
         }
-        switch state {
+        switch structuralState {
         case .command:
             return true
         case .hotMic(_, let liveText):
@@ -618,7 +983,7 @@ final class NotchCoordinator {
     }
 
     var isLocalModelReadyDone: Bool {
-        guard case .done(let text) = state else { return false }
+        guard case .done(let text) = structuralState else { return false }
         return text.trimmingCharacters(in: .whitespacesAndNewlines).localizedCaseInsensitiveCompare("Local model ready") == .orderedSame
     }
 
@@ -661,17 +1026,20 @@ final class NotchCoordinator {
             }
 
             if case .recording = new {
-                // Preserve lock state, hint, and live text across recording updates.
+                // Preserve lock state, hint, selection badge, and live text across recording updates.
             } else {
                 recordingLocked = false
                 recordingHint = nil
+                recordingSelectionWordCount = nil
                 recordingLiveText = nil
             }
         } else {
             recordingLocked = false
             recordingHint = nil
+            recordingSelectionWordCount = nil
             recordingLiveText = nil
             recordingMicInfo = nil
+            MicSwitcherPopoverController.shared.dismiss()
         }
 
         updateSilenceTracking(old: old, new: new)

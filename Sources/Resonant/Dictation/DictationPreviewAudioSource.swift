@@ -149,8 +149,8 @@ final class DictationPreviewAudioSource: NSObject, AVCaptureAudioDataOutputSampl
     func consume(_ sampleBuffer: CMSampleBuffer) {
         let arrivalUptime = ProcessInfo.processInfo.systemUptime
         let wantsSink = sink?.isArmed == true
-        let wantsStream = stream?.isEnabled == true
-        guard buffer.isEnabled || wantsSink || wantsStream else {
+        let wantsStreamDirectly = (sink == nil) && (stream?.isEnabled == true)
+        guard buffer.isEnabled || wantsSink || wantsStreamDirectly else {
             if let sink {
                 sink.noteDelivery(at: arrivalUptime, hasNonZeroSignal: Self.containsNonZeroSample(sampleBuffer))
             }
@@ -171,13 +171,15 @@ final class DictationPreviewAudioSource: NSObject, AVCaptureAudioDataOutputSampl
         ) == noErr, let samples = pcm.int16ChannelData?[0] else { return }
         let chunk = UnsafeBufferPointer(start: samples, count: frames)
         // The recording comes first: nothing optional may delay or drop it.
+        // When `sink` is attached, it forwards pre-roll and recording audio to
+        // `streamingAudio` in exact CAF order so prefix hashes stay aligned.
         if let sink {
             sink.append(chunk, arrivalUptime: arrivalUptime)
         }
-        if buffer.isEnabled || wantsStream {
+        if buffer.isEnabled || wantsStreamDirectly {
             let canonical = chunk.map { Float($0) / 32_768 }
             if buffer.isEnabled { buffer.append(canonical) }
-            if wantsStream { self.stream?.append(canonical, uptime: arrivalUptime) }
+            if wantsStreamDirectly { self.stream?.append(canonical, uptime: arrivalUptime) }
         }
     }
 

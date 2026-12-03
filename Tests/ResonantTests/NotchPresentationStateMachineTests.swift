@@ -72,4 +72,42 @@ final class NotchPresentationStateMachineTests: XCTestCase {
         }
         XCTAssertEqual(request.state, secondError.state)
     }
+
+    func testOpeningMicrophoneProcessingInterruptsFreshErrorImmediately() {
+        var machine = NotchPresentationStateMachine(minimumErrorVisibleSeconds: 2)
+        let startedAt = Date(timeIntervalSince1970: 100)
+        let error = NotchPresentationRequest(state: .error(message: "No speech detected", subtype: .transcription))
+        let opening = NotchPresentationRequest(state: .processing(progress: 0, stage: "Opening microphone…"))
+
+        _ = machine.apply(error, current: .idle, now: startedAt)
+        let decision = machine.apply(
+            opening,
+            current: error.state,
+            now: startedAt.addingTimeInterval(0.05)
+        )
+
+        guard case .display(let request) = decision else {
+            return XCTFail("Expected Opening microphone to replace non-blocking error at once")
+        }
+        XCTAssertEqual(request.state, opening.state)
+    }
+
+    func testBypassFlagClearsFreshErrorImmediatelyOnNextPress() {
+        var machine = NotchPresentationStateMachine(minimumErrorVisibleSeconds: 2)
+        let startedAt = Date(timeIntervalSince1970: 100)
+        let error = NotchPresentationRequest(state: .error(message: "No speech detected", subtype: .transcription))
+        let dismiss = NotchPresentationRequest(state: .idle, bypassesErrorHold: true)
+
+        _ = machine.apply(error, current: .idle, now: startedAt)
+        let decision = machine.apply(
+            dismiss,
+            current: error.state,
+            now: startedAt.addingTimeInterval(0.05)
+        )
+
+        guard case .display(let request) = decision else {
+            return XCTFail("Expected bypassesErrorHold to dismiss fresh error immediately")
+        }
+        XCTAssertEqual(request.state, .idle)
+    }
 }

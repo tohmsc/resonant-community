@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import XCTest
 @testable import Resonant
@@ -1351,6 +1352,593 @@ final class PasteManagerTests: XCTestCase {
         XCTAssertEqual(attribution.anchor.prefixUTF16Length, 0)
         XCTAssertEqual(attribution.anchor.suffixUTF16Length, 0)
         XCTAssertNil(attribution.isSensitiveInput)
+    }
+
+    func testAXMessagingTimeoutAndWalkBudgetConstants() {
+        XCTAssertEqual(PasteManager.deliveryTargetMessagingTimeout, 0.025, accuracy: 0.0001)
+        XCTAssertGreaterThan(PasteManager.accessibilityMessagingTimeout, 0)
+        XCTAssertLessThanOrEqual(PasteManager.accessibilityMessagingTimeout, 0.15)
+        XCTAssertGreaterThan(PasteManager.accessibilityTreeWalkBudget, .zero)
+    }
+
+    @MainActor
+    func testPasteboardSnapshotCapturesAndRestoresUnderCap() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        let first = NSPasteboardItem()
+        first.setString("first item", forType: .string)
+        let second = NSPasteboardItem()
+        second.setData(Data("<p>second</p>".utf8), forType: .html)
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([first, second]))
+
+        let manager = PasteManager(pasteboard: board, maxPasteboardSnapshotBytes: 4096)
+        let snapshot = try XCTUnwrap(manager.snapshotPasteboard(board))
+        XCTAssertEqual(snapshot.items.count, 2)
+
+        board.clearContents()
+        board.setString("transient", forType: .string)
+        manager.restorePasteboard(board, snapshot: snapshot)
+
+        let restored = board.pasteboardItems ?? []
+        XCTAssertEqual(restored.count, 2)
+        XCTAssertEqual(restored[0].string(forType: .string), "first item")
+        XCTAssertEqual(restored[1].string(forType: .html), "<p>second</p>")
+    }
+
+    @MainActor
+    func testPasteboardSnapshotAcceptsChromiumAndRemoteClipboardMarkers() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        let item = NSPasteboardItem()
+        item.setString("copied in an Electron app", forType: .string)
+        item.setData(Data([0x01, 0x02, 0x03]), forType: .init("org.chromium.internal.source-rfh-token"))
+        item.setData(Data([0x04]), forType: .init("org.chromium.web-custom-data"))
+        item.setString("com.t3tools.t3code", forType: .init("org.nspasteboard.source"))
+        item.setData(Data([0x31]), forType: .init("com.apple.is-remote-clipboard"))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+
+        let manager = PasteManager(pasteboard: board, maxPasteboardSnapshotBytes: 4096)
+        guard case .captured(let snapshot) = manager.snapshotPasteboardOutcome(board) else {
+            return XCTFail("Chromium/remote clipboard markers must not block clipboard preservation")
+        }
+        // Large per-site custom data is left out rather than read synchronously.
+        XCTAssertNil(snapshot.items.first?[.init("org.chromium.web-custom-data")])
+        XCTAssertEqual(snapshot.items.first?[.init("org.chromium.internal.source-rfh-token")], Data([0x01, 0x02, 0x03]))
+        board.clearContents()
+        manager.restorePasteboard(board, snapshot: snapshot)
+        XCTAssertEqual(board.pasteboardItems?.first?.string(forType: .string), "copied in an Electron app")
+    }
+
+    @MainActor
+    func testPasteboardSnapshotAllowsEmptyClipboard() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+
+        let manager = PasteManager(pasteboard: board)
+        let snapshot = try XCTUnwrap(manager.snapshotPasteboard(board))
+        XCTAssertTrue(snapshot.items.isEmpty)
+    }
+
+    @MainActor
+    func testPasteboardSnapshotReturnsNilWhenByteCapExceeded() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        board.clearContents()
+        board.setString(String(repeating: "a", count: 64), forType: .string)
+        let smallCapManager = PasteManager(pasteboard: board, maxPasteboardSnapshotBytes: 32)
+        XCTAssertNil(smallCapManager.snapshotPasteboard(board))
+
+        // Sum across multiple items exceeding cap must also return nil.
+        let item1 = NSPasteboardItem()
+        item1.setData(Data(repeating: 0x41, count: 20), forType: .string)
+        let item2 = NSPasteboardItem()
+        item2.setData(Data(repeating: 0x42, count: 20), forType: .string)
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item1, item2]))
+        XCTAssertNil(smallCapManager.snapshotPasteboard(board))
+    }
+
+    @MainActor
+    func testPasteboardSnapshotReturnsNilWhenItemOrTypeCountExceedsCap() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        let items = (0..<4).map { idx -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            item.setString("item \(idx)", forType: .string)
+            return item
+        }
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects(items))
+
+        let itemCapManager = PasteManager(
+            pasteboard: board,
+            maxPasteboardSnapshotItems: 3
+        )
+        XCTAssertNil(itemCapManager.snapshotPasteboard(board))
+
+        let multiTypeItem = NSPasteboardItem()
+        let allowedTypes: [NSPasteboard.PasteboardType] = [
+            .string,
+            NSPasteboard.PasteboardType("public.plain-text"),
+            .html,
+            .rtf,
+        ]
+        for (idx, type) in allowedTypes.enumerated() {
+            XCTAssertTrue(multiTypeItem.setData(Data("v\(idx)".utf8), forType: type))
+        }
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([multiTypeItem]))
+
+        let typeCapManager = PasteManager(
+            pasteboard: board,
+            maxPasteboardTypesPerItem: 3
+        )
+        XCTAssertEqual(typeCapManager.snapshotPasteboardOutcome(board), .skipped(.typeCountExceeded))
+    }
+
+    @MainActor
+    func testPasteboardSnapshotSkipsLazyImageAndBinaryProvidersWithoutMaterializing() {
+        final class FailingLazyProvider: NSObject, NSPasteboardItemDataProvider {
+            var invokedTypes: [NSPasteboard.PasteboardType] = []
+
+            func pasteboard(
+                _ pasteboard: NSPasteboard?,
+                item: NSPasteboardItem,
+                provideDataForType type: NSPasteboard.PasteboardType
+            ) {
+                invokedTypes.append(type)
+                item.setData(Data(repeating: 0xAA, count: 16 * 1024 * 1024), forType: type)
+            }
+        }
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        let manager = PasteManager(pasteboard: board)
+        let blockedTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            .tiff,
+            .pdf,
+            NSPasteboard.PasteboardType("public.data"),
+            NSPasteboard.PasteboardType("com.figma.clipboard"),
+        ]
+
+        for blockedType in blockedTypes {
+            let provider = FailingLazyProvider()
+            let item = NSPasteboardItem()
+            XCTAssertTrue(item.setDataProvider(provider, forTypes: [blockedType]))
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([item]))
+
+            let outcome = manager.snapshotPasteboardOutcome(board)
+            XCTAssertEqual(
+                outcome,
+                .skipped(.unsupportedOrHeavyType(blockedType.rawValue)),
+                "Expected \(blockedType.rawValue) to be skipped pre-materialization"
+            )
+            XCTAssertTrue(
+                provider.invokedTypes.isEmpty,
+                "Lazy provider for \(blockedType.rawValue) must never be invoked"
+            )
+        }
+    }
+
+    @MainActor
+    func testPasteboardSnapshotSkipsLegacyDynamicFilePromise() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        // AppKit converts legacy NSFilesPromisePboardType ("Apple files promise
+        // pasteboard type") into a dynamic UTI (`dyn.*`) on NSPasteboardItem.
+        let legacyType = NSPasteboard.PasteboardType("Apple files promise pasteboard type")
+        board.clearContents()
+        board.declareTypes([legacyType], owner: nil)
+        XCTAssertTrue(board.setPropertyList(["png"], forType: legacyType))
+
+        let item = try XCTUnwrap(board.pasteboardItems?.first)
+        XCTAssertTrue(item.types.contains(where: { $0.rawValue.hasPrefix("dyn.") }))
+
+        let manager = PasteManager(pasteboard: board)
+        let outcome = manager.snapshotPasteboardOutcome(board)
+        guard case .skipped(.unsupportedOrHeavyType(let rawType)) = outcome else {
+            return XCTFail("Expected legacy dynamic file promise to be skipped, got \(outcome)")
+        }
+        XCTAssertTrue(rawType.hasPrefix("dyn."))
+        XCTAssertNil(outcome.snapshot)
+    }
+
+    @MainActor
+    func testPasteboardSnapshotSkipsDeferredFilePromises() {
+        final class NonMaterializingPromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
+            func filePromiseProvider(
+                _ filePromiseProvider: NSFilePromiseProvider,
+                fileNameForType fileType: String
+            ) -> String {
+                "promise.png"
+            }
+
+            func filePromiseProvider(
+                _ filePromiseProvider: NSFilePromiseProvider,
+                writePromiseTo url: URL,
+                completionHandler: @escaping (Error?) -> Void
+            ) {
+                XCTFail("Deferred file promise should not be materialized during snapshot")
+                completionHandler(nil)
+            }
+        }
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        let manager = PasteManager(pasteboard: board)
+        let promiseNamedTypes = Array(PasteManager.deferredPromisePasteboardTypes) + [
+            NSPasteboard.PasteboardType("com.example.custom-promise-type"),
+        ]
+        for promiseType in promiseNamedTypes {
+            let item = NSPasteboardItem()
+            XCTAssertTrue(item.setString("fallback label", forType: .string))
+            XCTAssertTrue(
+                item.setData(Data(), forType: promiseType),
+                "Expected valid UTI for deferred promise type \(promiseType.rawValue)"
+            )
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([item]))
+            XCTAssertEqual(
+                manager.snapshotPasteboardOutcome(board),
+                .skipped(.deferredFilePromise),
+                "Promise type \(promiseType.rawValue) should skip snapshot as deferredFilePromise"
+            )
+        }
+
+        let delegate = NonMaterializingPromiseDelegate()
+        let provider = NSFilePromiseProvider(fileType: "public.png", delegate: delegate)
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([provider]))
+        XCTAssertEqual(
+            manager.snapshotPasteboardOutcome(board),
+            .skipped(.deferredFilePromise),
+            "NSFilePromiseProvider should skip snapshot without writing promise"
+        )
+    }
+
+    @MainActor
+    func testPasteboardSnapshotReturnsReadFailedWhenAdvertisedRepresentationYieldsNil() {
+        final class EmptyHTMLProvider: NSObject, NSPasteboardItemDataProvider {
+            var invocationCount = 0
+
+            func pasteboard(
+                _ pasteboard: NSPasteboard?,
+                item: NSPasteboardItem,
+                provideDataForType type: NSPasteboard.PasteboardType
+            ) {
+                invocationCount += 1
+                // Intentionally provide nothing so data(forType:) returns nil.
+            }
+        }
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        let provider = EmptyHTMLProvider()
+        let item = NSPasteboardItem()
+        XCTAssertTrue(item.setString("keep me", forType: .string))
+        XCTAssertTrue(item.setDataProvider(provider, forTypes: [.html]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+
+        let manager = PasteManager(pasteboard: board)
+        XCTAssertEqual(manager.snapshotPasteboardOutcome(board), .readFailed)
+        XCTAssertEqual(provider.invocationCount, 1)
+        XCTAssertNil(manager.snapshotPasteboard(board))
+    }
+
+    @MainActor
+    func testPasteboardWriteFailureRestoresSnapshot() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        board.clearContents()
+        XCTAssertTrue(board.setString("original clipboard", forType: .string))
+
+        let manager = PasteManager(pasteboard: board)
+        manager.pasteboardStringWriter = { _, _ in false }
+
+        XCTAssertEqual(
+            manager.preparePasteboardForPaste(text: "dictated", restoreClipboard: true),
+            .writeFailed
+        )
+        XCTAssertEqual(board.string(forType: .string), "original clipboard")
+
+        let snapshot = try XCTUnwrap(manager.snapshotPasteboard(board))
+        XCTAssertFalse(
+            manager.copyRecoveryIfStillOwned(
+                text: "dictated",
+                expectedChangeCount: board.changeCount,
+                pasteboard: board,
+                fallbackSnapshot: snapshot
+            )
+        )
+        XCTAssertEqual(board.string(forType: .string), "original clipboard")
+
+        let staleChangeCount = board.changeCount
+        board.clearContents()
+        XCTAssertTrue(board.setString("newer user copy", forType: .string))
+        XCTAssertFalse(
+            manager.copyRecoveryIfStillOwned(
+                text: "dictated",
+                expectedChangeCount: staleChangeCount,
+                pasteboard: board,
+                fallbackSnapshot: snapshot
+            )
+        )
+        XCTAssertEqual(board.string(forType: .string), "newer user copy")
+
+        board.clearContents()
+        XCTAssertTrue(board.setString("original clipboard", forType: .string))
+        manager.pasteboardStringWriter = { pb, _ in
+            pb.clearContents()
+            pb.setString("concurrent user copy", forType: .string)
+            return false
+        }
+        XCTAssertEqual(
+            manager.preparePasteboardForPaste(text: "dictated", restoreClipboard: true),
+            .writeFailed
+        )
+        XCTAssertEqual(board.string(forType: .string), "concurrent user copy")
+
+        board.clearContents()
+        XCTAssertTrue(board.setString("original clipboard", forType: .string))
+        let recoverySnapshot = try XCTUnwrap(manager.snapshotPasteboard(board))
+        manager.pasteboardStringWriter = { pb, _ in
+            pb.clearContents()
+            pb.setString("concurrent recovery copy", forType: .string)
+            return false
+        }
+        XCTAssertFalse(
+            manager.copyRecoveryIfStillOwned(
+                text: "dictated",
+                expectedChangeCount: board.changeCount,
+                pasteboard: board,
+                fallbackSnapshot: recoverySnapshot
+            )
+        )
+        XCTAssertEqual(board.string(forType: .string), "concurrent recovery copy")
+    }
+
+    func testRestoreSelectionRangeTriesFocusedFirstAndStopsIncrementally() {
+        let now = ContinuousClock.now
+        let futureDeadline = now + .seconds(10)
+
+        var childrenQueries = 0
+        var parentQueries = 0
+        var windowQueries = 0
+        let focusedSucceeded = PasteManager.restoreSelectionRangeIncrementally(
+            focusedNode: "focused",
+            now: { now },
+            deadline: futureDeadline,
+            isDirectTextInput: { _ in true },
+            childrenOf: { _ in childrenQueries += 1; return ["child"] },
+            parentOf: { _ in parentQueries += 1; return "parent" },
+            windows: { windowQueries += 1; return ["win"] },
+            tryRestore: { $0 == "focused" }
+        )
+        XCTAssertTrue(focusedSucceeded)
+        XCTAssertEqual(childrenQueries, 0)
+        XCTAssertEqual(parentQueries, 0)
+        XCTAssertEqual(windowQueries, 0)
+
+        var queriedChildrenFor: [String] = []
+        var incrementalParentQueries = 0
+        let shallowChildSucceeded = PasteManager.restoreSelectionRangeIncrementally(
+            focusedNode: "group",
+            now: { now },
+            deadline: futureDeadline,
+            isDirectTextInput: { $0 == "input" || $0 == "deep" },
+            childrenOf: { node in
+                queriedChildrenFor.append(node)
+                switch node {
+                case "group": return ["label", "input"]
+                case "label": return ["deep"]
+                default: return []
+                }
+            },
+            parentOf: { _ in incrementalParentQueries += 1; return "parentInput" },
+            windows: { [] },
+            tryRestore: { $0 == "input" }
+        )
+        XCTAssertTrue(shallowChildSucceeded)
+        XCTAssertEqual(queriedChildrenFor, ["group"])
+        XCTAssertEqual(incrementalParentQueries, 0)
+
+        var tick = 0
+        var deadlineSiblingChildrenQueries = 0
+        let expiredResult = PasteManager.restoreSelectionRangeIncrementally(
+            focusedNode: "focused",
+            now: {
+                tick += 1
+                return tick <= 2 ? now : futureDeadline + .milliseconds(1)
+            },
+            deadline: futureDeadline,
+            isDirectTextInput: { _ in true },
+            childrenOf: { node in
+                if node == "focused" { return ["c1", "c2"] }
+                deadlineSiblingChildrenQueries += 1
+                return []
+            },
+            parentOf: { _ in XCTFail("Should not walk parents after deadline"); return nil },
+            windows: { [] },
+            tryRestore: { _ in false }
+        )
+        XCTAssertFalse(expiredResult)
+        XCTAssertEqual(deadlineSiblingChildrenQueries, 0)
+
+        var visitedWindows: [String] = []
+        let windowFallbackSucceeded = PasteManager.restoreSelectionRangeIncrementally(
+            focusedNode: nil as String?,
+            now: { now },
+            deadline: futureDeadline,
+            isDirectTextInput: { _ in true },
+            childrenOf: { node in
+                node == "win1" ? ["win1-input"] : []
+            },
+            parentOf: { _ in nil },
+            windows: { ["win1", "win2"] },
+            tryRestore: { node in
+                visitedWindows.append(node)
+                return node == "win1-input"
+            }
+        )
+        XCTAssertTrue(windowFallbackSucceeded)
+        XCTAssertEqual(visitedWindows, ["win1", "win1-input"])
+
+        var expiredWindowQueries = 0
+        let expiredWindowFallback = PasteManager.restoreSelectionRangeIncrementally(
+            focusedNode: nil as String?,
+            now: { futureDeadline },
+            deadline: futureDeadline,
+            isDirectTextInput: { _ in true },
+            childrenOf: { _ in [] },
+            parentOf: { _ in nil },
+            windows: { expiredWindowQueries += 1; return ["win1"] },
+            tryRestore: { _ in true }
+        )
+        XCTAssertFalse(expiredWindowFallback)
+        XCTAssertEqual(expiredWindowQueries, 0)
+    }
+
+    @MainActor
+    func testShortcutVirtualKeyCodeResolvesAcrossSystemLayouts() throws {
+        let filter = [kTISPropertyInputSourceType as String: kTISTypeKeyboardLayout as String] as CFDictionary
+        guard let rawList = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] else {
+            return XCTFail("TISCreateInputSourceList returned nil")
+        }
+
+        var sourcesByID: [String: TISInputSource] = [:]
+        for source in rawList {
+            guard let idPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { continue }
+            let id = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
+            sourcesByID[id] = source
+        }
+
+        let usSource = try XCTUnwrap(sourcesByID["com.apple.keylayout.US"])
+        XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: usSource), CGKeyCode(kVK_ANSI_V))
+        XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: usSource), CGKeyCode(kVK_ANSI_C))
+
+        let dvorakSource = try XCTUnwrap(sourcesByID["com.apple.keylayout.Dvorak"])
+        XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: dvorakSource), CGKeyCode(kVK_ANSI_Period))
+        XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: dvorakSource), CGKeyCode(kVK_ANSI_I))
+
+        if let dvorakCmdQwerty = sourcesByID["com.apple.keylayout.DVORAK-QWERTYCMD"] {
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: dvorakCmdQwerty), CGKeyCode(kVK_ANSI_V))
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: dvorakCmdQwerty), CGKeyCode(kVK_ANSI_C))
+        }
+        if let dvorakLeft = sourcesByID["com.apple.keylayout.Dvorak-Left"] {
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: dvorakLeft), 9)
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: dvorakLeft), 2)
+        }
+        if let dvorakRight = sourcesByID["com.apple.keylayout.Dvorak-Right"] {
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: dvorakRight), 43)
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: dvorakRight), 37)
+        }
+        if let turkishStandard = sourcesByID["com.apple.keylayout.Turkish-Standard"] {
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: turkishStandard), 8)
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: turkishStandard), 9)
+        }
+        if let russian = sourcesByID["com.apple.keylayout.Russian"] {
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: russian), CGKeyCode(kVK_ANSI_V))
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: russian), CGKeyCode(kVK_ANSI_C))
+        }
+        if let turkmen = sourcesByID["com.apple.keylayout.Turkmen"] {
+            XCTAssertNil(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: turkmen))
+            XCTAssertNil(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: turkmen))
+        }
+        if let usInternational = sourcesByID["com.apple.keylayout.USInternational-PC"] {
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "v", inInputSource: usInternational), CGKeyCode(kVK_ANSI_V))
+            XCTAssertEqual(PasteManager.shortcutVirtualKeyCode(for: "c", inInputSource: usInternational), CGKeyCode(kVK_ANSI_C))
+        }
+    }
+
+    @MainActor
+    func testShortcutVirtualKeyCodeRespectsMainThreadGuardAndInvalidLayoutData() {
+        XCTAssertEqual(
+            PasteManager.shortcutVirtualKeyCode(for: "v", fallback: CGKeyCode(kVK_ANSI_V), isMainThread: false),
+            CGKeyCode(kVK_ANSI_V)
+        )
+        XCTAssertEqual(
+            PasteManager.shortcutVirtualKeyCode(for: "c", fallback: CGKeyCode(kVK_ANSI_C), isMainThread: false),
+            CGKeyCode(kVK_ANSI_C)
+        )
+
+        let truncatedData = Data([0, 1, 2]) as CFData
+        XCTAssertNil(PasteManager.shortcutVirtualKeyCode(for: "v", inLayoutData: truncatedData))
+    }
+
+    @MainActor
+    func testAccessibilityWriteRefusesWholeValueOverwriteWhenValueReadIsUnreliable() {
+        let manager = PasteManager()
+        var writes: [String] = []
+        manager.accessibilityWriteHooks = .init(
+            isSettable: { _, attribute in
+                attribute == kAXValueAttribute as String
+            },
+            set: { _, attribute in
+                writes.append(attribute)
+                return .success
+            }
+        )
+
+        let refusedWholeValue = manager.attemptAccessibilityWrite(
+            "hello",
+            into: AXUIElementCreateSystemWide(),
+            fieldValue: "",
+            fieldSelectedRange: nil,
+            hasReliableValue: false
+        )
+        XCTAssertFalse(refusedWholeValue)
+        XCTAssertEqual(writes, [])
+
+        var selectedTextWrites: [String] = []
+        manager.accessibilityWriteHooks = .init(
+            isSettable: { _, attribute in
+                attribute == kAXSelectedTextAttribute as String
+            },
+            set: { _, attribute in
+                selectedTextWrites.append(attribute)
+                return .success
+            }
+        )
+
+        let allowedSelectedText = manager.attemptAccessibilityWrite(
+            "hello",
+            into: AXUIElementCreateSystemWide(),
+            fieldValue: "",
+            fieldSelectedRange: nil,
+            hasReliableValue: false
+        )
+        XCTAssertTrue(allowedSelectedText)
+        XCTAssertEqual(selectedTextWrites, [kAXSelectedTextAttribute as String])
+    }
+
+    func testDirectTypingTextPreservingLinksKeepsURLsAndPassesPlainTextThrough() {
+        XCTAssertEqual(
+            PasteManager.directTypingTextPreservingLinks(from: "See [project docs](https://example.com/docs) today"),
+            "See project docs (https://example.com/docs) today"
+        )
+        XCTAssertEqual(
+            PasteManager.directTypingTextPreservingLinks(from: "Visit [https://example.com](https://example.com)"),
+            "Visit https://example.com"
+        )
+        XCTAssertEqual(
+            PasteManager.directTypingTextPreservingLinks(from: "Plain text without links"),
+            "Plain text without links"
+        )
     }
 
     @MainActor

@@ -1,6 +1,4 @@
-/* Company pages: the company mark beside the title, and its people below,
-   most meetings first. Same marks and rhythm as a person page: a 28px mark and 12px gap
-   before the title (the domain line below starts at 40), 32px rows with 20px faces. */
+/* Sidebar company tiles; full Entity company & people rules live in screens/entity.css. */
 
 .h1-co { width: var(--ctl-sm); height: var(--ctl-sm); border-radius: 7px; margin: var(--s-h) var(--s-3) 0 0; vertical-align: top; object-fit: contain; }
 .h1-co.letter { display: inline-grid; place-items: center; font: 600 14px var(--sans); color: var(--ink-2); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line); }
@@ -16,3 +14,48 @@
 .nav-co.tile, .h1-co.tile { display: inline-grid; place-items: center; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
 .nav-co.tile { border-radius: 4px; }
 .nav-co.tile .mark, .h1-co.tile .mark { margin: 0; }
+
+/* Organize popover: where a meeting lives (its automatic company folders, its folder)
+   and its tags, in one anchored surface with the menu's elevation. Three sections on the
+   4px grid: 12px side insets, 8px from eyebrow to content, a hairline between sections. */
+.org-pop { box-sizing: border-box; width: min(312px, calc(100vw - var(--s-4))); max-height: min(560px, var(--available-height, 560px)); overflow-y: auto; overscroll-behavior: contain; padding: var(--s-1) 0; border-radius: 10px; background: var(--bg); color: var(--ink); box-shadow: var(--pop); outline: 0; transform-origin: var(--transform-origin); transition: opacity .12s, transform .12s; }
+.org-pop[data-starting-style], .org-pop[data-ending-style] { opacity: 0; transform: scale(.98); }
+.org-sec { padding: var(--s-2) var(--s-3) var(--s-3); }
+.org-sec + .org-sec { box-shadow: inset 0 1px 0 var(--line); }
+.org-h { margin: 0 0 var(--s-2); font: 500 11px/16px var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
+.org-note { margin: 0; font-size: 12px; line-height: 16px; color: var(--ink-3); }
+
+.org-pills { display: flex; flex-wrap: wrap; gap: var(--s-1); }
+.org-pill { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-2); max-width: 100%; height: var(--ctl-sm); padding: 0 var(--s-2); border-radius: 8px; font: 500 12.5px/1 var(--sans); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line-2); transition: background-color .12s, color .12s; }
+.org-pill .ico { flex: none; width: 13px; height: 13px; color: var(--ink-3); }
+.org-pill-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.org-pill-tag { font: 11px/1 var(--mono); color: var(--ink-3); }
+@media (hover: hover) { .org-pill:hover { color: var(--ink); background: var(--bg-2); } }
+.org-pill.on { color: var(--ink); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line-2); }
+.org-pill.on .ico { color: var(--ink); }
+/* A folder Swift suggests: a dashed edge, no colour. */
+.org-pill.sugg { box-shadow: none; outline: 1px dashed var(--ink-3); outline-offset: -1px; }
+.org-pill.ghost { color: var(--ink-3); box-shadow: none; }
+.org-pill:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+/* Company marks at 16px: a site icon, a brand on a tile, or a letter. Shared with the meeting page. */
+.org-co, .md-co { flex: none; display: block; width: 16px; height: 16px; border-radius: 4px; object-fit: contain; }
+.org-co.letter, .md-co.letter { display: grid; place-items: center; font: 600 9px/1 var(--sans); color: var(--ink-2); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line); }
+.org-co.tile, .md-co.tile { display: grid; place-items: center; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
+.org-co.tile .mark, .md-co.tile .mark { margin: 0; }
+
+.org-tag-box { min-height: var(--s-10); }
+.org-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1); margin-top: var(--s-2); }
+.org-sub { margin-right: var(--s-1); font: 11px/16px var(--mono); color: var(--ink-3); }
+.org-add .ico { width: 10px; height: 10px; margin-left: calc(-1 * var(--s-h)); }
+.org-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); margin-top: var(--s-3); }
+.org-auto { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1); height: var(--chip); margin-left: calc(-1 * var(--s-2)); padding: 0 var(--s-2); border-radius: 6px; font: 500 12px/1 var(--sans); color: var(--ink-2); }
+.org-auto .ico { width: 12px; height: 12px; color: var(--ink-3); }
+@media (hover: hover) { .org-auto:hover { color: var(--ink); background: var(--line); } }
+.org-auto[aria-disabled="true"] { opacity: .6; }
+.org-auto:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.org-status { min-width: 0; font-size: 12px; line-height: 16px; color: var(--ink-2); }
+.org-status.ok { color: var(--ink); }
+.org-status.quiet { color: var(--ink-3); }
+.org-status.err { color: var(--live-text); }
+@media (prefers-reduced-motion: reduce) { .org-pop { transition: none; } }

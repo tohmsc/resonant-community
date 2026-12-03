@@ -240,6 +240,100 @@ final class SelectionIntentTests: XCTestCase {
         )
         XCTAssertEqual(CloudProcessingSupport.strippingSpokenCommandLeadIn("Okay."), "Okay.")
     }
+
+    func testVerbOnlyMakeCommandsAndBulletImperativesClassifyAsEdit() {
+        let commands = [
+            "make bullet points",
+            "make it bullet points",
+            "turn into bullets",
+            "make a numbered list",
+            "join into one paragraph",
+            "remove line breaks",
+            "remove bullet points",
+            "unbullet",
+            "sort alphabetically",
+            "make shorter",
+            "make longer",
+            "make concise",
+            "make punchy",
+        ]
+        for command in commands {
+            let decision = CloudProcessingSupport.selectionIntent(transcript: command, selectedText: selection)
+            if case .edit = decision {
+                continue
+            }
+            XCTFail("Expected .edit for '\(command)', got \(decision)")
+        }
+
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionTransformLengthPolicy(
+                command: "make shorter",
+                selectedText: selection,
+                hasUnlimitedAccess: true
+            ).intent,
+            .compressive
+        )
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionTransformLengthPolicy(
+                command: "make longer",
+                selectedText: selection,
+                hasUnlimitedAccess: true
+            ).intent,
+            .expansive
+        )
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionTransformLengthPolicy(
+                command: "make bullet points",
+                selectedText: selection,
+                hasUnlimitedAccess: true
+            ).intent,
+            .formatOnly
+        )
+    }
+
+    func testHomophoneAndInsteadOfWordingCommandsClassifyAsEditWithoutOvermatchingProse() {
+        let greetingSelection = "Hi Thomas,\n\nThanks for sending the proposal over."
+        let commands = [
+            "change it instead of high to dear",
+            "change high to dear",
+            "instead of high, dear",
+            "instead of high say dear",
+            "instead of high to dear",
+        ]
+        for command in commands {
+            let decision = CloudProcessingSupport.selectionIntent(transcript: command, selectedText: greetingSelection)
+            if case .edit = decision {
+                continue
+            }
+            XCTFail("Expected .edit for '\(command)', got \(decision)")
+        }
+
+        let ordinarySentences = [
+            "Instead of driving, we walked to work.",
+            "Make a table reservation.",
+            "Make a summary before Friday.",
+            "Make better decisions.",
+        ]
+        for sentence in ordinarySentences {
+            let decision = CloudProcessingSupport.selectionIntent(transcript: sentence, selectedText: selection)
+            if case .edit(let reason) = decision {
+                XCTFail("Ordinary dictation forced into edit (\(reason)): \(sentence)")
+            }
+        }
+    }
+
+    func testCommandSafeTranscriptPreservesMakeBulletPointBeforeIntentCheck() {
+        let rescued = SelectionTransformSupport.commandSafeTranscript(
+            rawTranscript: "make bullet point",
+            fallbackProcessed: "Make"
+        )
+        XCTAssertEqual(rescued, "make bullet point")
+        if case .edit = CloudProcessingSupport.selectionIntent(transcript: rescued, selectedText: selection) {
+            // Expected
+        } else {
+            XCTFail("Expected rescued bullet command to classify as .edit")
+        }
+    }
 }
 
 final class SelectionTransformStructuredReplyTests: XCTestCase {

@@ -54,6 +54,9 @@ extension ConvexClient {
             if isAccountChange(after: outcome, from: sessionID) {
                 return .failure(Self.accountChangedError)
             }
+            if outcome == .transientFailure {
+                return .failure(.serverError(Self.transientRefreshErrorMessage))
+            }
         }
         guard resolvedCloudBearerToken != nil else {
             return .failure(.sessionExpired("Sign in again to sync your workspace."))
@@ -144,6 +147,8 @@ extension ConvexClient {
         switch outcome {
         case .superseded:
             return true
+        case .transientFailure:
+            return authManager.activeSessionID != sessionID
         case .failed:
             return authManager.activeSessionID != nil && authManager.activeSessionID != sessionID
         case .refreshed:
@@ -166,6 +171,9 @@ extension ConvexClient {
             let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
             if isAccountChange(after: outcome, from: sessionID) {
                 return .failure(Self.accountChangedError)
+            }
+            if outcome == .transientFailure {
+                return .failure(.serverError(Self.transientRefreshErrorMessage))
             }
         }
         guard resolvedCloudBearerToken != nil else {

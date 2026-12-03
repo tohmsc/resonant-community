@@ -20,6 +20,30 @@ final class AmbientClipboardReader: @unchecked Sendable {
         case changed(changeCount: Int, text: String?)
     }
 
+    enum PollResult: Equatable, Sendable {
+        /// The first read only records the clipboard that predates polling,
+        /// so that content is never captured as a change.
+        case baseline(changeCount: Int)
+        /// The change count moved. `text` is nil when the clipboard has no
+        /// plain text, the read raised, or the text was filtered out.
+        case changed(changeCount: Int, text: String?)
+        /// The pasteboard change count confirmed no change since `lastChangeCount`.
+        case unchanged
+        /// The read did not complete (cancelled, timed out, worker error, or another read was in flight).
+        case unavailable
+
+        var outcome: Outcome? {
+            switch self {
+            case .baseline(let changeCount):
+                return .baseline(changeCount: changeCount)
+            case .changed(let changeCount, let text):
+                return .changed(changeCount: changeCount, text: text)
+            case .unchanged, .unavailable:
+                return nil
+            }
+        }
+    }
+
     /// The two pasteboard calls a poll makes. Injectable so tests never touch
     /// the real pasteboard.
     struct Pasteboard: Sendable {
@@ -33,7 +57,7 @@ final class AmbientClipboardReader: @unchecked Sendable {
         )
     }
 
-    private let poll: @Sendable (Int?) -> Outcome?
+    private let pollResult: @Sendable (Int?) -> PollResult
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var isReadInFlight = false
@@ -50,9 +74,18 @@ final class AmbientClipboardReader: @unchecked Sendable {
         // Injection is for scripted tests. The default never touches AppKit in
         // this process, including for the initial change-count read.
         if let pasteboard {
-            self.poll = { Self.poll(pasteboard, since: $0) }
+            self.pollResult = { lastChangeCount in
+                switch Self.poll(pasteboard, since: lastChangeCount) {
+                case .baseline(let changeCount):
+                    return .baseline(changeCount: changeCount)
+                case .changed(let changeCount, let text):
+                    return .changed(changeCount: changeCount, text: text)
+                case nil:
+                    return .unchanged
+                }
+            }
         } else {
-            self.poll = { worker.poll(since: $0) }
+            self.pollResult = { worker.pollResult(since: $0) }
         }
         self.queue = queue
     }
@@ -62,19 +95,24 @@ final class AmbientClipboardReader: @unchecked Sendable {
     /// caller is cancelled. A stuck read keeps the slot until it returns, so
     /// cancelling never lets a second read pile up behind it.
     func read(since lastChangeCount: Int?) async -> Outcome? {
-        guard !Task.isCancelled, beginRead() else { return nil }
+        await readResult(since: lastChangeCount).outcome
+    }
+
+    /// Detailed poll result distinguishing confirmed `.unchanged` from `.unavailable`.
+    func readResult(since lastChangeCount: Int?) async -> PollResult {
+        guard !Task.isCancelled, beginRead() else { return .unavailable }
         let delivery = Delivery()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 delivery.install(continuation)
                 queue.async { [self] in
-                    let outcome = poll(lastChangeCount)
+                    let result = pollResult(lastChangeCount)
                     endRead()
-                    delivery.resume(returning: outcome)
+                    delivery.resume(returning: result)
                 }
             }
         } onCancel: {
-            delivery.resume(returning: nil)
+            delivery.resume(returning: .unavailable)
         }
     }
 
@@ -119,14 +157,14 @@ final class AmbientClipboardReader: @unchecked Sendable {
         lock.withLock { isReadInFlight = false }
     }
 
-    /// Resumes the waiting poll exactly once: with the read's outcome, or with
-    /// nil when the poll is cancelled first.
+    /// Resumes the waiting poll exactly once: with the read's result, or with
+    /// `.unavailable` when the poll is cancelled first.
     private final class Delivery: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: CheckedContinuation<Outcome?, Never>?
+        private var continuation: CheckedContinuation<PollResult, Never>?
         private var isResolved = false
 
-        func install(_ continuation: CheckedContinuation<Outcome?, Never>) {
+        func install(_ continuation: CheckedContinuation<PollResult, Never>) {
             let alreadyResolved = lock.withLock {
                 if isResolved { return true }
                 self.continuation = continuation
@@ -135,18 +173,18 @@ final class AmbientClipboardReader: @unchecked Sendable {
             // The read is dispatched only after this install, so only
             // cancellation can resolve first.
             if alreadyResolved {
-                continuation.resume(returning: nil)
+                continuation.resume(returning: .unavailable)
             }
         }
 
-        func resume(returning outcome: Outcome?) {
-            let target: CheckedContinuation<Outcome?, Never>? = lock.withLock {
+        func resume(returning result: PollResult) {
+            let target: CheckedContinuation<PollResult, Never>? = lock.withLock {
                 guard !isResolved else { return nil }
                 isResolved = true
                 defer { continuation = nil }
                 return continuation
             }
-            target?.resume(returning: outcome)
+            target?.resume(returning: result)
         }
     }
 }

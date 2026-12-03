@@ -15,12 +15,14 @@ useful without a Resonant account or Resonant-operated infrastructure.
 
 ## What works standalone
 
-- System-wide push-to-talk dictation and paste
-- Local Core ML transcription with Parakeet or Qwen3-ASR
-- On-device punctuation, formatting, filler removal, and vocabulary handling
-- Local meeting recording and transcription
-- Local history, memos, journal, dictionary, and per-app formatting preferences
-- Optional local HTTP API, MCP registration, and HMAC-signed meeting webhooks
+- System-wide push-to-talk dictation and paste with Bottom Pill and Liquid Glass orb indicators
+- Local Core ML transcription via FluidAudio (Parakeet v3 / Ultra / Unified, Nemotron Streaming / Unified / 3.5 Lite, Qwen3-ASR, Bark 3.0 Clean, and Cohere Transcribe)
+- On-device punctuation, inverse text normalization, filler removal, and vocabulary boosting
+- Bring-your-own-key (BYOK) LLM cleanup, transforms, and meeting notes (Anthropic, OpenAI, Google Gemini, OpenRouter, or custom OpenAI-compatible endpoints stored in Keychain), local AI servers (Ollama, LM Studio), local CLI tools (Claude Code, Codex CLI, Gemini CLI), Apple Intelligence, and full offline mode
+- Commands for voice-triggered routing to local CLIs or configured webhooks with streaming replies
+- Local meeting recording and transcription, meeting templates, Projects/Folders, Companies, People, Tags, and unified memory
+- Local history, memos, journal, dictionary, per-app formatting preferences, simplified onboarding, and optional peer-to-peer Wi-Fi/local network iOS companion sync ([Packages/ResonantSync](Packages/ResonantSync), [iOS/ResonantMobile](iOS/ResonantMobile))
+- Optional local HTTP API, MCP registration, HMAC-signed meeting webhooks, and experimental Windows port ([Windows](Windows))
 
 Model weights are downloaded separately and have their own licenses and system
 requirements. See [docs/models.md](docs/models.md) before selecting or
@@ -28,15 +30,16 @@ redistributing a model.
 
 ## What is not included
 
-Some source modules support hosted AI enrichment, including generated summaries
-and cloud cleanup. The compatible server, authentication deployment, email
-delivery, and public sharing service are not included in this repository. An
-unconfigured Community build has no hosted-service endpoint and does not expose
-those features.
+Some source modules support optional hosted Resonant services, including
+account sign-in, cloud enrichment, email delivery, and public sharing. Those
+hosted server deployments are not included in this repository. An unconfigured
+Community build has no hosted-service endpoint and does not expose hosted
+account features, while BYOK, local AI servers, and local subscription CLIs
+work standalone.
 
 A distributor can connect a compatible service at package time, but then becomes
 responsible for that service, its privacy policy, security, user consent, and
-operating costs. Bring-your-own-key LLM support is not currently available.
+operating costs.
 
 ## Safety defaults
 
@@ -48,7 +51,7 @@ In an unconfigured Community build, these features start disabled:
 - Saving dictation audio (passive voice enrollment is not included)
 - Meeting recording and meeting-audio retention
 - MCP registration and the local HTTP API
-- Meeting webhooks and automatic email footers
+- Meeting webhooks, command webhooks, and automatic email footers
 - Automatic update checks
 
 Enabling a local feature can still expose sensitive information. For example,
@@ -59,14 +62,15 @@ before opting in.
 ## Requirements
 
 - Apple Silicon Mac
-- macOS 14 or newer
-- Xcode 16 or newer, or matching Xcode Command Line Tools
+- macOS 14 or newer (macOS 15 or newer for Qwen3-ASR, Bark 3.0 Clean, Nemotron 3.5 Lite, and Cohere Transcribe)
+- Swift 6.2 toolchain (Xcode 26 or matching Swift 6.2 Command Line Tools, matching `Package.swift`)
 - Several gigabytes of free disk space for dependencies, builds, and models
 
-Qwen3-ASR requires macOS 15 or newer. Parakeet is the default and supports
-macOS 14. Cohere source integration remains in the tree, but Community builds do
-not offer that model while the derivative model's redistribution terms remain
-ambiguous.
+Parakeet v3 is the default model and supports macOS 14. All Speech models download
+weights directly from Hugging Face when you select them; see
+[docs/models.md](docs/models.md) for per-model licensing cautions (in particular,
+verify upstream notices and check Cohere derivative terms before commercial use
+or redistribution).
 
 ## Build and run
 
@@ -111,6 +115,7 @@ Resonant asks for permissions as features need them:
 | Screen/System Audio Recording | Capture the other side of a meeting when meeting recording is enabled |
 | Contacts | Improve recognition of names, on device |
 | Calendar | Optionally detect and title meetings |
+| Local Network | Optional peer-to-peer Wi-Fi sync with your paired iPhone |
 
 The app is not sandboxed and disables library validation because it uses global
 event taps, Accessibility APIs, and system-audio capture. That makes dependency,

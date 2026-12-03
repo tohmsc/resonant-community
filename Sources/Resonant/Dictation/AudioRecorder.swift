@@ -38,8 +38,12 @@ final class AudioRecorder: NSObject {
 
     nonisolated let streamingAudio = DictationStreamingAudioBuffer()
     func prepareStreamingCapture(enabled: Bool) {
-        if enabled { streamingAudio.begin() }
-        else { streamingAudio.reset() }
+        if enabled {
+            captureSink.enableStreaming(streamingAudio)
+        } else {
+            captureSink.disableStreaming()
+            streamingAudio.reset()
+        }
     }
     var previewAudioBuffer: DictationPreviewBuffer? { activeCapture?.previewSource?.buffer }
 
@@ -164,9 +168,11 @@ final class AudioRecorder: NSObject {
     }
 
     @discardableResult
-    private func advanceWarmGeneration() -> UInt64 {
+    private func advanceWarmGeneration(publishVeto: Bool = true) -> UInt64 {
         warmGeneration &+= 1
-        warmRequestGenerationGate.publish(warmGeneration)
+        if publishVeto {
+            warmRequestGenerationGate.publishVeto(warmGeneration)
+        }
         return warmGeneration
     }
 
@@ -197,6 +203,7 @@ final class AudioRecorder: NSObject {
         }
 
         let previewEnabled = SettingsManager.shared.liveTranscriptPreviewEnabled
+            || (SettingsManager.shared.liveFieldStreamingEnabled && SettingsManager.shared.autoPasteEnabled)
         if warmSessionIntent != nil, warmSessionDeviceUID == resolvedUID,
            warmSessionPreviewEnabled == previewEnabled {
             // A capture-time speculative request may reuse a persistent warm
@@ -457,7 +464,10 @@ final class AudioRecorder: NSObject {
     }
 
     private func disarmPreRoll() {
-        if captureLifecycle.phase == .idle || captureLifecycle.phase == .terminal { streamingAudio.reset() }
+        if captureLifecycle.phase == .idle || captureLifecycle.phase == .terminal {
+            captureSink.disableStreaming()
+            streamingAudio.reset()
+        }
         preRollArmTimeout?.cancel()
         preRollArmTimeout = nil
         retirePreRoll()
@@ -710,7 +720,9 @@ final class AudioRecorder: NSObject {
         let warmPromotionGeneration = warmSessionDeviceUID == selectedInputDeviceUID
             ? warmGeneration
             : nil
-        advanceWarmGeneration()
+        // Keep an in-flight warm build on the SAME device open for promotion below
+        // instead of vetoing it and constructing hardware twice.
+        advanceWarmGeneration(publishVeto: warmPromotionGeneration == nil)
         warmSessionReadyFlag = false
         warmSessionDeviceUID = nil
         warmSessionIntent = nil
@@ -1043,6 +1055,7 @@ final class AudioRecorder: NSObject {
             cleanupCaptureResources(context, deleteRecording: false, keepSessionWarm: true)
             retirePreRoll()
             if context.cancellationRequested {
+                streamingAudio.reset()
                 deleteRecordingIfNeeded(context, url: url ?? context.outputURL)
                 markTerminalIfCurrent(context)
                 return .cancelled
@@ -1050,6 +1063,7 @@ final class AudioRecorder: NSObject {
             markTerminalIfCurrent(context)
             return .finished(url)
         } catch {
+            streamingAudio.reset()
             retirePreRoll()
             cleanupCaptureResources(
                 context,
@@ -1236,7 +1250,7 @@ final class AudioRecorder: NSObject {
         let tailDrainRequestedAt = effectiveEndUptime.map {
             $0 + DictationCaptureSink.effectiveEndTrimToleranceSeconds
         } ?? ProcessInfo.processInfo.systemUptime
-        await drainCaptureTail(requestedAt: tailDrainRequestedAt)
+        await drainCaptureTail(for: token, requestedAt: tailDrainRequestedAt)
 
         // Closing the file can touch the disk; keep it off the main actor.
         let sink = captureSink
@@ -1273,12 +1287,14 @@ final class AudioRecorder: NSObject {
         return summary.url
     }
 
-    /// Waits until a buffer that arrived after the stop request is in, so the
-    /// end of the last word is not cut by the capture graph's latency.
-    private func drainCaptureTail(requestedAt: TimeInterval) async {
+    /// Waits until a buffer that arrived after the stop request has committed both
+    /// its disk append and its signal metadata, so the final word is not cut by
+    /// the capture graph or in-flight write.
+    private func drainCaptureTail(for token: UInt64, requestedAt: TimeInterval) async {
         let deadline = requestedAt + Self.stopTailDrainTimeout
         while ProcessInfo.processInfo.systemUptime < deadline {
-            if let lastDelivery = captureSink.lastDeliveryUptime, lastDelivery >= requestedAt {
+            if let committed = captureSink.lastCommittedDeliveryUptime(for: token),
+               committed >= requestedAt {
                 return
             }
             try? await Task.sleep(for: .milliseconds(5))
@@ -1457,6 +1473,7 @@ final class AudioRecorder: NSObject {
         warmSessionDeviceUID = deviceUID
         warmSessionIntent = .persistent
         warmSessionPreviewEnabled = SettingsManager.shared.liveTranscriptPreviewEnabled
+            || (SettingsManager.shared.liveFieldStreamingEnabled && SettingsManager.shared.autoPasteEnabled)
         let kept = BuiltCaptureSession(session: session, input: input, source: source)
         captureQueue.async { [weak self] in
             guard let self, self.warmRequestGenerationGate.isCurrent(generation), kept.session.isRunning else {

@@ -47,6 +47,7 @@ final class MeetingPromptNotifier {
     nonisolated static let userInfoOrganizerNameKey = "meeting_organizer_name"
     nonisolated static let userInfoAttendeeNamesKey = "meeting_attendee_names"
     nonisolated static let userInfoAttendeeEmailsKey = "meeting_attendee_emails"
+    nonisolated static let userInfoIsMicOnlyFallbackKey = "meeting_is_mic_only_fallback"
     nonisolated static let calendarPromptLeadTime: TimeInterval = 90
 
     nonisolated private static let calendarPromptMinimumDelay: TimeInterval = 5
@@ -319,7 +320,7 @@ final class MeetingPromptNotifier {
             .joined()
     }
 
-    private nonisolated static func notificationUserInfo(
+    nonisolated static func notificationUserInfo(
         for meeting: MeetingContextDetector.DetectedMeeting
     ) -> [AnyHashable: Any] {
         [
@@ -336,7 +337,81 @@ final class MeetingPromptNotifier {
             userInfoOrganizerNameKey: meeting.calendarHint?.organizerName ?? "",
             userInfoAttendeeNamesKey: meeting.calendarHint?.attendeeNames ?? [],
             userInfoAttendeeEmailsKey: meeting.calendarHint?.attendeeEmails ?? [],
+            userInfoIsMicOnlyFallbackKey: meeting.isMicOnlyFallback,
         ]
+    }
+
+    nonisolated static func detectedMeeting(
+        from userInfo: [AnyHashable: Any]
+    ) -> MeetingContextDetector.DetectedMeeting? {
+        guard let appName = userInfo[userInfoAppNameKey] as? String,
+              let bundleID = userInfo[userInfoBundleIDKey] as? String
+        else {
+            return nil
+        }
+
+        let windowTitle =
+            (userInfo[userInfoWindowTitleKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let browserURL =
+            (userInfo[userInfoBrowserURLKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let calendarTitle =
+            (userInfo[userInfoCalendarTitleKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let calendarID =
+            (userInfo[userInfoCalendarIDKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let calendarStartTime =
+            userInfo[userInfoCalendarStartDateKey] as? Double
+        let calendarEndTime =
+            userInfo[userInfoCalendarEndDateKey] as? Double
+        let calendarURL =
+            (userInfo[userInfoCalendarURLKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let calendarName =
+            (userInfo[userInfoCalendarNameKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let organizerName =
+            (userInfo[userInfoOrganizerNameKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let attendeeNames =
+            userInfo[userInfoAttendeeNamesKey] as? [String] ?? []
+        let attendeeEmails =
+            userInfo[userInfoAttendeeEmailsKey] as? [String] ?? []
+        let isMicOnlyFallback =
+            (userInfo[userInfoIsMicOnlyFallbackKey] as? Bool) ?? false
+
+        let calendarHint: MeetingCalendarHint?
+        if let calendarTitle, !calendarTitle.isEmpty,
+           let calendarStartTime, let calendarEndTime {
+            let resolvedCalendarID = (calendarID?.isEmpty == false ? calendarID : nil) ?? UUID().uuidString
+            calendarHint = MeetingCalendarHint(
+                id: resolvedCalendarID,
+                title: calendarTitle,
+                startDate: Date(timeIntervalSince1970: calendarStartTime),
+                endDate: Date(timeIntervalSince1970: calendarEndTime),
+                organizerName: organizerName?.isEmpty == false ? organizerName : nil,
+                attendeeNames: attendeeNames,
+                attendeeEmails: attendeeEmails,
+                conferencingURL: calendarURL?.isEmpty == false ? calendarURL : nil,
+                calendarName: calendarName?.isEmpty == false ? calendarName : nil,
+                searchableText: [calendarTitle.lowercased(), calendarURL?.lowercased()]
+                    .compactMap { $0 }
+                    .joined(separator: " ")
+            )
+        } else {
+            calendarHint = nil
+        }
+
+        return MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: bundleID, name: appName),
+            windowTitle: windowTitle?.isEmpty == false ? windowTitle : nil,
+            browserURL: browserURL?.isEmpty == false ? browserURL : nil,
+            calendarHint: calendarHint,
+            autoStartEligible: false,
+            isMicOnlyFallback: isMicOnlyFallback
+        )
     }
 
     private nonisolated static func calendarPromptRequest(

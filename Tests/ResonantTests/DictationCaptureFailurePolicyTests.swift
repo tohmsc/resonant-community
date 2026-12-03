@@ -85,6 +85,19 @@ final class DictationCaptureFailurePolicyTests: XCTestCase {
         )
     }
 
+    func testFailureNeedingUserActionShowsIssueEvenWhenDetailedNoticesAreDisabled() {
+        XCTAssertEqual(
+            DictationDeliveryFailurePolicy.presentation(
+                copiedFallback: true,
+                recoverableIssueNoticesEnabled: false,
+                failureNeedsUserAction: true
+            ),
+            .copiedFallbackIssue
+        )
+        XCTAssertTrue(PasteManager.DeliveryFailure.secureInputActive.needsUserAction)
+        XCTAssertFalse(PasteManager.DeliveryFailure.deliveryUnverified.needsUserAction)
+    }
+
     func testBlockingDeliveryFailureAlwaysUsesIssuePopup() {
         XCTAssertEqual(
             DictationDeliveryFailurePolicy.presentation(
@@ -423,8 +436,8 @@ extension DictationCaptureFailurePolicyTests {
                 error: DictationError.speechDetectedButNoText,
                 capturedDurationMs: 530,
                 peakDb: -10,
-                pressDurationMs: 250,
-                effectiveEndUptime: 100.25
+                pressDurationMs: 350,
+                effectiveEndUptime: 100.35
             )
         )
         XCTAssertTrue(
@@ -457,10 +470,120 @@ extension DictationCaptureFailurePolicyTests {
         XCTAssertFalse(
             AppState.isLikelyAccidentalTap(
                 error: DictationError.speechDetectedButNoText,
-                capturedDurationMs: 260,
+                capturedDurationMs: 360,
                 peakDb: -10,
-                pressDurationMs: 260,
-                effectiveEndUptime: 100.26
+                pressDurationMs: 360,
+                effectiveEndUptime: 100.36
+            )
+        )
+    }
+
+    @MainActor
+    func testDoubleTapEnabledBriefSpeechDetectedButNoTextSuppressesNoiseButKeepsRealSpeechGuidance() {
+        // Brief press (< 500ms) with brief voiced audio (< 0.30s) when doubleTapLockEnabled is true -> suppressed.
+        XCTAssertTrue(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 420,
+                peakDb: -18,
+                pressDurationMs: 420,
+                effectiveEndUptime: nil,
+                doubleTapLockEnabled: true,
+                voicedDurationSeconds: 0.22
+            )
+        )
+        // Missing voicedDurationSeconds defaults to 0 (< 0.30s) -> suppressed for brief press when enabled.
+        XCTAssertTrue(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 380,
+                peakDb: -18,
+                pressDurationMs: 380,
+                effectiveEndUptime: nil,
+                doubleTapLockEnabled: true,
+                voicedDurationSeconds: nil
+            )
+        )
+        // Real spoken phrase (voicedDurationSeconds >= 0.30s) -> still shows guidance.
+        XCTAssertFalse(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 450,
+                peakDb: -18,
+                pressDurationMs: 450,
+                effectiveEndUptime: nil,
+                doubleTapLockEnabled: true,
+                voicedDurationSeconds: 0.30
+            )
+        )
+        // Deliberate press (>= 500ms) -> still shows guidance even with brief voiced audio.
+        XCTAssertFalse(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 500,
+                peakDb: -18,
+                pressDurationMs: 500,
+                effectiveEndUptime: nil,
+                doubleTapLockEnabled: true,
+                voicedDurationSeconds: 0.20
+            )
+        )
+        // Double-tap lock disabled -> keeps legacy guidance behavior.
+        XCTAssertFalse(
+            AppState.isLikelyAccidentalTap(
+                error: DictationError.speechDetectedButNoText,
+                capturedDurationMs: 420,
+                peakDb: -18,
+                pressDurationMs: 420,
+                effectiveEndUptime: nil,
+                doubleTapLockEnabled: false,
+                voicedDurationSeconds: 0.22
+            )
+        )
+    }
+
+    @MainActor
+    func testRetroactiveLoneTapSilentOrSuppressedFailuresSkipUnproductiveRestartThrottle() {
+        XCTAssertFalse(
+            AppState.shouldNoteUnproductiveCaptureEnded(
+                effectiveEndUptime: 100.18,
+                disposition: .silentCancel,
+                suppressPresentation: false
+            )
+        )
+        XCTAssertFalse(
+            AppState.shouldNoteUnproductiveCaptureEnded(
+                effectiveEndUptime: 100.18,
+                disposition: .audioUnrecognized,
+                suppressPresentation: true
+            )
+        )
+        XCTAssertTrue(
+            AppState.shouldNoteUnproductiveCaptureEnded(
+                effectiveEndUptime: 100.18,
+                disposition: .audioUnrecognized,
+                suppressPresentation: false
+            )
+        )
+        XCTAssertTrue(
+            AppState.shouldNoteUnproductiveCaptureEnded(
+                effectiveEndUptime: 100.18,
+                disposition: .userActionRequired,
+                suppressPresentation: false
+            )
+        )
+        XCTAssertTrue(
+            AppState.shouldNoteUnproductiveCaptureEnded(
+                effectiveEndUptime: nil,
+                disposition: .silentCancel,
+                suppressPresentation: false
+            )
+        )
+        XCTAssertTrue(
+            AppState.shouldNoteUnproductiveCaptureEnded(
+                effectiveEndUptime: nil,
+                disposition: .audioUnrecognized,
+                suppressPresentation: true
             )
         )
     }

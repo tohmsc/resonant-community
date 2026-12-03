@@ -423,7 +423,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         let item = MeetingActionItem(text: "Confirm timeline")
         var actionItems = [item]
         var updatedBody: String? = "## Final Decisions\n- Second regeneration\n- [ ] Confirm timeline"
-        let inPlace = MeetingsTabView.applyActionItemToggle(item, items: &actionItems, enhancedNotes: &updatedBody)
+        let inPlace = MeetingTranscriptSupport.applyActionItemToggle(item, items: &actionItems, enhancedNotes: &updatedBody)
         XCTAssertTrue(inPlace)
         XCTAssertTrue(actionItems[0].isCompleted)
         let didRegen2 = await writer.rewriteMeetingSection(
@@ -610,18 +610,18 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         XCTAssertTrue(frontmatterBlock.contains("\\\""))
         XCTAssertTrue(frontmatterBlock.contains("\\n"))
 
-        XCTAssertFalse(MeetingsTabView.allowsPublicRecapShare(decision: .blocked(.signInRequired)))
-        XCTAssertFalse(MeetingsTabView.allowsPublicRecapShare(decision: .blocked(.dailyLimitReached(limit: 1))))
-        XCTAssertFalse(MeetingsTabView.allowsPublicRecapShare(decision: .freeUseAvailable(remaining: 2)))
-        XCTAssertTrue(MeetingsTabView.allowsPublicRecapShare(decision: .unlimited))
+        XCTAssertFalse(MeetingTranscriptSupport.allowsPublicRecapShare(decision: .blocked(.signInRequired)))
+        XCTAssertFalse(MeetingTranscriptSupport.allowsPublicRecapShare(decision: .blocked(.dailyLimitReached(limit: 1))))
+        XCTAssertFalse(MeetingTranscriptSupport.allowsPublicRecapShare(decision: .freeUseAvailable(remaining: 2)))
+        XCTAssertTrue(MeetingTranscriptSupport.allowsPublicRecapShare(decision: .unlimited))
 
         let lines = [
-            MeetingTranscriptPanelView.UtteranceLine(id: 0, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "0:05", offsetSeconds: 5, text: "Intro"),
-            MeetingTranscriptPanelView.UtteranceLine(id: 1, speakerKey: "them", fallbackSpeakerLabel: "Alex", timestamp: "1:05", offsetSeconds: 65, text: "Pricing"),
-            MeetingTranscriptPanelView.UtteranceLine(id: 2, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "2:10", offsetSeconds: 130, text: "Wrap"),
+            MeetingTranscriptSupport.UtteranceLine(id: 0, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "0:05", offsetSeconds: 5, text: "Intro"),
+            MeetingTranscriptSupport.UtteranceLine(id: 1, speakerKey: "them", fallbackSpeakerLabel: "Alex", timestamp: "1:05", offsetSeconds: 65, text: "Pricing"),
+            MeetingTranscriptSupport.UtteranceLine(id: 2, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "2:10", offsetSeconds: 130, text: "Wrap"),
         ]
-        XCTAssertEqual(MeetingTranscriptPanelView.resolveTargetLineID(for: 65, in: lines), 1)
-        XCTAssertEqual(MeetingTranscriptPanelView.resolveTargetLineID(for: 200, in: lines), 2)
+        XCTAssertEqual(MeetingTranscriptSupport.resolveTargetLineID(for: 65, in: lines), 1)
+        XCTAssertEqual(MeetingTranscriptSupport.resolveTargetLineID(for: 200, in: lines), 2)
     }
 
     func testCleanupAndSpeakerRelabelerPreserveMediaOffsetSeconds() throws {
@@ -762,14 +762,14 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         - [ ] Send report *(Maya · Friday)* [1:10]
         """
 
-        let toggledFirst = MeetingsTabView.applyActionItemToggle(shorterItem, items: &items, enhancedNotes: &enhanced)
+        let toggledFirst = MeetingTranscriptSupport.applyActionItemToggle(shorterItem, items: &items, enhancedNotes: &enhanced)
         XCTAssertTrue(toggledFirst)
         XCTAssertFalse(items[0].isCompleted)
         XCTAssertTrue(items[1].isCompleted)
         XCTAssertTrue(enhanced?.contains("- [ ] Send report to Finance *(Bob · Monday)* [0:45]") == true)
         XCTAssertTrue(enhanced?.contains("- [x] Send report *(Maya · Friday)* [1:10]") == true)
 
-        let toggledBack = MeetingsTabView.applyActionItemToggle(items[1], items: &items, enhancedNotes: &enhanced)
+        let toggledBack = MeetingTranscriptSupport.applyActionItemToggle(items[1], items: &items, enhancedNotes: &enhanced)
         XCTAssertTrue(toggledBack)
         XCTAssertFalse(items[1].isCompleted)
         XCTAssertTrue(enhanced?.contains("- [ ] Send report *(Maya · Friday)* [1:10]") == true)
@@ -1004,12 +1004,12 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         XCTAssertFalse(md.contains("\n## Action Items\n"))
 
         let lines = [
-            MeetingTranscriptPanelView.UtteranceLine(id: 0, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "0:10", offsetSeconds: 10, text: "First line"),
-            MeetingTranscriptPanelView.UtteranceLine(id: 1, speakerKey: "them", fallbackSpeakerLabel: "Alex", timestamp: "0:11", offsetSeconds: 11, text: "Immediate reply"),
-            MeetingTranscriptPanelView.UtteranceLine(id: 2, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "0:25", offsetSeconds: 25, text: "Later"),
+            MeetingTranscriptSupport.UtteranceLine(id: 0, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "0:10", offsetSeconds: 10, text: "First line"),
+            MeetingTranscriptSupport.UtteranceLine(id: 1, speakerKey: "them", fallbackSpeakerLabel: "Alex", timestamp: "0:11", offsetSeconds: 11, text: "Immediate reply"),
+            MeetingTranscriptSupport.UtteranceLine(id: 2, speakerKey: "you", fallbackSpeakerLabel: "You", timestamp: "0:25", offsetSeconds: 25, text: "Later"),
         ]
-        XCTAssertEqual(MeetingTranscriptPanelView.resolveTargetLineID(for: 10, in: lines), 0)
-        XCTAssertEqual(MeetingTranscriptPanelView.resolveTargetLineID(for: 14, in: lines), 1)
+        XCTAssertEqual(MeetingTranscriptSupport.resolveTargetLineID(for: 10, in: lines), 0)
+        XCTAssertEqual(MeetingTranscriptSupport.resolveTargetLineID(for: 14, in: lines), 1)
     }
 
     func testLegacyArchiveReconcilesActionItemsAndBookmarksIndependently() {
@@ -1210,7 +1210,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         let longer = MeetingActionItem(text: "Send budget forecast", owner: "Maya")
         let stored = [shorter, longer]
 
-        let resolvedLonger = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let resolvedLonger = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: "Send budget forecast *(Maya)* [1:10]",
             fallbackCompleted: false,
             in: stored
@@ -1218,7 +1218,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         XCTAssertEqual(resolvedLonger.id, longer.id)
         XCTAssertEqual(resolvedLonger.text, "Send budget forecast")
 
-        let resolvedShorter = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let resolvedShorter = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: "**Send budget** *(Bob)* [0:45]",
             fallbackCompleted: false,
             in: stored
@@ -1227,7 +1227,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         XCTAssertEqual(resolvedShorter.text, "Send budget")
 
         // Ambiguous substring matching multiple items must not silently pick the first item.
-        let ambiguous = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let ambiguous = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: "budget",
             fallbackCompleted: false,
             in: stored
@@ -1243,7 +1243,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         - [ ] **Send budget** *(Bob)* [0:45]
         - [ ] Send budget forecast *(Maya)* [1:10]
         """
-        let didUpdateInline = MeetingsTabView.applyActionItemToggle(resolvedShorter, items: &itemsCopy, enhancedNotes: &enhancedMd)
+        let didUpdateInline = MeetingTranscriptSupport.applyActionItemToggle(resolvedShorter, items: &itemsCopy, enhancedNotes: &enhancedMd)
         XCTAssertTrue(didUpdateInline)
         XCTAssertTrue(itemsCopy[0].isCompleted)
         XCTAssertFalse(itemsCopy[1].isCompleted)
@@ -1252,12 +1252,12 @@ final class MeetingPipelineHardeningTests: XCTestCase {
 
         // Nested parenthesized owner metadata (e.g. "Maya (Finance)") must also clean, resolve, and toggle both states.
         XCTAssertEqual(
-            MeetingsTabView.cleanedChecklistItemText("Send (Q4) budget *(Maya (Finance) · Friday (EOD))* [0:45]"),
+            MeetingTranscriptSupport.cleanedChecklistItemText("Send (Q4) budget *(Maya (Finance) · Friday (EOD))* [0:45]"),
             "Send (Q4) budget"
         )
         let nestedOwnerLineBody = "**Send budget** *(Maya (Finance))* [0:45]"
         let nestedStoredItem = MeetingActionItem(text: "Send budget", owner: "Maya (Finance)", isCompleted: false)
-        let resolvedNested = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let resolvedNested = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: nestedOwnerLineBody,
             fallbackCompleted: false,
             in: [nestedStoredItem]
@@ -1268,7 +1268,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         ### Action Items
         - [ ] **Send budget** *(Maya (Finance))* [0:45]
         """
-        let didToggleNested = MeetingsTabView.applyActionItemToggle(resolvedNested, items: &nestedItems, enhancedNotes: &nestedEnhancedMd)
+        let didToggleNested = MeetingTranscriptSupport.applyActionItemToggle(resolvedNested, items: &nestedItems, enhancedNotes: &nestedEnhancedMd)
         XCTAssertTrue(didToggleNested)
         XCTAssertTrue(nestedItems[0].isCompleted)
         XCTAssertTrue(nestedEnhancedMd?.contains("- [x] **Send budget** *(Maya (Finance))* [0:45]") == true)
@@ -1282,13 +1282,13 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         - [ ] **Send budget** *(Bob)* [0:45]
         - [ ] **Send budget** *(Maya (Finance))* [1:20]
         """
-        let resolvedSecondRow = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let resolvedSecondRow = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: "**Send budget** *(Maya (Finance))* [1:20]",
             fallbackCompleted: false,
             in: duplicateOwnerItems
         )
         XCTAssertEqual(resolvedSecondRow.id, mayaBudget.id)
-        let didToggleSecondOwner = MeetingsTabView.applyActionItemToggle(
+        let didToggleSecondOwner = MeetingTranscriptSupport.applyActionItemToggle(
             resolvedSecondRow,
             items: &duplicateOwnerItems,
             enhancedNotes: &duplicateOwnerEnhanced
@@ -1308,13 +1308,13 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         - [ ] Follow up [0:45]
         - [ ] Follow up [1:20]
         """
-        let resolvedSecondCited = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let resolvedSecondCited = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: "Follow up [1:20]",
             fallbackCompleted: false,
             in: citedItems
         )
         XCTAssertEqual(resolvedSecondCited.id, secondCited.id)
-        XCTAssertTrue(MeetingsTabView.applyActionItemToggle(resolvedSecondCited, items: &citedItems, enhancedNotes: &citedEnhanced))
+        XCTAssertTrue(MeetingTranscriptSupport.applyActionItemToggle(resolvedSecondCited, items: &citedItems, enhancedNotes: &citedEnhanced))
         XCTAssertFalse(citedItems[0].isCompleted)
         XCTAssertTrue(citedItems[1].isCompleted)
         XCTAssertTrue(citedEnhanced?.contains("- [ ] Follow up [0:45]") == true)
@@ -1350,14 +1350,14 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         - [ ] Send budget [0:45]
         - [ ] Send budget [0:46]
         """
-        let resolved46 = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let resolved46 = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: "Send budget [0:46]",
             fallbackCompleted: false,
             in: adjacentItems
         )
         XCTAssertEqual(resolved46.id, at46.id)
         // Toggle the second item directly by ID (simulating Action Items card tap) and verify only `[0:46]` flips.
-        XCTAssertTrue(MeetingsTabView.applyActionItemToggle(at46, items: &adjacentItems, enhancedNotes: &adjacentNotes))
+        XCTAssertTrue(MeetingTranscriptSupport.applyActionItemToggle(at46, items: &adjacentItems, enhancedNotes: &adjacentNotes))
         XCTAssertFalse(adjacentItems[0].isCompleted)
         XCTAssertTrue(adjacentItems[1].isCompleted)
         XCTAssertTrue(adjacentNotes?.contains("- [ ] Send budget [0:45]") == true)
@@ -1415,13 +1415,13 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         - [ ] Send budget [0:45]
         - [ ] Send budget [0:46]
         """
-        let resolvedFrac46 = MeetingEnhancedNotesView.resolveMatchingStoredActionItem(
+        let resolvedFrac46 = MeetingTranscriptSupport.resolveMatchingStoredActionItem(
             forLineBody: "Send budget [0:46]",
             fallbackCompleted: false,
             in: fractionalItems
         )
         XCTAssertEqual(resolvedFrac46.id, frac4640.id)
-        XCTAssertTrue(MeetingsTabView.applyActionItemToggle(frac4598, items: &fractionalItems, enhancedNotes: &fractionalNotes))
+        XCTAssertTrue(MeetingTranscriptSupport.applyActionItemToggle(frac4598, items: &fractionalItems, enhancedNotes: &fractionalNotes))
         XCTAssertTrue(fractionalItems[0].isCompleted)
         XCTAssertFalse(fractionalItems[1].isCompleted)
         XCTAssertTrue(fractionalNotes?.contains("- [x] Send budget [0:45]") == true)
@@ -2120,11 +2120,11 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            MeetingsTabView.resolvedSelectedTimelineItem(selectedItemID: item.id, filteredItems: [item])?.id,
+            MeetingListSupport.resolvedSelectedTimelineItem(selectedItemID: item.id, filteredItems: [item])?.id,
             item.id
         )
         XCTAssertNil(
-            MeetingsTabView.resolvedSelectedTimelineItem(selectedItemID: item.id, filteredItems: [])
+            MeetingListSupport.resolvedSelectedTimelineItem(selectedItemID: item.id, filteredItems: [])
         )
     }
 
@@ -2798,7 +2798,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
     @MainActor
     func testCalendarPrepPromotionReconciliationKeepsPromotedMeetingSelected() {
         let filteredIDs = ["event:first-upcoming", "meeting:promoted-123", "meeting:older"]
-        let resolved = MeetingsTabView.reconciledSelectionID(
+        let resolved = MeetingListSupport.reconciledSelectionID(
             currentSelectedItemID: "event:second-upcoming",
             filteredItemIDs: filteredIDs,
             promotedItemIDByOriginatingID: ["event:second-upcoming": "meeting:promoted-123"]
@@ -2807,14 +2807,14 @@ final class MeetingPipelineHardeningTests: XCTestCase {
 
         // When unrelated selection vanishes, fall back to the first visible item or nil when empty.
         XCTAssertEqual(
-            MeetingsTabView.reconciledSelectionID(
+            MeetingListSupport.reconciledSelectionID(
                 currentSelectedItemID: "meeting:deleted",
                 filteredItemIDs: filteredIDs
             ),
             "event:first-upcoming"
         )
         XCTAssertNil(
-            MeetingsTabView.reconciledSelectionID(
+            MeetingListSupport.reconciledSelectionID(
                 currentSelectedItemID: "event:second-upcoming",
                 filteredItemIDs: [],
                 promotedItemIDByOriginatingID: ["event:second-upcoming": "meeting:promoted-123"]
@@ -2825,11 +2825,11 @@ final class MeetingPipelineHardeningTests: XCTestCase {
     @MainActor
     func testDocumentTitleSanitizationStripsNewlinesForWrappedTitleField() {
         XCTAssertEqual(
-            MeetingDocumentView.sanitizedSingleLineTitle("Q4 Product Strategy\n & Customer\r\nEscalations Sync"),
+            MeetingTranscriptSupport.sanitizedSingleLineTitle("Q4 Product Strategy\n & Customer\r\nEscalations Sync"),
             "Q4 Product Strategy & Customer Escalations Sync"
         )
         XCTAssertEqual(
-            MeetingDocumentView.sanitizedSingleLineTitle("Regular Meeting Title"),
+            MeetingTranscriptSupport.sanitizedSingleLineTitle("Regular Meeting Title"),
             "Regular Meeting Title"
         )
     }
@@ -3230,7 +3230,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
     @MainActor
     func testCalendarRefreshResultStalenessAndAuthorizationGuard() {
         XCTAssertEqual(
-            MeetingsTabView.calendarRefreshDisposition(
+            MeetingListSupport.calendarRefreshDisposition(
                 requestGeneration: 4,
                 latestGeneration: 4,
                 hintsEnabled: true,
@@ -3239,7 +3239,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
             .apply
         )
         XCTAssertEqual(
-            MeetingsTabView.calendarRefreshDisposition(
+            MeetingListSupport.calendarRefreshDisposition(
                 requestGeneration: 3,
                 latestGeneration: 4,
                 hintsEnabled: true,
@@ -3249,7 +3249,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
         )
         // Older generation still clears cached events if authorization was revoked or hints disabled.
         XCTAssertEqual(
-            MeetingsTabView.calendarRefreshDisposition(
+            MeetingListSupport.calendarRefreshDisposition(
                 requestGeneration: 3,
                 latestGeneration: 4,
                 hintsEnabled: true,
@@ -3258,7 +3258,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
             .clear
         )
         XCTAssertEqual(
-            MeetingsTabView.calendarRefreshDisposition(
+            MeetingListSupport.calendarRefreshDisposition(
                 requestGeneration: 3,
                 latestGeneration: 4,
                 hintsEnabled: false,
@@ -3267,7 +3267,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
             .clear
         )
         XCTAssertTrue(
-            MeetingsTabView.shouldApplyCalendarRefreshResult(
+            MeetingListSupport.shouldApplyCalendarRefreshResult(
                 requestGeneration: 4,
                 latestGeneration: 4,
                 hintsEnabled: true,
@@ -3275,7 +3275,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
             )
         )
         XCTAssertFalse(
-            MeetingsTabView.shouldApplyCalendarRefreshResult(
+            MeetingListSupport.shouldApplyCalendarRefreshResult(
                 requestGeneration: 3,
                 latestGeneration: 4,
                 hintsEnabled: true,
@@ -3283,7 +3283,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
             )
         )
         XCTAssertFalse(
-            MeetingsTabView.shouldApplyCalendarRefreshResult(
+            MeetingListSupport.shouldApplyCalendarRefreshResult(
                 requestGeneration: 4,
                 latestGeneration: 4,
                 hintsEnabled: false,
@@ -3291,7 +3291,7 @@ final class MeetingPipelineHardeningTests: XCTestCase {
             )
         )
         XCTAssertFalse(
-            MeetingsTabView.shouldApplyCalendarRefreshResult(
+            MeetingListSupport.shouldApplyCalendarRefreshResult(
                 requestGeneration: 4,
                 latestGeneration: 4,
                 hintsEnabled: true,

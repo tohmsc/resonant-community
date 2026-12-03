@@ -494,22 +494,9 @@ enum ContextEntityExtractor {
     /// "apple"). Used to suppress brand-casing on common-word site hosts so
     /// "a medium coffee" is never rewritten to "a Medium coffee", and by the
     /// personalization store to keep everyday words out of screen-sighting
-    /// promotion. NSSpellChecker-backed — call from the main thread.
+    /// promotion. Cached and serialized through `SpellCheckSerialization`.
     static func isCommonDictionaryWord(_ value: String) -> Bool {
-        let lower = value.lowercased()
-        // The spell server calls any string of 73+ letters a word; see
-        // `SpellCheckSerialization.maximumCheckableWordLength`.
-        guard !SpellCheckSerialization.exceedsCheckableLength(lower) else { return false }
-        let misspelled = NSSpellChecker.shared.checkSpelling(
-            of: lower,
-            startingAt: 0,
-            language: "en",
-            wrap: false,
-            inSpellDocumentWithTag: 0,
-            wordCount: nil
-        )
-        // A recognized dictionary word yields no misspelled range.
-        return misspelled.location == NSNotFound
+        SpellCheckSerialization.isSpelledCorrectly(value.lowercased(), language: "en")
     }
 
     private static func clamp(_ value: Double) -> Double {

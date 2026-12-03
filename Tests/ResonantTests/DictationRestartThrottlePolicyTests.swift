@@ -39,6 +39,19 @@ final class DictationRestartThrottlePolicyTests: XCTestCase {
         ))
     }
 
+    func testDoubleTapLockUsesShortBounceCooldownForDeliberateImmediateRetry() {
+        XCTAssertTrue(DictationRestartThrottlePolicy.shouldSuppressUnproductiveRestart(
+            mode: .hold,
+            millisecondsSinceUnproductiveStop: 40,
+            doubleTapLockEnabled: true
+        ))
+        XCTAssertFalse(DictationRestartThrottlePolicy.shouldSuppressUnproductiveRestart(
+            mode: .hold,
+            millisecondsSinceUnproductiveStop: 100,
+            doubleTapLockEnabled: true
+        ))
+    }
+
     func testNegativeElapsedIsTreatedAsNotThrottled() {
         // Defensive: a clock skew should never wedge the throttle on.
         XCTAssertFalse(DictationRestartThrottlePolicy.shouldSuppressUnproductiveRestart(

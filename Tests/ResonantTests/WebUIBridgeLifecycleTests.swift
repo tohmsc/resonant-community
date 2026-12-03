@@ -16,7 +16,13 @@ final class WebUIBridgeLifecycleTests: XCTestCase {
         let raw = RPCMethod.allCases.map(\.rawValue)
         XCTAssertEqual(Set(raw).count, raw.count)
         for method in raw {
-            XCTAssertEqual(method.split(separator: ".").count, 2, method)
+            let parts = method.split(separator: ".", omittingEmptySubsequences: false)
+            if method.hasPrefix("commands.webhooks.") || method.hasPrefix("commands.pairing.") {
+                XCTAssertEqual(parts.count, 3, method)
+            } else {
+                XCTAssertEqual(parts.count, 2, method)
+            }
+            XCTAssertTrue(parts.allSatisfy { !$0.isEmpty }, method)
             XCTAssertEqual(RPCMethod(rawValue: method)?.rawValue, method)
         }
     }
@@ -26,14 +32,24 @@ final class WebUIBridgeLifecycleTests: XCTestCase {
     private func legacyAllows(_ surface: WebUIBridge.Surface, _ method: String) -> Bool {
         if ["app.ready", "window.drag", "window.zoom", "icons.native"].contains(method) { return true }
         switch surface {
-        case .main: return !method.hasPrefix("auth.") && method != "companion.mode"
-        case .companion: return method.hasPrefix("meetings.") || method == "companion.mode" || method == "app.openLegacy"
-        case .auth: return method.hasPrefix("auth.")
+        case .main:
+            return !method.hasPrefix("auth.")
+                && method != "companion.mode"
+                && (!method.hasPrefix("onboarding.") || method == "onboarding.reopen")
+        case .companion:
+            return method.hasPrefix("meetings.") || method == "companion.mode"
+        case .auth:
+            return method.hasPrefix("auth.")
+        case .onboarding:
+            return (method.hasPrefix("onboarding.") && method != "onboarding.reopen")
+                || method == "models.list"
+                || method == "models.downloadDictation"
+                || method == "mic.refresh"
         }
     }
 
     func testSurfacePermissionsMatchTheLegacyRuleForEveryMethod() {
-        for surface in [WebUIBridge.Surface.main, .companion, .auth] {
+        for surface in [WebUIBridge.Surface.main, .companion, .auth, .onboarding] {
             for rpc in RPCMethod.allCases {
                 XCTAssertEqual(surface.allows(rpc), legacyAllows(surface, rpc.rawValue), "\(surface) \(rpc.rawValue)")
                 XCTAssertEqual(surface.allows(rpc.rawValue), surface.allows(rpc), "\(surface) \(rpc.rawValue)")
@@ -42,7 +58,7 @@ final class WebUIBridgeLifecycleTests: XCTestCase {
     }
 
     func testUnknownMethodsAreAnsweredByNoSurface() {
-        for surface in [WebUIBridge.Surface.main, .companion, .auth] {
+        for surface in [WebUIBridge.Surface.main, .companion, .auth, .onboarding] {
             for method in ["", "home", "home.snapshot ", "HOME.SNAPSHOT", "meetings.unknown", "auth.unknown", "org.", "__proto__", "constructor"] {
                 XCTAssertFalse(surface.allows(method), "\(surface) \(method.debugDescription)")
             }
@@ -50,12 +66,15 @@ final class WebUIBridgeLifecycleTests: XCTestCase {
     }
 
     func testEachSurfaceKeepsItsBoundaries() {
-        let companionExtras: Set<RPCMethod> = [.companionMode, .appOpenLegacy, .appReady, .windowDrag, .windowZoom, .iconsNative]
+        let companionExtras: Set<RPCMethod> = [.companionMode, .appReady, .windowDrag, .windowZoom, .iconsNative]
         let companion = RPCMethod.allCases.filter { WebUIBridge.Surface.companion.allows($0) }
         XCTAssertTrue(companion.allSatisfy { $0.rawValue.hasPrefix("meetings.") || companionExtras.contains($0) })
         let auth = RPCMethod.allCases.filter { WebUIBridge.Surface.auth.allows($0) }
         XCTAssertTrue(auth.allSatisfy { $0.rawValue.hasPrefix("auth.") || WebUIBridge.Surface.sharedMethods.contains($0) })
         XCTAssertFalse(RPCMethod.allCases.contains { $0.rawValue.hasPrefix("auth.") && WebUIBridge.Surface.main.allows($0) })
+        XCTAssertFalse(WebUIBridge.Surface.onboarding.allows(.onboardingReopen))
+        XCTAssertTrue(WebUIBridge.Surface.onboarding.allows(.onboardingState))
+        XCTAssertFalse(WebUIBridge.Surface.onboarding.allows(.settingsFull))
     }
 
     // MARK: Typed params
@@ -206,14 +225,12 @@ final class WebUIBridgeLifecycleTests: XCTestCase {
         let bridge = WebUIBridge(appState: nil, surface: .companion)
         var modes: [String] = []
         bridge.onCompanionMode = { modes.append($0) }
-        bridge.openLegacyTab = { _ in }
         bridge.streamsMeetingLevels = true
         bridge.setVisible(true)
 
         bridge.tearDown()
         XCTAssertTrue(bridge.lifecycle.isTornDown)
         XCTAssertNil(bridge.onCompanionMode)
-        XCTAssertNil(bridge.openLegacyTab)
         XCTAssertFalse(bridge.lifecycle.isMeetingLevelTimerRunning)
 
         bridge.setVisible(true)

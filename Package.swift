@@ -18,6 +18,7 @@ let package = Package(
         // Vendored 3.1.0, patched so its localized strings never touch SwiftPM's
         // `Bundle.module`, which traps in the packaged app (Vendor/KeyboardShortcuts.md).
         .package(path: "Vendor/KeyboardShortcuts"),
+        .package(path: "Packages/ResonantSync"),
         .package(url: "https://github.com/sindresorhus/LaunchAtLogin", from: "5.0.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
         .package(url: "https://github.com/getsentry/sentry-cocoa", from: "9.36.0"),
@@ -41,6 +42,7 @@ let package = Package(
                 .product(name: "PostHog", package: "posthog-ios"),
                 .product(name: "Defaults", package: "Defaults"),
                 .product(name: "KeyboardShortcuts", package: "KeyboardShortcuts"),
+                .product(name: "ResonantSync", package: "ResonantSync"),
                 .product(name: "LaunchAtLogin", package: "LaunchAtLogin"),
                 .product(name: "Sparkle", package: "Sparkle"),
                 .product(name: "Sentry", package: "sentry-cocoa"),
@@ -55,7 +57,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ResonantTests",
-            dependencies: ["Resonant"],
+            dependencies: ["Resonant", .product(name: "ResonantSync", package: "ResonantSync")],
             path: "Tests/ResonantTests"
         )
     ],

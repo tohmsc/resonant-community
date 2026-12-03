@@ -5,11 +5,12 @@ import os
 
 private final class BrowserURLObserverPidContext: @unchecked Sendable {
     let pid: pid_t
-    let ownerRef: Unmanaged<BrowserURLChangeObserver>
+    @MainActor weak var owner: BrowserURLChangeObserver?
 
-    init(pid: pid_t, ownerRef: Unmanaged<BrowserURLChangeObserver>) {
+    @MainActor
+    init(pid: pid_t, owner: BrowserURLChangeObserver) {
         self.pid = pid
-        self.ownerRef = ownerRef
+        self.owner = owner
     }
 }
 
@@ -35,6 +36,13 @@ private struct BrowserURLObserverFocusedWindowRefresh: @unchecked Sendable {
     /// The window whose title changes are observed: the entry's before the
     /// refresh, the focused window after it.
     var observedWindow: AXUIElement?
+}
+
+private struct BrowserURLObserverCleanup: @unchecked Sendable {
+    let observer: AXObserver
+    let appElement: AXUIElement
+    let focusedWindow: AXUIElement?
+    let context: BrowserURLObserverPidContext
 }
 
 /// At most one refresh in flight; requests that arrive meanwhile collapse
@@ -98,6 +106,31 @@ final class BrowserURLChangeObserver {
         qos: .utility
     )
 
+    private nonisolated static let appLevelNotifications: [String] = [
+        kAXFocusedWindowChangedNotification,
+        kAXFocusedUIElementChangedNotification,
+        kAXMainWindowChangedNotification,
+        kAXTitleChangedNotification,
+    ]
+
+    deinit {
+        if let launchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(launchObserver)
+        }
+        if let terminateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(terminateObserver)
+        }
+        for entry in entries.values {
+            entry.debounceTask?.cancel()
+            Self.detachAndCleanUp(BrowserURLObserverCleanup(
+                observer: entry.observer,
+                appElement: entry.appElement,
+                focusedWindow: entry.focusedWindowElement,
+                context: entry.context
+            ))
+        }
+    }
+
     func start() {
         guard launchObserver == nil else { return }
         log.info("start()")
@@ -154,15 +187,15 @@ final class BrowserURLChangeObserver {
         pendingRegistrations.insert(pid)
         let generation = registrationGeneration
         let bundleIdentifier = app.bundleIdentifier
-        let ownerRef = Unmanaged.passUnretained(self)
-        Self.registrationQueue.async {
+        let context = BrowserURLObserverPidContext(pid: pid, owner: self)
+        Self.registrationQueue.async { [weak self] in
             let result = Self.makeRegistration(
                 pid: pid,
                 bundleIdentifier: bundleIdentifier,
-                ownerRef: ownerRef
+                context: context
             )
-            Task { @MainActor in
-                ownerRef.takeUnretainedValue().completeRegistration(result, generation: generation)
+            Task { @MainActor [weak self] in
+                self?.completeRegistration(result, generation: generation)
             }
         }
     }
@@ -170,7 +203,7 @@ final class BrowserURLChangeObserver {
     private nonisolated static func makeRegistration(
         pid: pid_t,
         bundleIdentifier: String?,
-        ownerRef: Unmanaged<BrowserURLChangeObserver>
+        context: BrowserURLObserverPidContext
     ) -> BrowserURLObserverRegistrationResult {
         let appElement = AXUIElementCreateApplication(pid)
         var axObserver: AXObserver?
@@ -179,15 +212,8 @@ final class BrowserURLChangeObserver {
             return .failure(pid: pid, bundleIdentifier: bundleIdentifier, status: createStatus)
         }
 
-        let context = BrowserURLObserverPidContext(pid: pid, ownerRef: ownerRef)
         let refcon = Unmanaged.passUnretained(context).toOpaque()
 
-        let appLevelNotifications: [String] = [
-            kAXFocusedWindowChangedNotification,
-            kAXFocusedUIElementChangedNotification,
-            kAXMainWindowChangedNotification,
-            kAXTitleChangedNotification,
-        ]
         for name in appLevelNotifications {
             _ = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
         }
@@ -221,6 +247,14 @@ final class BrowserURLChangeObserver {
             guard generation == registrationGeneration,
                   pendingRegistrations.remove(registration.pid) != nil,
                   entries[registration.pid] == nil else {
+                Self.registrationQueue.async {
+                    Self.removeNotifications(
+                        observer: registration.observer,
+                        appElement: registration.appElement,
+                        focusedWindow: registration.focusedWindowElement,
+                        context: registration.context
+                    )
+                }
                 return
             }
 
@@ -250,11 +284,92 @@ final class BrowserURLChangeObserver {
         pendingRegistrations.remove(pid)
         guard let entry = entries.removeValue(forKey: pid) else { return }
         entry.debounceTask?.cancel()
-        CFRunLoopRemoveSource(
-            CFRunLoopGetMain(),
-            AXObserverGetRunLoopSource(entry.observer),
-            .defaultMode
+        Self.detachAndCleanUp(BrowserURLObserverCleanup(
+            observer: entry.observer,
+            appElement: entry.appElement,
+            focusedWindow: entry.focusedWindowElement,
+            context: entry.context
+        ))
+    }
+
+    struct InstalledTestEntry {
+        let source: CFRunLoopSource
+        weak var context: AnyObject?
+    }
+
+    func installEntryForTesting(pid: pid_t) -> InstalledTestEntry? {
+        var axObserver: AXObserver?
+        guard AXObserverCreate(pid, Self.axCallback, &axObserver) == .success,
+              let observer = axObserver else {
+            return nil
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        let context = BrowserURLObserverPidContext(pid: pid, owner: self)
+        let source = AXObserverGetRunLoopSource(observer)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        entries[pid] = Entry(
+            pid: pid,
+            observer: observer,
+            appElement: appElement,
+            context: context,
+            focusedWindowElement: nil,
+            debounceTask: nil
         )
+        return InstalledTestEntry(source: source, context: context)
+    }
+
+    nonisolated static func drainRegistrationQueueForTesting() {
+        registrationQueue.sync {}
+    }
+
+    private nonisolated static func detachAndCleanUp(_ cleanup: BrowserURLObserverCleanup) {
+        let scheduleNotificationRemoval: @Sendable () -> Void = {
+            Self.registrationQueue.async {
+                Self.removeNotifications(
+                    observer: cleanup.observer,
+                    appElement: cleanup.appElement,
+                    focusedWindow: cleanup.focusedWindow,
+                    context: cleanup.context
+                )
+            }
+        }
+
+        if Thread.isMainThread {
+            CFRunLoopRemoveSource(
+                CFRunLoopGetMain(),
+                AXObserverGetRunLoopSource(cleanup.observer),
+                .defaultMode
+            )
+            scheduleNotificationRemoval()
+        } else {
+            DispatchQueue.main.async {
+                CFRunLoopRemoveSource(
+                    CFRunLoopGetMain(),
+                    AXObserverGetRunLoopSource(cleanup.observer),
+                    .defaultMode
+                )
+                scheduleNotificationRemoval()
+            }
+        }
+    }
+
+    private nonisolated static func removeNotifications(
+        observer: AXObserver,
+        appElement: AXUIElement,
+        focusedWindow: AXUIElement?,
+        context: BrowserURLObserverPidContext
+    ) {
+        for name in appLevelNotifications {
+            _ = AXObserverRemoveNotification(observer, appElement, name as CFString)
+        }
+        if let focusedWindow {
+            _ = AXObserverRemoveNotification(
+                observer,
+                focusedWindow,
+                kAXTitleChangedNotification as CFString
+            )
+        }
+        _ = context
     }
 
     private nonisolated static func focusedWindow(of appElement: AXUIElement) -> AXUIElement? {
@@ -354,10 +469,9 @@ final class BrowserURLChangeObserver {
         guard let refconPointer else { return }
         let ctx = Unmanaged<BrowserURLObserverPidContext>.fromOpaque(refconPointer).takeUnretainedValue()
         let pid = ctx.pid
-        let ownerRef = ctx.ownerRef
         let notificationName = notification as String
         Task { @MainActor in
-            ownerRef.takeUnretainedValue().handleAXEvent(pid: pid, notification: notificationName)
+            ctx.owner?.handleAXEvent(pid: pid, notification: notificationName)
         }
     }
 }

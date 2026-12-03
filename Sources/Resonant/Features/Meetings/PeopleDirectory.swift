@@ -476,10 +476,10 @@ final class PersonAvatarManager {
 
     nonisolated static func avatarTint(for seed: String) -> Color {
         let palette: [Color] = [
-            SettingsPalette.semanticBlue,
-            SettingsPalette.semanticGreen,
-            SettingsPalette.semanticAmber,
-            SettingsPalette.semanticRed,
+            Color(red: 0.22, green: 0.52, blue: 0.93),
+            Color(red: 0.27, green: 0.67, blue: 0.44),
+            Color(red: 0.89, green: 0.59, blue: 0.16),
+            Color(red: 0.74, green: 0.28, blue: 0.24),
             Color(red: 0.49, green: 0.36, blue: 0.85),
             Color(red: 0.13, green: 0.62, blue: 0.68),
         ]

@@ -69,9 +69,11 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     /// (write/mix error). The recording will end up discarded by `finish()` —
     /// callers should surface this to the user before that happens silently.
     var onCaptureFailed: (@Sendable (String) -> Void)?
+    nonisolated(unsafe) var onBeforeMixForTesting: (@Sendable () -> Void)?
 
     init(
         sessionID: UUID,
+        directory: URL? = nil,
         startedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
         channelsToRecord: Set<Channel> = [.mic, .system]
     ) throws {
@@ -88,7 +90,7 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         self.writeScratchBuffer = writeScratch
         self.silenceScratchBuffer = silenceScratch
 
-        let root = AppSupportPaths.resonantRoot()
+        let root = (directory ?? AppSupportPaths.resonantRoot())
             .appendingPathComponent("meetings-active/audio", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
@@ -344,6 +346,7 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     }
 
     private func mixTracks() throws {
+        onBeforeMixForTesting?()
         let micInput = try AVAudioFile(forReading: micURL)
         let systemInput = try AVAudioFile(forReading: systemURL)
         let mixOutput = try Self.makeFile(at: mixURL, format: format)
@@ -351,7 +354,10 @@ final class MeetingAudioRecorder: @unchecked Sendable {
 
         guard let micBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize),
               let systemBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize),
-              let outputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize)
+              let outputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize),
+              let mic = micBuffer.floatChannelData?[0],
+              let system = systemBuffer.floatChannelData?[0],
+              let output = outputBuffer.floatChannelData?[0]
         else {
             throw MeetingAudioRecorderError.bufferAllocationFailed
         }
@@ -360,40 +366,39 @@ final class MeetingAudioRecorder: @unchecked Sendable {
             micBuffer.frameLength = 0
             systemBuffer.frameLength = 0
 
-            // `read(into:)` throws at end of file rather than returning zero
-            // frames, so stop reading each track once it is exhausted.
+            // `read(into:frameCount:)` throws at end of file rather than returning
+            // zero frames, so stop reading each track once it is exhausted.
             if micInput.framePosition < micInput.length {
-                try micInput.read(into: micBuffer)
+                let remaining = AVAudioFrameCount(min(AVAudioFramePosition(chunkSize), micInput.length - micInput.framePosition))
+                try micInput.read(into: micBuffer, frameCount: remaining)
             }
             if systemInput.framePosition < systemInput.length {
-                try systemInput.read(into: systemBuffer)
+                let remaining = AVAudioFrameCount(min(AVAudioFramePosition(chunkSize), systemInput.length - systemInput.framePosition))
+                try systemInput.read(into: systemBuffer, frameCount: remaining)
             }
 
-            let frameCount = max(micBuffer.frameLength, systemBuffer.frameLength)
+            let micCount = Int(micBuffer.frameLength)
+            let systemCount = Int(systemBuffer.frameLength)
+            let frameCount = max(micCount, systemCount)
             guard frameCount > 0 else { break }
 
-            outputBuffer.frameLength = frameCount
-            let output = outputBuffer.floatChannelData![0]
-            let mic = micBuffer.floatChannelData?[0]
-            let system = systemBuffer.floatChannelData?[0]
+            outputBuffer.frameLength = AVAudioFrameCount(frameCount)
+            let commonCount = min(micCount, systemCount)
 
-            for index in 0..<Int(frameCount) {
-                let micSample: Float
-                if index < Int(micBuffer.frameLength), let mic {
-                    micSample = mic[index]
-                } else {
-                    micSample = 0
-                }
-
-                let systemSample: Float
-                if index < Int(systemBuffer.frameLength), let system {
-                    systemSample = system[index]
-                } else {
-                    systemSample = 0
-                }
-
-                let mixed = (micSample + systemSample) * 0.5
+            for index in 0..<commonCount {
+                let mixed = (mic[index] + system[index]) * 0.5
                 output[index] = min(1, max(-1, mixed))
+            }
+            if micCount > commonCount {
+                for index in commonCount..<micCount {
+                    let mixed = (mic[index] + 0) * 0.5
+                    output[index] = min(1, max(-1, mixed))
+                }
+            } else if systemCount > commonCount {
+                for index in commonCount..<systemCount {
+                    let mixed = (0 + system[index]) * 0.5
+                    output[index] = min(1, max(-1, mixed))
+                }
             }
 
             try mixOutput.write(from: outputBuffer)
@@ -415,6 +420,7 @@ final class MeetingAudioRecorder: @unchecked Sendable {
     }
 
     private func discardUnlocked() {
+        didFinalize = true
         micFile = nil
         systemFile = nil
         cleanupStemFiles()

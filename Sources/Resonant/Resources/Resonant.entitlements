@@ -15,6 +15,9 @@
          and the shipped app never sees your meetings. -->
     <key>com.apple.security.personal-information.calendars</key>
     <true/>
+    <!-- Hardened runtime: required for Apple Events (Apple Notes backup sync, app automation). -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
     <key>com.apple.security.network.client</key>
     <true/>
 </dict>

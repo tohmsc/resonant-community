@@ -228,29 +228,60 @@ final class AuthManager {
     }
 
     nonisolated static func cloudTokenIssuer(from token: String?) -> String? {
+        guard let payload = cloudTokenPayload(from: token) else {
+            return nil
+        }
+
+        return (payload["iss"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+    }
+
+    nonisolated static func cloudTokenSubjectUserID(from token: String?) -> String? {
+        guard let payload = cloudTokenPayload(from: token),
+              let subject = (payload["sub"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfEmpty else {
+            return nil
+        }
+
+        return subject
+            .split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }?
+            .nilIfEmpty
+    }
+
+    private nonisolated static func cloudTokenPayload(from token: String?) -> [String: Any]? {
+        decodeJWTJSONSegment(at: 1, in: token)
+    }
+
+    private nonisolated static func cloudTokenHeader(from token: String?) -> [String: Any]? {
+        decodeJWTJSONSegment(at: 0, in: token)
+    }
+
+    private nonisolated static func decodeJWTJSONSegment(at segmentIndex: Int, in token: String?) -> [String: Any]? {
         guard let token = ConvexClient.convexBearerToken(from: token) else {
             return nil
         }
 
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
+        guard parts.count == 3, parts.indices.contains(segmentIndex) else { return nil }
 
-        var payload = String(parts[1])
+        var segment = String(parts[segmentIndex])
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
-        let paddingCount = (4 - payload.count % 4) % 4
+        let paddingCount = (4 - segment.count % 4) % 4
         if paddingCount > 0 {
-            payload += String(repeating: "=", count: paddingCount)
+            segment += String(repeating: "=", count: paddingCount)
         }
 
-        guard let payloadData = Data(base64Encoded: payload),
-              let jsonObject = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+        guard let segmentData = Data(base64Encoded: segment),
+              let jsonObject = try? JSONSerialization.jsonObject(with: segmentData) as? [String: Any] else {
             return nil
         }
 
-        return (jsonObject["iss"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty
+        return jsonObject
     }
 
     nonisolated static func isCloudTokenCompatible(
@@ -351,11 +382,114 @@ final class AuthManager {
     enum RefreshOutcome: Equatable, Sendable {
         /// New tokens for the same session.
         case refreshed
-        /// The session couldn't be refreshed (it may have been signed out).
+        /// Refresh could not complete because of a transient transport/server
+        /// error; the existing session and refresh token were preserved so a
+        /// later attempt can recover.
+        case transientFailure
+        /// The session was definitively rejected (or had no refresh token) and
+        /// could not be refreshed.
         case failed
         /// The session was signed out or replaced before the refresh finished;
         /// nothing was done to the session that is current now.
         case superseded
+    }
+
+    /// Whether a token-refresh failure proves the stored refresh token is no
+    /// longer valid and the session should be signed out.
+    ///
+    /// Convex Auth receives `refreshToken` in the `auth:signIn` action body
+    /// (with no `Authorization` header) and signals invalid/revoked tokens via
+    /// HTTP 200 `{ value: { tokens: null } }` (`.missingTokens`) or an explicit
+    /// Convex auth/parse server error. Transport errors (`URLError`, including
+    /// proxy/platform `.userAuthenticationRequired`) and non-2xx HTTP responses
+    /// (proxy/WAF 401/403, 429, 5xx) do not prove Convex rejected the refresh
+    /// token, so they return `false` to preserve the session until recovery.
+    nonisolated static func shouldInvalidateSession(afterRefreshError error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+
+        if error is URLError {
+            return false
+        }
+
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return false
+        }
+
+        if let remoteError = error as? ConvexAuthRemoteError {
+            switch remoteError {
+            case .missingTokens, .invalidRefreshToken:
+                return true
+            case .httpError, .missingCurrentUser, .invalidCredentials, .invalidVerificationCode, .invalidRedirectURL, .missingOAuthRedirect:
+                return false
+            case .serverError(let message):
+                return isRefreshRejectionMessage(message)
+            }
+        }
+
+        if case ConvexError.sessionExpired = error {
+            return true
+        }
+
+        return false
+    }
+
+    /// Whether a failure in the post-rotation `users:getCurrentUser` lookup
+    /// proves the account itself is gone rather than a transient/intermediary
+    /// failure. Because `performRefresh` already rotated the server-side
+    /// refresh token, only definitive missing-account responses sign out here.
+    nonisolated static func shouldInvalidateSession(afterPostRefreshUserLookupError error: Error) -> Bool {
+        if let remoteError = error as? ConvexAuthRemoteError {
+            switch remoteError {
+            case .missingCurrentUser:
+                return true
+            case .serverError(let message):
+                let lower = message.lowercased()
+                return lower.contains("authenticated account not found")
+                    || lower.contains("user not found")
+                    || lower.contains("account not found")
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Matches only explicit refresh-token / session / account rejections from
+    /// Convex `auth:signIn`. Generic JWT/auth-header infrastructure errors
+    /// (`InvalidAuthHeader`, `Could not parse JWT`, `Unauthorized`, etc.) are
+    /// deliberately excluded because `refreshSession` sends no `Authorization`
+    /// header or access JWT.
+    private nonisolated static func isRefreshRejectionMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let directMatches = [
+            "invalid refresh token",
+            "can't parse refresh token",
+            "cannot parse refresh token",
+            "malformed refresh token",
+            "invalid session",
+            "session expired",
+            "session revoked",
+            "revoked session",
+            "session not found",
+            "expired session",
+            "authenticated account not found",
+            "invalidsecret",
+            "invalid credentials",
+            "invalid account",
+            "user not found",
+            "account not found",
+        ]
+        if directMatches.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if lower.contains("refresh token"),
+           ["invalid", "expired", "revoked", "reused", "not found", "parse"].contains(where: { lower.contains($0) }) {
+            return true
+        }
+        return false
     }
 
     // MARK: - Resume session
@@ -833,7 +967,7 @@ final class AuthManager {
 
         if let remoteError = error as? ConvexAuthRemoteError {
             switch remoteError {
-            case .serverError(let message), .httpError(let message):
+            case .serverError(let message), .httpError(let message, _):
                 return message.localizedCaseInsensitiveContains("redirect")
             case .invalidRedirectURL, .missingOAuthRedirect:
                 return true
@@ -994,10 +1128,28 @@ final class AuthManager {
                 return true
             }
 
+            let tokens: ConvexAuthTokens
             do {
                 try Task.checkCancellation()
-                let tokens = try await performRefresh(refreshToken)
+                tokens = try await performRefresh(refreshToken)
+            } catch is CancellationError {
+                return .superseded
+            } catch {
+                // A refresh for a session that is already gone must not sign
+                // out whoever is signed in now.
                 guard stillCurrent() else { return .superseded }
+                if Self.shouldInvalidateSession(afterRefreshError: error) {
+                    NSLog("Failed to refresh Convex auth session: %@", error.localizedDescription)
+                    self.logout(sessionExpiredMessage: "Your session expired. Sign in again.")
+                    return .failed
+                }
+                NSLog("Transient error refreshing Convex auth session (preserving session): %@", error.localizedDescription)
+                return .transientFailure
+            }
+
+            guard stillCurrent() else { return .superseded }
+
+            do {
                 try await self.applyAuthenticatedSession(
                     tokens,
                     expectedSessionGeneration: startSessionGeneration,
@@ -1007,12 +1159,25 @@ final class AuthManager {
             } catch is CancellationError {
                 return .superseded
             } catch {
-                // A refresh for a session that is already gone must not sign
-                // out whoever is signed in now.
                 guard stillCurrent() else { return .superseded }
-                NSLog("Failed to refresh Convex auth session: %@", error.localizedDescription)
-                self.logout(sessionExpiredMessage: "Your session expired. Sign in again.")
-                return .failed
+                if Self.shouldInvalidateSession(afterPostRefreshUserLookupError: error) {
+                    NSLog("Failed to verify user after Convex auth refresh: %@", error.localizedDescription)
+                    self.logout(sessionExpiredMessage: "Your session expired. Sign in again.")
+                    return .failed
+                }
+                // `performRefresh` already rotated the server-side refresh token.
+                // Persist the newly minted tokens for the existing session so a
+                // transient `currentUser` outage doesn't strand the client with an
+                // already-spent refresh token.
+                if self.commitRefreshedTokensWithoutUserLookup(
+                    tokens,
+                    expectedSessionGeneration: startSessionGeneration
+                ) {
+                    NSLog("Persisted refreshed Convex tokens despite transient user lookup error: %@", error.localizedDescription)
+                    return .refreshed
+                }
+                NSLog("Transient error verifying user after Convex auth refresh (preserving session): %@", error.localizedDescription)
+                return .transientFailure
             }
         }
 
@@ -1026,6 +1191,119 @@ final class AuthManager {
         return outcomeForCaller(outcome, expectedSessionID: expectedSessionID)
     }
 
+    /// Persists tokens returned by a successful refresh when the follow-up
+    /// `currentUser` lookup failed transiently. Fails closed unless the access
+    /// token is a structurally valid, signed, unexpired Convex JWT whose `iss`,
+    /// `aud`, and `sub` match the current app environment and signed-in user.
+    private func commitRefreshedTokensWithoutUserLookup(
+        _ tokens: ConvexAuthTokens,
+        expectedSessionGeneration: UInt64,
+        now: Date = .now
+    ) -> Bool {
+        guard sessionGeneration == expectedSessionGeneration,
+              isLoggedIn,
+              let currentSessionID = activeSessionID,
+              let currentUserID = activeSessionUserID,
+              currentUserID == userId else {
+            return false
+        }
+
+        guard let normalizedBearerToken = ConvexClient.convexBearerToken(from: tokens.token),
+              !tokens.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+
+        let expectedCloudURL = AppRuntime.appEnvironment.convexCloudURL()
+        guard Self.isUsableFallbackRefreshAccessToken(
+            normalizedBearerToken,
+            expectedUserID: currentUserID,
+            expectedConvexCloudURL: expectedCloudURL,
+            now: now
+        ) else {
+            return false
+        }
+
+        sessionGeneration &+= 1
+        persistSessionID(currentSessionID, for: currentUserID)
+        sessionExpiredMessage = nil
+        authToken = normalizedBearerToken
+        cloudAuthToken = normalizedBearerToken
+        refreshToken = tokens.refreshToken
+        settings.authToken = normalizedBearerToken
+        settings.cloudAuthToken = normalizedBearerToken
+        settings.refreshToken = tokens.refreshToken
+        return true
+    }
+
+    /// Generous clock-skew allowance for fallback access-token `exp` sanity
+    /// checks. Convex access tokens live 1 hour and are minted over TLS by the
+    /// refresh response itself; tolerating up to 24 hours of fast client clock
+    /// skew prevents dropping genuine rotated tokens while still rejecting
+    /// ancient or garbage `exp` claims (e.g. `exp: 1`).
+    nonisolated static let fallbackAccessTokenClockSkewTolerance: TimeInterval = 24 * 60 * 60
+
+    nonisolated static func isUsableFallbackRefreshAccessToken(
+        _ token: String,
+        expectedUserID: String,
+        expectedConvexCloudURL: URL,
+        now: Date = .now
+    ) -> Bool {
+        guard let normalized = ConvexClient.convexBearerToken(from: token),
+              let header = cloudTokenHeader(from: normalized),
+              let alg = (header["alg"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+              alg.lowercased() != "none",
+              let payload = cloudTokenPayload(from: normalized) else {
+            return false
+        }
+
+        // Fail closed on missing or non-URL issuer (unlike `isCloudTokenCompatible`,
+        // which is fail-open for legacy tokens without an issuer).
+        guard let issuer = cloudTokenIssuer(from: normalized),
+              let issuerHost = URL(string: issuer)?.host?.lowercased(),
+              !issuerHost.isEmpty,
+              isCloudTokenCompatible(normalized, expectedConvexCloudURL: expectedConvexCloudURL) else {
+            return false
+        }
+
+        guard cloudTokenSubjectUserID(from: normalized) == expectedUserID else {
+            return false
+        }
+
+        // Convex Auth access JWTs target audience "convex" (or "convex-auth" in
+        // newer generations), encoded either as a string or an array of strings.
+        let allowedAudiences: Set<String> = ["convex", "convex-auth"]
+        let hasValidAudience: Bool
+        if let audience = (payload["aud"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            hasValidAudience = allowedAudiences.contains(audience)
+        } else if let audiences = payload["aud"] as? [String] {
+            hasValidAudience = audiences.contains {
+                allowedAudiences.contains($0.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        } else {
+            hasValidAudience = false
+        }
+        guard hasValidAudience else {
+            return false
+        }
+
+        // Must carry a numeric (non-boolean) `exp` claim within the clock-skew window.
+        let expiration: TimeInterval
+        if payload["exp"] is Bool {
+            return false
+        } else if let expDouble = payload["exp"] as? Double {
+            expiration = expDouble
+        } else if let expInt = payload["exp"] as? Int {
+            expiration = TimeInterval(expInt)
+        } else {
+            return false
+        }
+        guard expiration + fallbackAccessTokenClockSkewTolerance > now.timeIntervalSince1970 else {
+            return false
+        }
+
+        return true
+    }
+
     /// A refresh outcome as the caller for `expectedSessionID` should see it
     /// once it resumes: if a different session has started meanwhile, the
     /// refresh is `.superseded` for it. `.failed` stands while the session is
@@ -1034,6 +1312,8 @@ final class AuthManager {
         switch outcome {
         case .refreshed:
             return activeSessionID == expectedSessionID ? .refreshed : .superseded
+        case .transientFailure:
+            return activeSessionID == expectedSessionID ? .transientFailure : .superseded
         case .failed:
             return activeSessionID == expectedSessionID || activeSessionID == nil ? .failed : .superseded
         case .superseded:

@@ -1,0 +1,1436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Resonant Indicator</title>
+<!--
+  Resonant for Windows: floating on-screen recording indicator, word-learning
+  prompt, paste hint, and meeting strip inside a transparent topmost WebView2 window.
+-->
+<style>
+  :root {
+    --glass: rgba(20, 23, 28, .88);
+    --glass-hi: rgba(26, 30, 37, .95);
+    --edge: rgba(255, 255, 255, .11);
+    --edge-strong: rgba(255, 255, 255, .18);
+    --ink: #f5f6f8;
+    --ink-2: rgba(245, 246, 248, .74);
+    --ink-3: rgba(245, 246, 248, .50);
+    --live: #ff4d55;
+    --accent: #38bdf8;
+    --lock: #60a5fa;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    /* Fluent flyout elevation, a touch deeper so it reads over dark apps too. */
+    --shadow: 0 8px 16px rgba(0, 0, 0, .36), 0 0 2px rgba(0, 0, 0, .24);
+    /* Fluent radii: 4px controls, 8px overlays and cards. */
+    --r-ctl: 4px;
+    --r-ovl: 8px;
+    --ease: cubic-bezier(.2, 0, 0, 1);
+    --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    color-scheme: dark;
+  }
+  html, body { margin: 0; height: 100%; background: transparent !important; overflow: hidden; }
+  body {
+    font: 500 13px/1.35 var(--font);
+    color: var(--ink);
+    pointer-events: none;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: "tnum";
+  }
+  * { box-sizing: border-box; }
+  .interactive, .interactive * { pointer-events: auto; }
+  [hidden] { display: none !important; }
+
+  .surface {
+    position: fixed;
+    opacity: 0;
+    transition: opacity .14s var(--ease), transform .20s var(--ease);
+    will-change: transform, opacity;
+  }
+  .surface.on { opacity: 1; }
+  .glass {
+    background: var(--glass);
+    border: 1px solid var(--edge);
+    box-shadow: var(--shadow);
+    -webkit-backdrop-filter: blur(24px) saturate(1.5);
+    backdrop-filter: blur(24px) saturate(1.5);
+  }
+
+  /* Instant 0ms tooltip — no hover delay or open fade */
+  #tip {
+    position: fixed;
+    z-index: 120;
+    pointer-events: none;
+    padding: 4px 8px;
+    border-radius: var(--r-ctl);
+    background: #14171c;
+    border: 1px solid var(--edge-strong);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .55);
+    color: var(--ink);
+    font: 500 11.5px/1.25 var(--font);
+    max-width: 280px;
+    white-space: normal;
+  }
+
+  /* ── Shared waveform & status dots ─────────────────────────────────── */
+  .wave { display: flex; align-items: center; gap: 2px; height: 16px; color: var(--live); flex: none; }
+  .wave i { display: block; width: 2.5px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(.18); transform-origin: center; }
+  .wave.sm { height: 12px; gap: 1.5px; }
+  .wave.sm i { width: 2px; }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--live); flex: none;
+    box-shadow: 0 0 8px color-mix(in srgb, var(--live) 55%, transparent);
+  }
+  .state-idle .dot { background: var(--ink-3); box-shadow: none; }
+  .state-locked .dot { background: var(--lock); box-shadow: 0 0 8px color-mix(in srgb, var(--lock) 65%, transparent); }
+  .state-locked .wave { color: var(--lock); }
+  .state-processing .dot, .state-transcribing .dot { background: var(--accent); animation: breathe 1s ease-in-out infinite; box-shadow: none; }
+  .state-done .dot { background: var(--ok); box-shadow: none; }
+  .state-error .dot { background: var(--warn); box-shadow: none; }
+  @keyframes breathe { 50% { opacity: .35; } }
+  .spinner {
+    width: 13px; height: 13px; border-radius: 50%;
+    border: 1.8px solid rgba(255,255,255,.22); border-top-color: var(--accent);
+    animation: spin .75s linear infinite; flex: none;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .check-ico { color: var(--ok); display: grid; place-items: center; flex: none; }
+
+  /* ── Top Bar ("notch" option on displays without notch) ─────────────── */
+  #notch { top: 0; left: 50%; transform: translate(-50%, -8px); display: grid; justify-items: center; }
+  #notch.on { transform: translate(-50%, 0); }
+  #notch .bar {
+    display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 14px; min-width: 184px; justify-content: space-between;
+    background: #0d0f13; border-radius: 0 0 var(--r-ovl) var(--r-ovl); border: 1px solid var(--edge); border-top: 0; box-shadow: var(--shadow);
+  }
+  #notch .label { color: var(--ink-2); font-size: 12px; font-weight: 600; }
+  #notch .preview {
+    margin-top: 6px; max-width: min(560px, 86vw); padding: 7px 12px; border-radius: var(--r-ovl);
+    color: var(--ink); font-size: 12.5px; line-height: 1.35; text-align: center;
+    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  }
+
+  /* ── Bottom Pill (Classic / Compact / Minimal + Mic Popover) ───────── */
+  #pill {
+    bottom: 18px; left: 50%;
+    transform: translate(-50%, 8px) scale(.98);
+    display: flex; flex-direction: column; align-items: center;
+    max-width: calc(100vw - 16px);
+  }
+  #pill.on { transform: translate(-50%, 0) scale(1); }
+  #pill .body {
+    border-radius: var(--r-ovl);
+    padding: 8px 12px;
+    min-width: 260px;
+    max-width: min(680px, calc(100vw - 16px));
+    display: flex; flex-direction: column; gap: 6px;
+    transition: border-color .15s var(--ease);
+  }
+  #pill.state-idle .body { border-radius: 999px; padding: 6px 12px; min-width: 0; cursor: pointer; }
+  #pill.state-error .body { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  /* A quick confirmation: hugs its one word instead of stretching to the live pill's width. */
+  #pill.state-done .body { min-width: 0; border-radius: var(--r-ovl); padding: 8px 16px 8px 12px; border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  #pill.state-locked .body { border-color: color-mix(in srgb, var(--lock) 45%, transparent); }
+
+  .pill-top { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .pill-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.5px; color: var(--ink-3); min-width: 0; }
+  .pill-left-meta, .pill-right-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+
+  #pill .mode-tag {
+    font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: var(--r-ctl);
+    background: rgba(255,255,255,.08); color: var(--ink-2); flex: none;
+  }
+  #pill.state-locked .mode-tag { background: color-mix(in srgb, var(--lock) 20%, transparent); color: #93c5fd; }
+  #pill .text {
+    color: var(--ink); font-size: 13px; flex: 1; min-width: 110px;
+    max-width: min(460px, 56vw); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    direction: rtl; text-align: left;
+  }
+  #pill .text bdi { direction: ltr; unicode-bidi: plaintext; }
+  #pill .text.errline { direction: ltr; white-space: normal; line-height: 1.3; color: var(--ink); }
+  /* Room for a one-line error at typical lengths instead of a ragged two-line wrap. */
+  #pill.state-error .text { min-width: min(320px, 50vw); }
+  #pill .err-title { color: var(--warn); font-weight: 600; margin-right: 6px; }
+  #pill .timer { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--ink-2); font-weight: 600; flex: none; }
+  #pill .hint { color: var(--ink-3); font-size: 11.5px; white-space: nowrap; }
+
+  .pill-btn {
+    all: unset; height: 24px; padding: 0 8px; border-radius: var(--r-ctl);
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11.5px; font-weight: 600; color: var(--ink-2);
+    background: rgba(255,255,255,.06); cursor: pointer; flex: none;
+  }
+  .pill-btn:hover { background: rgba(255,255,255,.14); color: var(--ink); }
+  .pill-btn.primary { background: var(--ink); color: #111318; }
+  .pill-btn.primary:hover { background: #ffffff; }
+  .pill-btn.stop { background: color-mix(in srgb, var(--live) 22%, transparent); color: #fda4af; }
+  .pill-btn.stop:hover { background: color-mix(in srgb, var(--live) 34%, transparent); color: #ffffff; }
+  .pill-btn.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+
+  .mic-chip {
+    all: unset; height: 24px; padding: 0 8px; border-radius: var(--r-ctl);
+    display: inline-flex; align-items: center; gap: 4px; max-width: 190px;
+    font-size: 11.5px; color: var(--ink-2); cursor: pointer;
+    background: rgba(255,255,255,.05); border: 1px solid transparent;
+  }
+  .mic-chip:hover { background: rgba(255,255,255,.12); color: var(--ink); }
+  .mic-chip.fallback { border-color: color-mix(in srgb, var(--warn) 50%, transparent); color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+  .mic-chip .mic-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #pill .x {
+    all: unset; width: 24px; height: 24px; border-radius: var(--r-ctl);
+    display: grid; place-items: center; color: var(--ink-2); cursor: pointer; flex: none;
+  }
+  #pill .x:hover { background: rgba(255,255,255,.12); color: var(--ink); }
+
+  /* Compact & minimal pill layout adaptations */
+  #pill[data-layout="compact"] .body { border-radius: 999px; padding: 6px 10px 6px 12px; min-width: 0; }
+  #pill[data-layout="compact"] .pill-meta,
+  #pill[data-layout="compact"] .mode-tag { display: none; }
+  #pill[data-layout="compact"].state-error .pill-meta { display: flex; }
+
+  #pill[data-layout="minimal"] .body { border-radius: 999px; padding: 5px 10px; min-width: 0; }
+  #pill[data-layout="minimal"] .pill-meta,
+  #pill[data-layout="minimal"] .mode-tag,
+  #pill[data-layout="minimal"] .text,
+  #pill[data-layout="minimal"] .body .x { display: none; }
+  #pill[data-layout="minimal"].state-error .pill-meta,
+  #pill[data-layout="minimal"].state-error .text { display: flex; }
+
+  .cmd-chip {
+    margin-bottom: 8px;
+    max-width: min(360px, calc(100vw - 24px));
+    padding: 5px 8px 5px 10px;
+    border-radius: 999px;
+    display: flex; align-items: center; gap: 7px;
+    background: var(--glass-hi);
+    border: 1px solid var(--edge-strong);
+    box-shadow: var(--shadow);
+    font-size: 12px; color: var(--ink);
+  }
+  .cmd-chip .cmd-agent {
+    font-size: 10.5px; font-weight: 700; color: var(--ink-2);
+    background: rgba(255,255,255,.10); padding: 1px 6px; border-radius: 999px; flex: none;
+  }
+  .cmd-chip .cmd-note {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  #cmd-reply { bottom: 14px; left: 50%; transform: translate(-50%, 8px); }
+  #cmd-reply.on { transform: translate(-50%, 0); }
+  #cmd-reply .card {
+    width: min(460px, calc(100vw - 20px)); border-radius: var(--r-ovl); padding: 12px 14px 13px;
+    display: grid; gap: 8px; background: var(--glass-hi); position: relative; overflow: hidden;
+  }
+  #cmd-reply.state-error .card { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  #cmd-reply .cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #cmd-reply .cmd-title { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+  #cmd-reply .cmd-badge {
+    font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    background: rgba(255,255,255,.09); color: var(--ink);
+  }
+  #cmd-reply.state-error .cmd-badge { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+  #cmd-reply .cmd-reply-text {
+    font-size: 13px; line-height: 1.4; color: var(--ink);
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 106px; overflow-y: auto; scrollbar-width: thin;
+  }
+  #cmd-reply .acts { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  /* Inline Microphone Switcher Popover (opens upward inside transparent pill window) */
+  #mic-popover {
+    margin-bottom: 8px;
+    width: min(304px, calc(100vw - 24px));
+    max-height: 170px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: none;
+    border-radius: var(--r-ovl);
+    padding: 4px;
+    background: var(--glass-hi);
+    border: 1px solid var(--edge-strong);
+    box-shadow: var(--shadow);
+  }
+  #mic-popover::-webkit-scrollbar { display: none; }
+  .mic-pop-h { font-size: 11px; font-weight: 600; color: var(--ink-3); padding: 4px 8px 5px; }
+  .mic-opt {
+    all: unset; box-sizing: border-box; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; border-radius: var(--r-ctl); font-size: 12px; color: var(--ink-2); cursor: pointer;
+  }
+  .mic-opt:hover { background: rgba(255,255,255,.09); color: var(--ink); }
+  .mic-opt.active { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--ink); font-weight: 600; }
+  .mic-opt-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ── Glass Orb ─────────────────────────────────────────────────────── */
+  #orb {
+    bottom: 84px; left: 50%; transform: translate(-50%, 0) scale(.86);
+    --o: 1; display: grid; place-items: center; cursor: grab;
+  }
+  #orb:active { cursor: grabbing; }
+  #orb.on { transform: translate(-50%, 0) scale(1); opacity: var(--o); }
+  #orb-canvas { display: block; }
+
+  /* ── Micro Indicators (Windows work-area positions) ────────────────── */
+  #caret {
+    width: 11px; height: 11px; border-radius: 50%; background: var(--live);
+    transform: translate(-50%, -50%) scale(.6);
+    box-shadow: 0 0 0 2px rgba(0,0,0,.45), 0 0 12px color-mix(in srgb, var(--live) 75%, transparent);
+  }
+  #caret.on { transform: translate(-50%, -50%) scale(1); }
+
+  /* Bottom bezel hairline above taskbar */
+  #bezel {
+    bottom: 6px; left: 50%; width: 220px; height: 4px; border-radius: 4px;
+    transform: translateX(-50%) scaleX(.4);
+    background: linear-gradient(90deg, transparent, var(--live) 20%, var(--live) 80%, transparent);
+    box-shadow: 0 0 14px var(--live);
+    cursor: pointer;
+  }
+  #bezel.on { transform: translateX(-50%) scaleX(1); }
+
+  /* Bottom-right taskbar tray glyph */
+  #glyph { right: 12px; bottom: 12px; transform: translateY(6px); }
+  #glyph.on { transform: none; }
+  #glyph .body {
+    display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 32px;
+    border-radius: var(--r-ovl); color: var(--live); cursor: pointer;
+  }
+
+  /* Left margin sliver */
+  #sliver {
+    left: 0; top: 50%; width: 5px; height: 28vh; border-radius: 0 4px 4px 0;
+    transform: translate(-4px, -50%);
+    background: linear-gradient(180deg, transparent, var(--live) 18%, var(--live) 82%, transparent);
+    box-shadow: 0 0 16px color-mix(in srgb, var(--live) 70%, transparent);
+    cursor: pointer;
+  }
+  #sliver.on { transform: translate(0, -50%); }
+
+  /* Bottom-left corner chamfer */
+  #chamfer { bottom: 10px; left: 10px; width: 56px; height: 56px; transform: translate(-6px, 6px); cursor: pointer; }
+  #chamfer.on { transform: none; }
+  #chamfer svg { display: block; overflow: visible; filter: drop-shadow(0 0 6px var(--live)); }
+
+  /* Active window top-right pip */
+  #pip {
+    width: 10px; height: 10px; border-radius: 50%; background: var(--live);
+    transform: translate(-50%, -50%) scale(.5);
+    box-shadow: 0 0 0 2px rgba(0,0,0,.45), 0 0 10px var(--live);
+  }
+  #pip.on { transform: translate(-50%, -50%) scale(1); }
+
+  /* Shared hover callout near micro styles / glass orb */
+  #callout {
+    position: fixed; z-index: 90; bottom: 52px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: var(--r-ovl);
+    background: var(--glass-hi); border: 1px solid var(--edge-strong); box-shadow: var(--shadow);
+    font-size: 11.5px; color: var(--ink);
+  }
+
+  /* ── Meeting indicators (Bottom-center bar + Right screen-edge tab) ── */
+  #mnotch { bottom: 10px; left: 50%; transform: translate(-50%, 8px); }
+  #mnotch.on { transform: translate(-50%, 0); }
+  #mnotch .bar {
+    display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 8px 0 14px;
+    border-radius: 999px; color: var(--ink);
+  }
+  .m-title { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 12px; }
+  .m-time { font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: .01em; font-size: 12.5px; }
+  .m-mic { color: var(--ink-2); display: grid; place-items: center; }
+  .m-mic.muted { color: var(--warn); }
+  .icon-btn { all: unset; width: 28px; height: 28px; border-radius: var(--r-ctl); display: grid; place-items: center; color: var(--ink-2); cursor: pointer; }
+  .icon-btn:hover { background: rgba(255,255,255,.12); color: var(--ink); }
+  .icon-btn.stop { color: var(--live); }
+  .icon-btn.stop:hover { background: color-mix(in srgb, var(--live) 20%, transparent); color: #ff7a80; }
+  .paused .dot { background: var(--ink-3); box-shadow: none; }
+  .phase-starting .dot, .phase-processing .dot { animation: breathe 1s ease-in-out infinite; }
+
+  #medge { right: 0; top: 50%; transform: translate(8px, -50%); }
+  #medge.on { transform: translate(0, -50%); }
+  #medge .tab { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 8px; border-radius: var(--r-ovl) 0 0 var(--r-ovl); border-right: 0; color: var(--ink); }
+  #medge .m-time { writing-mode: vertical-rl; transform: rotate(180deg); font-size: 12px; }
+  #medge .more { display: none; flex-direction: column; gap: 4px; }
+  #medge:hover .more, #medge:focus-within .more { display: flex; }
+
+  /* ── Word Learning Card + Paste Hint Toast ─────────────────────────── */
+  #learn, #hint { bottom: 14px; left: 50%; transform: translate(-50%, 8px); }
+  #learn.on, #hint.on { transform: translate(-50%, 0); }
+  #learn .card {
+    width: min(390px, calc(100vw - 20px)); border-radius: var(--r-ovl); padding: 12px 16px;
+    display: grid; gap: 8px; background: var(--glass-hi); position: relative; overflow: hidden;
+  }
+  #learn .q { font-size: 12.5px; color: var(--ink-2); font-weight: 600; }
+  #learn .pair { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; min-width: 0; }
+  #learn .pair s { color: var(--ink-3); text-decoration-thickness: 1px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #learn .pair b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+  #learn .pair svg { flex: none; color: var(--ink-3); }
+  #learn .meta { font-size: 12px; color: var(--ink-3); }
+  #learn .acts { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .btn { all: unset; height: 28px; padding: 0 12px; border-radius: var(--r-ctl); font-weight: 600; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .btn.p { background: var(--ink); color: #111318; }
+  .btn.p:hover { background: #ffffff; }
+  .btn.g { color: var(--ink-2); background: rgba(255,255,255,.07); }
+  .btn.g:hover { background: rgba(255,255,255,.14); color: var(--ink); }
+
+  #hint .toast {
+    display: flex; align-items: center; gap: 12px; border-radius: var(--r-ovl); padding: 8px 8px 8px 16px;
+    max-width: min(500px, calc(100vw - 20px)); background: var(--glass-hi); position: relative; overflow: hidden;
+  }
+  #hint .hint-text { color: var(--ink); font-size: 12.5px; white-space: nowrap; }
+  #hint-kbd { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex: none; }
+  kbd {
+    font: 600 11px/1 var(--font); padding: 3px 6px; border-radius: var(--r-ctl);
+    background: rgba(255,255,255,.11); border: 1px solid var(--edge-strong); border-bottom-width: 2px; color: var(--ink);
+  }
+  .countdown-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+    background: color-mix(in srgb, var(--accent) 70%, transparent);
+    transform-origin: left center;
+  }
+
+  .btn:focus-visible, .icon-btn:focus-visible, .pill-btn:focus-visible, .mic-chip:focus-visible, .mic-opt:focus-visible, #pill .x:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 1px;
+  }
+
+  /* Center Glass Orb inside its dedicated small square window */
+  @media (max-height: 250px) {
+    #orb { top: 50%; bottom: auto; transform: translate(-50%, -50%) scale(.86); }
+    #orb.on { transform: translate(-50%, -50%) scale(1); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .surface { transition: opacity .1s linear; }
+    .spinner, .dot { animation: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<div id="tip" hidden></div>
+
+<!-- dictation -->
+<div id="notch" class="surface" aria-live="polite">
+  <div class="bar"><span class="dot"></span><span class="label">Listening</span><span class="wave sm" data-bars="9"></span></div>
+  <div class="preview glass" hidden></div>
+</div>
+
+<div id="pill" class="surface interactive" data-layout="classic" aria-live="polite">
+  <div id="mic-popover" hidden role="listbox" aria-label="Choose microphone"></div>
+  <div id="cmd-note-chip" class="cmd-chip" hidden>
+    <span class="cmd-agent" id="cmd-chip-agent">Agent</span>
+    <span class="cmd-note" id="cmd-chip-note">Working…</span>
+    <button class="x" type="button" data-action="command.cancel" aria-label="Cancel command" data-win-tip="Cancel agent run (Esc)">
+      <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div class="body glass">
+    <div class="pill-top">
+      <span class="dot" id="pill-dot"></span>
+      <span class="spinner" id="pill-spin" hidden></span>
+      <span class="check-ico" id="pill-check" hidden>
+        <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.5L5.5 10.5L11.5 3.5"/></svg>
+      </span>
+      <span class="mode-tag" id="pill-mode" hidden>Dictation</span>
+      <span class="text"><span class="err-title" id="pill-err-title" hidden></span><bdi></bdi></span>
+      <span class="timer" id="pill-timer" hidden>0:00</span>
+      <span class="wave" id="pill-wave" data-bars="11"></span>
+      <button class="pill-btn primary" id="pill-err-btn" type="button" hidden></button>
+      <button class="pill-btn primary" id="pill-stop-btn" type="button" data-action="dictation.stop" hidden data-win-tip="Finish and insert dictation">Done</button>
+      <button class="x" id="pill-close-btn" type="button" data-action="dictation.cancel" aria-label="Cancel dictation" data-win-tip="Cancel dictation (Esc)">
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="pill-meta" id="pill-meta">
+      <div class="pill-left-meta">
+        <span class="hint" id="pill-hint"><kbd>Esc</kbd> to cancel</span>
+        <button class="pill-btn" id="pill-lock-btn" type="button" data-action="dictation.lock" hidden data-win-tip="Keep recording hands-free">Lock hands-free</button>
+      </div>
+      <div class="pill-right-meta">
+        <button class="mic-chip" id="pill-mic-btn" type="button" aria-haspopup="listbox" aria-expanded="false">
+          <span class="mic-ico" aria-hidden="true"></span>
+          <span class="mic-name">Automatic</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="orb" class="surface interactive"><canvas id="orb-canvas" aria-hidden="true"></canvas></div>
+<div id="caret" class="surface"></div>
+<div id="bezel" class="surface interactive"></div>
+<div id="glyph" class="surface interactive"><div class="body glass" data-action="dictation.stop"><span class="dot"></span><span class="wave sm" data-bars="5"></span></div></div>
+<div id="sliver" class="surface interactive"></div>
+<div id="chamfer" class="surface interactive" data-action="dictation.stop">
+  <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true">
+    <path d="M0 14 L42 56" stroke="var(--live)" stroke-width="3" stroke-linecap="round" fill="none"/>
+  </svg>
+</div>
+<div id="pip" class="surface"></div>
+
+<div id="callout" class="interactive" hidden>
+  <span class="dot"></span>
+  <span id="callout-text">Listening</span>
+  <button class="pill-btn stop" type="button" data-action="dictation.stop">Stop</button>
+</div>
+
+<!-- meeting -->
+<div id="mnotch" class="surface interactive">
+  <div class="bar glass">
+    <span class="dot"></span>
+    <span class="m-time">0:00</span>
+    <span class="m-title"></span>
+    <span class="wave sm" data-bars="5" style="color: var(--ink-2)"></span>
+    <span class="m-mic" aria-hidden="true"></span>
+    <button class="icon-btn" type="button" data-action="meeting.togglePause" aria-label="Pause recording" data-win-tip="Pause / Resume"></button>
+    <button class="icon-btn" type="button" data-action="meeting.openCompanion" aria-label="Open Companion" data-win-tip="Open Meeting Companion">
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2" width="9" height="8" rx="1.6"/><path d="M7 2v8"/></svg>
+    </button>
+    <button class="icon-btn stop" type="button" data-action="meeting.stop" aria-label="Stop recording" data-win-tip="Stop meeting recording">
+      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="2" fill="currentColor"/></svg>
+    </button>
+  </div>
+</div>
+
+<div id="medge" class="surface interactive">
+  <div class="tab glass">
+    <span class="dot"></span>
+    <span class="m-time">0:00</span>
+    <span class="m-mic" aria-hidden="true"></span>
+    <div class="more">
+      <button class="icon-btn" type="button" data-action="meeting.togglePause" aria-label="Pause recording" data-win-tip="Pause / Resume"></button>
+      <button class="icon-btn" type="button" data-action="meeting.openCompanion" aria-label="Open Companion" data-win-tip="Open Meeting Companion">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2" width="9" height="8" rx="1.6"/><path d="M7 2v8"/></svg>
+      </button>
+      <button class="icon-btn stop" type="button" data-action="meeting.stop" aria-label="Stop recording" data-win-tip="Stop recording">
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="2" fill="currentColor"/></svg>
+      </button>
+      <button class="icon-btn" type="button" data-action="meeting.open" aria-label="Open meeting window" data-win-tip="Open Resonant">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 2H2.5A.5.5 0 0 0 2 2.5v7a.5.5 0 0 0 .5.5h7a.5.5 0 0 0 .5-.5V7M7 2h3v3M10 2L5.5 6.5"/></svg>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- word learning + paste hint -->
+<div id="learn" class="surface interactive" role="dialog" aria-label="Learn a word">
+  <div class="card glass">
+    <div class="q" id="learn-title">Always write it this way?</div>
+    <div class="pair">
+      <s class="spoken"></s>
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7h10M8 3l4 4-4 4"/></svg>
+      <b class="written"></b>
+    </div>
+    <div class="meta"></div>
+    <div class="acts" id="learn-acts">
+      <button class="btn g" type="button" data-action="wordLearn.suppress" id="learn-suppress">Don’t learn</button>
+      <button class="btn g" type="button" data-action="wordLearn.dismiss" id="learn-dismiss">Not now</button>
+      <button class="btn p" type="button" data-action="wordLearn.save" id="learn-save">Save word</button>
+      <button class="btn g" type="button" data-action="wordLearn.undo" id="learn-undo" hidden>Undo</button>
+    </div>
+    <div class="countdown-bar" id="learn-bar"></div>
+  </div>
+</div>
+
+<div id="hint" class="surface interactive" role="status">
+  <div class="toast glass">
+    <span class="hint-text"></span>
+    <span id="hint-kbd"><kbd>Ctrl</kbd>+<kbd>V</kbd></span>
+    <button class="icon-btn" type="button" data-action="pasteHint.dismiss" aria-label="Dismiss" data-win-tip="Dismiss (Esc)">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+    </button>
+    <div class="countdown-bar" id="hint-bar"></div>
+  </div>
+</div>
+
+<div id="cmd-reply" class="surface interactive" role="dialog" aria-label="Agent reply">
+  <div class="card glass">
+    <div class="cmd-head">
+      <div class="cmd-title">
+        <span class="cmd-badge" id="cmd-reply-agent">Agent</span>
+        <span id="cmd-reply-status">Replied</span>
+      </div>
+      <button class="icon-btn" type="button" data-action="command.dismissReply" aria-label="Dismiss reply" data-win-tip="Dismiss (Esc)">
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="cmd-reply-text" id="cmd-reply-text"></div>
+    <div class="acts">
+      <button class="btn g" type="button" id="cmd-reply-copy" data-action="command.copyReply">Copy</button>
+      <button class="btn g" type="button" id="cmd-reply-paste" data-action="command.pasteReply">Paste</button>
+      <button class="btn g" type="button" id="cmd-reply-open" data-action="command.openReply">Open in Resonant</button>
+    </div>
+    <div class="countdown-bar" id="cmd-reply-bar"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const MIC = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><rect x="4" y="1" width="4" height="6.5" rx="2"/><path d="M2.2 5.8a3.8 3.8 0 0 0 7.6 0M6 9.6V11"/></svg>';
+  const MIC_WARN = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 1.2L10.8 10H1.2L6 1.2z"/><path d="M6 4.8v2.4M6 8.6h.01"/></svg>';
+  const MIC_OFF = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><path d="M8 5V3a2 2 0 0 0-3.8-.9M4 4.5V5.5a2 2 0 0 0 3.2 1.6M2.2 5.8a3.8 3.8 0 0 0 6.1 3M6 9.6V11M1.5 1.5l9 9"/></svg>';
+  const PAUSE = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.5" y="2" width="2.4" height="8" rx=".8" fill="currentColor"/><rect x="7.1" y="2" width="2.4" height="8" rx=".8" fill="currentColor"/></svg>';
+  const PLAY = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3.5 2.2v7.6a.6.6 0 0 0 .9.5l6-3.8a.6.6 0 0 0 0-1L4.4 1.7a.6.6 0 0 0-.9.5z" fill="currentColor"/></svg>';
+
+  for (const w of document.querySelectorAll(".wave")) {
+    const n = Number(w.dataset.bars || 7);
+    for (let i = 0; i < n; i++) w.appendChild(document.createElement("i"));
+  }
+
+  const DICTATION_SURFACES = {
+    notch: "notch", bottomPill: "pill", glassOrb: "orb", caretDot: "caret", bezelSlit: "bezel",
+    menuBarGlyph: "glyph", leftMarginSliver: "sliver", cornerChamfer: "chamfer", windowCornerPip: "pip",
+  };
+  const ALL = ["notch", "pill", "orb", "caret", "bezel", "glyph", "sliver", "chamfer", "pip", "mnotch", "medge", "learn", "hint", "cmd-reply"];
+  const ORB_SIZES = { small: 30, medium: 42, large: 58 };
+  const ORB_OPTICS = {
+    clear:    { clear: 1, absorb: [0.08, 0.05, 0.03], coreA: [0.46, 0.90, 1.00], coreB: [0.84, 0.72, 1.00], caustic: [0.82, 0.96, 1.00] },
+    graphite: { clear: 0, absorb: [1.35, 1.28, 1.15], coreA: [0.68, 0.75, 0.86], coreB: [0.42, 0.48, 0.60], caustic: [0.84, 0.88, 0.95] },
+    blue:     { clear: 0, absorb: [1.85, 0.72, 0.08], coreA: [0.22, 0.76, 1.00], coreB: [0.30, 0.46, 1.00], caustic: [0.58, 0.88, 1.00] },
+    indigo:   { clear: 0, absorb: [1.15, 1.32, 0.12], coreA: [0.42, 0.68, 1.00], coreB: [0.72, 0.34, 1.00], caustic: [0.72, 0.82, 1.00] },
+    violet:   { clear: 0, absorb: [0.76, 1.72, 0.14], coreA: [0.68, 0.54, 1.00], coreB: [0.94, 0.46, 1.00], caustic: [0.90, 0.76, 1.00] },
+    pink:     { clear: 0, absorb: [0.12, 1.65, 0.68], coreA: [1.00, 0.42, 0.64], coreB: [0.90, 0.32, 0.98], caustic: [1.00, 0.74, 0.90] },
+    rose:     { clear: 0, absorb: [0.12, 1.72, 0.92], coreA: [1.00, 0.56, 0.46], coreB: [0.95, 0.28, 0.62], caustic: [1.00, 0.78, 0.84] },
+    amber:    { clear: 0, absorb: [0.10, 0.82, 2.05], coreA: [1.00, 0.86, 0.28], coreB: [1.00, 0.44, 0.12], caustic: [1.00, 0.92, 0.64] },
+    mint:     { clear: 0, absorb: [1.62, 0.10, 0.62], coreA: [0.34, 0.96, 0.82], coreB: [0.24, 0.76, 1.00], caustic: [0.72, 1.00, 0.92] },
+    emerald:  { clear: 0, absorb: [1.78, 0.12, 0.76], coreA: [0.24, 0.92, 0.66], coreB: [0.14, 0.76, 0.70], caustic: [0.68, 1.00, 0.86] },
+    teal:     { clear: 0, absorb: [1.68, 0.18, 0.34], coreA: [0.20, 0.88, 0.82], coreB: [0.24, 0.74, 1.00], caustic: [0.70, 0.98, 0.98] },
+  };
+  const ORB_ERROR_OPTICS = {
+    clear: 0, absorb: [0.12, 1.05, 1.90], coreA: [1.00, 0.72, 0.22], coreB: [0.98, 0.36, 0.36], caustic: [1.00, 0.84, 0.62],
+  };
+
+  const orbReducedMotion = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
+  const orbCanvas = $("orb-canvas");
+  const orbState = { size: "medium", diameter: 42, tint: "clear", opacity: 1, state: "recording", time: 1.65, energy: 0, energyVel: 0, canvasCss: 0, dpr: 0 };
+
+  function syncOrbCanvas(diameter) {
+    if (!orbCanvas) return;
+    const cssBox = Math.ceil(diameter * 2.8);
+    const dpr = Math.min(3, Math.max(window.devicePixelRatio || 1, 2));
+    if (orbState.canvasCss !== cssBox || orbState.dpr !== dpr) {
+      orbState.canvasCss = cssBox;
+      orbState.dpr = dpr;
+      orbCanvas.style.width = cssBox + "px";
+      orbCanvas.style.height = cssBox + "px";
+      orbCanvas.width = Math.round(cssBox * dpr);
+      orbCanvas.height = Math.round(cssBox * dpr);
+    }
+  }
+
+  const ORB_VS = `attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
+  const ORB_FS = `
+    #ifdef GL_FRAGMENT_PRECISION_HIGH
+    precision highp float;
+    #else
+    precision mediump float;
+    #endif
+    uniform vec2 u_res;
+    uniform float u_time, u_energy, u_diameter, u_dpr, u_mode, u_opacity, u_clear;
+    uniform vec3 u_absorb, u_coreA, u_coreB, u_caustic;
+
+    float smin(float a, float b, float k) {
+      float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+      return mix(b, a, h) - k * h * (1.0 - h);
+    }
+    float mapOrb(vec3 p) {
+      float t = u_time, en = u_energy;
+      float isProc = step(1.5, u_mode) * step(u_mode, 2.5);
+      float isErr = step(2.5, u_mode);
+      float isIdle = step(u_mode, 0.5);
+      float swell = 1.0 + 0.09 * en + 0.022 * isProc * sin(t * 2.4) + 0.020 * isErr * sin(t * 4.2);
+      float orbitR = (0.10 + 0.145 * en + 0.04 * isProc - 0.03 * isIdle) * swell;
+      vec3 c0 = vec3(sin(t * 0.72) * 0.035, cos(t * 0.88) * 0.03, 0.0) * swell;
+      vec3 c1 = vec3(cos(t * 1.15 + 0.4), sin(t * 1.42 + 1.2) * 0.88, sin(t * 0.94 + 2.1) * 0.65) * orbitR;
+      vec3 c2 = vec3(sin(t * 1.38 + 2.3), cos(t * 1.06 + 0.7) * 0.92, cos(t * 1.22 + 0.9) * 0.65) * orbitR * 1.06;
+      vec3 c3 = vec3(-cos(t * 0.95 + 4.1) * 0.85, sin(t * 1.54 + 3.4), sin(t * 1.12 + 1.6) * 0.7) * orbitR * 0.92;
+      float d = smin(length(p - c0) - 0.62 * swell, length(p - c1) - (0.37 + 0.04 * en) * swell, 0.44 * swell);
+      d = smin(d, length(p - c2) - (0.35 + 0.03 * en) * swell, 0.44 * swell);
+      d = smin(d, length(p - c3) - 0.31 * swell, 0.42 * swell);
+      float cap = (sin(p.x * 5.2 + t * 2.4) * cos(p.y * 4.8 - t * 1.9) + sin(p.z * 5.6 + t * 2.1) * 0.65)
+        * (0.008 + 0.012 * en + 0.004 * isProc);
+      return d + cap;
+    }
+    vec3 calcNormal(vec3 p) {
+      vec2 e = vec2(0.0022, -0.0022);
+      return normalize(e.xyy * mapOrb(p + e.xyy) + e.yyx * mapOrb(p + e.yyx) + e.yxy * mapOrb(p + e.yxy) + e.xxx * mapOrb(p + e.xxx));
+    }
+    vec3 sampleStudioEnv(vec3 dir, float t) {
+      vec3 d = normalize(dir);
+      vec3 col = vec3(0.015, 0.022, 0.036);
+      float topBox = smoothstep(0.56, 0.67, d.y) * smoothstep(0.92, 0.78, d.y)
+        * smoothstep(0.58, 0.18, abs(d.x + 0.14 - 0.04 * sin(t * 0.7))) * smoothstep(-0.65, 0.35, d.z);
+      col += vec3(3.8, 4.0, 4.4) * topBox;
+      vec3 keyR = normalize(vec3(0.64, 0.56, 0.46));
+      col += vec3(1.8, 2.2, 2.8) * smoothstep(0.86, 0.97, dot(d, keyR));
+      float leftStrip = smoothstep(0.70, 0.94, -d.x) * smoothstep(0.45, 0.0, abs(d.y - 0.08));
+      col += vec3(0.55, 1.15, 1.75) * leftStrip * 0.85;
+      float floorArc = smoothstep(-0.32, -0.48, d.y) * smoothstep(-0.78, -0.60, d.y) * smoothstep(0.02, 0.55, d.x);
+      col += mix(u_caustic, vec3(0.82, 0.92, 1.0), u_clear * 0.5) * floorArc * 1.65;
+      float jewelFloor = smoothstep(-0.14, -0.82, d.y);
+      col += mix(mix(u_coreA, u_coreB, 0.45) * 0.95, vec3(0.26, 0.36, 0.52), u_clear * 0.72) * jewelFloor;
+      return col;
+    }
+    vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+    void main() {
+      vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / (u_diameter * u_dpr);
+      vec3 ro = vec3(0.0, 0.0, 3.0);
+      vec3 rd = normalize(vec3(uv * 0.48, -1.0));
+      float px = 1.6 / (u_diameter * u_dpr);
+      float en = u_energy, isIdle = step(u_mode, 0.5), isProc = step(1.5, u_mode) * step(u_mode, 2.5), isErr = step(2.5, u_mode);
+      float shadowD = length((uv - vec2(0.04, -0.26)) * vec2(0.84, 1.50));
+      float ambShadow = exp(-shadowD * shadowD * 4.5) * 0.50;
+      float causticD = length((uv - vec2(0.10, -0.34)) * vec2(1.02, 1.68));
+      float causticPool = exp(-causticD * causticD * 8.2) * (mix(0.36, 0.22, u_clear) + 0.28 * en);
+      float voiceHalo = exp(-dot(uv, uv) * 3.4) * (0.10 * isProc + 0.24 * en);
+      vec3 bgRgb = u_caustic * causticPool + mix(u_coreA, u_coreB, 0.45) * voiceHalo;
+      float bgAlpha = clamp(ambShadow + causticPool * 0.62 + voiceHalo * 0.50, 0.0, 0.74);
+      float b = dot(ro, rd), h = b * b - (dot(ro, ro) - 1.18 * 1.18);
+      if (h < 0.0) { gl_FragColor = vec4(pow(aces(bgRgb), vec3(1.0 / 2.2)), bgAlpha * u_opacity); return; }
+      float tStart = max(0.0, -b - sqrt(h)), tEnd = -b + sqrt(h), tRay = tStart, minDist = 10.0, tMinDist = tStart;
+      bool hit = false;
+      for (int i = 0; i < 48; i++) {
+        float d = mapOrb(ro + rd * tRay);
+        if (d < minDist) { minDist = d; tMinDist = tRay; }
+        if (d < 0.0012) { hit = true; break; }
+        tRay += d * 0.92;
+        if (tRay > tEnd) break;
+      }
+      if (!hit && minDist > px * 1.25) { gl_FragColor = vec4(pow(aces(bgRgb), vec3(1.0 / 2.2)), bgAlpha * u_opacity); return; }
+      float cov = hit ? 1.0 : smoothstep(px * 1.25, 0.0, minDist);
+      vec3 p1 = ro + rd * (hit ? tRay : tMinDist), n1 = calcNormal(p1);
+      float cosI = max(dot(-rd, n1), 0.0), bezel = pow(1.0 - cosI, 1.65), fresnel = 0.03 + 0.97 * pow(1.0 - cosI, 4.6);
+      vec3 reflCol = sampleStudioEnv(reflect(rd, n1), u_time);
+      vec3 rIn = refract(rd, n1, 1.0 / 1.515), pOut = p1 + rIn * 1.35;
+      float sPrev = 0.02, sCurr = 0.085;
+      for (int j = 0; j < 24; j++) {
+        if (mapOrb(p1 + rIn * sCurr) > 0.0) {
+          float lo = sPrev, hi = sCurr;
+          for (int k = 0; k < 4; k++) { float mid = 0.5 * (lo + hi); if (mapOrb(p1 + rIn * mid) > 0.0) hi = mid; else lo = mid; }
+          pOut = p1 + rIn * 0.5 * (lo + hi); break;
+        }
+        sPrev = sCurr; sCurr += 0.072;
+      }
+      float thick = clamp(length(pOut - p1), 0.05, 1.75);
+      vec3 n2 = -calcNormal(pOut), refrCol = vec3(0.0), normSum = vec3(0.0);
+      for (int s = 0; s < 6; s++) {
+        float f = float(s) / 5.0;
+        vec3 rOut = refract(rIn, n2, mix(1.460, 1.585, f));
+        float tir = step(dot(rOut, rOut), 0.0001);
+        vec3 envS = sampleStudioEnv(mix(rOut, reflect(rIn, n2), tir), u_time) * mix(1.0, 1.20, tir);
+        vec3 w = clamp(vec3(1.35 - f * 2.2, 1.45 - abs(f - 0.5) * 2.7, (f - 0.12) * 1.9), 0.0, 1.0);
+        refrCol += envS * w; normSum += w;
+      }
+      refrCol /= max(normSum, vec3(0.001));
+      float innerMeniscus = smoothstep(0.50, 0.84, 1.0 - cosI) * smoothstep(0.995, 0.88, 1.0 - cosI);
+      refrCol *= (1.0 - 0.34 * innerMeniscus);
+      vec3 glassBody = refrCol * exp(-thick * u_absorb * mix(0.32, 0.92, bezel));
+      vec3 pMid = 0.5 * (p1 + pOut);
+      float ribbon = pow(abs(sin(pMid.x * 4.4 + pMid.y * 3.8 - u_time * 2.5 + cos(pMid.z * 4.8 + u_time * 1.8))), 7.0);
+      float waveMask = exp(-dot(pMid, pMid) * 3.5) * (0.04 * (1.0 - isIdle) + 0.72 * en);
+      vec3 fluidEmit = mix(u_coreA, u_coreB, 0.5 + 0.5 * sin(pMid.x * 3.0 + u_time)) * ribbon * waveMask * mix(0.75, 1.15, 1.0 - u_clear);
+      if (isProc > 0.5) {
+        float arc = mod(atan(p1.y, p1.x) - u_time * 3.6 + 6.283185, 6.283185);
+        fluidEmit += mix(u_caustic, vec3(1.0), 0.65) * smoothstep(1.9, 0.0, arc) * smoothstep(0.24, 0.50, length(p1.xy)) * smoothstep(0.74, 0.54, length(p1.xy)) * 1.25;
+      }
+      if (isErr > 0.5) {
+        float stem = length(vec2(uv.x, max(0.0, abs(uv.y - 0.055) - 0.095))) - 0.022;
+        float dotE = length(uv - vec2(0.0, -0.105)) - 0.024;
+        fluidEmit += vec3(1.0, 0.94, 0.86) * (1.0 - smoothstep(0.0, px * 0.85, min(stem, dotE))) * 1.45;
+      }
+      float specPin = pow(max(dot(n1, normalize(normalize(vec3(-0.48, 0.72, 0.64)) - rd)), 0.0), 320.0) * 3.8;
+      float innerCaustic = smoothstep(0.32, 0.78, dot(n1.xy, normalize(vec2(0.55, -0.78)))) * (1.0 - cosI);
+      vec3 col = pow(aces(mix(glassBody, reflCol, fresnel * 0.92) + fluidEmit + u_caustic * innerCaustic * (0.34 + 0.28 * en) + vec3(specPin)), vec3(1.0 / 2.2));
+      float glassAlpha = clamp(mix(0.34, 0.18, u_clear) + fresnel * 0.68 + innerMeniscus * 0.28 + clamp(specPin * 0.30 + reflCol.r * fresnel * 0.45, 0.0, 0.72) + ribbon * waveMask * 0.35, 0.0, 0.99);
+      gl_FragColor = vec4(mix(pow(aces(bgRgb), vec3(1.0 / 2.2)), col, cov), mix(bgAlpha, glassAlpha, cov) * u_opacity);
+    }
+  `;
+
+  function compileShader(gl, type, src) {
+    const sh = gl.createShader(type);
+    if (!sh) return null;
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) { gl.deleteShader(sh); return null; }
+    return sh;
+  }
+
+  function createOrbRenderer(canvas) {
+    if (!canvas) return null;
+    const opts = { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true, antialias: false, depth: false, stencil: false, powerPreference: "high-performance" };
+    const gl = canvas.getContext("webgl2", opts) || canvas.getContext("webgl", opts);
+    if (!gl) return null;
+    const vs = compileShader(gl, gl.VERTEX_SHADER, ORB_VS);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, ORB_FS);
+    if (!vs || !fs) return null;
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, "a_pos");
+    const u = {};
+    for (const name of ["u_res", "u_time", "u_energy", "u_diameter", "u_dpr", "u_mode", "u_opacity", "u_clear", "u_absorb", "u_coreA", "u_coreB", "u_caustic"]) {
+      u[name] = gl.getUniformLocation(prog, name);
+    }
+    return {
+      render(w, h, dpr, diam, opt, mode, t, en, op) {
+        gl.viewport(0, 0, w, h);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(prog);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+        gl.uniform2f(u.u_res, w, h);
+        gl.uniform1f(u.u_time, t);
+        gl.uniform1f(u.u_energy, en);
+        gl.uniform1f(u.u_diameter, diam);
+        gl.uniform1f(u.u_dpr, dpr);
+        gl.uniform1f(u.u_mode, mode);
+        gl.uniform1f(u.u_opacity, op);
+        gl.uniform1f(u.u_clear, opt.clear);
+        gl.uniform3f(u.u_absorb, opt.absorb[0], opt.absorb[1], opt.absorb[2]);
+        gl.uniform3f(u.u_coreA, opt.coreA[0], opt.coreA[1], opt.coreA[2]);
+        gl.uniform3f(u.u_coreB, opt.coreB[0], opt.coreB[1], opt.coreB[2]);
+        gl.uniform3f(u.u_caustic, opt.caustic[0], opt.caustic[1], opt.caustic[2]);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.flush();
+      }
+    };
+  }
+
+  const orbGl = createOrbRenderer(orbCanvas);
+  const orbFallback2d = !orbGl && orbCanvas ? orbCanvas.getContext("2d") : null;
+
+  function drawGlassOrb(t, lvInput) {
+    if (!orbCanvas) return;
+    syncOrbCanvas(orbState.diameter);
+    const st = orbState.state;
+    const isErr = st === "error", isProc = st === "processing" || st === "transcribing", isIdle = st === "idle";
+    const mode = isErr ? 3 : isProc ? 2 : isIdle ? 0 : 1;
+    const opt = isErr ? ORB_ERROR_OPTICS : (ORB_OPTICS[orbState.tint] || ORB_OPTICS.clear);
+    const lv = clamp01(lvInput);
+    if (orbGl) {
+      orbGl.render(orbCanvas.width, orbCanvas.height, orbState.dpr, orbState.diameter, opt, mode, t, lv, orbState.opacity);
+      return;
+    }
+    if (orbFallback2d) {
+      const box = orbState.canvasCss, dpr = orbState.dpr, cx = box * 0.5, cy = box * 0.5, R = orbState.diameter * 0.5;
+      orbFallback2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+      orbFallback2d.clearRect(0, 0, box, box);
+      const c = opt.coreA.map((v) => Math.round(v * 255));
+      const g = orbFallback2d.createRadialGradient(cx - R * 0.3, cy - R * 0.35, R * 0.08, cx, cy, R);
+      g.addColorStop(0, "rgba(255,255,255,0.92)");
+      g.addColorStop(0.55, `rgba(${c[0]},${c[1]},${c[2]},0.65)`);
+      g.addColorStop(1, "rgba(255,255,255,0.28)");
+      orbFallback2d.fillStyle = g;
+      orbFallback2d.beginPath();
+      orbFallback2d.arc(cx, cy, R, 0, Math.PI * 2);
+      orbFallback2d.fill();
+    }
+  }
+
+  let current = { kind: "hidden" };
+  let targetLevel = 0, level = 0, phase = 0, live = false;
+  let micPickerOpen = false;
+  let pillTimerStart = null;
+  let countdownRaf = null;
+  const shown = new Set();
+
+  function show(ids) {
+    for (const id of ALL) {
+      const el = $(id), on = ids.includes(id);
+      if (on && !shown.has(id)) {
+        el.hidden = false;
+        requestAnimationFrame(() => el.classList.add("on"));
+        shown.add(id);
+      } else if (!on && shown.has(id)) {
+        el.classList.remove("on");
+        shown.delete(id);
+        setTimeout(() => { if (!shown.has(id)) el.hidden = true; }, 190);
+      } else if (!on) el.hidden = true;
+    }
+    if (!shown.has("pill") && micPickerOpen) {
+      micPickerOpen = false;
+      $("mic-popover").hidden = true;
+    }
+    queueRegions();
+  }
+
+  const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+  const fmt = (s) => {
+    s = Math.max(0, Math.floor(Number(s) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    return h ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+  };
+  function setAccent(hue, state) {
+    let c = "#38bdf8";
+    if (state === "error") c = "#fbbf24";
+    else if (state === "done") c = "#34d399";
+    else if (typeof hue === "number" && isFinite(hue)) {
+      const deg = (hue >= 0 && hue <= 1) ? hue * 360 : ((hue % 360) + 360) % 360;
+      c = `hsl(${deg} 88% 62%)`;
+    }
+    document.documentElement.style.setProperty("--accent", c);
+  }
+  function stateClass(el, prefix, value) {
+    for (const c of [...el.classList]) if (c.startsWith(prefix)) el.classList.remove(c);
+    if (value) el.classList.add(prefix + value);
+  }
+
+  // Instant 0ms tooltip engine for [data-win-tip]
+  const tipEl = $("tip");
+  function showTipFor(el) {
+    const msg = el?.getAttribute?.("data-win-tip");
+    if (!msg) { tipEl.hidden = true; return; }
+    tipEl.textContent = msg;
+    tipEl.hidden = false;
+    const r = el.getBoundingClientRect();
+    const tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
+    const left = Math.max(6, Math.min(innerWidth - tw - 6, r.left + r.width / 2 - tw / 2));
+    const top = r.top > th + 10 ? r.top - th - 6 : r.bottom + 6;
+    tipEl.style.left = Math.round(left) + "px";
+    tipEl.style.top = Math.round(top) + "px";
+  }
+  document.addEventListener("pointerover", (e) => {
+    const t = e.target.closest?.("[data-win-tip]");
+    if (t) showTipFor(t); else tipEl.hidden = true;
+  });
+  document.addEventListener("pointerout", (e) => {
+    if (!e.relatedTarget || !e.relatedTarget.closest?.("[data-win-tip]")) tipEl.hidden = true;
+  });
+
+  function renderMicPopover(s) {
+    const pop = $("mic-popover");
+    const mics = Array.isArray(s.availableMics) ? s.availableMics : [];
+    const sel = s.micSelection || "automatic";
+    pop.innerHTML = "";
+    const hdr = document.createElement("div");
+    hdr.className = "mic-pop-h";
+    hdr.textContent = "Switch microphone";
+    pop.appendChild(hdr);
+
+    const opts = [{ id: "automatic", name: "Automatic (System default)" }, ...mics];
+    for (const m of opts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mic-opt" + (sel === m.id ? " active" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", sel === m.id ? "true" : "false");
+      btn.dataset.micId = m.id;
+      const span = document.createElement("span");
+      span.className = "mic-opt-name";
+      span.textContent = m.name + (m.isDefault ? " (Default)" : "");
+      btn.appendChild(span);
+      if (sel === m.id) {
+        const chk = document.createElement("span");
+        chk.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.5l2.5 2.5L10 3"/></svg>';
+        btn.appendChild(chk);
+      }
+      pop.appendChild(btn);
+    }
+    pop.hidden = !micPickerOpen;
+    $("pill-mic-btn").setAttribute("aria-expanded", micPickerOpen ? "true" : "false");
+  }
+
+  function renderPill(s, st, text) {
+    const p = $("pill");
+    const locked = !!s.locked;
+    const isIdle = st === "idle";
+    const isProc = st === "processing" || st === "transcribing";
+    const isDone = st === "done";
+    const isErr = st === "error";
+    const isLive = st === "recording" || st === "listening";
+
+    p.dataset.layout = ["compact", "classic", "minimal"].includes(s.bottomPillLayout) ? s.bottomPillLayout : "classic";
+    p.classList.toggle("state-locked", locked && isLive);
+    p.querySelector(".body").dataset.action = isIdle ? "startDictation" : "";
+
+    $("pill-dot").hidden = isProc || isDone;
+    $("pill-spin").hidden = !isProc;
+    $("pill-check").hidden = !isDone;
+    $("pill-wave").hidden = !isLive;
+
+    const isCmdProc = isProc && s.mode === "command";
+    const cmdNote = (s.commandStepNote || s.processingStage || "").trim();
+    const cmdAgent = (s.commandAgentName || "").trim();
+    const stepCount = Number(s.commandStepCount) || 0;
+    const modeTag = $("pill-mode");
+    if (isIdle || isDone || isErr) {
+      modeTag.hidden = true;
+    } else if (locked) {
+      modeTag.textContent = "Locked";
+      modeTag.hidden = false;
+    } else if (s.mode === "memo") {
+      modeTag.textContent = "Memo";
+      modeTag.hidden = false;
+    } else if (s.mode === "command") {
+      modeTag.textContent = cmdAgent || "Command";
+      modeTag.hidden = false;
+    } else {
+      modeTag.hidden = true;
+    }
+
+    const chip = $("cmd-note-chip");
+    const showMinimalChip = isCmdProc && p.dataset.layout === "minimal" && (cmdNote || cmdAgent);
+    chip.hidden = !showMinimalChip;
+    if (showMinimalChip) {
+      $("cmd-chip-agent").textContent = cmdAgent || "Command";
+      $("cmd-chip-note").textContent = stepCount > 1 && cmdNote ? `${cmdNote} · ${stepCount}` : (cmdNote || "Running…");
+    }
+
+    const errTitle = $("pill-err-title");
+    if (isErr && s.errorTitle) {
+      errTitle.textContent = s.errorTitle + ":";
+      errTitle.hidden = false;
+    } else {
+      errTitle.hidden = true;
+    }
+
+    const bdi = p.querySelector(".text bdi");
+    const hk = s.hotkeyLabel || "Right Alt";
+    if (isIdle) {
+      bdi.textContent = `Ready · ${hk}`;
+    } else if (isDone) {
+      bdi.textContent = s.doneText || "Inserted";
+    } else if (isProc) {
+      const stageText = isCmdProc ? (cmdNote || "Sending…") : (s.processingStage || "Transcribing…");
+      bdi.textContent = isCmdProc && stepCount > 1 ? `${stageText} · Step ${stepCount}` : stageText;
+    } else if (isErr) {
+      bdi.textContent = text;
+    } else {
+      bdi.textContent = text || "Listening…";
+    }
+    p.querySelector(".text").classList.toggle("errline", isErr);
+
+    const timerEl = $("pill-timer");
+    if (isLive) {
+      if (pillTimerStart === null) pillTimerStart = performance.now() - (Number(s.elapsedSeconds) || 0) * 1000;
+      const secs = Math.max(Number(s.elapsedSeconds) || 0, Math.floor((performance.now() - pillTimerStart) / 1000));
+      timerEl.textContent = fmt(secs);
+      timerEl.hidden = false;
+    } else {
+      pillTimerStart = null;
+      timerEl.hidden = true;
+    }
+
+    const errBtn = $("pill-err-btn");
+    if (isErr && s.errorActionLabel && s.errorActionKind) {
+      errBtn.textContent = s.errorActionLabel;
+      errBtn.dataset.action =
+        s.errorActionKind === "openAudioSettings" ? "error.openAudioSettings"
+        : s.errorActionKind === "openModelsSettings" ? "error.openModelsSettings"
+        : "dictation.retry";
+      errBtn.hidden = false;
+    } else {
+      errBtn.hidden = true;
+    }
+
+    const stopBtn = $("pill-stop-btn");
+    stopBtn.hidden = !(isLive && (locked || s.hotkeyMode === "toggle"));
+    const closeBtn = $("pill-close-btn");
+    closeBtn.hidden = isIdle || isDone || (isProc && !isCmdProc);
+    closeBtn.dataset.action = isCmdProc ? "command.cancel" : "dictation.cancel";
+    closeBtn.setAttribute("aria-label", isCmdProc ? "Cancel command" : "Cancel dictation");
+    closeBtn.setAttribute("data-win-tip", isCmdProc ? "Cancel agent run (Esc)" : "Cancel dictation (Esc)");
+
+    if (!isLive && micPickerOpen) {
+      micPickerOpen = false;
+    }
+
+    const hintEl = $("pill-hint");
+    hintEl.innerHTML = isLive
+      ? (locked ? '<kbd>Esc</kbd> to cancel · Done to insert' : '<kbd>Esc</kbd> to cancel')
+      : isErr ? '<kbd>Esc</kbd> to dismiss'
+      : isIdle ? `Press <kbd>${hk.replace(/</g, "&lt;")}</kbd> or click` : "";
+    hintEl.hidden = isProc || isDone;
+
+    const lockBtn = $("pill-lock-btn");
+    lockBtn.hidden = !(isLive && !locked && s.hotkeyMode !== "toggle");
+
+    const micBtn = $("pill-mic-btn");
+    const micName = s.micName || (s.micSelection === "automatic" ? "Automatic" : s.micSelection) || "Default mic";
+    const isFallback = !!s.micFallback;
+    micBtn.classList.toggle("fallback", isFallback);
+    micBtn.querySelector(".mic-ico").innerHTML = isFallback ? MIC_WARN : MIC;
+    micBtn.querySelector(".mic-name").textContent = micName;
+    if (isFallback && s.micUnavailableName) {
+      micBtn.setAttribute("data-win-tip", `Preferred "${s.micUnavailableName}" unavailable — fell back to ${micName}. Click to switch.`);
+    } else if (isFallback) {
+      micBtn.setAttribute("data-win-tip", `Using fallback microphone: ${micName}. Click to switch.`);
+    } else {
+      micBtn.setAttribute("data-win-tip", `Microphone: ${micName}. Click to switch.`);
+    }
+    micBtn.hidden = isProc || isDone;
+
+    $("pill-meta").hidden = isProc || isDone;
+    if (micPickerOpen) renderMicPopover(s); else $("mic-popover").hidden = true;
+  }
+
+  function renderDictation(s) {
+    const style = DICTATION_SURFACES[s.style] ? s.style : "bottomPill";
+    const id = DICTATION_SURFACES[style];
+    const st = String(s.state || "recording");
+    setAccent(s.hue, st);
+    targetLevel = clamp01(s.level);
+    live = st === "recording" || st === "listening";
+    const text = st === "error" ? (s.errorMessage || "Something went wrong") : (s.previewText || "");
+    for (const k of Object.values(DICTATION_SURFACES)) stateClass($(k), "state-", st);
+
+    if (id === "notch") {
+      const label = $("notch").querySelector(".label");
+      const cmdPrefix = s.mode === "command" && s.commandAgentName ? `${s.commandAgentName}: ` : "";
+      const stageLabel = s.mode === "command" && (s.commandStepNote || s.processingStage)
+        ? `${cmdPrefix}${s.commandStepNote || s.processingStage}`
+        : (s.processingStage || "Transcribing");
+      label.textContent = st === "error" ? "Couldn’t dictate" : st === "done" ? (s.doneText || "Inserted") : live ? (s.locked ? "Locked" : "Listening") : stageLabel;
+      label.classList.toggle("errline", st === "error");
+      const pv = $("notch").querySelector(".preview");
+      pv.textContent = text; pv.hidden = !text;
+    } else if (id === "pill") {
+      renderPill(s, st, text);
+    } else if (id === "orb") {
+      const o = $("orb");
+      orbState.size = s.glassOrbSize || "medium";
+      orbState.diameter = ORB_SIZES[orbState.size] || ORB_SIZES.medium;
+      orbState.tint = s.glassOrbTint || "clear";
+      orbState.state = st;
+      const op = Number(s.glassOrbOpacity);
+      orbState.opacity = isFinite(op) && s.glassOrbOpacity != null ? Math.max(.35, Math.min(1, op)) : 1;
+      o.style.setProperty("--o", String(orbState.opacity));
+      o.setAttribute("data-win-tip", live ? `${s.micName || "Mic"} · Click to stop or drag` : "Click to start dictation");
+      syncOrbCanvas(orbState.diameter);
+      drawGlassOrb(orbState.time, Math.max(orbState.energy, live ? clamp01(s.level) * 0.78 : 0));
+    } else if (id === "caret") {
+      const c = s.caret && isFinite(s.caret.x) ? s.caret : { x: innerWidth / 2, y: innerHeight - 120 };
+      Object.assign($("caret").style, { left: c.x + 12 + "px", top: c.y + "px" });
+    } else if (id === "pip") {
+      const r = s.windowRect && isFinite(s.windowRect.x) ? s.windowRect : { x: 0, y: 0, width: innerWidth, height: innerHeight };
+      Object.assign($("pip").style, { left: r.x + r.width - 14 + "px", top: r.y + 14 + "px" });
+    }
+    show([id]);
+  }
+
+  function renderMeeting(s) {
+    const id = s.style === "notch" ? "mnotch" : "medge";
+    const el = $(id);
+    const paused = !!s.paused, muted = !!s.muted;
+    setAccent(s.hue, "recording");
+    targetLevel = paused || muted ? 0 : clamp01(s.level);
+    live = !paused;
+    el.classList.toggle("paused", paused);
+    stateClass(el, "phase-", s.phase ? String(s.phase) : "");
+    for (const t of el.querySelectorAll(".m-time")) t.textContent = paused ? "Paused" : fmt(s.durationSeconds);
+    const title = el.querySelector(".m-title"); if (title) { title.textContent = s.title || ""; title.hidden = !s.title; }
+    for (const m of el.querySelectorAll(".m-mic")) {
+      m.innerHTML = muted ? MIC_OFF : MIC;
+      m.classList.toggle("muted", muted);
+      m.setAttribute("data-win-tip", muted ? "Microphone muted" : "Microphone active");
+    }
+    for (const b of el.querySelectorAll('[data-action="meeting.togglePause"]')) {
+      b.innerHTML = paused ? PLAY : PAUSE;
+      b.setAttribute("aria-label", paused ? "Resume recording" : "Pause recording");
+    }
+    show([id]);
+  }
+
+  function startCountdown(barEl, durationMs, containerEl) {
+    if (countdownRaf) cancelAnimationFrame(countdownRaf);
+    if (!barEl || !durationMs || durationMs <= 0) { if (barEl) barEl.style.transform = "scaleX(0)"; return; }
+    let remaining = durationMs, lastTs = performance.now();
+    const tick = (now) => {
+      const paused = containerEl?.matches?.(":hover");
+      if (!paused) remaining = Math.max(0, remaining - (now - lastTs));
+      lastTs = now;
+      barEl.style.transform = `scaleX(${(remaining / durationMs).toFixed(4)})`;
+      if (remaining > 0 && !containerEl.hidden) countdownRaf = requestAnimationFrame(tick);
+    };
+    countdownRaf = requestAnimationFrame(tick);
+  }
+
+  function renderWordLearn(s) {
+    const el = $("learn");
+    const autoLearned = s.wordLearnKind === "autoLearned";
+    $("learn-title").textContent = autoLearned ? "Added to your dictionary" : "Always write it this way?";
+    el.querySelector(".spoken").textContent = s.spoken || "";
+    el.querySelector(".written").textContent = s.written || "";
+    const n = Number(s.count) || 0;
+    el.querySelector(".meta").textContent = autoLearned
+      ? "Resonant auto-learned this spelling from your edit."
+      : n > 1 ? `You’ve corrected this ${n} times.` : "Resonant will use your spelling from now on.";
+    $("learn-save").hidden = autoLearned;
+    $("learn-suppress").hidden = autoLearned;
+    $("learn-dismiss").textContent = autoLearned ? "Done" : "Not now";
+    $("learn-undo").hidden = !autoLearned;
+    live = false; targetLevel = 0;
+    show(["learn"]);
+    startCountdown($("learn-bar"), Number(s.wordLearnDurationMs) || 6500, el);
+  }
+
+  function renderPasteHint(s) {
+    const el = $("hint");
+    el.querySelector(".hint-text").textContent = s.text || "Copied to clipboard. Press to paste:";
+    $("hint-kbd").hidden = s.pasteHintKind === "pasted";
+    live = false; targetLevel = 0;
+    show(["hint"]);
+    startCountdown($("hint-bar"), 4500, el);
+  }
+
+  let replyDismissTimer = null;
+  function renderCommandReply(s) {
+    const el = $("cmd-reply");
+    const isErr = s.state === "error";
+    const isLong = !!s.commandReplyIsLong;
+    el.classList.toggle("state-error", isErr);
+    $("cmd-reply-agent").textContent = s.commandAgentName || "Agent";
+    $("cmd-reply-status").textContent = isErr ? "Error" : "Replied";
+    $("cmd-reply-text").textContent = s.commandReplyText || "";
+    $("cmd-reply-copy").hidden = isErr;
+    $("cmd-reply-paste").hidden = isErr;
+    const openBtn = $("cmd-reply-open");
+    openBtn.classList.toggle("p", isLong);
+    openBtn.classList.toggle("g", !isLong);
+    live = false; targetLevel = 0;
+    show(["cmd-reply"]);
+    const ms = isLong ? 12000 : 8000;
+    startCountdown($("cmd-reply-bar"), ms, el);
+    if (replyDismissTimer) clearInterval(replyDismissTimer);
+    let rem = ms, lastTick = performance.now();
+    replyDismissTimer = setInterval(() => {
+      if (!shown.has("cmd-reply")) { clearInterval(replyDismissTimer); replyDismissTimer = null; return; }
+      const now = performance.now();
+      if (!el.matches(":hover")) rem = Math.max(0, rem - (now - lastTick));
+      lastTick = now;
+      if (rem <= 0) {
+        clearInterval(replyDismissTimer);
+        replyDismissTimer = null;
+        post({ indicatorAction: "command.dismissReply" });
+      }
+    }, 200);
+  }
+
+  function update(input) {
+    let s = input;
+    if (typeof s === "string") { try { s = JSON.parse(s); } catch { return; } }
+    if (!s || typeof s !== "object") return;
+    current = s;
+    switch (s.kind) {
+      case "dictation": renderDictation(s); break;
+      case "meeting": renderMeeting(s); break;
+      case "wordLearn": renderWordLearn(s); break;
+      case "pasteHint": renderPasteHint(s); break;
+      case "commandReply": renderCommandReply(s); break;
+      default: live = false; targetLevel = 0; micPickerOpen = false; $("callout").hidden = true; show([]);
+    }
+  }
+  window.__resonantIndicatorUpdate = update;
+
+  function post(obj) {
+    try { window.chrome?.webview?.postMessage(JSON.stringify(obj)); } catch { /* not hosted */ }
+  }
+
+  // Click actions + Mic Switcher
+  document.addEventListener("click", (e) => {
+    const micOpt = e.target.closest?.(".mic-opt");
+    if (micOpt) {
+      const micId = micOpt.dataset.micId;
+      micPickerOpen = false;
+      $("mic-popover").hidden = true;
+      if (micId) post({ indicatorAction: "mic.select", micId });
+      queueRegions(true);
+      return;
+    }
+    if (e.target.closest?.("#pill-mic-btn")) {
+      micPickerOpen = !micPickerOpen;
+      renderMicPopover(current);
+      queueRegions(true);
+      return;
+    }
+    const b = e.target.closest?.("[data-action]");
+    if (!b || !b.dataset.action) return;
+    const action = b.dataset.action;
+    const extra = action.startsWith("wordLearn.")
+      ? { spoken: current.spoken, written: current.written }
+      : action === "command.openReply"
+        ? { itemId: current.commandItemId || null }
+        : {};
+    post({ indicatorAction: action, ...extra });
+  });
+
+  // Escape closes Mic Picker first without canceling live dictation
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (micPickerOpen) {
+      e.preventDefault();
+      micPickerOpen = false;
+      $("mic-popover").hidden = true;
+      queueRegions(true);
+      return;
+    }
+    if (shown.has("learn")) post({ indicatorAction: "wordLearn.dismiss" });
+    else if (shown.has("hint")) post({ indicatorAction: "pasteHint.dismiss" });
+    else if (shown.has("cmd-reply")) post({ indicatorAction: "command.dismissReply" });
+    else if (shown.has("pill")) {
+      const isCmdProc = current.mode === "command" && (current.state === "processing" || current.state === "transcribing");
+      post({ indicatorAction: isCmdProc ? "command.cancel" : "dictation.cancel" });
+    }
+  });
+
+  // Micro indicator hover callout + Glass Orb click/drag
+  for (const id of ["bezel", "glyph", "sliver", "chamfer"]) {
+    $(id).addEventListener("mouseenter", () => {
+      if (current.kind !== "dictation") return;
+      const mode = current.locked ? "Locked" : current.mode === "memo" ? "Memo" : "Listening";
+      const mic = current.micName ? ` · ${current.micName}` : "";
+      $("callout-text").textContent = `${mode}${mic}`;
+      $("callout").hidden = false;
+      queueRegions(true);
+    });
+    $(id).addEventListener("mouseleave", (e) => {
+      if (!e.relatedTarget?.closest?.("#callout")) {
+        $("callout").hidden = true;
+        queueRegions(true);
+      }
+    });
+  }
+  $("callout").addEventListener("mouseleave", () => { $("callout").hidden = true; queueRegions(true); });
+
+  let orbDrag = null;
+  $("orb").addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    orbDrag = { sx: e.screenX, sy: e.screenY, moved: false };
+    $("orb").setPointerCapture?.(e.pointerId);
+  });
+  $("orb").addEventListener("pointermove", (e) => {
+    if (!orbDrag) return;
+    if (Math.hypot(e.screenX - orbDrag.sx, e.screenY - orbDrag.sy) > 5) orbDrag.moved = true;
+  });
+  $("orb").addEventListener("pointerup", (e) => {
+    if (!orbDrag) return;
+    const moved = orbDrag.moved;
+    orbDrag = null;
+    if (moved) {
+      const aw = Math.max(800, screen.availWidth || 1920), ah = Math.max(600, screen.availHeight || 1080);
+      const nx = Math.max(0.02, Math.min(0.98, e.screenX / aw));
+      const ny = Math.max(0.05, Math.min(0.95, 1.0 - (e.screenY / ah)));
+      post({ indicatorAction: "orb.move", x: nx, y: ny });
+    } else {
+      post({ indicatorAction: current.state === "idle" ? "startDictation" : "dictation.stop" });
+    }
+  });
+
+  // Hit-testing interactive regions so transparent background passes clicks through
+  let regionsTimer = null, lastRegions = "";
+  function flushRegions() {
+    regionsTimer = null;
+    const rects = [];
+    for (const id of shown) {
+      const el = $(id);
+      if (!el.classList.contains("interactive")) continue;
+      for (const hit of el.querySelectorAll("button, .card, .toast, .tab, .bar, .body, .cmd-chip, #mic-popover, #orb-canvas, svg")) {
+        if (hit.hidden || hit.offsetParent === null) continue;
+        const r = hit.getBoundingClientRect();
+        if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+      }
+      if (id === "bezel" || id === "sliver") {
+        const r = el.getBoundingClientRect();
+        if (r.width && r.height) rects.push({ x: Math.round(r.left) - 4, y: Math.round(r.top) - 4, width: Math.round(r.width) + 8, height: Math.round(r.height) + 8 });
+      }
+    }
+    if (!$("callout").hidden) {
+      const r = $("callout").getBoundingClientRect();
+      if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+    }
+    const json = JSON.stringify(rects);
+    if (json !== lastRegions) { lastRegions = json; post({ indicatorRegions: rects }); }
+  }
+  function queueRegions(immediate = false) {
+    if (immediate) { if (regionsTimer) { clearTimeout(regionsTimer); regionsTimer = null; } flushRegions(); return; }
+    if (regionsTimer) return;
+    regionsTimer = setTimeout(flushRegions, 40);
+  }
+  addEventListener("resize", () => queueRegions());
+  new MutationObserver(() => queueRegions()).observe(document.body, { subtree: true, childList: true, characterData: true });
+  for (const id of ["medge"]) {
+    $(id).addEventListener("mouseenter", () => queueRegions(true));
+    $(id).addEventListener("mouseleave", () => queueRegions(true));
+  }
+
+  // ── 60fps animation loop ──────────────────────────────────────────────
+  const waves = [...document.querySelectorAll(".wave")].map((w) => [...w.children]);
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(64, now - last) / 1000; last = now;
+    const k = targetLevel > level ? 1 - Math.exp(-dt * 28) : 1 - Math.exp(-dt * 9);
+    level += (targetLevel - level) * k;
+    phase += dt * (live ? 7 : 2.2);
+    const lv = live ? Math.pow(level, .7) : 0;
+    for (const bars of waves) {
+      const n = bars.length, mid = (n - 1) / 2;
+      for (let i = 0; i < n; i++) {
+        const shape = 1 - Math.abs(i - mid) / (mid + 1) * .55;
+        const wobble = .55 + .45 * Math.sin(phase + i * 1.7) * Math.cos(phase * .63 + i * .9);
+        const idle = live ? .16 : .12 + .06 * Math.sin(phase + i * .8);
+        bars[i].style.transform = `scaleY(${Math.min(1, idle + lv * shape * wobble * 1.1).toFixed(3)})`;
+      }
+    }
+    if (live && pillTimerStart !== null && shown.has("pill")) {
+      const secs = Math.floor((now - pillTimerStart) / 1000);
+      $("pill-timer").textContent = fmt(secs);
+    }
+    const glow = (.55 + .45 * lv).toFixed(3);
+    if (shown.has("bezel")) $("bezel").style.opacity = glow;
+    if (shown.has("sliver")) $("sliver").style.opacity = glow;
+    if (shown.has("chamfer")) $("chamfer").style.opacity = glow;
+    if (shown.has("caret") || shown.has("pip")) {
+      const s = (1 + lv * .35).toFixed(3);
+      if (shown.has("caret")) $("caret").style.scale = s;
+      if (shown.has("pip")) $("pip").style.scale = s;
+    }
+    if (shown.has("orb")) {
+      const staticOrb = orbReducedMotion?.matches;
+      if (!staticOrb) {
+        const rate = orbState.state === "idle" ? 0.65 : orbState.state === "processing" || orbState.state === "transcribing" ? 1.35 : 1.0 + 1.1 * lv;
+        orbState.time += dt * rate;
+      }
+      const accel = (lv - orbState.energy) * 120 - orbState.energyVel * 14;
+      orbState.energyVel += accel * dt;
+      orbState.energy = Math.max(0, Math.min(1.25, orbState.energy + orbState.energyVel * dt));
+      drawGlassOrb(orbState.time, staticOrb ? lv * 0.5 : orbState.energy);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  for (const id of ALL) $(id).hidden = true;
+
+  if (new URLSearchParams(location.search).has("demo")) {
+    document.body.style.background = "linear-gradient(135deg, #252b36, #161a1f 55%, #374151)";
+    const demos = [
+      { kind: "dictation", style: "bottomPill", bottomPillLayout: "classic", state: "recording", mode: "dictation", previewText: "Send the deck to the design team", micName: "Shure MV7", hotkeyLabel: "Right Alt" },
+      { kind: "dictation", style: "bottomPill", bottomPillLayout: "classic", state: "recording", mode: "dictation", locked: true, micFallback: true, micUnavailableName: "Headset", micName: "Realtek Array", previewText: "Locked hands-free mode with mic warning" },
+      { kind: "dictation", style: "bottomPill", state: "processing", processingStage: "Transcribing…", micName: "Shure MV7" },
+      { kind: "dictation", style: "bottomPill", state: "done", doneText: "Pasted" },
+      { kind: "dictation", style: "bottomPill", state: "error", errorTitle: "Microphone issue", errorMessage: "No input device found", errorActionLabel: "Choose microphone", errorActionKind: "openAudioSettings" },
+      { kind: "dictation", style: "glassOrb", glassOrbSize: "large", glassOrbTint: "indigo", glassOrbOpacity: .95, state: "recording" },
+      { kind: "meeting", style: "notch", phase: "recording", title: "Weekly product sync", durationSeconds: 754, muted: false, paused: false },
+      { kind: "meeting", style: "screenEdge", phase: "recording", title: "Design review", durationSeconds: 3725, muted: true, paused: false },
+      { kind: "wordLearn", wordLearnKind: "confirm", spoken: "resonance", written: "Resonant", count: 3 },
+      { kind: "pasteHint", text: "Copied to clipboard. Press Ctrl+V to paste." },
+    ];
+    let i = 0, t = 0;
+    const tick = () => { const d = { ...demos[i % demos.length] }; t += 0.1; d.level = .35 + .35 * Math.sin(t * 3); d.elapsedSeconds = Math.floor(t); update(d); };
+    setInterval(tick, 100);
+    setInterval(() => { i++; t = 0; }, 2500);
+    tick();
+  }
+})();
+</script>
+</body>
+</html>

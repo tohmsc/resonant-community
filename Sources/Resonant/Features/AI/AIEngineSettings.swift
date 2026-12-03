@@ -12,6 +12,7 @@ enum AIProcessingMode: String, CaseIterable, Codable, Sendable {
 enum AIBYOKProvider: String, CaseIterable, Codable, Sendable {
     case anthropic
     case openai
+    case gemini
     case openrouter
     case custom
 
@@ -19,6 +20,7 @@ enum AIBYOKProvider: String, CaseIterable, Codable, Sendable {
         switch self {
         case .anthropic: "Anthropic"
         case .openai: "OpenAI"
+        case .gemini: "Google Gemini"
         case .openrouter: "OpenRouter"
         case .custom: "Custom (OpenAI-compatible)"
         }
@@ -28,6 +30,7 @@ enum AIBYOKProvider: String, CaseIterable, Codable, Sendable {
         switch self {
         case .anthropic: "claude-sonnet-4-5"
         case .openai: "gpt-4.1-mini"
+        case .gemini: "gemini-2.5-flash"
         case .openrouter: "anthropic/claude-sonnet-4.5"
         case .custom: ""
         }
@@ -37,6 +40,7 @@ enum AIBYOKProvider: String, CaseIterable, Codable, Sendable {
         switch self {
         case .anthropic: "https://api.anthropic.com/v1/messages"
         case .openai: "https://api.openai.com/v1"
+        case .gemini: "https://generativelanguage.googleapis.com/v1beta/openai"
         case .openrouter: "https://openrouter.ai/api/v1"
         case .custom: ""
         }
@@ -46,6 +50,7 @@ enum AIBYOKProvider: String, CaseIterable, Codable, Sendable {
         switch self {
         case .anthropic: "sk-ant-..."
         case .openai: "sk-..."
+        case .gemini: "AIza..."
         case .openrouter: "sk-or-..."
         case .custom: "API key"
         }
@@ -57,6 +62,7 @@ enum AIBYOKProvider: String, CaseIterable, Codable, Sendable {
         switch self {
         case .anthropic: Self.anthropic.defaultBaseURL
         case .openai: Self.openai.defaultBaseURL
+        case .gemini: Self.gemini.defaultBaseURL
         case .openrouter: Self.openrouter.defaultBaseURL
         case .custom: customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -67,10 +73,21 @@ enum AISubscriptionCLI: String, CaseIterable, Codable, Sendable {
     case auto
     case claude
     case codex
+    case gemini
+
+    var displayName: String {
+        switch self {
+        case .auto: "Automatic"
+        case .claude: "Claude Code"
+        case .codex: "Codex CLI (ChatGPT)"
+        case .gemini: "Gemini CLI"
+        }
+    }
 }
 
 enum AITaskKind: Sendable {
     case dictationCleanup
+    case selectionTransform
     case meetingNotes
     case transcriptAsk
 }
@@ -144,13 +161,19 @@ struct AIEngineResolution: Encodable, Equatable, Sendable {
 
 enum AIEngineResolver {
 
-    /// Only verified zero-tool CLIs (`claude`) are eligible for automated transcript processing.
+    /// Picks the active subscription CLI for Meetings & Ask.
+    /// `.auto` chooses the first installed CLI in priority order; an explicit selection matches only that CLI.
     static func selectedCLI(from detected: [DetectedCLI], preferred: AISubscriptionCLI) -> DetectedCLI? {
         switch preferred {
-        case .codex:
-            return nil
-        case .auto, .claude:
-            return detected.first(where: { $0.id == "claude" })
+        case .auto:
+            for id in ["claude", "codex", "gemini"] {
+                if let hit = detected.first(where: { $0.id == id }) {
+                    return hit
+                }
+            }
+            return detected.first
+        case .claude, .codex, .gemini:
+            return detected.first(where: { $0.id == preferred.rawValue })
         }
     }
 
@@ -187,7 +210,7 @@ enum AIEngineResolver {
             AIEngineResolution(
                 engineId: "cli",
                 label: "\(cli.name) (Subscription)",
-                detail: "Uses your signed-in local \(cli.name) CLI in zero-tool single-turn mode."
+                detail: "Uses your signed-in local \(cli.name) in isolated single-turn mode."
             )
         }
 
@@ -231,7 +254,10 @@ enum AIEngineResolver {
             if localAllowed {
                 return localAIResolution()
             }
-            if allowRemote, task != .dictationCleanup, capabilities.useCLIInAuto, let cli = cliCandidate {
+            if allowRemote,
+               task != .dictationCleanup && task != .selectionTransform,
+               capabilities.useCLIInAuto,
+               let cli = cliCandidate {
                 return cliResolution(for: cli)
             }
             if capabilities.appleIntelligenceAvailable {
@@ -269,12 +295,18 @@ enum AIEngineResolver {
                 return onDeviceFallback(detail: "HIPAA mode keeps processing on this Mac — subscription CLIs are disabled.")
             }
             if task == .dictationCleanup {
-                return onDeviceFallback(detail: "Claude Code CLI is reserved for Meetings & Ask so dictation stays instant.")
+                return onDeviceFallback(detail: "Subscription CLIs are reserved for Meetings & Ask so dictation stays instant.")
+            }
+            if task == .selectionTransform {
+                return onDeviceFallback(detail: "Subscription CLIs are reserved for Meetings & Ask so selection edits stay fast.")
             }
             if let cli = cliCandidate {
                 return cliResolution(for: cli)
             }
-            return onDeviceFallback(detail: "Claude Code CLI not found — using built-in fallback for now.")
+            let missingName = capabilities.preferredCLI == .auto
+                ? "Subscription CLI (Claude Code, Codex, or Gemini)"
+                : capabilities.preferredCLI.displayName
+            return onDeviceFallback(detail: "\(missingName) not found — using built-in fallback for now.")
 
         case .apple:
             if capabilities.appleIntelligenceAvailable {

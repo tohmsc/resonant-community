@@ -14,6 +14,16 @@ export function Mark({ size = 18 }: { size?: number }) {
   );
 }
 
+/** How lit outer ring `ri` (1-based; 0 is the centre dot) is at `level` (0–1).
+ *  Ring starts are spread over the first 60% of the range with overlapping
+ *  ramps, so ordinary conversation reaches the outer ring without clipping. */
+export function ringLevel(level: number, ri: number, ringCount: number): number {
+  const outer = Math.max(1, ringCount - 1);
+  const start = ((ri - 1) / outer) * 0.6;
+  const span = 0.4;
+  return Math.max(0, Math.min(1, (level - start) / span));
+}
+
 /** The listening hole: rings light from the inside out in crisp white with the voice level (0–1). */
 export function Hole({ level, size = 56, active }: { level: number; size?: number; active?: boolean }) {
   const clamped = Math.max(0, Math.min(1, level));
@@ -31,10 +41,9 @@ export function Hole({ level, size = 56, active }: { level: number; size?: numbe
         alpha = 0.96;
         on = true;
       } else {
-        const ringStart = (ri - 0.5) / rings.length;
-        const p = Math.max(0, Math.min(1, (clamped - ringStart) * rings.length));
-        alpha = 0.16 + p * 0.8;
-        on = p > 0.08;
+        const p = ringLevel(clamped, ri, rings.length);
+        alpha = 0.18 + p * 0.78;
+        on = p > 0.05;
       }
     }
     for (let k = 0; k < n; k++) {

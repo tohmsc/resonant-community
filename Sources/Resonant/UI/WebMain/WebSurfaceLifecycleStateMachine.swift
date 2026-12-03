@@ -1,9 +1,9 @@
 import Foundation
 
-/// The lifecycle of one web surface (main window, floating companion or
-/// sign-in window) as a pure value. `WebUIBridge` feeds it events and runs the
-/// commands it returns; nothing here touches AppKit, WebKit or `AppState`, so
-/// every transition is unit-tested on its own.
+/// The lifecycle of one web surface (main window, floating companion,
+/// sign-in window, or onboarding window) as a pure value. `WebUIBridge` feeds
+/// it events and runs the commands it returns; nothing here touches AppKit,
+/// WebKit or `AppState`, so every transition is unit-tested on its own.
 ///
 /// Invariants:
 /// - `.tornDown` is terminal. Entering it stops observers and both timers,
@@ -13,7 +13,7 @@ import Foundation
 ///   needs (`requiredTopics(for:)`). Every start and stop bumps
 ///   `observationGeneration`, so an observation callback armed before a hide or
 ///   tear-down sees a stale generation and does nothing.
-/// - The mic level timer runs only on a visible main window while audio is live.
+/// - The mic level timer runs only on a visible main or onboarding window while audio is live.
 /// - The meeting level timer runs only on a visible companion that streams
 ///   levels while a meeting records.
 /// - `.hide` when not visible is a no-op; `.show` when visible only refreshes.
@@ -21,7 +21,7 @@ struct WebSurfaceLifecycleStateMachine: Sendable, Equatable {
 
     /// Which window a bridge serves.
     enum Surface: Equatable, Sendable {
-        case main, companion, auth
+        case main, companion, auth, onboarding
     }
 
     enum Phase: Equatable, Sendable {
@@ -45,13 +45,21 @@ struct WebSurfaceLifecycleStateMachine: Sendable, Equatable {
         case organization
         /// `.authWindowClosedWhileUnauthenticated` notifications.
         case authClose
+        /// Sparkle update availability state on `AppState`.
+        case updates
+        /// Onboarding permission/practice state polling & observations.
+        case onboarding
+        /// Apple Notes backup sync status & progress notifications.
+        case appleNotes
+        /// Local offline iPhone P2P sync status & pairing notifications.
+        case localSync
     }
 
     enum Event: Equatable, Sendable {
         case show
         case hide
         case tearDown
-        /// The main window's level source (dictation, memo or an unpaused meeting) went live or quiet.
+        /// The main/onboarding window's level source (dictation, memo or an unpaused meeting) went live or quiet.
         case dictationAudioActiveChanged(Bool)
         case meetingRecordingChanged(Bool)
         case streamsMeetingLevelsChanged(Bool)
@@ -82,13 +90,13 @@ struct WebSurfaceLifecycleStateMachine: Sendable, Equatable {
         self.surface = surface
     }
 
-    /// Each surface observes only what its page shows. The companion and the
-    /// sign-in window used to register every observer the main window has.
+    /// Each surface observes only what its page shows.
     static func requiredTopics(for surface: Surface) -> Set<ObserverTopic> {
         switch surface {
-        case .main: [.feed, .recording, .meetings, .mcp, .models, .organization]
+        case .main: [.feed, .recording, .meetings, .mcp, .models, .organization, .updates, .appleNotes, .localSync]
         case .companion: [.meetings]
         case .auth: [.authClose]
+        case .onboarding: [.models, .recording, .onboarding]
         }
     }
 
@@ -98,7 +106,7 @@ struct WebSurfaceLifecycleStateMachine: Sendable, Equatable {
     var isTornDown: Bool { phase == .tornDown }
 
     var shouldRunMicLevelTimer: Bool {
-        phase == .visible && surface == .main && dictationAudioActive
+        phase == .visible && (surface == .main || surface == .onboarding) && dictationAudioActive
     }
 
     var shouldRunMeetingLevelTimer: Bool {

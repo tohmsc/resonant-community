@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Keycap } from "./Keys";
 import { Dialog } from "@base-ui/react/dialog";
 import type { FeedItem } from "../bridge";
 import { Icons } from "./Icons";
@@ -28,8 +29,8 @@ function matches(haystack: string, words: string[]): boolean {
   return words.every((w) => h.includes(w));
 }
 
-const itemTitle = (it: FeedItem) => (it.kind === "dictation" ? it.text : it.title || it.text);
-const KIND: Record<FeedItem["kind"], string> = { dictation: "Dictation", meeting: "Meeting", memo: "Memo" };
+const itemTitle = (it: FeedItem) => (it.kind === "dictation" || it.kind === "command" ? it.text : it.title || it.text);
+const KIND: Record<FeedItem["kind"], string> = { dictation: "Dictation", command: "Command", meeting: "Meeting", memo: "Memo" };
 const when = (iso: string) => new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" });
 
 /** ⌘K: jump anywhere, run any action, or find something you said. */
@@ -105,7 +106,7 @@ export function CommandPalette({ open, onOpenChange, commands, items, onOpenItem
               aria-activedescendant={entries[active] ? `cmdk-${entries[active].key}` : undefined}
               spellCheck={false}
             />
-            <span className="kbd">esc</span>
+            <Keycap size="inline" k={{ id: "other", text: "esc" }} />
           </div>
           <div className="cmdk-list" id="cmdk-list" role="listbox" ref={listRef} aria-label="Results">
             {entries.length === 0 && <div className="cmdk-empty">Nothing matches “{query}”.</div>}

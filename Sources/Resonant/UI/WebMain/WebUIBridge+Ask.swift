@@ -10,6 +10,8 @@ extension WebUIBridge {
     struct AskRecipe: Encodable, Equatable {
         let id: String
         let title: String
+        var prompt: String? = nil
+        var isBuiltIn: Bool? = nil
     }
 
     struct AskCitation: Encodable, Equatable {
@@ -91,13 +93,28 @@ extension WebUIBridge {
             )
         }
 
-        let localAnswer = Self.answer(question: rawQuestion, recipeID: recipeID, context: context)
+        let customTemplate = recipeID.flatMap { appState.meetingAskTemplateStore.template(for: $0) }
+        let builtInRecipe = recipeID.flatMap(MeetingAskRecipe.init(rawValue:))
+        let resolvedQuestion = customTemplate?.prompt ?? builtInRecipe?.prompt ?? rawQuestion
+        let displayTitle = !rawQuestion.isEmpty ? rawQuestion : (customTemplate?.title ?? builtInRecipe?.title ?? rawQuestion)
+        let localEngineResult = LocalMeetingQAEngine.answer(
+            question: resolvedQuestion,
+            recipe: builtInRecipe,
+            context: context
+        )
+        let localAnswer = AskAnswer(
+            question: displayTitle,
+            answer: localEngineResult.answer,
+            citations: localEngineResult.citations.map {
+                AskCitation(seconds: $0.timestampSeconds, speaker: $0.speakerLabel, excerpt: $0.excerpt)
+            },
+            engine: "On-device"
+        )
 
         guard appState.settingsManager.aiProcessingModeEnum != .offline else {
             return localAnswer
         }
 
-        let resolvedQuestion = MeetingAskRecipe(rawValue: recipeID ?? "")?.prompt ?? rawQuestion
         let citationsText = localAnswer.citations
             .map { "[\(Self.stamp($0.seconds))] \($0.speaker): \($0.excerpt)" }
             .joined(separator: "\n")

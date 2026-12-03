@@ -105,7 +105,19 @@ final class ConvexClient {
         // Convex bearer token before fetching quota or usage state.
         if resolvedCloudBearerToken == nil, requestSessionID != nil {
             let outcome = await authManager.refreshSessionOutcome(forSessionID: requestSessionID)
-            if outcome == .superseded { return }
+            switch outcome {
+            case .superseded:
+                return
+            case .transientFailure:
+                guard isCurrentSession(requestSessionID) else { return }
+                if !restoreCachedStatusIfAvailable(for: userID), statusUserID != userID {
+                    clearInMemoryStatus(for: userID)
+                }
+                lastStatusSyncError = Self.transientRefreshErrorMessage
+                return
+            case .refreshed, .failed:
+                break
+            }
         }
 
         if !restoreCachedStatusIfAvailable(for: userID), statusUserID != userID {
@@ -248,6 +260,9 @@ final class ConvexClient {
             let outcome = await authManager.refreshSessionOutcome(forSessionID: requestSessionID)
             if outcome == .superseded || authManager.activeSessionID != requestSessionID {
                 throw CancellationError()
+            }
+            if outcome == .transientFailure {
+                throw ConvexError.httpError(Self.transientRefreshErrorMessage)
             }
         }
 
@@ -416,6 +431,10 @@ final class ConvexClient {
                 switch await authManager.refreshSessionOutcome(forSessionID: issuingSessionID) {
                 case .superseded:
                     throw CancellationError()
+                case .transientFailure:
+                    // Session is still valid; refresh failed because of a transient
+                    // network/server issue. Do not report sessionExpired (which logs out).
+                    throw ConvexError.httpError(Self.transientRefreshErrorMessage)
                 case .failed:
                     // Propagate to caller — syncStatus preserves cached tier, cloud
                     // processing calls will handle logout only where appropriate.
@@ -443,7 +462,12 @@ final class ConvexClient {
                     responseBody: retryResponse.data
                 ) {
                 case .sessionExpired:
-                    throw ConvexError.sessionExpired("Your session expired. Sign in again.")
+                    // Refresh just succeeded and minted a brand-new refresh token that has
+                    // never been rejected. Treat a single post-refresh 401/auth error as
+                    // transient so callers like `syncStatus()` do not wipe the freshly
+                    // rotated session; if the session truly died, the next refresh returns
+                    // `.missingTokens` and signs out definitively.
+                    throw ConvexError.httpError(Self.transientRefreshErrorMessage)
                 case .none:
                     return try decodeResponse(data: retryResponse.data, response: retryResponse.response)
                 }
@@ -610,6 +634,8 @@ final class ConvexClient {
 
         return .none
     }
+
+    static let transientRefreshErrorMessage = "Could not refresh session right now. Please try again."
 
     /// The locally-stored Convex user ID, obtained from the auth callback URL at sign-in.
     var resolvedUserID: String? {

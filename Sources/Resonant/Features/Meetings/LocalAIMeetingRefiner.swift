@@ -222,7 +222,7 @@ enum LocalAIMeetingRefiner {
         if path.hasSuffix("/chat/completions") {
             return base
         }
-        if path.hasSuffix("/v1") {
+        if path.hasSuffix("/v1") || path.hasSuffix("/openai") {
             return base.appendingPathComponent("chat").appendingPathComponent("completions")
         }
         return base
@@ -242,7 +242,7 @@ enum LocalAIMeetingRefiner {
             comps?.path = String(path.dropLast("/chat/completions".count)) + "/models"
             return comps?.url
         }
-        if path.hasSuffix("/v1") {
+        if path.hasSuffix("/v1") || path.hasSuffix("/openai") {
             return base.appendingPathComponent("models")
         }
         return base.appendingPathComponent("v1").appendingPathComponent("models")

@@ -9,6 +9,13 @@ enum MicrophoneSelection: Hashable {
 /// Preference is durable; availability and the route chosen for a capture are not.
 /// This policy never opens hardware or rewrites a user's selection.
 enum MicrophoneRoutingPolicy {
+    /// Whether a capture can use this input now: it is connected, and it is
+    /// not the built-in mic behind a closed lid. The router and every picker
+    /// (Settings, the indicator's mic card) share this one rule.
+    static func isSelectable(_ device: AudioInputDevice, lidClosed: Bool) -> Bool {
+        device.isAvailable && !(lidClosed && device.isBuiltIn)
+    }
+
     static func candidates(
         devices: [AudioInputDevice],
         selection: MicrophoneSelection,
@@ -17,7 +24,7 @@ enum MicrophoneRoutingPolicy {
         excluding: Set<String> = []
     ) -> [AudioInputDevice] {
         let available = devices.filter {
-            $0.isAvailable && !(lidClosed && $0.isBuiltIn) && !excluding.contains($0.id)
+            isSelectable($0, lidClosed: lidClosed) && !excluding.contains($0.id)
         }
         let eligible = available.filter { !$0.requiresExplicitSelection }
         var ordered: [AudioInputDevice] = []

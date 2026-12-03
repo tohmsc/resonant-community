@@ -12,7 +12,10 @@ endpoint. Network activity is limited to actions that the user explicitly starts
 | Destination | Trigger | Data sent |
 |---|---|---|
 | Hugging Face model repositories | The user downloads a speech/helper model | Standard HTTP request metadata; no transcript or recording |
-| User-configured meeting webhook | The user enables a webhook and a meeting completes | The configured meeting payload, signed when a secret is set |
+| User-configured BYOK LLM provider | The user selects BYOK mode with an API key (Anthropic, OpenAI, Google Gemini, OpenRouter, or custom endpoint) | Selected transcript, dictation prompt, or meeting notes needed for that request |
+| Local AI endpoint (`127.0.0.1` Ollama / LM Studio) or local subscription CLIs | The user selects Local AI or CLI mode | Local transcript or prompt over loopback or local CLI invocation |
+| User-configured meeting or command webhook | The user enables a webhook or routes a voice command to it | Configured meeting or command payload, signed when a secret is set |
+| Peer-to-peer local iOS sync (`_resonant-sync._tcp`) | The user pairs an iOS device over local Wi-Fi/peer-to-peer | Synced notes, dictionary, and audio between the user's paired devices |
 | Loopback HTTP API | The user enables the local API and a local client connects | Requested local records over `127.0.0.1`, protected by a bearer token |
 
 Analytics, crash reporting, automatic updates, cloud processing, workspace upload,

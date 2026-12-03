@@ -78,6 +78,17 @@ describe("call() without the native bridge", () => {
     const settings = await call("settings.get");
     expect(settings).toEqual(expect.objectContaining({ showInDock: expect.any(Boolean) }));
   });
+
+  it("exposes liveFieldStreamingEnabled defaulting to false and updates via settings.update", async () => {
+    vi.stubEnv("DEV", true);
+    const { call } = await loadBridge();
+
+    const initial = await call("settings.full");
+    expect(initial.liveFieldStreamingEnabled).toBe(false);
+
+    const updated = await call("settings.update", { patch: { liveFieldStreamingEnabled: true } });
+    expect(updated.liveFieldStreamingEnabled).toBe(true);
+  });
 });
 
 describe("onPush()", () => {

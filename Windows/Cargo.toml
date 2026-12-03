@@ -1,0 +1,84 @@
+[package]
+name = "resonant"
+version = "1.0.0"
+edition = "2024"
+description = "Resonant for Windows — Private local dictation, meetings, and voice workspace"
+
+[[bin]]
+name = "resonant"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+arboard = "3.7"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6.0"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+hound = "3.5"
+image = { version = "0.25", features = ["png", "ico"] }
+muda = { version = "0.22", default-features = false, features = ["common-controls-v6"] }
+parakeet-rs = { version = "0.4.4", features = ["directml", "sortformer", "cohere"] }
+reqwest = { version = "0.13", features = ["json", "stream", "rustls"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup", "chrono", "uuid", "serde_json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tao = "0.38"
+tempfile = "3.20"
+text-processing-rs = { version = "0.3.4", features = ["fst-engine"] }
+tokio = { version = "1.54", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = { version = "0.27", default-features = false, features = ["muda-common-controls-v6"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4", "serde"] }
+wasapi = "0.28"
+winreg = "0.56"
+wry = { version = "0.58", features = ["devtools"] }
+zip = "2.4"
+
+[dependencies.windows]
+version = "0.101"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Security_Credentials",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.release]
+debug = 0

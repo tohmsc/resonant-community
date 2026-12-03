@@ -13,11 +13,11 @@ enum SubscriptionCLIRunner {
         var errorDescription: String? {
             switch self {
             case .invalidCLI(let name):
-                return "Unsupported CLI tool: \(name). Only verified zero-tool CLIs (Claude Code) can run automated transcript passes."
+                return "Unsupported CLI tool: \(name). Supported CLIs are Claude Code, Codex CLI, and Gemini CLI."
             case .timedOut:
                 return "The local CLI timed out before replying."
             case .nonZeroExit(let status):
-                return "Claude Code CLI exited with status \(status). Make sure you are signed in and try again."
+                return "Subscription CLI exited with status \(status). Make sure you are signed in and try again."
             case .emptyOutput:
                 return "The local CLI returned an empty response."
             }
@@ -152,6 +152,7 @@ enum SubscriptionCLIRunner {
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "\(homeDirectory)/.npm-global/bin",
+            "\(homeDirectory)/.npm/bin",
             "/usr/bin",
         ]
         if let pathEnv = environment["PATH"] {
@@ -162,30 +163,30 @@ enum SubscriptionCLIRunner {
             }
         }
 
-        // Only detect CLIs with an empirically verified zero-tool invocation (`--tools ""`).
+        let candidates: [(id: String, name: String, binary: String)] = [
+            ("claude", "Claude Code", "claude"),
+            ("codex", "Codex CLI", "codex"),
+            ("gemini", "Gemini CLI", "gemini"),
+        ]
+
         let fm = FileManager.default
-        for dir in searchDirs {
-            let fullPath = (dir as NSString).appendingPathComponent("claude")
-            if fm.isExecutableFile(atPath: fullPath) {
-                return [DetectedCLI(id: "claude", name: "Claude Code", path: fullPath)]
+        var detected: [DetectedCLI] = []
+        for candidate in candidates {
+            for dir in searchDirs {
+                let fullPath = (dir as NSString).appendingPathComponent(candidate.binary)
+                if fm.isExecutableFile(atPath: fullPath) {
+                    detected.append(DetectedCLI(id: candidate.id, name: candidate.name, path: fullPath))
+                    break
+                }
             }
         }
-        return []
+        return detected
     }
 
-    static func run(
-        cli: DetectedCLI,
-        systemPrompt: String,
-        userPrompt: String,
-        timeoutSeconds: TimeInterval = 60
-    ) async throws -> String {
-        guard cli.id == "claude" else {
-            throw CLIError.invalidCLI(cli.id)
-        }
-
-        let result = try await runProcess(
-            executablePath: cli.path,
-            arguments: [
+    static func commandArguments(for cli: DetectedCLI, systemPrompt: String) throws -> [String] {
+        switch cli.id {
+        case "claude":
+            return [
                 "-p",
                 "--output-format", "text",
                 "--no-session-persistence",
@@ -194,8 +195,49 @@ enum SubscriptionCLIRunner {
                 "--disable-slash-commands",
                 "--setting-sources", "",
                 "--system-prompt", systemPrompt,
-            ],
-            stdinPayload: userPrompt,
+            ]
+        case "codex":
+            return [
+                "exec",
+                "--sandbox", "read-only",
+                "--skip-git-repo-check",
+                "-",
+            ]
+        case "gemini":
+            return ["-p", ""]
+        default:
+            throw CLIError.invalidCLI(cli.id)
+        }
+    }
+
+    static func formattedStdinPayload(
+        for cli: DetectedCLI,
+        systemPrompt: String,
+        userPrompt: String
+    ) -> String {
+        switch cli.id {
+        case "claude":
+            return userPrompt
+        default:
+            let trimmedSystem = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSystem.isEmpty else { return userPrompt }
+            return "\(trimmedSystem)\n\n\(userPrompt)"
+        }
+    }
+
+    static func run(
+        cli: DetectedCLI,
+        systemPrompt: String,
+        userPrompt: String,
+        timeoutSeconds: TimeInterval = 60
+    ) async throws -> String {
+        let args = try commandArguments(for: cli, systemPrompt: systemPrompt)
+        let payload = formattedStdinPayload(for: cli, systemPrompt: systemPrompt, userPrompt: userPrompt)
+
+        let result = try await runProcess(
+            executablePath: cli.path,
+            arguments: args,
+            stdinPayload: payload,
             timeoutSeconds: timeoutSeconds
         )
 

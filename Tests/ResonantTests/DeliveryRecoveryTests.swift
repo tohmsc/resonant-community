@@ -185,23 +185,39 @@ final class DeliveryRecoveryTests: XCTestCase {
         }
     }
 
-    func testUnrequestedRecoveryCopyRevertsToPreviousClipboardWhenHoldEnds() async {
-        for verification in [DeliveryVerification.failed, .unverified] {
-            await withPasteboard { board in
-                board.setString("previous clipboard", forType: .string)
-                let manager = PasteManager(pasteboard: board, recoveryClipboardHoldDuration: .milliseconds(50)) { _, _ in
-                    .init(delivered: verification == .unverified, receipt: nil, verification: verification)
-                }
-                let result = await deliver(manager)
-                XCTAssertTrue(result.copiedToClipboard)
-                XCTAssertEqual(board.string(forType: .string), "Recovered words")
-                XCTAssertNotNil(manager.recoveryClipboardHoldRemaining)
-                XCTAssertTrue(manager.recoveryCopyIsOnClipboard)
-                try? await Task.sleep(for: .milliseconds(300))
-                XCTAssertEqual(board.string(forType: .string), "previous clipboard", "\(verification)")
-                XCTAssertNil(manager.recoveryClipboardHoldRemaining)
-                XCTAssertFalse(manager.recoveryCopyIsOnClipboard, "An expired copy must not prompt ⌘V")
+    func testFailedDeliveryKeepsRecoveryCopyUntilNextDelivery() async {
+        await withPasteboard { board in
+            board.setString("previous clipboard", forType: .string)
+            let manager = PasteManager(pasteboard: board, recoveryClipboardHoldDuration: .milliseconds(50)) { _, _ in
+                .init(delivered: false, receipt: nil, verification: .failed)
             }
+            let result = await deliver(manager)
+            XCTAssertTrue(result.copiedToClipboard)
+            try? await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(board.string(forType: .string), "Recovered words",
+                           "Nothing landed, so ⌘V must keep pasting the dictation")
+            XCTAssertTrue(manager.recoveryCopyIsOnClipboard)
+            XCTAssertNil(manager.recoveryClipboardHoldRemaining, "An untimed hold names ⌘V, not a countdown")
+            manager.endRecoveryClipboardHold()
+            XCTAssertEqual(board.string(forType: .string), "previous clipboard")
+        }
+    }
+
+    func testUnrequestedRecoveryCopyRevertsToPreviousClipboardWhenHoldEnds() async {
+        await withPasteboard { board in
+            board.setString("previous clipboard", forType: .string)
+            let manager = PasteManager(pasteboard: board, recoveryClipboardHoldDuration: .milliseconds(50)) { _, _ in
+                .init(delivered: true, receipt: nil, verification: .unverified)
+            }
+            let result = await deliver(manager)
+            XCTAssertTrue(result.copiedToClipboard)
+            XCTAssertEqual(board.string(forType: .string), "Recovered words")
+            XCTAssertNotNil(manager.recoveryClipboardHoldRemaining)
+            XCTAssertTrue(manager.recoveryCopyIsOnClipboard)
+            try? await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(board.string(forType: .string), "previous clipboard")
+            XCTAssertNil(manager.recoveryClipboardHoldRemaining)
+            XCTAssertFalse(manager.recoveryCopyIsOnClipboard, "An expired copy must not prompt ⌘V")
         }
     }
 
@@ -488,5 +504,70 @@ final class DeliveryRecoveryTests: XCTestCase {
         entry.deliveryVerification = "unverified"
         entry.deliveryTargetBundleId = "com.google.Chrome"
         XCTAssertTrue(reopened.saveChanges())
+    }
+
+    func testOversizedOrHeavyClipboardIsPreservedWhenCopyIsOff() async {
+        final class NonMaterializedImageProvider: NSObject, NSPasteboardItemDataProvider {
+            var didProvide = false
+
+            func pasteboard(
+                _ pasteboard: NSPasteboard?,
+                item: NSPasteboardItem,
+                provideDataForType type: NSPasteboard.PasteboardType
+            ) {
+                didProvide = true
+                item.setData(Data(repeating: 0xAB, count: 1024), forType: type)
+            }
+        }
+
+        // Oversized text clipboard + copy off: recovery must never overwrite it.
+        await withPasteboard { board in
+            let original = "previous clipboard payload exceeding cap"
+            board.setString(original, forType: .string)
+            let manager = PasteManager(
+                pasteboard: board,
+                maxPasteboardSnapshotBytes: 8
+            ) { _, _ in
+                .init(delivered: true, receipt: nil, verification: .unverified)
+            }
+            let result = await deliver(manager, copy: false)
+            XCTAssertFalse(result.copiedToClipboard)
+            XCTAssertEqual(board.string(forType: .string), original)
+            XCTAssertNil(manager.recoveryClipboardHoldRemaining)
+        }
+
+        // Lazy image clipboard + copy off: never materializes or overwrites it.
+        await withPasteboard { board in
+            let provider = NonMaterializedImageProvider()
+            let item = NSPasteboardItem()
+            XCTAssertTrue(item.setDataProvider(provider, forTypes: [.png]))
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([item]))
+
+            let changeCountBefore = board.changeCount
+            let manager = PasteManager(pasteboard: board) { _, _ in
+                .init(delivered: true, receipt: nil, verification: .unverified)
+            }
+            let result = await deliver(manager, copy: false)
+            XCTAssertFalse(result.copiedToClipboard)
+            XCTAssertFalse(provider.didProvide)
+            XCTAssertEqual(board.changeCount, changeCountBefore)
+            XCTAssertNil(manager.recoveryClipboardHoldRemaining)
+        }
+
+        // Explicit copy requested still writes the dictation text.
+        await withPasteboard { board in
+            board.setString("previous clipboard payload exceeding cap", forType: .string)
+            let manager = PasteManager(
+                pasteboard: board,
+                maxPasteboardSnapshotBytes: 8
+            ) { _, _ in
+                .init(delivered: true, receipt: nil, verification: .unverified)
+            }
+            let result = await deliver(manager, copy: true)
+            XCTAssertTrue(result.copiedToClipboard)
+            XCTAssertEqual(board.string(forType: .string), "Recovered words")
+            XCTAssertNil(manager.recoveryClipboardHoldRemaining)
+        }
     }
 }

@@ -349,6 +349,195 @@ final class ImportedMeetingFolderTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let folders = MeetingFolderStore(storageURL: root.appendingPathComponent("folders.json"))
         let mine = folders.addFolder(name: "granola")
-        XCTAssertEqual(folders.ensureFolder(id: "import_granola", name: "Granola").id, mine.id)
+        XCTAssertEqual(try folders.ensureFolder(id: "import_granola", name: "Granola").id, mine.id)
+    }
+
+    func testFailedImportFolderPersistenceLeavesMeetingsUnfiledAndRetriesOnceWritable() async throws {
+        let baseTemp = FileManager.default.temporaryDirectory
+        let rootDir = baseTemp.appendingPathComponent("import-fail-store-\(UUID().uuidString)", isDirectory: true)
+        let foldersDir = baseTemp.appendingPathComponent("import-fail-folders-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: foldersDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: foldersDir.path)
+            try? FileManager.default.removeItem(at: foldersDir)
+            try? FileManager.default.removeItem(at: rootDir)
+        }
+
+        var store: DataStore? = DataStore(storeURLOverride: rootDir.appendingPathComponent("f.store"))
+        await store?.setup()
+        XCTAssertTrue(store?.isReady == true)
+
+        let archive = ArchiveWriter(appSupportRoot: rootDir)
+        let imported = await ExternalImporter.importMeetings(
+            [ImportedMeeting(key: "granola:fail", app: "Granola", startedAt: Date(timeIntervalSince1970: 1_700_000_000), seconds: 60, words: 2, markdown: "# Fail\n")],
+            dataStore: store!,
+            archiveWriter: archive
+        )
+        XCTAssertEqual(imported.imported, 1)
+        let meeting = try XCTUnwrap(store?.meetingEntry(id: stableImportUUID("granola:fail")))
+        let foldersURL = foldersDir.appendingPathComponent("meeting-folders.json")
+        let folders = MeetingFolderStore(storageURL: foldersURL)
+        let suiteName = "import-fail-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: foldersDir.path)
+
+        XCTAssertThrowsError(try ExternalImporter.fileImportedMeetingsOrThrow(app: "Granola", dataStore: store!, folders: folders)) {
+            XCTAssertEqual($0 as? OrganizationError, .saveFailed)
+        }
+        XCTAssertEqual(ExternalImporter.fileImportedMeetings(app: "Granola", dataStore: store!, folders: folders), 0)
+        XCTAssertNil(meeting.folderID)
+
+        ExternalImporter.fileEarlierImportsOnce(dataStore: store!, folders: folders, defaults: defaults)
+        XCTAssertFalse(defaults.bool(forKey: "importedMeetingsFiledIntoFolders.v1"))
+        XCTAssertNil(meeting.folderID)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: foldersDir.path)
+        ExternalImporter.fileEarlierImportsOnce(dataStore: store!, folders: folders, defaults: defaults)
+        XCTAssertEqual(meeting.folderID, "import_granola")
+        XCTAssertEqual(MeetingFolderStore(storageURL: foldersURL).folder(for: "import_granola")?.name, "Granola")
+        XCTAssertTrue(defaults.bool(forKey: "importedMeetingsFiledIntoFolders.v1"))
+
+        store = nil
+    }
+
+    func testLiveImportFilingFailureAfterInitialCatchUpQueuesAndRetriesOnlyFailedIDs() async throws {
+        let baseTemp = FileManager.default.temporaryDirectory
+        let rootDir = baseTemp.appendingPathComponent("import-live-retry-store-\(UUID().uuidString)", isDirectory: true)
+        let foldersDir = baseTemp.appendingPathComponent("import-live-retry-folders-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: foldersDir, withIntermediateDirectories: true)
+        let suiteName = "import-live-retry-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: foldersDir.path)
+            try? FileManager.default.removeItem(at: foldersDir)
+            try? FileManager.default.removeItem(at: rootDir)
+        }
+
+        var store: DataStore? = DataStore(storeURLOverride: rootDir.appendingPathComponent("f.store"))
+        await store?.setup()
+        XCTAssertTrue(store?.isReady == true)
+
+        let archive = ArchiveWriter(appSupportRoot: rootDir)
+        let imported = await ExternalImporter.importMeetings(
+            [
+                ImportedMeeting(key: "granola:old-unfiled", app: "Granola", startedAt: Date(timeIntervalSince1970: 1_700_000_000), seconds: 60, words: 2, markdown: "# Old\n"),
+                ImportedMeeting(key: "granola:live-new", app: "Granola", startedAt: Date(timeIntervalSince1970: 1_700_000_100), seconds: 60, words: 2, markdown: "# Live\n"),
+            ],
+            dataStore: store!,
+            archiveWriter: archive
+        )
+        XCTAssertEqual(imported.imported, 2)
+
+        let oldUnfiled = try XCTUnwrap(store?.meetingEntry(id: stableImportUUID("granola:old-unfiled")))
+        let liveID = stableImportUUID("granola:live-new")
+        let liveMeeting = try XCTUnwrap(store?.meetingEntry(id: liveID))
+
+        // Catch-up pass already completed earlier; user intentionally left old-unfiled unfiled.
+        defaults.set(true, forKey: "importedMeetingsFiledIntoFolders.v1")
+
+        let foldersURL = foldersDir.appendingPathComponent("meeting-folders.json")
+        let folders = MeetingFolderStore(storageURL: foldersURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: foldersDir.path)
+
+        let filedWhileLocked = ExternalImporter.fileImportedMeetingsRecordingRetry(
+            app: "Granola",
+            ids: [liveID],
+            dataStore: store!,
+            folders: folders,
+            defaults: defaults
+        )
+        XCTAssertEqual(filedWhileLocked, 0)
+        XCTAssertNil(liveMeeting.folderID)
+        let queued = try XCTUnwrap(defaults.dictionary(forKey: ExternalImporter.pendingImportFilingDefaultsKey)?["Granola"] as? [String])
+        XCTAssertEqual(queued, [liveID.uuidString])
+
+        // On next launch, folder dir is writable and startup catch-up drains only the queued live import IDs.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: foldersDir.path)
+        ExternalImporter.fileEarlierImportsOnce(dataStore: store!, folders: folders, defaults: defaults)
+
+        XCTAssertEqual(liveMeeting.folderID, "import_granola")
+        XCTAssertNil(oldUnfiled.folderID, "previously unfiled import must stay unfiled when retrying live import failures")
+        XCTAssertEqual(MeetingFolderStore(storageURL: foldersURL).folder(for: "import_granola")?.name, "Granola")
+        XCTAssertNil(defaults.object(forKey: ExternalImporter.pendingImportFilingDefaultsKey))
+
+        store = nil
+    }
+
+    func testReimportingSkippedMeetingDoesNotRefileOrQueueManuallyUnfiledOldMeeting() async throws {
+        let baseTemp = FileManager.default.temporaryDirectory
+        let rootDir = baseTemp.appendingPathComponent("import-skip-store-\(UUID().uuidString)", isDirectory: true)
+        let foldersDir = baseTemp.appendingPathComponent("import-skip-folders-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: foldersDir, withIntermediateDirectories: true)
+        let suiteName = "import-skip-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: foldersDir.path)
+            try? FileManager.default.removeItem(at: foldersDir)
+            try? FileManager.default.removeItem(at: rootDir)
+        }
+
+        var store: DataStore? = DataStore(storeURLOverride: rootDir.appendingPathComponent("f.store"))
+        await store?.setup()
+        XCTAssertTrue(store?.isReady == true)
+
+        let archive = ArchiveWriter(appSupportRoot: rootDir)
+        let oldImport = ImportedMeeting(
+            key: "fireflies:old", app: "Fireflies",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000), seconds: 60, words: 2, markdown: "# Old\n"
+        )
+        let newImport = ImportedMeeting(
+            key: "fireflies:new", app: "Fireflies",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_100), seconds: 60, words: 2, markdown: "# New\n"
+        )
+
+        let seed = await ExternalImporter.importMeetings([oldImport], dataStore: store!, archiveWriter: archive)
+        XCTAssertEqual(seed.imported, 1)
+        let oldID = stableImportUUID("fireflies:old")
+        let newID = stableImportUUID("fireflies:new")
+        let oldMeeting = try XCTUnwrap(store?.meetingEntry(id: oldID))
+        defaults.set(true, forKey: "importedMeetingsFiledIntoFolders.v1")
+
+        let batch = await ExternalImporter.importMeetingsWithInsertedIDs(
+            [oldImport, newImport],
+            dataStore: store!,
+            archiveWriter: archive
+        )
+        XCTAssertEqual(batch.result, ExternalImportResult(imported: 1, skipped: 1))
+        XCTAssertEqual(batch.insertedIDs, [newID])
+        let newMeeting = try XCTUnwrap(store?.meetingEntry(id: newID))
+
+        let foldersURL = foldersDir.appendingPathComponent("meeting-folders.json")
+        let folders = MeetingFolderStore(storageURL: foldersURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: foldersDir.path)
+
+        let filedWhileLocked = ExternalImporter.fileImportedMeetingsRecordingRetry(
+            app: "Fireflies",
+            ids: batch.insertedIDs,
+            dataStore: store!,
+            folders: folders,
+            defaults: defaults
+        )
+        XCTAssertEqual(filedWhileLocked, 0)
+        XCTAssertEqual(
+            defaults.dictionary(forKey: ExternalImporter.pendingImportFilingDefaultsKey)?["Fireflies"] as? [String],
+            [newID.uuidString]
+        )
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: foldersDir.path)
+        ExternalImporter.fileEarlierImportsOnce(dataStore: store!, folders: folders, defaults: defaults)
+
+        XCTAssertEqual(newMeeting.folderID, "import_fireflies")
+        XCTAssertNil(oldMeeting.folderID, "skipped older Fireflies import must never be re-filed or queued")
+        XCTAssertEqual(MeetingFolderStore(storageURL: foldersURL).folder(for: "import_fireflies")?.name, "Fireflies")
+        XCTAssertNil(defaults.object(forKey: ExternalImporter.pendingImportFilingDefaultsKey))
+
+        store = nil
     }
 }

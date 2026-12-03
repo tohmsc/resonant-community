@@ -71,6 +71,7 @@ interface MeetingsValue {
   keepRecording: () => Promise<void>;
   bookmark: () => Promise<boolean>;
   selectMic: (uid: string | null) => Promise<void>;
+  applyToday: (today: MeetingsToday) => void;
 }
 
 const Ctx = createContext<MeetingsValue | null>(null);
@@ -122,6 +123,10 @@ export function MeetingsProvider({ children }: { children: ReactNode }) {
       keepRecording: () => act(() => call("meetings.keepRecording")),
       bookmark: () => call("meetings.bookmark").then((r) => r.ok, () => false),
       selectMic: (uid: string | null) => act(() => call("meetings.selectMic", { uid })),
+      applyToday: (today: MeetingsToday) => {
+        seq.current += 1;
+        setData(today);
+      },
     };
   }, [data, busy, now, recording, live?.eventId, apply]);
 

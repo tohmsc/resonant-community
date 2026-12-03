@@ -4,31 +4,65 @@
 // `import.meta.env.DEV`, so none of it (sample people, emails, meetings)
 // ships in the production bundle (WebUIBundle/index.html).
 
+import { getProjectMeetings, mergeTagLists, topicTags } from "./organization";
 import type {
   AIBYOKProvider,
   AIEngineResolution,
   AIStatus,
   AITestResult,
   AIUpdate,
+  AppleNotesMeetingSyncResult,
+  AppleNotesStatus,
+  LocalSyncStatus,
   AskAnswer,
+  AskRecipe,
   CalendarState,
+  CompanyLinkUndo,
+  CompanyMemberSummary,
   DictionaryEntry,
-  FeedItem,
+  EntityRuleUndo,
   FullSettings,
   HomeSnapshot,
   ImportSource,
+  InsightsSnapshot,
   MCPCheck,
   MCPClientInfo,
   MCPStatus,
   MeetingDetail,
+  MeetingTemplateDTO,
   MeetingsToday,
   ModelsSnapshot,
+  MovedMeetingUndo,
+  OnboardingSnapshot,
   PersonSummary,
+  PersonalizationStatus,
+  MemoryStatus,
+  PreviousRuleSnapshot,
+  PrivacyExcludedApps,
+  ProjectTemplateSummary,
   CompanySummary,
+  FilingRuleDTO,
   QuickSettings,
+  SmartLinkDTO,
   Suggestion,
   VaultInfo,
+  VoiceProfileStatus,
+  WebhookDeliveryDTO,
+  AudioSource,
+  ClientLaunchResult,
+  CommandPairingPayload,
+  CommandPairingStartResult,
+  CommandTarget,
+  CommandWebhookDTO,
+  CommandWebhookPreset,
+  CommandWebhookTestResult,
+  SaveCommandWebhookParams,
+  SidebarOrder,
+  SidebarSection,
+  SidebarSortMode,
 } from "./bridge";
+import { buildAgentSetupInstructions, resolveCommandTarget, validateWebhookUrl, webhookEndpointOrigin } from "./commands";
+import { applySidebarOrderUpdate, DEFAULT_SIDEBAR_ORDER, normalizeSidebarOrder, sortSidebarItems } from "./sidebarOrder";
 
 const today = (h: number, m: number) => {
   const d = new Date();
@@ -47,24 +81,26 @@ const dictating = new URLSearchParams(location.search).has("dictating");
 export const MOCK_SNAPSHOT: HomeSnapshot = {
   firstName: "Thomas",
   wordsToday: 1840,
-  counts: { dictation: 214, meeting: 31, memo: 12 },
+  counts: { dictation: 214, meeting: 31, memo: 12, command: 2 },
   isRecording: dictating,
   recordingStartedAt: dictating ? new Date(Date.now() - 4200).toISOString() : null,
   activeMicName: dictating ? "MacBook Pro Microphone" : null,
   activeAudioSource: dictating ? "dictation" : null,
   items: [
     { id: "1", kind: "dictation", title: "", text: "Ship phase five once the paste rollback guard is green, then cut the beta.", date: today(14, 32), appName: "Slack", bundleId: "com.tinyspeck.slackmacgap", url: null, durationSeconds: 9, wordCount: 21 },
-    { id: "2", kind: "meeting", title: "Weekly with Nik — onboarding drop-off", text: "Biggest drop is still step three.", date: today(13, 58), appName: "Google Meet", bundleId: null, url: null, durationSeconds: 2460, wordCount: 5210, people: [{ name: "Nik Weber", email: "nik@speedinvest.com" }, { name: "Sara Kim", email: "sara@speedinvest.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
+    { id: "2", kind: "meeting", title: "Weekly with Nik — onboarding drop-off", text: "Biggest drop is still step three.", notesPreview: "Biggest drop is still step three; Nik to add live mic meter before first dictation.", hasNotes: true, hasTranscript: true, date: today(13, 58), appName: "Google Meet", bundleId: null, url: null, durationSeconds: 2460, wordCount: 5210, people: [{ name: "Nik Weber", email: "nik@speedinvest.com" }, { name: "Sara Kim", email: "sara@speedinvest.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
     { id: "3", kind: "dictation", title: "", text: "Running ten minutes late, start without me and I'll catch up on the notes.", date: today(13, 2), appName: "WhatsApp", bundleId: "net.whatsapp.WhatsApp", url: null, durationSeconds: 5, wordCount: 15 },
     { id: "4", kind: "dictation", title: "", text: "Hi Jev, attaching the sanitized diagnostic report from this morning.", date: today(12, 40), appName: "Google Chrome", bundleId: "com.google.Chrome", url: "https://mail.proton.me/u/0/inbox", durationSeconds: 8, wordCount: 17 },
     { id: "5", kind: "dictation", title: "", text: "Conductor workspaces should start from origin main, not the local branch.", date: today(12, 10), appName: "Dia", bundleId: "company.thebrowser.dia", url: "https://linear.app/resonant/issue/RES-412", durationSeconds: 6, wordCount: 14 },
     { id: "6", kind: "dictation", title: "", text: "Can you send me the signed copy when you get a sec?", date: today(11, 52), appName: "Signal", bundleId: "org.whispersystems.signal-desktop", url: null, durationSeconds: 4, wordCount: 12 },
     { id: "7", kind: "memo", title: "The mark is the watermark on every dictation", text: "Walking note about the brand.", date: today(11, 47), appName: null, bundleId: null, url: null, durationSeconds: 134, wordCount: 310 },
     { id: "8", kind: "dictation", title: "", text: "Landing Friday, dinner Saturday works.", date: today(10, 15), appName: "Telegram", bundleId: "ru.keepcoder.Telegram", url: null, durationSeconds: 3, wordCount: 6 },
-    { id: "9", kind: "meeting", title: "Investor update — Q4", text: "", date: today(9, 0), appName: "Zoom", bundleId: null, url: null, durationSeconds: 1800, wordCount: 4100, people: [{ name: "Nik Weber", email: "nik@speedinvest.com" }, { name: "Lena Ortiz", email: "lena@oldendorff.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
-    { id: "10", kind: "meeting", title: "Design review — monochrome canvas", text: "", date: yesterday(16, 0), appName: "Teams", bundleId: null, url: null, durationSeconds: 1800, wordCount: 3900, people: [{ name: "Lena Ortiz", email: "lena@oldendorff.com" }, { name: "Marc Ruiz", email: "marc@oldendorff.com" }, { name: "Sara Lindqvist", email: "sara@linear.app" }, { name: "Paula Chen", email: "paula@stripe.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
+    { id: "9", kind: "meeting", title: "Investor update — Q4", text: "", notesPreview: null, hasNotes: false, hasTranscript: true, date: today(9, 0), appName: "Zoom", bundleId: null, url: null, durationSeconds: 1800, wordCount: 4100, people: [{ name: "Nik Weber", email: "nik@speedinvest.com" }, { name: "Lena Ortiz", email: "lena@oldendorff.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
+    { id: "10", kind: "meeting", title: "Design review — monochrome canvas", text: "", notesPreview: "Aligned on monochrome hairline surfaces and 4px grid tokens.", hasNotes: true, hasTranscript: true, date: yesterday(16, 0), appName: "Teams", bundleId: null, url: null, durationSeconds: 1800, wordCount: 3900, people: [{ name: "Lena Ortiz", email: "lena@oldendorff.com" }, { name: "Marc Ruiz", email: "marc@oldendorff.com" }, { name: "Sara Lindqvist", email: "sara@linear.app" }, { name: "Paula Chen", email: "paula@stripe.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
     { id: "11", kind: "dictation", title: "", text: "Move the hole into the notch and keep the dot rings as the mark.", date: yesterday(11, 20), appName: "Claude", bundleId: "com.anthropic.claudefordesktop", url: null, durationSeconds: 7, wordCount: 15 },
     { id: "12", kind: "dictation", title: "", text: "Thanks for the intro, looping in Sara.", date: yesterday(10, 5), appName: "Mail", bundleId: "com.apple.mail", url: null, durationSeconds: 3, wordCount: 7 },
+    { id: "c1", kind: "command", title: "", text: "Create a new PR with all the uncommitted changes in the UI branch and summarize the visual fixes.", date: today(13, 45), appName: "Claude Code", bundleId: "claude-code", url: null, folderPath: "~/Code/resonant", durationSeconds: 8, wordCount: 17 },
+    { id: "c2", kind: "command", title: "", text: "Check open linear issues assigned to me and summarize what's blocking release.", date: yesterday(17, 15), appName: "OpenClaw", bundleId: "openclaw", url: null, folderPath: "~/Code/ops-agent", durationSeconds: 6, wordCount: 12, replyText: "2 blockers found: ENG-412 (Windows signing cert renewal) and ENG-418 (Cmd+Shift hotkey focus guard).", commandSteps: ["Querying Linear workspace…", "Checking release milestone…"] },
   ],
 };
 
@@ -80,17 +116,44 @@ function mockMeetings(): MeetingsToday {
   const micName = mockMics.find((m) => m.uid === activeMicUid)?.name ?? "MacBook Pro Microphone";
   return {
     calendarAccess: true,
-    live: live === "recording"
-      ? { phase: "recording", title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: minutesFromNow(-12.1),
-          status: mockLive.paused ? "Paused" : "Recording locally", micName, audioHealth: null,
-          paused: mockLive.paused, activeSeconds: 726, clockStartedAt: minutesFromNow(-12.1), mics: mockMics, micUid: mockLive.micUid, activeMicUid, eventId: "e2",
-          notes: "- Mic step is where people drop\n- Show the live level before the first dictation" }
-      : live === "processing"
-        ? { phase: "processing", title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, status: "Writing up",
-            processing: [{ title: "Finishing transcript", state: "complete" }, { title: "Naming speakers", state: "active" }, { title: "Summary and actions", state: "pending" }] }
-        : live === "detecting"
-          ? { phase: "detecting", title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, canStartRoomMode: true, detectUrl: "https://meet.google.com/abc-defg-hij" }
-          : null,
+    live: (() => {
+      const resolvedAI = mockResolve("meetings");
+      const raw = live === "recording"
+        ? { phase: "recording" as const, title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: minutesFromNow(-12.1),
+            status: mockLive.paused ? "Paused" : "Recording locally", micName, systemAudio: true, audioHealth: null,
+            paused: mockLive.paused, activeSeconds: 726, clockStartedAt: minutesFromNow(-12.1), mics: mockMics, micUid: mockLive.micUid, activeMicUid, eventId: "e2",
+            notes: "- Mic step is where people drop\n- Show the live level before the first dictation" }
+        : live === "processing"
+          ? { phase: "processing" as const, title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, status: "Writing up",
+              processing: [{ title: "Finishing transcript", state: "complete" as const }, { title: "Naming speakers", state: "active" as const }, { title: "Summary and actions", state: "pending" as const }] }
+          : live === "detecting"
+            ? { phase: "detecting" as const, title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, canStartRoomMode: true, detectUrl: "https://meet.google.com/abc-defg-hij" }
+            : live === "saved"
+              ? (() => {
+                  const folder = mockOrg.folders.find((f) => f.itemIDs.includes("2"));
+                  return {
+                    phase: "saved" as const,
+                    title: "Pricing & onboarding call",
+                    appName: "Zoom",
+                    startedAt: null,
+                    savedMeetingId: "2",
+                    savedFolderId: folder?.id ?? null,
+                    savedFolderName: folder?.name ?? null,
+                    savedFiledReason: mockOrg.filedReason["2"] ?? null,
+                    savedFilingDismissed: mockOrg.dismissedFiling.has("2"),
+                    savedFolders: mockOrg.folders.map((f) => ({ id: f.id, name: f.name, count: f.itemIDs.length, builtIn: false, origin: f.origin })),
+                    savedSuggestions: folder
+                      ? []
+                      : [{ kind: "newFolder" as const, folderID: null, name: "Speedinvest", reason: "People from speedinvest.com are in this meeting" }],
+                    savedCompanyId: "co_dom_speedinvest.com",
+                    savedCompanyName: "Speedinvest",
+                    savedCompanyDomain: "speedinvest.com",
+                    savedRuleCompanyHasOffer: !mockOrg.rules.some((r) => r.kind === "company" && r.value === "co_dom_speedinvest.com") && !mockOrg.dismissedRuleOffers.has("co_dom_speedinvest.com"),
+                  };
+                })()
+              : null;
+      return raw ? { ...raw, aiEngineId: resolvedAI.engineId, aiEngineLabel: resolvedAI.label } : null;
+    })(),
     events: [
       { id: "e1", title: "Investor update — Q4", start: minutesFromNow(-300), end: minutesFromNow(-270), url: "https://zoom.us/j/123", attendees: 6 },
       { id: "e2", title: "Weekly with Nik — onboarding drop-off", start: minutesFromNow(live ? -12 : 6), end: minutesFromNow(live ? 18 : 36), url: "https://meet.google.com/abc-defg-hij", attendees: 4 },
@@ -102,72 +165,475 @@ function mockMeetings(): MeetingsToday {
 
 // ── mock organization (mirrors WebUIBridge.organize; Swift is the source of truth) ──
 const q = new URLSearchParams(location.search);
-// Mirrors main's MeetingFolderStore: built-in folders, meetings only, one folder each.
-const BUILT_INS = [
-  { id: "one_on_ones", name: "1:1s", itemIDs: [] as string[], builtIn: true },
-  { id: "engineering", name: "Product & Eng", itemIDs: [] as string[], builtIn: true },
-  { id: "customers", name: "Customers", itemIDs: [] as string[], builtIn: true },
-  { id: "leadership", name: "Team & Strategy", itemIDs: [] as string[], builtIn: true },
+const PROJECT_TEMPLATES: ProjectTemplateSummary[] = [
+  { id: "sales_calls", name: "Sales Calls", hint: "Calls with prospects and new companies", suggestedKeywords: ["demo", "pricing", "pilot", "proposal", "sales", "discovery"] },
+  { id: "customers", name: "Existing Customers", hint: "Onboarding, check-ins and renewals", suggestedKeywords: ["onboarding", "renewal", "qbr", "support", "customer"] },
+  { id: "hiring", name: "Hiring", hint: "Candidate screens and debriefs", suggestedKeywords: ["interview", "candidate", "debrief", "screen", "hiring"] },
+  { id: "one_on_ones", name: "1:1s", hint: "Regular 1:1 check-ins", suggestedKeywords: ["1:1", "1-1", "one on one", "check-in"] },
+  { id: "engineering", name: "Product & Eng", hint: "Design reviews, architecture and sprints", suggestedKeywords: ["standup", "sprint", "architecture", "design review", "retro"] },
+  { id: "leadership", name: "Team & Strategy", hint: "Planning, OKRs and leadership syncs", suggestedKeywords: ["roadmap", "strategy", "okr", "all hands", "leadership"] },
 ];
 const mockDeletedIds = new Set<string>();
-const mockOrg: { folders: { id: string; name: string; itemIDs: string[]; builtIn?: boolean }[]; tags: Record<string, string[]> } = q.has("organized")
-  ? { folders: [...BUILT_INS.map((f) => ({ ...f, itemIDs: f.id === "leadership" ? ["10"] : [] })), { id: "f-speed", name: "Speedinvest", itemIDs: ["2"] }], tags: { "2": ["onboarding"], "9": ["investors", "q4"], "7": ["brand"] } }
-  : { folders: BUILT_INS.map((f) => ({ ...f, itemIDs: [] })), tags: {} };
-const PERSONAL = new Set(["gmail.com", "outlook.com", "icloud.com", "proton.me", "yahoo.com", "hey.com"]);
-const OWN = new Set(["supercenter.app"]);
+const mockOrg: {
+  folders: { id: string; name: string; itemIDs: string[]; origin: string }[];
+  tags: Record<string, string[]>;
+  rules: FilingRuleDTO[];
+  companyLinks: Record<string, { domains: string[]; members: string[]; excluded: string[]; hidden?: boolean; explicit?: boolean }>;
+  selfEmails: string[];
+  hiddenPeople: string[];
+  dismissedFiling: Set<string>;
+  dismissedRuleOffers: Set<string>;
+  dismissedPersonLinks: Set<string>;
+  filedReason: Record<string, string>;
+  sidebarCollapsedSections: string[];
+  sidebarHiddenShortcuts: string[];
+} = q.has("organized")
+  ? {
+      folders: [
+        { id: "leadership", name: "Team & Strategy", itemIDs: ["10"], origin: "template" },
+        { id: "f-speed", name: "Speedinvest", itemIDs: ["2"], origin: "user" },
+      ],
+      tags: { "2": ["onboarding"], "9": ["investors", "q4"], "7": ["brand"] },
+      rules: [],
+      companyLinks: {},
+      selfEmails: ["thomas@supercenter.app"],
+      hiddenPeople: [],
+      dismissedFiling: new Set(),
+      dismissedRuleOffers: new Set(),
+      dismissedPersonLinks: new Set(),
+      filedReason: {},
+      sidebarCollapsedSections: [],
+      sidebarHiddenShortcuts: [],
+    }
+  : {
+      folders: [],
+      tags: {},
+      rules: [],
+      companyLinks: {},
+      selfEmails: ["thomas@supercenter.app"],
+      hiddenPeople: [],
+      dismissedFiling: new Set(),
+      dismissedRuleOffers: new Set(),
+      dismissedPersonLinks: new Set(),
+      filedReason: {},
+      sidebarCollapsedSections: [],
+      sidebarHiddenShortcuts: [],
+    };
+let mockCompanyGraphRevision = 0;
+let mockRuleSeq = 0;
+let mockSidebarOrder: SidebarOrder = normalizeSidebarOrder(DEFAULT_SIDEBAR_ORDER);
+const PERSONAL = new Set(["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "icloud.com", "me.com", "proton.me", "protonmail.com", "yahoo.com", "hey.com", "fastmail.com"]);
 const domainOf = (e: string | null) => (e && e.includes("@") ? e.split("@")[1].toLowerCase() : null);
-const company = (d: string) => d.split(".").slice(-2, -1)[0].replace(/(^|-)(\w)/g, (_m, sep, c) => (sep ? " " : "") + c.toUpperCase());
+const companyNameForDomain = (d: string) => d.split(".").slice(-2, -1)[0].replace(/(^|-)(\w)/g, (_m, sep, c) => (sep ? " " : "") + c.toUpperCase());
 const mockAutoFiled = new Set<string>();
+function resolveMockPersonState(email: string): {
+  emailDom: string | null;
+  isGeneric: boolean;
+  priorExplicitId: string | null;
+  priorDomOwnerId: string | null;
+  wasExcluded: boolean;
+  effectivePriorId: string | null;
+} {
+  const norm = email.trim().toLowerCase();
+  const emailDom = domainOf(norm);
+  const isGeneric = !emailDom || PERSONAL.has(emailDom);
+  const priorExplicitEntry = norm
+    ? Object.entries(mockOrg.companyLinks).find(([, rec]) => rec.members.includes(norm))
+    : undefined;
+  const priorExplicitId = priorExplicitEntry?.[0] ?? null;
+  const priorDomOwnerEntry = emailDom
+    ? Object.entries(mockOrg.companyLinks).find(([, rec]) => rec.domains.includes(emailDom))
+    : undefined;
+  const priorDomOwnerId = priorDomOwnerEntry?.[0] ?? null;
+  const wasExcluded = Boolean(norm && priorDomOwnerEntry?.[1].excluded.includes(norm));
+  let effectivePriorId: string | null;
+  if (priorExplicitEntry) {
+    effectivePriorId = priorExplicitEntry[1].hidden ? null : priorExplicitEntry[0];
+  } else if (wasExcluded) {
+    effectivePriorId = null;
+  } else if (priorDomOwnerEntry) {
+    effectivePriorId = priorDomOwnerEntry[1].hidden ? null : priorDomOwnerEntry[0];
+  } else if (!isGeneric && emailDom) {
+    effectivePriorId = `co_dom_${emailDom}`;
+  } else {
+    effectivePriorId = null;
+  }
+  return { emailDom, isGeneric, priorExplicitId, priorDomOwnerId, wasExcluded, effectivePriorId };
+}
+function resolveMockCompany(email: string | null, own: Set<string>): { id: string; name: string; domain: string; viaLink: boolean } | null {
+  const norm = email?.trim().toLowerCase() ?? "";
+  if (norm) {
+    if (mockOrg.selfEmails.includes(norm)) return null;
+    for (const [cid, rec] of Object.entries(mockOrg.companyLinks)) {
+      if (rec.members.includes(norm)) {
+        if (rec.hidden) return null;
+        const prim = rec.domains[0] ?? "";
+        return { id: cid, name: companyNameForDomain(prim || cid.replace(/^co_dom_/, "")), domain: prim, viaLink: !rec.domains.includes(domainOf(norm) ?? "") };
+      }
+    }
+  }
+  const d = domainOf(norm);
+  if (!d) return null;
+  for (const [cid, rec] of Object.entries(mockOrg.companyLinks)) {
+    if (rec.domains.includes(d)) {
+      if (norm && rec.excluded.includes(norm)) return null;
+      if (rec.hidden) return null;
+      const prim = rec.domains[0] ?? d;
+      return { id: cid, name: companyNameForDomain(prim), domain: prim, viaLink: false };
+    }
+  }
+  if (PERSONAL.has(d) || own.has(d)) return null;
+  return { id: `co_dom_${d}`, name: companyNameForDomain(d), domain: d, viaLink: false };
+}
+function bareMockCompanyKey(key: string): string {
+  const lower = key.trim().toLowerCase();
+  return lower.startsWith("co_dom_") ? lower.slice("co_dom_".length) : lower;
+}
+
+function mockPersonRuleKey(p: { name?: string | null; email?: string | null }): string {
+  const email = p.email?.trim().toLowerCase();
+  if (email) return email;
+  const name = p.name?.trim().toLowerCase();
+  return name || "";
+}
+
+function mockCompanyRuleKeys(raw: string): Set<string> {
+  const keys = new Set<string>();
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return keys;
+  keys.add(norm);
+  const bare = bareMockCompanyKey(norm);
+  if (bare && (norm.startsWith("co_dom_") || (bare.includes(".") && !norm.startsWith("co_")))) {
+    keys.add(bare);
+    keys.add(`co_dom_${bare}`);
+  }
+  const knownKey = findMockCompanyKey(norm);
+  if (knownKey) {
+    keys.add(knownKey.toLowerCase());
+    for (const dom of mockOrg.companyLinks[knownKey]?.domains ?? []) {
+      const dl = dom.trim().toLowerCase();
+      if (!dl) continue;
+      keys.add(dl);
+      keys.add(`co_dom_${dl}`);
+    }
+  }
+  return keys;
+}
+
+function mockRuleMatchesEntity(r: FilingRuleDTO, kind: FilingRuleDTO["kind"], normValue: string): boolean {
+  if (r.kind !== kind) return false;
+  if (r.value.toLowerCase() === normValue.toLowerCase()) return true;
+  if (kind !== "company") return false;
+  const rhs = mockCompanyRuleKeys(normValue);
+  for (const key of mockCompanyRuleKeys(r.value)) {
+    if (rhs.has(key)) return true;
+  }
+  return false;
+}
+
+function findMockCompanyKey(rawId: string): string | undefined {
+  const key = rawId.trim().toLowerCase();
+  if (!key) return undefined;
+  const keys = Object.keys(mockOrg.companyLinks);
+  const exact = keys.find((k) => k.toLowerCase() === key);
+  if (exact) return exact;
+  const directDom = keys.find((k) => mockOrg.companyLinks[k]!.domains.some((d) => d.toLowerCase() === key));
+  if (directDom) return directDom;
+  let extracted: string | null = null;
+  if (key.startsWith("co_dom_")) {
+    const bare = key.slice(7);
+    extracted = bare || null;
+  } else if (key.includes(".") && !key.startsWith("co_")) {
+    extracted = key;
+  }
+  if (extracted) {
+    return (
+      keys.find((k) => !mockOrg.companyLinks[k]!.hidden && mockOrg.companyLinks[k]!.domains.includes(extracted!)) ??
+      keys.find((k) => mockOrg.companyLinks[k]!.domains.includes(extracted!))
+    );
+  }
+  return undefined;
+}
+
+function canonicalMockCompanyId(rawId: string): string {
+  const existing = findMockCompanyKey(rawId);
+  if (existing) return existing;
+  const trimmed = rawId.trim();
+  const lower = trimmed.toLowerCase();
+  if (!lower) return "";
+  if (lower.startsWith("co_dom_")) {
+    const bare = lower.slice(7);
+    return bare ? `co_dom_${bare}` : trimmed;
+  }
+  if (lower.includes(".") && !lower.startsWith("co_")) {
+    return `co_dom_${lower}`;
+  }
+  return trimmed;
+}
+
+function migrateMockSidebarCompanyKey(oldId: string, removedDomain: string, nextId: string): void {
+  if (!nextId || nextId === oldId) return;
+  const targets = new Set<string>([oldId.toLowerCase(), removedDomain.toLowerCase()].filter(Boolean));
+  if (oldId.toLowerCase().startsWith("co_dom_")) {
+    const bare = oldId.slice(7).toLowerCase();
+    if (bare) targets.add(bare);
+  }
+  const rewrite = (list: string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of list) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const candidate = targets.has(trimmed.toLowerCase()) ? nextId : trimmed;
+      const norm = candidate.toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(candidate);
+      }
+    }
+    return out;
+  };
+  mockSidebarOrder = {
+    ...mockSidebarOrder,
+    customOrder: {
+      ...mockSidebarOrder.customOrder,
+      companies: rewrite(mockSidebarOrder.customOrder.companies),
+    },
+    hidden: {
+      companies: rewrite(mockSidebarOrder.hidden?.companies ?? []),
+      people: [...(mockSidebarOrder.hidden?.people ?? [])],
+    },
+  };
+}
+
+function matchesSidebarHiddenCompany(
+  company: { id?: string; domain: string; domains?: string[] },
+  hiddenKeys: ReadonlySet<string>,
+): boolean {
+  if (hiddenKeys.size === 0) return false;
+  const candidates = new Set<string>();
+  const addKey = (raw?: string) => {
+    const trimmed = raw?.trim().toLowerCase();
+    if (!trimmed) return;
+    candidates.add(trimmed);
+    const bare = bareMockCompanyKey(trimmed);
+    if (bare) {
+      candidates.add(bare);
+      candidates.add(`co_dom_${bare}`);
+    }
+  };
+  addKey(company.id);
+  addKey(company.domain);
+  for (const dom of company.domains ?? []) addKey(dom);
+  for (const cand of candidates) {
+    if (hiddenKeys.has(cand)) return true;
+  }
+  return false;
+}
+
 function mockOrganize(): HomeSnapshot {
+  const own = new Set(mockOrg.selfEmails.map((e) => domainOf(e)).filter((d): d is string => !!d && !PERSONAL.has(d)));
+  const sidebarHiddenPeople = new Set((mockSidebarOrder.hidden?.people ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean));
+  const sidebarHiddenCompanies = new Set((mockSidebarOrder.hidden?.companies ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean));
   const items = MOCK_SNAPSHOT.items
     .filter((it) => !mockDeletedIds.has(it.id))
-    .map((it) => ({ ...it, folderIds: mockOrg.folders.filter((f) => f.itemIDs.includes(it.id)).map((f) => f.id), tags: mockOrg.tags[it.id] ?? [], suggestions: [] as Suggestion[] }));
-  const doms = (it: FeedItem) => new Set((it.people ?? []).map((p) => domainOf(p.email)).filter((d): d is string => !!d && !PERSONAL.has(d) && !OWN.has(d)));
-  // Auto-filing (MeetingAutoFiler): an unfiled meeting goes to the folder named after its company, once.
+    .map((it) => {
+      const folderIds = mockOrg.folders.filter((f) => f.itemIDs.includes(it.id)).map((f) => f.id);
+      const companyIds = [...new Set((it.people ?? []).map((p) => resolveMockCompany(p.email, own)?.id).filter((id): id is string => !!id))];
+      return {
+        ...it,
+        folderIds,
+        companyIds,
+        tags: mockOrg.tags[it.id] ?? [],
+        suggestions: [] as Suggestion[],
+        filedReason: folderIds.length ? (mockOrg.filedReason[it.id] ?? null) : null,
+      };
+    });
+  const liveFolderIds = new Set(mockOrg.folders.map((x) => x.id));
+  const liveRules = mockOrg.rules.filter((r) => liveFolderIds.has(r.folderId));
+  const personRules = liveRules.filter((r) => r.kind === "person");
+  const companyRules = liveRules.filter((r) => r.kind === "company");
+  const titleRules = liveRules.filter((r) => r.kind === "titleContains");
   for (const it of items) {
     if (it.kind !== "meeting" || it.folderIds.length || mockAutoFiled.has(it.id)) continue;
-    const folder = [...doms(it)].map((d) => mockOrg.folders.find((f) => f.name.trim().toLowerCase() === company(d).toLowerCase())).find(Boolean);
-    if (!folder) continue;
-    folder.itemIDs.push(it.id); it.folderIds = [folder.id]; mockAutoFiled.add(it.id);
+    let rule = personRules.find((r) =>
+      (it.people ?? []).some((p) => {
+        const key = mockPersonRuleKey(p);
+        return !!key && key === r.value.trim().toLowerCase();
+      }),
+    );
+    if (!rule && companyRules.length > 0) {
+      const identifiers = new Set<string>();
+      for (const cid of it.companyIds ?? []) {
+        for (const k of mockCompanyRuleKeys(cid)) identifiers.add(k);
+      }
+      rule = companyRules.find((r) => {
+        for (const k of mockCompanyRuleKeys(r.value)) {
+          if (identifiers.has(k)) return true;
+        }
+        return false;
+      });
+    }
+    if (!rule && titleRules.length > 0) {
+      rule = titleRules.find((r) => {
+        const needle = r.value.trim().toLowerCase();
+        return !!needle && it.title.toLowerCase().includes(needle);
+      });
+    }
+    const f = rule ? mockOrg.folders.find((x) => x.id === rule.folderId) : undefined;
+    if (f) {
+      f.itemIDs.push(it.id);
+      it.folderIds = [f.id];
+      it.filedReason = "rule";
+      mockOrg.filedReason[it.id] = "rule";
+      mockAutoFiled.add(it.id);
+    }
   }
   for (const it of items) {
-    if (it.kind !== "meeting" || it.folderIds.length) continue;
-    const mine = doms(it);
+    if (it.kind !== "meeting" || it.folderIds.length || mockOrg.dismissedFiling.has(it.id)) continue;
+    const mine = new Set(it.companyIds ?? []);
     const hits = mockOrg.folders.filter((f) => !f.itemIDs.includes(it.id)).map((f) => {
-      const shared = f.itemIDs.flatMap((id) => [...doms(items.find((x) => x.id === id) ?? it)].filter((d) => mine.has(d)));
-      return { f, n: shared.length, d: shared[0] };
+      const shared = f.itemIDs.filter((id) => (items.find((x) => x.id === id)?.companyIds ?? []).some((cid) => mine.has(cid)));
+      return { f, n: shared.length };
     }).filter((h) => h.n > 0).sort((a, b) => b.n - a.n);
-    if (hits.length) it.suggestions = hits.slice(0, 2).map((h) => ({ kind: "folder", folderID: h.f.id, name: h.f.name, reason: `${h.n === 1 ? "1 meeting" : h.n + " meetings"} with ${h.d} ${h.n === 1 ? "is" : "are"} here` }));
-    else { const d = [...mine][0]; if (d && !it.folderIds.length && !mockOrg.folders.some((f) => f.name.toLowerCase() === company(d).toLowerCase())) it.suggestions = [{ kind: "newFolder", folderID: null, name: company(d), reason: `People from ${d} are in this meeting` }]; }
+    // Only existing projects, like Swift: Companies already groups a company with no project.
+    if (hits.length) it.suggestions = hits.slice(0, 2).map((h) => ({ kind: "folder", folderID: h.f.id, name: h.f.name, reason: `${h.n === 1 ? "1 meeting" : h.n + " meetings"} match this project` }));
   }
   const people = new Map<string, PersonSummary>();
   for (const it of items) for (const p of it.people ?? []) {
-    if (!p.email || OWN.has(domainOf(p.email) ?? "")) continue;
-    const e = people.get(p.email);
-    people.set(p.email, e ? { ...e, count: e.count + 1 } : { key: p.email, name: p.name ?? p.email, email: p.email, domain: domainOf(p.email), count: 1, lastAt: it.date });
+    const norm = p.email?.toLowerCase();
+    if (!norm || mockOrg.selfEmails.includes(norm) || mockOrg.hiddenPeople.includes(norm)) continue;
+    const co = resolveMockCompany(norm, own);
+    const e = people.get(norm);
+    people.set(norm, e ? { ...e, count: e.count + 1, lastAt: it.date > e.lastAt ? it.date : e.lastAt } : {
+      key: norm, name: p.name ?? norm, email: p.email, domain: domainOf(norm),
+      companyId: co?.id ?? null, companyName: co?.name ?? null, viaLink: co?.viaLink ?? false,
+      count: 1, lastAt: it.date,
+    });
   }
-  const companies = new Map<string, CompanySummary & { keys: Set<string> }>();
+  const companies = new Map<string, Omit<CompanySummary, "members"> & { membersByKey: Map<string, CompanyMemberSummary> }>();
   for (const it of items) {
     if (it.kind !== "meeting") continue;
-    for (const d of doms(it)) {
-      const c = companies.get(d) ?? { domain: d, name: company(d), count: 0, people: 0, lastAt: it.date, keys: new Set<string>() };
-      c.count += 1;
-      (it.people ?? []).forEach((p) => { if (domainOf(p.email) === d && p.email) c.keys.add(p.email); });
-      c.people = c.keys.size;
-      if (it.date > c.lastAt) c.lastAt = it.date;
-      companies.set(d, c);
+    for (const cid of it.companyIds ?? []) {
+      const co = (it.people ?? []).map((p) => resolveMockCompany(p.email, own)).find((c) => c?.id === cid);
+      if (!co) continue;
+      const rec = mockOrg.companyLinks[cid];
+      const domains = rec?.domains.length ? rec.domains : (co.domain ? [co.domain] : []);
+      const cur = companies.get(cid) ?? { id: cid, domain: co.domain, domains, name: co.name, count: 0, people: 0, lastAt: it.date, membersByKey: new Map<string, CompanyMemberSummary>() };
+      cur.count += 1;
+      const seenInMeeting = new Set<string>();
+      for (const p of it.people ?? []) {
+        const norm = p.email?.trim().toLowerCase();
+        if (!norm || mockOrg.selfEmails.includes(norm) || mockOrg.hiddenPeople.includes(norm)) continue;
+        const resolved = resolveMockCompany(norm, own);
+        if (!resolved || resolved.id !== cid || seenInMeeting.has(norm)) continue;
+        seenInMeeting.add(norm);
+        const existing = cur.membersByKey.get(norm);
+        const name = p.name?.trim() ? p.name : (norm.split("@")[0] ?? norm);
+        if (existing) {
+          existing.count += 1;
+          if (!existing.name && name) existing.name = name;
+        } else {
+          cur.membersByKey.set(norm, {
+            key: norm,
+            name,
+            email: p.email,
+            domain: domainOf(norm),
+            viaLink: resolved.viaLink,
+            count: 1,
+          });
+        }
+      }
+      if (it.date > cur.lastAt) cur.lastAt = it.date;
+      companies.set(cid, cur);
     }
   }
+  for (const [cid, rec] of Object.entries(mockOrg.companyLinks)) {
+    if (rec.hidden) continue;
+    let cur = companies.get(cid);
+    if (!cur) {
+      if (!rec.explicit) continue;
+      const primaryDomain = rec.domains[0] ?? "";
+      cur = {
+        id: cid,
+        domain: primaryDomain,
+        domains: [...rec.domains],
+        name: companyNameForDomain(primaryDomain || cid.replace(/^co_dom_/, "")),
+        count: 0,
+        people: 0,
+        lastAt: "",
+        membersByKey: new Map<string, CompanyMemberSummary>(),
+      };
+      companies.set(cid, cur);
+    }
+    for (const rawMember of rec.members) {
+      const norm = rawMember.trim().toLowerCase();
+      if (!norm || mockOrg.selfEmails.includes(norm) || mockOrg.hiddenPeople.includes(norm) || cur.membersByKey.has(norm)) continue;
+      const dom = domainOf(norm);
+      cur.membersByKey.set(norm, {
+        key: norm,
+        name: norm.split("@")[0] ?? norm,
+        email: norm,
+        domain: dom,
+        viaLink: dom ? !rec.domains.includes(dom) : true,
+        count: 0,
+      });
+    }
+  }
+  const itemDateById = new Map(items.map((it) => [it.id, it.date]));
   const tagCounts = new Map<string, number>();
+  const tagLastAt = new Map<string, string>();
   Object.entries(mockOrg.tags).forEach(([id, ts]) => {
-    if (!mockDeletedIds.has(id)) ts.forEach((t) => tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1));
+    if (mockDeletedIds.has(id)) return;
+    const d = itemDateById.get(id);
+    ts.forEach((t) => {
+      tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
+      if (d && (!tagLastAt.has(t) || d > tagLastAt.get(t)!)) tagLastAt.set(t, d);
+    });
+  });
+  const rawCompanies: CompanySummary[] = [...companies.values()].map(({ membersByKey, ...c }) => {
+    const members = [...membersByKey.values()].sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
+    );
+    return { ...c, people: members.length, members };
+  });
+  const selfEmailSet = new Set(mockOrg.selfEmails.map((e) => e.toLowerCase()));
+  const rawFolders = mockOrg.folders.map((f) => {
+    const agg = getProjectMeetings({
+      folderId: f.id,
+      items,
+      rules: liveRules,
+      companies: rawCompanies,
+      selfEmails: selfEmailSet,
+    });
+    let lastAt: string | null = null;
+    for (const it of agg) {
+      if (!lastAt || it.date > lastAt) lastAt = it.date;
+    }
+    return { id: f.id, name: f.name, count: agg.length, builtIn: false, origin: f.origin, lastAt };
+  });
+  const rawTags = [...tagCounts].map(([name, count]) => ({ name, count, lastAt: tagLastAt.get(name) ?? null }));
+  const companyCustomOrder = mockSidebarOrder.customOrder.companies.map((raw) => {
+    const bare = raw.startsWith("co_dom_") ? raw.slice(7).toLowerCase() : raw.toLowerCase();
+    const hit = rawCompanies.find((c) => c.id === raw || c.domain.toLowerCase() === bare || (c.domains ?? []).some((d) => d.toLowerCase() === bare));
+    return hit ? (hit.id || hit.domain) : raw;
   });
   return {
     ...MOCK_SNAPSHOT, items,
-    folders: mockOrg.folders.map((f) => ({ id: f.id, name: f.name, count: f.itemIDs.filter((id) => !mockDeletedIds.has(id)).length, builtIn: !!f.builtIn })),
-    people: [...people.values()].sort((a, b) => b.count - a.count).slice(0, 8),
-    companies: [...companies.values()].map(({ keys: _keys, ...c }) => c).sort((a, b) => b.count - a.count || b.lastAt.localeCompare(a.lastAt)).slice(0, 8),
-    tags: [...tagCounts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count),
+    ...(welcomeDemo ? { counts: { dictation: 3, meeting: 1, memo: 0, command: 0 } } : {}),
+    folders: sortSidebarItems(rawFolders, { mode: mockSidebarOrder.sort.folders, customOrder: mockSidebarOrder.customOrder.folders, key: (f) => f.id, name: (f) => f.name, count: (f) => f.count, lastAt: (f) => f.lastAt }),
+    templates: PROJECT_TEMPLATES,
+    rules: mockOrg.rules,
+    selfEmails: mockOrg.selfEmails,
+    ownDomains: [...own],
+    sidebarCollapsedSections: mockOrg.sidebarCollapsedSections,
+    sidebarHiddenShortcuts: mockOrg.sidebarHiddenShortcuts,
+    people: sortSidebarItems([...people.values()].filter((x) => !sidebarHiddenPeople.has(x.key.toLowerCase())), { mode: mockSidebarOrder.sort.people, customOrder: mockSidebarOrder.customOrder.people, limit: 500, key: (p) => p.key, name: (p) => p.name, count: (p) => p.count, lastAt: (p) => p.lastAt }),
+    hiddenPeople: [...people.values()].filter((x) => sidebarHiddenPeople.has(x.key.toLowerCase())),
+    hiddenCompanies: rawCompanies.filter((c) => matchesSidebarHiddenCompany(c, sidebarHiddenCompanies)),
+    companies: sortSidebarItems(rawCompanies.filter((c) => !matchesSidebarHiddenCompany(c, sidebarHiddenCompanies)), { mode: mockSidebarOrder.sort.companies, customOrder: companyCustomOrder, key: (c) => c.id || c.domain, name: (c) => c.name, count: (c) => c.count, lastAt: (c) => c.lastAt }),
+    tags: sortSidebarItems(rawTags, { mode: mockSidebarOrder.sort.tags, customOrder: mockSidebarOrder.customOrder.tags, key: (t) => t.name, name: (t) => t.name, count: (t) => t.count, lastAt: (t) => t.lastAt }),
+    sidebarOrder: normalizeSidebarOrder(mockSidebarOrder),
   };
 }
 function mockOrgApply(method: string, p: Record<string, unknown>): unknown {
@@ -175,53 +641,836 @@ function mockOrgApply(method: string, p: Record<string, unknown>): unknown {
   const f = (id: unknown) => mockOrg.folders.find((x) => x.id === id);
   const isMeeting = (id: unknown) => MOCK_SNAPSHOT.items.some((i) => i.id === id && i.kind === "meeting");
   const file = (itemId: string, folderId: string | null) => {
-    if (!isMeeting(itemId)) throw new Error("Only meetings go in folders. Use tags for memos and dictations.");
+    if (!isMeeting(itemId)) throw new Error("Only meetings go in projects. Use tags for memos and dictations.");
     mockOrg.folders.forEach((x) => { x.itemIDs = x.itemIDs.filter((i) => i !== itemId); });
+    delete mockOrg.filedReason[itemId];
     if (folderId) f(folderId)?.itemIDs.push(itemId);
   };
   switch (method) {
     case "org.createFolder": {
       const name = String(p.name ?? "").trim().replace(/\s+/g, " ");
-      if (!name) throw new Error("Give the folder a name.");
-      if (mockOrg.folders.some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`A folder called “${name}” already exists.`);
-      const folder = { id: "f-" + Math.random().toString(36).slice(2, 8), name, itemIDs: [] as string[] };
+      if (!name) throw new Error("Give the project a name.");
+      if (mockOrg.folders.some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`A project called “${name}” already exists.`);
+      const id = "f-" + Math.random().toString(36).slice(2, 8);
+      const tmplId = typeof p.templateId === "string" && p.templateId ? p.templateId : null;
+      const folder = { id, name, itemIDs: [] as string[], origin: tmplId ? `template:${tmplId}` : String(p.origin ?? "user") };
       mockOrg.folders.push(folder);
       if (p.itemId) file(String(p.itemId), folder.id);
       return { ok: true, folderId: folder.id };
     }
     case "org.renameFolder": { const x = f(p.folderId); if (x) x.name = String(p.name).trim(); return { ok: true }; }
-    case "org.deleteFolder": if (f(p.folderId)?.builtIn) throw new Error("Built-in folders can’t be deleted. You can rename them."); mockOrg.folders = mockOrg.folders.filter((x) => x.id !== p.folderId); return { ok: true };
+    case "org.deleteFolder": {
+      const target = f(p.folderId);
+      if (target) {
+        for (const itemId of target.itemIDs) delete mockOrg.filedReason[itemId];
+      }
+      mockOrg.folders = mockOrg.folders.filter((x) => x.id !== p.folderId);
+      const nextRules = mockOrg.rules.filter((r) => r.folderId !== p.folderId);
+      if (nextRules.length !== mockOrg.rules.length) {
+        mockOrg.rules = nextRules;
+        mockCompanyGraphRevision += 1;
+      }
+      mockSidebarOrder = { ...mockSidebarOrder, customOrder: { ...mockSidebarOrder.customOrder, folders: mockSidebarOrder.customOrder.folders.filter((id) => id !== p.folderId) } };
+      return { ok: true };
+    }
     case "org.addToFolder": file(String(p.itemId), String(p.folderId)); return { ok: true };
     case "org.removeFromFolder": file(String(p.itemId), null); return { ok: true };
-    case "org.setTags": { const t = (p.tags as string[]).map((s) => s.replace(/^#+/, "").trim()).filter(Boolean); mockOrg.tags[String(p.itemId)] = [...new Set(t)]; return { ok: true }; }
+    case "org.deleteTag": {
+      const name = String(p.name ?? "").toLowerCase();
+      let changed = false;
+      for (const [id, list] of Object.entries(mockOrg.tags)) {
+        const kept = list.filter((t) => t.toLowerCase() !== name);
+        if (kept.length !== list.length) { mockOrg.tags[id] = kept; changed = true; }
+      }
+      if (!changed) throw new Error("That tag is no longer used.");
+      mockSidebarOrder = {
+        ...mockSidebarOrder,
+        customOrder: {
+          ...mockSidebarOrder.customOrder,
+          tags: mockSidebarOrder.customOrder.tags.filter((t) => t.toLowerCase() !== name),
+        },
+      };
+      return { ok: true };
+    }
+    case "org.setHidden": {
+      const section = String(p.section) as "companies" | "people";
+      if (section !== "companies" && section !== "people") throw new Error("Couldn’t update sidebar order.");
+      const order = normalizeSidebarOrder(mockSidebarOrder);
+      const keys = ((p.keys as string[]) ?? []).map((k) => String(k).trim()).filter(Boolean);
+      const current = order.hidden![section];
+      if (section === "companies") {
+        const effectiveKeys = [...keys];
+        if (!p.hidden) {
+          for (const raw of keys) {
+            const rawLower = raw.toLowerCase();
+            const rawBare = bareMockCompanyKey(rawLower);
+            for (const [cid, rec] of Object.entries(mockOrg.companyLinks)) {
+              const cidLower = cid.toLowerCase();
+              if (
+                cidLower === rawLower ||
+                bareMockCompanyKey(cidLower) === rawBare ||
+                rec.domains.some((d) => d.toLowerCase() === rawBare)
+              ) {
+                effectiveKeys.push(cid);
+                for (const d of rec.domains) {
+                  effectiveKeys.push(d, `co_dom_${d}`);
+                }
+              }
+            }
+          }
+        }
+        const matchKey = (entry: string, target: string) => {
+          const eLow = entry.toLowerCase();
+          const tLow = target.toLowerCase();
+          return eLow === tLow || bareMockCompanyKey(eLow) === bareMockCompanyKey(tLow);
+        };
+        if (p.hidden) {
+          const merged = [...current];
+          for (const k of effectiveKeys) {
+            if (!merged.some((e) => matchKey(e, k))) merged.push(k);
+          }
+          order.hidden!.companies = merged;
+        } else {
+          order.hidden!.companies = current.filter((e) => !effectiveKeys.some((k) => matchKey(e, k)));
+        }
+      } else {
+        const targetSet = new Set(keys.map((k) => k.toLowerCase()));
+        if (p.hidden) {
+          const merged = [...current];
+          for (const k of keys) {
+            if (!merged.some((e) => e.toLowerCase() === k.toLowerCase())) merged.push(k);
+          }
+          order.hidden!.people = merged;
+        } else {
+          order.hidden!.people = current.filter((e) => !targetSet.has(e.toLowerCase()));
+        }
+      }
+      mockSidebarOrder = order;
+      return { ok: true, sidebarOrder: normalizeSidebarOrder(mockSidebarOrder) };
+    }
+    case "org.setTags": { mockOrg.tags[String(p.itemId)] = mergeTagLists([], p.tags as string[]); return { ok: true }; }
     case "org.autoTag": {
+      // Swift's topic rules (OrganizationSuggester.topicAutoTagRules), up to 3, on the
+      // title plus the stored notes for meetings, merged into the existing tags.
       const itemId = String(p.itemId ?? "");
       const it = MOCK_SNAPSHOT.items.find((x) => x.id === itemId);
+      if (!it) return { ok: false, tags: mockOrg.tags[itemId] ?? [] };
       const existing = mockOrg.tags[itemId] ?? [];
-      const suggested = it?.kind === "meeting" ? ["meeting", "notes"] : it?.kind === "memo" ? ["memo"] : it?.appName ? [it.appName.toLowerCase().replace(/\s+/g, "-")] : ["note"];
-      const merged = [...new Set([...existing, ...suggested.slice(0, 2)])];
+      let text = it.text;
+      if (it.kind === "meeting") {
+        const d = mockMeetingDetail(itemId);
+        text = [d.enhancedNotes, d.summary, d.userNotes, d.postMeetingNotes].filter(Boolean).join(" ");
+      }
+      const merged = mergeTagLists(existing, topicTags(it.title, text).slice(0, 3));
       mockOrg.tags[itemId] = merged;
       return { ok: true, tags: merged };
+    }
+    case "org.setPersonCompany": {
+      const email = String(p.email ?? "").trim().toLowerCase();
+      if (!email) return { ok: true, companyId: null, changed: false, undo: null };
+      const { emailDom, isGeneric, priorExplicitId, wasExcluded, effectivePriorId } = resolveMockPersonState(email);
+
+      const rawCid = typeof p.companyId === "string" && p.companyId.trim() ? p.companyId.trim() : null;
+      const extracted = rawCid && rawCid.toLowerCase().startsWith("co_dom_") ? rawCid.slice(7).toLowerCase() : null;
+      const existingTargetId = rawCid
+        ? (Object.keys(mockOrg.companyLinks).find((k) => k.toLowerCase() === rawCid.toLowerCase())
+          ?? (extracted ? Object.keys(mockOrg.companyLinks).find((k) => mockOrg.companyLinks[k]?.domains.includes(extracted)) : undefined))
+        : undefined;
+
+      if (rawCid) {
+        if (existingTargetId) {
+          const existingRec = mockOrg.companyLinks[existingTargetId]!;
+          if (
+            existingTargetId.toLowerCase() === effectivePriorId?.toLowerCase()
+            && !existingRec.hidden
+            && !wasExcluded
+            && (!priorExplicitId || priorExplicitId === existingTargetId)
+          ) {
+            return { ok: true, companyId: existingTargetId, changed: false, undo: null };
+          }
+        } else if (extracted && `co_dom_${extracted}` === effectivePriorId?.toLowerCase() && !priorExplicitId && !wasExcluded) {
+          return { ok: true, companyId: `co_dom_${extracted}`, changed: false, undo: null };
+        }
+      } else if (!priorExplicitId && (isGeneric || wasExcluded)) {
+        return { ok: true, companyId: null, changed: false, undo: null };
+      }
+
+      const beforeJSON = JSON.stringify(mockOrg.companyLinks);
+      for (const rec of Object.values(mockOrg.companyLinks)) {
+        rec.members = rec.members.filter((m) => m !== email);
+      }
+      let assignedId: string | null = null;
+      let targetCompanyId: string | null = null;
+      let createdTargetCompany = false;
+      let previousTargetHidden: boolean | null = null;
+      let previousTargetExplicit: boolean | null = null;
+      if (rawCid) {
+        const resolvedId = existingTargetId ?? rawCid;
+        const existingRec = mockOrg.companyLinks[resolvedId];
+        createdTargetCompany = !existingRec;
+        previousTargetHidden = existingRec ? Boolean(existingRec.hidden) : null;
+        previousTargetExplicit = existingRec ? Boolean(existingRec.explicit) : null;
+        mockOrg.companyLinks[resolvedId] ??= { domains: extracted ? [extracted] : [], members: [], excluded: [], explicit: false };
+        const rec = mockOrg.companyLinks[resolvedId]!;
+        rec.excluded = rec.excluded.filter((e) => e !== email);
+        rec.hidden = false;
+        rec.explicit = true;
+        if (!emailDom || !rec.domains.includes(emailDom)) {
+          if (!rec.members.includes(email)) rec.members.push(email);
+        }
+        assignedId = resolvedId;
+        targetCompanyId = resolvedId;
+      } else if (emailDom && !isGeneric) {
+        const domId = `co_dom_${emailDom}`;
+        const ownerId = Object.keys(mockOrg.companyLinks).find((k) => mockOrg.companyLinks[k]?.domains.includes(emailDom)) ?? domId;
+        const existingDomRec = mockOrg.companyLinks[ownerId];
+        createdTargetCompany = !existingDomRec;
+        previousTargetHidden = existingDomRec ? Boolean(existingDomRec.hidden) : null;
+        previousTargetExplicit = existingDomRec ? Boolean(existingDomRec.explicit) : null;
+        mockOrg.companyLinks[ownerId] ??= { domains: [emailDom], members: [], excluded: [], explicit: false };
+        if (!mockOrg.companyLinks[ownerId]!.excluded.includes(email)) {
+          mockOrg.companyLinks[ownerId]!.excluded.push(email);
+        }
+        targetCompanyId = ownerId;
+      }
+      if (JSON.stringify(mockOrg.companyLinks) !== beforeJSON) {
+        mockCompanyGraphRevision += 1;
+      }
+      const undo: CompanyLinkUndo = {
+        targetCompanyId,
+        email,
+        previousExplicitCompanyId: priorExplicitId,
+        wasExcluded,
+        createdTargetCompany,
+        previousTargetHidden,
+        previousTargetExplicit,
+        expectedCompanyId: assignedId,
+        expectsUnlinked: assignedId === null,
+        expectedRevision: mockCompanyGraphRevision,
+      };
+      return { ok: true, companyId: assignedId, changed: true, undo };
+    }
+    case "org.addCompanyDomain": {
+      const cid = String(p.companyId ?? "").trim();
+      const domain = String(p.domain ?? "").trim().toLowerCase();
+      const email = typeof p.email === "string" ? p.email.trim().toLowerCase() : "";
+      if (!cid || !domain) return { ok: false };
+      const extracted = cid.toLowerCase().startsWith("co_dom_") ? cid.slice(7).toLowerCase() : null;
+      const existingTargetId = Object.keys(mockOrg.companyLinks).find((k) => k.toLowerCase() === cid.toLowerCase())
+        ?? (extracted ? Object.keys(mockOrg.companyLinks).find((k) => mockOrg.companyLinks[k]?.domains.includes(extracted)) : undefined);
+      const targetId = existingTargetId ?? cid;
+      const existingTargetRec = existingTargetId ? mockOrg.companyLinks[existingTargetId] : undefined;
+      const createdTargetCompany = !existingTargetRec;
+      const previousTargetHidden = existingTargetRec ? Boolean(existingTargetRec.hidden) : null;
+      const previousTargetExplicit = existingTargetRec ? Boolean(existingTargetRec.explicit) : null;
+      const domainAdded = existingTargetRec ? !existingTargetRec.domains.includes(domain) : extracted !== domain;
+      const personState = email ? resolveMockPersonState(email) : null;
+      const emailDom = personState?.emailDom ?? null;
+      const priorExplicitId = personState?.priorExplicitId ?? null;
+      const wasExcluded = personState?.wasExcluded ?? false;
+      const effectivePriorId = personState?.effectivePriorId ?? null;
+      const targetWasHidden = Boolean(previousTargetHidden);
+      const personNeedsChange = Boolean(email) && (
+        targetId.toLowerCase() !== effectivePriorId?.toLowerCase()
+        || wasExcluded
+        || (priorExplicitId !== null && priorExplicitId.toLowerCase() !== targetId.toLowerCase())
+      );
+      if (!domainAdded && !targetWasHidden && !personNeedsChange) {
+        return { ok: true, changed: false, undo: null };
+      }
+
+      const beforeJSON = JSON.stringify(mockOrg.companyLinks);
+      const previousDomainOwnerEntry = domainAdded
+        ? Object.entries(mockOrg.companyLinks).find(([k, rec]) => k !== targetId && rec.domains.includes(domain))
+        : undefined;
+      const previousDomainOwnerId = previousDomainOwnerEntry?.[0] ?? null;
+      const previousDomainOwnerIndex = previousDomainOwnerEntry
+        ? previousDomainOwnerEntry[1].domains.indexOf(domain)
+        : null;
+      mockOrg.companyLinks[targetId] ??= { domains: extracted ? [extracted] : [], members: [], excluded: [], explicit: false };
+      const target = mockOrg.companyLinks[targetId]!;
+      const carriedExcludedEmails: string[] = [];
+      if (domainAdded) {
+        for (const [k, rec] of Object.entries(mockOrg.companyLinks)) {
+          if (k === targetId || !rec.domains.includes(domain)) continue;
+          rec.domains = rec.domains.filter((d) => d !== domain);
+          if (!rec.hidden) {
+            for (const ex of rec.excluded) {
+              if (ex !== email && !target.excluded.includes(ex) && !carriedExcludedEmails.includes(ex)) {
+                carriedExcludedEmails.push(ex);
+              }
+            }
+          }
+        }
+        target.excluded.push(...carriedExcludedEmails);
+        if (!target.domains.includes(domain)) target.domains.push(domain);
+      }
+      target.hidden = false;
+      target.explicit = true;
+      if (email) {
+        for (const rec of Object.values(mockOrg.companyLinks)) {
+          rec.members = rec.members.filter((m) => m !== email);
+        }
+        target.excluded = target.excluded.filter((e) => e !== email);
+        if (!emailDom || !target.domains.includes(emailDom)) {
+          if (!target.members.includes(email)) target.members.push(email);
+        }
+      }
+      if (JSON.stringify(mockOrg.companyLinks) !== beforeJSON) {
+        mockCompanyGraphRevision += 1;
+      }
+      const movedOrChangedPerson = personNeedsChange || (domainAdded && emailDom === domain && priorExplicitId?.toLowerCase() === targetId.toLowerCase());
+      const undo: CompanyLinkUndo = {
+        targetCompanyId: targetId,
+        addedDomain: domainAdded ? domain : null,
+        previousDomainOwnerId,
+        previousDomainOwnerIndex,
+        carriedExcludedEmails: carriedExcludedEmails.length ? carriedExcludedEmails : null,
+        email: movedOrChangedPerson ? email : null,
+        previousExplicitCompanyId: movedOrChangedPerson ? priorExplicitId : null,
+        wasExcluded: movedOrChangedPerson ? wasExcluded : false,
+        createdTargetCompany,
+        previousTargetHidden,
+        previousTargetExplicit,
+        expectedCompanyId: movedOrChangedPerson ? targetId : null,
+        expectsUnlinked: false,
+        expectedRevision: mockCompanyGraphRevision,
+      };
+      return { ok: true, changed: true, undo };
+    }
+    case "org.removeCompanyDomain": {
+      const cid = String(p.companyId ?? "");
+      const domain = String(p.domain ?? "").trim().toLowerCase();
+      let nextId = cid;
+      const cur = mockOrg.companyLinks[cid] ?? {
+        domains: cid.startsWith("co_dom_") ? [cid.slice(7).toLowerCase()] : [],
+        members: [],
+        excluded: [],
+      };
+      if (cur.domains.length > 1 || cur.members.length > 0 || !cid.toLowerCase().startsWith("co_dom_")) {
+        const beforeJSON = JSON.stringify(mockOrg.companyLinks);
+        const remaining = cur.domains.filter((d) => d !== domain);
+        if (cid.toLowerCase() === `co_dom_${domain}`) {
+          nextId = remaining[0] ? `co_dom_${remaining[0]}` : `co_${cid.slice(7)}`;
+        }
+        delete mockOrg.companyLinks[cid];
+        mockOrg.companyLinks[nextId] = { ...cur, domains: remaining, explicit: true };
+        if (JSON.stringify(mockOrg.companyLinks) !== beforeJSON) {
+          mockCompanyGraphRevision += 1;
+        }
+        if (nextId !== cid) {
+          migrateMockSidebarCompanyKey(cid, domain, nextId);
+        }
+      }
+      return { ok: true, companyId: nextId };
+    }
+    case "org.undoCompanyLink": {
+      const undo = p as CompanyLinkUndo;
+      if (typeof undo.expectedRevision !== "number" || undo.expectedRevision !== mockCompanyGraphRevision) {
+        return { ok: true, companyId: null, changed: false };
+      }
+      let targetKey = undo.targetCompanyId ?? null;
+      if (undo.addedDomain) {
+        const dom = undo.addedDomain.toLowerCase();
+        const cur = targetKey ? mockOrg.companyLinks[targetKey] : undefined;
+        if (!cur || !cur.domains.includes(dom) || !(cur.domains.length > 1 || cur.members.length > 0 || !targetKey!.toLowerCase().startsWith("co_dom_"))) {
+          return { ok: true, companyId: null, changed: false };
+        }
+      }
+      const rawUndoEmail = undo.email?.trim().toLowerCase() ?? "";
+      if (rawUndoEmail) {
+        const { isGeneric, priorExplicitId, wasExcluded: curExcluded, effectivePriorId: curEffectiveId } = resolveMockPersonState(rawUndoEmail);
+        if (undo.expectedCompanyId) {
+          if (curEffectiveId?.toLowerCase() !== undo.expectedCompanyId.toLowerCase()) {
+            return { ok: true, companyId: null, changed: false };
+          }
+        } else if (undo.expectsUnlinked) {
+          if (priorExplicitId || curEffectiveId !== null || (!isGeneric && !curExcluded)) {
+            return { ok: true, companyId: null, changed: false };
+          }
+        } else if (targetKey && curEffectiveId?.toLowerCase() !== targetKey.toLowerCase()) {
+          return { ok: true, companyId: null, changed: false };
+        }
+      } else if (!undo.addedDomain && undo.previousTargetHidden === true) {
+        const cur = targetKey ? mockOrg.companyLinks[targetKey] : undefined;
+        if (!cur || cur.hidden) return { ok: true, companyId: null, changed: false };
+      }
+
+      const beforeJSON = JSON.stringify(mockOrg.companyLinks);
+      let removalId: string | null = null;
+      if (undo.addedDomain && targetKey) {
+        const dom = undo.addedDomain.toLowerCase();
+        const cur = mockOrg.companyLinks[targetKey];
+        if (cur && cur.domains.includes(dom) && (cur.domains.length > 1 || cur.members.length > 0 || !targetKey.toLowerCase().startsWith("co_dom_"))) {
+          const remaining = cur.domains.filter((d) => d !== dom);
+          const carried = new Set((undo.carriedExcludedEmails ?? []).map((e) => e.toLowerCase()));
+          const filteredExcluded = cur.excluded.filter((e) => !carried.has(e.toLowerCase()));
+          const prevTargetKey = targetKey;
+          let nextId = targetKey;
+          if (targetKey.toLowerCase() === `co_dom_${dom}`) {
+            nextId = remaining[0] ? `co_dom_${remaining[0]}` : `co_${targetKey.slice(7)}`;
+          }
+          delete mockOrg.companyLinks[targetKey];
+          mockOrg.companyLinks[nextId] = { ...cur, domains: remaining, excluded: filteredExcluded };
+          targetKey = nextId;
+          removalId = nextId;
+          migrateMockSidebarCompanyKey(prevTargetKey, dom, nextId);
+          if (undo.previousDomainOwnerId && undo.previousDomainOwnerId !== nextId) {
+            const prevOwner = mockOrg.companyLinks[undo.previousDomainOwnerId];
+            if (prevOwner && !prevOwner.domains.includes(dom)) {
+              if (typeof undo.previousDomainOwnerIndex === "number") {
+                const clamped = Math.min(Math.max(0, Math.trunc(undo.previousDomainOwnerIndex)), prevOwner.domains.length);
+                prevOwner.domains.splice(clamped, 0, dom);
+              } else {
+                prevOwner.domains.push(dom);
+              }
+            }
+          }
+        }
+      }
+      if (rawUndoEmail) {
+        const emailDom = domainOf(rawUndoEmail);
+        for (const rec of Object.values(mockOrg.companyLinks)) {
+          rec.members = rec.members.filter((m) => m !== rawUndoEmail);
+        }
+        if (undo.previousExplicitCompanyId && mockOrg.companyLinks[undo.previousExplicitCompanyId]) {
+          const prevRec = mockOrg.companyLinks[undo.previousExplicitCompanyId]!;
+          prevRec.excluded = prevRec.excluded.filter((e) => e !== rawUndoEmail);
+          if (!prevRec.members.includes(rawUndoEmail)) prevRec.members.push(rawUndoEmail);
+        }
+        if (undo.wasExcluded && emailDom && !PERSONAL.has(emailDom)) {
+          const ownerId = Object.keys(mockOrg.companyLinks).find((k) => mockOrg.companyLinks[k]?.domains.includes(emailDom)) ?? `co_dom_${emailDom}`;
+          mockOrg.companyLinks[ownerId] ??= { domains: [emailDom], members: [], excluded: [], explicit: false };
+          if (!mockOrg.companyLinks[ownerId]!.excluded.includes(rawUndoEmail)) {
+            mockOrg.companyLinks[ownerId]!.excluded.push(rawUndoEmail);
+          }
+        } else if (emailDom && !PERSONAL.has(emailDom)) {
+          for (const rec of Object.values(mockOrg.companyLinks)) {
+            if (rec.domains.includes(emailDom)) rec.excluded = rec.excluded.filter((e) => e !== rawUndoEmail);
+          }
+        }
+      }
+      if (targetKey && mockOrg.companyLinks[targetKey]) {
+        const rec = mockOrg.companyLinks[targetKey]!;
+        if (undo.createdTargetCompany && rec.members.length === 0 && rec.excluded.length === 0 && !rec.hidden && rec.domains.length <= 1) {
+          delete mockOrg.companyLinks[targetKey];
+        } else {
+          if (undo.previousTargetExplicit === false && rec.members.length === 0 && rec.domains.length <= 1) {
+            rec.explicit = false;
+          }
+          if (undo.previousTargetHidden === true) rec.hidden = true;
+        }
+      }
+      const changed = JSON.stringify(mockOrg.companyLinks) !== beforeJSON;
+      if (changed) mockCompanyGraphRevision += 1;
+      return { ok: true, companyId: removalId, changed };
+    }
+    case "org.mergeCompanies": {
+      const fromId = String(p.fromId ?? "").trim();
+      const intoId = String(p.intoId ?? "").trim();
+      if (!fromId || !intoId || fromId === intoId) return { ok: true };
+      const intoResolved = canonicalMockCompanyId(intoId);
+      const fromResolved = canonicalMockCompanyId(fromId);
+      if (!fromResolved || !intoResolved || fromResolved.toLowerCase() === intoResolved.toLowerCase()) {
+        return { ok: true };
+      }
+      const beforeJSON = JSON.stringify(mockOrg.companyLinks);
+      const defaultDomains = (cid: string) =>
+        cid.toLowerCase().startsWith("co_dom_") ? [cid.slice(7).toLowerCase()] : [];
+      const from = mockOrg.companyLinks[fromResolved] ?? { domains: defaultDomains(fromResolved), members: [], excluded: [] };
+      const into = mockOrg.companyLinks[intoResolved] ?? { domains: defaultDomains(intoResolved), members: [], excluded: [] };
+      const intoIdLower = intoResolved.toLowerCase();
+      const intoExistingDomains = new Set(into.domains.map((d) => d.toLowerCase()));
+      const fromDomains = from.domains.map((d) => d.toLowerCase());
+      into.domains = [...new Set([...into.domains, ...from.domains])];
+      into.members = [...new Set([...into.members, ...from.members])];
+      mockOrg.companyLinks[intoResolved] = into;
+      delete mockOrg.companyLinks[fromResolved];
+      if (JSON.stringify(mockOrg.companyLinks) !== beforeJSON) {
+        mockCompanyGraphRevision += 1;
+      }
+      const rawPruneCandidates = new Set<string>([fromResolved.toLowerCase()]);
+      const addIfConsumed = (rawKey: string) => {
+        const lower = rawKey.toLowerCase();
+        if (!lower || lower === intoIdLower || intoExistingDomains.has(lower)) return;
+        if (lower.startsWith("co_dom_")) {
+          const bare = lower.slice(7);
+          if (bare && !intoExistingDomains.has(bare) && bare !== intoIdLower) {
+            rawPruneCandidates.add(lower);
+            rawPruneCandidates.add(bare);
+          }
+        } else {
+          rawPruneCandidates.add(lower);
+        }
+      };
+      addIfConsumed(fromId);
+      for (const dl of fromDomains) {
+        if (!intoExistingDomains.has(dl) && dl !== intoIdLower && `co_dom_${dl}` !== intoIdLower) {
+          rawPruneCandidates.add(dl);
+          rawPruneCandidates.add(`co_dom_${dl}`);
+        }
+      }
+      const shouldKeepCompanyKey = (id: string) => !rawPruneCandidates.has(id.trim().toLowerCase());
+      mockSidebarOrder = {
+        ...mockSidebarOrder,
+        customOrder: {
+          ...mockSidebarOrder.customOrder,
+          companies: mockSidebarOrder.customOrder.companies.filter(shouldKeepCompanyKey),
+        },
+        hidden: {
+          companies: (mockSidebarOrder.hidden?.companies ?? []).filter(shouldKeepCompanyKey),
+          people: [...(mockSidebarOrder.hidden?.people ?? [])],
+        },
+      };
+      return { ok: true };
+    }
+    case "org.setSelf": {
+      const email = String(p.email ?? "").trim().toLowerCase();
+      if (p.isSelf) {
+        if (!mockOrg.selfEmails.includes(email)) mockOrg.selfEmails.push(email);
+      } else {
+        mockOrg.selfEmails = mockOrg.selfEmails.filter((e) => e !== email);
+      }
+      mockFullSettings = { ...mockFullSettings, selfEmails: [...mockOrg.selfEmails] };
+      return { ok: true };
+    }
+    case "org.hideEntity": {
+      const key = String(p.key ?? "").toLowerCase();
+      if (p.kind === "person") {
+        if (p.hidden) {
+          if (!mockOrg.hiddenPeople.includes(key)) mockOrg.hiddenPeople.push(key);
+        } else {
+          mockOrg.hiddenPeople = mockOrg.hiddenPeople.filter((x) => x !== key);
+        }
+      } else if (p.kind === "company") {
+        const beforeJSON = JSON.stringify(mockOrg.companyLinks);
+        mockOrg.companyLinks[key] ??= { domains: key.startsWith("co_dom_") ? [key.slice(7)] : [], members: [], excluded: [] };
+        mockOrg.companyLinks[key].hidden = Boolean(p.hidden);
+        if (!p.hidden) {
+          mockOrg.companyLinks[key].explicit = true;
+        }
+        if (JSON.stringify(mockOrg.companyLinks) !== beforeJSON) {
+          mockCompanyGraphRevision += 1;
+        }
+      }
+      return { ok: true };
+    }
+    case "org.addRule": {
+      const kind = p.kind as FilingRuleDTO["kind"];
+      const trimmedFolder = String(p.folderId ?? "").trim();
+      const trimmedValue = String(p.value ?? "").trim();
+      if (!trimmedFolder || !trimmedValue) return { ok: false };
+      const value = kind === "titleContains" ? trimmedValue : trimmedValue.toLowerCase();
+      const existingIdx = mockOrg.rules.findIndex((r) => mockRuleMatchesEntity(r, kind, value));
+      if (existingIdx >= 0) {
+        const existing = mockOrg.rules[existingIdx]!;
+        if (existing.folderId !== trimmedFolder) {
+          mockOrg.rules[existingIdx] = { ...existing, folderId: trimmedFolder };
+          mockCompanyGraphRevision += 1;
+        }
+        return { ok: true, folderId: trimmedFolder, ruleId: existing.id };
+      }
+      const rule: FilingRuleDTO = { id: `r-${++mockRuleSeq}`, folderId: trimmedFolder, kind, value };
+      mockOrg.rules = [...mockOrg.rules, rule];
+      mockCompanyGraphRevision += 1;
+      return { ok: true, folderId: rule.folderId, ruleId: rule.id };
+    }
+    case "org.removeRule": {
+      const nextRules = mockOrg.rules.filter((r) => r.id !== p.ruleId);
+      if (nextRules.length !== mockOrg.rules.length) {
+        mockOrg.rules = nextRules;
+        mockCompanyGraphRevision += 1;
+      }
+      return { ok: true };
+    }
+    case "org.setEntityRule": {
+      const kind = p.kind as FilingRuleDTO["kind"];
+      const rawValue = String(p.value ?? "").trim();
+      const value = kind === "titleContains" ? rawValue : rawValue.toLowerCase();
+      if (!value) return { ok: true, changed: false, filedCount: 0, ruleUndo: null };
+      const rawFolderId = typeof p.folderId === "string" && p.folderId.trim() ? p.folderId.trim() : null;
+      const applyToExisting = typeof p.applyToExisting === "boolean" ? p.applyToExisting : undefined;
+      const maxAffectedCount = typeof p.maxAffectedCount === "number" ? p.maxAffectedCount : undefined;
+      if (applyToExisting !== undefined && rawFolderId && !f(rawFolderId)) {
+        throw new Error("That project no longer exists.");
+      }
+      const matchingIndices: number[] = [];
+      mockOrg.rules.forEach((r, idx) => {
+        if (mockRuleMatchesEntity(r, kind, value)) matchingIndices.push(idx);
+      });
+      const previousRules: PreviousRuleSnapshot[] = matchingIndices.map((index) => ({
+        index,
+        rule: { ...mockOrg.rules[index]! },
+      }));
+      const previousFolderId = matchingIndices.length > 0 ? mockOrg.rules[matchingIndices[0]!]!.folderId : null;
+      let nextRules = mockOrg.rules;
+      let rulesChanged = false;
+      if (rawFolderId) {
+        if (matchingIndices.length > 0) {
+          const firstIdx = matchingIndices[0]!;
+          const first = mockOrg.rules[firstIdx]!;
+          if (matchingIndices.length !== 1 || first.folderId !== rawFolderId || first.value !== value) {
+            const dupSet = new Set(matchingIndices.slice(1));
+            nextRules = mockOrg.rules
+              .map((r, idx) => (idx === firstIdx ? { ...r, folderId: rawFolderId, value } : r))
+              .filter((_r, idx) => !dupSet.has(idx));
+            rulesChanged = true;
+          }
+        } else {
+          nextRules = [...mockOrg.rules, { id: `r-${++mockRuleSeq}`, folderId: rawFolderId, kind, value }];
+          rulesChanged = true;
+        }
+      } else if (matchingIndices.length > 0) {
+        const matchSet = new Set(matchingIndices);
+        nextRules = mockOrg.rules.filter((_r, idx) => !matchSet.has(idx));
+        rulesChanged = true;
+      }
+
+      if (applyToExisting === undefined || !rawFolderId || (kind !== "company" && kind !== "person")) {
+        if (rulesChanged) {
+          mockOrg.rules = nextRules;
+          mockCompanyGraphRevision += 1;
+          const undo: EntityRuleUndo = {
+            kind,
+            value,
+            previousFolderId,
+            targetFolderId: rawFolderId,
+            movedMeetings: [],
+            skippedHandledIds: [],
+            previousRules,
+            expectedRevision: mockCompanyGraphRevision,
+          };
+          return { ok: true, changed: true, filedCount: 0, ruleUndo: undo };
+        }
+        return { ok: true, changed: false, filedCount: 0, ruleUndo: null };
+      }
+
+      const own = new Set(
+        mockOrg.selfEmails.map((e) => domainOf(e)).filter((d): d is string => !!d && !PERSONAL.has(d)),
+      );
+      const liveFolderIds = new Set(mockOrg.folders.map((x) => x.id));
+      const conflictingPersonRules = mockOrg.rules.filter(
+        (r) =>
+          r.kind === "person" &&
+          liveFolderIds.has(r.folderId) &&
+          r.folderId !== rawFolderId &&
+          !(kind === "person" && r.value.toLowerCase() === value.toLowerCase()),
+      );
+      const targetCompanyIds = mockCompanyRuleKeys(value);
+
+      const currentFolderOf = (itemId: string) => mockOrg.folders.find((x) => x.itemIDs.includes(itemId))?.id ?? null;
+      const matchingMeetings = MOCK_SNAPSHOT.items.filter((it) => {
+        if (it.kind !== "meeting" || mockDeletedIds.has(it.id)) return false;
+        const ppl = it.people ?? [];
+        if (
+          conflictingPersonRules.some((r) =>
+            ppl.some((per) => {
+              const pKey = mockPersonRuleKey(per);
+              return !!pKey && pKey === r.value.trim().toLowerCase();
+            }),
+          )
+        ) {
+          return false;
+        }
+        if (kind === "person") {
+          return ppl.some((per) => mockPersonRuleKey(per) === value);
+        }
+        return ppl.some((per) => {
+          const co = resolveMockCompany(per.email, own);
+          if (!co) return false;
+          return (
+            targetCompanyIds.has(co.id.toLowerCase()) ||
+            (co.domain ? targetCompanyIds.has(co.domain.toLowerCase()) : false)
+          );
+        });
+      });
+
+      if (applyToExisting) {
+        const eligible = matchingMeetings.filter((it) => {
+          const cur = currentFolderOf(it.id);
+          if (cur === rawFolderId) return false;
+          if (cur === null) return true;
+          return previousFolderId !== null && cur === previousFolderId && mockOrg.filedReason[it.id] === "rule";
+        });
+        if (maxAffectedCount !== undefined && eligible.length > maxAffectedCount) {
+          return {
+            ok: true,
+            changed: false,
+            filedCount: 0,
+            ruleUndo: null,
+            confirmationRequired: true,
+            affectedCount: eligible.length,
+          };
+        }
+        if (!rulesChanged && eligible.length === 0) {
+          return { ok: true, changed: false, filedCount: 0, ruleUndo: null };
+        }
+        const movedMeetings: MovedMeetingUndo[] = eligible.map((it) => ({
+          meetingId: it.id,
+          previousFolderId: currentFolderOf(it.id),
+          previousFiledReason: mockOrg.filedReason[it.id] ?? null,
+          wasHandled: mockAutoFiled.has(it.id),
+        }));
+        mockOrg.rules = nextRules;
+        for (const it of eligible) {
+          file(it.id, rawFolderId);
+          mockOrg.filedReason[it.id] = "rule";
+          mockAutoFiled.add(it.id);
+        }
+        mockCompanyGraphRevision += 1;
+        const undo: EntityRuleUndo = {
+          kind,
+          value,
+          previousFolderId,
+          targetFolderId: rawFolderId,
+          movedMeetings,
+          skippedHandledIds: [],
+          previousRules,
+          expectedRevision: mockCompanyGraphRevision,
+        };
+        return { ok: true, changed: true, filedCount: eligible.length, ruleUndo: undo };
+      } else {
+        const skippedHandledIds = matchingMeetings
+          .filter((it) => currentFolderOf(it.id) === null && !mockAutoFiled.has(it.id))
+          .map((it) => it.id);
+        if (!rulesChanged && skippedHandledIds.length === 0) {
+          return { ok: true, changed: false, filedCount: 0, ruleUndo: null };
+        }
+        mockOrg.rules = nextRules;
+        for (const id of skippedHandledIds) mockAutoFiled.add(id);
+        mockCompanyGraphRevision += 1;
+        const undo: EntityRuleUndo = {
+          kind,
+          value,
+          previousFolderId,
+          targetFolderId: rawFolderId,
+          movedMeetings: [],
+          skippedHandledIds,
+          previousRules,
+          expectedRevision: mockCompanyGraphRevision,
+        };
+        return { ok: true, changed: true, filedCount: 0, ruleUndo: undo };
+      }
+    }
+    case "org.undoEntityRule": {
+      const undo = p as unknown as EntityRuleUndo;
+      if (typeof undo.expectedRevision !== "number" || undo.expectedRevision !== mockCompanyGraphRevision) {
+        return { ok: true, changed: false, restoredCount: 0 };
+      }
+      const kind = undo.kind;
+      const value = kind === "titleContains" ? undo.value.trim() : undo.value.trim().toLowerCase();
+      if (!value) return { ok: true, changed: false, restoredCount: 0 };
+      const currentFolder = mockOrg.rules.find((r) => mockRuleMatchesEntity(r, kind, value))?.folderId ?? null;
+      const targetNorm = undo.targetFolderId ?? null;
+      if (currentFolder !== targetNorm) {
+        return { ok: true, changed: false, restoredCount: 0 };
+      }
+      const prevRuleFolder = undo.previousFolderId && f(undo.previousFolderId) ? undo.previousFolderId : null;
+      const matchingIndices: number[] = [];
+      mockOrg.rules.forEach((r, idx) => {
+        if (mockRuleMatchesEntity(r, kind, value)) matchingIndices.push(idx);
+      });
+      const matchSet = new Set(matchingIndices);
+      if ((undo.previousRules?.length ?? 0) > 0) {
+        const withoutMatches = mockOrg.rules.filter((_r, idx) => !matchSet.has(idx));
+        const restored = [...(undo.previousRules ?? [])]
+          .sort((a, b) => a.index - b.index)
+          .filter((snap) => Boolean(f(snap.rule.folderId)));
+        for (const snap of restored) {
+          if (!withoutMatches.some((r) => r.id === snap.rule.id)) {
+            const pos = Math.min(Math.max(0, snap.index), withoutMatches.length);
+            withoutMatches.splice(pos, 0, { ...snap.rule });
+          }
+        }
+        mockOrg.rules = withoutMatches;
+      } else if (prevRuleFolder) {
+        if (matchingIndices.length > 0) {
+          const firstIdx = matchingIndices[0]!;
+          const dupSet = new Set(matchingIndices.slice(1));
+          mockOrg.rules = mockOrg.rules
+            .map((r, idx) => (idx === firstIdx ? { ...r, folderId: prevRuleFolder, value } : r))
+            .filter((_r, idx) => !dupSet.has(idx));
+        } else {
+          mockOrg.rules = [...mockOrg.rules, { id: `r-${++mockRuleSeq}`, folderId: prevRuleFolder, kind, value }];
+        }
+      } else if (matchingIndices.length > 0) {
+        mockOrg.rules = mockOrg.rules.filter((_r, idx) => !matchSet.has(idx));
+      }
+      const currentFolderOf = (itemId: string) => mockOrg.folders.find((x) => x.itemIDs.includes(itemId))?.id ?? null;
+      const safeReverts: MovedMeetingUndo[] = [];
+      for (const moved of undo.movedMeetings ?? []) {
+        const exists = MOCK_SNAPSHOT.items.some((it) => it.id === moved.meetingId && !mockDeletedIds.has(it.id));
+        if (!exists) continue;
+        if (currentFolderOf(moved.meetingId) === targetNorm && mockOrg.filedReason[moved.meetingId] === "rule") {
+          safeReverts.push(moved);
+        }
+      }
+      for (const moved of safeReverts) {
+        const prevLive = moved.previousFolderId ? f(moved.previousFolderId) : undefined;
+        file(moved.meetingId, prevLive ? prevLive.id : null);
+        if (prevLive && moved.previousFiledReason) {
+          mockOrg.filedReason[moved.meetingId] = moved.previousFiledReason;
+        }
+        if (!moved.wasHandled) {
+          mockAutoFiled.delete(moved.meetingId);
+        }
+      }
+      for (const sid of undo.skippedHandledIds ?? []) {
+        if (currentFolderOf(sid) === null && mockOrg.filedReason[sid] !== "rule") {
+          mockAutoFiled.delete(sid);
+        }
+      }
+      mockCompanyGraphRevision += 1;
+      return { ok: true, changed: true, restoredCount: safeReverts.length };
+    }
+    case "org.dismissFilingSuggestion":
+      mockOrg.dismissedFiling.add(String(p.meetingId ?? ""));
+      return { ok: true };
+    case "org.dismissRuleOffer":
+      mockOrg.dismissedRuleOffers.add(String(p.companyId ?? ""));
+      return { ok: true };
+    case "org.dismissPersonLink":
+      mockOrg.dismissedPersonLinks.add(`${String(p.companyId ?? "")}|${String(p.email ?? "")}`);
+      return { ok: true };
+    case "org.setSidebarOrder": {
+      const section = String(p.section ?? "") as SidebarSection;
+      const sort = p.sort ? (String(p.sort) as SidebarSortMode) : undefined;
+      const order = Array.isArray(p.order) ? p.order.map(String) : undefined;
+      mockSidebarOrder = applySidebarOrderUpdate(
+        mockSidebarOrder,
+        { section, sort, order },
+        section === "companies"
+          ? { canonicalCompanyKey: (raw) => (findMockCompanyKey(raw) ?? bareMockCompanyKey(raw)).toLowerCase() }
+          : undefined,
+      );
+      return { ok: true, sidebarOrder: normalizeSidebarOrder(mockSidebarOrder) };
     }
   }
   return { ok: false };
 }
 
-let mockSettings: QuickSettings = { showInDock: true, launchAtLogin: true, betaUpdates: true, dictationAtBottom: false };
+let mockSettings: QuickSettings = { showInDock: true, launchAtLogin: true, betaUpdates: true, dictationAtBottom: true };
+
+const MOCK_DEEP_LINK_IDS = new Set([
+  "claude-code", "claude-desktop", "openclaw", "grokbot", "cursor", "codex", "chatgpt", "zed", "perplexity",
+]);
 
 const MOCK_MCP_CLIENTS: MCPClientInfo[] = ([
-  ["claude-code", "Claude Code", "", true], ["cursor", "Cursor", "com.todesktop.230313mzl4w4u92", true],
-  ["vscode", "VS Code", "com.microsoft.VSCode", true], ["chatgpt", "ChatGPT", "com.openai.codex", true], ["codex", "Codex", "", true],
-  ["claude-desktop", "Claude Desktop", "com.anthropic.claudefordesktop", true], ["gemini-cli", "Gemini CLI", "", true],
-  ["copilot-cli", "GitHub Copilot CLI", "", false], ["windsurf", "Windsurf", "com.exafunction.windsurf", true], ["cline", "Cline", "", true],
+  ["claude-code", "Claude Code", "", true], ["claude-desktop", "Claude Desktop", "com.anthropic.claudefordesktop", true],
+  ["cursor", "Cursor", "com.todesktop.230313mzl4w4u92", true], ["vscode", "VS Code", "com.microsoft.VSCode", true],
+  ["chatgpt", "ChatGPT", "com.openai.codex", true], ["codex", "Codex", "", true],
+  ["openclaw", "OpenClaw", "ai.openclaw.desktop", true], ["grokbot", "GrokBot", "ai.x.Grok", true],
+  ["gemini-cli", "Gemini CLI", "", true], ["copilot-cli", "GitHub Copilot CLI", "", false],
+  ["windsurf", "Windsurf", "com.exafunction.windsurf", true], ["cline", "Cline", "", true],
   ["antigravity", "Antigravity", "com.google.antigravity", false], ["jetbrains", "JetBrains AI Assistant", "", false, false],
   ["zed", "Zed", "dev.zed.Zed", true, false], ["amp", "Amp", "", false], ["opencode", "OpenCode", "", true], ["qwen-code", "Qwen Code", "", false],
   ["factory", "Factory Droid", "", false], ["goose", "Goose", "", false, false], ["raycast", "Raycast", "com.raycast.macos", true, false],
   ["lm-studio", "LM Studio", "", false], ["warp", "Warp", "dev.warp.Warp-Stable", false], ["perplexity", "Perplexity", "", false, false],
-  ["pi", "pi", "", false], ["mistral-vibe", "Mistral Vibe", "", false, false],
+  ["pi", "pi", "", false], ["mistral-vibe", "Mistral Vibe", "", false, false], ["rex", "Rex", "", false],
 ] as [string, string, string, boolean, boolean?][]).map(([id, name, bundle, installed, auto]) => ({
   id, name, bundleIds: bundle ? [bundle] : [], installed, auto: auto !== false, configPath: null,
   manualHint: auto === false ? `Open ${name} › Settings › MCP, add a server and paste the command.` : null,
+  supportsDeepLink: MOCK_DEEP_LINK_IDS.has(id),
 }));
 
 let mockMcp: MCPStatus = {
@@ -238,11 +1487,13 @@ let mockMcp: MCPStatus = {
   claudeCliCommand: "claude mcp add resonant -- /Users/example/.resonant/mcp-server.sh",
 };
 
+const welcomeDemo = new URLSearchParams(location.search).has("welcome");
+
 let mockFullSettings: FullSettings = {
   showInDock: true,
   launchAtLogin: true,
   betaUpdates: true,
-  dictationAtBottom: false,
+  dictationAtBottom: true,
   hasHardwareNotch: true,
   hotkeyTrigger: "fn",
   hotkeyTriggerLabel: "FN / Globe",
@@ -263,6 +1514,7 @@ let mockFullSettings: FullSettings = {
   hotkeyDoubleTapLockEnabled: false,
   commandShortcutEnabled: false,
   liveTranscriptPreviewEnabled: true,
+  liveFieldStreamingEnabled: false,
   transcriptionLanguage: "en",
   inputDeviceUID: null,
   followSystemMicrophone: false,
@@ -276,6 +1528,7 @@ let mockFullSettings: FullSettings = {
   meetingUseSelectedMicrophone: false,
   meetingSaveAudio: true,
   meetingDefaultTemplateID: "default",
+  meetingIndicatorStyle: "screenEdge",
   templates: [
     { id: "default", name: "Standard notes" },
     { id: "one_on_one", name: "1:1 check-in" },
@@ -285,7 +1538,320 @@ let mockFullSettings: FullSettings = {
   isLoggedIn: true,
   userEmail: "thomas@supercenter.app",
   userDisplayName: "Thomas",
+  notchHidden: false,
+  notchIdleVisible: false,
+  overlayMode: "notch",
+  dictationIndicatorStyle: "bottomPill",
+  bottomPillLayout: "classic",
+  glassOrbSize: "medium",
+  glassOrbTint: "clear",
+  glassOrbOpacity: 1,
+  glassOrbPositionX: 0.5,
+  glassOrbPositionY: 0,
+  recoverableDictationIssueNoticesEnabled: true,
+  dictationOrbHue: 0.6,
+  defaultOrbHue: 0.6,
+  soundsEnabled: true,
+  soundsVolume: 0.5,
+  currentLevelName: "Wordsmith",
+  currentLevelNumber: 4,
+  currentLevelIndex: 3,
+  totalWords: 3420,
+  levelProgress: 0.6,
+  wordsToNextLevel: 1580,
+  levelColors: [
+    { index: 0, name: "Rookie", abbreviation: "RK", minWords: 0, hue: 0.6, hex: "#6B7280", unlocked: true },
+    { index: 1, name: "Talker", abbreviation: "TK", minWords: 100, hue: 0.6, hex: "#3B82F6", unlocked: true },
+    { index: 2, name: "Chatterbox", abbreviation: "CB", minWords: 500, hue: 0.52, hex: "#06B6D4", unlocked: true },
+    { index: 3, name: "Wordsmith", abbreviation: "WS", minWords: 1000, hue: 0.44, hex: "#10B981", unlocked: true },
+    { index: 4, name: "Narrator", abbreviation: "NR", minWords: 5000, hue: 0.24, hex: "#84CC16", unlocked: false },
+  ],
+  hotkeyAlternateTriggers: [],
+  hotkeyShortcutsLegend: [
+    { id: "dictate", action: "Dictate", prefix: "Hold", keys: ["fn"] },
+    { id: "lock-space", action: "Hands-free", prefix: null, keys: ["fn", "Space"] },
+    { id: "memo", action: "Memo", prefix: null, keys: ["fn", "⌃ Control"] },
+    { id: "command", action: "Command", prefix: null, keys: ["fn", "⇧ Shift"] },
+  ],
+  fnFallbackReason: null,
+  copyToClipboardEnabled: true,
+  autoSendEnabled: false,
+  pasteDeliveryMode: "auto",
+  microphoneSelection: "systemDefault",
+  microphonePriorityUIDs: ["BuiltInMicrophoneDevice", "usb-podmic"],
+  microphoneDeviceNames: { BuiltInMicrophoneDevice: "MacBook Pro Microphone", "usb-podmic": "Røde PodMic USB" },
+  resolvedInputDeviceName: "MacBook Pro Microphone",
+  inputRoutingMessage: null,
+  isLidClosed: false,
+  pauseMediaWhileRecording: false,
+  duckSystemAudioWhileRecording: true,
+  lowLatencyMode: false,
+  hotMicEnabled: false,
+  hotWord: "hey resonant",
+  autoPunctuationEnabled: true,
+  removeFillersEnabled: true,
+  removeFalseStartsEnabled: true,
+  itnEnabled: true,
+  bulletPointsEnabled: true,
+  vocabularyBoostEnabled: true,
+  polishLevelChat: "clean",
+  polishLevelEmail: "polished",
+  polishLevelOther: "clean",
+  dictationFinishingMode: "balanced",
+  selectionTransformEnabled: true,
+  emailSignoffName: "Thomas",
+  emailSignatureEnabled: false,
+  cloudPersonalizationExamplesEnabled: false,
+  meetingRecordingEnabled: true,
+  meetingSummarizationEnabled: true,
+  meetingSummaryStyle: "standard",
+  meetingEnhancementMode: "automatic",
+  meetingAutoOpenEnhancedNotes: false,
+  meetingVoiceprintLearningEnabled: false,
+  meetingWebhookEnabled: false,
+  meetingWebhookURL: "",
+  meetingWebhookSecret: "",
+  peopleGravatarLookupEnabled: true,
+  selfEmails: ["thomas@supercenter.app"],
+  detectedSelfEmails: ["thomas@supercenter.app"],
+  sidebarHiddenShortcuts: [],
+  historyRetentionDays: 90,
+  contextMetadataEnabled: true,
+  ambientContextEnabled: true,
+  hipaaMode: false,
+  crashDiagnosticsEnabled: true,
+  analyticsEnabled: true,
+  localAPIEnabled: false,
+  localAPIPort: 19222,
+  localAPIRunning: false,
+  autoLearnVocabularyEnabled: true,
+  aiCommandsEnabled: true,
+  aiCommandDefaultBotId: "claude-code",
+  aiCommandDefaultFolder: "~/Code/resonant",
+  aiCommandFolderBindings: [
+    { id: "bind-1", folderPath: "~/Code/resonant", botId: "claude-code" },
+    { id: "bind-2", folderPath: "~/Code/ops-agent", botId: "openclaw" },
+  ],
+  aiCommandReplyMode: "adaptive",
+  // ?welcome in dev: a young vault with every welcome card showing.
+  welcomeCardsDismissed: welcomeDemo ? [] : ["home", "vault", "folders", "companies", "people", "tags"],
 };
+
+let mockSmartLinks: SmartLinkDTO[] = [
+  { id: "sl-1", trigger: "booking link", url: "https://cal.com/thomas", label: "Booking Link", isEnabled: true },
+];
+
+const mockWebhookSecrets = new Map<string, string>();
+const mockWebhookHeaders = new Map<string, Record<string, string>>();
+let mockCommandWebhooks: CommandWebhookDTO[] = [];
+let mockPairingSession: { sessionId: string; nonce: string; preset: CommandWebhookPreset; callbackUrl: string; deepLinkUrl: string } | null = null;
+let mockPendingPairing: { payload: CommandPairingPayload; secret?: string } | null = null;
+
+const maskMockSecret = (secret: string | undefined): string | null => {
+  const t = (secret ?? "").trim();
+  if (!t) return null;
+  if (t.length <= 8) return "••••";
+  return `${t.slice(0, 4)}…${t.slice(-4)}`;
+};
+
+const hydrateMockWebhooks = (): CommandWebhookDTO[] =>
+  mockCommandWebhooks.map((w) => {
+    const sec = mockWebhookSecrets.get(w.id);
+    const headerNames = Object.keys(mockWebhookHeaders.get(w.id) ?? {}).sort();
+    return {
+      ...w,
+      extraHeaderNames: headerNames,
+      hasSecret: Boolean(sec?.trim()),
+      secretHint: maskMockSecret(sec),
+    };
+  });
+
+let mockPersonalization: PersonalizationStatus = {
+  disclosureLocalMemory: "Learned memory is stored on this Mac. Cloud cleanup can use structured writing preferences without sending raw correction snippets.",
+  disclosureCloudExamples: "Corrections stay local by default. When enabled, cloud cleanup may send up to three prior correction snippets from this Mac with limited automatic redaction.",
+  disclosureDeviceConsent: "This opt-in applies only to this Mac and is cleared when HIPAA Mode is enabled.",
+  disclosureHipaaDisabled: "Unavailable while HIPAA Mode is on.",
+  debugDiagnosticsAvailable: true,
+  hipaaMode: false,
+  cloudExamplesEnabled: false,
+  effectiveCloudExamplesEnabled: false,
+  eligibleTermsCount: 4,
+  eligibleHabitsCount: 2,
+  eligibleFormattingCount: 1,
+  correctionEventsCount: 18,
+  outcomeStatusText: "18 tracked deliveries",
+  outcomesCoverageText: "16 / 18 (89%)",
+  outcomesNoEditText: "14 / 16 (88%)",
+  entities: [
+    { id: "ent-1", value: "FluidAudio", type: "customTerm", scope: "global", confidence: 0.94, positiveCount: 6, negativeCount: 0, isUserPinned: true, isSuppressed: false, eligibility: "recognition_eligible" },
+  ],
+  formatPreferences: [
+    { id: "fp-1", category: "list_style", scope: "email", preferredValue: "Bulleted", confidence: 0.85, positiveCount: 4, negativeCount: 0, isSuppressed: false, eligibility: "formatter_eligible" },
+  ],
+  styles: [
+    { id: "st-1", scope: "chat", evidenceCount: 9, summary: "Lowercase greetings without trailing period" },
+  ],
+};
+
+let mockTemplates: MeetingTemplateDTO[] = [
+  { id: "default", name: "Standard notes", summary: "Topic sections and next steps.", iconName: "doc.text", isBuiltIn: true, sections: [{ id: "s1", title: "Topics", guidance: "Key themes", kind: "topics" }, { id: "s2", title: "Action Items", guidance: "Owners and dates", kind: "actionItems" }] },
+  { id: "one_on_one", name: "1:1 check-in", summary: "Wins, blockers, and follow-ups.", iconName: "person.2", isBuiltIn: true, sections: [{ id: "s3", title: "Overview", guidance: "Mood & progress", kind: "overview" }] },
+];
+
+// Mirrors native semantics: clearing empties the index and bumps the workspace
+// generation; resume/rebuild re-indexes the retained sources. Nil optionals are
+// omitted (not null), as Swift's synthesized Encodable does.
+const mockMemoryIndexed: Omit<MemoryStatus, "workspaceGeneration" | "lastReconciledAt"> = {
+  state: "ready",
+  schemaVersion: 1,
+  extractorVersion: 1,
+  countsBySourceType: { meeting: 12, dictation: 48, memo: 3, total: 63 },
+  chunkCount: 410,
+  mentionCount: 96,
+  claimCounts: { total: 14, open: 6, drifting: 2, completed: 6 },
+  coverageMode: "deterministic_only",
+  dismissedCommitmentCount: 0,
+};
+let mockMemory: MemoryStatus = {
+  ...mockMemoryIndexed,
+  workspaceGeneration: 1,
+  lastReconciledAt: new Date().toISOString(),
+};
+
+let mockExcluded: PrivacyExcludedApps = {
+  excluded: [{ bundleId: "com.1password.1password", name: "1Password" }],
+  runningApps: [{ bundleId: "com.tinyspeck.slackmacgap", name: "Slack" }],
+};
+
+let mockLocalSync: LocalSyncStatus = {
+  enabled: true,
+  isRunning: true,
+  serviceName: "Resonant Mac (mac-dev-)",
+  listeningPort: 51234,
+  pairedDevices: [],
+  activePairing: null,
+  lastSyncedAt: null,
+  lastSummary: null,
+  lastError: null,
+  pendingTranscriptions: 0,
+  isTranscribingMobileAudio: false,
+};
+
+let mockAppleNotes: AppleNotesStatus = {
+  enabled: false,
+  folderName: "Resonant Meetings",
+  accountName: "",
+  includeTranscript: true,
+  availableAccounts: ["iCloud", "On My Mac"],
+  permissionStatus: "authorized",
+  isSyncing: false,
+  progressCompleted: 0,
+  progressTotal: 0,
+  syncedCount: 0,
+  totalCount: MOCK_SNAPSHOT.counts.meeting,
+  lastSyncedAt: null,
+  lastSummary: null,
+  lastError: null,
+};
+const mockAppleNotesSyncedIds = new Set<string>();
+
+let mockVoiceStatus: VoiceProfileStatus = {
+  hasVoiceProfile: false,
+  isRecording: false,
+  isSaving: false,
+  level: 0,
+  elapsed: 0,
+  progress: 0,
+  canStopAndSave: false,
+  minimumDuration: 4,
+  errorMessage: null,
+  voiceprintCount: 0,
+  isVaultCorrupt: false,
+  learningEnabled: false,
+  saveAudioEnabled: true,
+  speakerModelReady: true,
+  selectedInputDeviceAvailable: true,
+};
+
+// Onboarding scenarios for the browser preview (?view=onboarding&…):
+//   onbStep=welcome|permissions|practice|done   onbPerms=missing|mic|granted
+//   onbModel=ready|downloading|loading|error|missing
+//   onbPractice=idle|recording|finishing|transcribed|delivered|already|failed|micfail|timeout|fn
+// `platform=win` gives the Windows shape (mic only, Right Alt).
+const onbQ = new URLSearchParams(location.search);
+const onbWin = onbQ.get("platform") === "win";
+
+function seedOnboarding(): OnboardingSnapshot {
+  const step = (onbQ.get("onbStep") ?? "welcome") as OnboardingSnapshot["step"];
+  const permsMode = onbQ.get("onbPerms") ?? "granted";
+  const modelMode = onbQ.get("onbModel") ?? "ready";
+  const practice = onbQ.get("onbPractice") ?? "idle";
+  const micOk = permsMode !== "missing";
+  const axOk = onbWin || permsMode === "granted";
+  const snap: OnboardingSnapshot = {
+    step,
+    stepIndex: ["welcome", "permissions", "practice", "done"].indexOf(step),
+    totalSteps: 4,
+    triggerKey: onbWin ? "rightAlt" : "fn",
+    triggerKeyLabel: onbWin ? "Right Alt" : "FN / Globe",
+    triggerShortName: onbWin ? "Alt" : "fn",
+    hotkeyMode: "hold",
+    triggerOptions: onbWin
+      ? [{ id: "rightAlt", label: "Right Alt" }, { id: "rightCtrl", label: "Right Ctrl" }, { id: "ctrlShiftSpace", label: "Ctrl + Shift + Space" }, { id: "f13", label: "F13" }]
+      : [{ id: "fn", label: "FN / Globe" }, { id: "rightOption", label: "Right Option" }, { id: "custom:54", label: "Right Command" }],
+    fnFallbackReason: practice === "fn" && !onbWin ? "FN is mapped to the emoji picker on this Mac, so presses may not reach Resonant." : null,
+    selectedMic: "automatic",
+    availableMics: onbWin && !micOk ? [] : mockMics,
+    permissions: {
+      microphone: micOk, microphoneNotDetermined: !micOk && !onbWin,
+      accessibility: axOk, accessibilityPromptFired: false,
+      inputMonitoring: onbWin, inputMonitoringPromptFired: false,
+      allGranted: micOk && axOk && onbWin,
+    },
+    model: {
+      id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3",
+      ready: modelMode === "ready",
+      isDownloading: modelMode === "downloading",
+      progress: modelMode === "downloading" ? 0.42 : modelMode === "ready" ? 1 : 0,
+      statusText: modelMode === "downloading" ? "Downloading Parakeet v3…" : modelMode === "loading" ? "Loading model…" : null,
+      error: modelMode === "error" ? "The download was interrupted. Check your connection." : null,
+    },
+    isRecording: practice === "recording",
+    isFinishingCapture: practice === "finishing",
+    practiceOutcome: practice === "transcribed" || practice === "delivered" ? "transcribed" : practice === "already" ? "already_activated" : null,
+    practicePreview: practice === "transcribed" || practice === "delivered" ? "Testing Resonant — this is much faster than typing." : null,
+    deliveredAppName: practice === "delivered" ? "Notes" : null,
+    failedAttempts: practice === "failed" || practice === "micfail" ? 2 : 0,
+    lastFailureWasMicrophoneStart: practice === "micfail",
+    skipReason: modelMode === "error" ? "model_error" : practice === "failed" || practice === "micfail" ? "attempt_failed" : practice === "timeout" ? "timeout" : null,
+    canContinuePractice: false,
+    showsMicrophonePicker: true,
+    detectedAgentClients: ["Claude Code", "Cursor"],
+    agentAccessEnabled: true,
+  };
+  return withOnboardingGate(snap);
+}
+
+/** The native gate (OnboardingPracticeGate / onboarding_gate): continue once resolved. */
+function withOnboardingGate(snap: OnboardingSnapshot): OnboardingSnapshot {
+  const resolved = snap.practiceOutcome !== null;
+  return {
+    ...snap,
+    stepIndex: Math.max(0, ["welcome", "permissions", "practice", "done"].indexOf(snap.step)),
+    canContinuePractice: resolved,
+    showsMicrophonePicker: !resolved,
+    skipReason: resolved ? null : snap.skipReason,
+    permissions: { ...snap.permissions, allGranted: snap.permissions.microphone && snap.permissions.accessibility && snap.permissions.inputMonitoring },
+  };
+}
+
+let mockOnboarding: OnboardingSnapshot = seedOnboarding();
+
+function setOnboarding(next: OnboardingSnapshot) {
+  mockOnboarding = withOnboardingGate(next);
+  window.__resonantPush?.("onboarding.changed", mockOnboarding);
+  return mockOnboarding;
+}
 
 // ── local speech models (FluidAudio 0.18) ───────────────────────────────
 // Mirrors WebUIBridge+Models.swift. `?modelError` seeds a failed download so
@@ -294,11 +1860,27 @@ let mockFullSettings: FullSettings = {
 
 const MB = 1_000_000;
 const sizeLabel = (bytes: number) => (bytes <= 0 ? "Built-in" : bytes >= 1_000 * MB ? `~${(bytes / (1_000 * MB)).toFixed(1)} GB` : `~${Math.round(bytes / MB)} MB`);
-const dictationModel = (id: string, displayName: string, description: string, bytes: number, languages: number, downloaded: boolean, url: string) => ({
+const LANGS_EN = ["en"];
+const LANGS_EU_18 = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "uk", "sv", "da", "fi", "nb", "cs", "ro", "el", "hu"];
+const LANGS_EU_25 = [...LANGS_EU_18, "bg", "hr", "et", "lt", "lv", "sk", "sl"];
+const LANGS_QWEN_30 = [...LANGS_EU_18, "zh", "ja", "ko", "ar", "hi", "vi", "th", "id", "tr", "ms", "yue", "fa"];
+const LANGS_COHERE_14 = ["en", "es", "fr", "de", "it", "pt", "ja", "zh", "ko", "ar", "nl", "pl", "ru", "tr"];
+
+const dictationModel = (
+  id: string,
+  displayName: string,
+  description: string,
+  bytes: number,
+  languages: string[],
+  downloaded: boolean,
+  url: string,
+  maker: string
+) => ({
   id, displayName, description, sizeBytes: bytes, sizeLabel: sizeLabel(bytes),
   isActive: false, isDownloaded: downloaded, isLoaded: false, isDownloading: false,
   downloadProgress: downloaded ? 1 : 0, statusText: null, error: null as string | null,
-  modelUrl: url, supportedLanguageCount: languages, supportsAutoLanguage: languages > 1,
+  modelUrl: url, supportedLanguageCount: languages.length, supportsAutoLanguage: languages.length > 1,
+  maker, supportedLanguages: languages,
 });
 
 const mockModelError = new URLSearchParams(location.search).has("modelError");
@@ -307,29 +1889,30 @@ let mockModels: ModelsSnapshot = {
   activeDictationModelId: "parakeet-tdt-0.6b-v3",
   isDictationBusy: false,
   dictation: [
-    dictationModel("parakeet-tdt-0.6b-v3", "Parakeet v3", "Best accuracy · Apple Neural Engine · ~500 MB", 500 * MB, 18, true, "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml"),
-    dictationModel("parakeet-ultra-0.6b", "Parakeet Ultra", "Higher-accuracy Parakeet · 25 languages · Apple Neural Engine · ~630 MB", 630 * MB, 18, true, "https://huggingface.co/FluidInference/parakeet-ultra-coreml"),
-    dictationModel("parakeet-unified-en-1120", "Parakeet Unified (English)", "Best English streaming · transcribes while you speak · Apple Neural Engine", 650 * MB, 1, false, "https://huggingface.co/FluidInference/parakeet-unified-en-coreml"),
-    dictationModel("nemotron-streaming-en-1120", "Nemotron Streaming (Beta)", "English · transcribes while you speak · Apple Neural Engine", 650 * MB, 1, false, "https://huggingface.co/FluidInference/nemotron-streaming-coreml"),
-    dictationModel("nemotron-unified-multilingual-int8", "Nemotron Unified (Beta)", "25 European languages · transcribes while you speak · Apple Neural Engine", 650 * MB, 25, false, "https://huggingface.co/FluidInference/nemotron-unified-coreml"),
-    dictationModel("bark-3.0-clean", "Bark 3.0 Clean (Beta)", "Fast clean English · drops fillers & false starts · Apple Neural Engine · ~440 MB", 440 * MB, 1, false, "https://huggingface.co/FluidInference/bark-3.0-coreml"),
-    dictationModel("nemotron-3.5-transcribe-lite", "Nemotron 3.5 Lite (Beta)", "Ultra-fast English · 40 ms word timings · ~1.3 GB", 1_300 * MB, 1, false, "https://huggingface.co/FluidInference/nemotron-3.5-transcribe-lite-coreml"),
-    dictationModel("qwen3-asr-0.6b", "Qwen3 ASR", "30 languages · Apple Neural Engine · ~1.7 GB", 1_750 * MB, 30, false, "https://huggingface.co/FluidInference/qwen3-asr-0.6b-coreml"),
-    dictationModel("cohere-transcribe-q8", "Cohere Transcribe (Beta)", "14 languages · ANE · ~2 GB", 2_000 * MB, 14, false, "https://huggingface.co/FluidInference/cohere-transcribe-coreml"),
+    dictationModel("parakeet-tdt-0.6b-v3", "Parakeet v3", "Best accuracy · Apple Neural Engine · ~500 MB", 500 * MB, LANGS_EU_18, true, "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml", "nvidia"),
+    dictationModel("parakeet-ultra-0.6b", "Parakeet Ultra", "Higher-accuracy Parakeet · 25 languages · Apple Neural Engine · ~630 MB", 630 * MB, LANGS_EU_25, true, "https://huggingface.co/FluidInference/parakeet-ultra-coreml", "nvidia"),
+    dictationModel("parakeet-unified-en-1120", "Parakeet Unified (English)", "Best English streaming · transcribes while you speak · Apple Neural Engine", 650 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/parakeet-unified-en-coreml", "nvidia"),
+    dictationModel("nemotron-streaming-en-1120", "Nemotron Streaming (Beta)", "English · transcribes while you speak · Apple Neural Engine", 650 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/nemotron-streaming-coreml", "nvidia"),
+    dictationModel("nemotron-unified-multilingual-int8", "Nemotron Unified (Beta)", "25 European languages · transcribes while you speak · Apple Neural Engine", 650 * MB, LANGS_EU_25, false, "https://huggingface.co/FluidInference/nemotron-unified-coreml", "nvidia"),
+    dictationModel("bark-3.0-clean", "Bark 3.0 Clean (Beta)", "Fast clean English · drops fillers & false starts · Apple Neural Engine · ~440 MB", 440 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/bark-3.0-coreml", "fluid"),
+    dictationModel("nemotron-3.5-transcribe-lite", "Nemotron 3.5 Lite (Beta)", "Ultra-fast English · 40 ms word timings · ~1.3 GB", 1_300 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/nemotron-3.5-transcribe-lite-coreml", "nvidia"),
+    dictationModel("qwen3-asr-0.6b", "Qwen3 ASR", "30 languages · Apple Neural Engine · ~1.7 GB", 1_750 * MB, LANGS_QWEN_30, false, "https://huggingface.co/FluidInference/qwen3-asr-0.6b-coreml", "qwen"),
+    dictationModel("cohere-transcribe-q8", "Cohere Transcribe (Beta)", "14 languages · ANE · ~2 GB", 2_000 * MB, LANGS_COHERE_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-coreml", "cohere"),
   ].map((m) => (m.id === "parakeet-tdt-0.6b-v3" ? { ...m, isActive: true, isLoaded: true } : m)),
   activeMeetingBackendId: "parakeet",
   isMeetingRecording: false,
   isMeetingDownloading: false,
   meeting: [
-    { id: "parakeet", displayName: "Parakeet TDT v3", description: "Best latency (~5 s captions). Shares weights with dictation.", sizeLabel: "~500 MB", isActive: true, isDefault: true, isDownloaded: true, isDownloading: false, downloadProgress: 1, sharesMemory: true, unavailableReason: null, note: null, error: null },
-    { id: "parakeetUltra", displayName: "Parakeet Ultra", description: "Higher accuracy across English and 25 languages at Parakeet speed.", sizeLabel: "~630 MB", isActive: false, isDefault: false, isDownloaded: true, isDownloading: false, downloadProgress: 1, sharesMemory: false, unavailableReason: null, note: null, error: null },
-    { id: "nemotron35Lite", displayName: "Nemotron 3.5 Transcribe Lite", description: "Ultra-fast English with 40 ms word timings on Apple Silicon.", sizeLabel: "~1.3 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null },
-    { id: "qwen3", displayName: "Qwen3 ASR", description: "30 languages with strong multilingual accuracy (~7 s caption lag).", sizeLabel: "~1.7 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null },
-    { id: "cohere", displayName: "Cohere Transcribe", description: "14 languages with highest local accuracy on supported languages.", sizeLabel: "~2 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: "Uses your macOS system locale (falls back to English when unsupported).", error: null },
+    { id: "parakeet", displayName: "Parakeet TDT v3", description: "Best latency (~5 s captions). Shares weights with dictation.", sizeLabel: "~500 MB", isActive: true, isDefault: true, isDownloaded: true, isDownloading: false, downloadProgress: 1, sharesMemory: true, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EU_18 },
+    { id: "parakeetUltra", displayName: "Parakeet Ultra", description: "Higher accuracy across English and 25 languages at Parakeet speed.", sizeLabel: "~630 MB", isActive: false, isDefault: false, isDownloaded: true, isDownloading: false, downloadProgress: 1, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EU_25 },
+    { id: "nemotron35Lite", displayName: "Nemotron 3.5 Transcribe Lite", description: "Ultra-fast English with 40 ms word timings on Apple Silicon.", sizeLabel: "~1.3 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EN },
+    { id: "qwen3", displayName: "Qwen3 ASR", description: "30 languages with strong multilingual accuracy (~7 s caption lag).", sizeLabel: "~1.7 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "qwen", supportedLanguages: LANGS_QWEN_30 },
+    { id: "cohere", displayName: "Cohere Transcribe", description: "14 languages with highest local accuracy on supported languages.", sizeLabel: "~2 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: "Uses your macOS system locale (falls back to English when unsupported).", error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_14 },
   ],
   speakers: [
     { id: "room", displayName: "Room speaker model", description: "Separates speakers live during in-person Room Mode meetings.", sizeLabel: "~40 MB", isDownloaded: true, isDownloading: false, downloadProgress: 1, error: null },
     { id: "recording", displayName: "Call & recording speaker model", description: "NVIDIA Nemotron 3. Separates up to 8 speakers on calls and imported recordings.", sizeLabel: "~190 MB", isDownloaded: false, isDownloading: false, downloadProgress: 0, error: mockModelError ? "The download stopped (network connection lost)." : null },
+    { id: "offline", displayName: "Enhanced speaker & voice recognition", description: "Pyannote + WeSpeaker VBx. Unlimited speakers and eliminates long-call drift on Zoom, Teams, Meet, and imported audio.", sizeLabel: "~50 MB", isDownloaded: false, isDownloading: false, downloadProgress: 0, error: null },
   ],
 };
 
@@ -405,6 +1988,13 @@ function mockModelsCall(method: string, id: string): ModelsSnapshot {
       void simulateDownload((p) => patch({ downloadProgress: p }), () => patch({ isDownloading: false, isDownloaded: true, downloadProgress: 1 }));
       return mockModels;
     }
+    case "models.ensureSpeakers": {
+      pushModels({
+        ...m,
+        speakers: m.speakers.map((x) => ({ ...x, isDownloading: false, isDownloaded: true, downloadProgress: 1, error: null })),
+      });
+      return mockModels;
+    }
     default:
       return m;
   }
@@ -446,6 +2036,7 @@ async function mockAuth(method: string, p: Record<string, string>): Promise<unkn
 const BYOK_META: Record<AIBYOKProvider, { name: string; model: string; base: string }> = {
   anthropic: { name: "Anthropic", model: "claude-sonnet-4-5", base: "https://api.anthropic.com/v1/messages" },
   openai: { name: "OpenAI", model: "gpt-4.1-mini", base: "https://api.openai.com/v1" },
+  gemini: { name: "Google Gemini", model: "gemini-2.5-flash", base: "https://generativelanguage.googleapis.com/v1beta/openai" },
   openrouter: { name: "OpenRouter", model: "anthropic/claude-sonnet-4.5", base: "https://openrouter.ai/api/v1" },
   custom: { name: "Custom (OpenAI-compatible)", model: "", base: "" },
 };
@@ -456,13 +2047,15 @@ const LOCAL_META = {
 } as const;
 const ALL_CLIS = [
   { id: "claude", name: "Claude Code", path: "/Users/example/.local/bin/claude" },
+  { id: "codex", name: "Codex CLI", path: "/opt/homebrew/bin/codex" },
+  { id: "gemini", name: "Gemini CLI", path: "/opt/homebrew/bin/gemini" },
 ];
 const aiQ = new URLSearchParams(location.search);
 const aiCliFlag = aiQ.get("aiCli");
 const mockAI = {
   mode: (aiQ.get("aiMode") ?? "auto") as AIStatus["mode"],
   dictationCleanupEnabled: true,
-  useCLIInAuto: aiQ.get("aiCliAuto") === "1",
+  useCLIInAuto: aiQ.get("aiCliAuto") !== "0",
   appleAvailable: aiQ.get("aiApple") !== "0",
   appleReason: "Turn on Apple Intelligence in System Settings › Apple Intelligence & Siri.",
   byokProvider: "anthropic" as AIBYOKProvider,
@@ -471,6 +2064,7 @@ const mockAI = {
   byokKeys: {
     anthropic: aiQ.get("aiKey") === "1" ? "sk-ant-api03-demo-7Fq2" : "",
     openai: "",
+    gemini: "",
     openrouter: "",
     custom: "",
   } as Record<AIBYOKProvider, string>,
@@ -481,7 +2075,11 @@ const mockAI = {
   // Ollama "starts" the first time you test or refresh, so the resolution visibly moves.
   localRunning: aiQ.get("aiLocal") === "1",
   preferredCLI: "auto" as AIStatus["cli"]["preferred"],
-  clis: aiCliFlag === "0" || aiCliFlag === "codex" ? [] : ALL_CLIS,
+  clis: aiCliFlag === "0"
+    ? []
+    : aiCliFlag && ["claude", "codex", "gemini"].includes(aiCliFlag)
+      ? ALL_CLIS.filter((c) => c.id === aiCliFlag)
+      : ALL_CLIS,
 };
 const maskKey = (k: string) => { const t = k.trim(); return !t ? null : t.length <= 8 ? "••••" : `${t.slice(0, 4)}…${t.slice(-4)}`; };
 function isAllowedMockEndpointURL(raw: string): boolean {
@@ -508,8 +2106,14 @@ function endpointOrigin(raw: string): string | null {
 
 function mockSelectedCLI() {
   const d = mockAI.clis;
-  if (mockAI.preferredCLI === "codex") return null;
-  return d.find((c) => c.id === "claude") ?? null;
+  if (mockAI.preferredCLI === "auto") {
+    for (const id of ["claude", "codex", "gemini"]) {
+      const hit = d.find((c) => c.id === id);
+      if (hit) return hit;
+    }
+    return d[0] ?? null;
+  }
+  return d.find((c) => c.id === mockAI.preferredCLI) ?? null;
 }
 const mockLocalModels = () => (mockAI.localRunning ? [...LOCAL_META[mockAI.localPreset].models] : []);
 
@@ -544,9 +2148,9 @@ function mockResolve(task: "dictation" | "meetings"): AIEngineResolution {
     case "byok": return byokConfigured ? byok() : fallback(`Add a ${BYOK_META[mockAI.byokProvider].name} API key to enable BYOK — falling back for now.`);
     case "local_ai": return mockAI.localRunning ? local() : fallback(`Local AI server unreachable at ${mockAI.localUrl} — check Ollama or LM Studio.`);
     case "cli": {
-      if (task === "dictation") return fallback("Claude Code CLI is reserved for Meetings & Ask so dictation stays instant.");
+      if (task === "dictation") return fallback("Subscription CLIs are reserved for Meetings & Ask so dictation stays instant.");
       const c = mockSelectedCLI();
-      return c ? cli(c) : fallback("Claude Code CLI not found — using built-in fallback for now.");
+      return c ? cli(c) : fallback("Selected subscription CLI not found — using built-in fallback for now.");
     }
     case "apple": return mockAI.appleAvailable ? apple() : offline(mockAI.appleReason);
   }
@@ -634,8 +2238,8 @@ async function mockAICall(method: string, params: unknown): Promise<unknown> {
       }
       if (target === "cli") {
         const c = mockSelectedCLI();
-        if (!c) return fail("Claude Code CLI (`claude`) was not found on this Mac.");
-        return done(`${c.name} (Subscription)`, `${c.name} responded cleanly in zero-tool single-turn mode.`, 900);
+        if (!c) return fail("No supported subscription CLI (Claude Code, Codex CLI, or Gemini CLI) was found.");
+        return done(`${c.name} (Subscription)`, `${c.name} responded cleanly in isolated single-turn mode.`, 900);
       }
       if (target === "apple") {
         if (!mockAI.appleAvailable) return fail(mockAI.appleReason);
@@ -648,8 +2252,17 @@ async function mockAICall(method: string, params: unknown): Promise<unknown> {
   }
 }
 
+let mockAskRecipes: AskRecipe[] = [
+  { id: "whatDidIMiss", title: "Quick Recap", prompt: "What did I miss? Summarize the main updates and decisions so far.", isBuiltIn: true },
+  { id: "summarizeKeyDecisions", title: "Key Decisions", prompt: "List every clear decision reached in this meeting and its owner.", isBuiltIn: true },
+  { id: "extractActionItems", title: "Action Items", prompt: "Extract every action item, owner, and deadline mentioned.", isBuiltIn: true },
+  { id: "objectionsAndRisks", title: "Risks & Blockers", prompt: "Highlight blockers, open questions, and risks raised in this meeting.", isBuiltIn: true },
+];
+const mockEnhancedEngineByMeeting: Record<string, string> = {};
+
 /** Saved-meeting Ask: grounded answers with citations from mockMeetingDetail's transcript. */
 function mockAsk(p: { question?: string; recipe?: string; meetingId?: string }): AskAnswer {
+  const customTpl = p.recipe ? mockAskRecipes.find((r) => r.id === p.recipe) : undefined;
   const engine = mockAI.mode === "offline" ? "On-device" : (() => {
     const r = mockResolve("meetings");
     return r.engineId === "offline" ? "On-device" : r.label;
@@ -676,7 +2289,7 @@ function mockAsk(p: { question?: string; recipe?: string; meetingId?: string }):
     case "whatDidIMiss":
       return { question: "Quick Recap", answer: "Nik and Sara agreed the drop-off is the microphone step. Sara flagged people quitting there as the main risk.", citations: [C.risk], engine };
     default:
-      return { question: p.question || "Question", answer: "The team traced the onboarding drop-off to the microphone step [0:12]. Nik’s fix is a live level meter before the first dictation, since people don’t trust a silent mic [0:30].", citations: [C.third, C.meter], engine };
+      return { question: p.question || customTpl?.title || "Question", answer: "The team traced the onboarding drop-off to the microphone step [0:12]. Nik’s fix is a live level meter before the first dictation, since people don’t trust a silent mic [0:30].", citations: [C.third, C.meter], engine };
   }
 }
 
@@ -715,6 +2328,37 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
     case "meetings.joinAndRecord":
       mockLive.recordingOverride = true;
       return mockMeetings();
+    case "ui.setSidebarPrefs": {
+      const p = (params ?? {}) as { collapsedSections?: string[]; hiddenShortcuts?: string[] };
+      if (p.collapsedSections) mockOrg.sidebarCollapsedSections = p.collapsedSections;
+      if (p.hiddenShortcuts) {
+        mockOrg.sidebarHiddenShortcuts = p.hiddenShortcuts.filter((k) => k !== "home");
+        mockFullSettings = { ...mockFullSettings, sidebarHiddenShortcuts: mockOrg.sidebarHiddenShortcuts };
+      }
+      return { ok: true };
+    }
+    case "meetings.fileSaved": {
+      const p = (params ?? {}) as { meetingId?: string; folderId?: string | null; newFolderName?: string; dismiss?: boolean; createRuleCompanyId?: string };
+      const id = p.meetingId ?? "2";
+      if (p.dismiss) mockOrg.dismissedFiling.add(id);
+      else if (p.newFolderName) {
+        const res = mockOrgApply("org.createFolder", { name: p.newFolderName, itemId: id }) as { folderId?: string };
+        mockOrg.dismissedFiling.add(id);
+        if (p.createRuleCompanyId && res.folderId) mockOrgApply("org.setEntityRule", { kind: "company", value: p.createRuleCompanyId, folderId: res.folderId });
+      } else if (p.folderId) {
+        mockOrgApply("org.addToFolder", { folderId: p.folderId, itemId: id });
+        mockOrg.dismissedFiling.add(id);
+        if (p.createRuleCompanyId) mockOrgApply("org.setEntityRule", { kind: "company", value: p.createRuleCompanyId, folderId: p.folderId });
+      } else if (p.createRuleCompanyId) {
+        const existing = mockOrg.folders.find((f) => f.itemIDs.includes(id));
+        if (existing) mockOrgApply("org.setEntityRule", { kind: "company", value: p.createRuleCompanyId, folderId: existing.id });
+      }
+      queueMicrotask(() => {
+        window.__resonantPush?.("feed.changed", null);
+        window.__resonantPush?.("meeting.changed", null);
+      });
+      return mockMeetings();
+    }
     case "meetings.notes":
     case "meetings.bookmark":
     case "meetings.audioSettings":
@@ -755,11 +2399,457 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
       queueMicrotask(() => window.__resonantPush?.("mcp.changed", mockMcp));
       return mockMcp;
     }
+    case "mcp.openClient": {
+      const p = params as { id: string; prompt?: string };
+      const client = mockMcp.clients?.find((c) => c.id === p.id);
+      const clientName = client?.name ?? p.id;
+      return {
+        opened: true,
+        clientId: p.id,
+        clientName,
+        method: MOCK_DEEP_LINK_IDS.has(p.id) ? "deeplink" : "app",
+        copiedToClipboard: !MOCK_DEEP_LINK_IDS.has(p.id),
+        message: MOCK_DEEP_LINK_IDS.has(p.id)
+          ? `Opened ${clientName}.`
+          : `Opened ${clientName}. Prompt copied to clipboard.`,
+      } satisfies ClientLaunchResult;
+    }
+    case "memo.record": {
+      const startedAt = new Date().toISOString();
+      MOCK_SNAPSHOT.isRecording = true;
+      MOCK_SNAPSHOT.recordingStartedAt = startedAt;
+      MOCK_SNAPSHOT.activeAudioSource = "memo";
+      MOCK_SNAPSHOT.activeMicName = "MacBook Pro Microphone";
+      queueMicrotask(() => window.__resonantPush?.("recording.changed", {
+        isRecording: true,
+        startedAt,
+        source: "memo",
+        micName: "MacBook Pro Microphone",
+      }));
+      return { isRecording: true, startedAt, source: "memo" as AudioSource, micName: "MacBook Pro Microphone" };
+    }
+    case "memo.stop": {
+      MOCK_SNAPSHOT.isRecording = false;
+      MOCK_SNAPSHOT.recordingStartedAt = null;
+      MOCK_SNAPSHOT.activeAudioSource = null;
+      MOCK_SNAPSHOT.activeMicName = null;
+      queueMicrotask(() => window.__resonantPush?.("recording.changed", {
+        isRecording: false,
+        startedAt: null,
+        source: null,
+        micName: null,
+      }));
+      return { isRecording: false, startedAt: null, source: null, micName: null };
+    }
+    case "commands.targets": {
+      const webhookTargets: CommandTarget[] = hydrateMockWebhooks().map((w) => ({
+        id: w.id,
+        name: w.name,
+        installed: w.enabled,
+        supportsDeepLink: true,
+        kind: "webhook",
+        preset: w.preset,
+        host: w.host ?? null,
+        hasSecret: w.hasSecret,
+        enabled: w.enabled,
+        triggerPrefix: w.triggerPrefix ?? null,
+      }));
+      const localTargets: CommandTarget[] = [
+        "claude-code", "claude-desktop", "openclaw", "grokbot", "cursor", "codex", "chatgpt", "zed", "perplexity", "raycast", "warp", "vscode", "rex",
+      ].map((id) => {
+        const client = MOCK_MCP_CLIENTS.find((c) => c.id === id);
+        return {
+          id,
+          name: client?.name ?? id,
+          installed: client?.installed ?? false,
+          supportsDeepLink: MOCK_DEEP_LINK_IDS.has(id),
+          kind: "local",
+        } satisfies CommandTarget;
+      });
+      return [...webhookTargets, ...localTargets];
+    }
+    case "commands.webhooks.list":
+      return hydrateMockWebhooks();
+    case "commands.webhooks.save": {
+      const p = params as SaveCommandWebhookParams;
+      const name = p.name?.trim();
+      if (!name) throw new Error("Enter a connection name.");
+      const checked = validateWebhookUrl(p.url ?? "");
+      if (!checked.ok) throw new Error(checked.error ?? "Invalid webhook URL.");
+      const rawId = p.id?.trim();
+      let id: string;
+      let existing: CommandWebhookDTO | undefined;
+      if (rawId) {
+        if (!rawId.startsWith("webhook-") || rawId === "webhook-") {
+          throw new Error("Invalid webhook identifier.");
+        }
+        existing = mockCommandWebhooks.find((w) => w.id === rawId);
+        if (!existing) {
+          throw new Error("Webhook destination not found.");
+        }
+        id = rawId;
+      } else {
+        id = `webhook-${crypto.randomUUID()}`;
+      }
+
+      const authMode = p.authMode ?? "bearer";
+      const originChanged = Boolean(
+        existing && webhookEndpointOrigin(p.url ?? "") !== webhookEndpointOrigin(existing.url),
+      );
+      if (originChanged) {
+        if (authMode !== "none" && (p.clearSecret || !p.secret?.trim())) {
+          throw new Error("Endpoint changed. Enter a new webhook key before saving.");
+        }
+        if (authMode === "none") {
+          mockWebhookSecrets.delete(id);
+        }
+      }
+
+      if (p.clearSecret) {
+        mockWebhookSecrets.delete(id);
+      } else if (p.secret !== undefined && p.secret.trim()) {
+        mockWebhookSecrets.set(id, p.secret.trim());
+      } else if (p.pairingSessionId?.trim() && mockPendingPairing?.payload.sessionId === p.pairingSessionId.trim()) {
+        const pendingOrigin = webhookEndpointOrigin(mockPendingPairing.payload.url);
+        const saveOrigin = webhookEndpointOrigin(p.url ?? "");
+        if (pendingOrigin && saveOrigin && pendingOrigin === saveOrigin && mockPendingPairing.secret?.trim()) {
+          mockWebhookSecrets.set(id, mockPendingPairing.secret.trim());
+        }
+      }
+      if (p.pairingSessionId?.trim() && mockPairingSession?.sessionId === p.pairingSessionId.trim()) {
+        mockPairingSession = null;
+        mockPendingPairing = null;
+      }
+
+      const prevHeaders = !originChanged && existing ? (mockWebhookHeaders.get(id) ?? {}) : {};
+      const nextHeaders: Record<string, string> = {};
+      for (const keepKey of p.keepExtraHeaderNames ?? []) {
+        const trimmedKey = keepKey.trim();
+        if (trimmedKey && prevHeaders[trimmedKey]) {
+          nextHeaders[trimmedKey] = prevHeaders[trimmedKey];
+        }
+      }
+      for (const [rawKey, rawVal] of Object.entries(p.extraHeaders ?? {})) {
+        const k = rawKey.trim();
+        const v = rawVal.trim();
+        if (k && v) nextHeaders[k] = v;
+      }
+      if (Object.keys(nextHeaders).length > 0) {
+        mockWebhookHeaders.set(id, nextHeaders);
+      } else {
+        mockWebhookHeaders.delete(id);
+      }
+
+      const nextItem: CommandWebhookDTO = {
+        id,
+        name,
+        preset: p.preset ?? "custom",
+        url: p.url.trim(),
+        host: checked.host ?? null,
+        authMode,
+        authHeaderName: p.authHeaderName?.trim() || null,
+        signaturePrefix: p.signaturePrefix ?? null,
+        payloadFormat: p.payloadFormat ?? "text",
+        triggerPrefix: p.triggerPrefix?.trim() || null,
+        includeContext: Boolean(p.includeContext),
+        extraHeaderNames: Object.keys(nextHeaders).sort(),
+        enabled: p.enabled !== false,
+        hasSecret: Boolean(mockWebhookSecrets.get(id)?.trim()),
+        secretHint: maskMockSecret(mockWebhookSecrets.get(id)),
+      };
+      const idx = mockCommandWebhooks.findIndex((w) => w.id === id);
+      if (idx >= 0) mockCommandWebhooks[idx] = nextItem;
+      else mockCommandWebhooks.push(nextItem);
+      if (p.setAsDefault) mockFullSettings.aiCommandDefaultBotId = id;
+      return hydrateMockWebhooks();
+    }
+    case "commands.webhooks.delete": {
+      const p = params as { id: string };
+      mockCommandWebhooks = mockCommandWebhooks.filter((w) => w.id !== p.id);
+      mockWebhookSecrets.delete(p.id);
+      mockWebhookHeaders.delete(p.id);
+      if (mockFullSettings.aiCommandDefaultBotId === p.id) {
+        mockFullSettings.aiCommandDefaultBotId = "claude-code";
+      }
+      if (mockFullSettings.aiCommandFolderBindings) {
+        mockFullSettings.aiCommandFolderBindings = mockFullSettings.aiCommandFolderBindings.filter((b) => b.botId !== p.id);
+      }
+      return hydrateMockWebhooks();
+    }
+    case "commands.webhooks.test": {
+      const p = (params ?? {}) as { id?: string; draft?: SaveCommandWebhookParams; prompt?: string };
+      if (p.draft) {
+        const checked = validateWebhookUrl(p.draft.url ?? "");
+        if (!checked.ok) {
+          return { ok: false, statusCode: null, latencyMs: 12, message: checked.error ?? "Invalid webhook URL.", responsePreview: null } satisfies CommandWebhookTestResult;
+        }
+        const draftId = p.draft.id?.trim();
+        const existing = draftId && draftId.startsWith("webhook-")
+          ? mockCommandWebhooks.find((w) => w.id === draftId)
+          : undefined;
+        const originChanged = Boolean(
+          existing && webhookEndpointOrigin(p.draft.url ?? "") !== webhookEndpointOrigin(existing.url),
+        );
+        const authMode = p.draft.authMode ?? "bearer";
+        if (originChanged && authMode !== "none" && (p.draft.clearSecret || !p.draft.secret?.trim())) {
+          return { ok: false, statusCode: null, latencyMs: 12, message: "Endpoint changed. Enter a new webhook key before testing.", responsePreview: null } satisfies CommandWebhookTestResult;
+        }
+        const hasSecret = p.draft.clearSecret
+          ? false
+          : Boolean(p.draft.secret?.trim()) || (!originChanged && Boolean(existing && mockWebhookSecrets.get(existing.id)?.trim()));
+        if (authMode !== "none" && !hasSecret) {
+          return { ok: false, statusCode: null, latencyMs: 14, message: "Missing webhook key or signing secret.", responsePreview: null } satisfies CommandWebhookTestResult;
+        }
+        const hasHeaders =
+          Object.keys(p.draft.extraHeaders ?? {}).length > 0 ||
+          (!originChanged && (p.draft.keepExtraHeaderNames?.length ?? 0) > 0);
+        const isAuthenticated = authMode !== "none" || hasHeaders;
+        return {
+          ok: true,
+          statusCode: 200,
+          latencyMs: 84,
+          message: `HTTP 200 · ${checked.host}`,
+          responsePreview: isAuthenticated ? null : '{"ok":true}',
+        } satisfies CommandWebhookTestResult;
+      }
+
+      const targetId = p.id?.trim();
+      const existing = targetId ? mockCommandWebhooks.find((w) => w.id === targetId) : undefined;
+      if (!existing) {
+        return { ok: false, statusCode: null, latencyMs: 12, message: "Webhook destination not found.", responsePreview: null } satisfies CommandWebhookTestResult;
+      }
+      const checked = validateWebhookUrl(existing.url);
+      if (!checked.ok) {
+        return { ok: false, statusCode: null, latencyMs: 12, message: checked.error ?? "Invalid webhook URL.", responsePreview: null } satisfies CommandWebhookTestResult;
+      }
+      const hasSecret = Boolean(mockWebhookSecrets.get(existing.id)?.trim());
+      if (existing.authMode !== "none" && !hasSecret) {
+        return { ok: false, statusCode: null, latencyMs: 14, message: "Missing webhook key or signing secret.", responsePreview: null } satisfies CommandWebhookTestResult;
+      }
+      const hasHeaders = Object.keys(mockWebhookHeaders.get(existing.id) ?? {}).length > 0;
+      const isAuthenticated = existing.authMode !== "none" || hasHeaders;
+      return {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 84,
+        message: `HTTP 200 · ${checked.host}`,
+        responsePreview: isAuthenticated ? null : '{"ok":true}',
+      } satisfies CommandWebhookTestResult;
+    }
+    case "commands.pairing.start": {
+      const p = (params ?? {}) as { preset?: CommandWebhookPreset; launchApp?: boolean };
+      const preset: CommandWebhookPreset = p.preset ?? "grokbot";
+      const sessionId = `pair-${crypto.randomUUID()}`;
+      const nonce = crypto.randomUUID().replace(/-/g, "");
+      const callbackUrl = `http://127.0.0.1:49222/pairing/${nonce}`;
+      const deepLinkUrl = `resonant://commands/connect?state=${nonce}&preset=${preset}`;
+      mockPairingSession = { sessionId, nonce, preset, callbackUrl, deepLinkUrl };
+      mockPendingPairing = null;
+      const instructions = buildAgentSetupInstructions({
+        preset,
+        callbackUrl,
+        deepLinkUrl,
+        compact: preset === "grokbot" && Boolean(p.launchApp),
+      });
+      const canLaunch = preset === "grokbot" || preset === "openclaw";
+      const launchedApp = Boolean(p.launchApp && canLaunch);
+      return {
+        sessionId,
+        nonce,
+        preset,
+        callbackUrl,
+        deepLinkUrl,
+        instructions,
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        launchedApp,
+        launchMethod: launchedApp ? "deeplink" : null,
+        copiedToClipboard: true,
+        launchMessage: launchedApp
+          ? `Opened ${preset === "grokbot" ? "GrokBot" : "OpenClaw"} — setup instructions copied too.`
+          : "Setup instructions copied to clipboard.",
+      } satisfies CommandPairingStartResult;
+    }
+    case "commands.pairing.pending":
+      return { pending: mockPendingPairing?.payload ?? null };
+    case "commands.pairing.cancel": {
+      const p = (params ?? {}) as { sessionId?: string };
+      if (!p.sessionId || mockPairingSession?.sessionId === p.sessionId) {
+        mockPairingSession = null;
+        mockPendingPairing = null;
+      }
+      return { ok: true };
+    }
+    case "commands.pickFolder":
+      return { path: "/Users/example/Code/parakeet-swift" };
+    case "commands.run": {
+      const p = params as { prompt: string; botId?: string; folderPath?: string };
+      const folder = (p.folderPath ?? mockFullSettings.aiCommandDefaultFolder ?? "").trim() || null;
+      const resolved = resolveCommandTarget({
+        folder,
+        bindings: mockFullSettings.aiCommandFolderBindings,
+        defaultBotId: mockFullSettings.aiCommandDefaultBotId,
+        explicitBotId: p.botId,
+        prompt: p.prompt,
+        webhooks: mockCommandWebhooks,
+      });
+      const botId = resolved.botId;
+      const webhook = botId.startsWith("webhook-")
+        ? mockCommandWebhooks.find((w) => w.id === botId)
+        : undefined;
+      const clientName = webhook?.name ?? MOCK_MCP_CLIENTS.find((c) => c.id === botId)?.name ?? botId;
+      const text = (resolved.strippedPrompt ?? p.prompt).trim();
+      const entryId = `cmd-${Date.now()}`;
+      const mockReply = webhook ? `${clientName} finished: “${text}”` : null;
+      const mockSteps = webhook ? [`Sending to ${clientName}…`, "Parsing response…"] : null;
+      MOCK_SNAPSHOT.items.unshift({
+        id: entryId,
+        kind: "command",
+        title: "",
+        text,
+        date: new Date().toISOString(),
+        appName: clientName,
+        bundleId: botId,
+        url: null,
+        folderPath: folder,
+        durationSeconds: 0,
+        wordCount: text ? text.split(/\s+/).length : 0,
+        ...(mockReply ? { replyText: mockReply } : {}),
+        ...(mockSteps ? { commandSteps: mockSteps } : {}),
+      });
+      MOCK_SNAPSHOT.counts.command = (MOCK_SNAPSHOT.counts.command ?? 0) + 1;
+      queueMicrotask(() => window.__resonantPush?.("feed.changed", null));
+      if (webhook) {
+        return {
+          opened: true,
+          clientId: botId,
+          clientName,
+          method: "webhook",
+          copiedToClipboard: false,
+          message: `Sent to ${clientName}.`,
+          replyText: mockReply,
+          steps: mockSteps,
+          itemId: entryId,
+        } satisfies ClientLaunchResult;
+      }
+      return {
+        opened: true,
+        clientId: botId,
+        clientName,
+        method: MOCK_DEEP_LINK_IDS.has(botId) ? "deeplink" : "clipboard",
+        copiedToClipboard: !MOCK_DEEP_LINK_IDS.has(botId),
+        message: `Dispatched to ${clientName}.`,
+        itemId: entryId,
+      } satisfies ClientLaunchResult;
+    }
+    case "appleNotes.status":
+      return mockAppleNotes;
+    case "appleNotes.configure": {
+      const p = (params ?? {}) as { enabled?: boolean; folderName?: string; accountName?: string; includeTranscript?: boolean };
+      const wasEnabled = mockAppleNotes.enabled;
+      mockAppleNotes = {
+        ...mockAppleNotes,
+        enabled: p.enabled ?? mockAppleNotes.enabled,
+        folderName: p.folderName?.trim() || mockAppleNotes.folderName,
+        accountName: p.accountName ?? mockAppleNotes.accountName,
+        includeTranscript: p.includeTranscript ?? mockAppleNotes.includeTranscript,
+      };
+      if (mockAppleNotes.enabled && !wasEnabled) {
+        mockAppleNotes = {
+          ...mockAppleNotes,
+          syncedCount: mockAppleNotes.totalCount,
+          lastSyncedAt: new Date().toISOString(),
+          lastSummary: `Synced ${mockAppleNotes.totalCount} meetings`,
+          lastError: null,
+        };
+      }
+      queueMicrotask(() => window.__resonantPush?.("appleNotes.changed", mockAppleNotes));
+      return mockAppleNotes;
+    }
+    case "appleNotes.syncAll": {
+      mockAppleNotes = { ...mockAppleNotes, isSyncing: true, progressCompleted: 0, progressTotal: mockAppleNotes.totalCount, lastError: null };
+      window.__resonantPush?.("appleNotes.changed", mockAppleNotes);
+      await new Promise((r) => setTimeout(r, 250));
+      mockAppleNotes = {
+        ...mockAppleNotes,
+        isSyncing: false,
+        progressCompleted: mockAppleNotes.totalCount,
+        syncedCount: mockAppleNotes.totalCount,
+        lastSyncedAt: new Date().toISOString(),
+        lastSummary: `All ${mockAppleNotes.totalCount} meetings up to date`,
+      };
+      queueMicrotask(() => window.__resonantPush?.("appleNotes.changed", mockAppleNotes));
+      return mockAppleNotes;
+    }
+    case "appleNotes.syncMeeting": {
+      const p = params as { id: string };
+      const already = mockAppleNotesSyncedIds.has(p.id);
+      mockAppleNotesSyncedIds.add(p.id);
+      return { ok: true, synced: true, skipped: already, action: already ? null : "created", error: null } satisfies AppleNotesMeetingSyncResult;
+    }
+    case "appleNotes.openNote":
+    case "appleNotes.openFolder":
+    case "appleNotes.openPrivacy":
+      return { ok: true };
+    case "localSync.status":
+      return mockLocalSync;
+    case "localSync.setEnabled": {
+      const p = params as { enabled: boolean };
+      mockLocalSync = {
+        ...mockLocalSync,
+        enabled: Boolean(p?.enabled),
+        isRunning: Boolean(p?.enabled),
+        activePairing: p?.enabled ? mockLocalSync.activePairing : null,
+      };
+      queueMicrotask(() => window.__resonantPush?.("localSync.changed", mockLocalSync));
+      return mockLocalSync;
+    }
+    case "localSync.startPairing": {
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      mockLocalSync = {
+        ...mockLocalSync,
+        enabled: true,
+        isRunning: true,
+        activePairing: {
+          payloadUri: `resonant-sync://pair?v=1&id=mac-dev-01&name=Resonant+Mac&pk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&tok=demo-token&exp=${Math.floor(Date.now() / 1000) + 300}&svc=Resonant+Mac&host=127.0.0.1&port=51234`,
+          qrDataUrl: null,
+          expiresAt,
+          serviceName: "Resonant Mac (mac-dev-)",
+          directHost: "127.0.0.1",
+          directPort: 51234,
+        },
+      };
+      queueMicrotask(() => window.__resonantPush?.("localSync.changed", mockLocalSync));
+      return mockLocalSync;
+    }
+    case "localSync.cancelPairing": {
+      mockLocalSync = { ...mockLocalSync, activePairing: null };
+      queueMicrotask(() => window.__resonantPush?.("localSync.changed", mockLocalSync));
+      return mockLocalSync;
+    }
+    case "localSync.unpairDevice": {
+      const p = params as { deviceId: string };
+      mockLocalSync = {
+        ...mockLocalSync,
+        pairedDevices: mockLocalSync.pairedDevices.filter((d) => d.deviceId !== p?.deviceId),
+      };
+      queueMicrotask(() => window.__resonantPush?.("localSync.changed", mockLocalSync));
+      return mockLocalSync;
+    }
     case "settings.full":
       return mockFullSettings;
     case "settings.update": {
-      const p = params as { patch: Partial<Record<string, boolean | string | null>> };
+      const p = params as { patch: Partial<FullSettings> & Record<string, unknown> };
       const next = { ...mockFullSettings, ...p.patch } as FullSettings & Record<string, unknown>;
+      if (typeof p.patch.dictationIndicatorStyle === "string") {
+        next.dictationAtBottom = p.patch.dictationIndicatorStyle === "bottomPill";
+      } else if (typeof p.patch.dictationAtBottom === "boolean") {
+        next.dictationIndicatorStyle = p.patch.dictationAtBottom ? "bottomPill" : "notch";
+      }
+      // Same clamps as WebUIBridge.applyIndicatorCustomizationPatch.
+      const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+      if (typeof p.patch.glassOrbOpacity === "number") next.glassOrbOpacity = clamp(p.patch.glassOrbOpacity, 0.35, 1);
+      if (typeof p.patch.glassOrbPositionX === "number") next.glassOrbPositionX = clamp(p.patch.glassOrbPositionX, 0, 1);
+      if (typeof p.patch.glassOrbPositionY === "number") next.glassOrbPositionY = clamp(p.patch.glassOrbPositionY, 0, 1);
       if (typeof p.patch.microphoneSelection === "string") {
         if (p.patch.microphoneSelection === "automatic") {
           next.inputDeviceUID = null;
@@ -773,6 +2863,34 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
       }
       if (typeof p.patch.hotkeyTrigger === "string") {
         next.hotkeyTriggerLabel = next.hotkeyTriggerOptions?.find((o) => o.id === p.patch.hotkeyTrigger)?.label ?? p.patch.hotkeyTrigger;
+      }
+      if (p.patch.hotkeyTrigger !== undefined || p.patch.aiCommandsEnabled !== undefined || p.patch.hotkeyMode !== undefined) {
+        const keycap = next.hotkeyTrigger === "rightOption" ? "⌥R" : next.hotkeyTrigger.startsWith("custom:") ? next.hotkeyTriggerLabel : "fn";
+        const baseLegend = [
+          { id: "dictate", action: "Dictate", prefix: next.hotkeyMode === "toggle" ? "Tap" : "Hold", keys: [keycap] },
+          { id: "lock-space", action: "Hands-free", prefix: null, keys: [keycap, "Space"] },
+          { id: "memo", action: "Memo", prefix: null, keys: [keycap, "⌃ Control"] },
+        ];
+        if (next.aiCommandsEnabled !== false) {
+          baseLegend.push({ id: "command", action: "Command", prefix: null, keys: [keycap, "⇧ Shift"] });
+        }
+        next.hotkeyShortcutsLegend = baseLegend;
+      }
+      if (Array.isArray(p.patch.selfEmails)) {
+        mockOrg.selfEmails = p.patch.selfEmails.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+        next.selfEmails = [...mockOrg.selfEmails];
+      }
+      if (Array.isArray(p.patch.sidebarHiddenShortcuts)) {
+        mockOrg.sidebarHiddenShortcuts = p.patch.sidebarHiddenShortcuts.map(String).filter((k) => k !== "home");
+        next.sidebarHiddenShortcuts = [...mockOrg.sidebarHiddenShortcuts];
+        queueMicrotask(() => window.__resonantPush?.("feed.changed", null));
+      }
+      if (p.patch.aiCommandReplyMode !== undefined) {
+        if (p.patch.aiCommandReplyMode === "adaptive" || p.patch.aiCommandReplyMode === "pill" || p.patch.aiCommandReplyMode === "openApp") {
+          next.aiCommandReplyMode = p.patch.aiCommandReplyMode;
+        } else {
+          next.aiCommandReplyMode = mockFullSettings.aiCommandReplyMode;
+        }
       }
       mockFullSettings = next;
       mockSettings = {
@@ -815,6 +2933,284 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
         mcpActive: mockMcp.active,
       } satisfies VaultInfo;
     case "vault.reveal":
+    case "vault.revealArchive":
+    case "app.openCommunity":
+      return { ok: true };
+    case "workspace.clear":
+      return { ok: true };
+    case "app.updateState":
+      return { available: false, version: null, displayVersion: null, phase: null, title: null, subtitle: null, canRelaunch: false };
+    case "app.checkForUpdates":
+    case "app.relaunchForUpdate":
+    case "onboarding.reopen":
+    case "account.signIn":
+      return { ok: true };
+    case "account.signOut":
+      mockFullSettings = { ...mockFullSettings, isLoggedIn: false, userEmail: null, userDisplayName: null };
+      return mockFullSettings;
+    case "mic.refresh":
+      return mockFullSettings;
+    case "mic.reorder": {
+      const { uids } = params as { uids: string[] };
+      mockFullSettings = { ...mockFullSettings, microphonePriorityUIDs: uids };
+      return mockFullSettings;
+    }
+    case "mic.forget": {
+      const { uid } = params as { uid: string };
+      mockFullSettings = {
+        ...mockFullSettings,
+        microphonePriorityUIDs: (mockFullSettings.microphonePriorityUIDs ?? []).filter((x) => x !== uid),
+      };
+      return mockFullSettings;
+    }
+    case "mic.testStart":
+    case "mic.testStop":
+      return { ok: true };
+    case "diagnostics.pasteTest":
+      return {
+        deliveryMode: mockFullSettings.pasteDeliveryMode ?? "auto",
+        targetApplicationName: "Resonant",
+        targetBundleId: "com.resonance.resonant",
+        accessibilityTrusted: true,
+        secureInputActive: false,
+        blockingModifierFlags: 0,
+        deliverySucceeded: true,
+        failureType: null,
+      };
+    case "voice.status":
+      return mockVoiceStatus;
+    case "voice.enrollStart":
+      mockVoiceStatus = { ...mockVoiceStatus, isRecording: true, elapsed: 4.5, progress: 0.375, canStopAndSave: true, level: 0.52 };
+      return mockVoiceStatus;
+    case "voice.enrollSave":
+      mockVoiceStatus = { ...mockVoiceStatus, isRecording: false, hasVoiceProfile: true, elapsed: 0, progress: 1, canStopAndSave: false };
+      return mockVoiceStatus;
+    case "voice.enrollCancel":
+      mockVoiceStatus = { ...mockVoiceStatus, isRecording: false, elapsed: 0, progress: 0, canStopAndSave: false };
+      return mockVoiceStatus;
+    case "voice.deleteProfile":
+      mockVoiceStatus = { ...mockVoiceStatus, hasVoiceProfile: false };
+      return mockVoiceStatus;
+    case "voice.resetVoiceprints":
+      mockVoiceStatus = { ...mockVoiceStatus, voiceprintCount: 0, isVaultCorrupt: false };
+      return mockVoiceStatus;
+    case "smartLinks.list":
+      return mockSmartLinks;
+    case "smartLinks.add": {
+      const p = params as { trigger: string; url: string; label?: string; isEnabled?: boolean };
+      mockSmartLinks = [...mockSmartLinks, { id: `sl-${Date.now()}`, trigger: p.trigger, url: p.url, label: p.label || p.trigger, isEnabled: p.isEnabled ?? true }];
+      return mockSmartLinks;
+    }
+    case "smartLinks.update": {
+      const p = params as Partial<SmartLinkDTO> & { id: string };
+      mockSmartLinks = mockSmartLinks.map((x) => (x.id === p.id ? { ...x, ...p } : x));
+      return mockSmartLinks;
+    }
+    case "smartLinks.delete": {
+      const { id } = params as { id: string };
+      mockSmartLinks = mockSmartLinks.filter((x) => x.id !== id);
+      return mockSmartLinks;
+    }
+    case "personalization.status":
+      return mockPersonalization;
+    case "personalization.setCloudExamples": {
+      const { enabled } = params as { enabled: boolean };
+      mockPersonalization = { ...mockPersonalization, cloudExamplesEnabled: enabled, effectiveCloudExamplesEnabled: enabled };
+      return mockPersonalization;
+    }
+    case "personalization.toggleEntity": {
+      const p = params as { id: string; action: "pin" | "suppress"; isSuppressed?: boolean };
+      mockPersonalization = {
+        ...mockPersonalization,
+        entities: mockPersonalization.entities.map((e) => {
+          if (e.id !== p.id) return e;
+          if (p.action === "pin") {
+            return { ...e, isUserPinned: !e.isUserPinned };
+          }
+          const nextSuppressed = p.isSuppressed ?? !e.isSuppressed;
+          return {
+            ...e,
+            isSuppressed: nextSuppressed,
+            eligibility: nextSuppressed ? "suppressed" : "recognition_eligible",
+          };
+        }),
+      };
+      return mockPersonalization;
+    }
+    case "personalization.togglePreference": {
+      const p = params as { id: string; isSuppressed: boolean };
+      mockPersonalization = {
+        ...mockPersonalization,
+        formatPreferences: mockPersonalization.formatPreferences.map((fp) =>
+          fp.id === p.id
+            ? { ...fp, isSuppressed: p.isSuppressed, eligibility: p.isSuppressed ? "suppressed" : "formatter_eligible" }
+            : fp
+        ),
+      };
+      return mockPersonalization;
+    }
+    case "personalization.reset":
+      mockPersonalization = { ...mockPersonalization, entities: [], formatPreferences: [], styles: [], eligibleTermsCount: 0, eligibleHabitsCount: 0, eligibleFormattingCount: 0, correctionEventsCount: 0 };
+      return mockPersonalization;
+    case "meetings.update":
+    case "meetings.toggleActionItem":
+    case "meetings.renameSpeaker":
+      return mockMeetingDetail((params as { id: string }).id);
+    case "meetings.regenerateNotes": {
+      const id = (params as { id: string }).id;
+      mockEnhancedEngineByMeeting[id] = mockResolve("meetings").label;
+      queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
+      return mockMeetingDetail(id);
+    }
+    case "meetings.importAudio":
+      return { ok: true };
+    case "templates.list":
+      return mockTemplates;
+    case "templates.save": {
+      const p = params as { id?: string; name: string; summary?: string; iconName?: string; sections: MeetingTemplateDTO["sections"] };
+      if (p.id) {
+        mockTemplates = mockTemplates.map((t) => (t.id === p.id ? { ...t, name: p.name, summary: p.summary ?? t.summary, sections: p.sections } : t));
+      } else {
+        mockTemplates = [...mockTemplates, { id: `custom_${Date.now()}`, name: p.name, summary: p.summary ?? "", iconName: p.iconName ?? "doc.text", isBuiltIn: false, sections: p.sections }];
+      }
+      return mockTemplates;
+    }
+    case "templates.delete": {
+      const { id } = params as { id: string };
+      mockTemplates = mockTemplates.filter((t) => t.id !== id || t.isBuiltIn);
+      return mockTemplates;
+    }
+    case "webhooks.deliveries":
+    case "webhooks.retry":
+      return [] satisfies WebhookDeliveryDTO[];
+    case "insights.snapshot": {
+      const p = (params ?? {}) as { range?: string };
+      return {
+        range: p.range ?? "All",
+        totalDictations: 214,
+        totalDictationWords: 12450,
+        totalDictationSeconds: 3100,
+        totalMemos: 12,
+        totalMemoWords: 940,
+        totalMemoSeconds: 290,
+        totalTalkingSeconds: 3390,
+        totalCapturedWords: 22140,
+        totalMeetings: 31,
+        totalMeetingWords: 8750,
+        totalMeetingSeconds: 18400,
+        averageWordsPerMinute: 148,
+        estimatedMinutesSaved: 278,
+        streakDays: 6,
+        longestStreakDays: 14,
+        currentLevelName: "Wordsmith",
+        currentLevelNumber: 4,
+        levelProgress: 0.6,
+        wordsToNextLevel: 1580,
+        nextLevelName: "Narrator",
+        topApps: [
+          { id: "com.tinyspeck.slackmacgap", appName: "Slack", bundleId: "com.tinyspeck.slackmacgap", dictationCount: 94, wordCount: 5400, durationSeconds: 1320, shareOfSpeakingTime: 0.43 },
+          { id: "company.thebrowser.dia", appName: "Dia", bundleId: "company.thebrowser.dia", dictationCount: 62, wordCount: 4100, durationSeconds: 980, shareOfSpeakingTime: 0.32 },
+        ],
+        meetingApps: [{ id: "google-meet", appName: "Google Meet", meetingCount: 24, durationSeconds: 14200 }],
+        // A week, oldest first, ending today (Swift sends seven days).
+        dailyActivity: [380, 0, 520, 910, 240, 420, 610].map((speakingSeconds, i, week) => {
+          const d = new Date();
+          d.setHours(0, 0, 0, 0);
+          d.setDate(d.getDate() - (week.length - 1 - i));
+          const isToday = i === week.length - 1;
+          return {
+            day: d.toISOString(),
+            label: isToday ? "Today" : d.toLocaleDateString("en-US", { weekday: "short" }),
+            speakingSeconds,
+            words: Math.round(speakingSeconds * 2.8),
+            dictations: Math.round(speakingSeconds / 25),
+            meetings: i % 3 === 0 ? 1 : 0,
+          };
+        }),
+      } satisfies InsightsSnapshot;
+    }
+    case "privacy.excludedApps":
+      return mockExcluded;
+    case "privacy.addExcludedApp": {
+      const { bundleId } = params as { bundleId: string };
+      mockExcluded = {
+        excluded: [...mockExcluded.excluded, { bundleId, name: bundleId }],
+        runningApps: mockExcluded.runningApps.filter((a) => a.bundleId !== bundleId),
+      };
+      return mockExcluded;
+    }
+    case "privacy.removeExcludedApp": {
+      const { bundleId } = params as { bundleId: string };
+      mockExcluded = { ...mockExcluded, excluded: mockExcluded.excluded.filter((a) => a.bundleId !== bundleId) };
+      return mockExcluded;
+    }
+    case "memory.status":
+      return mockMemory;
+    case "memory.rebuild":
+    case "memory.resume":
+      mockMemory = {
+        ...mockMemoryIndexed,
+        workspaceGeneration: mockMemory.workspaceGeneration,
+        lastReconciledAt: new Date().toISOString(),
+      };
+      return mockMemory;
+    case "memory.clearAndPause":
+      mockMemory = {
+        ...mockMemoryIndexed,
+        state: "paused",
+        workspaceGeneration: mockMemory.workspaceGeneration + 1,
+        countsBySourceType: { meeting: 0, dictation: 0, memo: 0, total: 0 },
+        chunkCount: 0,
+        mentionCount: 0,
+        claimCounts: { total: 0, open: 0, drifting: 0, completed: 0 },
+      };
+      return mockMemory;
+    case "onboarding.state":
+      return mockOnboarding;
+    case "onboarding.setStep": {
+      const { step } = params as { step: string };
+      if (!["welcome", "permissions", "practice", "done"].includes(step)) throw new Error(`Unknown onboarding step ${step}`);
+      return setOnboarding({ ...mockOnboarding, step: step as OnboardingSnapshot["step"] });
+    }
+    case "onboarding.requestPermission": {
+      // The preview grants at once, as if the user flipped the switch.
+      const { kind } = params as { kind: "microphone" | "accessibility" | "inputMonitoring" };
+      const p = mockOnboarding.permissions;
+      return setOnboarding({
+        ...mockOnboarding,
+        availableMics: kind === "microphone" && mockOnboarding.availableMics.length === 0 ? mockMics : mockOnboarding.availableMics,
+        permissions: {
+          ...p,
+          microphone: kind === "microphone" ? true : p.microphone,
+          microphoneNotDetermined: kind === "microphone" ? false : p.microphoneNotDetermined,
+          accessibility: kind === "accessibility" ? true : p.accessibility,
+          accessibilityPromptFired: kind === "accessibility" ? true : p.accessibilityPromptFired,
+          inputMonitoring: kind === "inputMonitoring" ? true : p.inputMonitoring,
+          inputMonitoringPromptFired: kind === "inputMonitoring" ? true : p.inputMonitoringPromptFired,
+        },
+      });
+    }
+    case "onboarding.selectTrigger": {
+      const { trigger } = params as { trigger: string };
+      const opt = mockOnboarding.triggerOptions.find((o) => o.id === trigger);
+      if (!opt) throw new Error(`Invalid hotkey trigger ${trigger}`);
+      return setOnboarding({ ...mockOnboarding, triggerKey: trigger, triggerKeyLabel: opt.label, fnFallbackReason: trigger === "fn" ? mockOnboarding.fnFallbackReason : null });
+    }
+    case "onboarding.selectMic": {
+      const { selection } = params as { selection: string };
+      return setOnboarding({ ...mockOnboarding, selectedMic: selection, lastFailureWasMicrophoneStart: false });
+    }
+    case "onboarding.skipPractice":
+      return setOnboarding({ ...mockOnboarding, practiceOutcome: mockOnboarding.practiceOutcome ?? "skipped" });
+    case "onboarding.downloadModel": {
+      const started = setOnboarding({ ...mockOnboarding, skipReason: null, model: { ...mockOnboarding.model, isDownloading: true, progress: 0, error: null, statusText: "Downloading Parakeet v3…" } });
+      void simulateDownload(
+        (progress, phase) => setOnboarding({ ...mockOnboarding, model: { ...mockOnboarding.model, isDownloading: phase === "download", progress, statusText: phase === "download" ? "Downloading Parakeet v3…" : "Loading model…" } }),
+        () => setOnboarding({ ...mockOnboarding, model: { ...mockOnboarding.model, ready: true, isDownloading: false, progress: 1, statusText: null, error: null } }),
+      );
+      return started;
+    }
+    case "onboarding.finish":
       return { ok: true };
     case "import.sources":
       return [
@@ -860,7 +3256,27 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
       mockLive.micUid = (params as { uid: string | null }).uid;
       return mockMeetings();
     case "meetings.recipes":
-      return [{ id: "whatDidIMiss", title: "Quick Recap" }, { id: "summarizeKeyDecisions", title: "Key Decisions" }, { id: "extractActionItems", title: "Action Items" }, { id: "objectionsAndRisks", title: "Risks & Blockers" }];
+      return [...mockAskRecipes];
+    case "meetings.saveRecipe": {
+      const p = (params ?? {}) as { id?: string; title: string; prompt: string };
+      const title = p.title.trim();
+      const prompt = p.prompt.trim();
+      if (!title || !prompt) throw new Error("Enter both a template title and prompt.");
+      const idx = p.id ? mockAskRecipes.findIndex((r) => r.id === p.id && !r.isBuiltIn) : -1;
+      if (idx >= 0) {
+        mockAskRecipes[idx] = { ...mockAskRecipes[idx], title, prompt };
+      } else {
+        mockAskRecipes = [...mockAskRecipes, { id: `ask_${Date.now()}`, title, prompt, isBuiltIn: false }];
+      }
+      queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
+      return [...mockAskRecipes];
+    }
+    case "meetings.deleteRecipe": {
+      const p = (params ?? {}) as { id: string };
+      mockAskRecipes = mockAskRecipes.filter((r) => r.id !== p.id || r.isBuiltIn);
+      queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
+      return [...mockAskRecipes];
+    }
     case "meetings.ask": {
       const p = (params ?? {}) as { question?: string; recipe?: string; meetingId?: string };
       await new Promise((r) => setTimeout(r, p.meetingId ? 650 : 250));
@@ -871,7 +3287,13 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
     case "settings.set": {
       const p = params as { key: keyof QuickSettings; value: boolean };
       mockSettings = { ...mockSettings, [p.key]: p.value };
-      mockFullSettings = { ...mockFullSettings, [p.key]: p.value };
+      mockFullSettings = {
+        ...mockFullSettings,
+        [p.key]: p.value,
+        ...(p.key === "dictationAtBottom"
+          ? { dictationIndicatorStyle: p.value ? "bottomPill" : "notch" }
+          : {}),
+      };
       return mockSettings;
     }
     case "backup.exportLocal":
@@ -931,6 +3353,9 @@ function mockMeetingDetail(id: string): MeetingDetail {
     ],
     bookmarks: [{ label: "Drop-off numbers", seconds: 140 }],
     transcript: "**Sara** (0:00) <!-- speaker:remote-1 -->\nOkay, let's start with the onboarding numbers.\n\n**You** (0:12) <!-- speaker:me -->\nWe lose about a third of people at the microphone step.\n\n**Nik** (0:30) <!-- speaker:remote-2 -->\nShip the level meter before the first dictation. People don't trust a silent mic.\n\n**You** (1:35) <!-- speaker:me -->\nI will send the onboarding draft to Sara by Friday.\n\n**Sara** (2:20) <!-- speaker:remote-1 -->\nThe risk is people quitting at the microphone step.",
-    hasRefinedTranscript: false, hasAudio: true, folderId: null,
+    hasRefinedTranscript: false, hasAudio: true, folderId: null, pinned: false, templateId: "default", speakerAliases: {},
+    appleNotesSynced: mockAppleNotesSyncedIds.has(id) || mockAppleNotes.enabled,
+    enhancedNotesEngine: mockEnhancedEngineByMeeting[id] ?? mockResolve("meetings").label,
+    isEnhancingNotes: false,
   };
 }

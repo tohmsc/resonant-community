@@ -195,4 +195,27 @@ final class TextInputTargetProfileTests: XCTestCase {
         XCTAssertTrue(profile.collectsVisibleTextSnippets)
         XCTAssertEqual(profile.autoSendDelay, .milliseconds(80))
     }
+
+    func testTerminalBundleMatchingIsCaseInsensitive() {
+        for bundleID in ["com.apple.Terminal", "dev.warp.Warp-Stable"] {
+            let profile = TextInputTargetProfile(bundleID: bundleID, windowTitle: "Shell")
+            XCTAssertEqual(profile.kind, .terminalApp, bundleID)
+            XCTAssertTrue(profile.bypassesAXValueInsertion, bundleID)
+            XCTAssertTrue(profile.prefersDirectTyping, bundleID)
+        }
+    }
+
+    func testHeyMailTitleMatchesWithoutSubstringFalsePositives() {
+        let falsePositive = TextInputTargetProfile(
+            bundleID: "com.google.Chrome",
+            windowTitle: "They shipped a new architecture"
+        )
+        XCTAssertEqual(falsePositive.kind, .unknown)
+
+        let heyMail = TextInputTargetProfile(
+            bundleID: "com.google.Chrome",
+            windowTitle: "Imbox - HEY"
+        )
+        XCTAssertEqual(heyMail.kind, .webMailClient)
+    }
 }

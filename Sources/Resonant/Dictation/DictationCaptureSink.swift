@@ -18,6 +18,7 @@ final class DictationCAFWriter {
     private var pending = Data()
     private(set) var frameCount = 0
     private var finalized = false
+    nonisolated(unsafe) var onBeforeFlushForTesting: (@Sendable () -> Void)?
 
     init(url: URL, sampleRate: Double = Double(DictationAudioAnalyzer.sampleRate)) throws {
         self.url = url
@@ -47,6 +48,7 @@ final class DictationCAFWriter {
 
     func flush() throws {
         guard !finalized, !pending.isEmpty else { return }
+        onBeforeFlushForTesting?()
         try handle.write(contentsOf: pending)
         pending.removeAll(keepingCapacity: true)
     }
@@ -154,33 +156,46 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// The oldest audio is kept when the cap is hit: those are the words
     /// spoken right after the press.
     static let defaultMaximumRetainedSamples = 10 * DictationAudioAnalyzer.sampleRate
+    private static let maximumDeferredStreamHeadSamples = DictationStreamingAudioBuffer.defaultCapacity
     private static let maximumTrackedChunkBoundaries = 1_024
     private static let retainedTrackedChunkBoundaries = 512
 
     private let maximumRetainedSamples: Int
 
-    // `ioLock` guards the retained samples and the writer and may be held
-    // across a disk write. `statsLock` guards only plain values, so readers on
-    // the main actor never wait on the disk.
+    // Lock hierarchy: `ioLock` → `stateLock` → `streamingBuffer.lock`. Never reverse.
+    // `ioLock` guards disk writer mutations and flushes ONLY; `stateLock` guards
+    // in-memory pre-roll, stats, and streaming synchronization so `arm()` and
+    // `disarm()` never block on disk I/O.
     private let ioLock = NSLock()
-    private var retained: [Int16] = []
     private var writer: DictationCAFWriter?
     private var recordingToken: UInt64?
     private var preRollFrameCount = 0
     private var writeFailure: String?
     private var writtenFrameCount = 0
+    nonisolated(unsafe) var onBeforeDiskWriteForTesting: (@Sendable () -> Void)?
     private var chunkBoundaries: [ChunkBoundary] = []
     private var droppedChunkBoundaries = false
 
-    private let statsLock = NSLock()
+    private let stateLock = NSLock()
     private var armed = false
     private var recording = false
     /// `systemUptime` after which audio that never became a recording is dropped.
     private var armExpiry: TimeInterval?
     private var nextToken: UInt64 = 0
+    private var activeToken: UInt64?
+    private var retained: [Int16] = []
+    private var preRollChunkBoundaries: [ChunkBoundary] = []
+    private var droppedPreRollChunkBoundaries = false
+    private var retainedForwardedToStream = 0
+    private var streamingBuffer: DictationStreamingAudioBuffer?
+    private var streamingDisabledForCapture = false
+    private var streamingSyncedForRecording = false
+    private var unforwardedRecordingHead: [Int16] = []
+    private var unforwardedRecordingHeadOverflowed = false
     private var keptFrameCount = 0
     private var firstKeptUptime: TimeInterval?
     private var lastDelivery: TimeInterval?
+    private var lastCommittedRecordingDelivery: (token: UInt64, uptime: TimeInterval)?
     private var lastNonZeroDelivery: TimeInterval?
     /// Arrival of the first buffer in the current run of exact-zero buffers;
     /// nil while the newest buffer had signal.
@@ -197,29 +212,40 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// True from `arm()` or `beginRecording` until the capture ends or the arm expires.
     var isArmed: Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        return statsLock.withLock { armed && !isExpiredLocked(at: now) }
+        return stateLock.withLock { armed && !isExpiredLocked(at: now) }
     }
-    var isRecording: Bool { statsLock.withLock { recording } }
+    var isRecording: Bool { stateLock.withLock { recording } }
     /// True once microphone audio spoken now is being kept.
-    var hasAudio: Bool { statsLock.withLock { armed && keptFrameCount > 0 } }
-    var firstAudioUptime: TimeInterval? { statsLock.withLock { firstKeptUptime } }
+    var hasAudio: Bool { stateLock.withLock { armed && keptFrameCount > 0 } }
+    var firstAudioUptime: TimeInterval? { stateLock.withLock { firstKeptUptime } }
     /// `systemUptime` of the newest buffer the microphone delivered, kept or not.
-    var lastDeliveryUptime: TimeInterval? { statsLock.withLock { lastDelivery } }
+    var lastDeliveryUptime: TimeInterval? { stateLock.withLock { lastDelivery } }
+    /// `systemUptime` of the newest buffer for `token` whose disk write and
+    /// signal metadata have both committed.
+    func lastCommittedDeliveryUptime(for token: UInt64) -> TimeInterval? {
+        stateLock.withLock {
+            guard let committed = lastCommittedRecordingDelivery,
+                  committed.token == token else {
+                return nil
+            }
+            return committed.uptime
+        }
+    }
     var keptSeconds: TimeInterval {
-        statsLock.withLock { Double(keptFrameCount) / Double(DictationAudioAnalyzer.sampleRate) }
+        stateLock.withLock { Double(keptFrameCount) / Double(DictationAudioAnalyzer.sampleRate) }
     }
     /// `systemUptime` of the newest buffer that held at least one non-zero sample, kept or not.
-    var lastNonZeroDeliveryUptime: TimeInterval? { statsLock.withLock { lastNonZeroDelivery } }
+    var lastNonZeroDeliveryUptime: TimeInterval? { stateLock.withLock { lastNonZeroDelivery } }
     /// `systemUptime` of the first buffer in the current run of exact-zero
     /// buffers; nil while the newest buffer had signal or nothing has arrived.
-    var digitalSilenceStartUptime: TimeInterval? { statsLock.withLock { digitalSilenceStart } }
+    var digitalSilenceStartUptime: TimeInterval? { stateLock.withLock { digitalSilenceStart } }
     /// True once the audio kept since `arm()` or `beginRecording` held a
     /// non-zero sample. Reset when the capture ends.
-    var currentCaptureHasNonZeroAudio: Bool { statsLock.withLock { keptNonZeroAudio } }
+    var currentCaptureHasNonZeroAudio: Bool { stateLock.withLock { keptNonZeroAudio } }
 
     /// Average power of the audio kept since the previous call, in dBFS.
     func consumeAveragePower() -> Float {
-        statsLock.withLock {
+        stateLock.withLock {
             defer {
                 squaredSumSinceLastRead = 0
                 sampleCountSinceLastRead = 0
@@ -227,6 +253,45 @@ final class DictationCaptureSink: @unchecked Sendable {
             guard sampleCountSinceLastRead > 0, squaredSumSinceLastRead > 0 else { return -160 }
             let meanSquare = squaredSumSinceLastRead / Double(sampleCountSinceLastRead)
             return max(-160, Float(10 * log10(meanSquare)))
+        }
+    }
+
+    /// Attaches a streaming audio buffer and atomically replays any pre-roll or
+    /// opening recording samples already captured, in exact CAF order.
+    func enableStreaming(_ buffer: DictationStreamingAudioBuffer) {
+        let fallbackUptime = ProcessInfo.processInfo.systemUptime
+        stateLock.withLock {
+            streamingBuffer = buffer
+            streamingDisabledForCapture = false
+            buffer.begin()
+            let uptime = firstKeptUptime ?? fallbackUptime
+            if !recording {
+                if armed {
+                    syncRetainedToStreamLocked(buffer, uptime: uptime)
+                }
+            } else if !streamingSyncedForRecording {
+                if unforwardedRecordingHeadOverflowed {
+                    buffer.invalidate()
+                } else if !unforwardedRecordingHead.isEmpty {
+                    appendSliceToStream(unforwardedRecordingHead, from: 0, to: buffer, uptime: uptime)
+                }
+                unforwardedRecordingHead.removeAll(keepingCapacity: false)
+                unforwardedRecordingHeadOverflowed = false
+                streamingSyncedForRecording = true
+            }
+        }
+    }
+
+    /// Detaches and resets streaming for captures that cannot stream (e.g. batch models or cleanup).
+    func disableStreaming() {
+        stateLock.withLock {
+            streamingBuffer?.reset()
+            streamingBuffer = nil
+            streamingDisabledForCapture = true
+            retainedForwardedToStream = 0
+            unforwardedRecordingHead.removeAll(keepingCapacity: false)
+            unforwardedRecordingHeadOverflowed = false
+            streamingSyncedForRecording = false
         }
     }
 
@@ -240,36 +305,36 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// behind. Without it the caller owns disarming; an expiry already set is cleared.
     func arm(expiresAfter: TimeInterval? = nil) {
         let now = ProcessInfo.processInfo.systemUptime
-        ioLock.withLock {
-            let shouldReset = statsLock.withLock { () -> Bool in
-                let expired = armed && isExpiredLocked(at: now)
-                if armed, !expired {
-                    if expiresAfter == nil { armExpiry = nil }
-                    return false
-                }
-                armExpiry = expiresAfter.map { now + $0 }
-                armed = true
-                keptFrameCount = 0
-                firstKeptUptime = nil
-                keptNonZeroAudio = false
-                squaredSumSinceLastRead = 0
-                sampleCountSinceLastRead = 0
-                return true
+        stateLock.withLock {
+            let expired = armed && isExpiredLocked(at: now)
+            if armed, !expired {
+                if expiresAfter == nil { armExpiry = nil }
+                return
             }
-            guard shouldReset else { return }
+            if expired {
+                streamingBuffer?.reset()
+            }
+            armExpiry = expiresAfter.map { now + $0 }
+            armed = true
+            resetCaptureMetricsLocked()
             retained = []
             retained.reserveCapacity(2 * DictationAudioAnalyzer.sampleRate)
-            chunkBoundaries.removeAll(keepingCapacity: true)
-            droppedChunkBoundaries = false
+            preRollChunkBoundaries.removeAll(keepingCapacity: true)
+            droppedPreRollChunkBoundaries = false
+            retainedForwardedToStream = 0
+            unforwardedRecordingHead.removeAll(keepingCapacity: false)
+            unforwardedRecordingHeadOverflowed = false
+            streamingSyncedForRecording = false
+            streamingDisabledForCapture = false
         }
     }
 
     /// Stops keeping audio that never became a recording. No effect once a
     /// recording has begun.
     func disarm() {
-        ioLock.withLock {
-            guard writer == nil else { return }
-            resetLocked()
+        stateLock.withLock {
+            guard !recording else { return }
+            resetPreRollStateLocked(resetStreamingBuffer: true)
         }
     }
 
@@ -283,42 +348,77 @@ final class DictationCaptureSink: @unchecked Sendable {
                 writer = nil
             }
             let newWriter = try DictationCAFWriter(url: url)
+            newWriter.onBeforeFlushForTesting = onBeforeDiskWriteForTesting
             writeFailure = nil
+
             let now = ProcessInfo.processInfo.systemUptime
-            if statsLock.withLock({ armed && isExpiredLocked(at: now) }) {
+            let (preRoll, preRollBoundaries, droppedPreRollBoundaries, token) = stateLock.withLock { () -> ([Int16], [ChunkBoundary], Bool, UInt64) in
+                if armed && isExpiredLocked(at: now) {
+                    retained = []
+                    preRollChunkBoundaries.removeAll(keepingCapacity: true)
+                    droppedPreRollChunkBoundaries = false
+                    retainedForwardedToStream = 0
+                    armed = false
+                    streamingBuffer?.reset()
+                }
+                let capturedPreRoll = retained
+                let capturedBoundaries = preRollChunkBoundaries
+                let capturedDropped = droppedPreRollChunkBoundaries
+                let alreadyForwarded = retainedForwardedToStream
                 retained = []
-                chunkBoundaries.removeAll(keepingCapacity: true)
-                droppedChunkBoundaries = false
-                statsLock.withLock { armed = false }
-            }
-            do {
-                try retained.withUnsafeBufferPointer { try newWriter.append($0) }
-                try newWriter.flush()
-            } catch {
-                writeFailure = error.localizedDescription
-            }
-            preRollFrameCount = retained.count
-            writtenFrameCount = newWriter.frameCount
-            if newWriter.frameCount == 0 {
-                chunkBoundaries.removeAll(keepingCapacity: true)
-                droppedChunkBoundaries = false
-            }
-            retained = []
-            writer = newWriter
-            let token = statsLock.withLock { () -> UInt64 in
+                preRollChunkBoundaries.removeAll(keepingCapacity: true)
+                droppedPreRollChunkBoundaries = false
+                retainedForwardedToStream = 0
+                unforwardedRecordingHead.removeAll(keepingCapacity: false)
+                unforwardedRecordingHeadOverflowed = false
+                streamingSyncedForRecording = false
+
                 nextToken &+= 1
+                let issuedToken = nextToken
                 if !armed {
-                    keptFrameCount = 0
-                    firstKeptUptime = nil
-                    keptNonZeroAudio = false
-                    squaredSumSinceLastRead = 0
-                    sampleCountSinceLastRead = 0
+                    resetCaptureMetricsLocked()
                 }
                 armed = true
                 armExpiry = nil
                 recording = true
-                return nextToken
+                activeToken = issuedToken
+
+                if let buffer = streamingBuffer, buffer.isEnabled {
+                    if alreadyForwarded < capturedPreRoll.count {
+                        appendSliceToStream(
+                            capturedPreRoll,
+                            from: alreadyForwarded,
+                            to: buffer,
+                            uptime: firstKeptUptime ?? now
+                        )
+                    }
+                    streamingSyncedForRecording = true
+                } else if !streamingDisabledForCapture {
+                    if capturedPreRoll.count <= Self.maximumDeferredStreamHeadSamples {
+                        unforwardedRecordingHead = capturedPreRoll
+                    } else {
+                        unforwardedRecordingHeadOverflowed = true
+                    }
+                }
+                return (capturedPreRoll, capturedBoundaries, capturedDropped, issuedToken)
             }
+
+            do {
+                try preRoll.withUnsafeBufferPointer { try newWriter.append($0) }
+                try newWriter.flush()
+            } catch {
+                writeFailure = error.localizedDescription
+            }
+            preRollFrameCount = preRoll.count
+            writtenFrameCount = newWriter.frameCount
+            if newWriter.frameCount == 0 || writeFailure != nil {
+                chunkBoundaries.removeAll(keepingCapacity: true)
+                droppedChunkBoundaries = false
+            } else {
+                chunkBoundaries = preRollBoundaries
+                droppedChunkBoundaries = droppedPreRollBoundaries
+            }
+            writer = newWriter
             recordingToken = token
             return token
         }
@@ -328,49 +428,118 @@ final class DictationCaptureSink: @unchecked Sendable {
     func append(_ chunk: UnsafeBufferPointer<Int16>, arrivalUptime: TimeInterval) {
         // Stops at the first non-zero sample, so a live microphone costs a few reads.
         let hasSignal = chunk.contains { $0 != 0 }
-        var expired = false
-        let wantsAudio = statsLock.withLock { () -> Bool in
-            noteDeliveryLocked(at: arrivalUptime, hasNonZeroSignal: hasSignal)
-            expired = armed && isExpiredLocked(at: arrivalUptime)
-            return armed && !expired
+        enum AppendRoute {
+            case ignore
+            case preRoll
+            case recording(token: UInt64)
         }
-        if expired { disarm() }
-        guard wantsAudio, !chunk.isEmpty else { return }
 
-        var kept = 0
-        ioLock.withLock {
-            if let writer {
-                guard writeFailure == nil else { return }
+        let route = stateLock.withLock { () -> AppendRoute in
+            noteDeliveryLocked(at: arrivalUptime, hasNonZeroSignal: hasSignal)
+            if armed && isExpiredLocked(at: arrivalUptime) {
+                resetPreRollStateLocked(resetStreamingBuffer: true)
+                return .ignore
+            }
+            guard armed, !chunk.isEmpty else { return .ignore }
+            if recording, let activeToken {
+                return .recording(token: activeToken)
+            }
+            let room = maximumRetainedSamples - retained.count
+            guard room > 0 else { return .ignore }
+            let kept = min(room, chunk.count)
+            retained.append(contentsOf: chunk.prefix(kept))
+            if kept > 0 {
+                Self.appendChunkBoundary(
+                    frameEnd: retained.count,
+                    arrivalUptime: arrivalUptime,
+                    into: &preRollChunkBoundaries,
+                    dropped: &droppedPreRollChunkBoundaries
+                )
+            }
+            if let buffer = streamingBuffer, buffer.isEnabled {
+                syncRetainedToStreamLocked(buffer, uptime: arrivalUptime)
+            }
+            keptFrameCount += kept
+            if firstKeptUptime == nil { firstKeptUptime = arrivalUptime }
+            if hasSignal { keptNonZeroAudio = true }
+            return .preRoll
+        }
+
+        switch route {
+        case .ignore:
+            return
+        case .preRoll:
+            guard hasSignal else {
+                stateLock.withLock {
+                    guard armed else { return }
+                    sampleCountSinceLastRead += chunk.count
+                }
+                return
+            }
+            let squaredSum = Self.normalizedSquaredSum(chunk)
+            stateLock.withLock {
+                guard armed else { return }
+                squaredSumSinceLastRead += squaredSum
+                sampleCountSinceLastRead += chunk.count
+            }
+        case .recording(let targetToken):
+            let squaredSum = hasSignal ? Self.normalizedSquaredSum(chunk) : 0
+            ioLock.withLock {
+                guard let writer, recordingToken == targetToken, writeFailure == nil else {
+                    return
+                }
                 do {
                     try writer.append(chunk)
                     writtenFrameCount = writer.frameCount
-                    kept = chunk.count
-                    if kept > 0 {
+                    if chunk.count > 0 {
                         appendChunkBoundaryLocked(frameEnd: writtenFrameCount, arrivalUptime: arrivalUptime)
                     }
                 } catch {
                     writeFailure = error.localizedDescription
+                    return
                 }
-            } else if statsLock.withLock({ armed }) {
-                let room = maximumRetainedSamples - retained.count
-                guard room > 0 else { return }
-                kept = min(room, chunk.count)
-                retained.append(contentsOf: chunk.prefix(kept))
-                if kept > 0 {
-                    appendChunkBoundaryLocked(frameEnd: retained.count, arrivalUptime: arrivalUptime)
+
+                // Commit metadata and committed-delivery timestamp while still holding
+                // `ioLock` (`ioLock` -> `stateLock`) so `finish(token)` cannot return
+                // a frame count without its signal metadata or tail commit.
+                stateLock.withLock {
+                    guard armed, recording, activeToken == targetToken else { return }
+                    keptFrameCount += chunk.count
+                    if firstKeptUptime == nil { firstKeptUptime = arrivalUptime }
+                    if hasSignal { keptNonZeroAudio = true }
+                    squaredSumSinceLastRead += squaredSum
+                    sampleCountSinceLastRead += chunk.count
+                    lastCommittedRecordingDelivery = (token: targetToken, uptime: arrivalUptime)
+
+                    if let buffer = streamingBuffer, buffer.isEnabled {
+                        if !streamingSyncedForRecording {
+                            if unforwardedRecordingHeadOverflowed {
+                                buffer.invalidate()
+                            } else if !unforwardedRecordingHead.isEmpty {
+                                appendSliceToStream(
+                                    unforwardedRecordingHead,
+                                    from: 0,
+                                    to: buffer,
+                                    uptime: firstKeptUptime ?? arrivalUptime
+                                )
+                            }
+                            unforwardedRecordingHead.removeAll(keepingCapacity: false)
+                            unforwardedRecordingHeadOverflowed = false
+                            streamingSyncedForRecording = true
+                        }
+                        if buffer.isEnabled {
+                            buffer.appendInt16(chunk, uptime: arrivalUptime)
+                        }
+                    } else if !streamingDisabledForCapture, !streamingSyncedForRecording, !unforwardedRecordingHeadOverflowed {
+                        if unforwardedRecordingHead.count + chunk.count <= Self.maximumDeferredStreamHeadSamples {
+                            unforwardedRecordingHead.append(contentsOf: chunk)
+                        } else {
+                            unforwardedRecordingHead.removeAll(keepingCapacity: false)
+                            unforwardedRecordingHeadOverflowed = true
+                        }
+                    }
                 }
             }
-        }
-        guard kept > 0 else { return }
-
-        let squaredSum = hasSignal ? Self.normalizedSquaredSum(chunk) : 0
-        statsLock.withLock {
-            guard armed else { return }
-            keptFrameCount += kept
-            if firstKeptUptime == nil { firstKeptUptime = arrivalUptime }
-            if hasSignal { keptNonZeroAudio = true }
-            squaredSumSinceLastRead += squaredSum
-            sampleCountSinceLastRead += chunk.count
         }
     }
 
@@ -382,10 +551,10 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// Pass `hasNonZeroSignal: false` only when every sample was exactly
     /// zero; a buffer that could not be inspected counts as signal.
     func noteDelivery(at uptime: TimeInterval, hasNonZeroSignal: Bool = true) {
-        statsLock.withLock { noteDeliveryLocked(at: uptime, hasNonZeroSignal: hasNonZeroSignal) }
+        stateLock.withLock { noteDeliveryLocked(at: uptime, hasNonZeroSignal: hasNonZeroSignal) }
     }
 
-    /// Call with `statsLock` held.
+    /// Call with `stateLock` held.
     private func noteDeliveryLocked(at uptime: TimeInterval, hasNonZeroSignal: Bool) {
         lastDelivery = uptime
         if hasNonZeroSignal {
@@ -419,10 +588,10 @@ final class DictationCaptureSink: @unchecked Sendable {
                 frameCount: finalFrameCount,
                 preRollFrameCount: finalPreRollFrameCount,
                 writeFailure: failure,
-                hasNonZeroAudio: statsLock.withLock { keptNonZeroAudio },
+                hasNonZeroAudio: stateLock.withLock { keptNonZeroAudio },
                 trimmedToEmpty: trimmedToEmpty
             )
-            resetLocked()
+            resetRecordingLocked(resetStreamingBuffer: false)
             return summary
         }
     }
@@ -433,16 +602,30 @@ final class DictationCaptureSink: @unchecked Sendable {
         ioLock.withLock {
             guard recordingToken == token else { return }
             try? writer?.finalize()
-            resetLocked()
+            resetRecordingLocked(resetStreamingBuffer: true)
         }
     }
 
     /// Call with `ioLock` held.
     private func appendChunkBoundaryLocked(frameEnd: Int, arrivalUptime: TimeInterval) {
-        chunkBoundaries.append(ChunkBoundary(frameEnd: frameEnd, arrivalUptime: arrivalUptime))
-        if chunkBoundaries.count > Self.maximumTrackedChunkBoundaries {
-            chunkBoundaries.removeFirst(chunkBoundaries.count - Self.retainedTrackedChunkBoundaries)
-            droppedChunkBoundaries = true
+        Self.appendChunkBoundary(
+            frameEnd: frameEnd,
+            arrivalUptime: arrivalUptime,
+            into: &chunkBoundaries,
+            dropped: &droppedChunkBoundaries
+        )
+    }
+
+    private static func appendChunkBoundary(
+        frameEnd: Int,
+        arrivalUptime: TimeInterval,
+        into boundaries: inout [ChunkBoundary],
+        dropped: inout Bool
+    ) {
+        boundaries.append(ChunkBoundary(frameEnd: frameEnd, arrivalUptime: arrivalUptime))
+        if boundaries.count > Self.maximumTrackedChunkBoundaries {
+            boundaries.removeFirst(boundaries.count - Self.retainedTrackedChunkBoundaries)
+            dropped = true
         }
     }
 
@@ -482,28 +665,80 @@ final class DictationCaptureSink: @unchecked Sendable {
         return nil
     }
 
-    private func resetLocked() {
+    /// Call with `ioLock` held.
+    private func resetRecordingLocked(resetStreamingBuffer: Bool) {
         writer = nil
         recordingToken = nil
-        retained = []
         preRollFrameCount = 0
         writtenFrameCount = 0
         writeFailure = nil
         chunkBoundaries.removeAll(keepingCapacity: false)
         droppedChunkBoundaries = false
-        statsLock.withLock {
-            armed = false
+        stateLock.withLock {
+            // On normal finish, detach `streamingBuffer` without resetting it so
+            // a subsequent `disarm()` (e.g. `AudioRecorder.retirePreRoll()`) cannot
+            // invalidate the sealed buffer before `DictationStreamingController.finish`
+            // validates `buffer.isValid` and consumes the tail.
+            if resetStreamingBuffer {
+                streamingBuffer?.reset()
+            }
+            streamingBuffer = nil
             recording = false
-            armExpiry = nil
-            keptFrameCount = 0
-            firstKeptUptime = nil
-            keptNonZeroAudio = false
-            squaredSumSinceLastRead = 0
-            sampleCountSinceLastRead = 0
+            activeToken = nil
+            resetPreRollStateLocked(resetStreamingBuffer: false)
         }
     }
 
-    /// Call with `statsLock` held.
+    /// Call with `stateLock` held.
+    private func resetPreRollStateLocked(resetStreamingBuffer: Bool) {
+        if resetStreamingBuffer {
+            streamingBuffer?.reset()
+        }
+        armed = false
+        armExpiry = nil
+        retained.removeAll(keepingCapacity: false)
+        preRollChunkBoundaries.removeAll(keepingCapacity: false)
+        droppedPreRollChunkBoundaries = false
+        retainedForwardedToStream = 0
+        unforwardedRecordingHead.removeAll(keepingCapacity: false)
+        unforwardedRecordingHeadOverflowed = false
+        streamingSyncedForRecording = false
+        streamingDisabledForCapture = false
+        resetCaptureMetricsLocked()
+    }
+
+    /// Call with `stateLock` held.
+    private func resetCaptureMetricsLocked() {
+        keptFrameCount = 0
+        firstKeptUptime = nil
+        lastCommittedRecordingDelivery = nil
+        keptNonZeroAudio = false
+        squaredSumSinceLastRead = 0
+        sampleCountSinceLastRead = 0
+    }
+
+    /// Call with `stateLock` held.
+    private func syncRetainedToStreamLocked(_ buffer: DictationStreamingAudioBuffer, uptime: TimeInterval) {
+        guard retainedForwardedToStream < retained.count else { return }
+        appendSliceToStream(retained, from: retainedForwardedToStream, to: buffer, uptime: firstKeptUptime ?? uptime)
+        retainedForwardedToStream = retained.count
+    }
+
+    private func appendSliceToStream(
+        _ source: [Int16],
+        from startIndex: Int,
+        to buffer: DictationStreamingAudioBuffer,
+        uptime: TimeInterval
+    ) {
+        guard startIndex < source.count else { return }
+        source.withUnsafeBufferPointer { full in
+            guard let base = full.baseAddress else { return }
+            let sub = UnsafeBufferPointer(start: base.advanced(by: startIndex), count: source.count - startIndex)
+            buffer.appendInt16(sub, uptime: uptime)
+        }
+    }
+
+    /// Call with `stateLock` held.
     private func isExpiredLocked(at uptime: TimeInterval) -> Bool {
         guard !recording, let armExpiry else { return false }
         return uptime > armExpiry

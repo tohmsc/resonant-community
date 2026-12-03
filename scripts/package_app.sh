@@ -266,6 +266,9 @@ if [[ "$RELEASE_BUILD" == "1" ]]; then
     ENTITLEMENTS_PATH="$ROOT_DIR/Sources/Resonant/Resources/Resonant.entitlements"
 else
     ENTITLEMENTS_PATH="${CODE_SIGN_ENTITLEMENTS:-${SOURCE_PRODUCTS_DIR}/Resonant-entitlement.plist}"
+    if [[ ! -f "$ENTITLEMENTS_PATH" ]]; then
+        ENTITLEMENTS_PATH="$ROOT_DIR/Sources/Resonant/Resources/Resonant.entitlements"
+    fi
 fi
 
 SIGNING_IDENTITY="${RESONANT_CODESIGN_IDENTITY:-}"

@@ -175,12 +175,14 @@ enum DictationDeliveryFailurePresentation: Equatable {
 enum DictationDeliveryFailurePolicy {
     static func presentation(
         copiedFallback: Bool,
-        recoverableIssueNoticesEnabled: Bool
+        recoverableIssueNoticesEnabled: Bool,
+        failureNeedsUserAction: Bool = false
     ) -> DictationDeliveryFailurePresentation {
         guard copiedFallback else {
             return .blockingIssue
         }
 
-        return recoverableIssueNoticesEnabled ? .copiedFallbackIssue : .copiedFallbackNotice
+        return recoverableIssueNoticesEnabled || failureNeedsUserAction
+            ? .copiedFallbackIssue : .copiedFallbackNotice
     }
 }

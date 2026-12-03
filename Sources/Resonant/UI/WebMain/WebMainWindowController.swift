@@ -1,22 +1,13 @@
 import AppKit
 import WebKit
 
-/// The new main window: the React + Base UI interface from `WebUI/`, built to
+/// The main window: the React + Base UI interface from `WebUI/`, built to
 /// a single `WebUIBundle/index.html` and hosted in a WKWebView.
 ///
-/// Opt-in while it reaches parity with the SwiftUI window:
-/// `defaults write <suite> webMainWindowEnabled -bool YES`, or launch with `--web-ui`.
 /// Set `RESONANT_WEBUI_DEV_URL=http://localhost:5178` to load the Vite dev server instead.
 enum WebMainWindow {
-    static let enabledDefaultsKey = "webMainWindowEnabled"
-
     /// The `window.webkit.messageHandlers` name every web surface talks to.
     static let scriptMessageHandlerName = "resonant"
-
-    static var isEnabled: Bool {
-        ProcessInfo.processInfo.arguments.contains("--web-ui")
-            || AppDefaults.suite.bool(forKey: enabledDefaultsKey)
-    }
 
     static func bundledIndexURL() -> URL? {
         AppResources.bundle(named: AppResources.appBundleName)?
@@ -30,6 +21,37 @@ enum WebMainWindow {
               host == "localhost" || host == "127.0.0.1"
         else { return nil }
         return url
+    }
+
+    static func url(view: String?, queryItems: [URLQueryItem] = []) -> URL? {
+        guard let base = devServerURL() ?? bundledIndexURL() else { return nil }
+        return resolvedURL(base: base, view: view, queryItems: queryItems)
+    }
+
+    @MainActor
+    static func load(view: String? = nil, queryItems: [URLQueryItem] = [], into webView: WKWebView) {
+        if let dev = devServerURL(), let url = resolvedURL(base: dev, view: view, queryItems: queryItems) {
+            webView.load(URLRequest(url: url))
+        } else if let index = bundledIndexURL(), let url = resolvedURL(base: index, view: view, queryItems: queryItems) {
+            webView.loadFileURL(url, allowingReadAccessTo: index.deletingLastPathComponent())
+        } else {
+            webView.loadHTMLString(
+                "<p style='font:13px -apple-system;padding:48px;color:#888'>The web UI bundle is missing. Run <code>npm run build</code> in WebUI/.</p>",
+                baseURL: nil
+            )
+        }
+    }
+
+    private static func resolvedURL(base: URL, view: String?, queryItems: [URLQueryItem]) -> URL? {
+        var items: [URLQueryItem] = []
+        if let view, !view.isEmpty {
+            items.append(URLQueryItem(name: "view", value: view))
+        }
+        items.append(contentsOf: queryItems)
+        guard !items.isEmpty else { return base }
+        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        components?.queryItems = items
+        return components?.url ?? base
     }
 
     /// Only the bundled UI (or the exact dev-server origin) may load in our web
@@ -62,26 +84,28 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
     /// For the nonisolated `deinit`: set and cleared on the main actor only.
     nonisolated(unsafe) private var registeredContentController: WKUserContentController?
 
-    /// Opens the SwiftUI window on a tab the web UI does not have yet.
-    var openLegacyTab: ((SettingsTab) -> Void)?
-
     deinit {
         if let registeredContentController {
             WebHostTeardown.removeScriptMessageHandler(named: WebMainWindow.scriptMessageHandlerName, from: registeredContentController)
         }
     }
 
-    func show(appState: AppState) {
+    func show(appState: AppState, route: WebNavigationRoute? = nil) {
         if let window {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate()
             // Restarts observers after a close; only refreshes if already open.
             bridge?.setVisible(true)
+            if let route {
+                bridge?.navigate(to: route)
+            }
             return
         }
 
         let bridge = WebUIBridge(appState: appState, surface: .main)
-        bridge.openLegacyTab = { [weak self] tab in self?.openLegacyTab?(tab) }
+        if let route {
+            bridge.navigate(to: route)
+        }
         let proxy = WeakScriptMessageHandlerProxy(target: bridge)
 
         let config = WKWebViewConfiguration()
@@ -91,7 +115,7 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         #endif
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = ResonantWebView(frame: .zero, configuration: config)
         webView.setValue(false, forKey: "drawsBackground") // no white flash in dark mode
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsMagnification = false
@@ -124,16 +148,7 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         win.delegate = self
         win.contentView = webView
 
-        if let dev = WebMainWindow.devServerURL() {
-            webView.load(URLRequest(url: dev))
-        } else if let index = WebMainWindow.bundledIndexURL() {
-            webView.loadFileURL(index, allowingReadAccessTo: index.deletingLastPathComponent())
-        } else {
-            webView.loadHTMLString(
-                "<p style='font:13px -apple-system;padding:48px;color:#888'>The web UI bundle is missing. Run <code>npm run build</code> in WebUI/.</p>",
-                baseURL: nil
-            )
-        }
+        WebMainWindow.load(into: webView)
 
         self.window = win
         self.webView = webView
@@ -144,6 +159,10 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate()
         bridge.setVisible(true)
+    }
+
+    func miniaturize() {
+        window?.miniaturize(nil)
     }
 
     func close() {

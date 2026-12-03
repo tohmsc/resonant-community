@@ -149,7 +149,7 @@ final class MacAppPolishTests: XCTestCase {
     }
 
     func testSettingsWindowAutosaveNameIsStable() {
-        XCTAssertEqual(SettingsWindowController.windowFrameAutosaveName, "ResonantMainWindow")
+        XCTAssertEqual(WebMainWindowController.windowFrameAutosaveName, "ResonantWebMainWindow")
     }
 
     // MARK: - Sparkle Beta Channel Policy
@@ -528,23 +528,14 @@ final class MacAppPolishTests: XCTestCase {
         XCTAssertEqual(collected.map(\.message), ["entry 2", "entry 3", "entry 4"])
     }
 
-    // MARK: - Settings & Search Index
+    // MARK: - Settings & Web Routes
 
     func testShowInDockAndDiagnosticExportAreSearchableAndManaged() {
         XCTAssertTrue(SettingsManager.defaultsBackedKeys.contains("showInDock"))
         XCTAssertTrue(AppDefaults.managedKeys.contains("showInDock"))
 
-        let ids = SettingsSearchIndex.entries.map(\.id)
-        XCTAssertEqual(ids.count, Set(ids).count, "SettingsSearchIndex entries must have unique Identifiable IDs")
-
-        let dockMatches = SettingsSearchIndex.search("dock")
-        XCTAssertTrue(dockMatches.contains { $0.title == "Show in Dock" && $0.tab == .account })
-
-        let diagnosticMatches = SettingsSearchIndex.search("diagnostic")
-        XCTAssertTrue(diagnosticMatches.contains {
-            $0.title == "Export diagnostic report"
-                && $0.tab == .support
-                && $0.anchor == SettingsAnchor.supportDiagnostics
-        })
+        XCTAssertEqual(SettingsTab.account.webRoute, WebNavigationRoute(screen: "settings", section: "backup"))
+        XCTAssertEqual(SettingsTab.support.webRoute, WebNavigationRoute(screen: "settings", section: "backup"))
+        XCTAssertEqual(SettingsTab.appearance.webRoute, WebNavigationRoute(screen: "settings", section: "general"))
     }
 }

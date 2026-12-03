@@ -45,6 +45,18 @@ final class WebUIBridgeTests: XCTestCase {
         XCTAssertEqual(mapped.map(\.kind), ["dictation", "dictation", "dictation", "dictation", "meeting"])
     }
 
+    func testItemsKeepOlderMemosAndCommandsPastTheLimit() {
+        let feed = (0..<10).map { _ in item(.dictation) } + [
+            item(.memo, text: "Older voice memo", metadata: ["title": "Memo"]),
+            item(.command, text: "Older command"),
+        ]
+        let mapped = WebUIBridge.items(from: feed, limit: 4)
+        XCTAssertEqual(
+            mapped.map(\.kind),
+            ["dictation", "dictation", "dictation", "dictation", "memo", "command"]
+        )
+    }
+
     func testWordsTodayCountsOnlyTodaysDictations() {
         let now = Date()
         let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
@@ -57,13 +69,14 @@ final class WebUIBridgeTests: XCTestCase {
         XCTAssertEqual(WebUIBridge.wordsToday(in: feed, now: now), 15)
     }
 
-    func testLegacyTabMapping() {
-        XCTAssertEqual(WebUIBridge.legacyTab("dictionary"), .dictionary)
-        XCTAssertEqual(WebUIBridge.legacyTab("space"), .space)
-        XCTAssertEqual(WebUIBridge.legacyTab("vault"), .space)
-        XCTAssertEqual(WebUIBridge.legacyTab("support"), .support)
-        XCTAssertEqual(WebUIBridge.legacyTab("insights"), .insights)
-        XCTAssertNil(WebUIBridge.legacyTab("nope"))
+    func testSettingsTabWebRoutes() {
+        XCTAssertEqual(SettingsTab.dictionary.webRoute, WebNavigationRoute(screen: "vocabulary"))
+        XCTAssertEqual(SettingsTab.space.webRoute, WebNavigationRoute(screen: "vault"))
+        XCTAssertEqual(SettingsTab.support.webRoute, WebNavigationRoute(screen: "settings", section: "backup"))
+        XCTAssertEqual(SettingsTab.insights.webRoute, WebNavigationRoute(screen: "insights"))
+        XCTAssertEqual(SettingsTab.meetingSettings.webRoute, WebNavigationRoute(screen: "settings", section: "meetings"))
+        XCTAssertEqual(SettingsTab.smartLinks.webRoute, WebNavigationRoute(screen: "settings", section: "writing", anchor: "smart-links"))
+        XCTAssertEqual(SettingsTab.personalization.webRoute, WebNavigationRoute(screen: "settings", section: "writing", anchor: "personalization"))
         XCTAssertEqual(SettingsTab.space.displayName, "Vault")
     }
 
@@ -578,7 +591,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertFalse(AppFeatureVisibility.dispatch)
         XCTAssertFalse(settings.isCommandShortcutAvailable)
 
-        let holdWithoutCommand = HotkeyShortcutsLegendCard.shortcutRows(
+        let holdWithoutCommand = HotkeyShortcutsLegend.shortcutRows(
             mode: .hold,
             triggerKeycap: "fn",
             holdLockEnabled: true,
@@ -590,7 +603,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
             ["dictate", "lock-space", "lock-double-tap", "memo", "memo-lock"]
         )
 
-        let holdWithCommand = HotkeyShortcutsLegendCard.shortcutRows(
+        let holdWithCommand = HotkeyShortcutsLegend.shortcutRows(
             mode: .hold,
             triggerKeycap: "fn",
             holdLockEnabled: true,
@@ -603,7 +616,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         )
         XCTAssertEqual(holdWithCommand.last?.keys, ["fn", "⇧ Shift"])
 
-        let toggleWithMemoLock = HotkeyShortcutsLegendCard.shortcutRows(
+        let toggleWithMemoLock = HotkeyShortcutsLegend.shortcutRows(
             mode: .toggle,
             triggerKeycap: "fn",
             holdLockEnabled: true,
@@ -613,7 +626,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertEqual(toggleWithMemoLock.map(\.id), ["dictate", "memo", "memo-lock"])
         XCTAssertEqual(toggleWithMemoLock.last?.keys, ["fn", "⌃ Control", "Space"])
 
-        let toggleWithoutMemoLock = HotkeyShortcutsLegendCard.shortcutRows(
+        let toggleWithoutMemoLock = HotkeyShortcutsLegend.shortcutRows(
             mode: .toggle,
             triggerKeycap: "fn",
             holdLockEnabled: false,
@@ -654,7 +667,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertEqual(snap.activeMeetingBackendId, MeetingBackendKind.parakeetUltra.rawValue)
         XCTAssertTrue(snap.meeting.contains(where: { $0.id == "parakeetUltra" && $0.isActive && $0.isDownloaded }))
         XCTAssertFalse(snap.meeting.contains(where: { $0.id == "deepgram" }))
-        XCTAssertEqual(snap.speakers.map(\.id), ["room", "recording"])
+        XCTAssertEqual(snap.speakers.map(\.id), ["room", "recording", "offline"])
         XCTAssertEqual(snap.speakers[0].isDownloaded, true)
         XCTAssertEqual(snap.speakers[1].isDownloaded, false)
     }
@@ -765,6 +778,32 @@ final class WebUIBridgeTrustTests: XCTestCase {
         let failedQwenRow = try XCTUnwrap(withError.meeting.first(where: { $0.id == "qwen3" }))
         XCTAssertNil(activeParakeetRow.error)
         XCTAssertEqual(failedQwenRow.error, "Network timed out")
+    }
+
+    func testFeatureUsageDescriptorCoversUserActionsAndExcludesPolledReads() {
+        let expectedActions: [(WebUIBridge.RPCMethod, String, String)] = [
+            (.vaultReveal, "vault", "reveal"),
+            (.mcpRegister, "mcp", "register_client"),
+            (.localSyncStartPairing, "local_sync", "start_pairing"),
+            (.memoRecord, "memo", "record"),
+            (.insightsSnapshot, "insights", "view"),
+        ]
+        for (rpc, feature, action) in expectedActions {
+            let descriptor = WebUIBridge.featureUsageDescriptor(for: rpc)
+            XCTAssertEqual(descriptor?.feature, feature, rpc.rawValue)
+            XCTAssertEqual(descriptor?.action, action, rpc.rawValue)
+        }
+
+        let excludedReads: [WebUIBridge.RPCMethod] = [
+            .homeSnapshot,
+            .vaultInfo,
+            .settingsFull,
+            .iconsDomains,
+            .authState,
+        ]
+        for rpc in excludedReads {
+            XCTAssertNil(WebUIBridge.featureUsageDescriptor(for: rpc), rpc.rawValue)
+        }
     }
 }
 

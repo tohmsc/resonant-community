@@ -19,6 +19,10 @@ enum DictationRestartThrottlePolicy {
     /// only absorbs finger-speed bounces; a deliberate retry after reading the
     /// error is well past it. (Toggle mode uses its own, longer cooldowns.)
     static let holdUnproductiveRestartCooldownMs = 450
+    /// Shorter hardware-bounce cooldown when double-tap lock is enabled, so an
+    /// intentional immediate double-tap FN retry after an unproductive capture
+    /// responds on demand instead of getting swallowed for 450 ms.
+    static let doubleTapBounceCooldownMs = 80
 
     /// Suppress a fresh hold-mode dictation start that lands within the cooldown
     /// of the previous *unproductive* capture.
@@ -28,12 +32,16 @@ enum DictationRestartThrottlePolicy {
     /// that follow a failed/empty capture, which is exactly the fumble case.
     static func shouldSuppressUnproductiveRestart(
         mode: HotkeyMode,
-        millisecondsSinceUnproductiveStop: Int?
+        millisecondsSinceUnproductiveStop: Int?,
+        doubleTapLockEnabled: Bool = false
     ) -> Bool {
         guard mode == .hold, let elapsed = millisecondsSinceUnproductiveStop else {
             return false
         }
-        return elapsed >= 0 && elapsed < holdUnproductiveRestartCooldownMs
+        let cooldownMs = doubleTapLockEnabled
+            ? doubleTapBounceCooldownMs
+            : holdUnproductiveRestartCooldownMs
+        return elapsed >= 0 && elapsed < cooldownMs
     }
 
     /// In hold mode, a second Fn press while the previous capture is still

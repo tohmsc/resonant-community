@@ -255,12 +255,50 @@ protocol MeetingCalendarHintSource: AnyObject {
     func requestAuthorizationIfNeeded(userInitiated: Bool) async -> Bool
     func activeMeetingHints(now: Date) async -> [MeetingCalendarHint]
     func calendarEvents(from startDate: Date, to endDate: Date) async -> [MeetingCalendarEvent]
+    func currentUserEmails() async -> Set<String>
+}
+
+extension MeetingCalendarHintSource {
+    func currentUserEmails() async -> Set<String> { [] }
 }
 
 @MainActor
 final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
 
+    private final class SerializedEventStore: @unchecked Sendable {
+        private let eventStore: EKEventStore
+        private let queue = DispatchQueue(
+            label: "com.resonance.resonant.meeting-calendar.eventkit",
+            qos: .utility,
+            autoreleaseFrequency: .workItem
+        )
+
+        init(eventStore: EKEventStore) {
+            self.eventStore = eventStore
+        }
+
+        func perform<T: Sendable>(_ work: @escaping @Sendable (EKEventStore) -> T) async -> T {
+            await withCheckedContinuation { continuation in
+                queue.async { [self] in
+                    continuation.resume(returning: work(self.eventStore))
+                }
+            }
+        }
+
+        func reset() async {
+            await perform { store in
+                store.reset()
+            }
+        }
+    }
+
     private let authorization: MeetingCalendarAuthorization
+    private let serializedEventStore: SerializedEventStore
+    private nonisolated static let linkDetectorLock = OSAllocatedUnfairLock<NSDataDetector?>(
+        uncheckedState: try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    )
+    private var cachedCurrentUserEmails: Set<String> = []
+    private var lastCurrentUserEmailFetch: Date?
     private nonisolated static let diagnosticsLog = Logger(
         subsystem: "com.resonance.resonant",
         category: "meeting.calendar"
@@ -283,9 +321,17 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
     private nonisolated static let tabLookahead: TimeInterval = 7 * 24 * 60 * 60
 
     init(eventStore: EKEventStore = EKEventStore()) {
+        let serializedStore = SerializedEventStore(eventStore: eventStore)
+        self.serializedEventStore = serializedStore
         authorization = MeetingCalendarAuthorization(
             readStatus: Self.currentAuthorizationStatus,
-            requestAccess: { (try? await eventStore.requestFullAccessToEvents()) ?? false }
+            requestAccess: {
+                let granted = (try? await eventStore.requestFullAccessToEvents()) ?? false
+                if granted {
+                    await serializedStore.reset()
+                }
+                return granted
+            }
         )
     }
 
@@ -295,7 +341,7 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
 
     func activeMeetingHints(now: Date = Date()) async -> [MeetingCalendarHint] {
         guard authorizationStatus == .authorized else { return [] }
-        return await Self.fetchActiveMeetingHintsOffMain(now: now)
+        return await Self.fetchActiveMeetingHintsOffMain(now: now, using: serializedEventStore)
     }
 
     func calendarEvents(from startDate: Date, to endDate: Date) async -> [MeetingCalendarEvent] {
@@ -323,7 +369,8 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
         return await Self.fetchCalendarEventRefreshResultOffMain(
             startDate: startDate,
             endDate: endDate,
-            authorizationStatus: status
+            authorizationStatus: status,
+            using: serializedEventStore
         )
     }
 
@@ -346,6 +393,55 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
         authorization.status
     }
 
+    func currentUserEmails() async -> Set<String> {
+        guard authorizationStatus == .authorized else { return [] }
+        let now = Date()
+        if let last = lastCurrentUserEmailFetch, now.timeIntervalSince(last) < 600 {
+            return cachedCurrentUserEmails
+        }
+        let fetched = await Self.fetchCurrentUserEmailsOffMain(now: now)
+        cachedCurrentUserEmails = fetched
+        lastCurrentUserEmailFetch = now
+        return fetched
+    }
+
+    private nonisolated static func fetchCurrentUserEmailsOffMain(now: Date) async -> Set<String> {
+        await Task.detached(priority: .utility) {
+            guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [] }
+            let eventStore = EKEventStore()
+            let predicate = eventStore.predicateForEvents(
+                withStart: now.addingTimeInterval(-60 * 24 * 60 * 60),
+                end: now.addingTimeInterval(14 * 24 * 60 * 60),
+                calendars: nil
+            )
+            var emails: Set<String> = []
+            for event in eventStore.events(matching: predicate) {
+                if let organizer = event.organizer, organizer.isCurrentUser,
+                   let email = Self.participantEmail(organizer) {
+                    emails.insert(email)
+                }
+                for attendee in event.attendees ?? [] where attendee.isCurrentUser {
+                    if let email = Self.participantEmail(attendee) {
+                        emails.insert(email)
+                    }
+                }
+                if let sourceTitle = event.calendar?.source?.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   sourceTitle.contains("@"), sourceTitle.contains("."), !sourceTitle.contains(" ") {
+                    emails.insert(sourceTitle)
+                }
+            }
+            return emails
+        }.value
+    }
+
+    private nonisolated static func participantEmail(_ participant: EKParticipant) -> String? {
+        let raw = participant.url.absoluteString
+            .replacingOccurrences(of: "mailto:", with: "", options: [.caseInsensitive, .anchored])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw.contains("@") ? raw : nil
+    }
+
     private static func currentAuthorizationStatus() -> MeetingCalendarAuthorizationStatus {
         switch EKEventStore.authorizationStatus(for: .event) {
         case .fullAccess:
@@ -359,12 +455,14 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
         }
     }
 
-    private nonisolated static func fetchActiveMeetingHintsOffMain(now: Date) async -> [MeetingCalendarHint] {
-        await Task.detached(priority: .utility) {
+    private nonisolated static func fetchActiveMeetingHintsOffMain(
+        now: Date,
+        using serializedEventStore: SerializedEventStore
+    ) async -> [MeetingCalendarHint] {
+        await serializedEventStore.perform { eventStore in
             let startedAt = ContinuousClock.now
             let signpostID = calendarSignposter.makeSignpostID()
             calendarSignposter.emitEvent("calendar.activeHints.start", id: signpostID)
-            let eventStore = EKEventStore()
             let predicate = eventStore.predicateForEvents(
                 withStart: now.addingTimeInterval(-fetchLookback),
                 end: now.addingTimeInterval(fetchLookahead),
@@ -373,8 +471,7 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
 
             let fetchedEvents = eventStore.events(matching: predicate)
             let hints = fetchedEvents
-                .filter { isRelevantMeetingEvent($0, now: now) }
-                .compactMap(makeHint(from:))
+                .compactMap { makeRelevantHint(from: $0, now: now) }
                 .sorted { lhs, rhs in
                     if lhs.startDate != rhs.startDate {
                         return lhs.startDate < rhs.startDate
@@ -391,19 +488,19 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
             )
             calendarSignposter.emitEvent("calendar.activeHints.finish", id: signpostID)
             return hints
-        }.value
+        }
     }
 
     private nonisolated static func fetchCalendarEventRefreshResultOffMain(
         startDate: Date,
         endDate: Date,
-        authorizationStatus: MeetingCalendarAuthorizationStatus
+        authorizationStatus: MeetingCalendarAuthorizationStatus,
+        using serializedEventStore: SerializedEventStore
     ) async -> MeetingCalendarEventRefreshResult {
-        await Task.detached(priority: .utility) {
+        await serializedEventStore.perform { eventStore in
             let startedAt = ContinuousClock.now
             let signpostID = calendarSignposter.makeSignpostID()
             calendarSignposter.emitEvent("calendar.refresh.start", id: signpostID)
-            let eventStore = EKEventStore()
             let predicate = eventStore.predicateForEvents(
                 withStart: startDate,
                 end: endDate,
@@ -412,15 +509,23 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
 
             let fetchedEvents = eventStore.events(matching: predicate)
             let nonAllDayEvents = fetchedEvents.filter { !$0.isAllDay }
-            let meetingLikeEvents = nonAllDayEvents.filter { isMeetingLikeEvent($0) }
-            let events = meetingLikeEvents
-                .compactMap(makeCalendarEvent(from:))
-                .sorted { $0.startDate < $1.startDate }
+            var meetingLikeCount = 0
+            var events: [MeetingCalendarEvent] = []
+            for event in nonAllDayEvents {
+                let classification = classifyMeetingLikeCalendarEvent(from: event)
+                if classification.isMeetingLike {
+                    meetingLikeCount += 1
+                    if let calendarEvent = classification.event {
+                        events.append(calendarEvent)
+                    }
+                }
+            }
+            events.sort { $0.startDate < $1.startDate }
             logCalendarFetch(
                 kind: "refresh",
                 fetchedCount: fetchedEvents.count,
                 nonAllDayCount: nonAllDayEvents.count,
-                meetingLikeCount: meetingLikeEvents.count,
+                meetingLikeCount: meetingLikeCount,
                 returnedCount: events.count,
                 milliseconds: DiagnosticTiming.milliseconds(from: startedAt)
             )
@@ -435,11 +540,11 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
                     didFetchEvents: true,
                     fetchedEventCount: fetchedEvents.count,
                     nonAllDayEventCount: nonAllDayEvents.count,
-                    meetingLikeEventCount: meetingLikeEvents.count,
+                    meetingLikeEventCount: meetingLikeCount,
                     returnedEventCount: events.count
                 )
             )
-        }.value
+        }
     }
 
     private nonisolated static func logCalendarFetch(
@@ -455,32 +560,25 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
         NSLog("[MeetingCalendar] fetch %@", line)
     }
 
-    private nonisolated static func isRelevantMeetingEvent(_ event: EKEvent, now: Date) -> Bool {
-        guard !event.isAllDay else { return false }
+    private nonisolated static func makeRelevantHint(from event: EKEvent, now: Date) -> MeetingCalendarHint? {
+        guard !event.isAllDay else { return nil }
 
         let earliestConsideredStart = event.startDate.addingTimeInterval(-earlyStartLeadTime)
         let latestConsideredEnd = event.endDate.addingTimeInterval(lateEndGracePeriod)
-        guard now >= earliestConsideredStart, now <= latestConsideredEnd else { return false }
+        guard now >= earliestConsideredStart, now <= latestConsideredEnd else { return nil }
 
+        let meetingURL = extractedMeetingURL(from: event)
         let searchableText = normalizedSearchText(
             title: event.title,
             location: event.location,
             notes: event.notes,
             eventURL: event.url?.absoluteString
         )
+        let isRelevant = meetingURL != nil
+            || searchableText.containsAny(of: providerKeywords)
+            || !(event.attendees ?? []).isEmpty
+        guard isRelevant else { return nil }
 
-        if extractedMeetingURL(from: event) != nil {
-            return true
-        }
-
-        if searchableText.containsAny(of: providerKeywords) {
-            return true
-        }
-
-        return !(event.attendees ?? []).isEmpty
-    }
-
-    private nonisolated static func makeHint(from event: EKEvent) -> MeetingCalendarHint? {
         let normalizedTitle = event.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !normalizedTitle.isEmpty else { return nil }
         let attendees = calendarAttendees(from: event)
@@ -493,14 +591,9 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
             organizerName: event.organizer?.name,
             attendeeNames: attendees.names,
             attendeeEmails: attendees.emails,
-            conferencingURL: extractedMeetingURL(from: event),
+            conferencingURL: meetingURL,
             calendarName: event.calendar?.title,
-            searchableText: normalizedSearchText(
-                title: event.title,
-                location: event.location,
-                notes: event.notes,
-                eventURL: event.url?.absoluteString
-            )
+            searchableText: searchableText
         )
     }
 
@@ -530,13 +623,12 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
     }
 
     private nonisolated static func extractURLs(from text: String) -> [String] {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
-            return []
-        }
-
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return detector.matches(in: text, options: [], range: range).compactMap { match in
-            match.url?.absoluteString
+        linkDetectorLock.withLock { detector in
+            guard let detector else { return [] }
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            return detector.matches(in: text, options: [], range: range).compactMap { match in
+                match.url?.absoluteString
+            }
         }
     }
 
@@ -610,30 +702,32 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
 
     // MARK: - Calendar Event Helpers
 
-    /// Broader filter than isRelevantMeetingEvent — includes any event that looks like a meeting
-    /// (has attendees, a conferencing URL, or meeting keywords). Used for the Meetings tab.
-    private nonisolated static func isMeetingLikeEvent(_ event: EKEvent) -> Bool {
-        if extractedMeetingURL(from: event) != nil {
-            return true
+    private nonisolated static func classifyMeetingLikeCalendarEvent(
+        from event: EKEvent
+    ) -> (isMeetingLike: Bool, event: MeetingCalendarEvent?) {
+        let meetingURL = extractedMeetingURL(from: event)
+        let isMeetingLike: Bool
+        if meetingURL != nil {
+            isMeetingLike = true
+        } else {
+            let searchableText = normalizedSearchText(
+                title: event.title,
+                location: event.location,
+                notes: event.notes,
+                eventURL: event.url?.absoluteString
+            )
+            isMeetingLike = searchableText.containsAny(of: providerKeywords)
+                || !(event.attendees ?? []).isEmpty
         }
 
-        let searchableText = normalizedSearchText(
-            title: event.title,
-            location: event.location,
-            notes: event.notes,
-            eventURL: event.url?.absoluteString
-        )
-
-        if searchableText.containsAny(of: providerKeywords) {
-            return true
+        guard isMeetingLike else {
+            return (false, nil)
         }
 
-        return !(event.attendees ?? []).isEmpty
-    }
-
-    private nonisolated static func makeCalendarEvent(from event: EKEvent) -> MeetingCalendarEvent? {
         let normalizedTitle = event.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !normalizedTitle.isEmpty else { return nil }
+        guard !normalizedTitle.isEmpty else {
+            return (true, nil)
+        }
 
         let attendees = calendarAttendees(from: event)
         let organizerName = event.organizer?.name
@@ -650,7 +744,7 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
             calendarColorARGB = (a << 24) | (r << 16) | (g << 8) | b
         }
 
-        return MeetingCalendarEvent(
+        let calendarEvent = MeetingCalendarEvent(
             id: event.eventIdentifier ?? UUID().uuidString,
             title: normalizedTitle,
             startDate: event.startDate,
@@ -658,11 +752,12 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
             organizerName: organizerName,
             attendeeNames: attendees.names,
             attendeeEmails: attendees.emails,
-            conferencingURL: extractedMeetingURL(from: event),
+            conferencingURL: meetingURL,
             calendarName: event.calendar?.title,
             calendarColor: calendarColorARGB,
             isRecurring: event.hasRecurrenceRules
         )
+        return (true, calendarEvent)
     }
 
     private nonisolated static func calendarAttendees(from event: EKEvent) -> (names: [String], emails: [String]) {

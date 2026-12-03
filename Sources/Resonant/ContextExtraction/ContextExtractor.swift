@@ -576,25 +576,52 @@ final class ContextExtractor {
     }
 
     private static func selectedTextAndRange(from element: AXUIElement) -> (text: String, range: SelectionRange?) {
-        var selected: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selected) == .success,
-              let text = selected as? String, !text.isEmpty else { return ("", nil) }
+        let selRange = selectedRange(from: element)
 
-        var rangeRef: AnyObject?
-        var selRange: SelectionRange?
-        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-           let rangeRef,
-           CFGetTypeID(rangeRef) == AXValueGetTypeID() {
-            let axValue = rangeRef as! AXValue
-            if AXValueGetType(axValue) == .cfRange {
-                var cfRange = CFRange()
-                if AXValueGetValue(axValue, .cfRange, &cfRange) {
-                    selRange = SelectionRange(location: cfRange.location, length: cfRange.length)
+        var selected: AnyObject?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selected) == .success,
+           let text = selected as? String,
+           !text.isEmpty {
+            return (text, selRange)
+        }
+
+        // Fallback 1: WebKit / Chromium / Electron text marker ranges expose
+        // selected text even when kAXSelectedTextAttribute is empty.
+        var markerRangeRef: AnyObject?
+        if AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &markerRangeRef) == .success,
+           let markerRange = markerRangeRef {
+            var markerTextRef: AnyObject?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element,
+                "AXStringForTextMarkerRange" as CFString,
+                markerRange,
+                &markerTextRef
+            ) == .success,
+               let markerText = markerTextRef as? String,
+               !markerText.isEmpty {
+                return (markerText, selRange)
+            }
+        }
+
+        // Fallback 2: slice kAXValueAttribute with kAXSelectedTextRangeAttribute.
+        if let selRange,
+           selRange.location >= 0,
+           selRange.length > 0,
+           let value = copyStringAttribute(element, kAXValueAttribute as CFString),
+           !value.isEmpty {
+            let placeholder = copyStringAttribute(element, kAXPlaceholderValueAttribute as CFString)
+            if placeholder != value {
+                let nsValue = value as NSString
+                if selRange.location + selRange.length <= nsValue.length {
+                    let sliced = nsValue.substring(with: NSRange(location: selRange.location, length: selRange.length))
+                    if !sliced.isEmpty {
+                        return (sliced, selRange)
+                    }
                 }
             }
         }
 
-        return (text, selRange)
+        return ("", nil)
     }
 
     private static func selectedRange(from element: AXUIElement) -> SelectionRange? {
@@ -707,8 +734,8 @@ final class ContextExtractor {
             var value: AnyObject?
             if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
                let text = value as? String,
-               looksLikeURL(text) {
-                result = text.hasPrefix("http") ? text : "https://\(text)"
+               let normalized = normalizedURLString(from: text) {
+                result = normalized
                 return false
             }
             return true
@@ -751,14 +778,67 @@ final class ContextExtractor {
         return value as? String
     }
 
-    /// Matches full URLs (`https://…`) and bare domains (`threads.net`, `linear.app/…`).
+    private static let nonURLFileExtensions: Set<String> = [
+        "swift", "tsx", "jsx", "ts", "js", "py", "kt", "cpp", "hpp", "c", "h",
+        "cs", "java", "rb", "json", "yaml", "yml", "toml", "txt", "pdf", "png",
+        "jpg", "jpeg", "gif", "webp", "svg", "mp3", "mp4", "wav", "caf", "mov",
+        "zip", "tar", "gz", "dmg", "pkg", "docx", "xlsx", "pptx", "md", "css",
+        "html", "sql", "log", "csv", "xml",
+    ]
+
+    /// Matches full URLs (`https://…`) and bare domains (`threads.net`, `mail.google.com`, `linear.app/…`).
     static func looksLikeURL(_ text: String) -> Bool {
-        if text.hasPrefix("http://") || text.hasPrefix("https://") { return true }
-        // Bare domain: at least one dot, no spaces, TLD-like suffix before any path
-        guard !text.contains(" "), let dotIndex = text.firstIndex(of: ".") else { return false }
-        let afterDot = text[text.index(after: dotIndex)...]
-        let tldPart = afterDot.prefix(while: { $0 != "/" && $0 != ":" && $0 != "?" })
-        return tldPart.count >= 2 && tldPart.allSatisfy(\.isLetter)
+        normalizedURLString(from: text) != nil
+    }
+
+    static func normalizedURLString(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return trimmed
+        }
+
+        let hostWithOptionalPort = trimmed.prefix(while: { $0 != "/" && $0 != "?" && $0 != "#" })
+        let hostPart: Substring
+        if let colonIndex = hostWithOptionalPort.firstIndex(of: ":") {
+            let portPart = hostWithOptionalPort[hostWithOptionalPort.index(after: colonIndex)...]
+            guard !portPart.isEmpty, portPart.allSatisfy(\.isNumber) else { return nil }
+            hostPart = hostWithOptionalPort[..<colonIndex]
+        } else {
+            hostPart = hostWithOptionalPort
+        }
+
+        let labels = hostPart.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return nil }
+        for label in labels {
+            guard !label.isEmpty,
+                  !label.hasPrefix("-"),
+                  !label.hasSuffix("-"),
+                  label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
+                return nil
+            }
+        }
+
+        guard let tld = labels.last else { return nil }
+        let tldLower = tld.lowercased()
+        guard tldLower.count >= 2,
+              tldLower.count <= 24,
+              tldLower.allSatisfy(\.isLetter) else {
+            return nil
+        }
+
+        // Bare two-label names with no path separator (e.g. `README.md`, `ContextExtractor.swift`)
+        // are local filenames unless they have a real URL path.
+        if !trimmed.contains("/"),
+           labels.count == 2,
+           nonURLFileExtensions.contains(tldLower) {
+            return nil
+        }
+
+        return "https://\(trimmed)"
     }
 
     // MARK: - Focused field content
@@ -866,14 +946,16 @@ final class ContextExtractor {
         var seen = Set<String>()
 
         walkTree(element: axApp, depth: 0, maxDepth: 4) { element in
-            guard snippets.count < 50 else { return false }
+            guard snippets.count < 50 else { return .stop }
             if let excludedSubtreeRoot, CFEqual(element, excludedSubtreeRoot) {
-                return false
+                return .skipChildren
             }
 
             var role: AnyObject?
             AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
-            guard let roleStr = role as? String, snippetRoles.contains(roleStr) else { return true }
+            guard let roleStr = role as? String, snippetRoles.contains(roleStr) else {
+                return .continueTraversal
+            }
 
             let text: String? = {
                 var value: AnyObject?
@@ -897,12 +979,12 @@ final class ContextExtractor {
                     windowTitle: windowTitle,
                     browserURL: browserURL
                   )
-            else { return true }
+            else { return .continueTraversal }
             let snippet = String(text.prefix(500))
             if seen.insert(snippet).inserted {
                 snippets.append(snippet)
             }
-            return true
+            return .continueTraversal
         }
 
         return snippets
@@ -1010,6 +1092,12 @@ final class ContextExtractor {
 
     // MARK: - AX tree traversal
 
+    enum TreeWalkAction {
+        case continueTraversal
+        case skipChildren
+        case stop
+    }
+
     @discardableResult
     static func walkTree(
         element: AXUIElement,
@@ -1017,9 +1105,28 @@ final class ContextExtractor {
         maxDepth: Int,
         visitor: (AXUIElement) -> Bool
     ) -> Bool {
+        walkTree(element: element, depth: depth, maxDepth: maxDepth) { node in
+            visitor(node) ? .continueTraversal : .stop
+        }
+    }
+
+    @discardableResult
+    static func walkTree(
+        element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        visitor: (AXUIElement) -> TreeWalkAction
+    ) -> Bool {
         guard depth <= maxDepth else { return true }
         if depth == 0, isOwnProcess(element) { return true }
-        guard visitor(element) else { return false }
+        switch visitor(element) {
+        case .stop:
+            return false
+        case .skipChildren:
+            return true
+        case .continueTraversal:
+            break
+        }
 
         var children: AnyObject?
         guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,

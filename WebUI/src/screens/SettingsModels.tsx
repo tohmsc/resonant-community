@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Tooltip } from "@base-ui/react/tooltip";
-import { call, onPush, type DictationModel, type MeetingModel, type ModelsSnapshot, type SpeakerModel } from "../bridge";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { call, onPush, type DictationModel, type MeetingModel, type ModelsSnapshot } from "../bridge";
 import { Icons } from "../components/Icons";
+import { ModelMakerLogo, inferMaker, isModelMaker } from "../components/BrandLogos";
+import { languageCoverage, languageLabel, normalizeLanguage, recommendMeetingModel } from "../modelRecommend";
+import { thisDevice } from "../platform";
+import "./speech-models.css";
 
-// Settings › Dictation (speech model) and Settings › Meetings (transcription
-// and speaker models). Every model here runs on this Mac, free and offline.
+// Settings › Speech Models (every dictation and meeting model) and the focused
+// transcription card on Settings › Meetings. Every model runs on this Mac,
+// free and offline. Speaker separation is handled for you (ensureSpeakerModels).
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
-type ModelMethod =
+export type ModelMethod =
   | "models.selectDictation"
   | "models.downloadDictation"
   | "models.deleteDictation"
@@ -17,7 +21,7 @@ type ModelMethod =
   | "models.downloadSpeaker";
 
 /** models.list, kept live by models.changed pushes. */
-function useModels() {
+export function useModels() {
   const [models, setModels] = useState<ModelsSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -35,13 +39,16 @@ function useModels() {
     });
   }, [load]);
 
-  const run = useCallback(async (method: ModelMethod, id: string) => {
+  /** Runs one model command; resolves false when Swift rejects it. */
+  const run = useCallback(async (method: ModelMethod, id: string): Promise<boolean> => {
     setPending(`${method}:${id}`);
     setError(null);
     try {
       setModels(await call(method, { id }));
+      return true;
     } catch (e) {
       setError(errorText(e));
+      return false;
     } finally {
       setPending(null);
     }
@@ -50,52 +57,54 @@ function useModels() {
   return { models, error, pending, run, reload: load };
 }
 
+export type ModelsApi = ReturnType<typeof useModels>;
+
+/** Voice ID and speaker labels need the speaker models; fetch them quietly. */
+export async function ensureSpeakerModels(): Promise<void> {
+  try {
+    await call("models.ensureSpeakers");
+  } catch {
+    // Best effort: enrollment shows its own state if models are still missing.
+  }
+}
+
 /** "Nemotron Unified (Beta)" → name + a quiet Beta tag. */
-function splitName(displayName: string): { name: string; beta: boolean } {
+export function splitName(displayName: string): { name: string; beta: boolean } {
   const beta = /\(beta\)\s*$/i.test(displayName);
   return { name: displayName.replace(/\s*\(beta\)\s*$/i, ""), beta };
 }
 
 /** Drops the size from "… · ~500 MB": the size has its own column. */
-function cleanDescription(description: string): string {
+export function cleanDescription(description: string): string {
   return description
     .split(" · ")
     .filter((part) => !/^~?\s?\d[\d.,]*\s?(MB|GB)$/i.test(part.trim()))
     .join(" · ");
 }
 
-const pct = (p: number) => `${Math.round(Math.max(0, Math.min(1, p)) * 100)}%`;
+export const pct = (p: number) => `${Math.round(Math.max(0, Math.min(1, p)) * 100)}%`;
 
-function InUse() {
+/** The maker's official logo for a model (Swift's `maker`, else inferred from its name). */
+export function MakerLogo({ model, size = 18 }: { model: { id: string; displayName: string; maker?: string }; size?: number }) {
+  const maker = isModelMaker(model.maker) ? model.maker : inferMaker(model.id, model.displayName);
+  return <span className="mdl-logo" aria-hidden="true"><ModelMakerLogo maker={maker ?? model.displayName} size={size} /></span>;
+}
+
+export function InUse() {
   return <span className="set-badge on"><span className="set-dot" aria-hidden="true" />In use</span>;
 }
 
-function Ready() {
-  return <span className="mdl-ready"><Icons.check />Ready</span>;
-}
-
-function RemoveButton({ label, disabled, onClick }: { label: string; disabled?: boolean; onClick: () => void }) {
+export function RemoveButton({ label, disabled, onClick }: { label: string; disabled?: boolean; onClick: () => void }) {
   return (
-    <Tooltip.Root>
-      <Tooltip.Trigger
-        render={
-          <button type="button" className="mdl-rm" aria-label={label} disabled={disabled} onClick={onClick}>
-            <Icons.trash />
-          </button>
-        }
-      />
-      <Tooltip.Portal>
-        <Tooltip.Positioner side="top" sideOffset={6}>
-          <Tooltip.Popup className="tip">{label}</Tooltip.Popup>
-        </Tooltip.Positioner>
-      </Tooltip.Portal>
-    </Tooltip.Root>
+    <button type="button" className="mdl-rm" aria-label={label} data-tip={label} disabled={disabled} onClick={onClick}>
+      <Icons.trash />
+    </button>
   );
 }
 
-/** One model on the list's grid: name and description on the left, size and
- *  the one action on the right; progress or an error runs underneath. */
-function ModelRow({
+/** One model on the list's grid: logo, name and description on the left, size
+ *  and the one action on the right; progress or an error runs underneath. */
+export function ModelRow({
   name,
   tags,
   description,
@@ -107,6 +116,9 @@ function ModelRow({
   error,
   active,
   unavailable,
+  logo,
+  recommended,
+  coverage,
 }: {
   name: string;
   tags?: string[];
@@ -120,15 +132,25 @@ function ModelRow({
   error?: string | null;
   active?: boolean;
   unavailable?: boolean;
+  logo?: ReactNode;
+  recommended?: boolean;
+  /** "English only", "25 languages". */
+  coverage?: string;
 }) {
   return (
-    <li className={"mdl" + (active ? " active" : "") + (unavailable ? " off" : "")} aria-current={active ? "true" : undefined}>
+    <li className={"mdl" + (active ? " active" : "") + (unavailable ? " off" : "") + (logo ? " has-logo" : "") + (recommended ? " rec" : "")} aria-current={active ? "true" : undefined}>
+      {logo}
       <div className="mdl-w">
         <b className="mdl-name">
           {name}
-          {tags?.map((t) => <span className="mdl-tag" key={t}>{t}</span>)}
+          {recommended && <span className={"mdl-tag rec best" + (active ? " is-active" : "")}>Best fit</span>}
+          {tags?.map((t) => <span className={t === "Beta" ? "mdl-tag beta" : "mdl-tag"} key={t}>{t}</span>)}
         </b>
-        <small className="mdl-desc">{description}</small>
+        <small className="mdl-desc">
+          {coverage && <span className="mdl-cov">{coverage}</span>}
+          {coverage && description && <span aria-hidden="true"> · </span>}
+          {description}
+        </small>
         {note && <small className="mdl-note">{note}</small>}
       </div>
       <span className="mdl-size">{size}</span>
@@ -147,7 +169,7 @@ function ModelRow({
   );
 }
 
-function CardError({ text, onRetry }: { text: string; onRetry: () => void }) {
+export function CardError({ text, onRetry }: { text: string; onRetry: () => void }) {
   return (
     <div className="scr-err mdl-card-err" role="alert">
       <span>{text}</span>
@@ -156,7 +178,7 @@ function CardError({ text, onRetry }: { text: string; onRetry: () => void }) {
   );
 }
 
-function ListSkeleton({ rows }: { rows: number }) {
+export function ListSkeleton({ rows }: { rows: number }) {
   return (
     <ul className="mdl-list" aria-busy="true">
       {Array.from({ length: rows }, (_, i) => (
@@ -166,71 +188,159 @@ function ListSkeleton({ rows }: { rows: number }) {
   );
 }
 
-// ── Settings › Dictation ────────────────────────────────────────────────
+// ── actions shared by the cards and the Speech Models screen ────────────
 
-export function DictationModelsCard() {
-  const { models, error, pending, run, reload } = useModels();
+/** The one action for a dictation model row. */
+export function dictationAction(m: DictationModel, api: ModelsApi): ReactNode {
+  const { models, pending, run } = api;
   const busy = models?.isDictationBusy ?? false;
-
-  const actionFor = (m: DictationModel) => {
-    if (m.isDownloading) return <span className="mdl-pct">{pct(m.downloadProgress)}</span>;
-    const working = pending === `models.downloadDictation:${m.id}` || pending === `models.selectDictation:${m.id}`;
-    if (m.isActive && m.error && !m.isLoaded) {
-      return (
-        <button type="button" className="btn p sm" disabled={busy || working} onClick={() => run("models.downloadDictation", m.id)}>
-          Try again
-        </button>
-      );
-    }
-    if (m.isActive && m.isDownloaded) return <InUse />;
-    if (m.isDownloaded) {
-      return (
-        <button type="button" className="btn s sm" disabled={busy || working} onClick={() => run("models.selectDictation", m.id)}>
-          Use
-        </button>
-      );
-    }
+  if (m.isDownloading) return <span className="mdl-pct">{pct(m.downloadProgress)}</span>;
+  const working = pending === `models.downloadDictation:${m.id}` || pending === `models.selectDictation:${m.id}`;
+  if (m.isActive && m.error && !m.isLoaded) {
     return (
-      <button type="button" className={"btn sm " + (m.isActive ? "p" : "s")} disabled={busy || working} onClick={() => run("models.downloadDictation", m.id)}>
-        {m.error ? "Try again" : "Download"}
+      <button type="button" className="btn p sm" disabled={busy || working} onClick={() => run("models.downloadDictation", m.id)}>
+        Try again
       </button>
     );
-  };
+  }
+  if (m.isActive && m.isDownloaded) return <InUse />;
+  if (m.isDownloaded) {
+    return (
+      <button type="button" className="btn s sm" disabled={busy || working} onClick={() => run("models.selectDictation", m.id)}>
+        Use
+      </button>
+    );
+  }
+  return (
+    <button type="button" className={"btn sm " + (m.isActive ? "p" : "s")} disabled={busy || working} onClick={() => run("models.downloadDictation", m.id)}>
+      {m.error ? "Try again" : "Download"}
+    </button>
+  );
+}
 
+/** Downloads a meeting model and, once it lands, switches to it (Swift's
+ *  download doesn't select). Returns the id waiting to be selected. */
+export function useMeetingSwitch(api: ModelsApi) {
+  const { models, run } = api;
+  const [waitingFor, setWaitingFor] = useState<string | null>(null);
+  const ran = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!waitingFor || !models) return;
+    const m = models.meeting.find((x) => x.id === waitingFor);
+    if (!m || m.error) { setWaitingFor(null); return; }
+    if (m.isActive) { setWaitingFor(null); return; }
+    if (m.isDownloaded && !m.isDownloading && !models.isMeetingDownloading && ran.current !== waitingFor) {
+      ran.current = waitingFor;
+      void run("models.selectMeeting", waitingFor).finally(() => setWaitingFor(null));
+    }
+  }, [models, waitingFor, run]);
+
+  const switchTo = useCallback((m: MeetingModel) => {
+    if (m.isDownloaded) { void run("models.selectMeeting", m.id); return; }
+    ran.current = null;
+    setWaitingFor(m.id);
+    // A rejected download never reaches the model's own error, so stop waiting here.
+    void run("models.downloadMeeting", m.id).then((ok) => { if (!ok) setWaitingFor(null); });
+  }, [run]);
+
+  return { switchTo, waitingFor };
+}
+
+/** The one action for a meeting model row. */
+export function meetingAction(m: MeetingModel, api: ModelsApi): ReactNode {
+  const { models, pending, run } = api;
+  const locked = Boolean(models?.isMeetingRecording);
+  const meetingBusy = Boolean(models?.isMeetingDownloading);
+  if (m.isDownloading) return <span className="mdl-pct">{pct(m.downloadProgress)}</span>;
+  if (m.unavailableReason) return <span className="mdl-na">Unavailable</span>;
+  if (m.isActive && m.isDownloaded && !m.error) return <InUse />;
+  if (m.isDownloaded) {
+    return (
+      <button type="button" className="btn s sm" disabled={locked || meetingBusy || pending !== null} onClick={() => run("models.selectMeeting", m.id)}>
+        Use
+      </button>
+    );
+  }
+  return (
+    <button type="button" className={"btn sm " + (m.isActive ? "p" : "s")} disabled={meetingBusy || pending !== null} onClick={() => run("models.downloadMeeting", m.id)}>
+      {m.error ? "Try again" : "Download"}
+    </button>
+  );
+}
+
+/** A dictation model row with logo, coverage and remove button. */
+export function DictationModelRow({ m, api, recommended }: { m: DictationModel; api: ModelsApi; recommended?: boolean }) {
+  const { name, beta } = splitName(m.displayName);
+  const busy = api.models?.isDictationBusy ?? false;
+  return (
+    <ModelRow
+      name={name}
+      logo={<MakerLogo model={m} />}
+      recommended={recommended}
+      coverage={languageCoverage(m)}
+      tags={beta ? ["Beta"] : undefined}
+      description={cleanDescription(m.description)}
+      size={m.sizeLabel}
+      active={m.isActive}
+      action={dictationAction(m, api)}
+      remove={
+        m.isDownloaded && !m.isDownloading && m.sizeBytes > 0 ? (
+          <RemoveButton
+            label={`Remove ${name} download`}
+            disabled={busy || api.pending !== null}
+            onClick={() => api.run("models.deleteDictation", m.id)}
+          />
+        ) : null
+      }
+      progress={m.isDownloading ? { value: m.downloadProgress, text: m.statusText } : null}
+      error={m.error}
+    />
+  );
+}
+
+/** A meeting transcription model row with logo and coverage. */
+export function MeetingModelRow({ m, api, recommended }: { m: MeetingModel; api: ModelsApi; recommended?: boolean }) {
+  const { name, beta } = splitName(m.displayName);
+  const tags = [
+    ...(beta ? ["Beta"] : []),
+    ...(m.isDefault ? ["Default"] : []),
+    ...(m.sharesMemory ? ["Shared"] : []),
+  ];
+  return (
+    <ModelRow
+      name={name}
+      logo={<MakerLogo model={m} />}
+      recommended={recommended}
+      coverage={languageCoverage(m)}
+      tags={tags}
+      description={m.unavailableReason ?? m.description}
+      note={m.isActive && m.note ? m.note : null}
+      size={m.sizeLabel}
+      active={m.isActive}
+      unavailable={Boolean(m.unavailableReason)}
+      action={meetingAction(m, api)}
+      progress={m.isDownloading ? { value: m.downloadProgress, text: "Downloading…" } : null}
+      error={m.error}
+    />
+  );
+}
+
+// ── Settings › Dictation (kept for any caller; Speech Models is the full view) ──
+
+export function DictationModelsCard() {
+  const api = useModels();
+  const { models, error, reload } = api;
   return (
     <div className="set-card">
       <span className="eyebrow">Speech model</span>
-      <p className="set-card-desc">Runs on this Mac, offline. Download as many as you like and switch any time.</p>
+      <p className="set-card-desc">Runs on {thisDevice()}, offline. Download as many as you like and switch any time.</p>
       {error && <CardError text={error} onRetry={reload} />}
       {!models ? (
         <ListSkeleton rows={4} />
       ) : (
-        <ul className="mdl-list with-rm">
-          {models.dictation.map((m) => {
-            const { name, beta } = splitName(m.displayName);
-            return (
-              <ModelRow
-                key={m.id}
-                name={name}
-                tags={beta ? ["Beta"] : undefined}
-                description={cleanDescription(m.description)}
-                size={m.sizeLabel}
-                active={m.isActive}
-                action={actionFor(m)}
-                remove={
-                  m.isDownloaded && !m.isDownloading && m.sizeBytes > 0 ? (
-                    <RemoveButton
-                      label={`Remove ${name} download`}
-                      disabled={busy || pending !== null}
-                      onClick={() => run("models.deleteDictation", m.id)}
-                    />
-                  ) : null
-                }
-                progress={m.isDownloading ? { value: m.downloadProgress, text: m.statusText } : null}
-                error={m.error}
-              />
-            );
-          })}
+        <ul className="mdl-list with-rm with-logo">
+          {models.dictation.map((m) => <DictationModelRow key={m.id} m={m} api={api} />)}
         </ul>
       )}
     </div>
@@ -239,103 +349,111 @@ export function DictationModelsCard() {
 
 // ── Settings › Meetings ─────────────────────────────────────────────────
 
-export function MeetingModelsCards() {
-  const { models, error, pending, run, reload } = useModels();
+/** Settings › Meetings: the model in use, a one-click suggestion for your
+ *  language, and every other model behind a disclosure. */
+export function MeetingModelsCards({ language, onOpenSpeechModels }: { language?: string; onOpenSpeechModels?: () => void }) {
+  const api = useModels();
+  const { models, error, reload, pending } = api;
+  const { switchTo, waitingFor } = useMeetingSwitch(api);
+  const [showAll, setShowAll] = useState(false);
+  const [checked, setChecked] = useState(false);
   const locked = Boolean(models?.isMeetingRecording);
-  const meetingBusy = Boolean(models?.isMeetingDownloading);
+  const lang = normalizeLanguage(language);
+  const label = languageLabel(lang);
 
-  const meetingAction = (m: MeetingModel) => {
-    if (m.isDownloading) return <span className="mdl-pct">{pct(m.downloadProgress)}</span>;
-    if (m.unavailableReason) return <span className="mdl-na">Unavailable</span>;
-    if (m.isActive && m.isDownloaded && !m.error) return <InUse />;
-    if (m.isDownloaded) {
-      return (
-        <button
-          type="button"
-          className="btn s sm"
-          disabled={locked || meetingBusy || pending !== null}
-          onClick={() => run("models.selectMeeting", m.id)}
-        >
-          Use
-        </button>
-      );
-    }
-    return (
-      <button
-        type="button"
-        className={"btn sm " + (m.isActive ? "p" : "s")}
-        disabled={meetingBusy || pending !== null}
-        onClick={() => run("models.downloadMeeting", m.id)}
-      >
-        {m.error ? "Try again" : "Download"}
-      </button>
-    );
-  };
-
-  const speakerAction = (m: SpeakerModel) => {
-    if (m.isDownloading) return <span className="mdl-pct">{pct(m.downloadProgress)}</span>;
-    if (m.isDownloaded) return <Ready />;
-    return (
-      <button type="button" className="btn s sm" disabled={pending !== null} onClick={() => run("models.downloadSpeaker", m.id)}>
-        {m.error ? "Try again" : "Download"}
-      </button>
-    );
-  };
+  const rec = models ? recommendMeetingModel(models.meeting, lang) : null;
+  const active = models?.meeting.find((m) => m.isActive) ?? null;
+  const recIsActive = Boolean(rec && rec.model.isActive && rec.model.isDownloaded);
+  const recBusy = Boolean(rec && (rec.model.isDownloading || waitingFor === rec.model.id));
+  const others = models?.meeting.filter((m) => m.id !== active?.id) ?? [];
 
   return (
-    <>
-      <div className="set-card">
+    <div className="set-card">
+      <div className="ins-card-head">
         <span className="eyebrow">Transcription model</span>
-        <p className="set-card-desc">
-          {locked
-            ? "Stop the current recording to switch models."
-            : "Writes live captions and the final transcript. Runs on this Mac, offline."}
-        </p>
-        {error && <CardError text={error} onRetry={reload} />}
-        {!models ? (
-          <ListSkeleton rows={3} />
-        ) : (
-          <ul className="mdl-list">
-            {models.meeting.map((m) => (
-              <ModelRow
-                key={m.id}
-                name={m.displayName}
-                tags={[...(m.isDefault ? ["Default"] : []), ...(m.sharesMemory ? ["Shared"] : [])]}
-                description={m.unavailableReason ?? m.description}
-                note={m.isActive && m.note ? m.note : null}
-                size={m.sizeLabel}
-                active={m.isActive}
-                unavailable={Boolean(m.unavailableReason)}
-                action={meetingAction(m)}
-                progress={m.isDownloading ? { value: m.downloadProgress, text: "Downloading…" } : null}
-                error={m.error}
-              />
-            ))}
-          </ul>
+        {onOpenSpeechModels && (
+          <button type="button" className="btn g sm sm-link" onClick={onOpenSpeechModels}>
+            Manage in Speech Models<Icons.chev />
+          </button>
         )}
       </div>
+      <p className="set-card-desc">
+        {locked
+          ? "Stop the current recording to switch models."
+          : `Writes live captions and the final transcript. Runs on ${thisDevice()}, offline.`}
+      </p>
+      {error && <CardError text={error} onRetry={reload} />}
 
-      <div className="set-card">
-        <span className="eyebrow">Speaker models</span>
-        <p className="set-card-desc">Tell voices apart so notes say who said what.</p>
-        {!models ? (
-          <ListSkeleton rows={2} />
-        ) : (
-          <ul className="mdl-list">
-            {models.speakers.map((m) => (
-              <ModelRow
-                key={m.id}
-                name={m.displayName}
-                description={m.description}
-                size={m.sizeLabel}
-                action={speakerAction(m)}
-                progress={m.isDownloading ? { value: m.downloadProgress, text: "Downloading…" } : null}
-                error={m.error}
-              />
-            ))}
-          </ul>
-        )}
-      </div>
-    </>
+      {!models ? (
+        <ListSkeleton rows={1} />
+      ) : (
+        <>
+          {active && (
+            <ul className="mdl-list with-logo">
+              <MeetingModelRow m={active} api={api} recommended={checked && recIsActive} />
+            </ul>
+          )}
+
+          <div className={"sm-suggest" + (checked ? " open" : "")} role="status" aria-live="polite">
+            <span className="sm-suggest-ic" aria-hidden="true">{checked && recIsActive ? <Icons.check /> : <Icons.speech />}</span>
+            <div className="sm-suggest-w">
+              {!checked ? (
+                <>
+                  <b>Best model for {label}</b>
+                  <small>Check which local model fits the language you speak.</small>
+                </>
+              ) : !rec ? (
+                <>
+                  <b>No local model covers {label} yet</b>
+                  <small>Set the language to Auto-detect in Dictation, or keep the current model.</small>
+                </>
+              ) : recIsActive ? (
+                <>
+                  <b>You’re on the best fit for {label}</b>
+                  <small>{rec.model.displayName}. {rec.reason}</small>
+                </>
+              ) : (
+                <>
+                  <b><MakerLogo model={rec.model} size={14} />{rec.model.displayName} for {label}</b>
+                  <small>{rec.reason}</small>
+                </>
+              )}
+            </div>
+            {!checked ? (
+              <button type="button" className="btn s sm" onClick={() => setChecked(true)}>Suggest</button>
+            ) : rec && !recIsActive ? (
+              recBusy ? (
+                <span className="mdl-pct">{rec.model.isDownloading ? pct(rec.model.downloadProgress) : "Switching…"}</span>
+              ) : (
+                <button
+                  type="button"
+                  className="btn p sm"
+                  disabled={locked || Boolean(rec.model.unavailableReason) || pending !== null || Boolean(models.isMeetingDownloading)}
+                  onClick={() => switchTo(rec.model)}
+                >
+                  {rec.model.isDownloaded ? "Use" : "Download & use"}
+                </button>
+              )
+            ) : null}
+          </div>
+
+          {others.length > 0 && (
+            <div className="sm-more">
+              <button type="button" className="sm-disclose" aria-expanded={showAll} onClick={() => setShowAll((o) => !o)}>
+                <span className={"sm-chev" + (showAll ? " open" : "")} aria-hidden="true"><Icons.chev /></span>
+                {showAll ? "Hide other models" : `All models (${others.length})`}
+              </button>
+              {showAll && (
+                <ul className="mdl-list with-logo">
+                  {others.map((m) => (
+                    <MeetingModelRow key={m.id} m={m} api={api} recommended={checked && rec?.model.id === m.id} />
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 }

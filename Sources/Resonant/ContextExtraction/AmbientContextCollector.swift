@@ -2,6 +2,39 @@ import AppKit
 import Foundation
 import SwiftData
 
+/// Adaptive poll backoff for clipboard inspection while idle.
+/// Base polling fires every 5s, so intervals progress 5s → 10s → 20s → 30s and
+/// reset immediately when the clipboard, frontmost app, or window context changes.
+struct AmbientClipboardPollBackoff: Sendable, Equatable {
+    private static let schedule = [1, 2, 4, 6]
+
+    private(set) var scheduleIndex = 0
+    private(set) var ticksUntilNextPoll = 0
+
+    mutating func reset() {
+        scheduleIndex = 0
+        ticksUntilNextPoll = 0
+    }
+
+    mutating func shouldPollOnTick(hasBaseline: Bool) -> Bool {
+        guard hasBaseline else { return true }
+        if ticksUntilNextPoll > 0 {
+            ticksUntilNextPoll -= 1
+            return false
+        }
+        return true
+    }
+
+    mutating func recordPollResult(didChange: Bool) {
+        if didChange {
+            reset()
+        } else {
+            scheduleIndex = min(scheduleIndex + 1, Self.schedule.count - 1)
+            ticksUntilNextPoll = Self.schedule[scheduleIndex] - 1
+        }
+    }
+}
+
 /// Passively captures screen context to build a dense activity log for ambient AI agents.
 ///
 /// Two-tier capture strategy:
@@ -37,16 +70,18 @@ final class AmbientContextCollector {
         let dwellDurationSeconds: TimeInterval
     }
 
-    private struct PollRequest: Sendable {
+    struct PollRequest: Sendable {
         let processIdentifier: pid_t
         let bundleId: String
     }
 
-    private struct PollSnapshot: Sendable {
+    struct PollSnapshot: Sendable {
         let isScreenLocked: Bool
         let windowTitle: String
         let browserURL: String
     }
+
+    typealias PollSnapshotProvider = @Sendable (pid_t, String) -> PollSnapshot
 
     struct NotificationHint: Sendable {
         let appName: String
@@ -65,6 +100,7 @@ final class AmbientContextCollector {
     private let frontmostProcessIdentifierProvider: FrontmostProcessIdentifierProvider
     private let frontmostApplicationTracker: AmbientFrontmostApplicationTracker
     private let clipboardReader: AmbientClipboardReader
+    private let pollSnapshotProvider: PollSnapshotProvider
 
     // Observers
     private var appSwitchObserver: NSObjectProtocol?
@@ -74,7 +110,10 @@ final class AmbientContextCollector {
     private var lifecycleGeneration: UInt64 = 0
 
     // Dedup state — `lastSnapshotKey` is the canonical key set only in `captureSnapshot`.
+    // `lastLightweightPollKey` tracks lightweight poll transitions separately so fallback
+    // discrepancies against `lastSnapshotKey` don't reset clipboard backoff on every tick.
     private var lastSnapshotKey: String?
+    private var lastLightweightPollKey: String?
     private var lastSnapshotTimestamp: Date?
     private var lastSnapshot: SnapshotReference?
     /// Nil until the first background read records the clipboard that
@@ -82,6 +121,7 @@ final class AmbientContextCollector {
     private var lastClipboardChangeCount: Int?
     private var lastClipboardText: String?
     private var pendingNotificationHint: NotificationHint?
+    private var clipboardPollBackoff = AmbientClipboardPollBackoff()
 
     private static let minimumSnapshotInterval: TimeInterval = 0.5
     private static let settleDelay: UInt64 = 200_000_000 // 200ms
@@ -97,7 +137,9 @@ final class AmbientContextCollector {
         correctionSnapshotExtractor: CorrectionSnapshotExtractor? = nil,
         frontmostProcessIdentifierProvider: @escaping FrontmostProcessIdentifierProvider = {
             NSWorkspace.shared.frontmostApplication?.processIdentifier
-        }
+        },
+        clipboardReader: AmbientClipboardReader = AmbientClipboardReader(),
+        pollSnapshotProvider: PollSnapshotProvider? = nil
     ) {
         self.contextExtractor = contextExtractor
         self.dataStore = dataStore
@@ -113,7 +155,10 @@ final class AmbientContextCollector {
         self.frontmostApplicationTracker = AmbientFrontmostApplicationTracker()
         // No pasteboard read here: `changeCount` is a synchronous XPC call
         // (APPLE-IOS-GF). The first poll's background read sets the baseline.
-        self.clipboardReader = AmbientClipboardReader()
+        self.clipboardReader = clipboardReader
+        self.pollSnapshotProvider = pollSnapshotProvider ?? { pid, bundleId in
+            Self.collectPollSnapshot(for: PollRequest(processIdentifier: pid, bundleId: bundleId))
+        }
     }
 
     // MARK: - Lifecycle
@@ -123,6 +168,8 @@ final class AmbientContextCollector {
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         isActive = true
+        lastLightweightPollKey = nil
+        clipboardPollBackoff.reset()
 
         appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -204,6 +251,7 @@ final class AmbientContextCollector {
 
     func recordNotificationHint(_ hint: NotificationHint) {
         pendingNotificationHint = hint
+        clipboardPollBackoff.reset()
         guard isActive else { return }
         enqueuePollTick(generation: lifecycleGeneration)
     }
@@ -243,12 +291,14 @@ final class AmbientContextCollector {
         guard isGenerationActive(generation), isEnabled() else { return }
         let bundleId = app.bundleIdentifier ?? ""
         if shouldExclude(bundleId: bundleId) { return }
+        lastLightweightPollKey = nil
+        clipboardPollBackoff.reset()
 
         // Settle delay — capture `app` locally so a subsequent switch can't change it
         try? await Task.sleep(nanoseconds: Self.settleDelay)
         guard !Task.isCancelled, isGenerationActive(generation) else { return }
 
-        await captureSnapshot(for: app, generation: generation)
+        await captureSnapshot(for: app, generation: generation, refreshClipboard: true)
     }
 
     // MARK: - Poll tick (lightweight)
@@ -262,31 +312,58 @@ final class AmbientContextCollector {
         let bundleId = app.bundleIdentifier ?? ""
         if shouldExclude(bundleId: bundleId) { return }
 
-        let lastChangeCount = lastClipboardChangeCount
-        let pollRequest = PollRequest(
+        await performPollTick(
             processIdentifier: app.processIdentifier,
-            bundleId: bundleId
+            bundleId: bundleId,
+            generation: generation,
+            captureApp: app
         )
+    }
 
-        let snapshotTask = Task.detached(priority: .utility) {
-            Self.collectPollSnapshot(for: pollRequest)
+    func runPollTickForTesting(
+        processIdentifier: pid_t = 1234,
+        bundleId: String = "com.example.editor"
+    ) async {
+        let wasActive = isActive
+        if !wasActive {
+            lifecycleGeneration &+= 1
+            isActive = true
         }
-        // Pasteboard reads block on the pasteboard daemon (APPLE-IOS-GF/F5),
-        // so they run on the reader's queue; while one is stuck, ticks skip it.
-        let clipboardOutcome = await clipboardReader.read(since: lastChangeCount)
-        let pollSnapshot = await snapshotTask.value
+        defer {
+            if !wasActive {
+                isActive = false
+            }
+        }
+        guard !shouldExclude(bundleId: bundleId), isEnabled() else { return }
+        await performPollTick(
+            processIdentifier: processIdentifier,
+            bundleId: bundleId,
+            generation: lifecycleGeneration,
+            captureApp: nil
+        )
+    }
+
+    func seedSnapshotKeyForTesting(bundleId: String, windowTitle: String, browserURL: String) {
+        let key = CapturedContext(
+            bundleId: bundleId,
+            windowTitle: windowTitle,
+            browserURL: browserURL
+        ).persistenceKey
+        lastSnapshotKey = key
+        lastLightweightPollKey = key
+    }
+
+    private func performPollTick(
+        processIdentifier: pid_t,
+        bundleId: String,
+        generation: UInt64,
+        captureApp: NSRunningApplication?
+    ) async {
+        let pollSnapshot = await Task.detached(priority: .utility) { [pollSnapshotProvider] in
+            pollSnapshotProvider(processIdentifier, bundleId)
+        }.value
         guard !Task.isCancelled, isGenerationActive(generation) else { return }
-
-        switch clipboardOutcome {
-        case .baseline(let changeCount) where lastClipboardChangeCount == nil:
-            lastClipboardChangeCount = changeCount
-        case .changed(let changeCount, let text):
-            lastClipboardChangeCount = changeCount
-            lastClipboardText = text
-        default:
-            break
-        }
-
+        // Check screen lock before spawning the clipboard worker process.
         if pollSnapshot.isScreenLocked { return }
 
         let key = CapturedContext(
@@ -294,14 +371,53 @@ final class AmbientContextCollector {
             windowTitle: pollSnapshot.windowTitle,
             browserURL: pollSnapshot.browserURL
         ).persistenceKey
-        if key != lastSnapshotKey || pendingNotificationHint != nil {
-            await captureSnapshot(for: app, generation: generation)
+        let pollKeyChanged = key != lastLightweightPollKey
+        lastLightweightPollKey = key
+        if pollKeyChanged {
+            clipboardPollBackoff.reset()
+        }
+
+        if clipboardPollBackoff.shouldPollOnTick(hasBaseline: lastClipboardChangeCount != nil) {
+            let lastChangeCount = lastClipboardChangeCount
+            // Pasteboard reads block on the pasteboard daemon (APPLE-IOS-GF/F5),
+            // so they run on the reader's queue; while one is stuck, ticks skip it.
+            let clipboardResult = await clipboardReader.readResult(since: lastChangeCount)
+            guard !Task.isCancelled, isGenerationActive(generation) else { return }
+            applyClipboardResult(clipboardResult)
+        }
+
+        let contextChanged = key != lastSnapshotKey || pendingNotificationHint != nil
+        if contextChanged, let captureApp {
+            await captureSnapshot(for: captureApp, generation: generation)
+        }
+    }
+
+    private func applyClipboardResult(_ result: AmbientClipboardReader.PollResult) {
+        switch result {
+        case .baseline(let changeCount):
+            if lastClipboardChangeCount == nil {
+                lastClipboardChangeCount = changeCount
+            }
+            clipboardPollBackoff.recordPollResult(didChange: false)
+        case .changed(let changeCount, let text):
+            lastClipboardChangeCount = changeCount
+            lastClipboardText = text
+            clipboardPollBackoff.recordPollResult(didChange: true)
+        case .unchanged:
+            clipboardPollBackoff.recordPollResult(didChange: false)
+        case .unavailable:
+            // Preserve the current schedule on transient/busy reads instead of backing off.
+            break
         }
     }
 
     // MARK: - Full snapshot capture (single code path for both triggers)
 
-    private func captureSnapshot(for app: NSRunningApplication, generation: UInt64) async {
+    private func captureSnapshot(
+        for app: NSRunningApplication,
+        generation: UInt64,
+        refreshClipboard: Bool = false
+    ) async {
         guard isGenerationActive(generation), !Task.isCancelled else { return }
         guard !isCapturing else { return }
         let bundleId = app.bundleIdentifier ?? ""
@@ -324,6 +440,7 @@ final class AmbientContextCollector {
         guard !isScreenLocked, isGenerationActive(generation), !Task.isCancelled else { return }
 
         let pid = app.processIdentifier
+        let lastChangeCount = lastClipboardChangeCount
         async let contextTask = contextExtractor.extract(
             from: app,
             allowBrowserAutomationFallback: false
@@ -331,8 +448,14 @@ final class AmbientContextCollector {
         async let browserTabsTask = Task.detached(priority: .utility) {
             Self.extractBrowserTabs(pid: pid, bundleId: bundleId)
         }.value
-        let (context, browserTabs) = await (contextTask, browserTabsTask)
+        async let clipboardRefreshTask: AmbientClipboardReader.PollResult? = refreshClipboard
+            ? await clipboardReader.readResult(since: lastChangeCount)
+            : nil
+        let (context, browserTabs, refreshedClipboard) = await (contextTask, browserTabsTask, clipboardRefreshTask)
         guard isGenerationActive(generation), !Task.isCancelled else { return }
+        if let refreshedClipboard {
+            applyClipboardResult(refreshedClipboard)
+        }
 
         let storedContext = LocalContextPersistencePolicy.ambientContext(from: context)
         let key = storedContext.persistenceKey

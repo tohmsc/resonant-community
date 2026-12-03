@@ -650,11 +650,24 @@ enum CloudProcessingSupport {
         }
 
         // Direct style requests need no "more" or "less": the walkthrough
-        // itself says "Make this shorter and warmer". Keep a concrete text
-        // quality after "make" so ordinary phrases like "make it happen" or
-        // "make it to the meeting" remain dictation.
+        // itself says "Make this shorter and warmer". Require an explicit target
+        // for open-ended clauses or anchor the bare verb form to utterance end
+        // so phrases like "Make better decisions." remain dictation.
         if normalized.matches(
             #"^(?:please\s+)?make\s+(?:this|it|the selection|(?:the\s+)?selected text)\s+(?:(?:a\s+bit|a\s+little|much|slightly|even)\s+)?(?:short(?:er)?|long(?:er)?|clear(?:er)?|simpl(?:e|er)|warm(?:er)?|friendl(?:y|ier)|tight(?:er)?|punch(?:y|ier)|better|concise|brief(?:er)?|formal|informal|professional|casual|polite|readable|to\s+the\s+point)\b"#,
+            options: [.caseInsensitive]
+        ) || normalized.matches(
+            #"^(?:please\s+)?make\s+(?:(?:a\s+bit|a\s+little|much|slightly|even)\s+)?(?:short(?:er)?|long(?:er)?|clear(?:er)?|simpl(?:e|er)|warm(?:er)?|friendl(?:y|ier)|tight(?:er)?|punch(?:y|ier)|better|concise|brief(?:er)?|formal|informal|professional|casual|polite|readable|to\s+the\s+point)(?:,?\s+please)?[\s.!?]*$"#,
+            options: [.caseInsensitive]
+        ) {
+            return true
+        }
+
+        if normalized.matches(
+            #"^(?:please\s+)?(?:make|turn|convert|format|reformat|put)\s+(?:this|it|the selection|(?:the\s+)?selected text)\s+(?:(?:into|in|as|to)\s+)?(?:a\s+|an\s+)?(?:bullet(?:ed)?\s*(?:points?|list)|bullets?|numbered\s*list)\b"#,
+            options: [.caseInsensitive]
+        ) || normalized.matches(
+            #"^(?:please\s+)?(?:make|turn|convert|format|reformat|put)\s+(?:(?:into|in|as|to)\s+)?(?:a\s+|an\s+)?(?:bullet(?:ed)?\s*(?:points?|list)|bullets?|numbered\s*list)(?:,?\s+please)?[\s.!?]*$"#,
             options: [.caseInsensitive]
         ) {
             return true
@@ -737,11 +750,14 @@ enum CloudProcessingSupport {
         if normalized.matches(
             #"^(?:please\s+)?(?:reformat|format|bullet(?:ize)?|capitalize|lowercase|uppercase|title[\s-]?case|put\s+(?:this|it|the selection|selected text)\s+(?:into|in))\b"#,
             options: [.caseInsensitive]
+        ) || normalized.matches(
+            #"^(?:please\s+)?(?:(?:make|turn|convert)\s+(?:(?:this|it|that|them|the\s+(?:text|selection))\s+)?(?:(?:into|in|as|to)\s+)?(?:a\s+)?)?(?:bullet(?:ed)?\s*(?:points?|list)|bullets?|numbered\s*list|all\s+caps|sort(?:\s+\w+)?\s+alphabetically|alphabeti[sz]e)\b"#,
+            options: [.caseInsensitive]
         ) {
             return "Reformatting selection..."
         }
         if normalized.matches(
-            #"^(?:please\s+)?(?:summarize|shorten|condense)\b"#,
+            #"^(?:please\s+)?(?:summarize|shorten|condense)\b|\b(?:make\s+(?:(?:this|it|the selection|selected text)\s+)?shorter|shorter)\b"#,
             options: [.caseInsensitive]
         ) {
             return "Condensing selection..."
@@ -839,13 +855,13 @@ enum CloudProcessingSupport {
         return (true, cleaned, nil)
     }
 
-    struct SelectionTransformLengthPolicy: Equatable {
-        enum AccessTier: String {
+    struct SelectionTransformLengthPolicy: Equatable, Sendable {
+        enum AccessTier: String, Sendable {
             case free
             case pro
         }
 
-        enum Intent: String {
+        enum Intent: String, Sendable {
             case compressive
             case expansive
             case formatOnly
@@ -1095,16 +1111,16 @@ enum CloudProcessingSupport {
     }
 
     private static func selectionTransformIntent(_ command: String) -> SelectionTransformLengthPolicy.Intent {
-        if command.matches(#"\b(?:summarize|shorten|condense|make\s+(?:this|it|the selection|selected text)\s+shorter|make\s+(?:this|it)\s+concise)\b"#, options: [.caseInsensitive]) {
+        if command.matches(#"\b(?:summarize|shorten|condense|shorter|make\s+(?:(?:this|it|the selection|selected text)\s+)?(?:shorter|concise)|cut\s+(?:it\s+)?in\s+half|trim|tighten|one[\s-]?line(?:r)?|tl;?\s?dr|kürzer)\b"#, options: [.caseInsensitive]) {
             return .compressive
         }
 
-        if command.matches(#"\b(?:expand|elaborate|add\s+(?:detail|details|context)|make\s+(?:this|it|the selection|selected text)\s+(?:longer|more detailed|comprehensive)|turn\s+(?:this|it|the selection|selected text)\s+into\s+(?:a\s+)?(?:full|complete|detailed))\b"#, options: [.caseInsensitive])
+        if command.matches(#"\b(?:expand|elaborate|longer|add\s+(?:detail|details|context)|more\s+detail(?:ed)?|flesh\s+out|länger|make\s+(?:(?:this|it|the selection|selected text)\s+)?(?:longer|more detailed|comprehensive)|turn\s+(?:this|it|the selection|selected text)\s+into\s+(?:a\s+)?(?:full|complete|detailed))\b"#, options: [.caseInsensitive])
             || selectionCommandAllowsTemplateExpansion(command) {
             return .expansive
         }
 
-        if command.matches(#"\b(?:format|reformat|bullet(?:ize)?|number|capitalize|lowercase|uppercase|title[\s-]?case|convert\s+(?:this|it)\s+to\s+markdown)\b"#, options: [.caseInsensitive]) {
+        if command.matches(#"\b(?:format|reformat|bullet(?:ize)?|bullet(?:ed)?\s*(?:points?|list)|bullets?|numbered\s*list|number|capitalize|lowercase|uppercase|title[\s-]?case|all\s+caps|sort(?:\s+\w+)?\s+alphabetically|alphabeti[sz]e|convert\s+(?:this|it)\s+to\s+markdown)\b"#, options: [.caseInsensitive]) {
             return .formatOnly
         }
 

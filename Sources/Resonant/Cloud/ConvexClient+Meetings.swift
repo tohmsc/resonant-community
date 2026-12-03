@@ -206,6 +206,9 @@ extension ConvexClient {
             if outcome == .superseded || authManager.activeSessionID != sessionID {
                 throw CancellationError()
             }
+            if outcome == .transientFailure {
+                throw ConvexError.httpError(Self.transientRefreshErrorMessage)
+            }
         }
 
         let expirationDays = MeetingRecapSharePolicy.normalizedExpirationDays(expiresInDays)
@@ -256,6 +259,9 @@ extension ConvexClient {
             let outcome = await authManager.refreshSessionOutcome(forSessionID: sessionID)
             if outcome == .superseded || authManager.activeSessionID != sessionID {
                 throw CancellationError()
+            }
+            if outcome == .transientFailure {
+                throw ConvexError.httpError(Self.transientRefreshErrorMessage)
             }
         }
         guard authManager.activeSessionID == sessionID else { throw CancellationError() }

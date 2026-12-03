@@ -61,7 +61,7 @@ final class HarnessPrimitivesTests: XCTestCase {
 
         let bus2 = HarnessEventBus(runID: "fuzz2", streamNDJSON: false)
         let rec2 = StateMachineRecorder(spec: spec, bus: bus2)
-        let sum2 = StateMachineFuzzExplorer.explore(spec: spec, recorder: rec2, caseID: "c", seed: 77, steps: 20) { _, edge in
+        _ = StateMachineFuzzExplorer.explore(spec: spec, recorder: rec2, caseID: "c", seed: 77, steps: 20) { _, edge in
             (edge.to, true, [])
         }
 

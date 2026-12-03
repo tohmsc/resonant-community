@@ -441,12 +441,13 @@ final class ExternalImporter {
             let transcripts = try await FirefliesClient(apiKey: key).fetchAll { fetched in
                 progress(.init(source: source.rawValue, phase: "listing", done: fetched, total: nil))
             }
-            result = await Self.importMeetings(transcripts.map(FirefliesClient.imported), dataStore: appState.dataStore, archiveWriter: appState.archiveWriter, gate: gate) { done, total in
+            let importedBatch = await Self.importMeetingsWithInsertedIDs(transcripts.map(FirefliesClient.imported), dataStore: appState.dataStore, archiveWriter: appState.archiveWriter, gate: gate) { done, total in
                 progress(.init(source: source.rawValue, phase: "saving", done: done, total: total))
             }
+            result = importedBatch.result
             if stillSameWorkspace() {
-                Self.fileImportedMeetings(
-                    app: "Fireflies", ids: transcripts.map { stableImportUUID("fireflies:\($0.id)") },
+                Self.fileImportedMeetingsRecordingRetry(
+                    app: "Fireflies", ids: importedBatch.insertedIDs,
                     dataStore: appState.dataStore, folders: appState.meetingFolderStore
                 )
             }
@@ -460,16 +461,17 @@ final class ExternalImporter {
             let notes = try await client.fetchAll(skipping: { existing.contains(stableImportUUID("granola:\($0)")) }) { phase, done, total in
                 progress(.init(source: source.rawValue, phase: phase, done: done, total: total))
             }
-            var r = await Self.importMeetings(notes.notes.map(GranolaClient.imported), dataStore: appState.dataStore, archiveWriter: appState.archiveWriter, gate: gate) { done, total in
+            let importedBatch = await Self.importMeetingsWithInsertedIDs(notes.notes.map(GranolaClient.imported), dataStore: appState.dataStore, archiveWriter: appState.archiveWriter, gate: gate) { done, total in
                 progress(.init(source: source.rawValue, phase: "saving", done: done, total: total))
             }
+            var r = importedBatch.result
             r = ExternalImportResult(imported: r.imported, skipped: r.skipped + notes.skipped)
             result = r
             // Granola accepted the key, so keep it for background sync.
             if stillSameWorkspace() {
                 KeychainHelper.save(key: Self.granolaKeychainKey, value: key)
-                Self.fileImportedMeetings(
-                    app: "Granola", ids: notes.notes.map { stableImportUUID("granola:\($0.id)") },
+                Self.fileImportedMeetingsRecordingRetry(
+                    app: "Granola", ids: importedBatch.insertedIDs,
                     dataStore: appState.dataStore, folders: appState.meetingFolderStore
                 )
             }
@@ -502,6 +504,9 @@ final class ExternalImporter {
             "source": source.rawValue, "imported": result.imported, "skipped": result.skipped,
         ])
         await appState.feedManager.reload()
+        if result.imported > 0 && (source == .fireflies || source == .granola || source == .zoomLocal) {
+            appState.appleNotesSyncManager.scheduleAutoSyncAll()
+        }
         return result
     }
 
@@ -587,8 +592,23 @@ final class ExternalImporter {
         gate passedGate: ImportWriteGate? = nil,
         progress: @MainActor (Int, Int) -> Void = { _, _ in }
     ) async -> ExternalImportResult {
+        await importMeetingsWithInsertedIDs(
+            meetings,
+            dataStore: dataStore,
+            archiveWriter: archiveWriter,
+            gate: passedGate,
+            progress: progress
+        ).result
+    }
+
+    static func importMeetingsWithInsertedIDs(
+        _ meetings: [ImportedMeeting], dataStore: DataStore, archiveWriter: ArchiveWriter,
+        gate passedGate: ImportWriteGate? = nil,
+        progress: @MainActor (Int, Int) -> Void = { _, _ in }
+    ) async -> (result: ExternalImportResult, insertedIDs: [UUID]) {
         let gate = passedGate ?? ImportWriteGate()
         var imported = 0, skipped = 0
+        var insertedIDs: [UUID] = []
         for (index, m) in meetings.enumerated() {
             progress(index, meetings.count)
             let id = stableImportUUID(m.key)
@@ -611,10 +631,13 @@ final class ExternalImporter {
                 return true
             }
             }) else { break }
-            if ok == true { imported += 1 }
+            if ok == true {
+                imported += 1
+                insertedIDs.append(id)
+            }
         }
         progress(meetings.count, meetings.count)
-        return ExternalImportResult(imported: imported, skipped: skipped)
+        return (ExternalImportResult(imported: imported, skipped: skipped), insertedIDs)
     }
 
     /// Apps whose imported meetings get their own folder.
@@ -628,18 +651,25 @@ final class ExternalImporter {
     /// to file one import's meetings; nil files every unfiled one from `app`.
     @discardableResult
     static func fileImportedMeetings(app: String, ids: [UUID]? = nil, dataStore: DataStore, folders: MeetingFolderStore) -> Int {
+        (try? fileImportedMeetingsOrThrow(app: app, ids: ids, dataStore: dataStore, folders: folders)) ?? 0
+    }
+
+    /// Throwing variant that refuses to assign meetings unless the folder is
+    /// persisted and `DataStore` reads and saves succeed.
+    @discardableResult
+    static func fileImportedMeetingsOrThrow(app: String, ids: [UUID]? = nil, dataStore: DataStore, folders: MeetingFolderStore) throws -> Int {
         guard let spec = foldersByImportApp[app] else { return 0 }
         let origin = MeetingRecordingOrigin.importedAudio.rawValue
         let wanted = ids.map(Set.init)
-        let meetings = dataStore.fetch(FetchDescriptor<MeetingEntry>(predicate: #Predicate {
+        let meetings = try dataStore.fetchThrowing(FetchDescriptor<MeetingEntry>(predicate: #Predicate {
             $0.detectedApp == app && $0.recordingOriginRaw == origin && $0.folderID == nil
         })).filter { wanted?.contains($0.id) ?? true }
         guard !meetings.isEmpty else { return 0 }
-        let folder = folders.ensureFolder(id: spec.id, name: spec.name)
+        let folder = try folders.ensureFolder(id: spec.id, name: spec.name)
         for meeting in meetings { folders.assign(folderID: folder.id, to: meeting) }
         guard dataStore.saveChanges() else {
             for meeting in meetings { meeting.folderID = nil }
-            return 0
+            throw OrganizationError.saveFailed
         }
         return meetings.count
     }
@@ -677,14 +707,103 @@ final class ExternalImporter {
         }
     }
 
-    /// One-time pass for meetings imported before imports were filed.
+    static let pendingImportFilingDefaultsKey = "pendingImportFolderFiling.v1"
+
+    private static func loadPendingImportFilingMap(from defaults: UserDefaults) -> [String: [String]] {
+        guard let raw = defaults.dictionary(forKey: pendingImportFilingDefaultsKey) else { return [:] }
+        var result: [String: [String]] = [:]
+        for (app, value) in raw {
+            if let list = value as? [String], !list.isEmpty {
+                result[app] = list
+            }
+        }
+        return result
+    }
+
+    private static func savePendingImportFilingMap(_ map: [String: [String]], to defaults: UserDefaults) {
+        if map.isEmpty {
+            defaults.removeObject(forKey: pendingImportFilingDefaultsKey)
+        } else {
+            defaults.set(map, forKey: pendingImportFilingDefaultsKey)
+        }
+    }
+
+    /// Attempts to file newly imported `ids` for `app`, queueing the IDs for
+    /// retry on the next launch if folder creation or SwiftData save fails.
+    @discardableResult
+    static func fileImportedMeetingsRecordingRetry(
+        app: String,
+        ids: [UUID],
+        dataStore: DataStore,
+        folders: MeetingFolderStore,
+        defaults: UserDefaults = .standard
+    ) -> Int {
+        var pending = loadPendingImportFilingMap(from: defaults)
+        let queuedIDs = (pending[app] ?? []).compactMap(UUID.init(uuidString:))
+        var seen = Set<UUID>()
+        var combined: [UUID] = []
+        for id in queuedIDs + ids where seen.insert(id).inserted {
+            combined.append(id)
+        }
+        guard !combined.isEmpty else { return 0 }
+        do {
+            let filed = try fileImportedMeetingsOrThrow(app: app, ids: combined, dataStore: dataStore, folders: folders)
+            if pending.removeValue(forKey: app) != nil {
+                savePendingImportFilingMap(pending, to: defaults)
+            }
+            return filed
+        } catch {
+            pending[app] = combined.map(\.uuidString).sorted()
+            savePendingImportFilingMap(pending, to: defaults)
+            NSLog("Resonant: queued \(combined.count) \(app) import(s) for retry after filing error: \(error.localizedDescription)")
+            return 0
+        }
+    }
+
+    /// Retries only meetings whose live-import filing previously failed.
+    @discardableResult
+    static func retryPendingImportFiling(
+        dataStore: DataStore,
+        folders: MeetingFolderStore,
+        defaults: UserDefaults = .standard
+    ) -> Int {
+        var pending = loadPendingImportFilingMap(from: defaults)
+        guard !pending.isEmpty else { return 0 }
+        var totalFiled = 0
+        for (app, rawIDs) in pending {
+            let uuids = rawIDs.compactMap(UUID.init(uuidString:))
+            guard !uuids.isEmpty else {
+                pending.removeValue(forKey: app)
+                continue
+            }
+            do {
+                totalFiled += try fileImportedMeetingsOrThrow(app: app, ids: uuids, dataStore: dataStore, folders: folders)
+                pending.removeValue(forKey: app)
+            } catch {
+                NSLog("Resonant: retry filing for \(app) imports still failing: \(error.localizedDescription)")
+            }
+        }
+        savePendingImportFilingMap(pending, to: defaults)
+        return totalFiled
+    }
+
+    /// One-time pass for meetings imported before imports were filed, plus
+    /// ongoing retries for live imports whose initial filing failed.
     static func fileEarlierImportsOnce(dataStore: DataStore, folders: MeetingFolderStore, defaults: UserDefaults = .standard) {
         let key = "importedMeetingsFiledIntoFolders.v1"
-        guard !defaults.bool(forKey: key) else { return }
-        for app in foldersByImportApp.keys {
-            fileImportedMeetings(app: app, dataStore: dataStore, folders: folders)
+        if !defaults.bool(forKey: key) {
+            do {
+                for app in foldersByImportApp.keys {
+                    _ = try fileImportedMeetingsOrThrow(app: app, dataStore: dataStore, folders: folders)
+                }
+                defaults.set(true, forKey: key)
+                defaults.removeObject(forKey: pendingImportFilingDefaultsKey)
+            } catch {
+                // Keep catch-up filing pending so future launches retry.
+            }
+        } else {
+            _ = retryPendingImportFiling(dataStore: dataStore, folders: folders, defaults: defaults)
         }
-        defaults.set(true, forKey: key)
     }
 
     /// "com.tinyspeck.slackmacgap" → "Slack", from the installed app.

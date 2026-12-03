@@ -195,34 +195,50 @@ final class EmbeddingWeights: Sendable {
     let hiddenSize: Int
     private let data: Data
 
-    /// Load embedding weights from a binary file.
+    /// Load embedding weights from a binary file using read-only file mapping when safe.
     /// Format: uint32 vocabSize, uint32 hiddenSize, then float16[vocabSize * hiddenSize]
-    init(contentsOf url: URL) throws {
-        let fileData = try Data(contentsOf: url)
+    init(
+        contentsOf url: URL,
+        expectedVocabSize: Int = Qwen3AsrConfig.vocabSize,
+        expectedHiddenSize: Int = Qwen3AsrConfig.hiddenSize
+    ) throws {
+        let fileData = try Data(contentsOf: url, options: .mappedIfSafe)
         guard fileData.count >= 8 else {
             throw Qwen3AsrError.invalidVocabulary
         }
 
-        // Read header
-        let vocab = fileData.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
-        let hidden = fileData.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
+        // Read header (explicit little-endian unaligned loads)
+        let vocab = fileData.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+        }
+        let hidden = fileData.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+        }
         self.vocabSize = Int(vocab)
         self.hiddenSize = Int(hidden)
 
         // Validate against config
-        guard vocabSize == Qwen3AsrConfig.vocabSize else {
+        guard vocabSize == expectedVocabSize else {
             throw Qwen3AsrError.generationFailed(
-                "Embedding vocab size \(vocabSize) != config \(Qwen3AsrConfig.vocabSize)"
+                "Embedding vocab size \(vocabSize) != config \(expectedVocabSize)"
             )
         }
-        guard hiddenSize == Qwen3AsrConfig.hiddenSize else {
+        guard hiddenSize == expectedHiddenSize else {
             throw Qwen3AsrError.generationFailed(
-                "Embedding hidden size \(hiddenSize) != config \(Qwen3AsrConfig.hiddenSize)"
+                "Embedding hidden size \(hiddenSize) != config \(expectedHiddenSize)"
             )
+        }
+        guard vocabSize >= 0, hiddenSize >= 0 else {
+            throw Qwen3AsrError.generationFailed("Embedding dimensions out of range")
         }
 
-        // Verify file size
-        let expectedSize = 8 + vocabSize * hiddenSize * 2  // header + float16 data
+        // Verify file size using overflow-checked arithmetic
+        let (elementCount, elemOverflow) = vocabSize.multipliedReportingOverflow(by: hiddenSize)
+        let (payloadBytes, byteOverflow) = elementCount.multipliedReportingOverflow(by: 2)
+        let (expectedSize, sizeOverflow) = payloadBytes.addingReportingOverflow(8)
+        guard !elemOverflow, !byteOverflow, !sizeOverflow else {
+            throw Qwen3AsrError.generationFailed("Embedding file dimensions overflow")
+        }
         guard fileData.count == expectedSize else {
             throw Qwen3AsrError.generationFailed(
                 "Embedding file size mismatch: expected \(expectedSize), got \(fileData.count)"
@@ -235,28 +251,44 @@ final class EmbeddingWeights: Sendable {
     /// Get embedding vector for a token ID.
     /// Returns float32 array of length hiddenSize.
     func embedding(for tokenId: Int) -> [Float] {
+        guard hiddenSize > 0 else { return [] }
         guard tokenId >= 0, tokenId < vocabSize else {
             return [Float](repeating: 0, count: hiddenSize)
         }
 
         let offset = 8 + tokenId * hiddenSize * 2  // header + token offset (float16)
-        var result = [Float](repeating: 0, count: hiddenSize)
 
         #if arch(arm64)
-        data.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
-            let f16Ptr = ptr.baseAddress!.advanced(by: offset)
-                .assumingMemoryBound(to: Float16.self)
-
-            for i in 0..<hiddenSize {
-                result[i] = Float(f16Ptr[i])
+        return [Float](unsafeUninitializedCapacity: hiddenSize) { buffer, initializedCount in
+            data.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
+                guard let baseAddress = ptr.baseAddress else {
+                    buffer.initialize(repeating: 0)
+                    return
+                }
+                let rowPointer = baseAddress.advanced(by: offset)
+                if Int(bitPattern: rowPointer).isMultiple(of: MemoryLayout<Float16>.alignment) {
+                    let f16Ptr = rowPointer.assumingMemoryBound(to: Float16.self)
+                    for i in 0..<hiddenSize {
+                        buffer[i] = Float(f16Ptr[i])
+                    }
+                } else {
+                    for i in 0..<hiddenSize {
+                        let bits = UInt16(
+                            littleEndian: ptr.loadUnaligned(
+                                fromByteOffset: offset + (i * 2),
+                                as: UInt16.self
+                            )
+                        )
+                        buffer[i] = Float(Float16(bitPattern: bits))
+                    }
+                }
             }
+            initializedCount = hiddenSize
         }
         #else
         // Float16 is only available on Apple Silicon
         fatalError("Qwen3-ASR requires Apple Silicon (arm64)")
         #endif
-
-        return result
     }
 
     /// Get embeddings for multiple token IDs.

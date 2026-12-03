@@ -88,7 +88,9 @@ struct NotchContentView: View {
         .animation(NotchMotion.animation, value: coordinator.voiceMode)
 
         .animation(NotchMotion.animation, value: coordinator.showsHome)
+        .animation(NotchMotion.animation, value: coordinator.activeLearningPrompt?.id)
         .animation(NotchMotion.animation, value: overlayMode)
+        .animation(NotchMotion.animation, value: coordinator.activeModelTransfer != nil)
         .onChange(of: targetSize.width) { _, newWidth in
             withAnimation(newWidth > clipWidth ? NotchMotion.openWidthAnimation : closeAnimation) {
                 clipWidth = newWidth
@@ -136,67 +138,105 @@ struct NotchContentView: View {
         }
     }
 
+    /// The meeting ears (`MeetingIndicatorStyle.notch`): a recording dot and
+    /// the elapsed time left of the notch, the microphone (plus a speaker when
+    /// the call's audio is captured too) right of it. They never drop below the
+    /// menu bar, so a call's toolbar or shared screen stays clear. One click
+    /// opens the notes panel with Stop, Pause and Bookmark.
     @ViewBuilder
     private var meetingMinimalStrip: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { _ in
-            let activeSession = appState.meetingRecorderManager?.activeSession
-            let title = activeSession?.captureContext?.effectiveTitle ?? coordinator.meetingDetectedApp
-            let elapsed = appState.meetingRecorderManager?.recordingElapsed ?? coordinator.meetingElapsed
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let manager = appState.meetingRecorderManager
+            let elapsed = manager?.effectiveRecordingElapsed(now: context.date) ?? coordinator.meetingElapsed
+            let isPaused = manager?.isPaused ?? false
+            let micName = manager?.activeMicrophoneName
+            let shortMic = MeetingIndicatorLabel.shortMicrophoneName(
+                micName,
+                maxLength: NotchSizes.meetingEarMicrophoneLength
+            )
+            let capturesSystemAudio = manager.map { $0.isRecording && $0.captureMode == .onlineCall } ?? false
             let closedNotchSize = currentClosedNotchSize()
-            let sideWidth = NotchSizes.minimalStripSideWidth(for: closedNotchSize.height)
+            let earWidth = NotchSizes.meetingEarContentWidth(for: closedNotchSize)
 
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    Circle()
-                        .fill(.green)
-                        .frame(width: 7, height: 7)
-                        .shadow(color: .green.opacity(0.6), radius: 3)
-                        .frame(width: sideWidth, height: closedNotchSize.height)
-
-                    Spacer(minLength: 0)
-                }
-                .frame(height: closedNotchSize.height)
-
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Recording")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .lineLimit(1)
-
-                        if let title {
-                            Text(title)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.6))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.86)
-                                .truncationMode(.tail)
-                        }
-                    }
-                    .layoutPriority(1)
-
-                    Spacer(minLength: 8)
-
-                    Text(formatElapsed(elapsed))
+            HStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    MeetingRecordingDot(isPaused: isPaused)
+                    Text(MeetingIndicatorLabel.elapsed(elapsed))
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.78))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(isPaused ? 0.5 : 0.86))
                         .lineLimit(1)
-                        .layoutPriority(2)
+                        .fixedSize()
                 }
-                .padding(.top, 4)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-                .frame(maxWidth: .infinity, minHeight: NotchSizes.minimalTextRowHeight, alignment: .center)
-                .background(Color.white.opacity(0.035))
+                .frame(width: earWidth)
+
+                Color.clear
+                    .frame(width: closedNotchSize.width)
+
+                HStack(spacing: 4) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                    if let shortMic {
+                        Text(shortMic)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    if capturesSystemAudio {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(.white.opacity(0.62))
+                .frame(width: earWidth)
             }
+            .frame(height: closedNotchSize.height)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                appState.showActiveMeetingCompanion()
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(MeetingIndicatorLabel.accessibilityLabel(
+                elapsed: elapsed,
+                isPaused: isPaused,
+                microphoneName: micName,
+                capturesSystemAudio: capturesSystemAudio
+            ))
+            .accessibilityHint("Opens meeting notes and controls")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                appState.showActiveMeetingCompanion()
+            }
         }
     }
 
     @ViewBuilder
     private var minimalContent: some View {
-        if coordinator.isMeetingRecording && coordinator.isCompactState {
+        if coordinator.showsMeetingStrip {
             meetingMinimalStrip
+        } else if coordinator.showsLearningPromptInNotch,
+                  let prompt = coordinator.activeLearningPrompt {
+            WordLearningPromptCardView(
+                prompt: prompt,
+                countdown: coordinator.learningPromptCountdown,
+                isHovered: coordinator.isLearningPromptHovered,
+                style: .notchMinimal(closedNotchHeight: currentClosedNotchSize().height),
+                onAction: { action in
+                    coordinator.triggerLearningPromptAction(action, for: prompt.id)
+                },
+                onHoverChange: { hovered in
+                    coordinator.setLearningPromptHovered(hovered)
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        } else if case .idle = coordinator.state,
+                  let transfer = coordinator.activeModelTransfer {
+            NotchModelTransferContent(
+                transfer: transfer,
+                closedNotchHeight: currentClosedNotchSize().height
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         } else {
             let isError = coordinator.voiceMode == "error"
             let isProcessingDisplay = coordinator.voiceMode == "processing" || coordinator.isCommandThinking
@@ -205,7 +245,8 @@ struct NotchContentView: View {
 
             MinimalStrip(
                 mode: coordinator.voiceMode,
-                reactiveLevel: isProcessingDisplay ? nil : CGFloat(coordinator.audioLevel),
+                reactiveLevel: nil,
+                liveMeter: isProcessingDisplay ? nil : coordinator.liveMeter,
                 isProcessing: isProcessingDisplay,
                 progress: coordinator.processingProgress,
                 statusText: statusText,
@@ -218,6 +259,7 @@ struct NotchContentView: View {
                 hotMicLiveText: coordinator.hotMicLiveText,
                 recordingLiveText: coordinator.recordingLiveText,
                 recordingHint: coordinator.recordingHint,
+                recordingSelectionLabel: coordinator.recordingSelectionLabel,
                 recordingHold: recordingHoldLabel,
                 recordingHotkey: hotkeyName,
                 recordingMicInfo: coordinator.recordingMicInfo,
@@ -251,7 +293,8 @@ struct NotchContentView: View {
             .transition(.notchContentSwap)
         } else if coordinator.isHotMicActive {
             HotMicPanelContent(
-                reactiveLevel: CGFloat(coordinator.audioLevel),
+                reactiveLevel: 0,
+                liveMeter: coordinator.liveMeter,
                 liveText: coordinator.hotMicLiveText ?? "",
                 hotWord: appState.settingsManager.hotWord
             )
@@ -259,14 +302,35 @@ struct NotchContentView: View {
         } else if case .notice(let notice) = coordinator.state {
             NoticePanelContent(notice: notice)
                 .transition(.notchContentSwap)
+        } else if coordinator.showsLearningPromptInNotch,
+                  let prompt = coordinator.activeLearningPrompt {
+            WordLearningPromptCardView(
+                prompt: prompt,
+                countdown: coordinator.learningPromptCountdown,
+                isHovered: coordinator.isLearningPromptHovered,
+                style: .notchPanel,
+                onAction: { action in
+                    coordinator.triggerLearningPromptAction(action, for: prompt.id)
+                },
+                onHoverChange: { hovered in
+                    coordinator.setLearningPromptHovered(hovered)
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .transition(.notchContentSwap)
+        } else if case .idle = coordinator.state,
+                  let transfer = coordinator.activeModelTransfer {
+            NotchModelTransferContent(transfer: transfer, closedNotchHeight: nil)
+                .transition(.notchContentSwap)
         } else {
             let isCommandProcessing = coordinator.voiceMode == "command" && coordinator.isCommandThinking
             let orbMode = coordinator.voiceMode
             HStack(spacing: 18) {
                 ZStack(alignment: .bottomTrailing) {
-                    OriginalOrbView(
+                    LiveOriginalOrbView(
                         mode: orbMode,
-                        reactiveLevel: CGFloat(coordinator.audioLevel),
+                        liveMeter: coordinator.liveMeter,
+                        fallbackLevel: 0,
                         expression: nil,
                         customHue: appState.settingsManager.dictationOrbHue,
                         isDimmed: coordinator.isAudioInputSilent && !isCommandProcessing && coordinator.voiceMode != "processing"
@@ -297,7 +361,8 @@ struct NotchContentView: View {
                         browserURL: coordinator.targetBrowserURL
                     ),
                     statusText: statusText,
-                    reactiveLevel: coordinator.voiceMode == "processing" || coordinator.isCommandThinking ? nil : CGFloat(coordinator.audioLevel),
+                    reactiveLevel: nil,
+                    liveMeter: (coordinator.voiceMode == "processing" || coordinator.isCommandThinking) ? nil : coordinator.liveMeter,
                     isProcessing: coordinator.voiceMode == "processing" || coordinator.isCommandThinking,
                     progress: coordinator.processingProgress,
                     mode: orbMode,
@@ -351,6 +416,9 @@ struct NotchContentView: View {
             if let recordingHint = coordinator.recordingHint {
                 return recordingHint
             }
+            if mode == .dictation, let selectionLabel = coordinator.recordingSelectionLabel {
+                return selectionLabel
+            }
             // How it's held and which mic, e.g. "Holding fn · AirPods Pro".
             if let hold = recordingHoldLabel {
                 return [hold, coordinator.recordingMicInfo?.name].compactMap { $0 }.joined(separator: " · ")
@@ -396,17 +464,6 @@ struct NotchContentView: View {
         }
     }
 
-    private func formatElapsed(_ timeInterval: TimeInterval) -> String {
-        let totalSeconds = max(0, Int(timeInterval.rounded(.down)))
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let seconds = totalSeconds % 60
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
-        }
-        return String(format: "%d:%02d", minutes, seconds)
-    }
-
     private func bottomCornerRadius(for presentationStyle: NotchPresentationStyle) -> CGFloat {
         switch presentationStyle {
         case .compact:
@@ -415,12 +472,40 @@ struct NotchContentView: View {
             if case .error = coordinator.state {
                 return NotchSizes.openBottomCornerRadius
             }
+            if coordinator.showsLearningPromptInNotch {
+                return NotchSizes.openBottomCornerRadius
+            }
+            if case .idle = coordinator.state, coordinator.activeModelTransfer != nil {
+                return NotchSizes.openBottomCornerRadius
+            }
             // Tighter radius so the NotchShape clipShape doesn't eat into
             // the orb/spectrum content at the bottom corners.
             return 8
         case .panel:
             return NotchSizes.openBottomCornerRadius
         }
+    }
+}
+
+/// The meeting ears' recording dot: red while recording, a dim pause bar
+/// while paused. Static on purpose; the ticking clock already shows it's live,
+/// and a pulse beside the camera for an hour is hard to ignore.
+private struct MeetingRecordingDot: View {
+    let isPaused: Bool
+
+    var body: some View {
+        ZStack {
+            if isPaused {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.6))
+            } else {
+                Circle()
+                    .fill(Color(red: 1, green: 0.27, blue: 0.23))
+                    .frame(width: 7, height: 7)
+            }
+        }
+        .frame(width: 9, height: 9)
     }
 }
 
@@ -455,5 +540,60 @@ private struct NoticePanelContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
+    }
+}
+
+private struct NotchModelTransferContent: View {
+    let transfer: IndicatorModelTransferState
+    let closedNotchHeight: CGFloat?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                if transfer.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                Text(transfer.statusText)
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let progress = transfer.progress {
+                    Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+            }
+            if let progress = transfer.progress {
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.16))
+                    .frame(height: 3)
+                    .overlay(alignment: .leading) {
+                        GeometryReader { geo in
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.88))
+                                .frame(width: max(3, geo.size.width * CGFloat(min(max(progress, 0), 1))))
+                        }
+                    }
+                    .clipShape(Capsule(style: .continuous))
+            }
+            if let detail = transfer.detailText {
+                Text(detail)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.64))
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .padding(.top, closedNotchHeight.map { $0 + 6 } ?? 12)
+        .padding(.horizontal, 18)
+        .padding(.bottom, 12)
     }
 }

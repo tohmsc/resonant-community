@@ -61,6 +61,36 @@
 .md-pill-n { min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .md-pill-tag { color: var(--ink-3); font-size: 11.5px; white-space: nowrap; }
 .md-pill-tag::before { content: "·"; margin-right: 5px; }
+.md-pill.me { color: var(--ink-2); }
+@media (hover: hover) { .md-pill.me:hover { background: transparent; } }
+
+/* Inline 28px filing line directly under people pills */
+.md-filing { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); min-height: 28px; margin-top: var(--s-3); font-size: 12.5px; color: var(--ink-2); }
+.md-filing-meta { font-size: 12px; color: var(--ink-3); }
+.md-filing-reason { margin-left: auto; font-size: 12px; color: var(--ink-3); }
+@media (max-width: 520px) { .md-filing-reason { display: none; } }
+
+/* Where the meeting lives, under the people: automatic company folders, its folder, its
+   tags, topic tags it could get, and the Organize button. 24px chips, 4px apart, one calm row. */
+.md-org { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1); margin: var(--s-3) 0 0; }
+.md-chip { all: unset; box-sizing: border-box; max-width: 100%; display: inline-flex; align-items: center; gap: var(--s-1); height: var(--chip); padding: 0 var(--s-2); border-radius: 12px; font: 500 12px/1 var(--sans); color: var(--ink-2); background: var(--bg-3); transition: background-color .12s, color .12s; }
+.md-chip .ico { flex: none; width: 12px; height: 12px; color: var(--ink-3); }
+.md-chip .md-co { width: 14px; height: 14px; margin-left: calc(-1 * var(--s-1)); border-radius: 4px; }
+.md-chip-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (hover: hover) { button.md-chip:hover { color: var(--ink); background: var(--line-2); } }
+.md-chip.ghost, .md-org-btn { background: transparent; box-shadow: inset 0 0 0 1px var(--line-2); }
+.md-chip.ghost .ico { width: 10px; height: 10px; }
+.md-org-btn { color: var(--ink-2); }
+.md-org-btn[data-popup-open] { color: var(--ink); background: var(--bg-2); }
+.md-org-btn[aria-disabled="true"] { opacity: .6; }
+.md-chip:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+/* A tag: open its scope, or remove it. */
+.md-tag { padding: 0 var(--s-1) 0 0; }
+.md-tag-open { all: unset; height: 100%; display: inline-flex; align-items: center; padding: 0 var(--s-1) 0 var(--s-2); border-radius: 12px 0 0 12px; }
+.md-tag-x { all: unset; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: var(--ink-3); }
+.md-tag-x .ico { width: 10px; height: 10px; }
+@media (hover: hover) { .md-tag-open:hover { color: var(--ink); } .md-tag-x:hover { color: var(--ink); background: var(--line); } }
+.md-tag-open:focus-visible, .md-tag-x:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 .face.md-face { width: 20px; height: 20px; font-size: 8.5px; flex: none; box-shadow: none; }
 
 /* section labels: sentence case, quiet; content carries the weight */
@@ -128,12 +158,6 @@ button.md-ts:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px;
 .md-turn mark { background: color-mix(in oklab, var(--ink) 16%, transparent); color: var(--ink); border-radius: 3px; padding: 0 1px; }
 /* The turn an action item, bookmark or answer points at, briefly marked. */
 .md-turn.flash { background: color-mix(in oklab, var(--ink) 7%, transparent); transition-duration: .15s; }
-
-/* A person's face beside their name in the list header. */
-.face.h1-face { width: 30px; height: 30px; font-size: 11.5px; vertical-align: -5px; margin-right: 10px; box-shadow: none; }
-
-/* The person page: email under the name, aligned with the name past the face. */
-.person-email { margin: 4px 0 0 40px; font-size: 13px; color: var(--ink-3); }
 
 /* ── chat dock ──────────────────────────────────────────────────────────
    Pinned under the document: answers (when there are any) in a bounded,
@@ -238,8 +262,20 @@ button.md-cite:hover { color: var(--ink); background: var(--bg); box-shadow: ins
 /* ink-3 on the flash tint drops under 4.5:1; the stamp steps up to ink-2 while marked. */
 .md-turn.flash .md-ts { color: var(--ink-2); }
 
-/* A person's face beside their name in the list header. */
-.face.h1-face { width: var(--ctl-sm); height: var(--ctl-sm); font-size: 11px; vertical-align: top; margin: var(--s-h) var(--s-3) 0 0; box-shadow: none; } /* top-aligned: a letter mark's own baseline would drop it below the caps */
+/* Editable title, notes, interactive action items & speaker chips */
+.md-title-btn { all: unset; cursor: text; display: block; width: 100%; border-radius: 6px; }
+.md-title-btn:hover { background: color-mix(in oklch, var(--ink) 4%, transparent); }
+.md-title-edit { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line-2); border-radius: 8px; padding: 4px 8px; box-sizing: border-box; }
+.md-notes-edit { width: 100%; min-height: 96px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--bg); color: var(--ink); font: 13.5px/1.55 var(--sans); resize: vertical; box-sizing: border-box; }
+.md-notes-acts { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.md-box-btn { all: unset; box-sizing: border-box; cursor: pointer; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid var(--line-2); background: var(--bg); color: var(--on-fill); flex: none; margin-top: 2px; }
+.md-box-btn.done { background: var(--fill); border-color: var(--fill); }
+.md-box-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.md-spks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: var(--s-3); }
+.md-spk-chip { all: unset; box-sizing: border-box; cursor: pointer; height: 24px; padding: 0 9px; border-radius: 999px; font: 500 12px var(--sans); color: var(--ink-2); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
+.md-spk-chip:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2); }
+.md-spk-edit { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
-/* The person page: email under the name, aligned with the name past the face. */
-.person-email { margin: var(--s-1) 0 0 calc(var(--ctl-sm) + var(--s-3)); font-size: 13px; color: var(--ink-3); }
+/* Windows: Segoe UI Variable's descenders sit lower than SF Pro's, so a 1.0 line box
+   with overflow hidden clipped "g" and "y" in chip labels. Give the label a 16px line. */
+.platform-win .md-chip-n { line-height: 16px; }

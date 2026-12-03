@@ -58,4 +58,28 @@ final class DictationLatencyLoggerTests: XCTestCase {
         XCTAssertEqual(second.totalMs, 40)
         XCTAssertEqual(second.outcome, "cancelled")
     }
+
+    func testFormattedSummaryIncludesStartPathAndStreamingFields() {
+        var now = ContinuousClock.now
+        let session = DictationSession(id: UUID().uuidString.lowercased(), gesture: "hold", triggerUptime: 100.0)
+        session.recordAudio(at: 100.04)
+        _ = session.transition(to: .capturing, uptime: 100.05)
+        session.recordPartial(at: 100.25)
+        _ = session.transition(to: .finalizing, uptime: 101.0)
+        _ = session.transition(to: .delivering, uptime: 101.2)
+        session.recordDelivery(evidence: "verified", at: 101.25)
+
+        let logger = DictationLatencyLogger(targetBundleId: "com.apple.TextEdit", session: session, now: { now })
+        logger.streamingOutcome = "reused_stream"
+        now = now.advanced(by: .milliseconds(250))
+        _ = logger.finish(outcome: "success")
+
+        let summary = logger.formattedSummaryForTesting()
+        XCTAssertTrue(summary.contains("trig→audio=40ms"))
+        XCTAssertTrue(summary.contains("trig→partial=250ms"))
+        XCTAssertTrue(summary.contains("stop→final=200ms"))
+        XCTAssertTrue(summary.contains("stop→delivery=250ms"))
+        XCTAssertTrue(summary.contains("stream=reused_stream"))
+        XCTAssertTrue(summary.contains("evidence=verified"))
+    }
 }

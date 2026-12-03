@@ -15,6 +15,8 @@ final class AmbientClipboardWorkerTests: XCTestCase {
         XCTAssertEqual(baseline, .baseline(changeCount: initialCount))
         let unchanged = await reader.read(since: initialCount)
         XCTAssertNil(unchanged)
+        let unchangedResult = await reader.readResult(since: initialCount)
+        XCTAssertEqual(unchangedResult, .unchanged)
 
         pasteboard.clearContents()
         pasteboard.setString("meeting notes for Friday", forType: .string)
@@ -88,6 +90,8 @@ final class AmbientClipboardWorkerTests: XCTestCase {
         let reader = AmbientClipboardReader(worker: AmbientClipboardWorker(executableURL: nil))
         let outcome = await reader.read(since: nil)
         XCTAssertNil(outcome)
+        let result = await reader.readResult(since: nil)
+        XCTAssertEqual(result, .unavailable)
     }
 
     private func worker(for pasteboard: NSPasteboard) throws -> AmbientClipboardWorker {

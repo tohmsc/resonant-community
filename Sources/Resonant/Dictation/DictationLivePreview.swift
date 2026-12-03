@@ -34,7 +34,7 @@ final class DictationLivePreviewController {
     }
 
     static func isEligible(settings: SettingsManager, modelRegistry: ModelRegistry) -> Bool {
-        settings.liveTranscriptPreviewEnabled
+        (settings.liveTranscriptPreviewEnabled || (settings.liveFieldStreamingEnabled && settings.autoPasteEnabled))
             && (modelRegistry.active as? FluidAudioAdapter)?.isLoaded == true
     }
 

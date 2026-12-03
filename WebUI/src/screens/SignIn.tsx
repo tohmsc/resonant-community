@@ -3,6 +3,7 @@ import { OTPField } from "@base-ui/react/otp-field";
 import { siApple, siGithub, siGoogle, type SimpleIcon } from "simple-icons";
 import { call } from "../bridge";
 import { Mark } from "../components/Mark";
+import { thisDevice } from "../platform";
 
 // Sign in, in the app's monochrome language. Same flows as before (Swift's
 // AuthManager): Google / Apple / GitHub in the browser, an emailed code, or
@@ -116,7 +117,7 @@ export function SignIn() {
         {(step.kind === "start" || step.kind === "password") && (
           <>
             <h1 className="signin-h">Sign in to Resonant</h1>
-            <p className="signin-sub">Optional — Resonant is free, offline, and open source. Your dictations and meetings stay on this Mac.</p>
+            <p className="signin-sub">Optional — Resonant is free, offline, and open source. Your dictations and meetings stay on {thisDevice()}.</p>
 
             <div className="signin-providers">
               {providers.map((p) => (

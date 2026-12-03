@@ -264,11 +264,12 @@ final class AnthropicWorkspaceChatClient {
         return blocks
     }
 
-    private static let excludedChatToolNames: Set<String> = [
-        "save_meeting_refinement"
+    static let excludedChatToolNames: Set<String> = [
+        "save_meeting_refinement",
+        "get_personalization_memory"
     ]
 
-    private static var toolDefinitions: [[String: Any]] {
+    static var toolDefinitions: [[String: Any]] {
         WorkspaceTools.allTools
             .filter { !excludedChatToolNames.contains($0.name) }
             .map { tool in

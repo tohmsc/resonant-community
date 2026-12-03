@@ -126,6 +126,27 @@ enum NotchSizes {
     static func minimalStripHorizontalPadding(for closedSize: CGSize) -> CGFloat {
         max(0, (minimalStripWidth(for: closedSize) - minimalStripContentWidth(for: closedSize)) / 2)
     }
+
+    // MARK: Meeting ears
+
+    /// Each "ear" beside the hardware notch while a meeting records with the
+    /// notch indicator: room for a dot and "1:04:07" on the left, a mic glyph,
+    /// a short mic name and a speaker glyph on the right.
+    static let meetingEarWidth: CGFloat = 104
+    /// The longest microphone label an ear shows, ellipsis included.
+    static let meetingEarMicrophoneLength = 11
+
+    /// The meeting ears never grow below the menu bar, so they can't cover a
+    /// call's toolbar, a shared screen or browser tabs.
+    static func meetingStripSize(for closedSize: CGSize) -> CGSize {
+        CGSize(width: closedSize.width + meetingEarWidth * 2, height: closedSize.height + 1)
+    }
+
+    /// The width each ear's content gets inside the minimal strip's side padding.
+    static func meetingEarContentWidth(for closedSize: CGSize) -> CGFloat {
+        let inner = meetingStripSize(for: closedSize).width - minimalStripHorizontalPadding(for: closedSize) * 2
+        return max(0, (inner - closedSize.width) / 2)
+    }
 }
 
 enum NotchMotion {

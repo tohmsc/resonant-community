@@ -38,6 +38,8 @@ enum AppRuntime {
     static var hasHostedServices: Bool {
         hostedServicesConfiguration != nil
     }
+    /// The Resonant community on Discord, opened from the sidebar and Support.
+    static let communityURL = URL(string: "https://discord.gg/fC7KkyzsZw")!
     static let applicationsDirectoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
     static var userApplicationsDirectoryURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)

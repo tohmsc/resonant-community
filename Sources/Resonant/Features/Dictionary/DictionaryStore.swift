@@ -134,6 +134,7 @@ final class DictionaryStore {
         let isSuppressed: Bool
         let spokenIsRealWord: Bool
         let lastSeenAt: Date
+        let syncSourceDeviceID: String?
 
         init(word: DictionaryWord) {
             id = word.id
@@ -146,6 +147,7 @@ final class DictionaryStore {
             isSuppressed = word.isSuppressed
             spokenIsRealWord = word.spokenIsRealWord
             lastSeenAt = word.lastSeenAt
+            syncSourceDeviceID = word.syncSourceDeviceID
         }
     }
 
@@ -166,6 +168,7 @@ final class DictionaryStore {
     private let boostDecisionDecayer: BoostDecisionDecayer?
     private let boostCorrelationRecorder: BoostCorrelationRecorder
     @ObservationIgnored var onWordSuppressed: WordSuppressionObserver?
+    @ObservationIgnored var onWordDeleted: ((UUID) throws -> Void)?
     @ObservationIgnored var onVocabularyTermsChanged: VocabularyTermsObserver?
 
     private var regexCache: [String: NSRegularExpression] = [:]
@@ -227,10 +230,19 @@ final class DictionaryStore {
     func setup(store: DataStore) {
         dataStore = store
         let entries = store.fetch(FetchDescriptor<DictionaryWord>())
-        words = Dictionary(uniqueKeysWithValues: entries.map {
-            let clone = Self.cloneWord($0)
-            return (clone.spoken.lowercased(), clone)
-        })
+        var deduped: [String: DictionaryWord] = [:]
+        for entry in entries {
+            let clone = Self.cloneWord(entry)
+            let key = clone.spoken.lowercased()
+            if let existing = deduped[key] {
+                if max(clone.lastSeenAt, clone.createdAt) >= max(existing.lastSeenAt, existing.createdAt) {
+                    deduped[key] = clone
+                }
+            } else {
+                deduped[key] = clone
+            }
+        }
+        words = deduped
         dirtyWordIDs.removeAll()
         invalidateCaches()
         warmProperNounClassifications()
@@ -438,6 +450,8 @@ final class DictionaryStore {
            reversed.isAutoLearned,
            reversed.written.lowercased() == key {
             reversed.isSuppressed = true
+            reversed.lastSeenAt = Date()
+            reversed.syncSourceDeviceID = nil
             markDirty(reversed)
             notifyWordSuppressed(reversed)
             log.info("Suppressed correction '\(reversed.spoken)' → '\(reversed.written)' (user reversed)")
@@ -470,6 +484,8 @@ final class DictionaryStore {
                existing.isAutoLearned,
                existing.written.lowercased() == writtenKey {
                 existing.isSuppressed = true
+                existing.lastSeenAt = Date()
+                existing.syncSourceDeviceID = nil
                 markDirty(existing)
                 notifyWordSuppressed(existing)
                 log.info("Suppressed case preference '\(existing.spoken)' → '\(existing.written)' (user reversed)")
@@ -483,6 +499,7 @@ final class DictionaryStore {
             existing.isSuppressed = false
             existing.spokenIsRealWord = spokenIsRealWord
             existing.lastSeenAt = Date()
+            existing.syncSourceDeviceID = nil
             markDirty(existing)
             invalidateCaches()
             postAutoLearnedIfNewlyEligible(existing, wasEligible: false)
@@ -554,6 +571,8 @@ final class DictionaryStore {
             guard existing.isAutoLearned else { return }
             invalidatedWrittenForm = existing.written
             existing.isSuppressed = true
+            existing.lastSeenAt = Date()
+            existing.syncSourceDeviceID = nil
             markDirty(existing)
         } else {
             let word = DictionaryWord(
@@ -611,6 +630,7 @@ final class DictionaryStore {
                     word.isSuppressed = snapshot.isSuppressed
                     word.spokenIsRealWord = snapshot.spokenIsRealWord
                     word.lastSeenAt = snapshot.lastSeenAt
+                    word.syncSourceDeviceID = snapshot.syncSourceDeviceID
                 } else {
                     context.insert(Self.makeWord(from: snapshot))
                 }
@@ -642,6 +662,8 @@ final class DictionaryStore {
             existing.written = trimmedWritten
             existing.isAutoLearned = false
             existing.isSuppressed = false
+            existing.lastSeenAt = Date()
+            existing.syncSourceDeviceID = nil
             markDirty(existing)
             invalidateCaches()
         } else {
@@ -687,6 +709,7 @@ final class DictionaryStore {
         if newKey != oldKey,
            let collision = words[newKey],
            collision.id != existing.id {
+            do { try onWordDeleted?(existing.id) } catch { return }
             invalidatedCandidates.append(collision.written)
             words.removeValue(forKey: oldKey)
             dirtyWordIDs.remove(existing.id)
@@ -695,6 +718,8 @@ final class DictionaryStore {
             collision.written = trimmedWritten
             collision.isAutoLearned = false
             collision.isSuppressed = false
+            collision.lastSeenAt = Date()
+            collision.syncSourceDeviceID = nil
             markDirty(collision)
         } else {
             if newKey != oldKey {
@@ -705,6 +730,8 @@ final class DictionaryStore {
             existing.written = trimmedWritten
             existing.isAutoLearned = false
             existing.isSuppressed = false
+            existing.lastSeenAt = Date()
+            existing.syncSourceDeviceID = nil
             markDirty(existing)
         }
 
@@ -743,7 +770,9 @@ final class DictionaryStore {
     func remove(spoken: String) {
         guard !isWorkspaceWriteSuspended else { return }
         let key = spoken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let word = words.removeValue(forKey: key) {
+        if let word = words[key] {
+            do { try onWordDeleted?(word.id) } catch { return }
+            words.removeValue(forKey: key)
             let invalidatedWrittenForm = word.written
             invalidateCaches()
             dirtyWordIDs.remove(word.id)
@@ -775,6 +804,8 @@ final class DictionaryStore {
         guard let entry = words[key] else { return }
         let invalidatedWrittenForm = entry.written
         entry.isSuppressed = true
+        entry.lastSeenAt = Date()
+        entry.syncSourceDeviceID = nil
         markDirty(entry)
         notifyWordSuppressed(entry)
         schedulePersistence { store in await store.saveChanges() }
@@ -914,6 +945,27 @@ final class DictionaryStore {
                         context.insert(Self.makeWord(from: snapshot))
                     }
                 }
+            }
+        }
+    }
+
+    var canApplySyncedWords: Bool {
+        !isWorkspaceWriteSuspended && dirtyWordIDs.isEmpty && persistenceTasks.isEmpty && activePersistenceCount == 0
+    }
+
+    /// Incoming rows replace the in-memory dictionary. Finish local edits first so reload
+    /// cannot discard a pending correction or let an older background save overwrite the peer.
+    func flushForSync() async throws {
+        guard !isWorkspaceWriteSuspended else { throw CancellationError() }
+        for task in Array(persistenceTasks.values) { await task.value }
+        if activePersistenceCount > 0 {
+            await withCheckedContinuation { persistenceDrainWaiters.append($0) }
+        }
+        try Task.checkCancellation()
+        if !dirtyWordIDs.isEmpty {
+            await saveChanges()
+            if !dirtyWordIDs.isEmpty {
+                throw LocalSyncPersistenceError.saveFailed("Local dictionary edits are pending.")
             }
         }
     }
@@ -1094,7 +1146,8 @@ final class DictionaryStore {
             isAutoLearned: snapshot.isAutoLearned,
             isSuppressed: snapshot.isSuppressed,
             spokenIsRealWord: snapshot.spokenIsRealWord,
-            lastSeenAt: snapshot.lastSeenAt
+            lastSeenAt: snapshot.lastSeenAt,
+            syncSourceDeviceID: snapshot.syncSourceDeviceID
         )
     }
 

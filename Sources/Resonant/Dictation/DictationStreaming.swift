@@ -1,6 +1,8 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import CryptoKit
 import Foundation
+import os
 
 protocol DictationStreamingDecoder: Sendable {
     func append(_ samples: [Float]) async throws -> String
@@ -16,6 +18,8 @@ protocol StreamingDictationTranscriber: Transcriber {
 /// invalidates the stream instead of dropping samples; the recording remains
 /// authoritative. No per-buffer Tasks or unbounded AsyncStreams are created.
 final class DictationStreamingAudioBuffer: @unchecked Sendable {
+    static let defaultCapacity = 4 * 16_000
+
     private let lock = NSLock()
     private let capacity: Int
     private var samples: [Float] = []
@@ -23,7 +27,7 @@ final class DictationStreamingAudioBuffer: @unchecked Sendable {
     private var sealed = false
     private var overflow = false
     private var firstUptime: TimeInterval?
-    init(capacity: Int = 4 * 16_000) { self.capacity = capacity }
+    init(capacity: Int = DictationStreamingAudioBuffer.defaultCapacity) { self.capacity = capacity }
 
     var isEnabled: Bool { lock.withLock { enabled && !sealed && !overflow } }
     var firstAudioUptime: TimeInterval? { lock.withLock { firstUptime } }
@@ -47,6 +51,24 @@ final class DictationStreamingAudioBuffer: @unchecked Sendable {
             samples.append(contentsOf: chunk)
         }
     }
+    /// Converts 16-bit little-endian PCM to canonical Float32 (`Float(s) / 32_768`,
+    /// exact power-of-two scaling) and appends to the bounded streaming queue.
+    func appendInt16(_ chunk: UnsafeBufferPointer<Int16>, uptime: TimeInterval) {
+        guard !chunk.isEmpty else { return }
+        var canonical = [Float](repeating: 0, count: chunk.count)
+        if let base = chunk.baseAddress {
+            vDSP_vflt16(base, 1, &canonical, 1, vDSP_Length(chunk.count))
+            var scale: Float = 1.0 / 32_768.0
+            vDSP_vsmul(canonical, 1, &scale, &canonical, 1, vDSP_Length(chunk.count))
+        }
+        append(canonical, uptime: uptime)
+    }
+    func invalidate() {
+        lock.withLock {
+            overflow = true
+            samples = []
+        }
+    }
     func take(maximum: Int = 8_960, keepingTail: Int = 8_000) -> [Float]? {
         lock.withLock {
             guard enabled, !overflow, !sealed else { return nil }
@@ -67,6 +89,8 @@ final class DictationStreamingAudioBuffer: @unchecked Sendable {
 /// The unprocessed tail is read from that same finalized recording.
 @MainActor
 final class DictationStreamingController {
+    private static let log = Logger.resonant("DictationStreaming")
+
     private struct Progress: Sendable {
         let decoder: any DictationStreamingDecoder
         let count: Int
@@ -95,6 +119,7 @@ final class DictationStreamingController {
                 decoder = stream
                 var count = 0
                 var hash = SHA256()
+                var loggedFirstPartial = false
                 while !buffer.isSealed {
                     try Task.checkCancellation()
                     guard buffer.isValid else { throw StreamingFailure.discontinuousAudio }
@@ -103,6 +128,10 @@ final class DictationStreamingController {
                         samples.withUnsafeBytes { hash.update(bufferPointer: $0) }
                         count += samples.count
                         if !Task.isCancelled, self?.generation == id, !partial.isEmpty {
+                            if !loggedFirstPartial {
+                                loggedFirstPartial = true
+                                Self.log.info("Streaming first partial len=\(partial.count, privacy: .public) samples=\(count, privacy: .public)")
+                            }
                             self?.onPartial?(partial)
                         }
                     } else {
@@ -114,7 +143,10 @@ final class DictationStreamingController {
                 return Progress(decoder: stream, count: count, digest: Data(hash.finalize()))
             } catch {
                 await decoder?.cancel()
-                if self?.generation == id { self?.lastOutcome = "fallback_stream_error" }
+                if self?.generation == id {
+                    self?.lastOutcome = "fallback_stream_error"
+                    Self.log.info("Streaming fallback_stream_error")
+                }
                 return nil
             }
         }
@@ -178,7 +210,9 @@ final class DictationStreamingController {
         } catch {
             await progress.decoder.cancel()
             if generation == id {
-                lastOutcome = error is StreamingFailure ? "fallback_audio_mismatch" : "fallback_finish_error"
+                let outcome = error is StreamingFailure ? "fallback_audio_mismatch" : "fallback_finish_error"
+                lastOutcome = outcome
+                Self.log.info("Streaming \(outcome, privacy: .public)")
             }
             return nil
         }

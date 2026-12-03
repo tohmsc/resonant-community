@@ -248,9 +248,11 @@ enum DictationAsyncDeadline {
 /// dominant "model_not_ready" failures are bursts right after launch/wake where
 /// the model becomes ready seconds later.
 enum DictationModelReadinessPolicy {
-    /// Bound on the post-stop wait for an in-flight model preparation. Loads
-    /// settle in seconds; multi-minute downloads are still rejected at start.
-    static let stopWaitSeconds: TimeInterval = 20
+    /// Bound on the post-stop wait for an in-flight model preparation. First-time
+    /// CoreML compilation for newly selected models (Cohere, Qwen3, Parakeet Ultra)
+    /// can take well over 20s; waiting here keeps the capture's audio safe instead
+    /// of timing out or racing a duplicate load.
+    static let stopWaitSeconds: TimeInterval = 90
     static let pollIntervalNanoseconds: UInt64 = 50_000_000
 
     enum StartDisposition: Equatable {

@@ -56,6 +56,58 @@ struct OriginalModeIconBadge: View {
     }
 }
 
+struct LiveOriginalOrbView: View {
+    let mode: String
+    let liveMeter: NotchLiveMeterModel?
+    var fallbackLevel: CGFloat = 0
+    let expression: ExpressionType?
+    var customHue: Double? = nil
+    var isDimmed: Bool = false
+
+    var body: some View {
+        OriginalOrbView(
+            mode: mode,
+            reactiveLevel: liveMeter.map { CGFloat($0.audioLevel) } ?? fallbackLevel,
+            expression: expression,
+            customHue: customHue,
+            isDimmed: isDimmed
+        )
+    }
+}
+
+struct LiveOriginalWaveformView: View {
+    let liveMeter: NotchLiveMeterModel?
+    var fallbackLevel: CGFloat? = nil
+    let accentColor: NSColor
+
+    var body: some View {
+        OriginalWaveformView(
+            reactiveLevel: liveMeter.map { CGFloat($0.audioLevel) } ?? fallbackLevel,
+            accentColor: accentColor
+        )
+    }
+}
+
+private struct LiveOriginalCompactSpectrumView: View {
+    let mode: String
+    let liveMeter: NotchLiveMeterModel?
+    var fallbackLevel: CGFloat? = nil
+    let isProcessing: Bool
+    let progress: Double
+    var customHue: Double? = nil
+
+    var body: some View {
+        let level: CGFloat? = isProcessing ? nil : (liveMeter.map { CGFloat($0.audioLevel) } ?? fallbackLevel)
+        OriginalCompactSpectrumView(
+            mode: mode,
+            reactiveLevel: level,
+            isProcessing: isProcessing,
+            progress: progress,
+            customHue: customHue
+        )
+    }
+}
+
 struct OriginalOrbView: View {
     let mode: String
     let reactiveLevel: CGFloat
@@ -236,6 +288,7 @@ struct OriginalTranscriptPanel: View {
     let title: String
     let statusText: String
     let reactiveLevel: CGFloat?
+    var liveMeter: NotchLiveMeterModel? = nil
     let isProcessing: Bool
     let progress: Double
     let mode: String
@@ -255,7 +308,8 @@ struct OriginalTranscriptPanel: View {
                     RecordingMicChip(
                         info: micInfo,
                         isAudioSilent: isAudioSilent,
-                        tooltipEdge: .below
+                        tooltipEdge: .below,
+                        display: .glyphUnlessProblem
                     )
                 }
                 if isLocked {
@@ -270,8 +324,9 @@ struct OriginalTranscriptPanel: View {
                 OriginalProcessingBand(progress: progress)
                     .frame(height: 44)
             } else {
-                OriginalWaveformView(
-                    reactiveLevel: reactiveLevel,
+                LiveOriginalWaveformView(
+                    liveMeter: liveMeter,
+                    fallbackLevel: reactiveLevel,
                     accentColor: NSColor(originalModeAccentColor(for: mode))
                 )
                 .frame(height: 44)
@@ -385,8 +440,15 @@ func notchIssuePresentation(
 ) -> NotchIssuePresentation {
     var presentation = baseNotchIssuePresentation(message: message, subtype: subtype)
     // A surviving failed clip makes "try the words again" the primary action
-    // for recognition/model failures — more direct than a settings deep link.
-    if offersRetry, subtype == .transcription || subtype == .model {
+    // for recognition/model failures — more direct than a settings deep link,
+    // unless the active model is still downloading/loading or failed preparation.
+    let skipsClipRetry = subtype == .model && (
+        DictationModelDownloadGuidance.isWaitingMessage(message)
+            || DictationModelDownloadGuidance.parsePreparationFailurePhase(message) != nil
+            || message.lowercased().contains("loading")
+            || message.lowercased().contains("preparing")
+    )
+    if offersRetry, subtype == .transcription || (subtype == .model && !skipsClipRetry) {
         presentation.actionLabel = "Retry"
         presentation.performsRetry = true
     }
@@ -433,12 +495,39 @@ private func baseNotchIssuePresentation(
     }
 
     if subtype == .model || lowered.contains("model") {
+        if let downloading = DictationModelDownloadGuidance.parseDownloading(message) {
+            return NotchIssuePresentation(
+                icon: "arrow.down.circle.fill",
+                title: DictationModelDownloadGuidance.notchTitle(for: downloading),
+                detail: DictationModelDownloadGuidance.notchDetail(for: downloading),
+                actionLabel: "Models",
+                tint: .blue.opacity(0.9)
+            )
+        }
+        if let loading = DictationModelDownloadGuidance.parseLoading(message) {
+            return NotchIssuePresentation(
+                icon: "cpu",
+                title: DictationModelDownloadGuidance.loadingNotchTitle(for: loading),
+                detail: DictationModelDownloadGuidance.loadingNotchDetail(for: loading),
+                actionLabel: nil,
+                tint: .blue.opacity(0.9)
+            )
+        }
+        if let failedPhase = DictationModelDownloadGuidance.parsePreparationFailurePhase(message) {
+            return NotchIssuePresentation(
+                icon: "exclamationmark.triangle.fill",
+                title: failedPhase == .download ? "Model download failed" : "Model couldn't finish setup",
+                detail: "Open Speech Models to try again.",
+                actionLabel: "Models",
+                tint: .red.opacity(0.88)
+            )
+        }
         let isLoading = lowered.contains("loading") || lowered.contains("preparing")
         return NotchIssuePresentation(
             icon: "cpu",
             title: isLoading ? "Loading local model" : "Model not ready",
-            detail: isLoading ? "Dictation will work as soon as it is ready." : "Open Dictation settings or retry in a moment.",
-            actionLabel: isLoading ? nil : "Settings",
+            detail: isLoading ? "Dictation will work as soon as it is ready." : "Open Speech Models or retry in a moment.",
+            actionLabel: isLoading ? nil : "Models",
             tint: .blue.opacity(0.9)
         )
     }
@@ -548,6 +637,7 @@ struct MinimalStrip: View {
 
     let mode: String
     let reactiveLevel: CGFloat?
+    var liveMeter: NotchLiveMeterModel? = nil
     let isProcessing: Bool
     let progress: Double
     let statusText: String
@@ -560,6 +650,7 @@ struct MinimalStrip: View {
     let hotMicLiveText: String?
     let recordingLiveText: String?
     var recordingHint: String? = nil
+    var recordingSelectionLabel: String? = nil
     /// "Holding fn · release to paste" / "Hands-free · tap fn to stop".
     var recordingHold: String? = nil
     /// The hotkey's name inside `recordingHold`, drawn as a keycap.
@@ -583,7 +674,8 @@ struct MinimalStrip: View {
             isHotMic: isHotMic,
             hotMicLiveText: hotMicLiveText,
             recordingLiveText: recordingLiveText,
-            recordingHint: recordingHint
+            recordingHint: recordingHint,
+            recordingSelectionLabel: recordingSelectionLabel
         )
         let resolvedRow = resolvedBelowNotchRow(
             isCommandListening: isCommandListening,
@@ -591,15 +683,17 @@ struct MinimalStrip: View {
         )
         let textRow = resolvedRow?.text
         let isHintRow = resolvedRow?.isHint == true
+        let isSelectionBadgeRow = resolvedRow?.isSelectionBadge == true
 
         VStack(spacing: 0) {
             // Top row: non-text controls flanking the hardware notch.
             if !isError && !isNotice {
                 HStack(spacing: 0) {
                     ZStack(alignment: .bottomTrailing) {
-                        OriginalOrbView(
+                        LiveOriginalOrbView(
                             mode: visualMode,
-                            reactiveLevel: reactiveLevel ?? 0,
+                            liveMeter: isProcessing ? nil : liveMeter,
+                            fallbackLevel: reactiveLevel ?? 0,
                             expression: nil,
                             customHue: appState.settingsManager.dictationOrbHue,
                             isDimmed: isAudioSilent && !isProcessing
@@ -625,9 +719,10 @@ struct MinimalStrip: View {
                         Spacer(minLength: 0)
                             .frame(width: sideWidth, height: orbSize, alignment: .center)
                     } else {
-                        OriginalCompactSpectrumView(
+                        LiveOriginalCompactSpectrumView(
                             mode: visualMode,
-                            reactiveLevel: reactiveLevel,
+                            liveMeter: isProcessing ? nil : liveMeter,
+                            fallbackLevel: reactiveLevel,
                             isProcessing: isProcessing,
                             progress: progress,
                             customHue: appState.settingsManager.dictationOrbHue
@@ -646,7 +741,7 @@ struct MinimalStrip: View {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: notice.icon)
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.blue.opacity(0.9))
+                        .foregroundStyle(notice.icon == "checkmark.circle.fill" ? Color.green.opacity(0.9) : Color.blue.opacity(0.9))
                         .frame(width: 18)
 
                     VStack(alignment: .leading, spacing: 3) {
@@ -660,8 +755,9 @@ struct MinimalStrip: View {
                             Text(detail)
                                 .font(.system(size: 11, weight: .medium, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.68))
-                                .lineLimit(1)
+                                .lineLimit(2)
                                 .minimumScaleFactor(0.86)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 
@@ -683,10 +779,20 @@ struct MinimalStrip: View {
                                 Image(systemName: textRow.localizedCaseInsensitiveContains("no voice") ? "mic.slash.fill" : "exclamationmark.triangle.fill")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(.orange.opacity(0.95))
+                            } else if isSelectionBadgeRow {
+                                Image(systemName: "text.cursor")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Color(red: 0.45, green: 0.72, blue: 1.0).opacity(0.95))
                             }
                             Text(textRow)
                                 .font(.system(size: 11, weight: .medium, design: .rounded))
-                                .foregroundStyle(isHintRow ? .orange.opacity(0.95) : .white.opacity(0.72))
+                                .foregroundStyle(
+                                    isHintRow
+                                        ? .orange.opacity(0.95)
+                                        : (isSelectionBadgeRow
+                                            ? Color(red: 0.76, green: 0.89, blue: 1.0).opacity(0.95)
+                                            : .white.opacity(0.72))
+                                )
                                 .lineLimit(2)
                                 .minimumScaleFactor(0.86)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -699,7 +805,9 @@ struct MinimalStrip: View {
                             hotkey: recordingHotkey,
                             micInfo: recordingMicInfo,
                             isAudioSilent: isAudioSilent,
-                            tooltipEdge: .below
+                            tooltipEdge: .below,
+                            micDisplay: .glyphUnlessProblem,
+                            micHasProblem: isHintRow
                         )
                     }
                 }
@@ -736,8 +844,9 @@ struct MinimalStrip: View {
                             Text(detail)
                                 .font(.system(size: 11, weight: .medium, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.68))
-                                .lineLimit(1)
+                                .lineLimit(2)
                                 .minimumScaleFactor(0.86)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 
@@ -838,6 +947,7 @@ struct MinimalStrip: View {
     struct BelowNotchRow: Equatable {
         let text: String
         let isHint: Bool
+        var isSelectionBadge: Bool = false
     }
 
     static func belowNotchRow(
@@ -848,7 +958,8 @@ struct MinimalStrip: View {
         isHotMic: Bool,
         hotMicLiveText: String?,
         recordingLiveText: String?,
-        recordingHint: String?
+        recordingHint: String?,
+        recordingSelectionLabel: String? = nil
     ) -> BelowNotchRow? {
         guard !isError, !hasNotice else { return nil }
 
@@ -875,6 +986,12 @@ struct MinimalStrip: View {
            let recordingHint = recordingHint?.trimmingCharacters(in: .whitespacesAndNewlines),
            !recordingHint.isEmpty {
             return BelowNotchRow(text: recordingHint, isHint: true)
+        }
+
+        if mode == "listening",
+           let selectionLabel = recordingSelectionLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !selectionLabel.isEmpty {
+            return BelowNotchRow(text: selectionLabel, isHint: false, isSelectionBadge: true)
         }
 
         if mode == "success" {
@@ -955,12 +1072,71 @@ enum RecordingKeycapTokenizer {
     }
 }
 
+/// Which side of its anchor a floating tooltip prefers. It flips to the
+/// opposite side only when the preferred one would run off the screen.
 enum FloatingTooltipEdge: Equatable, Sendable {
     case above
     case below
+    /// Beside the anchor, vertically centred: for indicators on a screen's
+    /// left or right edge, where above/below would cover the indicator's column.
+    case left
+    case right
+}
+
+/// Where a floating tooltip card goes (pure, unit-tested). All rects are in
+/// AppKit screen coordinates (origin bottom-left).
+enum FloatingTooltipPlacement {
+    static let anchorGap: CGFloat = 6
+
+    /// The card's origin: on `edge` of `anchor`, `gap` away, centred on the
+    /// anchor along the other axis, flipped when the preferred side doesn't
+    /// fit, and always clamped inside `clampRect` so it is never clipped.
+    static func cardOrigin(
+        cardSize: CGSize,
+        anchor: CGRect,
+        edge: FloatingTooltipEdge,
+        clampRect: CGRect,
+        gap: CGFloat = anchorGap
+    ) -> CGPoint {
+        let maxX = max(clampRect.minX, clampRect.maxX - cardSize.width)
+        let maxY = max(clampRect.minY, clampRect.maxY - cardSize.height)
+        func clampX(_ x: CGFloat) -> CGFloat { min(max(x, clampRect.minX), maxX) }
+        func clampY(_ y: CGFloat) -> CGFloat { min(max(y, clampRect.minY), maxY) }
+
+        switch edge {
+        case .above, .below:
+            let x = clampX(round(anchor.midX - cardSize.width / 2))
+            let aboveY = round(anchor.maxY + gap)
+            let belowY = round(anchor.minY - gap - cardSize.height)
+            let fitsAbove = aboveY + cardSize.height <= clampRect.maxY
+            let fitsBelow = belowY >= clampRect.minY
+            let y: CGFloat
+            if edge == .above {
+                y = (fitsAbove || !fitsBelow) ? aboveY : belowY
+            } else {
+                y = (fitsBelow || !fitsAbove) ? belowY : aboveY
+            }
+            return CGPoint(x: x, y: clampY(y))
+        case .left, .right:
+            let y = clampY(round(anchor.midY - cardSize.height / 2))
+            let rightX = round(anchor.maxX + gap)
+            let leftX = round(anchor.minX - gap - cardSize.width)
+            let fitsRight = rightX + cardSize.width <= clampRect.maxX
+            let fitsLeft = leftX >= clampRect.minX
+            let x: CGFloat
+            if edge == .right {
+                x = (fitsRight || !fitsLeft) ? rightX : leftX
+            } else {
+                x = (fitsLeft || !fitsRight) ? leftX : rightX
+            }
+            return CGPoint(x: clampX(x), y: y)
+        }
+    }
 }
 
 struct DarkHudMaterialBackground: NSViewRepresentable {
+    var cornerRadius: CGFloat? = nil
+
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = .hudWindow
@@ -969,16 +1145,61 @@ struct DarkHudMaterialBackground: NSViewRepresentable {
         view.appearance = NSAppearance(named: .darkAqua)
         view.wantsLayer = true
         view.layer?.masksToBounds = true
+        applyCornerRadius(to: view)
         return view
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        applyCornerRadius(to: nsView)
+    }
+
+    private func applyCornerRadius(to view: NSVisualEffectView) {
+        guard let cornerRadius else { return }
+        view.wantsLayer = true
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
+    }
 }
 
+/// How much of the mic chip shows its name.
+enum MicChipDisplay: Equatable, Sendable {
+    /// Glyph and short name, always.
+    case name
+    /// Glyph and short name at the start of a recording (and whenever the mic
+    /// changes), then the glyph alone. A fallback mic keeps its name.
+    case revealThenCollapse
+    /// Glyph only; the name lives in the hover tooltip.
+    case glyph
+    /// The notch's rule: the glyph, with the name in the instant hover
+    /// tooltip; the name moves inside the chip only while there's a problem
+    /// (a fallback mic, or a live mic warning). See `MicChipDisplay.showsName`.
+    case glyphUnlessProblem
+
+    /// Whether the chip spells out the mic's name (pure, unit-tested).
+    func showsName(isRevealed: Bool, isFallback: Bool, hasProblem: Bool) -> Bool {
+        switch self {
+        case .name: true
+        case .glyph: false
+        case .revealThenCollapse: isRevealed || isFallback
+        case .glyphUnlessProblem: isFallback || hasProblem
+        }
+    }
+}
+
+/// Which mic is recording: a mic glyph and a short device name, capped so a
+/// long name can't stretch its strip. A fallback tints the glyph orange.
+/// Hovering shows the compact mic card at once.
 struct RecordingMicChip: View {
     let info: RecordingMicrophoneInfo
     var isAudioSilent: Bool = false
     var tooltipEdge: FloatingTooltipEdge = .below
+    var display: MicChipDisplay = .name
+    /// A live mic warning is showing (e.g. "No voice yet"): `.glyphUnlessProblem` names the mic.
+    var hasProblem: Bool = false
+    var maxNameWidth: CGFloat = 120
+
+    static let revealDuration: Duration = .milliseconds(2400)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -986,7 +1207,23 @@ struct RecordingMicChip: View {
     @State private var anchorScreenRect: CGRect = .zero
     @State private var isTooltipVisible = false
     @State private var allowsNameTransition = false
+    @State private var isRevealed = true
     @State private var hoverToken = UUID()
+
+    private var showsName: Bool {
+        display.showsName(isRevealed: isRevealed, isFallback: info.isFallback, hasProblem: hasProblem)
+    }
+
+    private var micGlyphStyle: Color {
+        if MicSwitcherPolicy.glyphIsWarning(info) {
+            return Color.orange.opacity(isAudioSilent ? 0.55 : 1)
+        }
+        return .white.opacity(isAudioSilent ? 0.32 : 0.62)
+    }
+
+    private var collapseAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.3, bounce: 0)
+    }
 
     var body: some View {
         let nameTransition: AnyTransition = reduceMotion
@@ -998,30 +1235,33 @@ struct RecordingMicChip: View {
         let nameAnimation: Animation = reduceMotion
             ? .easeOut(duration: 0.18)
             : .spring(response: 0.28, dampingFraction: 0.9)
+        let collapseTransition: AnyTransition = reduceMotion
+            ? .opacity
+            : .opacity.combined(with: .scale(scale: 0.9, anchor: .leading))
 
         HStack(spacing: 4) {
+            // A fallback mic gets one quiet cue: an orange glyph (no dot).
             Image(systemName: "mic.fill")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(isAudioSilent ? .white.opacity(0.32) : .white.opacity(0.62))
+                .foregroundStyle(micGlyphStyle)
 
-            if info.isFallback {
-                Circle()
-                    .fill(Color.orange.opacity(0.92))
-                    .frame(width: 4.5, height: 4.5)
+            if showsName {
+                ZStack(alignment: .leading) {
+                    Text(MicLabelFormatter.compactName(info.name))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .id(info.name)
+                        .transition(allowsNameTransition ? nameTransition : .identity)
+                }
+                .frame(maxWidth: maxNameWidth, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(isAudioSilent ? .white.opacity(0.46) : .white.opacity(0.76))
+                .clipped()
+                .transition(collapseTransition)
             }
-
-            ZStack(alignment: .leading) {
-                Text(info.name)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .id(info.name)
-                    .transition(allowsNameTransition ? nameTransition : .identity)
-            }
-            .foregroundStyle(isAudioSilent ? .white.opacity(0.46) : .white.opacity(0.76))
-            .clipped()
         }
         .font(.system(size: 10, weight: .medium))
-        .padding(.horizontal, 6.5)
+        .padding(.horizontal, showsName ? 6.5 : 4.5)
         .padding(.vertical, 2.5)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -1037,55 +1277,72 @@ struct RecordingMicChip: View {
                     anchorScreenRect = screenRect
                 }
                 isHovered = hovering
+                // Tooltips show at once: no hover delay, no fade-in.
+                if hovering {
+                    showTooltip(for: info)
+                } else {
+                    hideTooltip()
+                }
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(info.tooltip)
+        .accessibilityAction(named: "Change microphone") {
+            MicSwitcherPopoverController.shared.openPicker(
+                info,
+                anchorScreenRect: anchorScreenRect,
+                edge: tooltipEdge,
+                owner: hoverToken
+            )
+        }
         .animation(allowsNameTransition ? nameAnimation : nil, value: info.name)
         .animation(.easeOut(duration: 0.15), value: isHovered)
         .animation(.easeInOut(duration: isAudioSilent ? 0.35 : 0.16), value: isAudioSilent)
-        .task(id: isHovered) {
-            guard isHovered else {
-                isTooltipVisible = false
-                FloatingTooltipPresenter.shared.hide(token: hoverToken)
-                return
+        .task(id: info.name) {
+            guard display == .revealThenCollapse else { return }
+            if !isRevealed {
+                withAnimation(collapseAnimation) { isRevealed = true }
             }
-            try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled, isHovered, !anchorScreenRect.isEmpty else { return }
-            isTooltipVisible = true
-            FloatingTooltipPresenter.shared.show(
-                title: info.name,
-                subtitle: info.reason,
-                isFallback: info.isFallback,
-                anchorScreenRect: anchorScreenRect,
-                preferredEdge: tooltipEdge,
-                token: hoverToken
-            )
+            try? await Task.sleep(for: Self.revealDuration)
+            guard !Task.isCancelled else { return }
+            withAnimation(collapseAnimation) { isRevealed = false }
         }
         .onChange(of: info.name) { _, _ in
             allowsNameTransition = true
         }
         .onChange(of: info) { _, newInfo in
-            guard isHovered, isTooltipVisible, !anchorScreenRect.isEmpty else { return }
-            FloatingTooltipPresenter.shared.show(
-                title: newInfo.name,
-                subtitle: newInfo.reason,
-                isFallback: newInfo.isFallback,
-                anchorScreenRect: anchorScreenRect,
-                preferredEdge: tooltipEdge,
-                token: hoverToken
-            )
+            // The card can stay open after the pointer left the chip (it moved
+            // onto the card); `update` ignores cards this chip doesn't own.
+            MicSwitcherPopoverController.shared.update(newInfo, owner: hoverToken)
         }
         .onDisappear {
             isHovered = false
-            isTooltipVisible = false
             allowsNameTransition = false
-            FloatingTooltipPresenter.shared.hide(token: hoverToken)
+            hideTooltip()
+            // An open picker belongs to this chip; it goes with it.
+            MicSwitcherPopoverController.shared.ownerDisappeared(hoverToken)
         }
+    }
+
+    /// The compact mic card: the name and a picker chevron, at once.
+    private func showTooltip(for info: RecordingMicrophoneInfo) {
+        guard !anchorScreenRect.isEmpty else { return }
+        isTooltipVisible = true
+        MicSwitcherPopoverController.shared.beginHover(
+            info,
+            anchorScreenRect: anchorScreenRect,
+            edge: tooltipEdge,
+            owner: hoverToken
+        )
+    }
+
+    private func hideTooltip() {
+        isTooltipVisible = false
+        MicSwitcherPopoverController.shared.endHover(owner: hoverToken)
     }
 }
 
-private struct AlwaysActiveHoverOverlay: NSViewRepresentable {
+struct AlwaysActiveHoverOverlay: NSViewRepresentable {
     var onHoverStateChanged: (Bool, CGRect) -> Void
 
     func makeNSView(context: Context) -> AlwaysActiveHoverNSView {
@@ -1206,7 +1463,7 @@ final class FloatingTooltipPresenter {
 
     private static let maxCardWidth: CGFloat = 280
     private static let shadowBleed: CGFloat = 10
-    private static let anchorGap: CGFloat = 6
+    private static let anchorGap: CGFloat = FloatingTooltipPlacement.anchorGap
 
     private var panel: FloatingTooltipPanel?
     private var hostingController: NSHostingController<TooltipPanelContentView>?
@@ -1270,23 +1527,15 @@ final class FloatingTooltipPresenter {
         let clampRect = (targetScreen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900))
             .insetBy(dx: 8, dy: 8)
 
-        var cardX = round(anchorScreenRect.midX - cardSize.width / 2)
-        let maxCardX = max(clampRect.minX, clampRect.maxX - cardSize.width)
-        cardX = min(max(cardX, clampRect.minX), maxCardX)
+        let cardOrigin = FloatingTooltipPlacement.cardOrigin(
+            cardSize: cardSize,
+            anchor: anchorScreenRect,
+            edge: preferredEdge,
+            clampRect: clampRect,
+            gap: Self.anchorGap
+        )
 
-        let aboveY = round(anchorScreenRect.maxY + Self.anchorGap)
-        let belowY = round(anchorScreenRect.minY - Self.anchorGap - cardSize.height)
-        var cardY: CGFloat
-        switch preferredEdge {
-        case .above:
-            cardY = (aboveY + cardSize.height <= clampRect.maxY || belowY < clampRect.minY) ? aboveY : belowY
-        case .below:
-            cardY = (belowY >= clampRect.minY || aboveY + cardSize.height > clampRect.maxY) ? belowY : aboveY
-        }
-        let maxCardY = max(clampRect.minY, clampRect.maxY - cardSize.height)
-        cardY = min(max(cardY, clampRect.minY), maxCardY)
-
-        let panelOrigin = CGPoint(x: cardX - Self.shadowBleed, y: cardY - Self.shadowBleed)
+        let panelOrigin = CGPoint(x: cardOrigin.x - Self.shadowBleed, y: cardOrigin.y - Self.shadowBleed)
         let panelRect = CGRect(origin: panelOrigin, size: panelSize)
 
         if abs(controller.view.frame.width - panelSize.width) > 0.5 || abs(controller.view.frame.height - panelSize.height) > 0.5 {
@@ -1299,17 +1548,19 @@ final class FloatingTooltipPresenter {
             panel.setFrame(panelRect, display: true)
         }
 
+        // Tooltips appear at once: no open delay, no fade-in (CLAUDE.md).
         if isNewPresentation {
-            panel.alphaValue = 0
+            panel.alphaValue = 1
             panel.orderFrontRegardless()
-            let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.08 : 0.14
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = duration
-                panel.animator().alphaValue = 1
-            }
         } else if panel.alphaValue != 1 {
             panel.alphaValue = 1
         }
+    }
+
+    /// The card on screen for `token` (without its shadow margin), or nil.
+    func visibleCardFrame(token: UUID) -> CGRect? {
+        guard activeToken == token, let panel, panel.isVisible else { return nil }
+        return panel.frame.insetBy(dx: Self.shadowBleed, dy: Self.shadowBleed)
     }
 
     func hide(token: UUID) {
@@ -1347,8 +1598,8 @@ final class FloatingTooltipPresenter {
             backing: .buffered,
             defer: false
         )
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 2)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.sharingType = .none
@@ -1377,6 +1628,9 @@ struct RecordingMetaLine: View {
     var micInfo: RecordingMicrophoneInfo? = nil
     var isAudioSilent: Bool = false
     var tooltipEdge: FloatingTooltipEdge = .below
+    var micDisplay: MicChipDisplay = .name
+    var micHasProblem: Bool = false
+    var expandsWidth: Bool = true
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1384,18 +1638,22 @@ struct RecordingMetaLine: View {
             holdText
                 .lineLimit(1)
                 .layoutPriority(1)
-            Spacer(minLength: 12)
+            if expandsWidth {
+                Spacer(minLength: 12)
+            }
             if let micInfo {
                 RecordingMicChip(
                     info: micInfo,
                     isAudioSilent: isAudioSilent,
-                    tooltipEdge: tooltipEdge
+                    tooltipEdge: tooltipEdge,
+                    display: micDisplay,
+                    hasProblem: micHasProblem
                 )
             }
         }
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(.white.opacity(0.72))
-        .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
+        .frame(maxWidth: expandsWidth ? .infinity : nil, minHeight: 16, alignment: .leading)
     }
 
     @ViewBuilder
@@ -1883,6 +2141,129 @@ struct OriginalCompactSuccessStrip: View {
     }
 }
 
+@MainActor
+final class NotchAppMetadataCache {
+    struct Providers {
+        var applicationURL: (String) -> URL?
+        var iconForPath: (String) -> NSImage?
+        var displayNameForURL: (URL) -> String?
+
+        static let live = Providers(
+            applicationURL: { bundleId in
+                NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
+            },
+            iconForPath: { path in
+                NSWorkspace.shared.icon(forFile: path)
+            },
+            displayNameForURL: { appURL in
+                let bundle = Bundle(url: appURL)
+                return bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                    ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
+                    ?? appURL.deletingPathExtension().lastPathComponent
+            }
+        )
+    }
+
+    private struct Entry {
+        var appURL: URL?
+        var resolvedAt: ContinuousClock.Instant
+        var icon: NSImage?
+        var hasResolvedIcon = false
+        var displayName: String?
+        var hasResolvedDisplayName = false
+    }
+
+    static let shared = NotchAppMetadataCache()
+
+    private let capacity: Int
+    private let positiveTTL: Duration
+    private let negativeTTL: Duration
+    private let providers: Providers
+    private let now: () -> ContinuousClock.Instant
+    private var entries: [String: Entry] = [:]
+    private var lruOrder: [String] = []
+
+    init(
+        capacity: Int = 64,
+        positiveTTL: Duration = .seconds(300),
+        negativeTTL: Duration = .seconds(30),
+        providers: Providers = .live,
+        now: @escaping () -> ContinuousClock.Instant = { .now }
+    ) {
+        self.capacity = max(1, capacity)
+        self.positiveTTL = positiveTTL
+        self.negativeTTL = negativeTTL
+        self.providers = providers
+        self.now = now
+    }
+
+    func clear() {
+        entries.removeAll()
+        lruOrder.removeAll()
+    }
+
+    func icon(forBundleId bundleId: String) -> NSImage? {
+        guard let url = resolveApplicationURL(forBundleId: bundleId),
+              var entry = entries[bundleId]
+        else { return nil }
+        if entry.hasResolvedIcon {
+            touch(bundleId)
+            return entry.icon
+        }
+        let image = providers.iconForPath(url.path)
+        entry.icon = image
+        entry.hasResolvedIcon = true
+        entries[bundleId] = entry
+        touch(bundleId)
+        return image
+    }
+
+    func displayName(forBundleId bundleId: String) -> String? {
+        guard let url = resolveApplicationURL(forBundleId: bundleId),
+              var entry = entries[bundleId]
+        else { return nil }
+        if entry.hasResolvedDisplayName {
+            touch(bundleId)
+            return entry.displayName
+        }
+        let name = providers.displayNameForURL(url)
+        entry.displayName = name
+        entry.hasResolvedDisplayName = true
+        entries[bundleId] = entry
+        touch(bundleId)
+        return name
+    }
+
+    private func resolveApplicationURL(forBundleId bundleId: String) -> URL? {
+        let currentTime = now()
+        if let existing = entries[bundleId] {
+            let ttl = existing.appURL == nil ? negativeTTL : positiveTTL
+            if existing.resolvedAt.duration(to: currentTime) < ttl {
+                touch(bundleId)
+                return existing.appURL
+            }
+        }
+        let url = providers.applicationURL(bundleId)
+        let entry = Entry(appURL: url, resolvedAt: currentTime)
+        store(entry, forKey: bundleId)
+        return url
+    }
+
+    private func store(_ entry: Entry, forKey key: String) {
+        entries[key] = entry
+        touch(key)
+        while lruOrder.count > capacity {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+
+    private func touch(_ key: String) {
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+    }
+}
+
 struct OriginalContextIconBadge: View {
     let bundleId: String?
     let browserURL: String?
@@ -1928,13 +2309,11 @@ struct OriginalContextIconBadge: View {
         if bundleId == Bundle.main.bundleIdentifier {
             return NSApp.applicationIconImage
         }
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else {
-            return nil
-        }
-        return NSWorkspace.shared.icon(forFile: appURL.path)
+        return NotchAppMetadataCache.shared.icon(forBundleId: bundleId)
     }
 }
 
+@MainActor
 func originalContextLabel(bundleId: String?, windowTitle: String?, browserURL: String?) -> String {
     if let website = BrowserWebsiteDisplay.from(
         windowTitle: windowTitle,
@@ -1950,15 +2329,12 @@ func originalContextLabel(bundleId: String?, windowTitle: String?, browserURL: S
     }
 
     guard let bundleId,
-          let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
+          let displayName = NotchAppMetadataCache.shared.displayName(forBundleId: bundleId)
     else {
         return "Resonant"
     }
 
-    let bundle = Bundle(url: appURL)
-    return bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-        ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
-        ?? appURL.deletingPathExtension().lastPathComponent
+    return displayName
 }
 
 struct OriginalNotchHeader: View {
@@ -2261,14 +2637,20 @@ private struct OriginalGhostActionButton: View {
 
 struct HotMicPanelContent: View {
     let reactiveLevel: CGFloat
+    var liveMeter: NotchLiveMeterModel? = nil
     let liveText: String
     let hotWord: String
 
     var body: some View {
         HStack(spacing: 18) {
             ZStack(alignment: .bottomTrailing) {
-                OriginalOrbView(mode: "hotMic", reactiveLevel: reactiveLevel, expression: nil)
-                    .frame(width: 58, height: 58)
+                LiveOriginalOrbView(
+                    mode: "hotMic",
+                    liveMeter: liveMeter,
+                    fallbackLevel: reactiveLevel,
+                    expression: nil
+                )
+                .frame(width: 58, height: 58)
 
                 HotMicRecordingDot(size: 14)
                     .offset(x: 4, y: 4)
@@ -2289,8 +2671,9 @@ struct HotMicPanelContent: View {
                 Spacer(minLength: 10)
 
                 if liveText.isEmpty {
-                    OriginalWaveformView(
-                        reactiveLevel: reactiveLevel,
+                    LiveOriginalWaveformView(
+                        liveMeter: liveMeter,
+                        fallbackLevel: reactiveLevel,
                         accentColor: NSColor(originalModeAccentColor(for: "hotMic"))
                     )
                     .frame(height: 44)
@@ -2385,7 +2768,9 @@ extension AppState {
             // "No speech detected from X" → open Resonant mic settings
             showPrimaryWindow(selectedTab: .dictation)
         } else if errorSubtype == .model {
-            showPrimaryWindow(selectedTab: .dictation)
+            showPrimaryWindow(selectedTab: .models)
+        } else if msg.contains("ai & processing") || msg.contains("settings › ai") || msg.contains("local ai") {
+            showAISettings()
         } else if msg.contains("model") || msg.contains("transform") || msg.contains("empty text")
                     || msg.contains("focus") || msg.contains("click") || errorSubtype == .paste {
             // Non-actionable errors: dismiss (coordinator auto-clears on timeout)

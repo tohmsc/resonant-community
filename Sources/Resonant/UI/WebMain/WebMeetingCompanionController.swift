@@ -2,24 +2,20 @@ import AppKit
 import WebKit
 
 enum WebMeetingCompanion {
-    static let disabledDefaultsKey = "webMeetingCompanionDisabled"
     static let dockYDefaultsKey = "webMeetingCompanionDockY"
-
-    static var isEnabled: Bool {
-        guard !AppDefaults.suite.bool(forKey: disabledDefaultsKey) else { return false }
-        // Fall back to the SwiftUI companion if the web bundle is missing.
-        return WebMainWindow.bundledIndexURL() != nil || WebMainWindow.devServerURL() != nil
-    }
 }
 
-/// The floating meeting companion in the new design, shaped after Granola's
-/// meeting widget: a small tab docked to the right edge of the screen that
-/// shows live audio, widens on hover and opens your notes on click; a card at
-/// the top right when a meeting is detected. Same React page as the main
-/// window (`index.html?view=companion`) in a borderless panel.
+/// The floating meeting companion, shaped after Granola's meeting widget: a
+/// small tab docked to the right edge of the screen that shows live audio,
+/// widens on hover and opens your notes on click; a card at the top right when
+/// a meeting is detected. Same React page as the main window
+/// (`index.html?view=companion`) in a borderless panel.
 ///
-/// Hidden from screen sharing and screenshots (`sharingType = .none`), like the
-/// notch and the SwiftUI companion it replaces.
+/// Hidden from screen sharing and screenshots (`sharingType = .none`).
+///
+/// With `MeetingIndicatorStyle.notch` the ears beside the notch carry a
+/// recording meeting, so the edge tab steps aside while it records; the
+/// "meeting detected" card and the notes panel still show.
 ///
 /// Mode changes and panel geometry come from `WebCompanionModeStateMachine`;
 /// this class only applies them to the panel.
@@ -35,6 +31,8 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     private weak var appState: AppState?
     private var modeMachine = WebCompanionModeStateMachine()
     private var isSettingFrame = false
+    /// Shown, but ordered out because the notch carries the meeting.
+    private var isTabSuppressed = false
 
     // Set and cleared on the main actor only; the nonisolated `deinit` reads
     // them to cancel a pending snap and unregister the message handler.
@@ -76,11 +74,17 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         cancelDragSnap()
         modeMachine.applyShow(mode: mode)
         applyFrame(animated: false)
-        panel?.orderFrontRegardless()
+        isTabSuppressed = shouldSuppressTab
+        if isTabSuppressed {
+            panel?.orderOut(nil)
+        } else {
+            panel?.orderFrontRegardless()
+        }
         bridge?.streamsMeetingLevels = true
         // Starts observers the first time; afterwards refreshes the page and
         // re-reads whether a meeting is recording (for the level stream).
-        bridge?.setVisible(true)
+        // A suppressed tab stays quiet until it is shown.
+        bridge?.setVisible(!isTabSuppressed)
         pushMode()
     }
 
@@ -89,10 +93,51 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         modeMachine.applySetMode(mode)
         applyFrame(animated: animated)
         pushMode()
+        refreshTabVisibility()
+    }
+
+    /// Orders the edge tab out while the notch carries a recording meeting,
+    /// and back in otherwise (style changed, recording stopped, panel opened).
+    /// Does nothing while the companion is closed.
+    func refreshTabVisibility() {
+        guard let panel, modeMachine.phase == .visible else { return }
+        let suppress = shouldSuppressTab
+        if suppress {
+            panel.orderOut(nil)
+            if !isTabSuppressed {
+                isTabSuppressed = true
+                bridge?.setVisible(false)
+            }
+        } else {
+            if isTabSuppressed {
+                isTabSuppressed = false
+                bridge?.setVisible(true)
+                pushMode()
+            }
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    /// The tab (narrow or widened) is the only layout the notch can stand in
+    /// for, and only once audio is actually being captured: the same test
+    /// `AppState.applyMeetingIndicatorStyle` uses for the ears, so exactly one
+    /// of the two is on screen.
+    private var shouldSuppressTab: Bool {
+        guard modeMachine.mode.isTab, let appState else { return false }
+        // Hide the tab only while the notch ears are actually up, so the tab
+        // returns the moment Stop takes them down (during the write-up too).
+        return appState.notchCoordinator.isMeetingRecording
+            && !appState.settingsManager.meetingIndicatorStyle.showsEdgeTab(
+                notchHidden: appState.settingsManager.notchHidden,
+                isCapturing: appState.meetingRecorderManager?.isRecording == true
+            )
     }
 
     func close() {
         cancelDragSnap()
+        isTabSuppressed = false
         // Drop the host's close/expand callbacks while hidden; `show` installs
         // fresh ones.
         bridge?.onCompanionMode = nil
@@ -104,6 +149,7 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     /// Releases the panel, web view and bridge; the next `show` builds fresh ones.
     func tearDown() {
         cancelDragSnap()
+        isTabSuppressed = false
         modeMachine.applyHide()
         if let registeredContentController {
             registeredContentController.removeScriptMessageHandler(forName: WebMainWindow.scriptMessageHandlerName, contentWorld: .page)
@@ -224,18 +270,11 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.contentView = webView
 
-        let query = "view=companion&mode=\(mode.rawValue)"
-        if let dev = WebMainWindow.devServerURL(),
-           var components = URLComponents(url: dev, resolvingAgainstBaseURL: false) {
-            components.query = query
-            if let url = components.url { webView.load(URLRequest(url: url)) }
-        } else if let index = WebMainWindow.bundledIndexURL(),
-                  var components = URLComponents(url: index, resolvingAgainstBaseURL: false) {
-            components.query = query
-            if let url = components.url {
-                webView.loadFileURL(url, allowingReadAccessTo: index.deletingLastPathComponent())
-            }
-        }
+        WebMainWindow.load(
+            view: "companion",
+            queryItems: [URLQueryItem(name: "mode", value: mode.rawValue)],
+            into: webView
+        )
 
         self.panel = panel
         self.webView = webView
@@ -249,7 +288,7 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     /// the active app. A plain WKWebView spends the first click on making the
     /// panel key, so clicking the tab "did nothing" until you clicked again.
     /// Every click here should act straight away.
-    final class FirstClickWebView: WKWebView {
+    final class FirstClickWebView: ResonantWebView {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     }
 

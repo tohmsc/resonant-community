@@ -34,7 +34,7 @@ enum MeetingAskRecipe: String, CaseIterable, Identifiable, Sendable {
         case .draftFollowUpEmail:
             return "envelope"
         case .whatDidIMiss:
-            return "sparkles"
+            return "questionmark.bubble"
         case .objectionsAndRisks:
             return "exclamationmark.triangle"
         }

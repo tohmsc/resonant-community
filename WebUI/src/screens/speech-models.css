@@ -1,0 +1,119 @@
+/* Settings › Speech Models and the Meetings transcription card. */
+
+/* Model rows with a maker logo in front. */
+.mdl-list.with-logo .mdl.has-logo { grid-template-columns: 22px minmax(0, 1fr) 64px 76px; }
+.mdl-list.with-logo.with-rm .mdl.has-logo { grid-template-columns: 22px minmax(0, 1fr) 64px 76px 28px; }
+.mdl-logo { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); color: var(--ink); align-self: start; margin-top: 1px; }
+.mdl-logo .brand-ico, .mdl-logo .brand-img, .mdl-logo .brand-mono { display: block; }
+.mdl-cov { color: var(--ink-2); font-weight: 500; }
+.mdl.rec { box-shadow: none; }
+.mdl.rec + .mdl, .mdl + .mdl.rec { box-shadow: inset 0 1px 0 var(--line); }
+
+@container feed (max-width: 520px) {
+  .mdl-list.with-logo .mdl.has-logo, .mdl-list.with-logo.with-rm .mdl.has-logo { grid-template-columns: 22px minmax(0, 1fr) auto auto; }
+  .mdl.has-logo .mdl-logo { grid-column: 1; grid-row: 1 / span 2; }
+  .mdl.has-logo .mdl-w { grid-column: 2; grid-row: 1; }
+  .mdl.has-logo .mdl-size { grid-column: 2; grid-row: 2; }
+  .mdl.has-logo .mdl-act { grid-column: 3; grid-row: 1 / span 2; }
+  .mdl.has-logo .mdl-rm-cell { grid-column: 4; grid-row: 1 / span 2; }
+}
+
+/* Your setup: language, the recommended setup, and one row per job. */
+.sm-setup-h { display: flex; align-items: center; justify-content: space-between; gap: var(--s-4); min-height: var(--ctl); }
+.sm-lang { display: inline-flex; align-items: center; gap: var(--s-2); font-size: 12px; color: var(--ink-3); }
+.sm-best { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--s-3); margin-top: var(--s-3); padding: var(--s-3); border-radius: 9px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
+.sm-best.done { grid-template-columns: 22px minmax(0, 1fr); background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
+.sm-best-ic { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--fill); color: var(--on-fill); }
+.sm-best-ic .ico { width: 12px; height: 12px; }
+.sm-best-w { min-width: 0; display: grid; gap: var(--s-h); }
+.sm-best-w b { font-weight: 500; font-size: 13px; line-height: 20px; color: var(--ink); }
+.sm-best-w small { font-size: 12px; line-height: 16px; color: var(--ink-3); text-wrap: pretty; }
+.sm-slots { display: grid; margin-top: var(--s-3); padding: 0 var(--s-3); border-radius: 9px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+.sm-slot { display: grid; grid-template-columns: 80px 22px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s-3); padding: var(--s-3) 0; }
+.sm-slot + .sm-slot { box-shadow: inset 0 1px 0 var(--line); }
+.sm-slot-k { margin: 0; }
+.sm-slot .mdl-logo { align-self: center; margin: 0; }
+.sm-slot-w { min-width: 0; display: grid; gap: var(--s-h); }
+.sm-slot-w b { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font-weight: 500; font-size: 13px; line-height: 20px; color: var(--ink); }
+.sm-slot-w small { font-size: 12px; line-height: 16px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.sm-slot-w .mdl-bar { margin-top: var(--s-1); }
+.sm-slot-err { color: var(--live-text) !important; }
+
+/* "Switch": a button face over a transparent native select. */
+.sm-switch { position: relative; gap: var(--s-1); padding: 0 var(--s-2) 0 var(--s-3); color: var(--ink); }
+.sm-switch .ico { width: 11px; height: 11px; color: var(--ink-3); }
+.sm-switch select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; border: 0; font: inherit; cursor: default; }
+.sm-switch:hover:not(.off) { background: var(--bg-3); }
+.sm-switch:has(select:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.sm-switch.off { opacity: .4; }
+
+@container feed (max-width: 520px) {
+  .sm-setup-h { flex-direction: column; align-items: flex-start; gap: var(--s-2); }
+  .sm-slot { grid-template-columns: 22px minmax(0, 1fr) auto; row-gap: var(--s-2); }
+  .sm-slot-k { grid-column: 1 / -1; }
+  .sm-best { grid-template-columns: minmax(0, 1fr); row-gap: var(--s-3); }
+  .sm-best .btn { justify-self: start; }
+}
+
+/* Catalog: one column grid shared by the header and every row, in both cards,
+   so Languages / Released / Size / action line up down the whole page. */
+.cat-head, .cat-row { --cat-cols: 22px minmax(0, 1fr) 120px 72px 64px 84px 28px; display: grid; grid-template-columns: var(--cat-cols); column-gap: var(--s-3); align-items: center; }
+.cat-head { margin-top: var(--s-4); padding: 0 var(--s-3) var(--s-2); font: 500 10.5px/1 var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
+.cat-head .r { text-align: right; }
+.cat-list { list-style: none; margin: 0; padding: 0 var(--s-3); border-radius: 9px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+.sm-more .cat-list { margin-top: var(--s-1); }
+.cat-row { padding: var(--s-3) 0; }
+.cat-row + .cat-row { box-shadow: inset 0 1px 0 var(--line); }
+.cat-row > .mdl-logo { align-self: start; margin-top: -1px; }
+.cat-w { min-width: 0; display: grid; gap: var(--s-h); }
+.cat-row.off .mdl-name { color: var(--ink-3); }
+.cat-row .mdl-act .set-badge { height: var(--ctl-sm); }
+.cat-row .mdl-act .btn:disabled { opacity: .4; }
+.cat-row .mdl-rm-cell { display: grid; place-items: center; }
+.cat-date { font: 500 11.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-3); white-space: nowrap; }
+.cat-meta-narrow { display: none; font: 500 11.5px/16px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.cat-langs-cell { min-width: 0; display: flex; }
+.cat-langs-one { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.cat-langs-btn { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1); height: var(--ctl-sm); margin-left: calc(var(--s-2) * -1); padding: 0 var(--s-2); border-radius: 7px; font: 500 12px var(--sans); color: var(--ink-2); white-space: nowrap; cursor: default; transition: background .12s, color .12s; }
+.cat-langs-btn:hover { background: var(--line); color: var(--ink); }
+.cat-langs-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.cat-langs-btn .sm-chev .ico { width: 10px; height: 10px; }
+.cat-langs-btn[aria-expanded="true"] .sm-chev { rotate: 90deg; }
+.cat-langs { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: var(--s-1); margin: var(--s-2) 0 0; }
+.cat-langs span { display: inline-flex; align-items: center; height: 22px; padding: 0 var(--s-2); border-radius: 6px; font-size: 11.5px; color: var(--ink-2); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
+.cat-langs span.on { color: var(--on-fill); background: var(--fill); box-shadow: none; }
+.cat-row .mdl-prog, .cat-row .mdl-err { grid-column: 2 / -1; }
+@media (prefers-reduced-motion: reduce) { .cat-langs-btn { transition: none; } }
+
+@container feed (max-width: 640px) {
+  .cat-head { display: none; }
+  .cat-row { --cat-cols: 22px minmax(0, 1fr) auto 28px; row-gap: var(--s-1); }
+  .cat-row > .mdl-logo { grid-column: 1; grid-row: 1 / span 2; }
+  .cat-w { grid-column: 2; grid-row: 1; }
+  .cat-langs-cell { grid-column: 2; grid-row: 2; }
+  .cat-date, .cat-row .mdl-size { display: none; }
+  .cat-meta-narrow { display: block; }
+  .cat-row .mdl-act { grid-column: 3; grid-row: 1 / span 2; }
+  .cat-row .mdl-rm-cell { grid-column: 4; grid-row: 1 / span 2; }
+}
+
+/* Meetings › Transcription model: suggestion callout and disclosure. */
+.sm-link { gap: var(--s-1); }
+.sm-link .ico { width: 11px; height: 11px; }
+.sm-suggest { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s-3); margin-top: var(--s-3); padding: var(--s-3); border-radius: 9px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
+.sm-suggest.open { background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
+.sm-suggest-ic { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); color: var(--ink); }
+.sm-suggest-w { min-width: 0; display: grid; gap: var(--s-h); }
+.sm-suggest-w b { display: inline-flex; align-items: center; gap: var(--s-2); font-weight: 500; font-size: 13px; line-height: 20px; color: var(--ink); }
+.sm-suggest-w b .mdl-logo { width: 18px; height: 18px; margin: 0; border-radius: 5px; }
+.sm-suggest-w small { font-size: 12px; line-height: 16px; color: var(--ink-3); text-wrap: pretty; }
+.sm-more { margin-top: var(--s-2); }
+.sm-disclose { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1); height: 28px; padding: 0 var(--s-2); margin-left: calc(var(--s-2) * -1); border-radius: 7px; font: 500 12px var(--sans); color: var(--ink-2); cursor: default; transition: background .12s, color .12s; }
+.sm-disclose:hover { background: var(--line); color: var(--ink); }
+.sm-disclose:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.sm-chev { display: grid; place-items: center; transition: rotate .16s ease-out; }
+.sm-chev .ico { width: 11px; height: 11px; }
+.sm-chev.open { rotate: 90deg; }
+.sm-more .mdl-list { margin-top: var(--s-1); }
+@media (prefers-reduced-motion: reduce) { .sm-chev, .sm-disclose { transition: none; } }
+

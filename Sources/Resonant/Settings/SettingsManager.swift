@@ -41,6 +41,7 @@ extension Defaults.Keys {
     static let vocabularyBoostEnabled    = Key<Bool>("vocabularyBoostEnabled",    default: true, suite: AppDefaults.suite)
     static let dictationFinishingMode = Key<String>("dictationFinishingMode", default: DictationFinishingMode.balanced.rawValue, suite: AppDefaults.suite)
     static let liveTranscriptPreviewEnabled = Key<Bool>("liveTranscriptPreviewEnabled", default: true, suite: AppDefaults.suite)
+    static let liveFieldStreamingEnabled = Key<Bool>("liveFieldStreamingEnabled", default: false, suite: AppDefaults.suite)
     static let memoLiveTranscriptPreviewEnabled = Key<Bool>("memoLiveTranscriptPreviewEnabled", default: true, suite: AppDefaults.suite)
     static let autoPunctuationEnabled    = Key<Bool>("autoPunctuationEnabled",    default: true, suite: AppDefaults.suite)
     static let bulletPointsEnabled       = Key<Bool>("bulletPointsEnabled",       default: false, suite: AppDefaults.suite)
@@ -60,7 +61,8 @@ extension Defaults.Keys {
     static let localAIModelName            = Key<String>("localAIModelName",          default: "llama3.2", suite: AppDefaults.suite)
     static let aiProcessingMode          = Key<String>("aiProcessingMode",          default: "auto", suite: AppDefaults.suite)
     static let aiDictationCleanupEnabled = Key<Bool>("aiDictationCleanupEnabled",   default: true, suite: AppDefaults.suite)
-    static let aiUseCLIInAuto            = Key<Bool>("aiUseCLIInAuto",              default: false, suite: AppDefaults.suite)
+    static let memoryAIExtractionEnabled = Key<Bool>("memoryAIExtractionEnabled",   default: false, suite: AppDefaults.suite)
+    static let aiUseCLIInAuto            = Key<Bool>("aiUseCLIInAuto",              default: true, suite: AppDefaults.suite)
     static let aiBYOKProvider            = Key<String>("aiBYOKProvider",            default: "anthropic", suite: AppDefaults.suite)
     static let aiBYOKModel               = Key<String>("aiBYOKModel",               default: "", suite: AppDefaults.suite)
     static let aiBYOKBaseURL             = Key<String>("aiBYOKBaseURL",             default: "", suite: AppDefaults.suite)
@@ -81,9 +83,16 @@ extension Defaults.Keys {
     static let overlayMode               = Key<String>("overlayMode",             default: "notch", suite: AppDefaults.suite)
     static let notchIdleVisible          = Key<Bool>("notchIdleVisible",          default: true, suite: AppDefaults.suite)
     static let notchHidden               = Key<Bool>("notchHidden",               default: false, suite: AppDefaults.suite)
-    static let dictationIndicatorAtBottom = Key<Bool>("dictationIndicatorAtBottom", default: false, suite: AppDefaults.suite)
+    static let dictationIndicatorAtBottom = Key<Bool>("dictationIndicatorAtBottom", default: true, suite: AppDefaults.suite)
+    static let dictationIndicatorStyle = Key<String>("dictationIndicatorStyle", default: "", suite: AppDefaults.suite)
     static let recoverableDictationIssueNoticesEnabled = Key<Bool>("recoverableDictationIssueNoticesEnabled", default: false, suite: AppDefaults.suite)
     static let dictationOrbHue           = Key<Double>("dictationOrbHue",         default: 0.60, suite: AppDefaults.suite)
+    static let bottomPillLayout          = Key<String>("bottomPillLayout",        default: BottomPillLayout.classic.rawValue, suite: AppDefaults.suite)
+    static let glassOrbSize              = Key<String>("glassOrbSize",            default: GlassOrbSize.medium.rawValue, suite: AppDefaults.suite)
+    static let glassOrbTint              = Key<String>("glassOrbTint",            default: GlassOrbTint.clear.rawValue, suite: AppDefaults.suite)
+    static let glassOrbOpacity           = Key<Double>("glassOrbOpacity",         default: 1.0, suite: AppDefaults.suite)
+    static let glassOrbPositionX         = Key<Double>("glassOrbPositionX",       default: 0.5, suite: AppDefaults.suite)
+    static let glassOrbPositionY         = Key<Double>("glassOrbPositionY",       default: 0.0, suite: AppDefaults.suite)
 
     // Audio
     static let inputDeviceUID            = Key<String?>("inputDeviceUID",         default: nil, suite: AppDefaults.suite)
@@ -93,7 +102,7 @@ extension Defaults.Keys {
     static let microphoneDeviceNames = Key<[String: String]>("microphoneDeviceNames", default: [:], suite: AppDefaults.suite)
     static let hotMicEnabled             = Key<Bool>("hotMicEnabled",             default: false, suite: AppDefaults.suite)
     static let pauseMediaWhileRecording  = Key<Bool>("pauseMediaWhileRecording",  default: false, suite: AppDefaults.suite)
-    static let duckSystemAudioWhileRecording = Key<Bool>("duckSystemAudioWhileRecording", default: false, suite: AppDefaults.suite)
+    static let duckSystemAudioWhileRecording = Key<Bool>("duckSystemAudioWhileRecording", default: true, suite: AppDefaults.suite)
     static let hotWord                   = Key<String>("hotWord",                default: SettingsManager.defaultHotWord, suite: AppDefaults.suite)
     // Dispatch (voice command mode)
     static let dispatchEnabled           = Key<Bool>("dispatchEnabled",           default: false, suite: AppDefaults.suite)
@@ -116,6 +125,8 @@ extension Defaults.Keys {
     static let meetingEnhancementMode    = Key<String>("meetingEnhancementMode",    default: MeetingEnhancementMode.automatic.rawValue, suite: AppDefaults.suite)
     static let meetingDefaultTemplateID  = Key<String>("meetingDefaultTemplateID",  default: MeetingTemplate.topicsTemplateID, suite: AppDefaults.suite)
     static let meetingAutoOpenEnhancedNotes = Key<Bool>("meetingAutoOpenEnhancedNotes", default: true, suite: AppDefaults.suite)
+    // Where a recording meeting shows itself on this Mac's screen; never synced.
+    static let meetingIndicatorStyle     = Key<String>("meetingIndicatorStyle",     default: MeetingIndicatorStyle.defaultStyle.rawValue, suite: AppDefaults.suite)
     static let meetingWebhookURL         = Key<String>("meetingWebhookURL",        default: "", suite: AppDefaults.suite)
     static let meetingWebhookEnabled     = Key<Bool>("meetingWebhookEnabled",      default: false, suite: AppDefaults.suite)
     static let meetingTranscriptEmailEnabled = Key<Bool>("meetingTranscriptEmailEnabled", default: false, suite: AppDefaults.suite)
@@ -126,6 +137,14 @@ extension Defaults.Keys {
     static let meetingTimelineIgnoredEventIDs = Key<[String]>("meetingTimelineIgnoredEventIDs", default: [], suite: AppDefaults.suite)
     static let meetingTimelineAutoRecordEventIDs = Key<[String]>("meetingTimelineAutoRecordEventIDs", default: [], suite: AppDefaults.suite)
     static let passiveVoiceEnrollmentEnabled = Key<Bool>("passiveVoiceEnrollmentEnabled", default: true, suite: AppDefaults.suite)
+    static let sidebarCollapsedSections  = Key<[String]>("sidebarCollapsedSections", default: [], suite: AppDefaults.suite)
+    static let sidebarHiddenShortcuts    = Key<[String]>("sidebarHiddenShortcuts", default: [], suite: AppDefaults.suite)
+
+    // Apple Notes meeting backup (device-local — each Mac has its own Notes automation consent and account setup)
+    static let appleNotesSyncEnabled     = Key<Bool>("appleNotesSyncEnabled",     default: false, suite: AppDefaults.suite)
+    static let appleNotesFolderName      = Key<String>("appleNotesFolderName",    default: "Resonant Meetings", suite: AppDefaults.suite)
+    static let appleNotesAccountName     = Key<String>("appleNotesAccountName",   default: "", suite: AppDefaults.suite)
+    static let appleNotesIncludeTranscript = Key<Bool>("appleNotesIncludeTranscript", default: true, suite: AppDefaults.suite)
     static let meetingVoiceprintLearningEnabled = Key<Bool>("meetingVoiceprintLearningEnabled", default: false, suite: AppDefaults.suite)
 
     // MCP
@@ -133,6 +152,9 @@ extension Defaults.Keys {
 
     // Local API
     static let localAPIEnabled           = Key<Bool>("localAPIEnabled",           default: false, suite: AppDefaults.suite)
+
+    // Local Offline iPhone P2P Sync (device-local — enabled by default)
+    static let localPhoneSyncEnabled     = Key<Bool>("localPhoneSyncEnabled",     default: true,  suite: AppDefaults.suite)
 
     // BYOK (bring your own key) — Pro feature, persists provider + toggle in Defaults; API key lives in Keychain
     // static let byokEnabled               = Key<Bool>("byokEnabled",               default: false, suite: AppDefaults.suite)
@@ -192,6 +214,29 @@ extension Defaults.Keys {
     static let dictionaryIntroSeen      = Key<Bool>("dictionaryIntroSeen",      default: false, suite: AppDefaults.suite)
     static let hasUsedTrial              = Key<Bool>("hasUsedTrial",              default: false, suite: AppDefaults.suite)
     static let archiveInfoSeen           = Key<Bool>("archiveInfoSeen",           default: false, suite: AppDefaults.suite)
+    /// Welcome cards in the main window (home, vault, folders, …) the user has closed.
+    static let welcomeCardsDismissed     = Key<[String]>("welcomeCardsDismissed",  default: [], suite: AppDefaults.suite)
+
+    // Auto-learn vocabulary & AI Voice Commands
+    static let autoLearnVocabularyEnabled  = Key<Bool>("autoLearnVocabularyEnabled", default: true, suite: AppDefaults.suite)
+    static let aiCommandsEnabled           = Key<Bool>("aiCommandsEnabled",           default: true, suite: AppDefaults.suite)
+    static let aiCommandDefaultBotId       = Key<String>("aiCommandDefaultBotId",     default: "claude-code", suite: AppDefaults.suite)
+    static let aiCommandDefaultFolder      = Key<String>("aiCommandDefaultFolder",    default: "", suite: AppDefaults.suite)
+    static let aiCommandFolderBindingsJSON = Key<String>("aiCommandFolderBindingsJSON", default: "[]", suite: AppDefaults.suite)
+    static let aiCommandWebhooksJSON       = Key<String>("aiCommandWebhooksJSON",      default: "[]", suite: AppDefaults.suite)
+    static let aiCommandReplyMode          = Key<String>("aiCommandReplyMode",         default: CommandReplyMode.adaptive.rawValue, suite: AppDefaults.suite)
+}
+
+struct AICommandFolderBinding: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var folderPath: String
+    var botId: String
+
+    init(id: String = UUID().uuidString, folderPath: String, botId: String) {
+        self.id = id
+        self.folderPath = folderPath
+        self.botId = botId
+    }
 }
 
 // MARK: - Manager
@@ -296,6 +341,7 @@ final class SettingsManager {
         "removeFillersEnabled",
         "removeFalseStartsEnabled",
         "itnEnabled",
+        "liveFieldStreamingEnabled",
         "memoLiveTranscriptPreviewEnabled",
         "autoPunctuationEnabled",
         "bulletPointsEnabled",
@@ -310,6 +356,7 @@ final class SettingsManager {
         "localAIModelName",
         "aiProcessingMode",
         "aiDictationCleanupEnabled",
+        "memoryAIExtractionEnabled",
         "aiUseCLIInAuto",
         "aiBYOKProvider",
         "aiBYOKModel",
@@ -329,14 +376,28 @@ final class SettingsManager {
         "notchIdleVisible",
         "notchHidden",
         "dictationIndicatorAtBottom",
+        "dictationIndicatorStyle",
         "recoverableDictationIssueNoticesEnabled",
         "dictationOrbHue",
+        "bottomPillLayout",
+        "glassOrbSize",
+        "glassOrbTint",
+        "glassOrbOpacity",
+        "glassOrbPositionX",
+        "glassOrbPositionY",
         "inputDeviceUID",
         "hotMicEnabled",
         "pauseMediaWhileRecording",
         "duckSystemAudioWhileRecording",
         "hotWord",
         "dispatchEnabled",
+        "aiCommandsEnabled",
+        "aiCommandDefaultBotId",
+        "aiCommandDefaultFolder",
+        "aiCommandFolderBindingsJSON",
+        "aiCommandWebhooksJSON",
+        "aiCommandReplyMode",
+        "autoLearnVocabularyEnabled",
         "dispatchTTSEnabled",
         "dispatchCloudFallbackEnabled",
         "lowLatencyMode",
@@ -372,6 +433,7 @@ final class SettingsManager {
         "dictionaryIntroSeen",
         "hasUsedTrial",
         "archiveInfoSeen",
+        "welcomeCardsDismissed",
         "meetingRecordingEnabled",
         "meetingJoinPromptEnabled",
         "meetingAutoStartEnabled",
@@ -384,14 +446,22 @@ final class SettingsManager {
         "meetingEnhancementMode",
         "meetingDefaultTemplateID",
         "meetingAutoOpenEnhancedNotes",
+        "meetingIndicatorStyle",
         "meetingWebhookURL",
         "meetingWebhookEnabled",
         "meetingTranscriptEmailEnabled",
         "meetingTimelineHiddenEventIDs",
         "meetingTimelineIgnoredEventIDs",
         "meetingTimelineAutoRecordEventIDs",
+        "sidebarCollapsedSections",
+        "sidebarHiddenShortcuts",
+        "appleNotesSyncEnabled",
+        "appleNotesFolderName",
+        "appleNotesAccountName",
+        "appleNotesIncludeTranscript",
         "mcpServerEnabled",
         "localAPIEnabled",
+        "localPhoneSyncEnabled",
         // "byokEnabled",
         // "byokProvider",
         "ambientContextEnabled",
@@ -455,6 +525,15 @@ final class SettingsManager {
         didSet {
             Defaults[.liveTranscriptPreviewEnabled] = liveTranscriptPreviewEnabled
             NotificationCenter.default.post(name: .liveTranscriptPreviewChanged, object: nil)
+        }
+    }
+    /// Opt-in Beta: live recognition updates are typed into the focused text
+    /// field (or at the caret) while speaking. Off by default; the default
+    /// live preview is on the indicator.
+    var liveFieldStreamingEnabled: Bool {
+        didSet {
+            Defaults[.liveFieldStreamingEnabled] = liveFieldStreamingEnabled
+            NotificationCenter.default.post(name: .liveFieldStreamingChanged, object: nil)
         }
     }
     /// Whether live recognition updates are shown while recording a memo.
@@ -604,10 +683,57 @@ final class SettingsManager {
         }
     }
 
+    @ObservationIgnored private var isSyncingDictationIndicator = false
+
     /// Dictation shows in a pill at the bottom centre of the screen instead of
     /// the notch. Meetings, Hot Mic and commands stay at the notch.
     var dictationIndicatorAtBottom: Bool {
-        didSet { Defaults[.dictationIndicatorAtBottom] = dictationIndicatorAtBottom }
+        didSet {
+            Defaults[.dictationIndicatorAtBottom] = dictationIndicatorAtBottom
+            if !isSyncingDictationIndicator {
+                isSyncingDictationIndicator = true
+                defer { isSyncingDictationIndicator = false }
+                let target: DictationIndicatorStyle = dictationIndicatorAtBottom ? .bottomPill : .notch
+                if dictationIndicatorStyle != target {
+                    dictationIndicatorStyle = target
+                }
+            }
+        }
+    }
+
+    /// Which visual indicator represents active dictation, memos, and commands.
+    /// Everything except `.notch` keeps the top notch compact and delegates the
+    /// live dictation indicator to either the bottom pill, menu bar, or micro panel.
+    var dictationIndicatorStyle: DictationIndicatorStyle {
+        didSet {
+            Defaults[.dictationIndicatorStyle] = dictationIndicatorStyle.rawValue
+            if !isSyncingDictationIndicator {
+                isSyncingDictationIndicator = true
+                defer { isSyncingDictationIndicator = false }
+                let expectedBottom = (dictationIndicatorStyle == .bottomPill)
+                if dictationIndicatorAtBottom != expectedBottom {
+                    dictationIndicatorAtBottom = expectedBottom
+                }
+            }
+            NotificationCenter.default.post(name: .dictationIndicatorStyleChanged, object: nil)
+        }
+    }
+
+    /// Resolves the dictation indicator style at launch:
+    /// - An explicit saved `dictationIndicatorStyle` always wins.
+    /// - Legacy installs that persisted `dictationIndicatorAtBottom` before styles existed keep that choice.
+    /// - Fresh installs (neither key saved) default to `.bottomPill`.
+    static func resolvedInitialDictationIndicatorStyle(
+        storedStyleRaw: String,
+        storedLegacyAtBottom: Bool?
+    ) -> DictationIndicatorStyle {
+        if let explicit = DictationIndicatorStyle(rawValue: storedStyleRaw) {
+            return explicit
+        }
+        if let legacyAtBottom = storedLegacyAtBottom {
+            return legacyAtBottom ? .bottomPill : .notch
+        }
+        return .defaultStyle
     }
 
     var notchHidden: Bool {
@@ -622,6 +748,31 @@ final class SettingsManager {
     }
 
     var dictationOrbHue: Double          { didSet { Defaults[.dictationOrbHue]        = dictationOrbHue } }
+
+    /// Bottom Pill sub-option: how much the pill shows while recording.
+    var bottomPillLayout: BottomPillLayout {
+        didSet { Defaults[.bottomPillLayout] = bottomPillLayout.rawValue }
+    }
+
+    // Glass Orb customization (only read while the Glass Orb style is active).
+    var glassOrbSize: GlassOrbSize {
+        didSet { Defaults[.glassOrbSize] = glassOrbSize.rawValue }
+    }
+    var glassOrbTint: GlassOrbTint {
+        didSet { Defaults[.glassOrbTint] = glassOrbTint.rawValue }
+    }
+    /// 0.35–1. The orb's resting opacity; it goes fully opaque on hover.
+    var glassOrbOpacity: Double {
+        didSet { Defaults[.glassOrbOpacity] = glassOrbOpacity }
+    }
+    /// Where the orb sits on its screen, as a fraction (0–1) of the travel
+    /// inside the visible frame: (0, 0) is bottom-left, (1, 1) top-right.
+    var glassOrbPosition: CGPoint {
+        didSet {
+            Defaults[.glassOrbPositionX] = Double(glassOrbPosition.x)
+            Defaults[.glassOrbPositionY] = Double(glassOrbPosition.y)
+        }
+    }
 
     // Audio
     var inputDeviceUID: String?          { didSet { Defaults[.inputDeviceUID]           = inputDeviceUID } }
@@ -683,6 +834,182 @@ final class SettingsManager {
     }
     var isCommandShortcutAvailable: Bool {
         AppFeatureVisibility.dispatch && dispatchEnabled
+    }
+
+    var isVoiceCommandShortcutAvailable: Bool {
+        aiCommandsEnabled || (AppFeatureVisibility.dispatch && dispatchEnabled)
+    }
+
+    var autoLearnVocabularyEnabled: Bool {
+        didSet {
+            Defaults[.autoLearnVocabularyEnabled] = autoLearnVocabularyEnabled
+            NotificationCenter.default.post(name: .autoLearnVocabularyChanged, object: nil)
+        }
+    }
+
+    var aiCommandsEnabled: Bool {
+        didSet {
+            Defaults[.aiCommandsEnabled] = aiCommandsEnabled
+            NotificationCenter.default.post(name: .aiCommandsChanged, object: nil)
+        }
+    }
+
+    var aiCommandDefaultBotId: String {
+        didSet {
+            Defaults[.aiCommandDefaultBotId] = aiCommandDefaultBotId
+        }
+    }
+
+    var aiCommandDefaultFolder: String {
+        didSet {
+            Defaults[.aiCommandDefaultFolder] = aiCommandDefaultFolder
+        }
+    }
+
+    var aiCommandFolderBindingsJSON: String {
+        didSet {
+            Defaults[.aiCommandFolderBindingsJSON] = aiCommandFolderBindingsJSON
+        }
+    }
+
+    var aiCommandFolderBindings: [AICommandFolderBinding] {
+        get {
+            guard let data = aiCommandFolderBindingsJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([AICommandFolderBinding].self, from: data)
+            else { return [] }
+            return decoded
+        }
+        set {
+            if let encoded = try? JSONEncoder().encode(newValue),
+               let json = String(data: encoded, encoding: .utf8)
+            {
+                aiCommandFolderBindingsJSON = json
+            }
+        }
+    }
+
+    var aiCommandWebhooksJSON: String {
+        didSet {
+            Defaults[.aiCommandWebhooksJSON] = aiCommandWebhooksJSON
+        }
+    }
+
+    var aiCommandWebhooks: [CommandWebhookDestination] {
+        get {
+            guard let data = aiCommandWebhooksJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([CommandWebhookDestination].self, from: data)
+            else { return [] }
+            return decoded
+        }
+        set {
+            if let encoded = try? JSONEncoder().encode(newValue),
+               let json = String(data: encoded, encoding: .utf8)
+            {
+                aiCommandWebhooksJSON = json
+            }
+        }
+    }
+
+    var aiCommandReplyMode: CommandReplyMode {
+        didSet {
+            Defaults[.aiCommandReplyMode] = aiCommandReplyMode.rawValue
+        }
+    }
+
+    nonisolated static func normalizedCommandFolderPath(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var expanded = (trimmed as NSString).expandingTildeInPath
+        while expanded.count > 1, expanded.hasSuffix("/") {
+            expanded.removeLast()
+        }
+        return expanded
+    }
+
+    func resolveCommandTarget(
+        explicitBotId: String? = nil,
+        explicitFolderPath: String? = nil
+    ) -> (botId: String, folderPath: String?) {
+        let route = resolveCommandRoute(
+            prompt: "",
+            explicitBotId: explicitBotId,
+            explicitFolderPath: explicitFolderPath
+        )
+        return (route.botId, route.folderPath)
+    }
+
+    func resolveCommandRoute(
+        prompt: String,
+        explicitBotId: String? = nil,
+        explicitFolderPath: String? = nil
+    ) -> (
+        botId: String,
+        folderPath: String?,
+        effectivePrompt: String,
+        matchedWebhook: CommandWebhookDestination?
+    ) {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExplicitFolder = explicitFolderPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDefaultFolder = aiCommandDefaultFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeFolder = (trimmedExplicitFolder?.isEmpty == false)
+            ? trimmedExplicitFolder
+            : (trimmedDefaultFolder.isEmpty ? nil : trimmedDefaultFolder)
+        let webhooks = aiCommandWebhooks.filter { CommandWebhookDestination.isValidID($0.id) }
+
+        if let explicitBotId, !explicitBotId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmedId = explicitBotId.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (
+                botId: trimmedId,
+                folderPath: activeFolder,
+                effectivePrompt: trimmedPrompt,
+                matchedWebhook: webhooks.first(where: { $0.id == trimmedId })
+            )
+        }
+
+        if let prefixMatch = CommandSpokenPrefixMatcher.match(prompt: trimmedPrompt, webhooks: webhooks) {
+            return (
+                botId: prefixMatch.destination.id,
+                folderPath: activeFolder,
+                effectivePrompt: prefixMatch.strippedPrompt,
+                matchedWebhook: prefixMatch.destination
+            )
+        }
+
+        if let activeFolder {
+            let expandedTarget = Self.normalizedCommandFolderPath(activeFolder)
+            if !expandedTarget.isEmpty {
+                let matched = aiCommandFolderBindings
+                    .compactMap { binding -> (AICommandFolderBinding, String)? in
+                        let expanded = Self.normalizedCommandFolderPath(binding.folderPath)
+                        guard !expanded.isEmpty else { return nil }
+                        return (binding, expanded)
+                    }
+                    .filter { _, expanded in
+                        if expanded == "/" {
+                            return expandedTarget.hasPrefix("/")
+                        }
+                        return expandedTarget == expanded || expandedTarget.hasPrefix(expanded + "/")
+                    }
+                    .max { $0.1.count < $1.1.count }
+                if let matched {
+                    return (
+                        botId: matched.0.botId,
+                        folderPath: activeFolder,
+                        effectivePrompt: trimmedPrompt,
+                        matchedWebhook: webhooks.first(where: { $0.id == matched.0.botId })
+                    )
+                }
+            }
+        }
+
+        let fallbackBot = aiCommandDefaultBotId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedId = fallbackBot.isEmpty ? "claude-code" : fallbackBot
+        return (
+            botId: resolvedId,
+            folderPath: activeFolder,
+            effectivePrompt: trimmedPrompt,
+            matchedWebhook: webhooks.first(where: { $0.id == resolvedId })
+        )
     }
     var dispatchTTSEnabled: Bool         { didSet { Defaults[.dispatchTTSEnabled]      = dispatchTTSEnabled } }
     var dispatchCloudFallbackEnabled: Bool { didSet { Defaults[.dispatchCloudFallbackEnabled] = dispatchCloudFallbackEnabled } }
@@ -920,6 +1247,7 @@ final class SettingsManager {
     var dictionaryIntroSeen: Bool       { didSet { Defaults[.dictionaryIntroSeen]    = dictionaryIntroSeen } }
     var hasUsedTrial: Bool               { didSet { Defaults[.hasUsedTrial]             = hasUsedTrial } }
     var archiveInfoSeen: Bool            { didSet { Defaults[.archiveInfoSeen]          = archiveInfoSeen } }
+    var welcomeCardsDismissed: [String]  { didSet { Defaults[.welcomeCardsDismissed]    = welcomeCardsDismissed } }
 
     // Meetings
     var meetingRecordingEnabled: Bool {
@@ -1001,6 +1329,15 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
         }
     }
+    /// Where a recording meeting shows itself: the right-edge tab or the notch.
+    /// A display preference for this Mac, so it doesn't roam with the workspace.
+    var meetingIndicatorStyle: MeetingIndicatorStyle {
+        didSet {
+            Defaults[.meetingIndicatorStyle] = meetingIndicatorStyle.rawValue
+            guard meetingIndicatorStyle != oldValue else { return }
+            NotificationCenter.default.post(name: .meetingIndicatorStyleChanged, object: nil)
+        }
+    }
     var meetingWebhookURL: String {
         didSet {
             Defaults[.meetingWebhookURL] = meetingWebhookURL
@@ -1047,6 +1384,58 @@ final class SettingsManager {
         }
     }
 
+    // Sidebar UI preferences
+    var sidebarCollapsedSections: [String] {
+        didSet {
+            Defaults[.sidebarCollapsedSections] = sidebarCollapsedSections
+        }
+    }
+    var sidebarHiddenShortcuts: [String] {
+        didSet {
+            Defaults[.sidebarHiddenShortcuts] = sidebarHiddenShortcuts
+        }
+    }
+
+    // Apple Notes meeting backup
+    nonisolated static let defaultAppleNotesFolderName = "Resonant Meetings"
+
+    var appleNotesSyncEnabled: Bool {
+        didSet {
+            Defaults[.appleNotesSyncEnabled] = appleNotesSyncEnabled
+            NotificationCenter.default.post(name: .appleNotesSyncSettingsChanged, object: nil)
+        }
+    }
+    var appleNotesFolderName: String {
+        didSet {
+            Defaults[.appleNotesFolderName] = appleNotesFolderName
+            NotificationCenter.default.post(name: .appleNotesSyncSettingsChanged, object: nil)
+        }
+    }
+    var appleNotesAccountName: String {
+        didSet {
+            Defaults[.appleNotesAccountName] = appleNotesAccountName
+            NotificationCenter.default.post(name: .appleNotesSyncSettingsChanged, object: nil)
+        }
+    }
+    var appleNotesIncludeTranscript: Bool {
+        didSet {
+            Defaults[.appleNotesIncludeTranscript] = appleNotesIncludeTranscript
+            NotificationCenter.default.post(name: .appleNotesSyncSettingsChanged, object: nil)
+        }
+    }
+
+    /// Trimmed folder name guaranteed to be non-empty.
+    var resolvedAppleNotesFolderName: String {
+        let trimmed = appleNotesFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultAppleNotesFolderName : trimmed
+    }
+
+    /// Trimmed account name, or `nil` when targeting Apple Notes's default account.
+    var resolvedAppleNotesAccountName: String? {
+        let trimmed = appleNotesAccountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     // MCP
     var mcpServerEnabled: Bool {
         didSet {
@@ -1063,11 +1452,22 @@ final class SettingsManager {
         }
     }
 
+    // Local Offline iPhone P2P Sync
+    var localPhoneSyncEnabled: Bool {
+        didSet {
+            Defaults[.localPhoneSyncEnabled] = localPhoneSyncEnabled
+            NotificationCenter.default.post(name: .localPhoneSyncEnabledChanged, object: nil)
+        }
+    }
+
     var aiProcessingMode: String {
         didSet { Defaults[.aiProcessingMode] = aiProcessingMode }
     }
     var aiDictationCleanupEnabled: Bool {
         didSet { Defaults[.aiDictationCleanupEnabled] = aiDictationCleanupEnabled }
+    }
+    var memoryAIExtractionEnabled: Bool {
+        didSet { Defaults[.memoryAIExtractionEnabled] = memoryAIExtractionEnabled }
     }
     var aiUseCLIInAuto: Bool {
         didSet { Defaults[.aiUseCLIInAuto] = aiUseCLIInAuto }
@@ -1086,7 +1486,7 @@ final class SettingsManager {
     }
     private nonisolated static func byokAPIKeyKey(for provider: AIBYOKProvider, customOrigin: String?) -> String? {
         switch provider {
-        case .anthropic, .openai, .openrouter:
+        case .anthropic, .openai, .gemini, .openrouter:
             return "aiBYOKAPIKey.\(provider.rawValue)"
         case .custom:
             guard let customOrigin else { return nil }
@@ -1233,6 +1633,7 @@ final class SettingsManager {
         vocabularyBoostEnabled   = Defaults[.vocabularyBoostEnabled]
         dictationFinishingMode = DictationFinishingMode(rawValue: Defaults[.dictationFinishingMode]) ?? .balanced
         liveTranscriptPreviewEnabled = Defaults[.liveTranscriptPreviewEnabled]
+        liveFieldStreamingEnabled = Defaults[.liveFieldStreamingEnabled]
         memoLiveTranscriptPreviewEnabled = Defaults[.memoLiveTranscriptPreviewEnabled]
         autoPunctuationEnabled   = Defaults[.autoPunctuationEnabled]
         bulletPointsEnabled      = Defaults[.bulletPointsEnabled]
@@ -1249,6 +1650,7 @@ final class SettingsManager {
         localAIModelName = Defaults[.localAIModelName]
         aiProcessingMode = Defaults[.aiProcessingMode]
         aiDictationCleanupEnabled = Defaults[.aiDictationCleanupEnabled]
+        memoryAIExtractionEnabled = Defaults[.memoryAIExtractionEnabled]
         aiUseCLIInAuto = Defaults[.aiUseCLIInAuto]
         aiBYOKProvider = Defaults[.aiBYOKProvider]
         aiBYOKModel = Defaults[.aiBYOKModel]
@@ -1268,9 +1670,23 @@ final class SettingsManager {
 
         notchIdleVisible         = Defaults[.notchIdleVisible]
         notchHidden              = Defaults[.notchHidden]
-        dictationIndicatorAtBottom = Defaults[.dictationIndicatorAtBottom]
+        let storedLegacyAtBottom = AppDefaults.suite.object(forKey: "dictationIndicatorAtBottom") as? Bool
+        let storedIndicatorStyleRaw = Defaults[.dictationIndicatorStyle]
+        let resolvedIndicatorStyle = Self.resolvedInitialDictationIndicatorStyle(
+            storedStyleRaw: storedIndicatorStyleRaw,
+            storedLegacyAtBottom: storedLegacyAtBottom
+        )
+        dictationIndicatorStyle = resolvedIndicatorStyle
+        dictationIndicatorAtBottom = (resolvedIndicatorStyle == .bottomPill)
         recoverableDictationIssueNoticesEnabled = Defaults[.recoverableDictationIssueNoticesEnabled]
         dictationOrbHue          = Defaults[.dictationOrbHue]
+        bottomPillLayout         = BottomPillLayout(rawValue: Defaults[.bottomPillLayout]) ?? .classic
+        glassOrbSize             = GlassOrbSize(rawValue: Defaults[.glassOrbSize]) ?? .medium
+        glassOrbTint             = GlassOrbTint(rawValue: Defaults[.glassOrbTint]) ?? .clear
+        glassOrbOpacity          = GlassOrbGeometry.clampedOpacity(Defaults[.glassOrbOpacity])
+        glassOrbPosition         = GlassOrbGeometry.clampedNormalized(
+            CGPoint(x: Defaults[.glassOrbPositionX], y: Defaults[.glassOrbPositionY])
+        )
         let restoredMicrophoneUID = MicrophoneRoutingPolicy.restoredSelection(
             selectedUID: Defaults[.inputDeviceUID],
             clamshellUID: Defaults[.clamshellMicSwitchedToUID],
@@ -1288,6 +1704,13 @@ final class SettingsManager {
         duckSystemAudioWhileRecording = Defaults[.duckSystemAudioWhileRecording]
         hotWord                  = Defaults[.hotWord]
         dispatchEnabled          = Defaults[.dispatchEnabled]
+        autoLearnVocabularyEnabled = Defaults[.autoLearnVocabularyEnabled]
+        aiCommandsEnabled          = Defaults[.aiCommandsEnabled]
+        aiCommandDefaultBotId      = Defaults[.aiCommandDefaultBotId]
+        aiCommandDefaultFolder     = Defaults[.aiCommandDefaultFolder]
+        aiCommandFolderBindingsJSON = Defaults[.aiCommandFolderBindingsJSON]
+        aiCommandWebhooksJSON      = Defaults[.aiCommandWebhooksJSON]
+        aiCommandReplyMode         = CommandReplyMode(rawValue: Defaults[.aiCommandReplyMode]) ?? .adaptive
         dispatchTTSEnabled       = Defaults[.dispatchTTSEnabled]
         dispatchCloudFallbackEnabled = Defaults[.dispatchCloudFallbackEnabled]
         lowLatencyMode           = Defaults[.lowLatencyMode]
@@ -1326,6 +1749,7 @@ final class SettingsManager {
         dictionaryIntroSeen     = Defaults[.dictionaryIntroSeen]
         hasUsedTrial             = Defaults[.hasUsedTrial]
         archiveInfoSeen          = Defaults[.archiveInfoSeen]
+        welcomeCardsDismissed    = Defaults[.welcomeCardsDismissed]
         meetingRecordingEnabled  = Defaults[.meetingRecordingEnabled]
         meetingJoinPromptEnabled = Defaults[.meetingJoinPromptEnabled]
         meetingAutoStartEnabled  = Defaults[.meetingAutoStartEnabled]
@@ -1340,6 +1764,7 @@ final class SettingsManager {
         meetingEnhancementMode   = MeetingEnhancementMode(rawValue: Defaults[.meetingEnhancementMode]) ?? .automatic
         meetingDefaultTemplateID = Defaults[.meetingDefaultTemplateID]
         meetingAutoOpenEnhancedNotes = Defaults[.meetingAutoOpenEnhancedNotes]
+        meetingIndicatorStyle    = MeetingIndicatorStyle(rawValue: Defaults[.meetingIndicatorStyle]) ?? .defaultStyle
         meetingWebhookURL        = Defaults[.meetingWebhookURL]
         meetingWebhookEnabled    = Defaults[.meetingWebhookEnabled]
         meetingTranscriptEmailEnabled = Defaults[.meetingTranscriptEmailEnabled]
@@ -1347,8 +1772,15 @@ final class SettingsManager {
         meetingTimelineHiddenEventIDs = Defaults[.meetingTimelineHiddenEventIDs]
         meetingTimelineIgnoredEventIDs = Defaults[.meetingTimelineIgnoredEventIDs]
         meetingTimelineAutoRecordEventIDs = Defaults[.meetingTimelineAutoRecordEventIDs]
+        sidebarCollapsedSections = Defaults[.sidebarCollapsedSections]
+        sidebarHiddenShortcuts   = Defaults[.sidebarHiddenShortcuts]
+        appleNotesSyncEnabled    = Defaults[.appleNotesSyncEnabled]
+        appleNotesFolderName     = Defaults[.appleNotesFolderName]
+        appleNotesAccountName    = Defaults[.appleNotesAccountName]
+        appleNotesIncludeTranscript = Defaults[.appleNotesIncludeTranscript]
         mcpServerEnabled         = Defaults[.mcpServerEnabled]
         localAPIEnabled          = Defaults[.localAPIEnabled]
+        localPhoneSyncEnabled    = Defaults[.localPhoneSyncEnabled]
         // byokEnabled              = Defaults[.byokEnabled]
         // byokProvider             = BYOKProvider(rawValue: Defaults[.byokProvider]) ?? .anthropic
         ambientContextEnabled    = Defaults[.ambientContextEnabled]
@@ -1390,6 +1822,7 @@ final class SettingsManager {
         Defaults[.removeFillersEnabled] = removeFillersEnabled
         Defaults[.removeFalseStartsEnabled] = removeFalseStartsEnabled
         Defaults[.itnEnabled] = itnEnabled
+        Defaults[.liveFieldStreamingEnabled] = liveFieldStreamingEnabled
         Defaults[.memoLiveTranscriptPreviewEnabled] = memoLiveTranscriptPreviewEnabled
         Defaults[.autoPunctuationEnabled] = autoPunctuationEnabled
         Defaults[.bulletPointsEnabled] = bulletPointsEnabled
@@ -1404,6 +1837,7 @@ final class SettingsManager {
         Defaults[.localAIModelName] = localAIModelName
         Defaults[.aiProcessingMode] = aiProcessingMode
         Defaults[.aiDictationCleanupEnabled] = aiDictationCleanupEnabled
+        Defaults[.memoryAIExtractionEnabled] = memoryAIExtractionEnabled
         Defaults[.aiUseCLIInAuto] = aiUseCLIInAuto
         Defaults[.aiBYOKProvider] = aiBYOKProvider
         Defaults[.aiBYOKModel] = aiBYOKModel
@@ -1423,14 +1857,28 @@ final class SettingsManager {
         Defaults[.notchIdleVisible] = notchIdleVisible
         Defaults[.notchHidden] = notchHidden
         Defaults[.dictationIndicatorAtBottom] = dictationIndicatorAtBottom
+        Defaults[.dictationIndicatorStyle] = dictationIndicatorStyle.rawValue
         Defaults[.recoverableDictationIssueNoticesEnabled] = recoverableDictationIssueNoticesEnabled
         Defaults[.dictationOrbHue] = dictationOrbHue
+        Defaults[.bottomPillLayout] = bottomPillLayout.rawValue
+        Defaults[.glassOrbSize] = glassOrbSize.rawValue
+        Defaults[.glassOrbTint] = glassOrbTint.rawValue
+        Defaults[.glassOrbOpacity] = glassOrbOpacity
+        Defaults[.glassOrbPositionX] = Double(glassOrbPosition.x)
+        Defaults[.glassOrbPositionY] = Double(glassOrbPosition.y)
         Defaults[.inputDeviceUID] = inputDeviceUID
         Defaults[.hotMicEnabled] = hotMicEnabled
         Defaults[.pauseMediaWhileRecording] = pauseMediaWhileRecording
         Defaults[.duckSystemAudioWhileRecording] = duckSystemAudioWhileRecording
         Defaults[.hotWord] = hotWord
         Defaults[.dispatchEnabled] = dispatchEnabled
+        Defaults[.autoLearnVocabularyEnabled] = autoLearnVocabularyEnabled
+        Defaults[.aiCommandsEnabled] = aiCommandsEnabled
+        Defaults[.aiCommandDefaultBotId] = aiCommandDefaultBotId
+        Defaults[.aiCommandDefaultFolder] = aiCommandDefaultFolder
+        Defaults[.aiCommandFolderBindingsJSON] = aiCommandFolderBindingsJSON
+        Defaults[.aiCommandWebhooksJSON] = aiCommandWebhooksJSON
+        Defaults[.aiCommandReplyMode] = aiCommandReplyMode.rawValue
         Defaults[.dispatchTTSEnabled] = dispatchTTSEnabled
         Defaults[.dispatchCloudFallbackEnabled] = dispatchCloudFallbackEnabled
         Defaults[.lowLatencyMode] = lowLatencyMode
@@ -1466,6 +1914,7 @@ final class SettingsManager {
         Defaults[.dictionaryIntroSeen] = dictionaryIntroSeen
         Defaults[.hasUsedTrial] = hasUsedTrial
         Defaults[.archiveInfoSeen] = archiveInfoSeen
+        Defaults[.welcomeCardsDismissed] = welcomeCardsDismissed
         Defaults[.meetingRecordingEnabled] = meetingRecordingEnabled
         Defaults[.meetingJoinPromptEnabled] = meetingJoinPromptEnabled
         Defaults[.meetingAutoStartEnabled] = meetingAutoStartEnabled
@@ -1479,6 +1928,7 @@ final class SettingsManager {
         Defaults[.meetingEnhancementMode] = meetingEnhancementMode.rawValue
         Defaults[.meetingDefaultTemplateID] = meetingDefaultTemplateID
         Defaults[.meetingAutoOpenEnhancedNotes] = meetingAutoOpenEnhancedNotes
+        Defaults[.meetingIndicatorStyle] = meetingIndicatorStyle.rawValue
         Defaults[.meetingWebhookURL] = meetingWebhookURL
         Defaults[.meetingWebhookEnabled] = meetingWebhookEnabled
         Defaults[.meetingTranscriptEmailEnabled] = meetingTranscriptEmailEnabled
@@ -1486,8 +1936,15 @@ final class SettingsManager {
         Defaults[.meetingTimelineHiddenEventIDs] = meetingTimelineHiddenEventIDs
         Defaults[.meetingTimelineIgnoredEventIDs] = meetingTimelineIgnoredEventIDs
         Defaults[.meetingTimelineAutoRecordEventIDs] = meetingTimelineAutoRecordEventIDs
+        Defaults[.sidebarCollapsedSections] = sidebarCollapsedSections
+        Defaults[.sidebarHiddenShortcuts] = sidebarHiddenShortcuts
+        Defaults[.appleNotesSyncEnabled] = appleNotesSyncEnabled
+        Defaults[.appleNotesFolderName] = appleNotesFolderName
+        Defaults[.appleNotesAccountName] = appleNotesAccountName
+        Defaults[.appleNotesIncludeTranscript] = appleNotesIncludeTranscript
         Defaults[.mcpServerEnabled] = mcpServerEnabled
         Defaults[.localAPIEnabled] = localAPIEnabled
+        Defaults[.localPhoneSyncEnabled] = localPhoneSyncEnabled
         // Defaults[.byokEnabled] = byokEnabled
         // Defaults[.byokProvider] = byokProvider.rawValue
         Defaults[.ambientContextEnabled] = ambientContextEnabled
@@ -1829,20 +2286,6 @@ final class SettingsManager {
         )
     }
 
-    nonisolated static func resolvedMeetingWebhookSecret(legacyDefaultsValue: String?) -> String {
-        let inspected = inspectMeetingWebhookSecret(legacyDefaultsValue: legacyDefaultsValue)
-        if inspected.shouldMigrateLegacyToKeychain {
-            if KeychainHelper.save(key: meetingWebhookSecretKey, value: inspected.secret) {
-                Defaults[.meetingWebhookSecret] = ""
-            } else {
-                Self.log.warning("Failed to migrate meeting webhook secret to keychain")
-            }
-        } else if inspected.shouldClearLegacyDefaults {
-            Defaults[.meetingWebhookSecret] = ""
-        }
-        return inspected.secret
-    }
-
     nonisolated static func loadPersistedAuthState(
         legacyDefaultsAuthToken: String?,
         shouldProbeLegacyKeychainKeysWhenUnifiedMissing: Bool,
@@ -2137,20 +2580,29 @@ extension Notification.Name {
     static let showInDockChanged = Notification.Name("showInDockChanged")
     static let hotMicEnabledChanged = Notification.Name("hotMicEnabledChanged")
     static let dispatchEnabledChanged = Notification.Name("dispatchEnabledChanged")
+    static let aiCommandsChanged = Notification.Name("aiCommandsChanged")
+    static let autoLearnVocabularyChanged = Notification.Name("autoLearnVocabularyChanged")
     static let lowLatencyModeChanged = Notification.Name("lowLatencyModeChanged")
     static let liveTranscriptPreviewChanged = Notification.Name("liveTranscriptPreviewChanged")
+    static let liveFieldStreamingChanged = Notification.Name("liveFieldStreamingChanged")
     static let memoLiveTranscriptPreviewChanged = Notification.Name("memoLiveTranscriptPreviewChanged")
     static let sentryDiagnosticsConfigurationChanged = Notification.Name("sentryDiagnosticsConfigurationChanged")
     static let meetingRecordingEnabledChanged = Notification.Name("meetingRecordingEnabledChanged")
     static let meetingJoinPromptEnabledChanged = Notification.Name("meetingJoinPromptEnabledChanged")
     static let meetingAutoStartEnabledChanged = Notification.Name("meetingAutoStartEnabledChanged")
     static let meetingAutoStopEnabledChanged = Notification.Name("meetingAutoStopEnabledChanged")
+    static let meetingIndicatorStyleChanged = Notification.Name("meetingIndicatorStyleChanged")
     static let meetingCalendarHintsEnabledChanged = Notification.Name("meetingCalendarHintsEnabledChanged")
     static let meetingTimelineAutoRecordEventIDsChanged = Notification.Name("meetingTimelineAutoRecordEventIDsChanged")
+    static let appleNotesSyncSettingsChanged = Notification.Name("appleNotesSyncSettingsChanged")
+    static let appleNotesSyncStateChanged = Notification.Name("appleNotesSyncStateChanged")
     static let mcpServerEnabledChanged = Notification.Name("mcpServerEnabledChanged")
     static let localAPIEnabledChanged = Notification.Name("localAPIEnabledChanged")
+    static let localPhoneSyncEnabledChanged = Notification.Name("localPhoneSyncEnabledChanged")
+    static let localSyncStateChanged = Notification.Name("localSyncStateChanged")
     static let notchIdleVisibleChanged = Notification.Name("notchIdleVisibleChanged")
     static let notchHiddenChanged = Notification.Name("notchHiddenChanged")
+    static let dictationIndicatorStyleChanged = Notification.Name("dictationIndicatorStyleChanged")
     static let ambientContextEnabledChanged = Notification.Name("ambientContextEnabledChanged")
     static let contextMetadataEnabledChanged = Notification.Name("contextMetadataEnabledChanged")
     static let cloudProcessingEnabledChanged = Notification.Name("cloudProcessingEnabledChanged")

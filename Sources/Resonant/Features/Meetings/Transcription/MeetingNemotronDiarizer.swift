@@ -116,6 +116,26 @@ final class MeetingNemotronDiarizer: MeetingSpeakerAttributing, @unchecked Senda
         }
         try finish()
 
+        return finalizeDiarizeLog(startedAt: startedAt)
+    }
+
+    @discardableResult
+    func diarize(_ buffers: AsyncThrowingStream<AVAudioPCMBuffer, Error>) async throws -> Int {
+        guard lock.withLock({ diarizer != nil }) else {
+            throw MeetingNemotronDiarizerError.notPrepared
+        }
+        let startedAt = Date()
+        for try await buffer in buffers {
+            try Task.checkCancellation()
+            guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { continue }
+            try process(Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))))
+        }
+        try finish()
+
+        return finalizeDiarizeLog(startedAt: startedAt)
+    }
+
+    private func finalizeDiarizeLog(startedAt: Date) -> Int {
         let (speakerCount, spanCount, audioSeconds) = lock.withLock {
             (segmenter.speakerCount, segmenter.spans.count, segmenter.elapsedSeconds)
         }

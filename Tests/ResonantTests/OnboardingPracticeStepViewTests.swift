@@ -1,56 +1,101 @@
-import AppKit
-import SwiftUI
+import Defaults
 import XCTest
 @testable import Resonant
 
-/// Renders the real practice step and reads what it puts on screen, so the
-/// gate cannot be bypassed in the view while the policy tests keep passing.
+/// Tests the WebUI onboarding bridge practice gate state (`onboarding.state` /
+/// `onboarding.skipPractice`), ensuring the skip escape hatch stays hidden until
+/// a fallback condition holds and microphone picking remains available during practice.
 @MainActor
 final class OnboardingPracticeStepViewTests: XCTestCase {
 
-    func testSkipIsAbsentWhenThePracticeStepFirstAppears() {
-        let controls = renderedControls(skipDelayElapsed: false)
+    private var savedTotalDictations = 0
 
-        XCTAssertNotNil(controls, "The step never rendered")
-        XCTAssertEqual(controls?.contains(.skip), false)
+    override func setUp() async throws {
+        savedTotalDictations = Defaults[.statsTotalDictations]
+        Defaults[.statsTotalDictations] = 0
     }
 
-    func testSkipAppearsOnceAFallbackConditionHolds() {
-        XCTAssertEqual(renderedControls(skipDelayElapsed: true)?.contains(.skip), true)
+    override func tearDown() async throws {
+        Defaults[.statsTotalDictations] = savedTotalDictations
     }
 
-    func testMicrophoneCanBeChangedFromThePracticeStepBeforeOnboardingCompletes() {
-        // "Change Mic" on the notch strip lands on the onboarding window while
-        // onboarding is incomplete, so the picker has to be on this step.
-        XCTAssertEqual(renderedControls(skipDelayElapsed: false)?.contains(.microphonePicker), true)
+    func testSkipIsAbsentWhenThePracticeStepFirstAppears() async throws {
+        let (bridge, state) = makeConfiguredOnboardingBridge(step: .practice)
+        defer {
+            bridge.tearDown()
+            _ = state
+        }
+        let raw = try await bridge.handle(method: "onboarding.state", params: [:])
+        let dto = try XCTUnwrap(raw as? WebUIBridge.OnboardingSnapshotDTO)
+
+        XCTAssertEqual(dto.step, "practice")
+        XCTAssertNil(dto.skipReason)
+        XCTAssertFalse(dto.canContinuePractice)
     }
 
-    /// Hosts the real step and returns the controls it put on screen, or nil
-    /// if it never rendered.
-    private func renderedControls(skipDelayElapsed: Bool) -> PracticeStepControls? {
+    func testSelectingPrimaryHotkeyTriggerUpdatesSettingsAndReconfiguresManager() {
+        let settings = SettingsManager.shared
+        let originalPrimary = settings.hotkeyTrigger
+        let originalAlternates = settings.hotkeyAlternateTriggers
+        defer {
+            settings.setHotkeyBindings(primary: originalPrimary, alternates: originalAlternates)
+        }
+
         let manager = AudioInputDeviceManager(
             deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
         )
         let state = AppState(audioInputDeviceManager: manager)
-        final class Box { var controls: PracticeStepControls?; var appeared = false }
-        let box = Box()
-        let host = NSHostingView(
-            rootView: PracticeStep(outcome: nil, resolve: { _, _, _ in }, skipDelayElapsed: skipDelayElapsed)
-                .environment(state)
-                .frame(width: 560, height: 640)
-                .onPreferenceChange(PracticeStepControlsKey.self) { box.controls = $0 }
-                .onAppear { box.appeared = true }
+        state.selectPrimaryHotkeyTrigger(.fn)
+        XCTAssertEqual(settings.hotkeyTrigger, .fn)
+        XCTAssertEqual(state.hotkeyManager.triggers.first, .fn)
+
+        state.selectPrimaryHotkeyTrigger(.rightOption)
+        XCTAssertEqual(settings.hotkeyTrigger, .rightOption)
+        XCTAssertEqual(state.hotkeyManager.triggers.first, .rightOption)
+    }
+
+    func testSkipAppearsOnceAFallbackConditionHolds() async throws {
+        let (bridge, state) = makeConfiguredOnboardingBridge(step: .practice)
+        defer {
+            bridge.tearDown()
+            _ = state
+        }
+        bridge.onboardingSession.skipDelayElapsed = true
+
+        let raw = try await bridge.handle(method: "onboarding.state", params: [:])
+        let dto = try XCTUnwrap(raw as? WebUIBridge.OnboardingSnapshotDTO)
+        XCTAssertEqual(dto.skipReason, OnboardingPracticeSkipReason.timeout.rawValue)
+
+        _ = try await bridge.handle(method: "onboarding.skipPractice", params: [:])
+        let rawAfter = try await bridge.handle(method: "onboarding.state", params: [:])
+        let afterSkip = try XCTUnwrap(rawAfter as? WebUIBridge.OnboardingSnapshotDTO)
+        XCTAssertTrue(afterSkip.canContinuePractice)
+        XCTAssertEqual(afterSkip.practiceOutcome, OnboardingPracticeOutcome.skipped.rawValue)
+    }
+
+    func testMicrophoneCanBeChangedFromThePracticeStepBeforeOnboardingCompletes() async throws {
+        let (bridge, state) = makeConfiguredOnboardingBridge(step: .practice)
+        defer {
+            bridge.tearDown()
+            _ = state
+        }
+        let raw = try await bridge.handle(method: "onboarding.state", params: [:])
+        let dto = try XCTUnwrap(raw as? WebUIBridge.OnboardingSnapshotDTO)
+
+        XCTAssertTrue(dto.showsMicrophonePicker)
+    }
+
+    private func makeConfiguredOnboardingBridge(step: OnboardingStep) -> (WebUIBridge, AppState) {
+        let manager = AudioInputDeviceManager(
+            deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
         )
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
-            styleMask: [.borderless], backing: .buffered, defer: false
+        let state = AppState(audioInputDeviceManager: manager)
+        let bridge = WebUIBridge(appState: state, surface: .onboarding)
+        bridge.configureOnboarding(
+            appState: state,
+            initialStep: step,
+            analyticsContext: OnboardingAnalytics.SessionContext.preSession()
         )
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        window.contentView = nil
-        guard box.appeared else { return nil }
-        return box.controls ?? []
+        return (bridge, state)
     }
 }

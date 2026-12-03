@@ -20,6 +20,10 @@ final class MemoManager {
     @ObservationIgnored var supportRootOverrideForTesting: URL?
     /// Runs after a save copied its audio, before the memo is inserted.
     @ObservationIgnored var afterPersistAudioForTesting: (@MainActor () async -> Void)?
+    /// Optional observer invoked after a memo is saved, updated, distilled, or deleted.
+    @ObservationIgnored var onMemoChanged: (@MainActor (_ id: UUID, _ isDeleted: Bool) -> Void)?
+    /// Optional awaited observer invoked AFTER SwiftData confirms memo deletion or rollback.
+    @ObservationIgnored var onMemoDeletedAndWait: (@MainActor (_ id: UUID) async -> Void)?
 
     init(dataStore: DataStore? = nil) {
         self.dataStore = dataStore
@@ -97,6 +101,9 @@ final class MemoManager {
         } else {
             dataStoreCommitted = false
         }
+        if dataStoreCommitted {
+            onMemoChanged?(memo.id, false)
+        }
         return SaveResult(
             memo: memo,
             dataStoreCommitted: dataStoreCommitted,
@@ -105,6 +112,18 @@ final class MemoManager {
     }
 
     func delete(_ memo: MemoEntry) {
+        Task { @MainActor in
+            await self.deleteAndWait(memo)
+        }
+    }
+
+    /// Deletes the SwiftData row FIRST and verifies deletion succeeded before evicting the
+    /// memo from in-memory state, removing audio, and awaiting memory retraction.
+    @discardableResult
+    func deleteAndWait(_ memo: MemoEntry) async -> Bool {
+        if let dataStore {
+            guard await dataStore.delete(memo) else { return false }
+        }
         if let externalID = memo.externalID?.nilIfEmpty {
             pendingDeletedExternalIDs.insert(externalID)
         } else {
@@ -112,14 +131,18 @@ final class MemoManager {
             let localID = "workspace-memo:" + memo.id.uuidString.lowercased()
             pendingDeletedExternalIDs.insert(localID)
         }
-        memos.removeAll { $0.id == memo.id }
+        let memoID = memo.id
         let audioURL = audioURL(for: memo)
-        Task {
-            if let audioURL {
-                _ = await Self.removeFileOffMain(audioURL)
-            }
-            await dataStore?.delete(memo)
+        memos.removeAll { $0.id == memoID }
+        if let audioURL {
+            _ = await Self.removeFileOffMain(audioURL)
         }
+        if let onMemoDeletedAndWait {
+            await onMemoDeletedAndWait(memoID)
+        } else {
+            onMemoChanged?(memoID, true)
+        }
+        return true
     }
 
     /// Rolls back a memo that was inserted while cancellation was racing the
@@ -143,7 +166,13 @@ final class MemoManager {
         guard await dataStore.delete(memo) else { return false }
         if isLifecycleAborted?() == true { return false }
 
-        memos.removeAll { $0.id == memo.id }
+        let memoID = memo.id
+        memos.removeAll { $0.id == memoID }
+        if let onMemoDeletedAndWait {
+            await onMemoDeletedAndWait(memoID)
+        } else {
+            onMemoChanged?(memoID, true)
+        }
         return true
     }
 
@@ -179,6 +208,7 @@ final class MemoManager {
             guard let persisted = try? context.fetch(descriptor).first else { return }
             persisted.title = trimmed
         }
+        onMemoChanged?(memoID, false)
     }
 
     func updateText(for memo: MemoEntry, text: String) async {
@@ -195,6 +225,7 @@ final class MemoManager {
             guard let persisted = try? context.fetch(descriptor).first else { return }
             persisted.text = text
         }
+        onMemoChanged?(memoID, false)
     }
 
     func updateDistilledText(for memo: MemoEntry, distilledText: String?) async {
@@ -212,6 +243,7 @@ final class MemoManager {
             guard let persisted = try? context.fetch(descriptor).first else { return }
             persisted.distilledText = normalized
         }
+        onMemoChanged?(memoID, false)
     }
 
     func audioURL(for memo: MemoEntry) -> URL? {

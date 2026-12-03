@@ -782,4 +782,188 @@ final class PersonalizationMemoryStoreTests: XCTestCase {
         let untouched = configuration.applying(DictationFormattingPreferences.neutral)
         XCTAssertEqual(untouched, configuration)
     }
+
+    func testSnapshotMatchesSharedEligibilityAndRankingHelpers() async throws {
+        let store = PersonalizationMemoryStore()
+        let slackSurface = SurfaceClassifier.classify(
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            windowTitle: "Alex - Slack",
+            browserURL: nil
+        )
+        let slackContext = CorrectionObservationContext(
+            appName: slackSurface.appName,
+            bundleId: slackSurface.bundleId,
+            windowTitle: slackSurface.windowTitle,
+            browserURL: slackSurface.browserURL,
+            contextPacket: nil
+        )
+        let mailSurface = SurfaceClassifier.classify(
+            appName: "Mail",
+            bundleId: "com.apple.mail",
+            windowTitle: "Re: Plan",
+            browserURL: nil
+        )
+        let mailContext = CorrectionObservationContext(
+            appName: mailSurface.appName,
+            bundleId: mailSurface.bundleId,
+            windowTitle: mailSurface.windowTitle,
+            browserURL: mailSurface.browserURL,
+            contextPacket: nil
+        )
+
+        let slackEdits: [(spoken: String, written: String)] = [
+            ("jon smythe", "John Smythe"),
+            ("dana scully", "Dana Scully"),
+            ("fox mulder", "Fox Mulder")
+        ]
+        for pair in slackEdits {
+            await store.recordFeedback(DictationFeedbackEvent(
+                pastedText: "Ask \(pair.spoken)",
+                editedText: "Ask \(pair.written)",
+                rawTranscript: "ask \(pair.spoken)",
+                corrections: [
+                    StoredCorrectionPair(
+                        spoken: pair.spoken,
+                        written: pair.written,
+                        spokenIsRealWord: false
+                    )
+                ],
+                context: slackContext,
+                capabilities: .correctionDerivedMutations
+            ))
+        }
+
+        for index in 0..<3 {
+            await store.recordFormattingEditSignals(
+                pastedText: "Sounds good \(index)",
+                editedText: "sounds good \(index)",
+                context: slackContext,
+                capabilities: .correctionDerivedMutations
+            )
+        }
+
+        await store.recordFeedback(DictationFeedbackEvent(
+            pastedText: "Email walter white",
+            editedText: "Email Walter White",
+            rawTranscript: "email walter white",
+            corrections: [
+                StoredCorrectionPair(
+                    spoken: "walter white",
+                    written: "Walter White",
+                    spokenIsRealWord: false
+                )
+            ],
+            context: mailContext,
+            capabilities: .correctionDerivedMutations
+        ))
+
+        let controls = await store.controlsSnapshot()
+        let danaID = try XCTUnwrap(controls.entities.first { $0.value == "Dana Scully" }?.id)
+        let foxID = try XCTUnwrap(controls.entities.first { $0.value == "Fox Mulder" }?.id)
+        await store.setEntityPinned(id: danaID, isPinned: true)
+        await store.setEntitySuppressed(id: foxID, isSuppressed: true)
+
+        let snapshot = store.snapshot(for: slackSurface)
+        let values = snapshot.entities.map(\.value)
+        XCTAssertEqual(values.first, "Dana Scully")
+        XCTAssertTrue(values.contains("John Smythe"))
+        XCTAssertFalse(values.contains("Fox Mulder"))
+        XCTAssertFalse(values.contains("Walter White"))
+
+        let styleHint = try XCTUnwrap(snapshot.styleHint)
+        XCTAssertTrue(styleHint.contains("lowercase opening"))
+        let slackStyle = try XCTUnwrap(
+            controls.styles.first { $0.scope == "chat / app:com.tinyspeck.slackmacgap" }
+        )
+        XCTAssertEqual(styleHint, slackStyle.summary)
+    }
+
+    func testEntityScorePreservesOptionalEqualityForNilScopes() {
+        let now = Date()
+        let neutralSurface = SurfaceClassifier.classify(
+            appName: nil,
+            bundleId: nil,
+            windowTitle: nil,
+            browserURL: nil
+        )
+        let slackSurface = SurfaceClassifier.classify(
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            windowTitle: "Alex - Slack",
+            browserURL: nil
+        )
+        let record = PersonalizationMemoryStore.record(
+            from: LearnedContextEntity(
+                type: ContextEntityType.customTerm.rawValue,
+                value: "Resonant",
+                normalizedValue: "resonant",
+                appScope: nil,
+                siteScope: nil,
+                surfaceKind: SurfaceKind.other.rawValue,
+                projectScope: nil,
+                confidence: 0.70,
+                positiveCount: 2,
+                negativeCount: 0,
+                source: EvidenceSource.correctionMemory.rawValue,
+                isUserPinned: false,
+                isSuppressed: false,
+                createdAt: now,
+                lastSeenAt: now
+            )
+        )
+
+        XCTAssertEqual(
+            PersonalizationMemoryStore.entityScore(record, for: neutralSurface, now: now),
+            1.34,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            PersonalizationMemoryStore.entityScore(record, for: slackSurface, now: now),
+            1.08,
+            accuracy: 0.0001
+        )
+    }
+
+    func testControlsSnapshotKeepsSuppressedEntitiesVisiblePastEightyActiveRows() async throws {
+        let store = PersonalizationMemoryStore()
+        let context = CorrectionObservationContext(
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            windowTitle: "Alex - Slack",
+            browserURL: nil,
+            contextPacket: nil
+        )
+
+        await store.recordCorrection(
+            spoken: "targetspoken",
+            written: "TargetSuppressedTerm",
+            spokenIsRealWord: false,
+            context: context,
+            capabilities: .correctionDerivedMutations
+        )
+        let initial = await store.controlsSnapshot()
+        let targetID = try XCTUnwrap(
+            initial.entities.first { $0.value == "TargetSuppressedTerm" }?.id
+        )
+
+        for index in 0..<81 {
+            await store.recordCorrection(
+                spoken: "activespoken\(index)",
+                written: "ActiveEntity\(index)",
+                spokenIsRealWord: false,
+                context: context,
+                capabilities: .correctionDerivedMutations
+            )
+        }
+
+        await store.setEntitySuppressed(id: targetID, isSuppressed: true)
+        let snapshot = await store.controlsSnapshot()
+
+        XCTAssertEqual(snapshot.entities.filter { !$0.isSuppressed }.count, 80)
+        XCTAssertEqual(snapshot.entities.filter(\.isSuppressed).count, 1)
+        XCTAssertEqual(snapshot.entities.count, 81)
+        XCTAssertTrue(snapshot.entities.contains { $0.id == targetID && $0.isSuppressed })
+        XCTAssertEqual(snapshot.entityConsumers.suppressed, 1)
+    }
 }
