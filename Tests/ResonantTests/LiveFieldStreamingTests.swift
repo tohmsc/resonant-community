@@ -150,6 +150,23 @@ final class LiveFieldStreamingTests: XCTestCase {
         }
     }
 
+    private func waitUntil(
+        timeout: Duration = .seconds(5),
+        _ description: String,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) async {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            if ContinuousClock.now >= deadline {
+                XCTFail("Timed out waiting for \(description)", file: file, line: line)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
     private final class SimulatedAXField {
         var value: String
         var selectedRange: CFRange
@@ -508,7 +525,10 @@ final class LiveFieldStreamingTests: XCTestCase {
         controller.applyPartial("hello", dictationID: dictationID, pasteManager: pasteManager)
         controller.applyPartial("hello world", dictationID: dictationID, pasteManager: pasteManager)
 
-        try? await Task.sleep(for: .milliseconds(50))
+        await waitUntil("overlay downgrade to show latest partial") {
+            controller.activeTierDescription == "cursor_overlay" && overlay.latestVisibleText == "hello world"
+        }
+        await waitUntilSettled(controller)
         XCTAssertEqual(controller.activeTierDescription, "cursor_overlay")
         XCTAssertEqual(overlay.latestVisibleText, "hello world")
         XCTAssertEqual(field.value, "Draft")
@@ -562,12 +582,18 @@ final class LiveFieldStreamingTests: XCTestCase {
         controller.applyPartial("first", dictationID: dictationID, pasteManager: pasteManager)
         controller.applyPartial("first second", dictationID: dictationID, pasteManager: pasteManager)
 
-        try? await Task.sleep(for: .milliseconds(60))
+        await waitUntil("async field write of \"First second\"") {
+            field.value == "First second" && !controller.hasPendingWriteForTesting
+        }
+        await waitUntilSettled(controller)
         XCTAssertEqual(controller.activeTierDescription, "in_field")
         XCTAssertEqual(field.value, "First second")
 
         controller.applyPartial("first second third", dictationID: dictationID, pasteManager: pasteManager)
-        try? await Task.sleep(for: .milliseconds(40))
+        await waitUntil("async field write of \"First second third\"") {
+            field.value == "First second third" && !controller.hasPendingWriteForTesting
+        }
+        await waitUntilSettled(controller)
         XCTAssertEqual(controller.activeTierDescription, "in_field")
         XCTAssertEqual(field.value, "First second third")
 
