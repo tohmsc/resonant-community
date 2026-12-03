@@ -268,7 +268,7 @@ jobs:
           npm run build
 
       - name: Test Windows app
-        run: cargo test --manifest-path Windows/Cargo.toml
+        run: cargo test --manifest-path Windows/Cargo.toml -- --test-threads=1
 
       - name: Build Windows app
         run: powershell -ExecutionPolicy Bypass -File Windows/scripts/build_windows.ps1 -SkipWebUI
@@ -285,7 +285,20 @@ jobs:
           if (-not (Test-Path (Join-Path $distDir "resonant.exe"))) {
             throw "resonant.exe missing from $distDir"
           }
-          Compress-Archive -Path "$distDir/*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          # Python zipfile writes POSIX "/" entry names; Compress-Archive emits "\".
+          $pyScript = Join-Path $env:RUNNER_TEMP "make_zip.py"
+          @(
+            'import os, sys, zipfile'
+            'src, dst = sys.argv[1], sys.argv[2]'
+            'with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:'
+            '    for root, dirs, files in os.walk(src):'
+            '        dirs.sort()'
+            '        for name in sorted(files):'
+            '            full = os.path.join(root, name)'
+            '            zf.write(full, os.path.relpath(full, src).replace(os.sep, "/"))'
+          ) | Set-Content -Encoding utf8 $pyScript
+          python $pyScript $distDir $zipPath
+          if ($LASTEXITCODE -ne 0) { throw "zip packaging failed" }
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
           "$hash  $zipName" | Out-File -Encoding ascii -NoNewline (Join-Path $outDir "$zipName.sha256")
           Get-ChildItem $outDir | Select-Object Name, Length
