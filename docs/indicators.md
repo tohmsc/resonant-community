@@ -19,13 +19,14 @@ desktop.
 | 10 | Screen Edge | Meeting | Edge tab | Right edge of the screen |
 | 11 | Top Notch | Meeting | Menu bar height | Either side of the notch |
 
-**About the screenshots.** Each image is taken from the rendered Settings ›
-Indicators screen, with synthetic sample data and the voice level held
-mid-speech. The left pane shows where the indicator sits on the desktop. The
-right pane is a loupe of the marked area. It is a sharp, high-resolution
-render of the same screen, not an enlarged screenshot. The loupes show micro
-indicators at 4× their real point size (Glass Orb at 2.6×, Screen Edge at 3×)
-and the larger indicators at 1.2–1.4×.
+**About the screenshots.** Each indicator is the app's own view, rendered
+offscreen at Retina resolution with synthetic sample data and the voice level
+held mid-speech. The Glass Orb is the Metal renderer and Screen Edge is the
+Companion page. The left pane shows the indicator at its real size and
+position on a 1470×956 pt desktop; a thin circle marks the small ones. The
+right pane is a close-up of the same spot, rendered at a higher scale rather
+than enlarged. Left Margin Sliver shows the resting and hovered states, and
+Screen Edge shows the tab closed and open.
 
 ## Dictation indicators
 
