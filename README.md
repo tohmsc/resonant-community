@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.onresonant.com/brand/resonant-lockup-white.svg">
+    <img alt="Resonant" src="https://www.onresonant.com/brand/resonant-lockup-black.svg" height="40">
+  </picture>
+</p>
+
 # Resonant (Open Source STT)
 
 Resonant is an open-source, local-first speech-to-text, dictation, and meeting
