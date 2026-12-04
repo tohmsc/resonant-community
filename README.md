@@ -1,10 +1,11 @@
-# Resonant Community Edition
+# Resonant (Open Source STT)
 
-Resonant is a local-first macOS dictation and meeting-transcription app. Hold a
-hotkey, speak, and release to paste text into the app you are using. Speech
-recognition and the deterministic cleanup pipeline run on your Mac.
+Resonant is an open-source, local-first speech-to-text, dictation, and meeting
+transcription app for macOS (with an experimental Windows build). Hold a hotkey,
+speak, and release to paste text into the app you are using. Speech recognition
+and the deterministic cleanup pipeline run locally on your machine.
 
-![Resonant Community Edition Home, with recent dictations, meetings and memos](docs/screenshots/resonant-home.png)
+![Resonant (Open Source STT) Home, with recent dictations, meetings and memos](docs/screenshots/resonant-home.png)
 
 ## Download and install
 
@@ -44,8 +45,9 @@ Speech models download separately, from inside the app, when you pick one.
 Created by [sourcetms.com](https://sourcetms.com) ·
 [@sourcetms on X](https://x.com/sourcetms)
 
-This repository is the Community Edition. It is intended to build and remain
-useful without a Resonant account or Resonant-operated infrastructure.
+This repository is **Resonant (Open Source STT)** (packaged as Resonant Community Edition).
+It is intended to build and remain useful without a Resonant account or
+Resonant-operated infrastructure.
 
 > **Project status:** early community release. Read the privacy and model notes
 > before distributing a binary or enabling optional integrations.

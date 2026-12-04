@@ -1,6 +1,6 @@
 # Contributing to Resonant
 
-Thanks for helping improve Resonant Community Edition. Contributions should
+Thanks for helping improve Resonant (Open Source STT). Contributions should
 preserve the standalone local dictation path, privacy-safe defaults, and the
 ability to build without private infrastructure.
 
@@ -8,7 +8,8 @@ By participating, you agree to follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## Development setup
 
-You need an Apple Silicon Mac, macOS 14 or newer, and Xcode 16 or newer.
+You need an Apple Silicon Mac, macOS 14 or newer, and the Swift 6.2 toolchain
+(Xcode 26 or matching Command Line Tools).
 
 ```sh
 swift --version

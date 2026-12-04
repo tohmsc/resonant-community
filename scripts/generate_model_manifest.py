@@ -6,10 +6,6 @@ re-pin the vendored Qwen3-ASR model. Pins each HuggingFace repo to its current
 commit and records each required file's size and SHA-256, so installs are
 resumable, verifiable, and immune to upstream edits of `main`.
 
-The app asks the R2 mirror for these files before HuggingFace. After a new pin,
-copy its files there with `scripts/mirror_models.py sync`. release.sh also runs
-it, so a release cannot ship a pin the mirror lacks.
-
 Usage: generate_model_manifest.py [parakeetV3|qwen3AsrF32 ...]  (default: all)
 """
 import hashlib
@@ -101,7 +97,6 @@ def generate(name, spec):
 def main():
     for name in sys.argv[1:] or MANIFESTS:
         generate(name, MANIFESTS[name])
-    print("Next: python3 scripts/mirror_models.py sync")
 
 
 if __name__ == "__main__":
