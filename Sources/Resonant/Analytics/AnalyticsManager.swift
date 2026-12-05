@@ -34,6 +34,7 @@ final class AnalyticsManager {
         let launchNumber: Int
         /// Set on the first launch of a new version; nil on fresh installs.
         let updatedFromVersion: String?
+        let previousSessionUncleanExit: Bool
     }
 
     static let shared = AnalyticsManager()
@@ -79,6 +80,7 @@ final class AnalyticsManager {
     private let settings = SettingsManager.shared
     private let captureQueue = DispatchQueue(label: "com.resonance.resonant.analytics-capture", qos: .utility)
     private var isConfigured = false
+    private var hasLoggedMissingConfiguration = false
     private var sessionStartedAt: Date?
     private var sessionDictationCount = 0
     private let standardUTMQueryMap: [(query: String, initialStorage: Defaults.Key<String?>, latestStorage: Defaults.Key<String?>)] = [
@@ -133,6 +135,10 @@ final class AnalyticsManager {
         sessionDictationCount
     }
 
+    private var isTelemetryAllowed: Bool {
+        settings.analyticsEnabled && !settings.hipaaMode
+    }
+
     func setup() {
         guard !isConfigured else {
             ensureStableAnalyticsProperties()
@@ -142,6 +148,10 @@ final class AnalyticsManager {
         }
 
         guard let apiKey = Self.configuredAPIKey else {
+            if !hasLoggedMissingConfiguration {
+                NSLog("PostHog analytics skipped because %@ is missing from the app bundle and environment.", Self.postHogAPIKeyInfoKey)
+                hasLoggedMissingConfiguration = true
+            }
             return
         }
 
@@ -152,7 +162,7 @@ final class AnalyticsManager {
         config.reuseAnonymousId = true
         config.flushAt = 5
         config.flushIntervalSeconds = 30
-        config.optOut = !settings.analyticsEnabled
+        config.optOut = !isTelemetryAllowed
         config.setBeforeSend { event in
             AnalyticsEventSanitizer.process(event)
         }
@@ -163,6 +173,7 @@ final class AnalyticsManager {
         config.preloadFeatureFlags = true
         PostHogSDK.shared.setup(config)
         isConfigured = true
+        hasLoggedMissingConfiguration = false
         ensureStableAnalyticsProperties()
         registerCoreSuperProperties()
         syncMarketingAttributionProperties()
@@ -182,6 +193,10 @@ final class AnalyticsManager {
         let launchNumber = Defaults[.analyticsLaunchCount] + 1
         Defaults[.analyticsLaunchCount] = launchNumber
 
+        let previousCleanExit = Defaults[.analyticsSessionCleanExit]
+        Defaults[.analyticsSessionCleanExit] = false
+        let previousSessionUncleanExit = launchNumber > 1 && !previousCleanExit
+
         let isNewDay = Defaults[.analyticsLastActiveDate] != dayString
         if isNewDay {
             Defaults[.analyticsLastActiveDate] = dayString
@@ -200,8 +215,13 @@ final class AnalyticsManager {
             isNewDay: isNewDay,
             daysSinceInstall: Self.daysSinceInstall(now: now),
             launchNumber: launchNumber,
-            updatedFromVersion: updatedFromVersion
+            updatedFromVersion: updatedFromVersion,
+            previousSessionUncleanExit: previousSessionUncleanExit
         )
+    }
+
+    func markCleanSessionExit() {
+        Defaults[.analyticsSessionCleanExit] = true
     }
 
     func currentSessionDurationMs(now: Date = Date()) -> Int? {
@@ -214,7 +234,7 @@ final class AnalyticsManager {
     }
 
     func capture(_ event: String, properties: [String: Any] = [:], allowWhenDisabled: Bool = false) {
-        guard isConfigured, allowWhenDisabled || settings.analyticsEnabled else { return }
+        guard isConfigured, (allowWhenDisabled && !settings.hipaaMode) || isTelemetryAllowed else { return }
         let eventProperties = AnalyticsEventSanitizer.sanitizedProperties(
             enriched(properties),
             eventName: event
@@ -228,7 +248,7 @@ final class AnalyticsManager {
     }
 
     func identify(userId: String, email: String?) {
-        guard isConfigured, settings.analyticsEnabled else { return }
+        guard isConfigured, isTelemetryAllowed else { return }
 
         var userProperties: [String: Any] = [
             "beta_tester": settings.betaTesterEnabled,
@@ -252,6 +272,11 @@ final class AnalyticsManager {
         let previous = settings.analyticsEnabled
         settings.analyticsEnabled = enabled
         guard isConfigured else { return }
+        if settings.hipaaMode {
+            drainCaptureQueue()
+            PostHogSDK.shared.optOut()
+            return
+        }
         guard enabled != previous else {
             syncOptState()
             return
@@ -265,6 +290,16 @@ final class AnalyticsManager {
             drainCaptureQueue()
             PostHogSDK.shared.flush()
             PostHogSDK.shared.optOut()
+        }
+    }
+
+    func syncHIPAAModeState() {
+        guard isConfigured else { return }
+        if settings.hipaaMode {
+            drainCaptureQueue()
+            PostHogSDK.shared.optOut()
+        } else {
+            syncOptState()
         }
     }
 
@@ -381,7 +416,7 @@ final class AnalyticsManager {
         guard isConfigured else { return }
         let betaEnabled = settings.betaTesterEnabled
         PostHogSDK.shared.register(["beta_tester": betaEnabled])
-        if settings.analyticsEnabled {
+        if isTelemetryAllowed {
             captureQueue.async {
                 PostHogSDK.shared.capture("$set", properties: [:], userProperties: ["beta_tester": betaEnabled])
             }
@@ -389,8 +424,9 @@ final class AnalyticsManager {
         reloadFeatureFlags()
     }
 
-    private func syncOptState() {
-        if settings.analyticsEnabled {
+    func syncOptState() {
+        guard isConfigured else { return }
+        if isTelemetryAllowed {
             PostHogSDK.shared.optIn()
         } else {
             PostHogSDK.shared.optOut()
@@ -762,34 +798,80 @@ enum AnalyticsEventSanitizer {
         ])
 
     private static let sensitiveKeys: Set<String> = [
+        "action_item",
+        "action_items",
+        "answer",
+        "attendee_email",
+        "attendee_name",
+        "audio_path",
         "body",
+        "bookmark_label",
+        "browser_url",
+        "calendar_title",
+        "cleaned_text",
         "clipboard_text",
+        "command_text",
+        "conferencing_url",
         "content",
         "description",
+        "device_name",
         "dictated_text",
+        "dictation_text",
+        "edited_text",
+        "enhanced_notes",
         "error_description",
+        "error_message",
+        "event_title",
+        "file_path",
+        "final_text",
+        "heard_text",
         "input_value",
+        "live_notes",
         "meeting_notes",
         "meeting_summary",
         "meeting_title",
+        "meeting_transcript",
+        "memo_body",
         "memo_text",
+        "memo_title",
+        "memo_transcript",
         "message",
+        "mic_name",
         "note_body",
         "note_text",
+        "note_title",
+        "notes",
+        "organizer",
+        "page_title",
+        "pasted_text",
+        "post_meeting_notes",
         "prompt",
+        "question",
         "raw_transcript",
+        "reply_text",
         "search_query",
         "selected_text",
         "selectedtext",
         "snippet",
+        "speaker_name",
+        "spoken",
+        "spoken_text",
         "summary",
+        "surrounding_text",
         "text",
+        "title",
         "transcript",
         "transcript_excerpt",
         "transcription",
         "typed_text",
+        "url",
         "user_email",
+        "user_notes",
+        "utterance",
+        "utterance_text",
         "vault_content",
+        "window_title",
+        "written",
     ]
 
     private static let sensitiveKeyFragments = [
@@ -797,6 +879,22 @@ enum AnalyticsEventSanitizer {
         "selected_text",
         "typed_text",
         "dictated_text",
+        "dictation_text",
+        "memo_text",
+        "memo_title",
+        "memo_transcript",
+        "meeting_title",
+        "meeting_notes",
+        "meeting_summary",
+        "meeting_transcript",
+        "enhanced_notes",
+        "user_notes",
+        "post_meeting_notes",
+        "utterance_text",
+        "surrounding_text",
+        "window_title",
+        "error_message",
+        "audio_path",
         "vault_content",
         "clipboard_text",
         "search_query",
@@ -963,6 +1061,32 @@ enum AnalyticsEventSanitizer {
         default:
             return "unknown"
         }
+    }
+
+    static func meetingErrorKind(for message: String) -> String {
+        let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("cancel") {
+            return "cancelled"
+        }
+        if lower.contains("permission") || lower.contains("not authorized") || lower.contains("denied") || lower.contains("screen recording") {
+            return "permission_denied"
+        }
+        if lower.contains("system audio") || lower.contains("audio tap") || lower.contains("loopback") {
+            return "system_audio_failed"
+        }
+        if lower.contains("microphone") || lower.contains("input device") || lower.contains("audio device") || lower.contains("coreaudio") || lower.contains("avfaudio") {
+            return "audio_device_error"
+        }
+        if lower.contains("model") && (lower.contains("not downloaded") || lower.contains("not loaded") || lower.contains("missing") || lower.contains("download")) {
+            return "model_unavailable"
+        }
+        if lower.contains("transcrib") || lower.contains("diariz") || lower.contains("stt") {
+            return "transcription_failed"
+        }
+        if lower.contains("save") || lower.contains("store") || lower.contains("sqlite") || lower.contains("disk") || lower.contains("write") {
+            return "storage_failed"
+        }
+        return "unknown"
     }
 
     private static func shouldDrop(eventName: String, eventText: String) -> Bool {

@@ -98,7 +98,9 @@ final class MeetingScratchpadWindowController {
     private lazy var webCompanion = WebMeetingCompanionController()
 
     private(set) var pendingStartDetected: (() -> Void)?
+    private(set) var pendingStartNewDetected: (() -> Void)?
     private(set) var pendingDismissDetected: (() -> Void)?
+    private(set) var pendingDetectedMeeting: MeetingContextDetector.DetectedMeeting?
 
     struct WebActions {
         var startRoomMode: (() -> Void)?
@@ -125,7 +127,9 @@ final class MeetingScratchpadWindowController {
         manager: MeetingRecorderManager?,
         notepad: MeetingNotepad,
         onStop: @escaping () -> Void,
+        detectedMeeting: MeetingContextDetector.DetectedMeeting? = nil,
         onStartDetected: @escaping () -> Void = {},
+        onStartNewDetected: (() -> Void)? = nil,
         onStartRoomMode: @escaping () -> Void = {},
         onDismissDetected: @escaping () -> Void = {},
         onTogglePause: @escaping () -> Void = {},
@@ -139,12 +143,21 @@ final class MeetingScratchpadWindowController {
         onOpenAudioSettings: @escaping () -> Void = {},
         onClose: (() -> Void)? = nil
     ) {
+        if state.phase == .processing || state.phase == .saved || state.phase == .hidden {
+            hideFloatingWindowOnly()
+            return
+        }
+
         companionState = state
         if state.phase == .detecting {
+            pendingDetectedMeeting = detectedMeeting
             pendingStartDetected = onStartDetected
+            pendingStartNewDetected = onStartNewDetected
             pendingDismissDetected = onDismissDetected
         } else {
+            pendingDetectedMeeting = nil
             pendingStartDetected = nil
+            pendingStartNewDetected = nil
             pendingDismissDetected = nil
         }
 
@@ -156,13 +169,11 @@ final class MeetingScratchpadWindowController {
             selectMicrophone: onSelectMicrophone,
             openAudioSettings: onOpenAudioSettings
         )
-        installFullScreenObserversIfNeeded()
-        if let isFullScreen = FullScreenFrontmostDetector.isFullScreenAppOnTop() {
-            _ = state.applyFullScreenState(isFullScreen)
-        }
 
         guard let appState else { return }
-        let mode: WebMeetingCompanionController.Mode = state.phase == .detecting ? .detect : (state.isExpanded ? .panel : .dock)
+        let mode: WebMeetingCompanionController.Mode = state.phase == .detecting
+            ? .detect
+            : (state.userOverrideExpanded == true ? .panel : .dock)
         let webOnClose: () -> Void = { [weak self] in
             guard let self else { return }
             let phase = self.companionState?.phase
@@ -176,6 +187,16 @@ final class MeetingScratchpadWindowController {
             appState: appState,
             mode: mode,
             onClose: webOnClose,
+            onOpenMain: { [weak self] in
+                guard let appState = self?.appState else { return }
+                if let id = appState.meetingRecorderManager?.activeSession?.id
+                    ?? appState.activeProcessingMeetingID
+                    ?? appState.lastSavedMeetingID {
+                    appState.openMeetingInWorkspace(id: id, activate: true)
+                } else {
+                    appState.showPrimaryWindow(selectedTab: .meetings)
+                }
+            },
             onUserExpandedChoice: { [weak self] expanded in
                 self?.companionState?.applyUserExpandedChoice(expanded)
             }
@@ -198,12 +219,18 @@ final class MeetingScratchpadWindowController {
         webCompanion.refreshTabVisibility()
     }
 
-    func close() {
+    func hideFloatingWindowOnly() {
         removeFullScreenObservers()
+        pendingDetectedMeeting = nil
         pendingStartDetected = nil
+        pendingStartNewDetected = nil
         pendingDismissDetected = nil
         webActions = nil
         webCompanion.close()
+    }
+
+    func close() {
+        hideFloatingWindowOnly()
         companionState?.hide()
     }
 

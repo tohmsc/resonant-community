@@ -209,6 +209,8 @@ describe("IndicatorsScreen", () => {
     vi.stubGlobal("matchMedia", (query: string) => ({ matches: true, media: query, addEventListener() {}, removeEventListener() {} }));
     ({ mock } = await import("../mockBridge"));
     ({ IndicatorsScreen } = await import("../screens/IndicatorMuseum"));
+    // These tests walk the full museum; the glass-only version is tested on its own below.
+    await mock("settings.update", { patch: { glassOnlyIndicators: false, bottomPillLayout: "classic" } });
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -217,6 +219,45 @@ describe("IndicatorsScreen", () => {
     act(() => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+  });
+
+  it("offers only the Glass pill and its meeting tab when the others are parked", async () => {
+    await mock("settings.update", { patch: { glassOnlyIndicators: true, bottomPillLayout: "glass" } });
+    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "dictation-caretDot" })));
+    await settle();
+    expect(title()).toBe("Glass Pill");
+    expect(q(".mu-pill-glass")).not.toBeNull();
+    expect(q(".mu-use")).toBeNull();
+    expect(q(".mu-arrow")).toBeNull();
+    expect(q(".mu-thumb")).toBeNull();
+    expect(q(".set-seg-btn[aria-pressed]")?.textContent).toBe("Working"); // no layout picker, only the mic preview
+    press("ArrowRight");
+    expect(title()).toBe("Glass Pill");
+    const meetings = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Meetings"))!;
+    act(() => meetings.click());
+    expect(title()).toBe("Glass Tab");
+    expect(q(".mu-gtab")).not.toBeNull();
+  });
+
+  it("draws the Glass pill on clear glass only while the beta is on", async () => {
+    await mock("settings.update", { patch: { glassOnlyIndicators: true, bottomPillLayout: "glass", glassPillClearGlass: false } });
+    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "bottomPill" })));
+    await settle();
+    expect(q(".mu-pill-glass")).not.toBeNull();
+    expect(q(".mu-pill-glass.clear")).toBeNull();
+    act(() => root.unmount());
+
+    await mock("settings.update", { patch: { glassPillClearGlass: true } });
+    root = createRoot(host);
+    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "bottomPill" })));
+    await settle();
+    expect(q(".mu-pill-glass.clear")).not.toBeNull();
+    // The meeting tab keeps dark glass: the beta is for the dictation pill.
+    const meetings = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Meetings"))!;
+    act(() => meetings.click());
+    expect(q(".mu-gtab")).not.toBeNull();
+    expect(q(".mu-gtab.clear")).toBeNull();
+    await mock("settings.update", { patch: { glassPillClearGlass: false } });
   });
 
   it("opens on the indicator in use with its placard, and marks it in use", async () => {

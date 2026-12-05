@@ -47,6 +47,7 @@ extension WebUIBridge {
         var appleNotesSynced: Bool = false
         var enhancedNotesEngine: String? = nil
         var isEnhancingNotes: Bool = false
+        var canContinue: Bool = false
     }
 
     struct ActionItem: Encodable, Equatable {
@@ -124,6 +125,8 @@ extension WebUIBridge {
         let speakerAliases: MeetingSpeakerAliasMap
         let enhancedNotesEngine: String?
         let isActive: Bool
+        let needsRemoteTranscription: Bool
+        let isPrepEligible: Bool
     }
 
     private struct MeetingParams: Decodable {
@@ -183,7 +186,9 @@ extension WebUIBridge {
                 audioPath: e.audioPath, folderID: e.folderID, pinned: e.pinned,
                 templateID: e.templateID, speakerAliases: e.speakerAliases,
                 enhancedNotesEngine: e.enhancedNotesEngine,
-                isActive: e.activeJSONLPath != nil
+                isActive: e.activeJSONLPath != nil,
+                needsRemoteTranscription: e.needsRemoteTranscription == true,
+                isPrepEligible: e.isPrepEligible
             )
         }
         return rows.first { !$0.isActive } ?? rows.first
@@ -245,7 +250,10 @@ extension WebUIBridge {
             speakerAliases: row.speakerAliases,
             appleNotesSynced: await appState.appleNotesSyncManager.isMeetingSyncedAsync(row.id),
             enhancedNotesEngine: Self.nonEmpty(row.enhancedNotesEngine),
-            isEnhancingNotes: appState.isGeneratingMeetingSummary(for: row.id) || appState.isRefiningMeeting(for: row.id)
+            isEnhancingNotes: appState.isGeneratingMeetingSummary(for: row.id)
+                || appState.isRefiningMeeting(for: row.id)
+                || appState.activeProcessingMeetingID == row.id,
+            canContinue: !row.isActive && !row.needsRemoteTranscription && !row.isPrepEligible
         )
         if let eventID = Self.nonEmpty(row.calendarEventID),
            let event = await MeetingCalendarEventDetails.lookup(eventIdentifier: eventID, near: row.scheduledStartAt ?? row.startedAt) {

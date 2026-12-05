@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { DictationModel, MeetingModel } from "../bridge";
 import {
   fitScore,
+  languageCount,
   languageCoverage,
   languageGroup,
   languageLabel,
@@ -113,6 +114,13 @@ describe("recommendDictationModels", () => {
     expect(r?.model.displayName).not.toMatch(/beta/i);
   });
 
+  it("never prefers a downloaded beta over a compatible stable model", () => {
+    const betaDownloaded = dm("nemotron-streaming-en-1120", "Nemotron Streaming (Beta)", "Ultra-fast English", EN, "nvidia", true);
+    const stableNotDownloaded = dm("plain-stable", "Plain Stable", "Multilingual", EU18, "other", false);
+    expect(recommendDictationModels([betaDownloaded, stableNotDownloaded], "en")?.model.id).toBe("plain-stable");
+    expect(recommendDictationModels([betaDownloaded], "en")?.model.id).toBe("nemotron-streaming-en-1120");
+  });
+
   it("picks a multilingual NVIDIA model for European languages", () => {
     const r = recommendDictationModels(DICTATION, "de");
     expect(r?.model.id).toBe("parakeet-ultra-0.6b");
@@ -157,5 +165,22 @@ describe("recommendMeetingModel", () => {
 
   it("picks the English specialist for English", () => {
     expect(recommendMeetingModel(MEETING, "en-GB")?.model.id).toBe("nemotron35Lite");
+  });
+
+  it("distinguishes unknown coverage from count-only metadata without claiming unverified languages", () => {
+    const unknown = { id: "custom-a", displayName: "Custom A", isDownloaded: false };
+    expect(languageCount(unknown)).toBe(0);
+    expect(languageCoverage(unknown)).toBe("");
+
+    const countOnly = {
+      id: "custom-b",
+      displayName: "Custom B",
+      isDownloaded: true,
+      supportedLanguageCount: 25,
+      supportedLanguages: undefined,
+    };
+    expect(languageCount(countOnly)).toBe(25);
+    expect(languageCoverage(countOnly)).toBe("25 languages");
+    expect(countOnly.supportedLanguages).toBeUndefined();
   });
 });

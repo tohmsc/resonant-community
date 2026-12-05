@@ -26,8 +26,10 @@ final class MeetingPromptNotifier {
     }
 
     nonisolated static let categoryIdentifier = "meeting_detected_prompt"
+    nonisolated static let rejoinCategoryIdentifier = "meeting_rejoin_prompt"
     nonisolated static let requestIdentifier = "meeting_detected_prompt_request"
     nonisolated static let startRecordingActionIdentifier = "meeting_detected_start_recording"
+    nonisolated static let startNewRecordingActionIdentifier = "meeting_detected_start_new"
     nonisolated static let skipPromptActionIdentifier = "meeting_detected_skip"
     nonisolated static let calendarPromptCategoryIdentifier = "meeting_calendar_prompt"
     nonisolated static let calendarPromptRequestPrefix = "meeting_calendar_prompt_request_"
@@ -48,6 +50,7 @@ final class MeetingPromptNotifier {
     nonisolated static let userInfoAttendeeNamesKey = "meeting_attendee_names"
     nonisolated static let userInfoAttendeeEmailsKey = "meeting_attendee_emails"
     nonisolated static let userInfoIsMicOnlyFallbackKey = "meeting_is_mic_only_fallback"
+    nonisolated static let userInfoContinuingMeetingIDKey = "meeting_continuing_id"
     nonisolated static let calendarPromptLeadTime: TimeInterval = 90
 
     nonisolated private static let calendarPromptMinimumDelay: TimeInterval = 5
@@ -84,6 +87,21 @@ final class MeetingPromptNotifier {
             options: [.customDismissAction]
         )
 
+        let continueAction = UNNotificationAction(
+            identifier: Self.startRecordingActionIdentifier,
+            title: "Continue recording"
+        )
+        let startNewAction = UNNotificationAction(
+            identifier: Self.startNewRecordingActionIdentifier,
+            title: "Start new"
+        )
+        let rejoinCategory = UNNotificationCategory(
+            identifier: Self.rejoinCategoryIdentifier,
+            actions: [continueAction, startNewAction, skipAction],
+            intentIdentifiers: [],
+            options: [.customDismissAction]
+        )
+
         let openCallAndStartAction = UNNotificationAction(
             identifier: Self.calendarPromptOpenCallAndStartActionIdentifier,
             title: "Open call & notes",
@@ -109,6 +127,7 @@ final class MeetingPromptNotifier {
         // whole set, so every category the app uses must be included here.
         UNUserNotificationCenter.current().setNotificationCategories([
             detectedCategory,
+            rejoinCategory,
             calendarCategory,
             WordLearnPromptNotifier.category,
         ])
@@ -136,20 +155,35 @@ final class MeetingPromptNotifier {
         }
     }
 
-    func deliverPrompt(for meeting: MeetingContextDetector.DetectedMeeting) async {
+    func deliverPrompt(
+        for meeting: MeetingContextDetector.DetectedMeeting,
+        continuingMeetingID: UUID? = nil,
+        continuingMeetingTitle: String? = nil
+    ) async {
         guard AppRuntime.supportsUserNotifications else { return }
         guard await requestAuthorizationIfNeeded() else { return }
 
         let content = UNMutableNotificationContent()
-        content.title = "Record this meeting?"
-        if let calendarTitle = meeting.calendarHint?.title.trimmingCharacters(in: .whitespacesAndNewlines),
-           !calendarTitle.isEmpty {
-            content.body = "\"\(calendarTitle)\" looks active. Start recording to capture notes and transcript."
+        var userInfo = Self.notificationUserInfo(for: meeting)
+        if let continuingTitle = continuingMeetingTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !continuingTitle.isEmpty {
+            content.title = "Continue recording?"
+            content.body = "Back in \"\(continuingTitle)\". Continue recording into the same meeting."
+            content.categoryIdentifier = Self.rejoinCategoryIdentifier
         } else {
-            content.body = "\(meeting.app.name) looks active. Start recording to capture notes and transcript."
+            content.title = "Record this meeting?"
+            if let calendarTitle = meeting.calendarHint?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+               !calendarTitle.isEmpty {
+                content.body = "\"\(calendarTitle)\" looks active. Start recording to capture notes and transcript."
+            } else {
+                content.body = "\(meeting.app.name) looks active. Start recording to capture notes and transcript."
+            }
+            content.categoryIdentifier = Self.categoryIdentifier
         }
-        content.categoryIdentifier = Self.categoryIdentifier
-        content.userInfo = Self.notificationUserInfo(for: meeting)
+        if let continuingMeetingID {
+            userInfo[Self.userInfoContinuingMeetingIDKey] = continuingMeetingID.uuidString
+        }
+        content.userInfo = userInfo
 
         let request = UNNotificationRequest(
             identifier: Self.requestIdentifier,

@@ -528,6 +528,14 @@ pub async fn handle(
                     None
                 } else if !draft_secret_trimmed.is_empty() {
                     draft.secret
+                } else if let Some(paired_secret) = draft
+                    .pairing_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|sid| !sid.is_empty())
+                    .and_then(|sid| state.command_pairing.peek_pairing_secret(sid, &draft.url))
+                {
+                    Some(paired_secret)
                 } else if !origin_changed {
                     existing.as_ref().and_then(|ex| {
                         state
@@ -662,8 +670,10 @@ pub async fn handle(
             }))
         }
         "commands.pairing.pending" => {
+            let (pending, error) = state.command_pairing.pending_pairing_state();
             Ok(json!({
-                "pending": state.command_pairing.pending_pairing(),
+                "pending": pending,
+                "error": error,
             }))
         }
         "commands.pairing.cancel" => {

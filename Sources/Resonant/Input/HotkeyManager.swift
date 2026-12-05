@@ -13,15 +13,22 @@ final class InputCallbackContext: @unchecked Sendable {
     private let state: OSAllocatedUnfairLock<State>
     let spaceChordSuppressionState: SpaceChordSuppressionState
     let triggerDownOffMainHandler: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+    private let registrationGenerationLock: OSAllocatedUnfairLock<UInt64>
 
     init(
         manager: HotkeyManager,
         spaceChordSuppressionState: SpaceChordSuppressionState,
-        triggerDownOffMainHandler: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+        triggerDownOffMainHandler: OSAllocatedUnfairLock<(@Sendable () -> Void)?>,
+        registrationGenerationLock: OSAllocatedUnfairLock<UInt64> = OSAllocatedUnfairLock(initialState: 0)
     ) {
         self.state = OSAllocatedUnfairLock(initialState: State(manager: manager, isInvalidated: false))
         self.spaceChordSuppressionState = spaceChordSuppressionState
         self.triggerDownOffMainHandler = triggerDownOffMainHandler
+        self.registrationGenerationLock = registrationGenerationLock
+    }
+
+    func currentRegistrationGeneration() -> UInt64 {
+        registrationGenerationLock.withLock { $0 }
     }
 
     var isInvalidated: Bool {
@@ -102,6 +109,8 @@ final class HotkeyManager {
     /// Maximum age for live `CGEventSource.keyState` release rescue; older
     /// release events may be inspected after the user has already started Tap 2.
     private static let liveReleaseRescueMaxEventAge: TimeInterval = 0.03
+    private static let hidFnReleaseEdgeTolerance: TimeInterval = 0.002
+    private static let activeTapDowngradeDelay: Duration = .milliseconds(400)
     nonisolated static let escapeKeyCode: UInt16 = 53
 
     // MARK: - Callbacks (set by AppState)
@@ -280,7 +289,7 @@ final class HotkeyManager {
     nonisolated let spaceChordSuppressionState = SpaceChordSuppressionState()
     /// Runs on the event-tap thread the moment a trigger key goes down, before
     /// the main actor has seen the press. Must be fast and thread-safe.
-    nonisolated private let triggerDownOffMainHandler = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    nonisolated let triggerDownOffMainHandler = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
     /// A stalled main actor delays everything a press does; this hook lets the
     /// microphone start keeping audio from the press itself.
@@ -292,11 +301,35 @@ final class HotkeyManager {
     private var tapReenableBackoff = EventTapReenableBackoff()
     private var tapReenableBlockedUntil: Date?
     private var tapReenableTask: Task<Void, Never>?
+    let sharedRegistrationGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private(set) var registrationGeneration: UInt64 = 0
+
+    private func advanceRegistrationGeneration() {
+        registrationGeneration &+= 1
+        let next = registrationGeneration
+        sharedRegistrationGeneration.withLock { $0 = next }
+    }
+    private var activeTapDowngradeTask: Task<Void, Never>?
     private var lastFlagsEventUptime: TimeInterval = 0
     private var lastFlagsFnDownUptime: TimeInterval = 0
     private var lastHIDFnEdgeUptime: TimeInterval = 0
+    private var hasObservedHIDFn = false
+    private var lastKeyEventFnDownUptime: TimeInterval = 0
+
+    private struct HIDPressedElement: Hashable {
+        let deviceID: UInt
+        let usagePage: UInt32
+        let usage: UInt32
+    }
 
     var keyAggregator = KeySourceAggregator()
+    /// Most recent authoritative hardware HID release timestamp per modifier subKey
+    /// (63 = Fn/Globe, 61 = Right Option). Used to reconcile delayed/coalesced
+    /// `.flagsChanged` snapshots so rapid double-taps never merge into one hold.
+    private var lastAuthoritativeHIDReleaseUptime: [UInt16: TimeInterval] = [:]
+    /// Currently pressed HID elements per logical modifier subKey (63 = Fn, 61 = Right Option)
+    /// keyed by device+usage so releasing one keyboard never terminates a hold on another.
+    private var pressedHIDElementsBySubKey: [UInt16: Set<HIDPressedElement>] = [:]
     let captureQueue = CaptureCommandQueue()
     var gestureState = GestureMachineState()
     var timerTasks: [GestureTimerSlot: (id: UUID, task: Task<Void, Never>)] = [:]
@@ -435,6 +468,7 @@ final class HotkeyManager {
         holdToTalkLockEnabled: Bool = true,
         doubleTapLockEnabled: Bool = false
     ) {
+        advanceRegistrationGeneration()
         applyConfiguration(
             triggers: triggers,
             mode: mode,
@@ -477,6 +511,7 @@ final class HotkeyManager {
         pollingTask?.cancel()
         eventTapWatchdogTask?.cancel()
         tapReenableTask?.cancel()
+        activeTapDowngradeTask?.cancel()
         for (_, entry) in timerTasks {
             entry.task.cancel()
         }
@@ -500,6 +535,9 @@ final class HotkeyManager {
     }
 
     func teardown() {
+        advanceRegistrationGeneration()
+        activeTapDowngradeTask?.cancel()
+        activeTapDowngradeTask = nil
         Self.detachEventTap(
             tap: eventTap,
             source: runLoopSource,
@@ -543,6 +581,10 @@ final class HotkeyManager {
         localKeyMonitor = nil
         pollingTask = nil
         eventTapWatchdogTask = nil
+        hasObservedHIDFn = false
+        lastAuthoritativeHIDReleaseUptime.removeAll()
+        pressedHIDElementsBySubKey.removeAll()
+        spaceChordSuppressionState.resetHIDCapability()
         resetAllState(cancelQueue: true)
     }
 
@@ -563,6 +605,9 @@ final class HotkeyManager {
             return
         }
 
+        advanceRegistrationGeneration()
+        activeTapDowngradeTask?.cancel()
+        activeTapDowngradeTask = nil
         applyConfiguration(
             triggers: normalizedTriggers,
             mode: normalizedMode,
@@ -574,7 +619,12 @@ final class HotkeyManager {
         lastFlagsEventUptime = 0
         lastFlagsFnDownUptime = 0
         lastHIDFnEdgeUptime = 0
+        hasObservedHIDFn = false
+        lastAuthoritativeHIDReleaseUptime.removeAll()
+        pressedHIDElementsBySubKey.removeAll()
+        lastKeyEventFnDownUptime = 0
         spaceChordSuppressionState.resetObservedTriggerState()
+        spaceChordSuppressionState.resetHIDCapability()
         refreshEventTapModeIfNeeded()
         _ = refreshRegistration(promptIfNeeded: false)
     }
@@ -761,7 +811,12 @@ final class HotkeyManager {
         eventUptime: TimeInterval
     ) -> TapEventEvaluation {
         let triggerWasDown = spaceChordSuppressionState.anyObservedTriggerDown()
-        spaceChordSuppressionState.observeEvent(eventType: type, keyCode: keyCode, flags: flags)
+        spaceChordSuppressionState.observeEvent(
+            eventType: type,
+            keyCode: keyCode,
+            flags: flags,
+            eventUptime: eventUptime
+        )
         let triggerIsDown = spaceChordSuppressionState.anyObservedTriggerDown()
 
         let triggerBecameDown: Bool
@@ -780,6 +835,16 @@ final class HotkeyManager {
             keyCode: keyCode,
             flags: flags
         )
+        var disarmedLockChordGrace = false
+        if type == .keyDown,
+           keyCode != 49,
+           keyCode != Self.escapeKeyCode,
+           !spaceChordSuppressionState.observesKeyCode(keyCode) {
+            disarmedLockChordGrace = spaceChordSuppressionState.recordTypingKeyDownAndConsumeLockChordGrace(at: eventUptime)
+        } else if keyCode == 49, (type == .keyDown || type == .keyUp), !triggerIsDown {
+            spaceChordSuppressionState.noteSpaceTapEdge(isDown: type == .keyDown, at: eventUptime)
+        }
+
         let shouldRefreshTapMode =
             type == .flagsChanged
             || keyCode == 49
@@ -795,6 +860,7 @@ final class HotkeyManager {
             || spaceChordSuppressionState.observesKeyCode(keyCode)
             || triggerIsDown
             || isDoubleTapWindowActive(now: eventUptime)
+            || disarmedLockChordGrace
 
         return TapEventEvaluation(
             triggerBecameDown: triggerBecameDown,
@@ -802,6 +868,85 @@ final class HotkeyManager {
             shouldRefreshTapMode: shouldRefreshTapMode,
             mustDispatch: mustDispatch
         )
+    }
+
+    nonisolated static func handleEventTapCallback(
+        type: CGEventType,
+        event: CGEvent,
+        refcon: UnsafeMutableRawPointer?
+    ) -> Unmanaged<CGEvent>? {
+        guard let refcon else { return Unmanaged.passUnretained(event) }
+        let context = Unmanaged<InputCallbackContext>.fromOpaque(refcon).takeUnretainedValue()
+        guard let manager = context.activeManager() else { return Unmanaged.passUnretained(event) }
+        let generation = context.currentRegistrationGeneration()
+
+        // Re-enable on tap-disable so hotkeys recover without waiting for the 5s watchdog.
+        // Timeout disables go through backoff: re-arming instantly while the process
+        // is stalling turns one stall into sustained system-wide keyboard latency.
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            context.spaceChordSuppressionState.resetObservedTriggerState()
+            if type == .tapDisabledByTimeout {
+                Task { @MainActor [weak manager, context] in
+                    guard !context.isInvalidated, let manager else { return }
+                    manager.handleTapDisabledByTimeout()
+                }
+            } else {
+                Task { @MainActor [weak manager, context] in
+                    guard !context.isInvalidated, let manager else { return }
+                    manager.reenableEventTapIfNeeded()
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Extract scalar values synchronously — CGEvent is not Sendable.
+        // The field is an Int64 and a trap here would take down the tap.
+        let keyCode = HotkeyManager.eventKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags
+        // CGEvent timestamps are nanoseconds since boot; preserve exact source time
+        // across main-queue delays so ordering against HID releases stays accurate.
+        let eventUptime = HotkeyManager.sourceUptime(ofNanoseconds: event.timestamp)
+        let isAutorepeat = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let evaluation = manager.evaluateTapEvent(
+            eventType: type,
+            keyCode: keyCode,
+            flags: flags,
+            eventUptime: eventUptime
+        )
+        if evaluation.triggerBecameDown {
+            context.triggerDownOffMainHandler.withLock { $0 }?()
+        }
+        if evaluation.mustDispatch {
+            let triggerPhysicallyPressedAtEvent: Bool? = (type == .flagsChanged)
+                ? context.spaceChordSuppressionState.isAnyObservedTriggerPhysicallyPressed()
+                : nil
+            DispatchQueue.main.async { [weak manager, context] in
+                MainActor.assumeIsolated {
+                    guard !context.isInvalidated,
+                          let manager,
+                          manager.registrationGeneration == generation else { return }
+                    manager.handleRawEvent(
+                        eventType: type,
+                        keyCode: keyCode,
+                        flags: flags,
+                        eventUptime: eventUptime,
+                        isAutorepeat: isAutorepeat,
+                        isTriggerPhysicallyPressedAtEvent: triggerPhysicallyPressedAtEvent
+                    )
+                }
+            }
+        }
+        if evaluation.shouldRefreshTapMode {
+            DispatchQueue.main.async { [weak manager, context] in
+                MainActor.assumeIsolated {
+                    guard !context.isInvalidated,
+                          let manager,
+                          manager.registrationGeneration == generation else { return }
+                    manager.refreshEventTapModeIfNeeded()
+                }
+            }
+        }
+        return evaluation.shouldSuppressEvent ? nil : Unmanaged.passUnretained(event)
     }
 
     private func installTap() {
@@ -813,67 +958,14 @@ final class HotkeyManager {
         let callbackContext = InputCallbackContext(
             manager: self,
             spaceChordSuppressionState: spaceChordSuppressionState,
-            triggerDownOffMainHandler: triggerDownOffMainHandler
+            triggerDownOffMainHandler: triggerDownOffMainHandler,
+            registrationGenerationLock: sharedRegistrationGeneration
         )
         let retainedHandle = RetainedCallbackHandle(retaining: callbackContext)
         let contextPtr = retainedHandle.opaquePointer
 
         let tapCallback: CGEventTapCallBack = { _, type, event, refcon -> Unmanaged<CGEvent>? in
-            guard let refcon else { return Unmanaged.passUnretained(event) }
-            let context = Unmanaged<InputCallbackContext>.fromOpaque(refcon).takeUnretainedValue()
-            guard let manager = context.activeManager() else { return Unmanaged.passUnretained(event) }
-
-            // Re-enable on tap-disable so hotkeys recover without waiting for the 5s watchdog.
-            // Timeout disables go through backoff: re-arming instantly while the process
-            // is stalling turns one stall into sustained system-wide keyboard latency.
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                context.spaceChordSuppressionState.resetObservedTriggerState()
-                if type == .tapDisabledByTimeout {
-                    Task { @MainActor [weak manager, context] in
-                        guard !context.isInvalidated, let manager else { return }
-                        manager.handleTapDisabledByTimeout()
-                    }
-                } else {
-                    Task { @MainActor [weak manager, context] in
-                        guard !context.isInvalidated, let manager else { return }
-                        manager.reenableEventTapIfNeeded()
-                    }
-                }
-                return Unmanaged.passUnretained(event)
-            }
-
-            // Extract scalar values synchronously — CGEvent is not Sendable.
-            // The field is an Int64 and a trap here would take down the tap.
-            let keyCode = HotkeyManager.eventKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
-            let flags = event.flags
-            // Space keeps its source press time so a late copy still dedupes
-            // against the consumed press (see sourceUptime(ofEventTimestamp:)).
-            let eventUptime = keyCode == 49
-                ? HotkeyManager.sourceUptime(ofNanoseconds: event.timestamp)
-                : HotkeyManager.uptime(ofEventTimestamp: event.timestamp)
-            let isAutorepeat = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            let evaluation = manager.evaluateTapEvent(
-                eventType: type,
-                keyCode: keyCode,
-                flags: flags,
-                eventUptime: eventUptime
-            )
-            if evaluation.triggerBecameDown {
-                context.triggerDownOffMainHandler.withLock { $0 }?()
-            }
-            if evaluation.mustDispatch {
-                Task { @MainActor [weak manager, context] in
-                    guard !context.isInvalidated, let manager else { return }
-                    manager.handleRawEvent(eventType: type, keyCode: keyCode, flags: flags, eventUptime: eventUptime, isAutorepeat: isAutorepeat)
-                }
-            }
-            if evaluation.shouldRefreshTapMode {
-                Task { @MainActor [weak manager, context] in
-                    guard !context.isInvalidated, let manager else { return }
-                    manager.refreshEventTapModeIfNeeded()
-                }
-            }
-            return evaluation.shouldSuppressEvent ? nil : Unmanaged.passUnretained(event)
+            HotkeyManager.handleEventTapCallback(type: type, event: event, refcon: refcon)
         }
 
         // An active (.defaultTap) tap makes every keystroke on the system wait on
@@ -926,8 +1018,15 @@ final class HotkeyManager {
 
     private func reenableEventTapIfNeeded() {
         if let tapReenableBlockedUntil, Date() < tapReenableBlockedUntil { return }
-        guard eventTapRequestedMode == desiredEventTapMode else {
-            refreshEventTapModeIfNeeded()
+        if eventTapRequestedMode != desiredEventTapMode {
+            if desiredEventTapMode == .activeSuppression || !holdToTalkLockEnabled {
+                refreshEventTapModeIfNeeded()
+                return
+            }
+            activeTapDowngradeTask?.cancel()
+            activeTapDowngradeTask = nil
+            teardownEventTap()
+            installTap()
             return
         }
         guard let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) else { return }
@@ -935,10 +1034,41 @@ final class HotkeyManager {
     }
 
     func refreshEventTapModeIfNeeded() {
-        guard eventTap != nil else { return }
-        guard eventTapRequestedMode != desiredEventTapMode else { return }
-        teardownEventTap()
-        installTap()
+        guard eventTap != nil else {
+            activeTapDowngradeTask?.cancel()
+            activeTapDowngradeTask = nil
+            return
+        }
+        let targetMode = desiredEventTapMode
+        guard eventTapRequestedMode != targetMode else {
+            activeTapDowngradeTask?.cancel()
+            activeTapDowngradeTask = nil
+            return
+        }
+        if targetMode == .activeSuppression || !holdToTalkLockEnabled {
+            activeTapDowngradeTask?.cancel()
+            activeTapDowngradeTask = nil
+            teardownEventTap()
+            installTap()
+            return
+        }
+        guard activeTapDowngradeTask == nil else { return }
+        let generation = registrationGeneration
+        activeTapDowngradeTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.activeTapDowngradeDelay)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.registrationGeneration == generation else { return }
+                self.activeTapDowngradeTask = nil
+                guard self.eventTap != nil,
+                      self.eventTapRequestedMode == .activeSuppression,
+                      self.desiredEventTapMode == .observeOnly else {
+                    return
+                }
+                self.teardownEventTap()
+                self.installTap()
+            }
+        }
     }
 
     private func handleTapDisabledByTimeout() {
@@ -1013,6 +1143,7 @@ final class HotkeyManager {
         }
         let outcome = inputRunLoop.performSyncWithOutcome { runLoop in
             IOHIDManagerRegisterInputValueCallback(hidManager, nil, nil)
+            IOHIDManagerRegisterDeviceRemovalCallback(hidManager, nil, nil)
             IOHIDManagerUnscheduleFromRunLoop(
                 hidManager,
                 runLoop,
@@ -1023,12 +1154,15 @@ final class HotkeyManager {
         }
         if outcome == .notScheduled {
             IOHIDManagerRegisterInputValueCallback(hidManager, nil, nil)
+            IOHIDManagerRegisterDeviceRemovalCallback(hidManager, nil, nil)
             IOHIDManagerClose(hidManager, IOOptionBits(kIOHIDOptionsTypeNone))
             handle?.releaseOnce()
         }
     }
 
     private func teardownEventTap() {
+        activeTapDowngradeTask?.cancel()
+        activeTapDowngradeTask = nil
         Self.detachEventTap(
             tap: eventTap,
             source: runLoopSource,
@@ -1047,15 +1181,24 @@ final class HotkeyManager {
     }
 
     private func installEventMonitors(includeGlobal: Bool) {
+        let suppressionState = spaceChordSuppressionState
         if includeGlobal, globalFlagsMonitor == nil {
             globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
                 let modifierFlags = event.modifierFlags
                 let keyCode = event.keyCode
                 let rawTimestamp = event.timestamp
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let eventUptime = Self.sourceUptime(ofAppKitTimestamp: rawTimestamp, now: self.nowProvider())
-                    self.handleFlagsChanged(modifierFlags: modifierFlags, keyCode: keyCode, eventUptime: eventUptime)
+                let triggerPhysicallyPressed = suppressionState.isAnyObservedTriggerPhysicallyPressed()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        let eventUptime = Self.sourceUptime(ofAppKitTimestamp: rawTimestamp, now: self.nowProvider())
+                        self.handleFlagsChanged(
+                            modifierFlags: modifierFlags,
+                            keyCode: keyCode,
+                            eventUptime: eventUptime,
+                            isTriggerPhysicallyPressedAtEvent: triggerPhysicallyPressed
+                        )
+                    }
                 }
             }
         }
@@ -1065,10 +1208,18 @@ final class HotkeyManager {
                 let modifierFlags = event.modifierFlags
                 let keyCode = event.keyCode
                 let rawTimestamp = event.timestamp
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let eventUptime = Self.sourceUptime(ofAppKitTimestamp: rawTimestamp, now: self.nowProvider())
-                    self.handleFlagsChanged(modifierFlags: modifierFlags, keyCode: keyCode, eventUptime: eventUptime)
+                let triggerPhysicallyPressed = suppressionState.isAnyObservedTriggerPhysicallyPressed()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        let eventUptime = Self.sourceUptime(ofAppKitTimestamp: rawTimestamp, now: self.nowProvider())
+                        self.handleFlagsChanged(
+                            modifierFlags: modifierFlags,
+                            keyCode: keyCode,
+                            eventUptime: eventUptime,
+                            isTriggerPhysicallyPressedAtEvent: triggerPhysicallyPressed
+                        )
+                    }
                 }
                 return event
             }
@@ -1160,7 +1311,8 @@ final class HotkeyManager {
     /// to the main actor only for the rare re-enable.
     private func reenableEventTapAfterBackgroundProbe() async {
         if let tapReenableBlockedUntil, Date() < tapReenableBlockedUntil { return }
-        guard eventTapRequestedMode == desiredEventTapMode else {
+        if eventTapRequestedMode != desiredEventTapMode,
+           desiredEventTapMode == .activeSuppression || !holdToTalkLockEnabled {
             refreshEventTapModeIfNeeded()
             return
         }
@@ -1170,6 +1322,13 @@ final class HotkeyManager {
         // The tap may have been replaced or put on timeout backoff meanwhile.
         guard !isEnabled, eventTap === tap else { return }
         if let tapReenableBlockedUntil, Date() < tapReenableBlockedUntil { return }
+        if eventTapRequestedMode != desiredEventTapMode {
+            activeTapDowngradeTask?.cancel()
+            activeTapDowngradeTask = nil
+            teardownEventTap()
+            installTap()
+            return
+        }
         CGEvent.tapEnable(tap: tap, enable: true)
     }
 
@@ -1218,14 +1377,17 @@ final class HotkeyManager {
         usagePage: UInt32,
         usage: UInt32,
         intValue: CFIndex,
-        eventUptime: TimeInterval
+        eventUptime: TimeInterval,
+        deviceID: UInt = 0
     ) -> Bool {
         let isPressed = intValue != 0
         let triggerWasDown = spaceChordSuppressionState.anyObservedTriggerDown()
         let observedTrigger = spaceChordSuppressionState.observeHIDEvent(
             usagePage: usagePage,
             usage: usage,
-            isPressed: isPressed
+            isPressed: isPressed,
+            deviceID: deviceID,
+            eventUptime: eventUptime
         )
         let triggerIsDown = spaceChordSuppressionState.anyObservedTriggerDown()
 
@@ -1271,7 +1433,8 @@ final class HotkeyManager {
         let callbackContext = InputCallbackContext(
             manager: self,
             spaceChordSuppressionState: spaceChordSuppressionState,
-            triggerDownOffMainHandler: triggerDownOffMainHandler
+            triggerDownOffMainHandler: triggerDownOffMainHandler,
+            registrationGenerationLock: sharedRegistrationGeneration
         )
         let retainedHandle = RetainedCallbackHandle(retaining: callbackContext)
         IOHIDManagerSetDeviceMatchingMultiple(manager, keyboardMatches as CFArray)
@@ -1279,26 +1442,57 @@ final class HotkeyManager {
             guard let context else { return }
             let callbackContext = Unmanaged<InputCallbackContext>.fromOpaque(context).takeUnretainedValue()
             guard let manager = callbackContext.activeManager() else { return }
+            let generation = callbackContext.currentRegistrationGeneration()
             let element = IOHIDValueGetElement(value)
             let usagePage = UInt32(IOHIDElementGetUsagePage(element))
             let usage = UInt32(IOHIDElementGetUsage(element))
             let intValue = IOHIDValueGetIntegerValue(value)
-            let isSpacebar = usagePage == UInt32(kHIDPage_KeyboardOrKeypad) && usage == 0x2C
-            let eventUptime = isSpacebar
-                ? HotkeyManager.sourceUptime(ofMachTicks: IOHIDValueGetTimeStamp(value))
-                : HotkeyManager.uptime(ofEventTimestamp: IOHIDValueGetTimeStamp(value))
+            let device = IOHIDElementGetDevice(element)
+            let deviceID = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+            let eventUptime = HotkeyManager.sourceUptime(ofMachTicks: IOHIDValueGetTimeStamp(value))
             let triggerBecameDown = manager.evaluateHIDEvent(
                 usagePage: usagePage,
                 usage: usage,
                 intValue: intValue,
-                eventUptime: eventUptime
+                eventUptime: eventUptime,
+                deviceID: deviceID
             )
             if triggerBecameDown {
                 callbackContext.triggerDownOffMainHandler.withLock { $0 }?()
             }
-            Task { @MainActor [weak manager, callbackContext] in
-                guard !callbackContext.isInvalidated, let manager else { return }
-                manager.handleHIDValue(usagePage: usagePage, usage: usage, intValue: intValue, eventUptime: eventUptime)
+            DispatchQueue.main.async { [weak manager, callbackContext] in
+                MainActor.assumeIsolated {
+                    guard !callbackContext.isInvalidated,
+                          let manager,
+                          manager.registrationGeneration == generation else { return }
+                    manager.handleHIDValue(
+                        usagePage: usagePage,
+                        usage: usage,
+                        intValue: intValue,
+                        eventUptime: eventUptime,
+                        deviceID: deviceID
+                    )
+                }
+            }
+        }, retainedHandle.opaquePointer)
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
+            guard let context else { return }
+            let callbackContext = Unmanaged<InputCallbackContext>.fromOpaque(context).takeUnretainedValue()
+            guard let manager = callbackContext.activeManager() else { return }
+            let generation = callbackContext.currentRegistrationGeneration()
+            let deviceID = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+            let eventUptime = ProcessInfo.processInfo.systemUptime
+            manager.spaceChordSuppressionState.observeHIDDeviceRemoved(
+                deviceID: deviceID,
+                eventUptime: eventUptime
+            )
+            DispatchQueue.main.async { [weak manager, callbackContext] in
+                MainActor.assumeIsolated {
+                    guard !callbackContext.isInvalidated,
+                          let manager,
+                          manager.registrationGeneration == generation else { return }
+                    manager.handleHIDDeviceRemoved(deviceID: deviceID, eventUptime: eventUptime)
+                }
             }
         }, retainedHandle.opaquePointer)
         hidCallbackContext = callbackContext
@@ -1336,10 +1530,18 @@ final class HotkeyManager {
         self.hidManager = nil
         self.hidCallbackContext = nil
         self.hidRetainedHandle = nil
+        lastAuthoritativeHIDReleaseUptime.removeAll()
+        pressedHIDElementsBySubKey.removeAll()
         stopInputRunLoopIfIdle()
     }
 
-    func handleHIDValue(usagePage: UInt32, usage: UInt32, intValue: CFIndex, eventUptime: TimeInterval? = nil) {
+    func handleHIDValue(
+        usagePage: UInt32,
+        usage: UInt32,
+        intValue: CFIndex,
+        eventUptime: TimeInterval? = nil,
+        deviceID: UInt = 0
+    ) {
         handlingEventUptime = eventUptime
         defer { handlingEventUptime = nil }
         guard shouldObserveHIDKeyboard else { return }
@@ -1359,25 +1561,22 @@ final class HotkeyManager {
         let isSpacebarUsage = usagePage == keyboardPage && usage == 0x2C
 
         var triggerTransitions: [KeyTransition] = []
+        var authoritativeHIDReleased = false
+        let elementKey = HIDPressedElement(deviceID: deviceID, usagePage: usagePage, usage: usage)
         if (isFnUsage || isGlobeKeyUsage) && shouldObserveFnTrigger {
+            hasObservedHIDFn = true
             lastHIDFnEdgeUptime = max(lastHIDFnEdgeUptime, timestamp)
-            triggerTransitions.append(
-                contentsOf: keyAggregator.setSubKey(.trigger, source: .hid, subKey: 63, isDown: isPressed, timestamp: timestamp)
-            )
-            // If HID reports FN released after `.flags` mirrored the same press, clear
-            // `.flags` subKey 63 too so a fast HID double-tap isn't masked by lagging flags.
-            if !isPressed,
-               timestamp >= lastFlagsFnDownUptime - 0.0005,
-               keyAggregator.isSubKeyDown(.trigger, source: .flags, subKey: 63) {
-                triggerTransitions.append(
-                    contentsOf: keyAggregator.setSubKey(.trigger, source: .flags, subKey: 63, isDown: false, timestamp: timestamp)
-                )
+            let result = reconcileHIDTriggerSubKey(63, element: elementKey, isPressed: isPressed, timestamp: timestamp)
+            triggerTransitions.append(contentsOf: result.transitions)
+            authoritativeHIDReleased = authoritativeHIDReleased || result.releasedLastElement
+            if isPressed {
+                refreshEventTapModeIfNeeded()
             }
         }
         if isRightOptionUsage && shouldObserveRightOptionTrigger {
-            triggerTransitions.append(
-                contentsOf: keyAggregator.setSubKey(.trigger, source: .hid, subKey: 61, isDown: isPressed, timestamp: timestamp)
-            )
+            let result = reconcileHIDTriggerSubKey(61, element: elementKey, isPressed: isPressed, timestamp: timestamp)
+            triggerTransitions.append(contentsOf: result.transitions)
+            authoritativeHIDReleased = authoritativeHIDReleased || result.releasedLastElement
         }
         if isLeftControlUsage || isRightControlUsage {
             _ = keyAggregator.setLevel(.control, source: .hid, isDown: isPressed, timestamp: timestamp)
@@ -1400,7 +1599,139 @@ final class HotkeyManager {
         if isFnUsage || isGlobeKeyUsage || isRightOptionUsage {
             handleCommandChord(modifierFlags: NSEvent.modifierFlags)
         }
-        refreshTriggerState(source: "hid", triggerTransitions: triggerTransitions)
+        // Only trust the release as physically UP when the last HID keyboard holding
+        // that trigger released it; never re-poll live keyState later on MainActor.
+        let hidPhysicalOverride: Bool? = authoritativeHIDReleased ? false : nil
+        refreshTriggerState(
+            source: "hid",
+            triggerTransitions: triggerTransitions,
+            isPhysicallyPressedOverride: hidPhysicalOverride
+        )
+    }
+
+    /// Reconciles an authoritative hardware HID press/release for a modifier trigger
+    /// sub-key (63 = Fn/Globe, 61 = Right Option). Tracks pressed HID elements per
+    /// keyboard device so releasing one keyboard never terminates a hold on another;
+    /// once the last element releases, clears lagging `.flags`/`.keyEvent`/`.poll` mirrors immediately.
+    private func reconcileHIDTriggerSubKey(
+        _ subKey: UInt16,
+        element: HIDPressedElement,
+        isPressed: Bool,
+        timestamp: TimeInterval
+    ) -> (transitions: [KeyTransition], releasedLastElement: Bool) {
+        var elements = pressedHIDElementsBySubKey[subKey] ?? []
+        if isPressed {
+            elements.insert(element)
+            pressedHIDElementsBySubKey[subKey] = elements
+            let transitions = keyAggregator.setSubKey(
+                .trigger,
+                source: .hid,
+                subKey: subKey,
+                isDown: true,
+                timestamp: timestamp
+            )
+            return (transitions, false)
+        }
+
+        elements.remove(element)
+        if elements.isEmpty {
+            pressedHIDElementsBySubKey.removeValue(forKey: subKey)
+        } else {
+            // Another keyboard is still physically holding this trigger key.
+            pressedHIDElementsBySubKey[subKey] = elements
+            return ([], false)
+        }
+
+        let transitions = releaseLastHIDTriggerSubKey(subKey, timestamp: timestamp)
+        return (transitions, true)
+    }
+
+    private func releaseLastHIDTriggerSubKey(_ subKey: UInt16, timestamp: TimeInterval) -> [KeyTransition] {
+        var transitions = keyAggregator.setSubKey(
+            .trigger,
+            source: .hid,
+            subKey: subKey,
+            isDown: false,
+            timestamp: timestamp
+        )
+        let previous = lastAuthoritativeHIDReleaseUptime[subKey] ?? -.infinity
+        if timestamp > previous {
+            lastAuthoritativeHIDReleaseUptime[subKey] = timestamp
+        }
+        let canClearFlags = (subKey != 63) || (timestamp >= lastFlagsFnDownUptime - 0.0005)
+        if canClearFlags, keyAggregator.isSubKeyDown(.trigger, source: .flags, subKey: subKey) {
+            transitions.append(
+                contentsOf: keyAggregator.setSubKey(
+                    .trigger,
+                    source: .flags,
+                    subKey: subKey,
+                    isDown: false,
+                    timestamp: timestamp
+                )
+            )
+        }
+        if subKey == 63,
+           timestamp >= lastKeyEventFnDownUptime - 0.002,
+           keyAggregator.isSubKeyDown(.trigger, source: .keyEvent, subKey: 63) {
+            transitions.append(
+                contentsOf: keyAggregator.setSubKey(
+                    .trigger,
+                    source: .keyEvent,
+                    subKey: 63,
+                    isDown: false,
+                    timestamp: timestamp
+                )
+            )
+        }
+        if keyAggregator.activeSources(for: .trigger) == [.poll] {
+            transitions.append(
+                contentsOf: keyAggregator.setLevel(
+                    .trigger,
+                    source: .poll,
+                    isDown: false,
+                    timestamp: timestamp
+                )
+            )
+        }
+        return transitions
+    }
+
+    /// Cleans up pressed HID trigger elements belonging to a disconnected keyboard so
+    /// unplugging a keyboard mid-hold never strands dictation or Space suppression.
+    func handleHIDDeviceRemoved(deviceID: UInt, eventUptime: TimeInterval? = nil) {
+        handlingEventUptime = eventUptime
+        defer { handlingEventUptime = nil }
+        let timestamp = eventUptime ?? currentUptime()
+
+        var transitions: [KeyTransition] = []
+        var releasedAnyLastElement = false
+
+        for subKey in Array(pressedHIDElementsBySubKey.keys) {
+            guard var elements = pressedHIDElementsBySubKey[subKey] else { continue }
+            let beforeCount = elements.count
+            elements = elements.filter { $0.deviceID != deviceID }
+            guard elements.count != beforeCount else { continue }
+
+            if !elements.isEmpty {
+                pressedHIDElementsBySubKey[subKey] = elements
+                continue
+            }
+
+            pressedHIDElementsBySubKey.removeValue(forKey: subKey)
+            if subKey == 63 {
+                lastHIDFnEdgeUptime = max(lastHIDFnEdgeUptime, timestamp)
+            }
+            releasedAnyLastElement = true
+            transitions.append(contentsOf: releaseLastHIDTriggerSubKey(subKey, timestamp: timestamp))
+        }
+
+        if releasedAnyLastElement {
+            refreshTriggerState(
+                source: "hidDeviceRemoved",
+                triggerTransitions: transitions,
+                isPhysicallyPressedOverride: false
+            )
+        }
     }
 
     private static func isAccessibilityTrusted(promptIfNeeded: Bool) -> Bool {
@@ -1425,7 +1756,8 @@ final class HotkeyManager {
         keyCode: UInt16,
         flags: CGEventFlags,
         eventUptime: TimeInterval? = nil,
-        isAutorepeat: Bool = false
+        isAutorepeat: Bool = false,
+        isTriggerPhysicallyPressedAtEvent: Bool? = nil
     ) {
         handlingEventUptime = eventUptime
         defer { handlingEventUptime = nil }
@@ -1433,7 +1765,12 @@ final class HotkeyManager {
 
         switch eventType {
         case .flagsChanged:
-            handleFlagsChanged(modifierFlags: modifierFlags, keyCode: keyCode, eventUptime: eventUptime)
+            handleFlagsChanged(
+                modifierFlags: modifierFlags,
+                keyCode: keyCode,
+                eventUptime: eventUptime,
+                isTriggerPhysicallyPressedAtEvent: isTriggerPhysicallyPressedAtEvent
+            )
         case .keyDown, .keyUp:
             let appKitType: NSEvent.EventType = eventType == .keyDown ? .keyDown : .keyUp
             handleKeyEvent(type: appKitType, keyCode: keyCode, source: .cg, eventUptime: eventUptime, isAutorepeat: isAutorepeat)
@@ -1445,8 +1782,9 @@ final class HotkeyManager {
     private func handleAppKitEvent(_ event: NSEvent) {
         let now = nowProvider()
         let eventUptime: TimeInterval
-        if (event.type == .keyDown || event.type == .keyUp), event.keyCode == 49 {
-            // Space keeps its source press time even when delivered late.
+        if (event.type == .keyDown || event.type == .keyUp),
+           (event.keyCode == 49 || event.keyCode == 63 || event.keyCode == 0xB3) {
+            // Space and Fn keep their source press time even when delivered late.
             eventUptime = Self.sourceUptime(ofAppKitTimestamp: event.timestamp, now: now)
         } else {
             eventUptime = (event.timestamp > 0 && abs(now - event.timestamp) <= Self.maximumEventClockSkew)
@@ -1469,7 +1807,8 @@ final class HotkeyManager {
     func handleFlagsChanged(
         modifierFlags: NSEvent.ModifierFlags,
         keyCode: UInt16,
-        eventUptime: TimeInterval? = nil
+        eventUptime: TimeInterval? = nil,
+        isTriggerPhysicallyPressedAtEvent: Bool? = nil
     ) {
         let timestamp = eventUptime ?? currentUptime()
         if eventUptime != nil, timestamp < lastFlagsEventUptime - 0.001 {
@@ -1496,8 +1835,10 @@ final class HotkeyManager {
             let flagsFnDown = isFnPressed(modifierFlags: modifierFlags, keyCode: keyCode)
             if flagsFnDown {
                 // Ignore stale `.flags` FN-down snapshots predating a newer HID FN edge
-                // so a lagging AppKit/CG event never re-asserts FN after HID UP.
-                if timestamp + 0.0005 >= lastHIDFnEdgeUptime {
+                // or an authoritative HID release so a lagging AppKit/CG event never
+                // re-asserts FN after HID UP.
+                let isBeforeHIDRelease = lastAuthoritativeHIDReleaseUptime[63].map { timestamp <= $0 } ?? false
+                if !isBeforeHIDRelease, timestamp + 0.0005 >= lastHIDFnEdgeUptime {
                     triggerUpdates[63] = true
                     lastFlagsFnDownUptime = max(lastFlagsFnDownUptime, timestamp)
                 }
@@ -1510,7 +1851,12 @@ final class HotkeyManager {
 
         if shouldObserveRightOptionTrigger || customKeyCodes.contains(61) {
             if SideSpecificModifierKey.shouldUpdateState(for: 61, modifierFlags: modifierFlags, changedKeyCode: keyCode) {
-                triggerUpdates[61] = isRightOptionPressed(modifierFlags: modifierFlags)
+                let rightOptDown = isRightOptionPressed(modifierFlags: modifierFlags)
+                if rightOptDown, let lastHIDRelease = lastAuthoritativeHIDReleaseUptime[61], timestamp <= lastHIDRelease {
+                    // Stale pre-release flagsChanged snapshot from an earlier tap that HID already released.
+                } else {
+                    triggerUpdates[61] = rightOptDown
+                }
             }
         } else if keyAggregator.isSubKeyDown(.trigger, source: .flags, subKey: 61) {
             triggerUpdates[61] = false
@@ -1554,7 +1900,11 @@ final class HotkeyManager {
         }
 
         handleCommandChord(modifierFlags: modifierFlags)
-        refreshTriggerState(source: "flagsChanged", triggerTransitions: triggerTransitions)
+        refreshTriggerState(
+            source: "flagsChanged",
+            triggerTransitions: triggerTransitions,
+            isPhysicallyPressedOverride: isTriggerPhysicallyPressedAtEvent
+        )
     }
 
     private var nonShiftCustomTriggerKeyCodes: [UInt16] {
@@ -1648,6 +1998,7 @@ final class HotkeyManager {
         isAutorepeat: Bool = false
     ) {
         if keyCode == Self.escapeKeyCode {
+            spaceChordSuppressionState.clearLockChordGrace()
             handleEscapeKeyEvent(type: type, isAutorepeat: isAutorepeat)
             return
         }
@@ -1655,6 +2006,7 @@ final class HotkeyManager {
         let timestamp = eventUptime ?? currentUptime()
 
         if type == .keyDown, keyCode != 49, !isObservedTriggerKeyCode(keyCode) {
+            spaceChordSuppressionState.recordTypingKeyDown(at: timestamp)
             dispatch(.interveningKeyDown)
         }
 
@@ -1692,19 +2044,42 @@ final class HotkeyManager {
         }
 
         if isObservedModifierTriggerKeyCode(keyCode) {
+            let subKey: UInt16 = (keyCode == 0xB3) ? 63 : keyCode
+            let isFnKey = (subKey == 63) && (shouldObserveFnTrigger || customKeyCodes.contains(63) || customKeyCodes.contains(0xB3))
             let triggerTransitions: [KeyTransition]
             switch type {
             case .keyDown:
-                triggerTransitions = keyAggregator.recordDown(
+                if isFnKey, !isAutorepeat {
+                    if lastHIDFnEdgeUptime > 0, timestamp + 0.0005 < lastHIDFnEdgeUptime {
+                        log.info("ignored stale fn keyEvent down predating HID edge")
+                        return
+                    }
+                    if hasObservedHIDFn, !keyAggregator.isSubKeyDown(.trigger, source: .hid, subKey: 63) {
+                        let lastHIDFnUp = lastAuthoritativeHIDReleaseUptime[63] ?? 0
+                        let isBeforeHIDRelease = lastHIDFnUp > 0 && timestamp <= lastHIDFnUp
+                        let isReleaseEdgeCopy = lastHIDFnUp > 0
+                            && abs(timestamp - lastHIDFnUp) <= Self.hidFnReleaseEdgeTolerance
+                        if isBeforeHIDRelease || isReleaseEdgeCopy || !isFnPressedInCurrentState() {
+                            log.info("ignored fn keyEvent down while HID fn is up")
+                            return
+                        }
+                    }
+                    lastKeyEventFnDownUptime = max(lastKeyEventFnDownUptime, timestamp)
+                }
+                triggerTransitions = keyAggregator.setSubKey(
                     .trigger,
                     source: .keyEvent,
+                    subKey: subKey,
+                    isDown: true,
                     timestamp: timestamp,
                     isAutorepeat: isAutorepeat
                 )
             case .keyUp:
-                triggerTransitions = keyAggregator.recordUp(
+                triggerTransitions = keyAggregator.setSubKey(
                     .trigger,
                     source: .keyEvent,
+                    subKey: subKey,
+                    isDown: false,
                     timestamp: timestamp
                 )
             default:
@@ -1840,17 +2215,38 @@ final class HotkeyManager {
             refreshEventTapModeIfNeeded()
             return
         }
+        let wasIdle: Bool
+        if case .idle = gestureState.state {
+            wasIdle = true
+        } else {
+            wasIdle = false
+        }
+        let stateBefore = gestureState.state
         for transition in transitions {
             switch transition {
             case .down:
-                dispatch(.spaceDown(isTriggerPhysicallyPressed: triggerPressed))
+                let isRecentTyping = !triggerPressed && spaceChordSuppressionState.isRecentTyping(at: timestamp)
+                dispatch(.spaceDown(isTriggerPhysicallyPressed: triggerPressed, isRecentTyping: isRecentTyping))
             case .up:
                 dispatch(.spaceUp)
             }
         }
+        let isIdleNow: Bool
+        if case .idle = gestureState.state {
+            isIdleNow = true
+        } else {
+            isIdleNow = false
+        }
+        if !(wasIdle && isIdleNow) && gestureState.state != stateBefore {
+            log.info("space gesture (source=\(source.rawValue, privacy: .public) triggerPressed=\(triggerPressed, privacy: .public) state=\(self.gestureState.lastTriggerSource, privacy: .public))")
+        }
     }
 
-    func refreshTriggerState(source: String, triggerTransitions: [KeyTransition] = []) {
+    func refreshTriggerState(
+        source: String,
+        triggerTransitions: [KeyTransition] = [],
+        isPhysicallyPressedOverride: Bool? = nil
+    ) {
         defer { refreshEventTapModeIfNeeded() }
 
         let isTriggerPressed = keyAggregator.isDown(.trigger)
@@ -1884,22 +2280,24 @@ final class HotkeyManager {
                     releasePending = false
                 }
                 if !releasePending {
-                    log.info("trigger up (source=\(source, privacy: .public))")
                     let eventUptime = triggerTransitions.compactMap {
                         if case .up(.trigger, let timestamp) = $0 { return timestamp }
                         return nil
                     }.last ?? currentUptime()
                     let isStaleOrSuperseded = (nowProvider() - eventUptime > Self.liveReleaseRescueMaxEventAge)
                         || spaceChordSuppressionState.hasTriggerDownAfter(eventUptime)
-                    dispatch(.triggerUp(
-                        isPhysicallyPressed: isStaleOrSuperseded ? false : isTriggerPressedInCurrentState()
-                    ))
+                    let isPhysicallyPressed = isStaleOrSuperseded
+                        ? false
+                        : (isPhysicallyPressedOverride ?? isTriggerPressedInCurrentState())
+                    log.info("trigger up (source=\(source, privacy: .public) physical=\(isPhysicallyPressed, privacy: .public))")
+                    dispatch(.triggerUp(isPhysicallyPressed: isPhysicallyPressed))
                 }
             }
         } else if triggerWentDown {
             log.info("trigger down (source=\(source, privacy: .public) control=\(isControlPressed, privacy: .public) mode=\(String(describing: self.mode), privacy: .public))")
             dispatch(.triggerDown(controlHeld: isControlPressed, nonTriggerModifierHeld: gestureState.nonTriggerModifierHeld))
         } else if triggerWentUp && (gestureState.suppressNextTriggerUp || gestureState.commandChord.isSuppressingTriggerUntilReleased) {
+            log.info("trigger up suppressed (source=\(source, privacy: .public))")
             dispatch(.triggerUp())
         }
     }
@@ -1909,12 +2307,16 @@ final class HotkeyManager {
     func dispatch(_ event: GestureEvent, now: TimeInterval? = nil) {
         let resolvedNow = now ?? currentUptime()
         let wasAwaitingSpeculativeStart = gestureState.isAwaitingSpeculativeCaptureStart
+        let wasLocked = gestureState.isRecordingLocked
         let (nextState, effects) = GestureStateMachine.reduce(
             gestureState,
             event: event,
             now: resolvedNow
         )
         gestureState = nextState
+        if !wasLocked && nextState.isRecordingLocked {
+            log.info("recording locked (source=\(nextState.lastTriggerSource, privacy: .public))")
+        }
         execute(effects)
         if wasAwaitingSpeculativeStart && !nextState.isAwaitingSpeculativeCaptureStart {
             let handedOff = effects.contains { effect in
@@ -1964,6 +2366,7 @@ final class HotkeyManager {
                 if alsoClearSpace {
                     keyAggregator.clear(.space, clearHistory: false)
                 }
+                pressedHIDElementsBySubKey.removeAll()
                 spaceChordSuppressionState.resetObservedTriggerState()
 
             case .startOrToggleCommand:
@@ -1984,6 +2387,8 @@ final class HotkeyManager {
 
             case .cancelActiveInteraction:
                 keyAggregator.reset(clearHistory: true)
+                lastAuthoritativeHIDReleaseUptime.removeAll()
+                pressedHIDElementsBySubKey.removeAll()
                 spaceChordSuppressionState.resetObservedTriggerState()
                 Task { [weak self] in
                     await self?.onCancel?()
@@ -2004,6 +2409,30 @@ final class HotkeyManager {
                 guard !Task.isCancelled, self.timerTasks[slot]?.id == id else { return }
                 try? await self.commandChordSleep(GestureStateMachine.commandChordGraceDuration)
                 guard !Task.isCancelled, self.timerTasks[slot]?.id == id else { return }
+                if let triggerDownAt = self.orphanedFnKeyEventTriggerDownAt(for: generation) {
+                    self.log.warning("cleared orphaned fn keyEvent before commandGrace start")
+                    _ = self.keyAggregator.setSubKey(.trigger, source: .keyEvent, subKey: 63, isDown: false, timestamp: self.nowProvider())
+                    self.spaceChordSuppressionState.observeEvent(eventType: .keyUp, keyCode: 63, flags: [])
+                    if !self.keyAggregator.isDown(.trigger) {
+                        self.clearTimerIfMatching(slot: slot, id: id)
+                        if self.gestureState.config.doubleTapLockEnabled {
+                            let resolvedNow = max(
+                                self.nowProvider(),
+                                triggerDownAt + GestureStateMachine.doubleTapMaxHoldDuration + 0.01
+                            )
+                            self.dispatch(.triggerUp(isPhysicallyPressed: false, bypassReleaseConfirmation: true), now: resolvedNow)
+                        } else {
+                            self.dispatch(.syncRecordingState(
+                                isActive: false,
+                                isLocked: false,
+                                startRejected: true,
+                                isTriggerPhysicallyPressed: false
+                            ))
+                        }
+                        self.refreshEventTapModeIfNeeded()
+                        return
+                    }
+                }
                 self.dispatch(.timerExpired(slot))
                 await self.captureQueue.waitUntilStartFinishes(generation: generation)
                 self.clearTimerIfMatching(slot: slot, id: id)
@@ -2047,6 +2476,9 @@ final class HotkeyManager {
     }
 
     private func cancelTimer(_ slot: GestureTimerSlot) {
+        if slot == .lockChordGrace {
+            spaceChordSuppressionState.clearLockChordGrace()
+        }
         timerTasks.removeValue(forKey: slot)?.task.cancel()
     }
 
@@ -2060,6 +2492,27 @@ final class HotkeyManager {
     private func clearTimerIfMatching(slot: GestureTimerSlot, id: UUID) {
         if timerTasks[slot]?.id == id {
             timerTasks.removeValue(forKey: slot)
+        }
+    }
+
+    private func orphanedFnKeyEventTriggerDownAt(for generation: UInt64) -> TimeInterval? {
+        guard hasObservedHIDFn,
+              shouldObserveFnTrigger,
+              keyAggregator.isSubKeyDown(.trigger, source: .keyEvent, subKey: 63),
+              !keyAggregator.isSubKeyDown(.trigger, source: .hid, subKey: 63),
+              !keyAggregator.isSubKeyDown(.trigger, source: .flags, subKey: 63),
+              !isFnPressedInCurrentState() else {
+            return nil
+        }
+        switch gestureState.state {
+        case .firstDown(let gen, let triggerDownAt, .awaitingCommandGrace, _) where gen == generation:
+            return triggerDownAt
+        case .hold(let gen, let triggerDownAt, .awaitingCommandGrace, _, _) where gen == generation:
+            return triggerDownAt
+        case .memo(let gen, let triggerDownAt, .awaitingCommandGrace, _) where gen == generation:
+            return triggerDownAt
+        default:
+            return nil
         }
     }
 
@@ -2081,7 +2534,12 @@ final class HotkeyManager {
         lastFlagsEventUptime = 0
         lastFlagsFnDownUptime = 0
         lastHIDFnEdgeUptime = 0
+        hasObservedHIDFn = false
+        lastAuthoritativeHIDReleaseUptime.removeAll()
+        pressedHIDElementsBySubKey.removeAll()
+        lastKeyEventFnDownUptime = 0
         spaceChordSuppressionState.resetObservedTriggerState()
+        spaceChordSuppressionState.resetHIDCapability()
         if wasAwaitingSpeculativeStart {
             onCapturePreparationCancelled?()
         }
@@ -2143,6 +2601,9 @@ final class HotkeyManager {
         lastFlagsEventUptime = 0
         lastFlagsFnDownUptime = 0
         lastHIDFnEdgeUptime = 0
+        lastAuthoritativeHIDReleaseUptime.removeAll()
+        pressedHIDElementsBySubKey.removeAll()
+        lastKeyEventFnDownUptime = 0
         spaceChordSuppressionState.resetObservedTriggerState()
         refreshEventTapModeIfNeeded()
     }

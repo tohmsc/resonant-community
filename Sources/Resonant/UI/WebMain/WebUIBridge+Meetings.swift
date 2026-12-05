@@ -14,6 +14,7 @@ extension WebUIBridge {
         let end: String
         let url: String?
         let attendees: Int
+        var recordedMeetingId: String? = nil
     }
 
     struct LiveMeeting: Encodable, Equatable {
@@ -37,6 +38,8 @@ extension WebUIBridge {
         /// A virtual start (now − activeSeconds) so a running clock excludes
         /// earlier pauses; frozen at activeSeconds while paused.
         var clockStartedAt: String? = nil
+        /// The saved/active meeting entry id for this session when recording or starting.
+        var meetingId: String? = nil
         /// The calendar occurrence being recorded (same id as `MeetingEvent.id`),
         /// so the UI never matches meetings by title.
         var eventId: String? = nil
@@ -49,6 +52,9 @@ extension WebUIBridge {
         var activeMicUid: String? = nil
         /// Join URL for a detected meeting, when available.
         var detectUrl: String? = nil
+        /// Matching earlier meeting when resuming/rejoining a detected call.
+        var continuingMeetingId: String? = nil
+        var continuingMeetingTitle: String? = nil
         /// The meeting closed: recording stops at this time unless you go
         /// back in or choose to keep recording.
         var autoStopAt: String? = nil
@@ -79,16 +85,29 @@ extension WebUIBridge {
         let state: String
     }
 
+    struct ContinuableMeeting: Encodable, Equatable {
+        let id: String
+        let title: String
+        let endedAt: String
+        let interrupted: Bool
+    }
+
     struct MeetingsToday: Encodable {
         let calendarAccess: Bool
         let events: [MeetingEvent]
         let live: LiveMeeting?
+        var recentContinuable: ContinuableMeeting? = nil
     }
 
     // MARK: Params
 
     private struct EventParams: Decodable {
         var eventId: String?
+        var forceNew: Bool?
+    }
+
+    private struct ContinueParams: Decodable {
+        let meetingId: String
     }
 
     private struct SelectMicParams: Decodable {
@@ -138,11 +157,32 @@ extension WebUIBridge {
             return await meetingsToday(appState: appState)
         case .meetingsRecord:
             let p = try BridgeParams.decode(EventParams.self, from: params)
-            await recordMeeting(eventId: p.eventId, appState: appState)
+            await recordMeeting(eventId: p.eventId, forceNew: p.forceNew == true, appState: appState)
             return await meetingsToday(appState: appState)
         case .meetingsJoinAndRecord:
             let p = try BridgeParams.decode(EventParams.self, from: params)
-            return await joinAndRecordMeeting(eventId: p.eventId, appState: appState)
+            return await joinAndRecordMeeting(eventId: p.eventId, forceNew: p.forceNew == true, appState: appState)
+        case .meetingsContinue:
+            let p = try BridgeParams.decode(ContinueParams.self, from: params, errorDescription: "meetings.continue needs a valid meetingId")
+            guard let meetingID = UUID(uuidString: p.meetingId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw BridgeError(errorDescription: "Invalid meeting id")
+            }
+            let matchingDetected: MeetingContextDetector.DetectedMeeting? = (
+                appState.meetingCompanionState.phase == .detecting
+                    && appState.meetingCompanionState.detectedContinuableMeetingID == meetingID
+            )
+                ? (appState.meetingScratchpadWindowController.pendingDetectedMeeting ?? appState.currentDetectedMeeting)
+                : nil
+            let started = await appState.continueMeetingRecording(
+                meetingID: meetingID,
+                detectedApp: matchingDetected?.app,
+                lifecycleMeeting: matchingDetected,
+                startOrigin: matchingDetected != nil ? .prompt : .app
+            )
+            if !started, appState.meetingRecorderManager?.isRecording != true {
+                throw BridgeError(errorDescription: "Could not continue this meeting recording.")
+            }
+            return await meetingsToday(appState: appState)
         case .meetingsDismiss:
             appState.meetingScratchpadWindowController.pendingDismissDetected?()
             return await meetingsToday(appState: appState)
@@ -373,7 +413,10 @@ extension WebUIBridge {
         return t
     }
 
-    static func meetingEvents(from events: [MeetingCalendarEvent]) -> [MeetingEvent] {
+    static func meetingEvents(
+        from events: [MeetingCalendarEvent],
+        candidates: [MeetingContinuationMatcher.Candidate] = []
+    ) -> [MeetingEvent] {
         events.map {
             MeetingEvent(
                 id: $0.occurrenceKey,
@@ -381,7 +424,8 @@ extension WebUIBridge {
                 start: iso.string(from: $0.startDate),
                 end: iso.string(from: $0.endDate),
                 url: Self.nonEmpty($0.conferencingURL),
-                attendees: $0.attendeeNames.count
+                attendees: $0.attendeeNames.count,
+                recordedMeetingId: MeetingContinuationMatcher.recordedMeetingID(for: $0, in: candidates)?.uuidString
             )
         }
     }
@@ -451,6 +495,7 @@ extension WebUIBridge {
     private func meetingsToday(appState: AppState) async -> MeetingsToday {
         let access = appState.calendarHintSource.authorizationStatus == .authorized
         let events = await todaysEvents(appState: appState)
+        let candidates = await appState.recentMeetingContinuationCandidates()
         let recorder = appState.meetingRecorderManager
         var live = Self.liveMeeting(
             from: appState.meetingCompanionState,
@@ -468,6 +513,9 @@ extension WebUIBridge {
             )
             live?.aiEngineId = resolvedAI.engineId
             live?.aiEngineLabel = resolvedAI.label
+            live?.meetingId = (manager?.activeSession?.id
+                ?? appState.activeProcessingMeetingID
+                ?? appState.lastSavedMeetingID)?.uuidString
             live?.status = companion.statusDetail
             live?.audioHealth = companion.audioHealthMessage
             live?.error = companion.errorMessage
@@ -501,6 +549,8 @@ extension WebUIBridge {
                     detectedEventID: companion.detectedEventID,
                     events: events
                 )
+                live?.continuingMeetingId = companion.detectedContinuableMeetingID?.uuidString
+                live?.continuingMeetingTitle = companion.detectedContinuableMeetingTitle
             }
             if let notepad = manager?.notepad, notepad.isProcessing {
                 live?.processing = notepad.processingStages.map { stage in
@@ -577,21 +627,43 @@ extension WebUIBridge {
                 }
             }
         }
+        let recentContinuable: ContinuableMeeting?
+        if recorder?.isRecording != true && appState.meetingCompanionState.phase != .processing {
+            let interruptedID = appState.validatedInterruptedMeetingID()
+            recentContinuable = MeetingContinuationMatcher.mostRecentContinuable(
+                in: candidates,
+                interruptedMeetingID: interruptedID
+            ).map { match in
+                ContinuableMeeting(
+                    id: match.entryID.uuidString,
+                    title: match.title,
+                    endedAt: Self.iso.string(from: match.endedAt),
+                    interrupted: match.isInterrupted
+                )
+            }
+        } else {
+            recentContinuable = nil
+        }
         return MeetingsToday(
             calendarAccess: access,
-            events: Self.meetingEvents(from: events),
-            live: live
+            events: Self.meetingEvents(from: events, candidates: candidates),
+            live: live,
+            recentContinuable: recentContinuable
         )
     }
 
-    private func joinAndRecordMeeting(eventId: String?, appState: AppState) async -> MeetingsToday {
+    private func joinAndRecordMeeting(
+        eventId: String?,
+        forceNew: Bool = false,
+        appState: AppState
+    ) async -> MeetingsToday {
         let events = await todaysEvents(appState: appState)
         if let eventId {
             if let event = events.first(where: { $0.occurrenceKey == eventId }),
                let url = Self.validatedMeetingURL(event.conferencingURL) {
                 NSWorkspace.shared.open(url)
             }
-            await recordMeeting(eventId: eventId, appState: appState)
+            await recordMeeting(eventId: eventId, forceNew: forceNew, appState: appState)
         } else {
             let companion = appState.meetingCompanionState
             if let detectUrl = Self.resolveDetectedMeetingURL(
@@ -602,24 +674,44 @@ extension WebUIBridge {
                let url = Self.validatedMeetingURL(detectUrl) {
                 NSWorkspace.shared.open(url)
             }
-            await recordMeeting(eventId: nil, appState: appState)
+            await recordMeeting(eventId: nil, forceNew: forceNew, appState: appState)
         }
         return await meetingsToday(appState: appState)
     }
 
-    private func recordMeeting(eventId: String?, appState: AppState) async {
+    private func recordMeeting(
+        eventId: String?,
+        forceNew: Bool = false,
+        appState: AppState
+    ) async {
         // A detected meeting starts through the detection prompt so it keeps
         // its app, calendar hint and lifecycle tracking.
-        if eventId == nil, appState.meetingCompanionState.phase == .detecting,
-           let start = appState.meetingScratchpadWindowController.pendingStartDetected {
-            start()
-            return
+        if eventId == nil, appState.meetingCompanionState.phase == .detecting {
+            if !forceNew, let start = appState.meetingScratchpadWindowController.pendingStartDetected {
+                start()
+                return
+            }
+            if forceNew, let startNew = appState.meetingScratchpadWindowController.pendingStartNewDetected {
+                startNew()
+                return
+            }
+            if forceNew, let detected = appState.currentDetectedMeeting {
+                await appState.startMeetingRecording(
+                    detectedApp: detected.app,
+                    lifecycleMeeting: detected,
+                    recordingOriginOverride: .promptAccepted,
+                    startOrigin: .prompt,
+                    allowAutoContinuation: false
+                )
+                return
+            }
         }
         if let eventId, let event = await todaysEvents(appState: appState).first(where: { $0.occurrenceKey == eventId }) {
             await appState.startMeetingRecording(
                 suggestedTitle: event.title,
                 captureContext: event.captureContext(origin: .manual),
-                startOrigin: .calendar
+                startOrigin: .calendar,
+                allowAutoContinuation: !forceNew
             )
         } else {
             let formatter = DateFormatter()
@@ -628,7 +720,8 @@ extension WebUIBridge {
             await appState.startMeetingRecording(
                 suggestedTitle: title,
                 captureContext: .adHoc(title: title, recordingOrigin: .manual),
-                startOrigin: .quickStart
+                startOrigin: .quickStart,
+                allowAutoContinuation: !forceNew
             )
         }
     }

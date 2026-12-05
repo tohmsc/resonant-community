@@ -70,7 +70,21 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
         let dir = Qwen3AsrModels.defaultCacheDirectory()
         let mgr = Qwen3AsrManager()
         try await mgr.loadModels(from: dir)
+        try await Self.warmUp(mgr)
         lock.withLock { manager = mgr }
+    }
+
+    private static func warmUp(_ manager: Qwen3AsrManager) async throws {
+        try Task.checkCancellation()
+        let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
+        do {
+            _ = try await manager.transcribe(audioSamples: silence, maxNewTokens: 8)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.log.debug("Qwen3 warm-up pass skipped: \(error.localizedDescription, privacy: .public)")
+        }
+        try Task.checkCancellation()
     }
 
     func transcribe(audioURL: URL, language: String? = nil) async throws -> String {

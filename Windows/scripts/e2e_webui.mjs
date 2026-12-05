@@ -108,6 +108,7 @@ function windowsBridgeInitScript() {
     hotkeyDoubleTapLockEnabled: false,
     liveTranscriptPreviewEnabled: true,
     transcriptionLanguage: "auto",
+    primedLanguages: [],
     microphoneSelection: "automatic",
     microphonePriorityUIDs: ["wasapi-mic-1", "wasapi-mic-2"],
     microphoneDeviceNames: {

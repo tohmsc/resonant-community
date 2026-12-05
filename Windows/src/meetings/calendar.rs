@@ -1,6 +1,11 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -33,13 +38,29 @@ pub struct CalendarState {
     pub events_today: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IcsFileCacheKey {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    size: u64,
+    date: NaiveDate,
+}
+
 pub struct CalendarProvider {
     calendars_dir: PathBuf,
+    cache: Mutex<HashMap<IcsFileCacheKey, Vec<CalendarEvent>>>,
+    #[cfg(test)]
+    parse_count: AtomicUsize,
 }
 
 impl CalendarProvider {
     pub fn new(calendars_dir: PathBuf) -> Self {
-        Self { calendars_dir }
+        Self {
+            calendars_dir,
+            cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            parse_count: AtomicUsize::new(0),
+        }
     }
 
     pub fn load_state(&self, use_calendar_hints: bool) -> CalendarState {
@@ -87,18 +108,52 @@ impl CalendarProvider {
         let Ok(entries) = std::fs::read_dir(&self.calendars_dir) else {
             return Vec::new();
         };
+        let mut seen_paths = HashSet::new();
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("ics")) {
                 continue;
             }
+            seen_paths.insert(path.clone());
+            let meta = std::fs::metadata(&path).ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let cache_key = modified.map(|_| IcsFileCacheKey {
+                path: path.clone(),
+                modified,
+                size,
+                date,
+            });
+            if let Some(ref key) = cache_key {
+                if let Ok(cache) = self.cache.lock() {
+                    if let Some(cached) = cache.get(key) {
+                        out.extend(cached.iter().cloned());
+                        continue;
+                    }
+                }
+            }
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 let cal_name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .map(String::from);
-                out.extend(parse_ics_events_for_date(&raw, date, cal_name.as_deref()));
+                #[cfg(test)]
+                self.parse_count.fetch_add(1, Ordering::SeqCst);
+                let parsed = parse_ics_events_for_date(&raw, date, cal_name.as_deref());
+                if let Some(key) = cache_key {
+                    if let Ok(mut cache) = self.cache.lock() {
+                        cache.retain(|k, _| !(k.path == path && k.date == date));
+                        cache.insert(key, parsed.clone());
+                    }
+                }
+                out.extend(parsed);
+            }
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|k, _| seen_paths.contains(&k.path));
+            if cache.len() > 256 {
+                cache.retain(|k, _| k.date == date);
             }
         }
         out.sort_by(|a, b| a.start.cmp(&b.start));
@@ -285,5 +340,54 @@ mod tests {
         assert_eq!(events[0].title, "Design Sync");
         assert_eq!(events[0].url.as_deref(), Some("https://meet.google.com/aaa-bbbb-ccc"));
         assert_eq!(events[0].attendee_names, vec!["Maya Patel".to_string()]);
+    }
+
+    #[test]
+    fn caches_unchanged_ics_files_and_invalidates_on_change_or_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cal_dir = tmp.path().join("calendars");
+        std::fs::create_dir_all(&cal_dir).unwrap();
+        let provider = CalendarProvider::new(cal_dir.clone());
+
+        let today = Local::now().date_naive();
+        let tomorrow = today.succ_opt().unwrap();
+        let dstr = today.format("%Y%m%d").to_string();
+        let ics_path = cal_dir.join("Work.ics");
+
+        let ics_v1 = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-1\r\nSUMMARY:Design Sync\r\nDTSTART:{dstr}T140000\r\nDTEND:{dstr}T143000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        std::fs::write(&ics_path, &ics_v1).unwrap();
+
+        let first = provider.events_on_date(today);
+        let second = provider.events_on_date(today);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title, "Design Sync");
+        assert_eq!(provider.parse_count.load(Ordering::SeqCst), 1);
+
+        // A different date parses for that date without evicting today's cached entry.
+        let other_day = provider.events_on_date(tomorrow);
+        assert!(other_day.is_empty());
+        assert_eq!(provider.parse_count.load(Ordering::SeqCst), 2);
+        let third = provider.events_on_date(today);
+        assert_eq!(third, first);
+        assert_eq!(provider.parse_count.load(Ordering::SeqCst), 2);
+
+        // Changing content (length/mtime) invalidates the cached entry.
+        let ics_v2 = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-1\r\nSUMMARY:Updated Design Sync Meeting\r\nDTSTART:{dstr}T140000\r\nDTEND:{dstr}T143000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        std::fs::write(&ics_path, &ics_v2).unwrap();
+        let updated = provider.events_on_date(today);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].title, "Updated Design Sync Meeting");
+        assert_eq!(provider.parse_count.load(Ordering::SeqCst), 3);
+
+        // Deleting the file clears stale cached events.
+        std::fs::remove_file(&ics_path).unwrap();
+        let after_delete = provider.events_on_date(today);
+        assert!(after_delete.is_empty());
+        assert!(provider.cache.lock().unwrap().is_empty());
     }
 }

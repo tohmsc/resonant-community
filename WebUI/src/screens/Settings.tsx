@@ -30,6 +30,11 @@ import { chordName, currentPlatform, fitsCorner, KeyboardCorner, Keys, keySpec }
 import { PrivacyScreen } from "./Privacy";
 import { dictationIndicatorOptions, resolvedIndicatorStyle } from "./DictationIndicatorPicker";
 import { meetingIndicatorOptions, resolvedMeetingIndicatorStyle } from "./MeetingIndicatorPicker";
+import { SettingsNavRow, SettingsPageHeader, SettingsRow, SettingsSection } from "../components/SettingsLayout";
+import { LanguagePrimingSection } from "../components/LanguagePriming";
+import { COMMANDS_HIDDEN, dictationTabFor, SETTINGS_PAGES, sidebarPageFor, type SettingsPage } from "../settingsNav";
+import { dictationModelLanguageWarning, recommendDictationModel } from "../modelRecommend";
+import { useModels } from "./SettingsModels";
 import "../screens.css";
 
 export {
@@ -39,94 +44,17 @@ export {
   type DictationIndicatorOption,
 } from "./DictationIndicatorPicker";
 
-export type SettingsPage =
-  | "general"
-  | "dictation"
-  | "speech-models"
-  | "memos"
-  | "writing"
-  | "meetings"
-  | "indicators"
-  | "commands"
-  | "privacy"
-  | "ai"
-  | "vocabulary"
-  | "mcp"
-  | "account"
-  | "diagnostics";
-
-/** Dictation's sub-tabs. Writing and Vocabulary keep their own routes (deep links), shown as tabs. */
-export type DictationTab = "general" | "writing" | "vocabulary";
-export const dictationTabFor = (page: SettingsPage): DictationTab | null =>
-  page === "dictation" ? "general" : page === "writing" ? "writing" : page === "vocabulary" ? "vocabulary" : null;
-
-/** Pages reached through another page's tab (or merged into it) have no sidebar row of their own. */
-export function sidebarPageFor(page: SettingsPage): SettingsPage {
-  if (page === "writing" || page === "vocabulary") return "dictation";
-  if (page === "diagnostics") return "account";
-  return page;
-}
-
-const LANGUAGES: { code: string; label: string }[] = [
-  { code: "auto", label: "Auto-detect" },
-  { code: "en", label: "English" },
-  { code: "de", label: "German" },
-  { code: "fr", label: "French" },
-  { code: "es", label: "Spanish" },
-  { code: "it", label: "Italian" },
-  { code: "pt", label: "Portuguese" },
-  { code: "nl", label: "Dutch" },
-  { code: "sv", label: "Swedish" },
-  { code: "da", label: "Danish" },
-  { code: "fi", label: "Finnish" },
-  { code: "pl", label: "Polish" },
-  { code: "cs", label: "Czech" },
-  { code: "el", label: "Greek" },
-  { code: "hu", label: "Hungarian" },
-  { code: "ro", label: "Romanian" },
-  { code: "tr", label: "Turkish" },
-  { code: "ru", label: "Russian" },
-  { code: "ar", label: "Arabic" },
-  { code: "hi", label: "Hindi" },
-  { code: "ja", label: "Japanese" },
-  { code: "ko", label: "Korean" },
-  { code: "zh", label: "Chinese" },
-  { code: "yue", label: "Cantonese" },
-  { code: "th", label: "Thai" },
-  { code: "vi", label: "Vietnamese" },
-  { code: "id", label: "Indonesian" },
-  { code: "ms", label: "Malay" },
-  { code: "fil", label: "Filipino" },
-  { code: "fa", label: "Persian" },
-  { code: "mk", label: "Macedonian" },
-];
+export {
+  COMMANDS_HIDDEN,
+  dictationTabFor,
+  isSettingsPage,
+  SETTINGS_PAGES,
+  sidebarPageFor,
+  type DictationTab,
+  type SettingsPage,
+} from "../settingsNav";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
-
-/** Every Settings page, in the order the sidebar lists them. The sidebar
- *  (App.tsx) owns navigation; AI & Processing, Vocabulary and AI apps render their own screens. */
-export const SETTINGS_PAGES: { id: SettingsPage; label: string; title: string; sub?: string; icon: () => React.ReactNode; hidden?: boolean }[] = [
-  { id: "general", label: "General", title: "General", get sub() { return byPlatform("Updates, appearance, notch overlay, and feedback sounds.", "Updates, appearance, top overlay, and feedback sounds."); }, icon: () => <Icons.gear /> },
-  { id: "dictation", label: "Dictation", title: "Dictation", sub: "Trigger key, delivery, microphones, writing style and vocabulary.", icon: () => <Icons.dictation /> },
-  { id: "speech-models", label: "Speech Models", title: "Speech Models", icon: () => <Icons.speech /> },
-  { id: "memos", label: "Memos", title: "Memos", sub: "Quick voice notes from any app.", icon: () => <Icons.memo /> },
-  { id: "meetings", label: "Meetings", title: "Meetings", sub: "Calendar, detection, transcription, voice ID, webhooks and notes.", icon: () => <Icons.meeting /> },
-  { id: "indicators", label: "Indicators", title: "Indicators", icon: () => <Icons.indicator /> },
-  { id: "commands", label: "Commands", title: "Commands", icon: () => <Icons.command /> },
-  { id: "ai", label: "AI & Processing", title: "AI & Processing", icon: () => <Icons.cpu /> },
-  { id: "mcp", label: "AI apps (MCP)", title: "AI apps", icon: () => <Icons.mcpLogo /> },
-  { id: "privacy", label: "Privacy", title: "Privacy", icon: () => <Icons.shield /> },
-  { id: "account", label: "Support", title: "Support", sub: "Get help, join the community, check your mic, and back up locally.", icon: () => <Icons.support /> },
-  // Reached through Dictation's tabs and Support; kept so deep links still land.
-  { id: "writing", label: "Writing", title: "Dictation", icon: () => <Icons.pen />, hidden: true },
-  { id: "vocabulary", label: "Vocabulary", title: "Dictation", icon: () => <Icons.words />, hidden: true },
-  { id: "diagnostics", label: "Diagnostics", title: "Support", icon: () => <Icons.pulse />, hidden: true },
-];
-
-export const isSettingsPage = (v: string | null): v is SettingsPage => SETTINGS_PAGES.some((p) => p.id === v);
-
-/** True while the Commands Settings page is hidden until voice commands are ready. */
-export const COMMANDS_HIDDEN = SETTINGS_PAGES.some((p) => p.id === "commands" && Boolean(p.hidden));
 
 export interface ShortcutRowSpec {
   id: string;
@@ -187,7 +115,7 @@ export function SettingsScreen({
   onClearedWorkspace,
   onNavigate,
 }: {
-  page: Exclude<SettingsPage, "ai" | "mcp" | "speech-models" | "commands" | "indicators">;
+  page: Exclude<SettingsPage, "overview" | "ai" | "mcp" | "speech-models" | "commands" | "indicators">;
   /** Switch Settings page (Dictation tabs, links to Speech Models). */
   onNavigate?: (page: SettingsPage) => void;
   /** Only when the sidebar is hidden, so there's still a visible way out. */
@@ -332,11 +260,7 @@ export function SettingsScreen({
   };
 
   const renderToggle = (key: keyof FullSettings, title: string, desc: string) => (
-    <div className="set" key={String(key)}>
-      <div>
-        <b>{title}</b>
-        <small>{desc}</small>
-      </div>
+    <SettingsRow key={String(key)} title={title} description={desc}>
       <Switch.Root
         className="sw"
         checked={Boolean(s?.[key])}
@@ -346,7 +270,7 @@ export function SettingsScreen({
       >
         <Switch.Thumb className="sw-th" />
       </Switch.Root>
-    </div>
+    </SettingsRow>
   );
 
   const triggerLabel = s?.hotkeyTriggerLabel?.trim() || "fn";
@@ -370,9 +294,6 @@ export function SettingsScreen({
   );
   const selectedMicName =
     s?.availableMics.find((m) => m.uid === s.inputDeviceUID)?.name ?? "Selected microphone";
-  const selectedLangInList = Boolean(
-    s?.transcriptionLanguage && LANGUAGES.some((l) => l.code === s.transcriptionLanguage),
-  );
   const selectedTemplateInList = Boolean(
     s?.meetingDefaultTemplateID && s.templates.some((t) => t.id === s.meetingDefaultTemplateID),
   );
@@ -482,8 +403,7 @@ export function SettingsScreen({
       <div className="set-body">
         {page === "general" && (
           <>
-            <div className="set-card">
-              <span className="eyebrow">Software Updates</span>
+            <SettingsSection title="Software updates" description="Your version and which builds you get.">
               <div className="set">
                 <div>
                   <b>{updateState?.title ?? (updateState?.available ? `Update available${updateState.displayVersion ? ` (${updateState.displayVersion})` : ""}` : "Up to date")}</b>
@@ -513,10 +433,9 @@ export function SettingsScreen({
                 </div>
               </div>
               {renderToggle("betaUpdates", "Beta updates", "Get new builds first, with small delta downloads.")}
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Application</span>
+            <SettingsSection title="Application" description="How Resonant starts and where it lives.">
               {renderToggle("showInDock", byPlatform("Show in Dock", "Show in taskbar"), byPlatform("Off keeps Resonant in the menu bar only.", "Off keeps Resonant in the system tray only."))}
               {renderToggle("launchAtLogin", "Open at login", "Ready the moment you press your trigger key.")}
               <div className="set">
@@ -532,10 +451,9 @@ export function SettingsScreen({
                   Reopen setup…
                 </button>
               </div>
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Sidebar</span>
+            <SettingsSection title="Sidebar" description="Choose which shortcuts show in your sidebar.">
               {(
                 [
                   ["home", "Home", "Always pinned in your sidebar."],
@@ -572,10 +490,9 @@ export function SettingsScreen({
                   </div>
                 );
               })}
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">{byPlatform("Notch & Overlay", "Overlay")}</span>
+            <SettingsSection title={byPlatform("Notch & overlay", "Overlay")} id="sec-overlay">
               {s && activeIndicatorStyle !== "notch" && (
                 <p className="di-hint">
                   {byPlatform(
@@ -657,10 +574,9 @@ export function SettingsScreen({
                   </button>
                 </div>
               </div>
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Feedback Sounds</span>
+            <SettingsSection title="Feedback sounds" description="Sounds when recording starts and stops.">
               {renderToggle("soundsEnabled", "Play feedback sounds", "Subtle audio cues when dictation starts and stops.")}
               <div className="set">
                 <div>
@@ -682,7 +598,7 @@ export function SettingsScreen({
                   <span className="set-slider-val">{Math.round((s?.soundsVolume ?? 0.5) * 100)}%</span>
                 </div>
               </div>
-            </div>
+            </SettingsSection>
           </>
         )}
 
@@ -691,8 +607,7 @@ export function SettingsScreen({
         {supportPage && <SupportRequestCard />}
 
         {supportPage && (
-          <div className="set-card">
-            <span className="eyebrow">Test your setup</span>
+          <SettingsSection title="Test your setup" description="Check your microphone and auto-paste in a few seconds.">
             <div className="set">
               <div>
                 <b>Test microphone</b>
@@ -702,7 +617,7 @@ export function SettingsScreen({
             </div>
             {micMeter}
             {pasteTestRow}
-          </div>
+          </SettingsSection>
         )}
 
         {supportPage && <LocalBackupCard onOpenImport={onOpenImport} />}
@@ -753,8 +668,7 @@ export function SettingsScreen({
 
         {page === "dictation" && (
           <>
-            <div className="set-card">
-              <span className="eyebrow">Hotkey &amp; Indicator</span>
+            <SettingsSection title="Trigger key" description="Press it anywhere to dictate into the app you’re in.">
               <div className="set">
                 <div>
                   <b>Trigger key</b>
@@ -820,30 +734,6 @@ export function SettingsScreen({
                 )}
               <div className="set">
                 <div>
-                  <b>Microphone indicator</b>
-                  <small>
-                    {s ? `${dictationIndicatorOptions(s.hasHardwareNotch).find((o) => o.id === activeIndicatorStyle)?.label}. ` : ""}
-                    Where Resonant shows it’s listening. See all nine in Indicators.
-                  </small>
-                </div>
-                <button type="button" className="btn s sm" onClick={() => onNavigate?.("indicators")}>
-                  Open Indicators
-                  <Icons.chev />
-                </button>
-              </div>
-              {renderToggle(
-                "liveTranscriptPreviewEnabled",
-                "Live preview on the indicator",
-                "Show your words on the pill, orb or notch as you speak, before they are pasted.",
-              )}
-              {renderToggle(
-                "liveFieldStreamingEnabled",
-                "Type live into the text field (Beta)",
-                "Off by default. Types words into the text field as you speak and cleans them up when you finish. In apps that don't allow this, they appear next to the cursor.",
-              )}
-
-              <div className="set">
-                <div>
                   <b>Backup trigger keys</b>
                   <small>Additional keys that also trigger dictation alongside your primary key.</small>
                 </div>
@@ -877,52 +767,11 @@ export function SettingsScreen({
                   {localizeCopy(s.fnFallbackReason)}
                 </div>
               )}
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Output &amp; Delivery</span>
-              {renderToggle("copyToClipboardEnabled", "Copy to clipboard", "Keep dictated text on the clipboard after pasting.")}
-              {renderToggle("autoSendEnabled", "Auto-press Enter", "Submit text automatically right after pasting.")}
-              <div className="set">
-                <div>
-                  <b>Paste delivery mode</b>
-                  <small>How Resonant inserts finished dictations into focused apps.</small>
-                </div>
-                <span className="set-select-wrap">
-                  <select
-                    className="set-select"
-                    aria-label="Paste delivery mode"
-                    disabled={!s}
-                    value={s?.pasteDeliveryMode ?? "auto"}
-                    onChange={(e) => update({ pasteDeliveryMode: e.target.value })}
-                  >
-                    <option value="auto">Automatic</option>
-                    <option value="clipboard">Clipboard Paste ({modShortcut("V")})</option>
-                    <option value="direct_typing">Direct Typing</option>
-                    <option value="accessibility">{byPlatform("Accessibility API", "UI Automation")}</option>
-                  </select>
-                  <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-                </span>
-              </div>
-              {pasteTestRow}
-            </div>
+            <DictationLanguages s={s} onUpdate={update} />
 
-            <div className="set-card">
-              <span className="eyebrow">Shortcuts</span>
-              <div className="kbd-grid compact">
-                {dictationShortcuts.map((item) => (
-                  <div className="kbd-row" key={item.id}>
-                    <div className="kbd-row-text">
-                      <b>{item.label}</b>
-                    </div>
-                    <Keys verb={item.prefix} keys={item.keys} />
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="set-card">
-              <span className="eyebrow">Input &amp; Language</span>
+            <SettingsSection title="Microphone" description="The input used for dictation and voice memos.">
               <div className="set">
                 <div>
                   <b>Microphone</b>
@@ -980,7 +829,7 @@ export function SettingsScreen({
 
               {(s?.microphonePriorityUIDs?.length ?? 0) > 0 && (
                 <div className="wr-subblock">
-                  <span className="eyebrow">Automatic Priority Order</span>
+                  <span className="eyebrow">Automatic priority order</span>
                   <div className="mic-list">
                     {(s?.microphonePriorityUIDs ?? []).map((uid, idx, arr) => {
                       const liveMic = s?.availableMics.find((m) => m.uid === uid);
@@ -1023,35 +872,69 @@ export function SettingsScreen({
                 </div>
               )}
 
+            </SettingsSection>
+
+            <SettingsSection title="Indicator &amp; live preview" description="Where Resonant shows it’s listening, and what it shows while you speak.">
               <div className="set">
                 <div>
-                  <b>Transcription language</b>
-                  <small>Choose Auto-detect or lock transcription to a single language.</small>
+                  <b>Microphone indicator</b>
+                  <small>
+                    {s ? `${dictationIndicatorOptions(s.hasHardwareNotch).find((o) => o.id === activeIndicatorStyle)?.label}. ` : ""}
+                    Where Resonant shows it’s listening. See all nine in Indicators.
+                  </small>
+                </div>
+                <button type="button" className="btn s sm" onClick={() => onNavigate?.("indicators")}>
+                  Open Indicators
+                  <Icons.chev />
+                </button>
+              </div>
+              {renderToggle(
+                "liveTranscriptPreviewEnabled",
+                "Live preview on the indicator",
+                "Show your words on the pill, orb or notch as you speak, before they are pasted.",
+              )}
+              {!isWindowsPlatform() &&
+                renderToggle(
+                  "liveFieldStreamingEnabled",
+                  "Type live into the text field (Beta)",
+                  "Off by default. Types words into the text field as you speak and cleans them up when you finish. In apps that don't allow this, they appear next to the cursor.",
+                )}
+              {!isWindowsPlatform() &&
+                renderToggle(
+                  "glassPillClearGlass",
+                  "Clear glass pill (Beta)",
+                  "Off by default. Uses clear refractive glass with adaptive ink for the pill and hover menus instead of dark glass.",
+                )}
+            </SettingsSection>
+
+            <SettingsSection title="Output &amp; delivery" description="How finished dictations reach the app you’re in.">
+              {renderToggle("copyToClipboardEnabled", "Copy to clipboard", "Keep dictated text on the clipboard after pasting.")}
+              {renderToggle("autoSendEnabled", "Auto-press Enter", "Submit text automatically right after pasting.")}
+              <div className="set">
+                <div>
+                  <b>Paste delivery mode</b>
+                  <small>How Resonant inserts finished dictations into focused apps.</small>
                 </div>
                 <span className="set-select-wrap">
                   <select
                     className="set-select"
-                    aria-label="Transcription language"
+                    aria-label="Paste delivery mode"
                     disabled={!s}
-                    value={s?.transcriptionLanguage ?? "auto"}
-                    onChange={(e) => update({ transcriptionLanguage: e.target.value })}
+                    value={s?.pasteDeliveryMode ?? "auto"}
+                    onChange={(e) => update({ pasteDeliveryMode: e.target.value })}
                   >
-                    {s?.transcriptionLanguage && !selectedLangInList && (
-                      <option value={s.transcriptionLanguage}>{s.transcriptionLanguage}</option>
-                    )}
-                    {LANGUAGES.map((lang) => (
-                      <option key={lang.code} value={lang.code}>
-                        {lang.label}
-                      </option>
-                    ))}
+                    <option value="auto">Automatic</option>
+                    <option value="clipboard">Clipboard Paste ({modShortcut("V")})</option>
+                    <option value="direct_typing">Direct Typing</option>
+                    <option value="accessibility">{byPlatform("Accessibility API", "UI Automation")}</option>
                   </select>
                   <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
                 </span>
               </div>
-            </div>
+              {pasteTestRow}
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Audio &amp; Trigger Behavior</span>
+            <SettingsSection title="Audio" description="How Resonant treats other sound while you dictate.">
               {renderToggle("duckSystemAudioWhileRecording", "Duck system audio", "Lower other system audio while your microphone is active.")}
               {renderToggle("lowLatencyMode", "Low-latency capture", "Keep the audio engine warm for instant trigger response.")}
               {renderToggle("hotMicEnabled", "Hot-word activation", "Listen for a wake phrase hands-free.")}
@@ -1079,30 +962,35 @@ export function SettingsScreen({
                   </div>
                 </div>
               )}
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Speech model</span>
-              <div className="set">
-                <div>
-                  <b>Choose the model that writes your words</b>
-                  <small>Every model runs on {thisDevice()}, offline. Get a recommendation for your language in Speech Models.</small>
-                </div>
-                <button type="button" className="btn s sm" onClick={() => onNavigate?.("speech-models")}>
-                  <Icons.speech />Speech Models
-                </button>
+            <SettingsSection title="Shortcuts" description="Every dictation chord for your trigger key.">
+              <div className="kbd-grid compact">
+                {dictationShortcuts.map((item) => (
+                  <div className="kbd-row" key={item.id}>
+                    <div className="kbd-row-text">
+                      <b>{item.label}</b>
+                    </div>
+                    <Keys verb={item.prefix} keys={item.keys} />
+                  </div>
+                ))}
               </div>
-            </div>
+            </SettingsSection>
+
+            <SettingsSection title="Speech model" cardClassName="sl-nav-card">
+              <SettingsNavRow
+                icon={<Icons.speech />}
+                title="Speech Models"
+                description={`Choose the model that writes your words. Every model runs on ${thisDevice()}, offline.`}
+                onClick={() => onNavigate?.("speech-models")}
+              />
+            </SettingsSection>
           </>
         )}
 
         {page === "memos" && (
           <>
-            <div className="set-card">
-              <span className="eyebrow">Shortcuts</span>
-              <p className="set-card-desc">
-                Capture quick voice notes from any app without pasting into your cursor.
-              </p>
+            <SettingsSection title="Shortcuts" description={<>Capture quick voice notes from any app without pasting into your cursor.</>}>
               {!memoAvailable ? (
                 <div className="kbd-grid">
                   <div className="kbd-row">
@@ -1142,10 +1030,9 @@ export function SettingsScreen({
                   )}
                 </>
               )}
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Recording &amp; Streaming</span>
+            <SettingsSection title="Recording &amp; streaming" description="What you see while a memo records, and what’s kept.">
               {renderToggle(
                 "memoLiveTranscriptPreviewEnabled",
                 "Live text streaming",
@@ -1156,14 +1043,31 @@ export function SettingsScreen({
                 "Save audio",
                 "Keep local audio files alongside transcripts so you can replay memos later.",
               )}
-            </div>
+            </SettingsSection>
           </>
         )}
 
         {page === "meetings" && (
           <>
-            <div className="set-card">
-              <span className="eyebrow">Calendar &amp; Detection</span>
+            <SettingsSection
+              title="Notes &amp; Ask engine"
+              description="Who writes your meeting notes and answers Ask. Change it in AI & Notes."
+              action={
+                <button type="button" className="btn g sm" onClick={() => onNavigate?.("ai")}>
+                  Configure<Icons.chev />
+                </button>
+              }
+            >
+              <SettingsRow
+                icon={<Icons.notes />}
+                title="AI engine for notes &amp; Ask"
+                description="Gemini, Claude Code, Codex, local AI, your own API key, or on-device processing."
+              >
+                <AIStatusPill compact task="meetings" onOpenSettings={() => onNavigate?.("ai")} />
+              </SettingsRow>
+            </SettingsSection>
+
+            <SettingsSection title="Calendar &amp; detection" description="How Resonant finds your calls and starts recording.">
               {renderToggle(
                 "meetingRecordingEnabled",
                 "Enable meeting recording",
@@ -1191,10 +1095,9 @@ export function SettingsScreen({
                 "Use calendar hints",
                 "Match active calls with calendar titles and participants.",
               )}
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">While Recording</span>
+            <SettingsSection title="While recording" description="What happens while a meeting is being recorded.">
               <div className="set">
                 <div>
                   <b>Recording indicator</b>
@@ -1208,12 +1111,11 @@ export function SettingsScreen({
                   <Icons.chev />
                 </button>
               </div>
-            </div>
+            </SettingsSection>
 
-            <MeetingModelsCards language={s?.transcriptionLanguage ?? "auto"} onOpenSpeechModels={() => onNavigate?.("speech-models")} />
+            <MeetingModelsCards language={s?.transcriptionLanguage ?? "auto"} primedLanguages={s?.primedLanguages} onOpenSpeechModels={() => onNavigate?.("speech-models")} />
 
-            <div className="set-card">
-              <span className="eyebrow">Audio &amp; Notes</span>
+            <SettingsSection title="Audio &amp; notes" description="What’s kept after a meeting, and how notes are written.">
               <div className="set">
                 <div>
                   <b>Use fixed meeting microphone</b>
@@ -1271,23 +1173,6 @@ export function SettingsScreen({
                   </select>
                   <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
                 </span>
-              </div>
-
-              <div className="set">
-                <div>
-                  <b>AI Engine for Notes &amp; Ask</b>
-                  <small>Choose Gemini, Claude Code, Codex, Local AI, BYOK keys, or on-device processing.</small>
-                </div>
-                <div className="wr-link-acts">
-                  <AIStatusPill compact task="meetings" onOpenSettings={() => onNavigate?.("ai")} />
-                  <button
-                    type="button"
-                    className="btn s sm"
-                    onClick={() => onNavigate?.("ai")}
-                  >
-                    Configure AI…
-                  </button>
-                </div>
               </div>
 
               {renderToggle(
@@ -1452,14 +1337,13 @@ export function SettingsScreen({
                   </form>
                 </div>
               )}
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
+            <SettingsSection id="sec-ask-templates">
               <AskTemplatesManager recipes={askRecipes} onRecipesChange={setAskRecipes} />
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Voice ID &amp; Speaker Learning</span>
+            <SettingsSection title="Voice ID &amp; speaker learning" description="Tell your voice apart from the people you meet.">
               {voice && (
                 <div className="voice-ring-card">
                   <div
@@ -1551,10 +1435,9 @@ export function SettingsScreen({
                   Reset voiceprints
                 </button>
               </div>
-            </div>
+            </SettingsSection>
 
-            <div className="set-card">
-              <span className="eyebrow">Post-Meeting Webhooks</span>
+            <SettingsSection title="Post-meeting webhooks" description="Send finished meetings to a URL you choose.">
               {renderToggle(
                 "meetingWebhookEnabled",
                 "Send webhook after meetings",
@@ -1632,7 +1515,7 @@ export function SettingsScreen({
                   </div>
                 </div>
               )}
-            </div>
+            </SettingsSection>
 
             {!isWindowsPlatform() && <LocalSyncCard />}
 
@@ -1645,22 +1528,25 @@ export function SettingsScreen({
   );
 }
 
-/** The header every Settings page shares: page title and one line. */
-export function SettingsHead({ title, count, sub, onBack }: { title: string; count?: string; sub?: string; onBack?: () => void }) {
-  return (
-    <div className="scr-head">
-      <div className="scr-head-main">
-        {onBack && (
-          <button className="scr-back" type="button" onClick={onBack}>
-            <Icons.back />
-            Back to Home
-          </button>
-        )}
-        <h1>{title}{count && <> <span>{count}</span></>}</h1>
-        {sub && <p className="scr-sub">{sub}</p>}
-      </div>
-    </div>
-  );
+/** Settings › Dictation › Languages, with a warning when the dictation model in use can't cover them. */
+function DictationLanguages({
+  s,
+  onUpdate,
+}: {
+  s: FullSettings | null;
+  onUpdate: (patch: Partial<Record<string, boolean | number | string | string[] | null>>) => void;
+}) {
+  const { models } = useModels();
+  const primed = s?.primedLanguages;
+  const active = models?.dictation.find((m) => m.isActive) ?? null;
+  const best = models ? recommendDictationModel(models.dictation, s?.transcriptionLanguage, primed) : null;
+  const warning = dictationModelLanguageWarning(active, s?.transcriptionLanguage, best, primed);
+  return <LanguagePrimingSection s={s} onUpdate={onUpdate} warning={warning} />;
+}
+
+/** The header every Settings page shares: page title, one line, and an optional action. */
+export function SettingsHead({ title, count, sub, onBack, actions }: { title: string; count?: string; sub?: string; onBack?: () => void; actions?: React.ReactNode }) {
+  return <SettingsPageHeader title={title} count={count} sub={sub} onBack={onBack} actions={actions} />;
 }
 
 const ACCOUNT_KIND: Record<CalendarState["accounts"][number]["kind"], string> = {
@@ -1674,8 +1560,7 @@ const DISCORD = BRANDS.find((b) => b.id === "discord")!;
 /** Discord: the fastest place to ask, and where new builds are announced. */
 function CommunityCard() {
   return (
-    <div className="set-card">
-      <span className="eyebrow">Community</span>
+    <SettingsSection title="Community">
       <div className="set">
         <div className="set-lead">
           <GlyphTile brand={DISCORD} size={32} />
@@ -1689,7 +1574,7 @@ function CommunityCard() {
           <Icons.external />
         </button>
       </div>
-    </div>
+    </SettingsSection>
   );
 }
 
@@ -1713,8 +1598,7 @@ function SupportRequestCard() {
   };
 
   return (
-      <div className="set-card">
-        <span className="eyebrow">Contact support</span>
+      <SettingsSection title="Contact support">
         <div className="set set-stack">
           <div className="set-seg" role="group" aria-label="Request type">
             {(["bug", "feature", "support"] as const).map((k) => (
@@ -1783,7 +1667,7 @@ function SupportRequestCard() {
             )
           )}
         </div>
-      </div>
+      </SettingsSection>
   );
 }
 
@@ -1804,8 +1688,7 @@ function LocalBackupCard({ onOpenImport }: { onOpenImport: () => void }) {
   };
 
   return (
-      <div className="set-card">
-        <span className="eyebrow">Backup &amp; import</span>
+      <SettingsSection title="Backup &amp; import">
 
         <div className="set">
           <div>
@@ -1881,7 +1764,7 @@ function LocalBackupCard({ onOpenImport }: { onOpenImport: () => void }) {
             )}
           </div>
         )}
-      </div>
+      </SettingsSection>
   );
 }
 
@@ -2113,14 +1996,10 @@ function AppleNotesCard() {
   const shownError = actionErr ?? st?.lastError ?? null;
 
   return (
-    <div className="set-card">
-      <div className="notes-head">
-        <span className="eyebrow">Apple Notes Backup</span>
-        <span className={"set-badge" + (st?.enabled && st.permissionStatus !== "denied" ? " on" : "")}>
+    <SettingsSection title="Apple Notes backup" action={<><span className={"set-badge" + (st?.enabled && st.permissionStatus !== "denied" ? " on" : "")}>
           <span className="set-dot" aria-hidden="true" />
           {badgeLabel}
-        </span>
-      </div>
+        </span></>}>
 
       <div className="set">
         <div>
@@ -2246,7 +2125,7 @@ function AppleNotesCard() {
           <span>{shownError}</span>
         </div>
       )}
-    </div>
+    </SettingsSection>
   );
 }
 
@@ -2400,14 +2279,10 @@ function LocalSyncCard() {
   const shownError = actionErr ?? st?.lastError ?? null;
 
   return (
-    <div className="set-card">
-      <div className="notes-head">
-        <span className="eyebrow">iPhone Sync (Offline)</span>
-        <span className={"set-badge" + (st?.enabled && st.isRunning ? " on" : "")}>
+    <SettingsSection title="iPhone sync (offline)" action={<><span className={"set-badge" + (st?.enabled && st.isRunning ? " on" : "")}>
           <span className="set-dot" aria-hidden="true" />
           {badgeLabel}
-        </span>
-      </div>
+        </span></>}>
 
       <div className="set">
         <div>
@@ -2533,7 +2408,7 @@ function LocalSyncCard() {
           <span>{shownError}</span>
         </div>
       )}
-    </div>
+    </SettingsSection>
   );
 }
 

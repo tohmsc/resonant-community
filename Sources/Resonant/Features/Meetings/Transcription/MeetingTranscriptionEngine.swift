@@ -114,6 +114,12 @@ final class MeetingTranscriptionEngine {
     enum TeardownPolicy: Sendable {
         case finalize(flushTimeout: Duration = .seconds(30), cancelGrace: Duration = .seconds(2))
         case discard(cancelGrace: Duration = .milliseconds(500))
+
+        /// Bounded flush + cancel grace for app termination so recent speech
+        /// drains cleanly while any stuck CoreML call is detected before `exit()`.
+        static func applicationTermination() -> TeardownPolicy {
+            .finalize(flushTimeout: .seconds(1.5), cancelGrace: .seconds(4))
+        }
     }
 
     private var micCaptureSource: (any MeetingMicrophoneCaptureSource)?
@@ -150,6 +156,7 @@ final class MeetingTranscriptionEngine {
     private var nemotronChannel: MeetingAudioRecorder.Channel = .system
     private var currentCaptureMode: MeetingCaptureMode = .onlineCall
     private var sessionStartedUptime: TimeInterval = 0
+    private var baseMediaOffsetSeconds: TimeInterval = 0
     private let acousticEchoGate = MeetingAcousticEchoGate()
 
     /// Cached state used to rebuild the system-audio pipeline on device-switch restart
@@ -200,8 +207,13 @@ final class MeetingTranscriptionEngine {
     /// touching audio after the engine is supposed to be down. Without this,
     /// the 500ms restart delay can outlive the user pressing stop.
     private var isTornDown = false
+    private let micMutedForDictation = OSAllocatedUnfairLock(initialState: false)
 
     private let log = Logger.resonant("MeetingTranscriptionEngine")
+
+    func setMicMutedForDictation(_ muted: Bool) {
+        micMutedForDictation.withLock { $0 = muted }
+    }
 
     /// Maximum seconds without a mic buffer before we attempt a restart.
     private static let healthTimeoutSeconds: TimeInterval = 10
@@ -234,6 +246,7 @@ final class MeetingTranscriptionEngine {
         captureMode: MeetingCaptureMode,
         sessionStartedAt: Date = Date(),
         sessionStartedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        baseMediaOffsetSeconds: TimeInterval = 0,
         initiallyPaused: Bool = false,
         initialPauseStartedUptime: TimeInterval? = nil,
         completedInitialPauseIntervals: [(start: TimeInterval, end: TimeInterval)] = [],
@@ -251,6 +264,7 @@ final class MeetingTranscriptionEngine {
         self.retriedMicWithSystemDefault = false
         self.transcriptionReferenceDate = sessionStartedAt
         self.sessionStartedUptime = sessionStartedUptime
+        self.baseMediaOffsetSeconds = max(0, baseMediaOffsetSeconds)
         self.currentCaptureMode = captureMode
         self.acousticEchoGate.reset()
         self.attachedLiveAudioMeter = liveAudioMeter
@@ -635,11 +649,12 @@ final class MeetingTranscriptionEngine {
         let leadingSilence = storedAudioRecorder?.recordedLeadingSilenceSeconds(for: channel)
             ?? channelTimelineTracker?.leadingSilenceSeconds(for: channel)
             ?? 0
-        let mediaOffset = max(0, leadingSilence + segment.start)
+        let segmentMediaOffset = max(0, leadingSilence + segment.start)
         let pauseOffsetAdjustment = channelTimelineTracker?.wallClockPauseOffset(
             forPauseGeneration: segment.pauseGeneration
         ) ?? 0
-        let timestamp = referenceDate.addingTimeInterval(mediaOffset + pauseOffsetAdjustment)
+        let timestamp = referenceDate.addingTimeInterval(segmentMediaOffset + pauseOffsetAdjustment)
+        let mediaOffset = baseMediaOffsetSeconds + segmentMediaOffset
         let utterance = MeetingUtterance(
             id: UUID(),
             text: segment.text,
@@ -654,8 +669,8 @@ final class MeetingTranscriptionEngine {
             } else if channel == .mic && utterance.speaker == .you,
                       (systemTransport?.allowsAcousticEchoGate ?? false),
                       !systemOutputIsHeadphones {
-                let micStartUptime = sessionStartedUptime + mediaOffset + pauseOffsetAdjustment
-                let endOffset = max(mediaOffset, leadingSilence + segment.end)
+                let micStartUptime = sessionStartedUptime + segmentMediaOffset + pauseOffsetAdjustment
+                let endOffset = max(segmentMediaOffset, leadingSilence + segment.end)
                 let micEndUptime = sessionStartedUptime + endOffset + pauseOffsetAdjustment
                 if acousticEchoGate.shouldSuppressShortMicEcho(
                     micText: utterance.text,
@@ -1314,7 +1329,12 @@ final class MeetingTranscriptionEngine {
 
     /// Strict teardown order: stop producers → settle in-flight restarts → drain/flush transcribers → release backends/diarizers.
     @discardableResult
-    func teardown(policy: TeardownPolicy = .finalize()) async -> TeardownReport {
+    func teardown(
+        policy: TeardownPolicy = .finalize(),
+        awaitResourceRelease: Bool = false,
+        onLingeringTasksRegistered: (@Sendable () -> Void)? = nil,
+        onLingeringTasksExited: (@Sendable () -> Void)? = nil
+    ) async -> TeardownReport {
         log.info("Tearing down meeting transcription engine")
         // Set first so any in-flight restart task aborts before touching audio.
         isTornDown = true
@@ -1440,15 +1460,23 @@ final class MeetingTranscriptionEngine {
                 }
             }
             if mic != nil || sys != nil || releaseVad {
-                Task.detached(priority: .utility) {
+                if awaitResourceRelease {
                     if let mic { await mic.tearDown() }
                     if let sys { await sys.tearDown() }
                     if releaseVad { await MeetingSharedModelStore.shared.releaseVadManager() }
+                } else {
+                    Task.detached(priority: .utility) {
+                        if let mic { await mic.tearDown() }
+                        if let sys { await sys.tearDown() }
+                        if releaseVad { await MeetingSharedModelStore.shared.releaseVadManager() }
+                    }
                 }
             }
         } else {
             log.error("Transcriber tasks did not exit within grace period; deferring backend/diarizer teardown until tasks finish")
+            onLingeringTasksRegistered?()
             Task.detached(priority: .utility) {
+                defer { onLingeringTasksExited?() }
                 for task in activeTranscriberTasks {
                     _ = await task.value
                 }
@@ -1473,6 +1501,7 @@ final class MeetingTranscriptionEngine {
         failedMicrophoneUIDs.removeAll()
 
         micLevel = 0
+        micMutedForDictation.withLock { $0 = false }
         systemLevel = 0
         systemTransport = nil
         systemOutputIsHeadphones = false
@@ -1480,6 +1509,7 @@ final class MeetingTranscriptionEngine {
         systemSilenceWatchdogTripped = false
         acousticEchoGate.reset()
         sessionStartedUptime = 0
+        baseMediaOffsetSeconds = 0
 
         let report = TeardownReport(
             completedCleanly: drainResult.completedCleanly && !hadRestartFlushTimeout,
@@ -1591,6 +1621,7 @@ final class MeetingTranscriptionEngine {
             pauseGate: pauseGate,
             levelRef: levelRef,
             bufferTimestamp: micBufferTimestamp,
+            micMutedForDictation: micMutedForDictation,
             log: log
         )
         let selection: MicrophoneSelection

@@ -122,6 +122,7 @@ final class MeetingContextDetector {
     }
 
     var onMeetingDetected: ((DetectedMeeting) async -> Void)?
+    var onDetectedMeetingCleared: (() async -> Void)?
     var onMeetingJoined: ((DetectedMeeting) async -> Void)?
     var onLifecycleMeetingUpdated: ((DetectedMeeting) async -> Void)?
     var shouldEndTrackedMeeting: ((MeetingEndCandidate) async -> Bool)?
@@ -186,9 +187,10 @@ final class MeetingContextDetector {
     private let audioDetectionDebounceNanoseconds: UInt64
     private var lastPromptSignature: String?
     private var lastPromptedAt: Date?
+    private var recordedPromptSignature: String?
     private var dismissedPromptState: DismissedPromptState?
     private var isMicrophoneActive = false
-    private var isCameraActive = false
+    private(set) var isCameraActive = false
     private var isMicrophoneDetectionReady = false
     private var activeMicProcessBundleIDs: [String] = []
 
@@ -197,7 +199,7 @@ final class MeetingContextDetector {
     private nonisolated static let audioDetectionDebounce: UInt64 = 3_000_000_000
     private static let repromptCooldown: TimeInterval = 15 * 60
     private static let dismissedPromptFallbackDuration: TimeInterval = 2 * 60 * 60
-    private static let lifecyclePollInterval: UInt64 = 12_000_000_000
+    private static let lifecyclePollInterval: UInt64 = 6_000_000_000
     private static let weakEndSignalThreshold = 2
     private static let calendarStartLeadTime: TimeInterval = 10 * 60
     private static let calendarEndGracePeriod: TimeInterval = 10 * 60
@@ -399,6 +401,27 @@ final class MeetingContextDetector {
         await evaluateTrackedMeeting()
     }
 
+    func isBundleIDHoldingMicrophone(_ bundleID: String) -> Bool {
+        Self.isBundleIDHoldingMicrophone(
+            bundleID,
+            activeMicProcessBundleIDs: activeMicProcessBundleIDs
+        )
+    }
+
+    func detectActiveMeetingForLazyAttachment() async -> DetectedMeeting? {
+        if let currentMeeting, !currentMeeting.isCalendarOnly {
+            return currentMeeting
+        }
+        let calendarHints = await activeCalendarHints()
+        if let detected = await detectMeetingAcrossRunningApplications(calendarHints: calendarHints) {
+            return detected
+        }
+        return Self.detectMeetingFromActiveMicProcesses(
+            activeMicProcessBundleIDs,
+            calendarHints: calendarHints
+        )
+    }
+
     func requestCalendarAuthorizationIfNeeded(userInitiated: Bool = false) async -> Bool {
         await calendarHintSource.requestAuthorizationIfNeeded(userInitiated: userInitiated)
     }
@@ -409,6 +432,16 @@ final class MeetingContextDetector {
             suppressedUntil: Self.dismissedPromptDeadline(for: meeting, now: now),
             survivesDetectionDrop: meeting.hasStablePromptIdentity
         )
+    }
+
+    func markMeetingRecorded(for meeting: DetectedMeeting?) {
+        recordedPromptSignature = meeting?.promptSignature
+    }
+
+    func clearPromptCooldown() {
+        lastPromptSignature = nil
+        lastPromptedAt = nil
+        recordedPromptSignature = nil
     }
 
     private func handleBrowserURLEvent(_ app: NSRunningApplication) {
@@ -454,11 +487,10 @@ final class MeetingContextDetector {
         log.info("evaluate bundle=\(app.bundleIdentifier ?? "nil", privacy: .public)")
         if let ownBundleID = Bundle.main.bundleIdentifier,
            app.bundleIdentifier == ownBundleID {
-            if !shouldPreserveActiveMicFallbackCurrentMeeting {
-                setCurrentMeeting(nil)
-            }
             return
         }
+
+        let hadCurrentMeetingBeforeEvaluate = currentMeeting != nil
 
         let context = await contextExtractor.extract(
             from: app,
@@ -491,8 +523,16 @@ final class MeetingContextDetector {
             isMicrophoneDetectionReady: isMicrophoneDetectionReady,
             isCameraActive: isCameraActive,
             isCalendarHintsEnabled: settingsManager.meetingUseCalendarHints
-        ) else { return }
+        ) else {
+            if hadCurrentMeetingBeforeEvaluate && currentMeeting == nil {
+                await onDetectedMeetingCleared?()
+            }
+            return
+        }
         await scanRunningApplicationsForActiveMeeting(preferredBundleID: app.bundleIdentifier)
+        if hadCurrentMeetingBeforeEvaluate && currentMeeting == nil {
+            await onDetectedMeetingCleared?()
+        }
     }
 
     /// Camera activation is a high-confidence meeting signal — no debounce, immediate scan.
@@ -517,7 +557,7 @@ final class MeetingContextDetector {
                 pendingAudioDetectionTask?.cancel()
                 pendingAudioDetectionTask = nil
                 isMicrophoneDetectionReady = false
-                clearMicOnlyCurrentMeetingIfNeeded()
+                await clearMicOnlyCurrentMeetingIfNeeded()
             }
             return
         }
@@ -533,7 +573,7 @@ final class MeetingContextDetector {
         activeMicProcessBundleIDs = bundleIDs
 
         if newCallApps.isEmpty {
-            clearMicOnlyCurrentMeetingIfNeeded()
+            await clearMicOnlyCurrentMeetingIfNeeded()
             if !isMicrophoneActive {
                 pendingAudioDetectionTask?.cancel()
                 pendingAudioDetectionTask = nil
@@ -561,17 +601,21 @@ final class MeetingContextDetector {
         } else if currentMicFallbackReleased {
             if isMicrophoneDetectionReady {
                 await scanRunningApplicationsForActiveMeeting()
+                if currentMeeting == nil {
+                    await onDetectedMeetingCleared?()
+                }
             } else if pendingAudioDetectionTask == nil {
                 scheduleAudioDetectionDebounce()
             }
         }
     }
 
-    private func clearMicOnlyCurrentMeetingIfNeeded() {
+    private func clearMicOnlyCurrentMeetingIfNeeded() async {
         guard let currentMeeting, currentMeeting.isMicOnlyFallback else {
             return
         }
         setCurrentMeeting(nil)
+        await onDetectedMeetingCleared?()
     }
 
     private func scheduleAudioDetectionDebounce() {
@@ -967,6 +1011,9 @@ final class MeetingContextDetector {
             }
             tracking.weakEndSignalCount = 0
             lifecycleTrackingState = tracking
+            if !trackedAppHoldingMic, shouldEndTrackedMeeting != nil {
+                await requestTrackedMeetingEnd(tracking.meeting, signal: .ambiguous)
+            }
         case .weakEndSignal:
             if Self.calendarSuggestsMeetingEnded(tracking.meeting, now: Date()) {
                 await requestTrackedMeetingEnd(tracking.meeting, signal: .weakEndSignal)
@@ -1030,16 +1077,27 @@ final class MeetingContextDetector {
         signal: LifecycleSignal
     ) async {
         stopLifecycleTracking()
+        let hadCurrentMeeting = currentMeeting != nil
         if currentMeeting?.app.bundleID.lowercased() == meeting.app.bundleID.lowercased() {
             setCurrentMeeting(nil)
+        }
+        if hadCurrentMeeting && currentMeeting == nil {
+            await onDetectedMeetingCleared?()
         }
         await onMeetingLeft?(meeting, signal)
     }
 
     private func setCurrentMeeting(_ meeting: DetectedMeeting?) {
         currentMeeting = meeting
-        if meeting == nil, dismissedPromptState?.survivesDetectionDrop != true {
-            dismissedPromptState = nil
+        if meeting == nil {
+            if dismissedPromptState?.survivesDetectionDrop != true {
+                dismissedPromptState = nil
+            }
+            if let recorded = recordedPromptSignature, recorded == lastPromptSignature {
+                lastPromptSignature = nil
+                lastPromptedAt = nil
+                recordedPromptSignature = nil
+            }
         }
     }
 
@@ -1479,6 +1537,10 @@ final class MeetingContextDetector {
             guard browserMeetingPageState(host: host, browserURL: context.browserURL) == .active else {
                 return nil
             }
+            if !hasActiveMessagingCallControls(in: context),
+               containsAny(evidence, keywords: explicitEndKeywords) {
+                return nil
+            }
 
             return DetectedMeeting(
                 app: MeetingApp(bundleID: context.bundleId, name: meetingName),
@@ -1729,7 +1791,7 @@ final class MeetingContextDetector {
         "room_id",
     ]
 
-    nonisolated private static func normalizedLifecycleURL(_ rawURL: String?) -> String? {
+    nonisolated static func normalizedLifecycleURL(_ rawURL: String?) -> String? {
         guard let rawURL else { return nil }
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -1851,7 +1913,6 @@ final class MeetingContextDetector {
         "present now",
         "watch stream",
         "leave huddle",
-        "you left the meeting",
     ]
 
     private static func makeDetectedMeeting(

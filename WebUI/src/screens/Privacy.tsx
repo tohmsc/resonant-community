@@ -6,6 +6,7 @@ import { PersonalizationPrivacyCard } from "../components/PersonalizationControl
 import { SettingsHead } from "./Settings";
 import "../screens.css";
 import { fileManagerName } from "../platform";
+import { SettingsSection } from "../components/SettingsLayout";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
@@ -133,8 +134,7 @@ export function PrivacyScreen({
       )}
 
       <div className="set-body">
-        <div className="set-card">
-          <span className="eyebrow">Local Storage</span>
+        <SettingsSection title="Local storage" description="What Resonant keeps on this device, and for how long.">
           <div className="set">
             <div>
               <b>Save audio recordings</b>
@@ -182,10 +182,9 @@ export function PrivacyScreen({
               <button className="btn s sm" type="button" onClick={() => call("vault.revealArchive")}>Archive</button>
             </div>
           </div>
-        </div>
+        </SettingsSection>
 
-        <div className="set-card">
-          <span className="eyebrow">Context Capture</span>
+        <SettingsSection title="Context capture" description="What Resonant may read from the app you’re in.">
           <div className="set">
             <div>
               <b>App context</b>
@@ -265,7 +264,7 @@ export function PrivacyScreen({
               ))}
             </div>
           </div>
-        </div>
+        </SettingsSection>
 
         <PersonalizationPrivacyCard
           pers={pers}
@@ -274,8 +273,7 @@ export function PrivacyScreen({
           onReset={resetPersonalization}
         />
 
-        <div className="set-card">
-          <span className="eyebrow">Telemetry</span>
+        <SettingsSection title="Telemetry" description="Usage and crash reporting.">
           <div className="set">
             <div>
               <b>Crash diagnostics</b>
@@ -306,16 +304,12 @@ export function PrivacyScreen({
               <Switch.Thumb className="sw-th" />
             </Switch.Root>
           </div>
-        </div>
+        </SettingsSection>
 
-        <div className="set-card">
-          <div className="ins-card-head">
-            <span className="eyebrow">Local HTTP API</span>
-            <span className={"set-badge" + (s?.localAPIRunning ? " on" : "")}>
+        <SettingsSection title="Local HTTP API" description="Let local tools search your workspace on 127.0.0.1." action={<><span className={"set-badge" + (s?.localAPIRunning ? " on" : "")}>
               <span className="set-dot" aria-hidden="true" />
               {s?.localAPIRunning ? `127.0.0.1:${port}` : "Off"}
-            </span>
-          </div>
+            </span></>}>
           <div className="set">
             <div>
               <b>Enable localhost HTTP API</b>
@@ -346,10 +340,9 @@ export function PrivacyScreen({
               {copiedCurl ? "Copied" : "Copy cURL"}
             </button>
           </div>
-        </div>
+        </SettingsSection>
 
-        <div className="set-card danger-zone">
-          <span className="eyebrow">Danger Zone</span>
+        <SettingsSection title="Danger zone" description="These can’t be undone." cardClassName="danger-zone">
           <div className="set">
             <div>
               <b>Clear local workspace data</b>
@@ -371,7 +364,7 @@ export function PrivacyScreen({
             )}
           </div>
           {cleared && <small role="status">Local workspace cleared.</small>}
-        </div>
+        </SettingsSection>
       </div>
     </section>
   );

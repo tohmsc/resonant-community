@@ -26,7 +26,7 @@ import { reorderIds } from "../sidebarOrder";
 import { MenuSpecButton, type MenuEntry, type MenuSpec } from "./ContextMenu";
 import { COMMANDS_HIDDEN } from "../screens/Settings";
 import { Icons } from "./Icons";
-import { byPlatform, fileManagerName, modShortcut } from "../platform";
+import { byPlatform, fileManagerName, isWindowsPlatform, modShortcut } from "../platform";
 import {
   canonicalCompanyId,
   diffAddedTags,
@@ -128,6 +128,7 @@ export function SuggestionChip({ item, onDismiss }: { item: FeedItem; onDismiss:
 export interface ItemMenuActions {
   onOpenNotes?: (item: FeedItem) => void;
   onOpenTranscript?: (item: FeedItem) => void;
+  onContinueMeeting?: (item: FeedItem) => void;
   onAsk?: (item: FeedItem) => void;
   onExpandToggle?: (item: FeedItem) => void;
   expanded?: boolean;
@@ -176,6 +177,14 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
         label: "Open Transcript",
         icon: <Icons.notes />,
         onSelect: () => actions.onOpenTranscript!(item),
+      });
+    }
+    if (actions.onContinueMeeting && !isWindowsPlatform()) {
+      entries.push({
+        type: "item",
+        label: "Continue Recording",
+        icon: <Icons.record />,
+        onSelect: () => actions.onContinueMeeting!(item),
       });
     }
     if (actions.onAsk && item.hasTranscript) {

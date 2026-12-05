@@ -382,6 +382,15 @@ resonant_effective_posthog_api_key() {
     print -r -- "$api_key"
 }
 
+resonant_effective_posthog_host() {
+    local info_plist_path="${1:-}"
+    local host="${RESONANT_POSTHOG_HOST:-${POSTHOG_HOST:-}}"
+    if [[ -z "$host" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
+        host="$(resonant_read_plist_value "$info_plist_path" ResonantPostHogHost 2>/dev/null || true)"
+    fi
+    print -r -- "$host"
+}
+
 resonant_effective_sparkle_feed_url() {
     local info_plist_path="${1:-}"
     local feed_url="${RESONANT_SPARKLE_FEED_URL:-}"
@@ -497,7 +506,7 @@ resonant_materialize_info_plist() {
     local source_plist_path="$1"
     local destination_plist_path="$2"
     local release_build="${3:-${RESONANT_RELEASE_BUILD:-0}}"
-    local version build_number update_check_interval automatically_downloads sentry_dsn sentry_project posthog_api_key sparkle_feed_url sparkle_public_ed_key app_environment distribution convex_cloud_url auth_base_url bundle_identifier callback_scheme legacy_callback_scheme updates_enabled
+    local version build_number update_check_interval automatically_downloads sentry_dsn sentry_project posthog_api_key posthog_host sparkle_feed_url sparkle_public_ed_key app_environment distribution convex_cloud_url auth_base_url bundle_identifier callback_scheme legacy_callback_scheme updates_enabled
 
     distribution="$(resonant_effective_distribution "$source_plist_path")"
     version="$(resonant_effective_app_version "$source_plist_path")"
@@ -516,6 +525,7 @@ resonant_materialize_info_plist() {
     sentry_project="$(resonant_effective_sentry_project "$source_plist_path")"
     resonant_validate_posthog_runtime_config "$release_build" "$distribution" "$source_plist_path" || return 1
     posthog_api_key="$(resonant_effective_posthog_api_key "$source_plist_path")"
+    posthog_host="$(resonant_effective_posthog_host "$source_plist_path")"
     resonant_validate_sparkle_runtime_config "$release_build" "$distribution" "$source_plist_path" || return 1
     sparkle_feed_url="$(resonant_effective_sparkle_feed_url "$source_plist_path")"
     sparkle_public_ed_key="$(resonant_effective_sparkle_public_ed_key "$source_plist_path")"
@@ -559,6 +569,9 @@ resonant_materialize_info_plist() {
     fi
     if [[ -n "$posthog_api_key" ]]; then
         resonant_upsert_plist_value "$destination_plist_path" ResonantPostHogAPIKey string "$posthog_api_key"
+    fi
+    if [[ -n "$posthog_host" ]]; then
+        resonant_upsert_plist_value "$destination_plist_path" ResonantPostHogHost string "$posthog_host"
     fi
     if [[ -n "$sparkle_feed_url" ]]; then
         resonant_upsert_plist_value "$destination_plist_path" SUFeedURL string "$sparkle_feed_url"
@@ -640,4 +653,20 @@ resonant_assert_signing_identity_healthy() {
     } always {
         rm -f "$scratch"
     }
+}
+
+resonant_find_webui_index_in_bundle() {
+    local bundle_dir="$1"
+    local candidate
+
+    for candidate in \
+        "$bundle_dir/WebUIBundle/index.html" \
+        "$bundle_dir/Contents/Resources/WebUIBundle/index.html"; do
+        if [[ -s "$candidate" ]]; then
+            print -r -- "$candidate"
+            return 0
+        fi
+    done
+
+    return 1
 }

@@ -240,10 +240,21 @@ enum CommandWebhookStreamParserHelper {
                 }
             }
 
-            let hasRunId = firstString(in: map, keys: ["runId", "run_id", "jobId", "job_id", "taskId", "task_id"]) != nil
+            let hasRunId = firstString(in: map, keys: [
+                "id", "runId", "run_id", "jobId", "job_id", "taskId", "task_id",
+                "executionId", "execution_id", "automationRunId", "requestId", "request_id"
+            ]) != nil
             let statusLower = (map["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let isAckStatus = statusLower.map { ["queued", "accepted", "started", "running", "pending", "ok"].contains($0) } ?? false
+            let isAckStatus = statusLower.map {
+                [
+                    "queued", "accepted", "started", "running", "pending",
+                    "ok", "triggered", "received", "dispatched", "success", "succeeded", "scheduled"
+                ].contains($0)
+            } ?? false
             let isOkOnly = (map["ok"] as? Bool) == true
+                || (map["success"] as? Bool) == true
+                || (map["accepted"] as? Bool) == true
+                || (map["triggered"] as? Bool) == true
 
             if let reply = firstString(in: map, keys: ["reply", "answer", "output", "response", "result", "text", "content"]) {
                 return .reply(scrubCredentials(reply.trimmingCharacters(in: .whitespacesAndNewlines), secrets: secrets))
@@ -252,10 +263,14 @@ enum CommandWebhookStreamParserHelper {
             if let msg = firstString(in: map, keys: ["message"]) {
                 let clean = msg.trimmingCharacters(in: .whitespacesAndNewlines)
                 let msgLower = clean.lowercased()
-                let isTrivialAck = ["ok", "queued", "accepted", "started", "received", "dispatched", "pending"].contains(msgLower)
-                if !(isTrivialAck && (hasRunId || isAckStatus || isOkOnly)) {
-                    return .reply(scrubCredentials(clean, secrets: secrets))
+                let isTrivialAck = [
+                    "ok", "ok.", "queued", "accepted", "accepted.", "started",
+                    "received", "dispatched", "pending", "triggered", "success", "webhook received"
+                ].contains(msgLower)
+                if isTrivialAck {
+                    return .asyncAck(nil)
                 }
+                return .reply(scrubCredentials(clean, secrets: secrets))
             }
 
             if hasRunId || isAckStatus || isOkOnly {
@@ -267,6 +282,13 @@ enum CommandWebhookStreamParserHelper {
             return .empty
         }
 
+        let plainAckWords: Set<String> = [
+            "ok", "ok.", "200 ok", "accepted", "accepted.", "queued",
+            "received", "triggered", "success", "started", "dispatched"
+        ]
+        if plainAckWords.contains(trimmed.lowercased()) {
+            return .asyncAck(nil)
+        }
         return .reply(scrubCredentials(trimmed, secrets: secrets))
     }
 }

@@ -45,13 +45,33 @@ private final class InMemorySecretStore: @unchecked Sendable {
 }
 
 private final class TestURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
+    private static let state = OSAllocatedUnfairLock<(
+        handler: (@Sendable (URLRequest) -> (Int, Data))?,
+        errorHandler: (@Sendable (URLRequest) -> Error?)?
+    )>(initialState: (nil, nil))
+
+    static var handler: (@Sendable (URLRequest) -> (Int, Data))? {
+        get { state.withLock { $0.handler } }
+        set { state.withLock { $0.handler = newValue } }
+    }
+
+    static var errorHandler: (@Sendable (URLRequest) -> Error?)? {
+        get { state.withLock { $0.errorHandler } }
+        set { state.withLock { $0.errorHandler = newValue } }
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        guard let client else {
+            return
+        }
+        if let error = Self.errorHandler?(request) {
+            client.urlProtocol(self, didFailWithError: error)
+            return
+        }
         guard let handler = Self.handler,
-              let url = request.url,
-              let client else {
+              let url = request.url else {
             return
         }
         let (status, body) = handler(request)
@@ -665,6 +685,284 @@ final class AIEngineTests: XCTestCase {
             settings: settings
         )
         XCTAssertNil(disabledDictationRes)
+    }
+
+    func testFetchModelsSkipsTagsFallbackWhenHostUnreachable() async {
+        let recordedPaths = OSAllocatedUnfairLock<[String]>(initialState: [])
+        defer {
+            TestURLProtocol.errorHandler = nil
+            TestURLProtocol.handler = nil
+        }
+
+        TestURLProtocol.errorHandler = { req in
+            recordedPaths.withLock { $0.append(req.url?.path ?? "") }
+            return URLError(.cannotConnectToHost)
+        }
+        let unreachableModels = await AIEngineService.fetchModels(
+            endpointURL: "http://127.0.0.1:11434/v1",
+            session: makeMockURLSession(),
+            authorize: { .allowed(apiKey: nil) }
+        )
+        XCTAssertNil(unreachableModels)
+        XCTAssertEqual(recordedPaths.withLock { $0 }, ["/v1/models"])
+
+        // Non-transport HTTP 404 still falls back to Ollama's /api/tags.
+        recordedPaths.withLock { $0.removeAll() }
+        TestURLProtocol.errorHandler = nil
+        TestURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            recordedPaths.withLock { $0.append(path) }
+            if path.hasSuffix("/models") {
+                return (404, Data("{\"error\":\"not found\"}".utf8))
+            }
+            return (200, Data("{\"models\":[{\"name\":\"llama3.2\"}]}".utf8))
+        }
+        let fallbackModels = await AIEngineService.fetchModels(
+            endpointURL: "http://127.0.0.1:11434/v1",
+            session: makeMockURLSession(),
+            authorize: { .allowed(apiKey: nil) }
+        )
+        XCTAssertEqual(fallbackModels, ["llama3.2"])
+        XCTAssertEqual(recordedPaths.withLock { $0 }, ["/v1/models", "/api/tags"])
+    }
+
+    private func withIsolatedSettings(
+        _ body: (SettingsManager) async -> Void
+    ) async {
+        let prevMode = Defaults[.aiProcessingMode]
+        let prevEndpoint = Defaults[.localAIEndpointURL]
+        let prevHipaa = Defaults[.hipaaMode]
+        let prevCloudExamples = Defaults[.cloudPersonalizationExamplesEnabled]
+        let prevCleanup = Defaults[.aiDictationCleanupEnabled]
+        let prevPinnedOrigin = Defaults[.legacyLocalAIKeyOrigin]
+        let prevPinnedCaptured = Defaults[.legacyLocalAIKeyOriginCaptured]
+        let prevInputDeviceUID = Defaults[.inputDeviceUID]
+        let prevClamshellSwitchedToUID = Defaults[.clamshellMicSwitchedToUID]
+        let prevClamshellPreSwitchUID = Defaults[.clamshellMicPreSwitchUID]
+        let prevHotkeyTrigger = Defaults[.hotkeyTrigger]
+        let prevHotkeyAlternateTriggers = Defaults[.hotkeyAlternateTriggers]
+        let prevPrimedLanguages = Defaults[.primedLanguages]
+        let prevWorkspaceCloudUploadEnabled = Defaults[.workspaceCloudUploadEnabled]
+        let store = InMemorySecretStore()
+        let settings = SettingsManager(keychainAccess: store.keychainAccess)
+        defer {
+            TestURLProtocol.errorHandler = nil
+            TestURLProtocol.handler = nil
+            AIEngineService.invalidateProbeCache()
+            Defaults[.aiProcessingMode] = prevMode
+            Defaults[.localAIEndpointURL] = prevEndpoint
+            Defaults[.hipaaMode] = prevHipaa
+            Defaults[.cloudPersonalizationExamplesEnabled] = prevCloudExamples
+            Defaults[.aiDictationCleanupEnabled] = prevCleanup
+            Defaults[.legacyLocalAIKeyOrigin] = prevPinnedOrigin
+            Defaults[.legacyLocalAIKeyOriginCaptured] = prevPinnedCaptured
+            Defaults[.inputDeviceUID] = prevInputDeviceUID
+            Defaults[.clamshellMicSwitchedToUID] = prevClamshellSwitchedToUID
+            Defaults[.clamshellMicPreSwitchUID] = prevClamshellPreSwitchUID
+            Defaults[.hotkeyTrigger] = prevHotkeyTrigger
+            Defaults[.hotkeyAlternateTriggers] = prevHotkeyAlternateTriggers
+            Defaults[.primedLanguages] = prevPrimedLanguages
+            Defaults[.workspaceCloudUploadEnabled] = prevWorkspaceCloudUploadEnabled
+        }
+        await body(settings)
+    }
+
+    func testProbeCapabilitiesReusesCacheWhenAllowedAndInvalidates() async {
+        await withIsolatedSettings { settings in
+            let hitCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            settings.aiProcessingMode = AIProcessingMode.localAI.rawValue
+            settings.localAIEndpointURL = "http://127.0.0.1:11434/v1"
+            settings.hipaaMode = false
+
+            TestURLProtocol.errorHandler = nil
+            TestURLProtocol.handler = { req in
+                if req.url?.path == "/v1/models" {
+                    hitCount.withLock { $0 += 1 }
+                    return (200, Data("{\"data\":[{\"id\":\"llama3.2\"}]}".utf8))
+                }
+                return (404, Data())
+            }
+
+            AIEngineService.invalidateProbeCache()
+            let session = makeMockURLSession()
+            let first = await AIEngineService.probeCapabilities(settings: settings, allowCache: true, session: session)
+            let second = await AIEngineService.probeCapabilities(settings: settings, allowCache: true, session: session)
+            XCTAssertTrue(first.localAIReachable)
+            XCTAssertEqual(first.detectedLocalModels, ["llama3.2"])
+            XCTAssertEqual(second.detectedLocalModels, ["llama3.2"])
+            XCTAssertEqual(hitCount.withLock { $0 }, 1)
+
+            AIEngineService.invalidateProbeCache()
+            _ = await AIEngineService.probeCapabilities(settings: settings, allowCache: true, session: session)
+            XCTAssertEqual(hitCount.withLock { $0 }, 2)
+        }
+    }
+
+    func testCleanupDictationBypassesProbeForAppleAndCLIModeWithDefaultLocalEndpoint() async {
+        await withIsolatedSettings { settings in
+            settings.localAIEndpointURL = LocalAIProviderPreset.ollama.defaultEndpointURL
+            settings.aiDictationCleanupEnabled = true
+            settings.hipaaMode = false
+
+            settings.aiProcessingMode = AIProcessingMode.apple.rawValue
+            XCTAssertTrue(AIEngineService.shouldBypassProbeForAppleDictationCleanup(settings: settings))
+            AIEngineService.invalidateProbeCache()
+            let appleRes = await AIEngineService.cleanupDictation(
+                transcript: "hello world",
+                contextHint: nil,
+                dictionaryTerms: [],
+                settings: settings,
+                appleCleanupOverride: { transcript, _, _ in "Cleaned: \(transcript)" }
+            )
+            XCTAssertEqual(appleRes?.text, "Cleaned: hello world")
+            XCTAssertEqual(appleRes?.engineLabel, "Apple Intelligence (On-device)")
+            XCTAssertFalse(AIEngineService.hasCachedProbeForTesting)
+
+            settings.aiProcessingMode = AIProcessingMode.cli.rawValue
+            XCTAssertTrue(AIEngineService.shouldBypassProbeForAppleDictationCleanup(settings: settings))
+            AIEngineService.invalidateProbeCache()
+            let cliRes = await AIEngineService.cleanupDictation(
+                transcript: "hello world",
+                contextHint: nil,
+                dictionaryTerms: [],
+                settings: settings,
+                appleCleanupOverride: { transcript, _, _ in "Cleaned CLI: \(transcript)" }
+            )
+            XCTAssertEqual(cliRes?.text, "Cleaned CLI: hello world")
+            XCTAssertEqual(cliRes?.engineLabel, "Apple Intelligence (On-device)")
+            XCTAssertFalse(AIEngineService.hasCachedProbeForTesting)
+
+            settings.aiProcessingMode = AIProcessingMode.byok.rawValue
+            XCTAssertTrue(AIEngineService.shouldBypassProbeForAppleDictationCleanup(settings: settings))
+
+            settings.aiProcessingMode = AIProcessingMode.localAI.rawValue
+            XCTAssertFalse(AIEngineService.shouldBypassProbeForAppleDictationCleanup(settings: settings))
+
+            settings.hipaaMode = true
+            settings.localAIEndpointURL = "https://remote-llm.invalid.example/v1"
+            XCTAssertTrue(AIEngineService.shouldBypassProbeForAppleDictationCleanup(settings: settings))
+
+            settings.hipaaMode = false
+            settings.localAIEndpointURL = LocalAIProviderPreset.ollama.defaultEndpointURL
+            settings.aiProcessingMode = AIProcessingMode.auto.rawValue
+            XCTAssertFalse(AIEngineService.shouldBypassProbeForAppleDictationCleanup(settings: settings))
+        }
+    }
+
+    func testProbeCapabilitiesDoesNotServeStaleUnreachableCacheInLocalAIMode() async {
+        await withIsolatedSettings { settings in
+            let session = makeMockURLSession()
+            settings.aiProcessingMode = AIProcessingMode.localAI.rawValue
+            settings.localAIEndpointURL = "http://127.0.0.1:11434/v1"
+            settings.hipaaMode = false
+
+            // 1. Server initially offline: unreachable must not suppress detecting a newly started server.
+            AIEngineService.invalidateProbeCache()
+            TestURLProtocol.errorHandler = { _ in URLError(.cannotConnectToHost) }
+            TestURLProtocol.handler = nil
+            let initial = await AIEngineService.probeCapabilities(settings: settings, allowCache: true, session: session)
+            XCTAssertFalse(initial.localAIReachable)
+
+            TestURLProtocol.errorHandler = nil
+            TestURLProtocol.handler = { req in
+                if req.url?.path == "/v1/models" {
+                    return (200, Data("{\"data\":[{\"id\":\"llama3.2\"}]}".utf8))
+                }
+                return (404, Data())
+            }
+            let recovered = await AIEngineService.probeCapabilities(settings: settings, allowCache: true, session: session)
+            XCTAssertTrue(recovered.localAIReachable)
+            XCTAssertEqual(recovered.detectedLocalModels, ["llama3.2"])
+
+            // 2. Invalidation during an in-flight probe prevents the stale result from populating the cache.
+            AIEngineService.invalidateProbeCache()
+            TestURLProtocol.errorHandler = nil
+            TestURLProtocol.handler = { req in
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        AIEngineService.invalidateProbeCache()
+                    }
+                }
+                if req.url?.path == "/v1/models" {
+                    return (200, Data("{\"data\":[{\"id\":\"llama3.2\"}]}".utf8))
+                }
+                return (404, Data())
+            }
+            _ = await AIEngineService.probeCapabilities(settings: settings, allowCache: false, session: session)
+            XCTAssertFalse(AIEngineService.hasCachedProbeForTesting)
+        }
+    }
+
+    func testCompleteEvictsPositiveLocalAICacheOnTransportFailure() async {
+        await withIsolatedSettings { settings in
+            let session = makeMockURLSession()
+            settings.aiProcessingMode = AIProcessingMode.localAI.rawValue
+            settings.localAIEndpointURL = "http://127.0.0.1:11434/v1"
+            settings.hipaaMode = false
+            settings.aiDictationCleanupEnabled = true
+
+            AIEngineService.invalidateProbeCache()
+            TestURLProtocol.errorHandler = nil
+            TestURLProtocol.handler = { req in
+                if req.url?.path == "/v1/models" {
+                    return (200, Data("{\"data\":[{\"id\":\"llama3.2\"}]}".utf8))
+                }
+                return (404, Data())
+            }
+            let reachable = await AIEngineService.probeCapabilities(settings: settings, allowCache: true, session: session)
+            XCTAssertTrue(reachable.localAIReachable)
+            XCTAssertTrue(AIEngineService.hasCachedProbeForTesting)
+
+            TestURLProtocol.handler = nil
+            TestURLProtocol.errorHandler = { _ in URLError(.cannotConnectToHost) }
+            var appleFallbackCount = 0
+            let fallbackResult = await AIEngineService.complete(
+                system: "sys",
+                user: "hello",
+                task: .dictationCleanup,
+                settings: settings,
+                session: session,
+                appleCompletionOverride: { _, _ in
+                    appleFallbackCount += 1
+                    return "Apple cleaned fallback"
+                }
+            )
+            XCTAssertEqual(fallbackResult?.text, "Apple cleaned fallback")
+            XCTAssertEqual(fallbackResult?.engineLabel, "Apple Intelligence (On-device)")
+            XCTAssertEqual(appleFallbackCount, 1)
+            XCTAssertFalse(AIEngineService.hasCachedProbeForTesting)
+        }
+    }
+
+    func testAutomaticProbeAbortsTagsFallbackWhenSwitchedToOfflineMidProbe() async {
+        await withIsolatedSettings { settings in
+            let session = makeMockURLSession()
+            let recordedPaths = OSAllocatedUnfairLock<[String]>(initialState: [])
+            settings.aiProcessingMode = AIProcessingMode.localAI.rawValue
+            settings.localAIEndpointURL = "http://127.0.0.1:11434/v1"
+            settings.hipaaMode = false
+
+            AIEngineService.invalidateProbeCache()
+            TestURLProtocol.errorHandler = nil
+            TestURLProtocol.handler = { req in
+                recordedPaths.withLock { $0.append(req.url?.path ?? "") }
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        settings.aiProcessingMode = AIProcessingMode.offline.rawValue
+                    }
+                }
+                return (404, Data())
+            }
+
+            let capabilities = await AIEngineService.probeCapabilities(
+                settings: settings,
+                allowCache: false,
+                session: session
+            )
+            XCTAssertFalse(capabilities.localAIReachable)
+            XCTAssertEqual(recordedPaths.withLock { $0 }, ["/v1/models"])
+            XCTAssertFalse(AIEngineService.hasCachedProbeForTesting)
+        }
     }
 }
 

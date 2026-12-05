@@ -122,10 +122,8 @@ enum LocalAudioCaptureAdmissionPolicy {
         isShuttingDown: Bool,
         isClearingWorkspace: Bool
     ) -> Bool {
-        !hasMeetingStartupSuppression
-            && !isMeetingStarting
-            && !isMeetingRecording
-            && !isMeetingFinalizing
+        _ = (isMeetingStarting, isMeetingRecording, isMeetingFinalizing)
+        return !hasMeetingStartupSuppression
             && !isSystemSleeping
             && !isShuttingDown
             && !isClearingWorkspace

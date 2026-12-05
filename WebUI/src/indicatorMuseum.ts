@@ -299,6 +299,28 @@ export function meetingPlacard(id: MeetingIndicatorStyle, hasNotch: boolean): Pl
   }
 }
 
+/** While only the Glass pill is offered, each wing has one exhibit and these describe it. */
+export function glassOnlyPlacard(wing: Wing): Placard {
+  return wing === "dictation"
+    ? {
+        name: "Glass Pill",
+        line: "A small glass pill above the Dock: who made the model, your voice, and the mic. Point at a part to change it.",
+        size: "144×34 pt",
+        where: "Bottom center, above the Dock",
+        bestFor: "Seeing that it hears you, without reading anything",
+        mic: "Point at the mic to see it or pick another.",
+      }
+    : {
+        name: "Glass Tab",
+        line: "The same glass, on the right edge: recording, both voices, the time, and Stop.",
+        size: "34 pt tall",
+        where: "Right edge of the screen",
+        bestFor: "Staying out of the way during calls",
+        mic: "Your voice and theirs each have their own color in the waveform.",
+        note: "Hidden from screen sharing.",
+      };
+}
+
 export function placardFor(wing: Wing, id: string, hasNotch: boolean): Placard {
   return wing === "dictation"
     ? dictationPlacard(id as DictationIndicatorStyle, hasNotch)

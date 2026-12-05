@@ -148,7 +148,7 @@ describe("exhibit controls", () => {
     const panel = host.querySelector('[aria-label="Bottom Pill options"]');
     expect(panel).not.toBeNull();
     const buttons = [...panel!.querySelectorAll<HTMLButtonElement>(".set-seg-btn")];
-    expect(buttons.map((b) => b.textContent)).toEqual(["Classic", "Compact", "Minimal"]);
+    expect(buttons.map((b) => b.textContent)).toEqual(["Classic", "Compact", "Minimal", "Glass"]);
     expect(buttons.find((b) => b.getAttribute("aria-pressed") === "true")?.textContent).toBe("Classic");
     expect(panel!.querySelector(".di-caption")?.textContent).toMatch(/mic’s name/);
     act(() => buttons[0].click());

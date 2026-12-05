@@ -49,6 +49,7 @@ extension WebUIBridge {
                 hotkeyTrigger: appState.settingsManager.hotkeyTrigger.rawValue,
                 hotkeyMode: appState.settingsManager.hotkeyMode.rawValue,
                 transcriptionLanguage: appState.settingsManager.transcriptionLanguage,
+                primedLanguages: appState.settingsManager.primedLanguages,
                 mcpServerEnabled: appState.settingsManager.mcpServerEnabled,
                 dictionaryEntries: dictEntries
             )
@@ -181,8 +182,14 @@ extension WebUIBridge {
         if let lang = bundle.transcriptionLanguage, !lang.isEmpty {
             patch["transcriptionLanguage"] = lang
         }
+        if let primed = bundle.primedLanguages {
+            patch["primedLanguages"] = primed
+        }
         if !patch.isEmpty {
             Self.applySettingsPatch(patch, to: appState.settingsManager)
+            if patch["transcriptionLanguage"] != nil || patch["primedLanguages"] != nil {
+                appState.handleLanguageSettingsChanged()
+            }
             if patch["hotkeyTrigger"] != nil || patch["hotkeyMode"] != nil {
                 let settings = appState.settingsManager
                 appState.hotkeyManager.reconfigure(

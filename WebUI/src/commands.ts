@@ -37,8 +37,8 @@ export const WEBHOOK_PRESETS: WebhookPresetInfo[] = [
     defaultName: "GrokBot",
     defaultAuthMode: "bearer",
     defaultPayloadFormat: "text",
-    urlPlaceholder: "https://hooks.grok.com/routines/...",
-    hint: "Connect a GrokBot routine webhook or ask GrokBot to configure one automatically.",
+    urlPlaceholder: "https://api2.cursor.sh/automations/webhook/...",
+    hint: "Connect GrokBot in 2 steps: open GrokBot for your link, then paste your Webhook key.",
   },
   {
     id: "openclaw",
@@ -453,20 +453,6 @@ export function describeCommandConnection({
   };
 }
 
-/** Formats the instant tooltip for the Home Command Mode connection pill. */
-export function commandConnectionTooltip(conn: CommandConnectionSummary, commandKeys: string[]): string {
-  const parts: string[] = [
-    `Commands (${commandKeys.join(" + ")}) → ${conn.name}${conn.detail ? ` (${conn.detail})` : ""}`,
-  ];
-  if (conn.statusNote) parts.push(conn.statusNote);
-  if (conn.extraWebhookNames.length > 0) parts.push(`Also: ${conn.extraWebhookNames.join(", ")}`);
-  if (conn.folderRuleCount > 0) {
-    parts.push(`${conn.folderRuleCount} folder ${conn.folderRuleCount === 1 ? "rule" : "rules"}`);
-  }
-  parts.push("Click to configure");
-  return parts.join(" · ");
-}
-
 /** Formats the instant tooltip for the Commands sidebar navigation item. */
 export function commandSidebarTooltip(conn: CommandConnectionSummary): string {
   const suffix = conn.statusNote ? ` (${conn.statusNote})` : conn.detail ? ` (${conn.detail})` : "";
@@ -478,6 +464,27 @@ export const COMMAND_REPLY_MODE_OPTIONS: { value: CommandReplyMode; label: strin
   { value: "pill", label: "Always in floating pill", hint: "Keep replies in the non-activating pill without switching focus." },
   { value: "openApp", label: "Open Resonant when reply arrives", hint: "Bring Resonant forward to show the reply automatically." },
 ];
+
+export function inferWebhookPresetFromUrl(raw: string): CommandWebhookPreset | null {
+  const checked = validateWebhookUrl(raw);
+  if (!checked.ok) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (((host === "api2.cursor.sh" || host.endsWith(".cursor.sh")) && path.startsWith("/automations/webhook"))
+      || host === "hooks.grok.com"
+      || host.endsWith(".grok.com")) {
+      return "grokbot";
+    }
+    if (checked.isLocalhost && (path.includes("/hooks/agent") || parsed.port === "18789")) {
+      return "openclaw";
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 export function buildAgentSetupInstructions({
   preset,
@@ -496,6 +503,37 @@ export function buildAgentSetupInstructions({
     : info.defaultPayloadFormat === "envelope"
       ? '{"event":"command.triggered","text":"...","callback":{"url":"...","token":"..."}}'
       : '{"text": "..."}';
+
+  if (preset === "grokbot") {
+    const encodedName = encodeURIComponent(info.defaultName);
+    if (compact) {
+      // Kept <= 920 chars so GrokBot deep links (`grokbot://app/v1/prompt?text=...`) never truncate.
+      const line = [
+        `Connect this GrokBot webhook to Resonant.`,
+        `Resonant POSTs JSON {"text":"..."} with Bearer auth and treats HTTP 200 as delivered (no streaming or reply body needed).`,
+        `Do not include the webhook key in chat or the link.`,
+        `Reply with 2 short steps: (1) tell me to copy my Webhook key from the Webhook key field first, then (2) give me this link to reopen Resonant: ${deepLinkUrl}&url=<encoded_webhook_url>&name=${encodedName} (or if custom links aren't clickable: ${callbackUrl}?url=<encoded_webhook_url>&preset=grokbot&name=${encodedName}).`,
+      ].join(" ");
+      return line.length <= 920 ? line : line.slice(0, 917) + "...";
+    }
+
+    return [
+      `Connect GrokBot to Resonant Command Mode:`,
+      ``,
+      `1. Outbound trigger from Resonant`,
+      `   - Resonant sends HTTP POST JSON {"text": "..."} with Authorization: Bearer <key> to your webhook URL.`,
+      `   - HTTP 200 is treated as delivered (no streaming or reply body is expected).`,
+      ``,
+      `2. Finish setup & reopen Resonant`,
+      `   - Never put the webhook key in chat or inside the link.`,
+      `   - Reply with 2 short steps:`,
+      `     1) Tell me to copy the Webhook key from the Webhook key field first.`,
+      `     2) Give me this clickable link to reopen Resonant:`,
+      `        ${deepLinkUrl}&url=<URL-encoded webhook URL>&name=${encodedName}`,
+      `        or if custom-scheme links aren't clickable:`,
+      `        ${callbackUrl}?url=<URL-encoded webhook URL>&preset=grokbot&name=${encodedName}`,
+    ].join("\n");
+  }
 
   if (compact) {
     // Kept <= 920 chars so GrokBot deep links (`grokbot://app/v1/prompt?text=...`) never truncate.
@@ -561,16 +599,155 @@ const VALID_PRESETS = new Set<CommandWebhookPreset>(["grokbot", "openclaw", "age
 const VALID_AUTH_MODES = new Set<CommandWebhookAuthMode>(["none", "bearer", "header", "hmac"]);
 const VALID_PAYLOAD_FORMATS = new Set<CommandWebhookPayloadFormat>(["text", "message", "prompt", "content", "envelope"]);
 
-/** Parses a pasted JSON setup block or URL from an agent chat response. */
+function withInferredPresetDefaults(snippet: ParsedSetupSnippet): ParsedSetupSnippet {
+  const inferred = snippet.preset ?? inferWebhookPresetFromUrl(snippet.url);
+  if (!inferred) return snippet;
+  const info = WEBHOOK_PRESETS.find((p) => p.id === inferred);
+  return {
+    ...snippet,
+    preset: snippet.preset ?? inferred,
+    ...(info && !snippet.name ? { name: info.defaultName } : {}),
+    ...(info && !snippet.authMode ? { authMode: info.defaultAuthMode } : {}),
+    ...(info && !snippet.payloadFormat ? { payloadFormat: info.defaultPayloadFormat } : {}),
+  };
+}
+
+function isResonantConnectLink(parsed: URL): boolean {
+  const proto = parsed.protocol.toLowerCase();
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+  if (["resonant:", "resonantmac:", "resonant-dev:", "resonantmac-dev:"].includes(proto)) {
+    return host === "commands" && path === "/connect";
+  }
+  if (proto === "https:" && (host === "www.onresonant.com" || host === "onresonant.com")) {
+    return path === "/connect";
+  }
+  if (proto === "http:" && isLoopbackHostname(host) && path.startsWith("/pairing/")) {
+    return true;
+  }
+  return false;
+}
+
+function parseConnectLink(raw: string): ParsedSetupSnippet | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (!isResonantConnectLink(parsed)) return null;
+
+  const q = new URLSearchParams(parsed.search);
+  if (parsed.hash && parsed.hash.length > 1) {
+    const frag = new URLSearchParams(parsed.hash.slice(1));
+    frag.forEach((v, k) => {
+      if (!q.has(k)) q.set(k, v);
+    });
+  }
+
+  const rawUrl = (q.get("url") ?? q.get("webhookUrl") ?? q.get("webhook_url") ?? q.get("endpoint") ?? "").trim();
+  if (!rawUrl || !validateWebhookUrl(rawUrl).ok) return null;
+
+  // Never accept secrets from URL query parameters.
+  const out: ParsedSetupSnippet = { url: rawUrl };
+  const name = q.get("name")?.trim();
+  if (name) out.name = name;
+  const preset = q.get("preset")?.trim();
+  if (preset && VALID_PRESETS.has(preset as CommandWebhookPreset)) {
+    out.preset = preset as CommandWebhookPreset;
+  }
+  const auth = (q.get("authMode") ?? q.get("auth"))?.trim();
+  if (auth && VALID_AUTH_MODES.has(auth as CommandWebhookAuthMode)) {
+    out.authMode = auth as CommandWebhookAuthMode;
+  }
+  const authHeaderName = q.get("authHeaderName")?.trim();
+  if (authHeaderName) out.authHeaderName = authHeaderName;
+  const sigPrefix = q.get("signaturePrefix");
+  if (sigPrefix !== null) out.signaturePrefix = sigPrefix;
+  const fmt = (q.get("payloadFormat") ?? q.get("payload"))?.trim();
+  if (fmt && VALID_PAYLOAD_FORMATS.has(fmt as CommandWebhookPayloadFormat)) {
+    out.payloadFormat = fmt as CommandWebhookPayloadFormat;
+  }
+  const prefix = (q.get("triggerPrefix") ?? q.get("prefix"))?.trim();
+  if (prefix) out.triggerPrefix = prefix;
+  const incCtx = q.get("includeContext")?.trim().toLowerCase();
+  if (incCtx === "true" || incCtx === "false") out.includeContext = incCtx === "true";
+
+  return withInferredPresetDefaults(out);
+}
+
+function parseCurlSnippet(raw: string): ParsedSetupSnippet | null {
+  if (!/\bcurl\b/i.test(raw)) return null;
+  const normalized = raw.replace(/\\\r?\n/g, " ");
+  const urls = normalized.match(/https?:\/\/[^\s'"`<>)]+/gi) ?? [];
+  const validUrl = urls
+    .map((u) => u.replace(/[.,;)\]]+$/, ""))
+    .find((u) => {
+      try {
+        const parsed = new URL(u);
+        return !isResonantConnectLink(parsed) && validateWebhookUrl(u).ok;
+      } catch {
+        return false;
+      }
+    });
+  if (!validUrl) return null;
+
+  const out: ParsedSetupSnippet = { url: validUrl };
+  const headerMatches = normalized.matchAll(/(?:-H|--header)\s+(?:"([^"]+)"|'([^']+)')/gi);
+  for (const m of headerMatches) {
+    const hdr = (m[1] ?? m[2] ?? "").trim();
+    const colonIdx = hdr.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const hName = hdr.slice(0, colonIdx).trim();
+    const hVal = hdr.slice(colonIdx + 1).trim();
+    const lowerName = hName.toLowerCase();
+    if (lowerName === "authorization") {
+      const bearer = hVal.match(/^Bearer\s+(.+)$/i);
+      if (bearer && bearer[1]?.trim()) {
+        out.authMode = "bearer";
+        out.secret = bearer[1].trim();
+      }
+    } else if (!["content-type", "accept", "user-agent", "host"].includes(lowerName) && hVal && !out.secret) {
+      out.authMode = "header";
+      out.authHeaderName = hName;
+      out.secret = hVal;
+    }
+  }
+
+  const dataMatch = normalized.match(/(?:-d|--data|--data-raw|--data-binary)\s+(?:'([^']+)'|"([^"]+)")/i);
+  const dataBody = (dataMatch?.[1] ?? dataMatch?.[2] ?? "").trim();
+  if (dataBody.startsWith("{")) {
+    try {
+      const bodyObj = JSON.parse(dataBody) as Record<string, unknown>;
+      if (bodyObj.event === "command.triggered") out.payloadFormat = "envelope";
+      else if (typeof bodyObj.message === "string") out.payloadFormat = "message";
+      else if (typeof bodyObj.prompt === "string") out.payloadFormat = "prompt";
+      else if (typeof bodyObj.content === "string") out.payloadFormat = "content";
+      else if (typeof bodyObj.text === "string") out.payloadFormat = "text";
+    } catch {
+      // Ignore partial placeholder JSON in curl snippets
+    }
+  }
+
+  return withInferredPresetDefaults(out);
+}
+
+/** Parses a pasted JSON block, connect link, curl command, or HTTPS webhook URL from an agent chat response. */
 export function parseManualSetupSnippet(raw: string): ParsedSetupSnippet | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
+  const directConnect = parseConnectLink(trimmed);
+  if (directConnect) return directConnect;
+
   // Accept bare URL directly
   if (/^https?:\/\//i.test(trimmed) && !trimmed.includes("\n") && !trimmed.includes(" ")) {
     const checked = validateWebhookUrl(trimmed);
-    return checked.ok ? { url: trimmed } : null;
+    return checked.ok ? withInferredPresetDefaults({ url: trimmed }) : null;
   }
+
+  const curlParsed = parseCurlSnippet(trimmed);
+  if (curlParsed) return curlParsed;
 
   // Strip optional markdown ```json fences
   const unwrapped = trimmed
@@ -588,48 +765,66 @@ export function parseManualSetupSnippet(raw: string): ParsedSetupSnippet | null 
         : typeof obj.webhookUrl === "string"
           ? obj.webhookUrl.trim()
           : "";
-      if (!rawUrl || !validateWebhookUrl(rawUrl).ok) return null;
-
-      const out: ParsedSetupSnippet = { url: rawUrl };
-      if (typeof obj.name === "string" && obj.name.trim()) out.name = obj.name.trim();
-      if (typeof obj.preset === "string" && VALID_PRESETS.has(obj.preset as CommandWebhookPreset)) {
-        out.preset = obj.preset as CommandWebhookPreset;
-      }
-      const rawAuth = typeof obj.authMode === "string" ? obj.authMode : typeof obj.auth === "string" ? obj.auth : undefined;
-      if (rawAuth && VALID_AUTH_MODES.has(rawAuth as CommandWebhookAuthMode)) {
-        out.authMode = rawAuth as CommandWebhookAuthMode;
-      }
-      if (typeof obj.authHeaderName === "string" && obj.authHeaderName.trim()) {
-        out.authHeaderName = obj.authHeaderName.trim();
-      }
-      if (typeof obj.signaturePrefix === "string") {
-        out.signaturePrefix = obj.signaturePrefix;
-      }
-      const rawFmt = typeof obj.payloadFormat === "string"
-        ? obj.payloadFormat
-        : typeof obj.payload === "string"
-          ? obj.payload
-          : undefined;
-      if (rawFmt && VALID_PAYLOAD_FORMATS.has(rawFmt as CommandWebhookPayloadFormat)) {
-        out.payloadFormat = rawFmt as CommandWebhookPayloadFormat;
-      }
-      if (typeof obj.triggerPrefix === "string" && obj.triggerPrefix.trim()) {
-        out.triggerPrefix = obj.triggerPrefix.trim();
-      }
-      if (typeof obj.includeContext === "boolean") {
-        out.includeContext = obj.includeContext;
-      }
-      const rawSecret = typeof obj.secret === "string"
-        ? obj.secret
-        : typeof obj.token === "string"
-          ? obj.token
-          : typeof obj.key === "string"
-            ? obj.key
+      if (rawUrl && validateWebhookUrl(rawUrl).ok) {
+        const out: ParsedSetupSnippet = { url: rawUrl };
+        if (typeof obj.name === "string" && obj.name.trim()) out.name = obj.name.trim();
+        if (typeof obj.preset === "string" && VALID_PRESETS.has(obj.preset as CommandWebhookPreset)) {
+          out.preset = obj.preset as CommandWebhookPreset;
+        }
+        const rawAuth = typeof obj.authMode === "string" ? obj.authMode : typeof obj.auth === "string" ? obj.auth : undefined;
+        if (rawAuth && VALID_AUTH_MODES.has(rawAuth as CommandWebhookAuthMode)) {
+          out.authMode = rawAuth as CommandWebhookAuthMode;
+        }
+        if (typeof obj.authHeaderName === "string" && obj.authHeaderName.trim()) {
+          out.authHeaderName = obj.authHeaderName.trim();
+        }
+        if (typeof obj.signaturePrefix === "string") {
+          out.signaturePrefix = obj.signaturePrefix;
+        }
+        const rawFmt = typeof obj.payloadFormat === "string"
+          ? obj.payloadFormat
+          : typeof obj.payload === "string"
+            ? obj.payload
             : undefined;
-      if (rawSecret && rawSecret.trim()) out.secret = rawSecret.trim();
-      return out;
+        if (rawFmt && VALID_PAYLOAD_FORMATS.has(rawFmt as CommandWebhookPayloadFormat)) {
+          out.payloadFormat = rawFmt as CommandWebhookPayloadFormat;
+        }
+        if (typeof obj.triggerPrefix === "string" && obj.triggerPrefix.trim()) {
+          out.triggerPrefix = obj.triggerPrefix.trim();
+        }
+        if (typeof obj.includeContext === "boolean") {
+          out.includeContext = obj.includeContext;
+        }
+        const rawSecret = typeof obj.secret === "string"
+          ? obj.secret
+          : typeof obj.token === "string"
+            ? obj.token
+            : typeof obj.key === "string"
+              ? obj.key
+              : undefined;
+        if (rawSecret && rawSecret.trim()) out.secret = rawSecret.trim();
+        return withInferredPresetDefaults(out);
+      }
     } catch {
-      return null;
+      // Fall through to URL scan across multi-line prose
+    }
+  }
+
+  // Scan multi-line chat snippets for a connect link first, then a webhook URL
+  const candidateTokens = trimmed.match(/(?:resonant(?:mac)?(?:-dev)?:\/\/[^\s<>'")]+|https?:\/\/[^\s<>'")]+)/gi) ?? [];
+  const cleanedTokens = candidateTokens.map((t) => t.replace(/[.,;)\]]+$/, ""));
+  for (const tok of cleanedTokens) {
+    const connect = parseConnectLink(tok);
+    if (connect) return connect;
+  }
+  for (const tok of cleanedTokens) {
+    if (validateWebhookUrl(tok).ok) {
+      try {
+        if (isResonantConnectLink(new URL(tok))) continue;
+      } catch {
+        continue;
+      }
+      return withInferredPresetDefaults({ url: tok });
     }
   }
   return null;

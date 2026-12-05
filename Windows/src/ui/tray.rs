@@ -25,6 +25,8 @@ pub struct TrayMenuContext {
     pub mic_selection: String,
     pub mics: Vec<(String, String)>, // (uid, name)
     pub indicator_style: String,
+    pub transcription_language: String,
+    pub primed_languages: Vec<String>,
 }
 
 impl Default for TrayMenuContext {
@@ -38,6 +40,8 @@ impl Default for TrayMenuContext {
             mic_selection: "automatic".to_string(),
             mics: Vec::new(),
             indicator_style: "bottomPill".to_string(),
+            transcription_language: "auto".to_string(),
+            primed_languages: Vec::new(),
         }
     }
 }
@@ -54,6 +58,7 @@ pub enum TrayAction {
     OpenCompanion,
     SelectMicrophone(String),
     SelectIndicatorStyle(String),
+    SelectLanguage(String),
     OpenSettings,
     CheckForUpdates,
     Quit,
@@ -82,6 +87,7 @@ struct MenuIds {
     meeting_companion: MenuId,
     mic_items: HashMap<MenuId, String>,
     indicator_items: HashMap<MenuId, String>,
+    language_items: HashMap<MenuId, String>,
     settings: MenuId,
     updates: MenuId,
     quit: MenuId,
@@ -96,6 +102,56 @@ fn short_title(title: &str) -> String {
     } else {
         format!("{}\u{2026}", t.chars().take(31).collect::<String>().trim_end())
     }
+}
+
+fn short_language_badge(code: &str) -> String {
+    let normalized = code.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "auto" {
+        "Auto".to_string()
+    } else {
+        normalized
+            .split(['-', '_'])
+            .next()
+            .unwrap_or(&normalized)
+            .to_ascii_uppercase()
+    }
+}
+
+fn language_display_name(code: &str) -> String {
+    let normalized = code.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "auto" {
+        return "Auto-detect".to_string();
+    }
+    let base = normalized.split(['-', '_']).next().unwrap_or(&normalized);
+    let label = match base {
+        "en" => "English",
+        "de" => "German",
+        "fr" => "French",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "nl" => "Dutch",
+        "sv" => "Swedish",
+        "da" => "Danish",
+        "fi" => "Finnish",
+        "nb" | "no" => "Norwegian",
+        "pl" => "Polish",
+        "cs" => "Czech",
+        "el" => "Greek",
+        "hu" => "Hungarian",
+        "ro" => "Romanian",
+        "ru" => "Russian",
+        "uk" => "Ukrainian",
+        "tr" => "Turkish",
+        "ar" => "Arabic",
+        "hi" => "Hindi",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        "vi" => "Vietnamese",
+        _ => return base.to_ascii_uppercase(),
+    };
+    format!("{label} ({})", base.to_ascii_uppercase())
 }
 
 fn build_tray_menu(ctx: &TrayMenuContext) -> anyhow::Result<(Menu, MenuIds)> {
@@ -170,6 +226,44 @@ fn build_tray_menu(ctx: &TrayMenuContext) -> anyhow::Result<(Menu, MenuIds)> {
         ind_sub.append(&item)?;
     }
 
+    let active_lang = {
+        let trimmed = ctx.transcription_language.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "auto".to_string()
+        } else {
+            trimmed
+        }
+    };
+    let mut language_items = HashMap::new();
+    let lang_sub = Submenu::new(
+        format!("Language: {}", short_language_badge(&active_lang)),
+        true,
+    );
+    let auto_lang_item = CheckMenuItem::new("Auto-detect", true, active_lang == "auto", None);
+    language_items.insert(auto_lang_item.id().clone(), "auto".to_string());
+    lang_sub.append(&auto_lang_item)?;
+
+    let mut listed_langs: Vec<String> = ctx.primed_languages.clone();
+    if listed_langs.is_empty() {
+        listed_langs.push("en".to_string());
+    }
+    if active_lang != "auto" && !listed_langs.iter().any(|c| c == &active_lang) {
+        listed_langs.push(active_lang.clone());
+    }
+    if !listed_langs.is_empty() {
+        lang_sub.append(&PredefinedMenuItem::separator())?;
+        for code in listed_langs {
+            let item = CheckMenuItem::new(
+                language_display_name(&code),
+                true,
+                active_lang == code,
+                None,
+            );
+            language_items.insert(item.id().clone(), code);
+            lang_sub.append(&item)?;
+        }
+    }
+
     let item_settings = MenuItem::new("Settings…", true, None);
     let item_updates = MenuItem::new("Check for updates…", true, None);
     let item_quit = MenuItem::new("Quit Resonant", true, None);
@@ -185,6 +279,7 @@ fn build_tray_menu(ctx: &TrayMenuContext) -> anyhow::Result<(Menu, MenuIds)> {
         meeting_companion: item_meeting_companion.id().clone(),
         mic_items,
         indicator_items,
+        language_items,
         settings: item_settings.id().clone(),
         updates: item_updates.id().clone(),
         quit: item_quit.id().clone(),
@@ -203,6 +298,7 @@ fn build_tray_menu(ctx: &TrayMenuContext) -> anyhow::Result<(Menu, MenuIds)> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&mic_sub)?;
     menu.append(&ind_sub)?;
+    menu.append(&lang_sub)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_settings)?;
     menu.append(&item_updates)?;
@@ -302,6 +398,8 @@ impl TrayController {
                 actions.push(TrayAction::SelectMicrophone(uid.clone()));
             } else if let Some(style) = self.ids.indicator_items.get(&ev.id) {
                 actions.push(TrayAction::SelectIndicatorStyle(style.clone()));
+            } else if let Some(code) = self.ids.language_items.get(&ev.id) {
+                actions.push(TrayAction::SelectLanguage(code.clone()));
             } else if ev.id == self.ids.settings {
                 actions.push(TrayAction::OpenSettings);
             } else if ev.id == self.ids.updates {
@@ -344,10 +442,13 @@ mod tests {
             mic_selection: "mic-1".to_string(),
             mics: vec![("mic-1".to_string(), "Shure MV7".to_string())],
             indicator_style: "bottomPill".to_string(),
+            transcription_language: "de".to_string(),
+            primed_languages: vec!["en".to_string(), "de".to_string()],
         };
         let (menu, ids) = build_tray_menu(&ctx).unwrap();
-        assert_eq!(menu.items().len(), 17);
+        assert_eq!(menu.items().len(), 18);
         assert_eq!(ids.mic_items.len(), 3);
         assert_eq!(ids.indicator_items.len(), INDICATOR_STYLE_OPTIONS.len());
+        assert_eq!(ids.language_items.len(), 3);
     }
 }

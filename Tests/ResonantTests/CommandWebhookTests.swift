@@ -236,6 +236,41 @@ final class CommandWebhookTests: XCTestCase {
         )
         XCTAssertEqual(ack, .asyncAck(nil))
 
+        let cursorAck = CommandWebhookStreamParserHelper.parseSingleResponse(
+            contentType: "application/json",
+            body: Data("{\"id\":\"auto-run-42\"}".utf8),
+            secrets: []
+        )
+        XCTAssertEqual(cursorAck, .asyncAck(nil))
+
+        let triggeredAck = CommandWebhookStreamParserHelper.parseSingleResponse(
+            contentType: "application/json",
+            body: Data("{\"status\":\"triggered\",\"message\":\"Triggered\"}".utf8),
+            secrets: []
+        )
+        XCTAssertEqual(triggeredAck, .asyncAck(nil))
+
+        let boolAck = CommandWebhookStreamParserHelper.parseSingleResponse(
+            contentType: "application/json",
+            body: Data("{\"triggered\":true}".utf8),
+            secrets: []
+        )
+        XCTAssertEqual(boolAck, .asyncAck(nil))
+
+        let plainOk = CommandWebhookStreamParserHelper.parseSingleResponse(
+            contentType: "text/plain",
+            body: Data("OK".utf8),
+            secrets: []
+        )
+        XCTAssertEqual(plainOk, .asyncAck(nil))
+
+        let plainAccepted = CommandWebhookStreamParserHelper.parseSingleResponse(
+            contentType: "text/plain",
+            body: Data("Accepted".utf8),
+            secrets: []
+        )
+        XCTAssertEqual(plainAccepted, .asyncAck(nil))
+
         let html = CommandWebhookStreamParserHelper.parseSingleResponse(
             contentType: "text/html",
             body: Data("<!doctype html><html></html>".utf8),
@@ -245,11 +280,16 @@ final class CommandWebhookTests: XCTestCase {
     }
 
     @MainActor
-    func testPairingCoordinatorEnforcesSingleUseNonceIgnoresQuerySecretsAndBindsOrigin() {
+    func testPairingCoordinatorSchemesGrokbotInstructionsDeepLinkResilienceAndOriginBoundSecret() {
+        XCTAssertEqual(CommandPairingCoordinator.preferredConnectScheme(bundleIdentifier: "com.resonance.resonant.dev"), "resonant-dev")
+        XCTAssertEqual(CommandPairingCoordinator.preferredConnectScheme(bundleIdentifier: "com.resonance.resonant"), "resonant")
+        XCTAssertEqual(CommandPairingCoordinator.inferPreset(forURL: "https://api2.cursor.sh/automations/webhook/abc"), .grokbot)
+        XCTAssertEqual(CommandPairingCoordinator.inferPreset(forURL: "http://127.0.0.1:18789/hooks/agent"), .openclaw)
+
         let coordinator = CommandPairingCoordinator()
         let session = coordinator.createPairingSession(preset: .grokbot, port: 49111)
         XCTAssertTrue(session.callbackUrl.contains("http://127.0.0.1:49111/pairing/"))
-        XCTAssertTrue(session.deepLinkUrl.contains("resonant://commands/connect?state="))
+        XCTAssertTrue(session.deepLinkUrl.contains("://commands/connect?state="))
 
         let compact = CommandPairingCoordinator.buildAgentSetupInstructions(
             preset: .grokbot,
@@ -258,22 +298,191 @@ final class CommandWebhookTests: XCTestCase {
             compact: true
         )
         XCTAssertLessThanOrEqual(compact.count, CommandPairingCoordinator.maxCompactInstructionChars)
+        XCTAssertTrue(compact.contains(session.deepLinkUrl))
+        XCTAssertTrue(compact.contains("\(session.callbackUrl)?url="))
+        XCTAssertFalse(compact.contains("SSE/NDJSON"))
+        XCTAssertFalse(compact.contains("\"secret\""))
+
+        let full = CommandPairingCoordinator.buildAgentSetupInstructions(
+            preset: .grokbot,
+            callbackURL: session.callbackUrl,
+            deepLinkURL: session.deepLinkUrl,
+            compact: false
+        )
+        XCTAssertTrue(full.contains(session.deepLinkUrl))
+        XCTAssertTrue(full.contains("\(session.callbackUrl)?url="))
+        XCTAssertFalse(full.contains("\"secret\""))
+
+        // Multi-bundle URL scheme fallback prefers the process-specific loopback link and omits hijacked custom scheme
+        XCTAssertFalse(
+            CommandPairingCoordinator.deepLinkTargetsCurrentBundle(
+                scheme: "resonant-dev",
+                currentBundleURL: URL(fileURLWithPath: "/nonexistent/Resonant.app")
+            )
+        )
+        let compactCallbackOnly = CommandPairingCoordinator.buildAgentSetupInstructions(
+            preset: .grokbot,
+            callbackURL: session.callbackUrl,
+            deepLinkURL: session.deepLinkUrl,
+            compact: true,
+            preferCallbackLink: true
+        )
+        XCTAssertLessThanOrEqual(compactCallbackOnly.count, CommandPairingCoordinator.maxCompactInstructionChars)
+        XCTAssertTrue(compactCallbackOnly.contains("\(session.callbackUrl)?url="))
+        XCTAssertFalse(compactCallbackOnly.contains(session.deepLinkUrl))
+        XCTAssertFalse(compactCallbackOnly.contains("\"secret\""))
+
+        let fullCallbackOnly = CommandPairingCoordinator.buildAgentSetupInstructions(
+            preset: .grokbot,
+            callbackURL: session.callbackUrl,
+            deepLinkURL: session.deepLinkUrl,
+            compact: false,
+            preferCallbackLink: true
+        )
+        XCTAssertTrue(fullCallbackOnly.contains("\(session.callbackUrl)?url="))
+        XCTAssertFalse(fullCallbackOnly.contains(session.deepLinkUrl))
+        XCTAssertFalse(fullCallbackOnly.contains("\"secret\""))
 
         let deepLink = URL(string: "\(session.deepLinkUrl)&url=https%3A%2F%2Fhooks.grok.com%2Fr1&secret=must-be-ignored")!
         switch coordinator.handleDeepLinkURL(deepLink) {
         case .success(let payload):
             XCTAssertEqual(payload.url, "https://hooks.grok.com/r1")
             XCTAssertFalse(payload.hasSecret)
+            XCTAssertTrue(payload.verifiedSession)
             XCTAssertEqual(payload.source, "deeplink")
         case .failure(let err):
             XCTFail("Unexpected deeplink failure: \(err.message)")
         }
 
-        // Single-use nonce rejects replay
-        if case .success = coordinator.handleDeepLinkURL(deepLink) {
-            XCTFail("Expected replay with spent nonce to fail")
+        // Clicking a verified deep link a second time before saving/cancelling keeps working
+        switch coordinator.handleDeepLinkURL(deepLink) {
+        case .success(let secondPayload):
+            XCTAssertTrue(secondPayload.verifiedSession)
+        case .failure(let err):
+            XCTFail("Expected second click on verified deep link to succeed: \(err.message)")
         }
 
+        // Deep link with missing/expired state still opens confirmation for valid HTTPS GrokBot URL (unverified)
+        let unverifiedLink = URL(string: "resonant-dev://commands/connect?url=https%3A%2F%2Fapi2.cursor.sh%2Fautomations%2Fwebhook%2F19ff9cc0")!
+        switch coordinator.handleDeepLinkURL(unverifiedLink) {
+        case .success(let payload):
+            XCTAssertFalse(payload.verifiedSession)
+            XCTAssertEqual(payload.preset, "grokbot")
+            XCTAssertEqual(payload.authMode, "bearer")
+            XCTAssertEqual(payload.payloadFormat, "text")
+            XCTAssertFalse(payload.hasSecret)
+        case .failure(let err):
+            XCTFail("Expected valid external GrokBot link to succeed: \(err.message)")
+        }
+
+        // Non-HTTPS link fails and records visible error in pendingPairingState()
+        let insecureLink = URL(string: "resonant://commands/connect?url=http%3A%2F%2Fevil.example.com%2Fhook")!
+        if case .success = coordinator.handleDeepLinkURL(insecureLink) {
+            XCTFail("Expected insecure http:// non-localhost link to fail")
+        }
+        let pendingState = coordinator.pendingPairingState()
+        XCTAssertNotNil(pendingState.error)
+        XCTAssertNil(coordinator.pendingPairingState().error)
+
         XCTAssertNil(coordinator.consumePairingSecret(sessionId: session.sessionId, forWebhookURL: "https://other.example.com/r1"))
+    }
+
+    @MainActor
+    func testPairingCoordinatorPostSingleUseGetReusableAndPeekSecret() {
+        let coordinator = CommandPairingCoordinator()
+
+        // GET /pairing is reusable and strips any secret query/payload field
+        let getSession = coordinator.createPairingSession(preset: .grokbot, port: 49112)
+        let getFields = CommandPairingIncomingFields(
+            name: "GrokBot",
+            preset: "grokbot",
+            url: "https://api2.cursor.sh/automations/webhook/get-1",
+            secret: "must-be-stripped"
+        )
+        switch coordinator.submitPairingForTesting(
+            nonce: getSession.nonce,
+            fields: getFields,
+            source: "loopback-link",
+            consumeSession: false,
+            allowSecret: false
+        ) {
+        case .success(let payload):
+            XCTAssertFalse(payload.hasSecret)
+            XCTAssertTrue(payload.verifiedSession)
+            XCTAssertEqual(payload.source, "loopback-link")
+        case .failure(let err):
+            XCTFail("Expected first GET pairing to succeed: \(err.message)")
+        }
+
+        if case .failure(let err) = coordinator.submitPairingForTesting(
+            nonce: getSession.nonce,
+            fields: getFields,
+            source: "loopback-link",
+            consumeSession: false,
+            allowSecret: false
+        ) {
+            XCTFail("Expected second GET pairing with same nonce to succeed: \(err.message)")
+        }
+
+        // POST /pairing captures secret, stays non-destructive on peekPairingSecret, and blocks nonce replay
+        let postSession = coordinator.createPairingSession(preset: .openclaw, port: 49113)
+        let postFields = CommandPairingIncomingFields(
+            name: "OpenClaw Paired",
+            preset: "openclaw",
+            url: "https://hooks.grok.com/routines/post-1",
+            authMode: "bearer",
+            payloadFormat: "text",
+            secret: "sk-post-secret-999"
+        )
+        switch coordinator.submitPairingForTesting(
+            nonce: postSession.nonce,
+            fields: postFields,
+            source: "loopback-post",
+            consumeSession: true,
+            allowSecret: true
+        ) {
+        case .success(let payload):
+            XCTAssertTrue(payload.hasSecret)
+            XCTAssertEqual(payload.source, "loopback-post")
+        case .failure(let err):
+            XCTFail("Expected POST pairing to succeed: \(err.message)")
+        }
+
+        // Replay of spent POST nonce is rejected as unauthorized
+        if case .success = coordinator.submitPairingForTesting(
+            nonce: postSession.nonce,
+            fields: postFields,
+            source: "loopback-post",
+            consumeSession: true,
+            allowSecret: true
+        ) {
+            XCTFail("Expected second POST with same nonce to be rejected")
+        } else if case .failure(let err) = coordinator.submitPairingForTesting(
+            nonce: postSession.nonce,
+            fields: postFields,
+            source: "loopback-post",
+            consumeSession: true,
+            allowSecret: true
+        ) {
+            XCTAssertTrue(err.isUnauthorized)
+        }
+
+        // peekPairingSecret is origin-bound and non-destructive across repeated reads
+        XCTAssertNil(coordinator.peekPairingSecret(sessionId: postSession.sessionId, forWebhookURL: "https://evil.example.com/routines/post-1"))
+        XCTAssertEqual(
+            coordinator.peekPairingSecret(sessionId: postSession.sessionId, forWebhookURL: "https://hooks.grok.com/routines/post-1"),
+            "sk-post-secret-999"
+        )
+        XCTAssertEqual(
+            coordinator.peekPairingSecret(sessionId: postSession.sessionId, forWebhookURL: "https://hooks.grok.com/routines/post-2"),
+            "sk-post-secret-999"
+        )
+
+        // consumePairingSecret returns the secret once, then clears it
+        XCTAssertEqual(
+            coordinator.consumePairingSecret(sessionId: postSession.sessionId, forWebhookURL: "https://hooks.grok.com/routines/post-1"),
+            "sk-post-secret-999"
+        )
+        XCTAssertNil(coordinator.consumePairingSecret(sessionId: postSession.sessionId, forWebhookURL: "https://hooks.grok.com/routines/post-1"))
     }
 }

@@ -309,7 +309,7 @@ export function Onboarding() {
                 )}
                 {!windows && (
                   <PermissionRow
-                    icon={<Icons.command />}
+                    icon={<Icons.shortcut />}
                     title="Input Monitoring"
                     granted={Boolean(perms?.inputMonitoring)}
                     desc={`Makes ${triggerName} work in every app, even in password fields.`}

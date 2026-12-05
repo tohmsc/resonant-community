@@ -348,15 +348,87 @@
 .mu-mic { width: 8px; height: 10px; flex: none; color: rgb(255 255 255 / .62); }
 
 .mu-pill {
-  position: absolute; left: 50%; bottom: calc(84 * var(--u)); translate: -50% 0;
+  position: absolute; left: 50%; bottom: calc(80 * var(--u)); translate: -50% 0;
   display: flex; align-items: center; gap: calc(10 * var(--u));
-  padding: calc(9 * var(--u)) calc(14 * var(--u)); border-radius: calc(20 * var(--u));
+  padding: calc(10 * var(--u)) calc(14 * var(--u)); border-radius: calc(18 * var(--u));
   background: rgb(22 22 26 / .94); color: #fff;
-  box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .14), 0 calc(8 * var(--u)) calc(24 * var(--u)) rgb(0 0 0 / .3);
+  box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .14), 0 calc(4 * var(--u)) calc(12 * var(--u)) rgb(0 0 0 / .26);
 }
 .mu-pill-classic { width: calc(360 * var(--u)); }
-.mu-pill-compact { width: calc(300 * var(--u)); }
-.mu-pill-minimal { padding: calc(7 * var(--u)) calc(10 * var(--u)); }
+.mu-pill-compact {
+  width: calc(260 * var(--u));
+  gap: calc(7 * var(--u));
+  padding: calc(6 * var(--u)) calc(10 * var(--u)) calc(6 * var(--u)) calc(8 * var(--u));
+  border-radius: calc(15 * var(--u));
+}
+.mu-pill-minimal {
+  gap: calc(7 * var(--u));
+  padding: calc(6 * var(--u)) calc(7 * var(--u));
+  border-radius: calc(15 * var(--u));
+}
+/* Glass layout. 34 · 21 · 13 · 8, each the one before divided by the golden ratio; disc inset 6.5. */
+.mu-pill-glass {
+  gap: calc(8 * var(--u)); padding: calc(6.5 * var(--u)); border-radius: calc(17 * var(--u));
+  background: linear-gradient(to bottom, rgb(255 255 255 / .15), rgb(255 255 255 / 0) 48%), rgb(24 22 20 / .46);
+  -webkit-backdrop-filter: blur(18px) saturate(1.9) brightness(.78); backdrop-filter: blur(18px) saturate(1.9) brightness(.78);
+  box-shadow: inset 0 .5px 0 rgb(255 255 255 / .5), inset 0 0 0 .5px rgb(255 255 255 / .14), 0 calc(10 * var(--u)) calc(26 * var(--u)) calc(-7 * var(--u)) rgb(0 0 0 / .46);
+}
+.mu-gp-disc {
+  flex: none; display: grid; place-items: center; width: calc(21 * var(--u)); height: calc(21 * var(--u)); border-radius: 50%;
+  background: rgb(0 0 0 / .34); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .6), 0 .5px 0 rgb(255 255 255 / .2); color: #fff;
+}
+.mu-gp-disc > * { width: calc(13 * var(--u)); height: calc(13 * var(--u)); }
+.mu-gp-nomark { width: calc(5 * var(--u)); height: calc(5 * var(--u)); border-radius: 50%; background: rgb(255 255 255 / .8); }
+.mu-gp-bars { flex: none; display: inline-flex; align-items: center; gap: calc(3 * var(--u)); height: calc(21 * var(--u)); }
+.mu-gp-bars i {
+  flex: none; width: calc(2 * var(--u)); border-radius: 9px;
+  height: calc((2 + 18 * var(--lvl) * var(--k, .5)) * var(--u));
+  background: linear-gradient(to bottom, var(--gp-accent), rgb(255 255 255 / .94) 30%, rgb(255 255 255 / .94) 70%, var(--gp-accent)) center / 100% calc(20 * var(--u)) no-repeat;
+}
+.mu-gp-slot { flex: none; display: grid; place-items: center; width: calc(21 * var(--u)); height: calc(21 * var(--u)); }
+.mu-gp-slot .mu-mic { width: calc(10 * var(--u)); height: calc(12 * var(--u)); color: rgb(255 255 255 / .8); }
+.mu-gp-slot[data-fallback] .mu-mic { color: rgb(255 178 62); }
+/* Clear glass (beta): almost nothing over the glass, and ink that follows the appearance. Same values as `GlassPillPalette` in Swift. */
+.mu-pill-glass.clear {
+  --gp-ink: 20 19 18; --gp-bar: .84; --gp-tip: var(--gp-accent-light); --gp-warn: #d97a00;
+  --gp-nvidia: #558a00; --gp-qwen: #6258e0;
+  background: linear-gradient(to bottom, rgb(255 255 255 / .34), rgb(255 255 255 / 0) 55%), rgb(255 255 255 / .24);
+  -webkit-backdrop-filter: blur(10px) saturate(1.8) brightness(1.06); backdrop-filter: blur(10px) saturate(1.8) brightness(1.06);
+  box-shadow: inset 0 .5px 0 rgb(255 255 255 / .88), inset 0 0 0 .5px rgb(255 255 255 / .52), 0 0 0 .5px rgb(0 0 0 / .07), 0 calc(10 * var(--u)) calc(26 * var(--u)) calc(-7 * var(--u)) rgb(0 0 0 / .2);
+}
+.mu-pill-glass.clear .mu-gp-disc {
+  background: rgb(0 0 0 / .055); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .16), 0 .5px 0 rgb(255 255 255 / .85); color: rgb(var(--gp-ink));
+}
+.mu-pill-glass.clear .mu-gp-disc[data-maker="nvidia"] .brand-ico { fill: var(--gp-nvidia); }
+.mu-pill-glass.clear .mu-gp-disc[data-maker="qwen"] .brand-ico { fill: var(--gp-qwen); }
+.mu-pill-glass.clear .mu-gp-nomark { background: rgb(var(--gp-ink) / .8); }
+.mu-pill-glass.clear .mu-gp-bars i {
+  background: linear-gradient(to bottom, var(--gp-tip), rgb(var(--gp-ink) / var(--gp-bar)) 30%, rgb(var(--gp-ink) / var(--gp-bar)) 70%, var(--gp-tip)) center / 100% calc(20 * var(--u)) no-repeat;
+}
+.mu-pill-glass.clear .mu-gp-slot .mu-mic { color: rgb(var(--gp-ink) / .8); }
+.mu-pill-glass.clear .mu-gp-slot[data-fallback] .mu-mic { color: var(--gp-warn); }
+@media (prefers-color-scheme: dark) {
+  :root:not(.theme-light) .mu-pill-glass.clear {
+    --gp-ink: 255 255 255; --gp-bar: .94; --gp-tip: var(--gp-accent-dark); --gp-warn: rgb(255 178 62);
+    --gp-nvidia: #76b900; --gp-qwen: #8f8bff;
+    background: linear-gradient(to bottom, rgb(255 255 255 / .12), rgb(255 255 255 / 0) 48%), rgb(24 22 20 / .18);
+    -webkit-backdrop-filter: blur(10px) saturate(1.8); backdrop-filter: blur(10px) saturate(1.8);
+    box-shadow: inset 0 .5px 0 rgb(255 255 255 / .46), inset 0 0 0 .5px rgb(255 255 255 / .12), 0 calc(10 * var(--u)) calc(26 * var(--u)) calc(-7 * var(--u)) rgb(0 0 0 / .4);
+  }
+  :root:not(.theme-light) .mu-pill-glass.clear .mu-gp-disc {
+    background: rgb(0 0 0 / .24); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .45), 0 .5px 0 rgb(255 255 255 / .28);
+  }
+}
+.theme-dark .mu-pill-glass.clear {
+  --gp-ink: 255 255 255; --gp-bar: .94; --gp-tip: var(--gp-accent-dark); --gp-warn: rgb(255 178 62);
+  --gp-nvidia: #76b900; --gp-qwen: #8f8bff;
+  background: linear-gradient(to bottom, rgb(255 255 255 / .12), rgb(255 255 255 / 0) 48%), rgb(24 22 20 / .18);
+  -webkit-backdrop-filter: blur(10px) saturate(1.8); backdrop-filter: blur(10px) saturate(1.8);
+  box-shadow: inset 0 .5px 0 rgb(255 255 255 / .46), inset 0 0 0 .5px rgb(255 255 255 / .12), 0 calc(10 * var(--u)) calc(26 * var(--u)) calc(-7 * var(--u)) rgb(0 0 0 / .4);
+}
+.theme-dark .mu-pill-glass.clear .mu-gp-disc {
+  background: rgb(0 0 0 / .24); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .45), 0 .5px 0 rgb(255 255 255 / .28);
+}
 .mu-pill-rows { flex: 1; min-width: 0; display: grid; gap: calc(5 * var(--u)); }
 .mu-pill-words { font-size: max(8px, calc(13 * var(--u))); color: rgb(255 255 255 / .92); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .mu-pill-words.one { flex: 1; min-width: 0; }
@@ -566,3 +638,11 @@
   .mu-sliver, .mu-sliver-stop, .mu-glass, .mu-chip { transition: none; }
 }
 @keyframes mu-fade { from { opacity: 0; } to { opacity: 1; } }
+
+/* The meeting tab in the same glass: rec, both voices, time, stop. */
+.mu-pill.mu-gtab { left: auto; right: calc(13 * var(--u)); bottom: auto; top: 42%; translate: none; }
+.mu-gtab .mu-rec { width: calc(8 * var(--u)); height: calc(8 * var(--u)); }
+.mu-gtab .mu-gp-bars i[data-voice="them"] { --gp-accent: #b9a4f2; }
+.mu-gtab .mu-gp-bars i[data-voice="me"] { --gp-accent: #ee6a3a; }
+.mu-gtab .mu-time { font-size: calc(10.5 * var(--u)); color: rgb(255 255 255 / .86); }
+.mu-gtab-stop > i { width: calc(8 * var(--u)); height: calc(8 * var(--u)); border-radius: calc(2 * var(--u)); background: rgb(255 255 255 / .9); }

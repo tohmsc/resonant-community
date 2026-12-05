@@ -139,6 +139,7 @@ pub struct FullSettings {
     pub command_shortcut_enabled: bool,
     pub live_transcript_preview_enabled: bool,
     pub transcription_language: String,
+    pub primed_languages: Vec<String>,
     #[serde(rename = "inputDeviceUID")]
     pub input_device_uid: Option<String>,
     pub follow_system_microphone: bool,
@@ -285,6 +286,7 @@ pub struct PersistedSettings {
     // --- Models & Language ---
     pub selected_model_id: String,
     pub transcription_language: String,
+    pub primed_languages: Vec<String>,
     pub meeting_transcription_backend: String,
 
     // --- Audio & Microphone ---
@@ -455,6 +457,7 @@ impl Default for PersistedSettings {
 
             selected_model_id: "parakeet-tdt-0.6b-v3".to_string(),
             transcription_language: "auto".to_string(),
+            primed_languages: Vec::new(),
             meeting_transcription_backend: "parakeet".to_string(),
 
             input_device_uid: None,
@@ -600,6 +603,7 @@ impl PersistedSettings {
         }
         self.welcome_cards_dismissed =
             normalized_welcome_card_ids(&self.welcome_cards_dismissed);
+        self.primed_languages = normalize_primed_languages(&self.primed_languages);
         self.dictation_at_bottom = self.dictation_indicator_style == "bottomPill";
     }
 
@@ -782,6 +786,7 @@ impl SettingsManager {
             command_shortcut_enabled: s.command_shortcut_enabled,
             live_transcript_preview_enabled: s.live_transcript_preview_enabled,
             transcription_language: s.transcription_language.clone(),
+            primed_languages: s.primed_languages.clone(),
             input_device_uid: s.input_device_uid.clone(),
             follow_system_microphone: s.follow_system_microphone,
             available_mics: ctx.available_mics.clone(),
@@ -1076,10 +1081,17 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
         settings.live_transcript_preview_enabled = v;
     }
     if let Some(raw) = str_field(obj, "transcriptionLanguage") {
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
-            settings.transcription_language = trimmed.to_string();
+            settings.transcription_language = trimmed;
         }
+    }
+    if let Some(arr) = obj.get("primedLanguages").and_then(Value::as_array) {
+        let raw_codes: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        settings.primed_languages = normalize_primed_languages(&raw_codes);
     }
 
     // Microphone selection precedence matches Swift:
@@ -1454,6 +1466,25 @@ pub fn normalized_welcome_card_ids(raw: &[String]) -> Vec<String> {
         }
     }
     ids
+}
+
+/// Normalizes up to 2 primed language codes: trimmed lowercase, excluding empty and "auto", deduplicated.
+pub fn normalize_primed_languages(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut langs = Vec::new();
+    for item in raw {
+        let code = item.trim().to_ascii_lowercase();
+        if code.is_empty() || code == "auto" {
+            continue;
+        }
+        if seen.insert(code.clone()) {
+            langs.push(code);
+            if langs.len() == 2 {
+                break;
+            }
+        }
+    }
+    langs
 }
 
 fn bool_field(obj: &Map<String, Value>, key: &str) -> Option<bool> {
@@ -1837,6 +1868,7 @@ mod tests {
             "hotkeyAlternateTriggers": ["rightCtrl", "f13", "invalid_key", "f13"],
             "hotkeyMode": "toggle",
             "transcriptionLanguage": "en",
+            "primedLanguages": ["auto", " EN ", "de", "en", "fr"],
             "microphoneSelection": "mic-usb-1",
             "meetingDefaultTemplateID": "standup",
             "meetingWebhookURL": "https://hooks.example.com/resonant",
@@ -1881,6 +1913,7 @@ mod tests {
         assert!(snap.local_api_enabled);
         assert_eq!(snap.ai_command_default_bot_id, "codex");
         assert_eq!(snap.ai_command_folder_bindings.len(), 1);
+        assert_eq!(snap.primed_languages, vec!["en", "de"]);
         assert_eq!(snap.welcome_cards_dismissed, vec!["home", "vault"]);
         assert_eq!(snap.sidebar_hidden_shortcuts, vec!["command"]);
         assert!(snap.duck_system_audio_while_recording);

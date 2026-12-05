@@ -55,6 +55,12 @@ final class NotchVisualizationAdapter: IndicatorVisualizationAdapter {
         guard appState.isOverlayReadyForPresentation, !appState.settingsManager.notchHidden else {
             return false
         }
+        // The notch speaks only for people who chose it. For any other
+        // indicator its window is hidden, and a notice queued here would
+        // surface later, the moment something else opened the notch.
+        guard appState.settingsManager.dictationIndicatorStyle == .notch else {
+            return false
+        }
         guard !NotchCoordinator.isDictationFlowState(coordinator.state) else {
             return true
         }

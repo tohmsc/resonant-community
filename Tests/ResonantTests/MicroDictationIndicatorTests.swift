@@ -556,15 +556,76 @@ final class MicroDictationIndicatorTests: XCTestCase {
     }
 
     func testBottomPillLayoutsGetCalmerAndNarrower() {
-        XCTAssertEqual(BottomPillLayout.allCases, [.compact, .classic, .minimal])
+        XCTAssertEqual(BottomPillLayout.allCases, [.compact, .classic, .minimal, .glass])
         let classic = BottomDictationPill.metrics(for: .classic)
         let compact = BottomDictationPill.metrics(for: .compact)
         let minimal = BottomDictationPill.metrics(for: .minimal)
         XCTAssertEqual(classic.minWidth, 300, "Classic keeps the original footprint")
+        XCTAssertEqual(classic.leadingPadding, 14)
+        XCTAssertEqual(classic.trailingPadding, 14)
+        XCTAssertEqual(classic.steadyWidth, 360)
+        XCTAssertEqual(classic.steadyHeight, 54)
+        XCTAssertEqual(classic.cornerRadius, 18)
+        XCTAssertEqual(classic.orbSize, 20)
+        XCTAssertEqual(classic.rowSpacing, 10)
+        XCTAssertEqual(classic.detailSpacing, 8)
+        XCTAssertEqual(compact.minWidth, 168)
+        XCTAssertEqual(compact.leadingPadding, 8)
+        XCTAssertEqual(compact.trailingPadding, 10)
+        XCTAssertEqual(compact.verticalPadding, 6)
+        XCTAssertEqual(compact.steadyWidth, 236)
+        XCTAssertEqual(compact.steadyHeight, 30)
+        XCTAssertEqual(compact.cornerRadius, 15)
+        XCTAssertEqual(compact.orbSize, 18)
+        XCTAssertEqual(compact.rowSpacing, 7)
+        XCTAssertEqual(compact.detailSpacing, 6)
+        XCTAssertEqual(minimal.leadingPadding, 7)
+        XCTAssertEqual(minimal.trailingPadding, 7)
+        XCTAssertEqual(minimal.steadyWidth, 118)
+        XCTAssertEqual(minimal.steadyHeight, 30)
+        XCTAssertEqual(minimal.cornerRadius, 15)
+        XCTAssertEqual(minimal.orbSize, 18)
+        XCTAssertEqual(minimal.rowSpacing, 7)
+        XCTAssertEqual(minimal.detailSpacing, 6)
         XCTAssertLessThan(compact.minWidth, classic.minWidth)
         XCTAssertLessThan(minimal.minWidth, compact.minWidth)
+        XCTAssertLessThan(compact.steadyWidth, classic.steadyWidth)
+        XCTAssertLessThan(minimal.steadyWidth, compact.steadyWidth)
+        XCTAssertLessThan(compact.steadyHeight, classic.steadyHeight)
+        XCTAssertLessThanOrEqual(minimal.steadyHeight, compact.steadyHeight)
         XCTAssertLessThan(compact.liveTextMaxWidth, classic.liveTextMaxWidth)
         XCTAssertLessThanOrEqual(compact.verticalPadding, classic.verticalPadding)
+
+        XCTAssertTrue(BottomDictationPill.usesSteadyFrame(
+            for: .recording(mode: .dictation, level: 0.4, elapsed: 1.5),
+            showsLearningPrompt: false,
+            showsModelDownload: false
+        ))
+        XCTAssertTrue(BottomDictationPill.usesSteadyFrame(
+            for: .processing(progress: 0.5, stage: "Transcribing…"),
+            showsLearningPrompt: false,
+            showsModelDownload: false
+        ))
+        XCTAssertTrue(BottomDictationPill.usesSteadyFrame(
+            for: .done(text: "Pasted"),
+            showsLearningPrompt: false,
+            showsModelDownload: false
+        ))
+        XCTAssertTrue(BottomDictationPill.usesSteadyFrame(
+            for: .command(stage: .listening(level: 0.2, elapsed: 0.4)),
+            showsLearningPrompt: false,
+            showsModelDownload: false
+        ))
+        XCTAssertFalse(BottomDictationPill.usesSteadyFrame(
+            for: .error(message: "Mic failed", subtype: .microphone),
+            showsLearningPrompt: false,
+            showsModelDownload: false
+        ))
+        XCTAssertFalse(BottomDictationPill.usesSteadyFrame(
+            for: .command(stage: .result(text: "Done", success: true)),
+            showsLearningPrompt: false,
+            showsModelDownload: false
+        ))
     }
 
     // MARK: - Microphone label
@@ -611,6 +672,28 @@ final class MicroDictationIndicatorTests: XCTestCase {
         // Compact pill keeps its own fold.
         XCTAssertTrue(MicChipDisplay.revealThenCollapse.showsName(isRevealed: true, isFallback: false, hasProblem: false))
         XCTAssertFalse(MicChipDisplay.revealThenCollapse.showsName(isRevealed: false, isFallback: false, hasProblem: false))
+    }
+
+    @MainActor
+    func testMicChipRevealMemorySkipsRepeatForSameMicAndReRevealsOnSwitchOrFallback() {
+        RecordingMicChip.resetRevealMemory()
+        defer { RecordingMicChip.resetRevealMemory() }
+
+        let builtIn = RecordingMicrophoneInfo(name: "MacBook Pro Microphone", reason: nil, isFallback: false)
+        let airPods = RecordingMicrophoneInfo(name: "AirPods Pro", reason: nil, isFallback: false)
+        let fallback = RecordingMicrophoneInfo(name: "MacBook Pro Microphone", reason: "Fallback microphone", isFallback: true)
+
+        XCTAssertTrue(RecordingMicChip.shouldRevealInitially(display: .revealThenCollapse, info: builtIn))
+        RecordingMicChip.markRevealedForTesting(builtIn.name)
+
+        // Repeat dictation on the same non-fallback mic starts folded to avoid width pop.
+        XCTAssertFalse(RecordingMicChip.shouldRevealInitially(display: .revealThenCollapse, info: builtIn))
+        // Fallback still reveals, and switching to a different mic reveals again.
+        XCTAssertTrue(RecordingMicChip.shouldRevealInitially(display: .revealThenCollapse, info: fallback))
+        XCTAssertTrue(RecordingMicChip.shouldRevealInitially(display: .revealThenCollapse, info: airPods))
+        // Non-collapse modes are unaffected by reveal memory.
+        XCTAssertTrue(RecordingMicChip.shouldRevealInitially(display: .name, info: builtIn))
+        XCTAssertTrue(RecordingMicChip.shouldRevealInitially(display: .glyph, info: builtIn))
     }
 
     func testTinyIndicatorsGetAHoverTargetTheirOwnSize() {

@@ -75,7 +75,21 @@ final class NemotronTranscribeLiteAdapter: Transcriber, @unchecked Sendable {
             let models = try NemotronTranscribeLiteModels.load(from: Self.modelDirectory())
             return NemotronTranscribeLiteManager(models: models)
         }.value
+        try await Self.warmUp(loaded)
         lock.withLock { manager = loaded }
+    }
+
+    private static func warmUp(_ manager: NemotronTranscribeLiteManager) async throws {
+        try Task.checkCancellation()
+        let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
+        do {
+            _ = try await manager.transcribe(audio: silence)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.log.debug("Nemotron Transcribe Lite warm-up pass skipped: \(error.localizedDescription, privacy: .public)")
+        }
+        try Task.checkCancellation()
     }
 
     func transcribe(audioURL: URL, language: String? = nil) async throws -> String {

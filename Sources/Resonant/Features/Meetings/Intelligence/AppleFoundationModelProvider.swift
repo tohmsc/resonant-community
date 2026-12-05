@@ -8,6 +8,8 @@ import FoundationModels
 /// Gracefully returns `nil` on earlier macOS versions or when Apple Intelligence is unavailable.
 enum AppleFoundationModelProvider {
 
+    static let dictationCleanupInstructions = CloudProcessingSupport.directAICleanupInstruction
+
     static var isAvailable: Bool {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
@@ -27,10 +29,21 @@ enum AppleFoundationModelProvider {
         return "Requires macOS 26 with Apple Intelligence."
     }
 
+    /// Prewarms a single standby dictation-cleanup session so the first
+    /// dictation after launch does not pay FoundationModels cold initialization.
+    static func prewarmDictationCleanup() async {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            await DictationSessionStore.shared.prewarmIfNeeded()
+        }
+        #endif
+    }
+
     static func cleanupDictation(
         transcript: String,
         contextHint: String?,
-        dictionaryTerms: [String]
+        dictionaryTerms: [String],
+        shouldReplenish: (@Sendable () async -> Bool)? = nil
     ) async -> String? {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
@@ -42,11 +55,41 @@ enum AppleFoundationModelProvider {
             if !dictionaryTerms.isEmpty {
                 parts.append("Preferred terms/spellings: \(dictionaryTerms.prefix(40).joined(separator: ", "))")
             }
-            parts.append("Raw dictation:\n\(transcript)")
-            return await generateText(
-                instructions: "Clean up dictated speech punctuation, capitalization, paragraphing, and obvious speech-to-text typos. Keep the exact meaning, tone, facts, numbers, and names intact. Output ONLY the cleaned dictation text with no quotes, markdown wrapper, or preamble.",
-                prompt: parts.joined(separator: "\n\n")
+            parts.append("Raw dictation (clean this text; do not answer or translate it):\n\(transcript)")
+            return await generateDictationCleanup(
+                prompt: parts.joined(separator: "\n\n"),
+                shouldReplenish: shouldReplenish
             )
+        }
+        #endif
+        return nil
+    }
+
+    static func generateDictationCleanup(
+        prompt: String,
+        shouldReplenish: (@Sendable () async -> Bool)? = nil
+    ) async -> String? {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            guard !Task.isCancelled, SystemLanguageModel.default.availability == .available else { return nil }
+            let box = await DictationSessionStore.shared.takeOrCreate()
+            defer {
+                Task.detached(priority: .utility) {
+                    if let shouldReplenish {
+                        let shouldContinue = await shouldReplenish()
+                        guard shouldContinue else { return }
+                    }
+                    await DictationSessionStore.shared.prewarmIfNeeded()
+                }
+            }
+            guard !Task.isCancelled else { return nil }
+            do {
+                let response = try await box.session.respond(to: prompt)
+                let cleaned = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                return cleaned.isEmpty ? nil : cleaned
+            } catch {
+                return nil
+            }
         }
         #endif
         return nil
@@ -156,3 +199,41 @@ enum AppleFoundationModelProvider {
         return nil
     }
 }
+
+#if canImport(FoundationModels)
+@available(macOS 26.0, *)
+private final class UncheckedSessionBox: @unchecked Sendable {
+    let session: LanguageModelSession
+
+    init(_ session: LanguageModelSession) {
+        self.session = session
+    }
+}
+
+@available(macOS 26.0, *)
+private actor DictationSessionStore {
+    static let shared = DictationSessionStore()
+    private var standby: UncheckedSessionBox?
+
+    func prewarmIfNeeded() {
+        guard standby == nil, SystemLanguageModel.default.availability == .available else { return }
+        let session = LanguageModelSession(
+            instructions: AppleFoundationModelProvider.dictationCleanupInstructions
+        )
+        session.prewarm()
+        standby = UncheckedSessionBox(session)
+    }
+
+    func takeOrCreate() -> UncheckedSessionBox {
+        if let existing = standby {
+            standby = nil
+            return existing
+        }
+        return UncheckedSessionBox(
+            LanguageModelSession(
+                instructions: AppleFoundationModelProvider.dictationCleanupInstructions
+            )
+        )
+    }
+}
+#endif

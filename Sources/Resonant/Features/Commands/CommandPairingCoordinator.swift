@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Network
 
@@ -20,6 +21,41 @@ struct CommandPairingPayload: Codable, Equatable, Sendable {
     let secretHint: String?
     let source: String
     let host: String?
+    let verifiedSession: Bool
+
+    init(
+        sessionId: String,
+        preset: String,
+        name: String,
+        url: String,
+        authMode: String,
+        authHeaderName: String? = nil,
+        signaturePrefix: String? = nil,
+        payloadFormat: String,
+        triggerPrefix: String? = nil,
+        includeContext: Bool = false,
+        hasSecret: Bool,
+        secretHint: String? = nil,
+        source: String,
+        host: String? = nil,
+        verifiedSession: Bool = true
+    ) {
+        self.sessionId = sessionId
+        self.preset = preset
+        self.name = name
+        self.url = url
+        self.authMode = authMode
+        self.authHeaderName = authHeaderName
+        self.signaturePrefix = signaturePrefix
+        self.payloadFormat = payloadFormat
+        self.triggerPrefix = triggerPrefix
+        self.includeContext = includeContext
+        self.hasSecret = hasSecret
+        self.secretHint = secretHint
+        self.source = source
+        self.host = host
+        self.verifiedSession = verifiedSession
+    }
 }
 
 struct CommandPairingStartResult: Encodable, Equatable, Sendable {
@@ -38,6 +74,12 @@ struct CommandPairingStartResult: Encodable, Equatable, Sendable {
 
 struct CommandPairingPendingResponse: Encodable, Equatable, Sendable {
     let pending: CommandPairingPayload?
+    let error: String?
+
+    init(pending: CommandPairingPayload?, error: String? = nil) {
+        self.pending = pending
+        self.error = error
+    }
 }
 
 struct CommandPairingSessionInfo: Sendable {
@@ -157,6 +199,7 @@ final class CommandPairingCoordinator {
         var port: UInt16?
         var activeSession: ActiveSession?
         var pendingPairing: PendingPairing?
+        var lastError: String?
         var activeRuns: [String: ActiveRunCallback] = [:]
         var onPaired: (@MainActor @Sendable (CommandPairingPayload) -> Void)?
     }
@@ -273,6 +316,44 @@ final class CommandPairingCoordinator {
         return createPairingSession(preset: preset, port: port)
     }
 
+    nonisolated static func preferredConnectScheme(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) -> String {
+        let normalized = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized == "com.resonance.resonant.dev" || normalized?.hasSuffix(".dev") == true {
+            return "resonant-dev"
+        }
+        return "resonant"
+    }
+
+    nonisolated static func deepLinkTargetsCurrentBundle(
+        scheme: String = preferredConnectScheme(),
+        currentBundleURL: URL = Bundle.main.bundleURL
+    ) -> Bool {
+        guard let probe = URL(string: "\(scheme)://commands/connect"),
+              let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: probe) else {
+            return false
+        }
+        return handlerURL.standardizedFileURL == currentBundleURL.standardizedFileURL
+    }
+
+    nonisolated static func inferPreset(forURL raw: String) -> CommandWebhookPreset? {
+        guard let validated = CommandWebhookDestination.validateURL(raw),
+              let rawHost = validated.url.host?.lowercased() else {
+            return nil
+        }
+        let path = validated.url.path.lowercased()
+        if ((rawHost == "api2.cursor.sh" || rawHost.hasSuffix(".cursor.sh")) && path.hasPrefix("/automations/webhook"))
+            || rawHost == "hooks.grok.com"
+            || rawHost.hasSuffix(".grok.com") {
+            return .grokbot
+        }
+        if validated.isLocalhost && (path.contains("/hooks/agent") || validated.url.port == 18789) {
+            return .openclaw
+        }
+        return nil
+    }
+
     /// Exposed internally so tests can drive pairing state transitions without binding a socket.
     @discardableResult
     func createPairingSession(preset: CommandWebhookPreset, port: UInt16 = 0) -> CommandPairingSessionInfo {
@@ -288,10 +369,12 @@ final class CommandPairingCoordinator {
                 expiresAt: expiresAt
             )
             state.pendingPairing = nil
+            state.lastError = nil
         }
 
         let callbackUrl = "http://127.0.0.1:\(port)/pairing/\(nonce)"
-        let deepLinkUrl = "resonant://commands/connect?state=\(nonce)&preset=\(preset.rawValue)"
+        let scheme = Self.preferredConnectScheme()
+        let deepLinkUrl = "\(scheme)://commands/connect?state=\(nonce)&preset=\(preset.rawValue)"
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
         return CommandPairingSessionInfo(
@@ -304,6 +387,25 @@ final class CommandPairingCoordinator {
         )
     }
 
+    /// Exposed internally so tests can verify POST/GET pairing transitions without binding a socket.
+    @discardableResult
+    func submitPairingForTesting(
+        nonce: String,
+        fields: CommandPairingIncomingFields,
+        source: String = "loopback-post",
+        consumeSession: Bool = true,
+        allowSecret: Bool = true
+    ) -> Result<CommandPairingPayload, PairingError> {
+        Self.completePairing(
+            nonce: nonce,
+            fields: fields,
+            source: source,
+            consumeSession: consumeSession,
+            allowSecret: allowSecret,
+            stateBox: state
+        )
+    }
+
     func pendingPairing() -> CommandPairingPayload? {
         state.lock.withLock {
             guard let pending = state.pendingPairing else { return nil }
@@ -312,6 +414,20 @@ final class CommandPairingCoordinator {
                 return nil
             }
             return pending.payload
+        }
+    }
+
+    func pendingPairingState() -> CommandPairingPendingResponse {
+        state.lock.withLock {
+            if let pending = state.pendingPairing, pending.expiresAt <= Date() {
+                state.pendingPairing = nil
+            }
+            let err = state.lastError
+            state.lastError = nil
+            return CommandPairingPendingResponse(
+                pending: state.pendingPairing?.payload,
+                error: err
+            )
         }
     }
 
@@ -328,6 +444,26 @@ final class CommandPairingCoordinator {
                 state.activeSession = nil
                 state.pendingPairing = nil
             }
+            state.lastError = nil
+        }
+    }
+
+    func peekPairingSecret(sessionId: String, forWebhookURL webhookURL: String) -> String? {
+        guard let targetOrigin = CommandWebhookDestination.endpointOrigin(of: webhookURL) else {
+            return nil
+        }
+        return state.lock.withLock {
+            guard let pending = state.pendingPairing else { return nil }
+            if pending.expiresAt <= Date() {
+                state.pendingPairing = nil
+                return nil
+            }
+            guard pending.payload.sessionId == sessionId else { return nil }
+            guard let pairedOrigin = CommandWebhookDestination.endpointOrigin(of: pending.payload.url),
+                  pairedOrigin == targetOrigin else {
+                return nil
+            }
+            return pending.secret
         }
     }
 
@@ -364,17 +500,35 @@ final class CommandPairingCoordinator {
             if state.pendingPairing?.payload.sessionId == sessionId {
                 state.pendingPairing = nil
             }
+            state.lastError = nil
         }
     }
 
     @discardableResult
     func handleDeepLinkURL(_ url: URL) -> Result<CommandPairingPayload, PairingError> {
+        guard let scheme = url.scheme?.lowercased(),
+              ["resonant", "resonantmac", "resonant-dev", "resonantmac-dev"].contains(scheme),
+              url.host?.lowercased() == "commands",
+              url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() == "connect" else {
+            let err = PairingError(message: "Invalid Resonant connect link.", isUnauthorized: false)
+            Self.recordPairingError(err.message, stateBox: state)
+            return .failure(err)
+        }
+
         let queryMap = Self.extractQueryMap(from: url)
         let nonce = (queryMap["state"] ?? queryMap["nonce"] ?? "")
-        let rawWebhookURL = (queryMap["url"] ?? queryMap["webhookUrl"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawWebhookURL = (
+            queryMap["url"]
+                ?? queryMap["webhookUrl"]
+                ?? queryMap["webhook_url"]
+                ?? queryMap["endpoint"]
+                ?? ""
+        )
+        .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawWebhookURL.isEmpty else {
-            return .failure(PairingError(message: "Missing webhook URL in connect link.", isUnauthorized: false))
+            let err = PairingError(message: "Missing webhook URL in connect link.", isUnauthorized: false)
+            Self.recordPairingError(err.message, stateBox: state)
+            return .failure(err)
         }
 
         // Never accept secrets from URL query parameters.
@@ -390,7 +544,7 @@ final class CommandPairingCoordinator {
             includeContext: queryMap["includeContext"].flatMap { Bool($0.lowercased()) },
             secret: nil
         )
-        return Self.completePairing(nonce: nonce, fields: incoming, source: "deeplink", stateBox: state)
+        return Self.completeDeepLinkPairing(nonce: nonce, fields: incoming, stateBox: state)
     }
 
     func registerRunCallback(
@@ -438,7 +592,8 @@ final class CommandPairingCoordinator {
         preset: CommandWebhookPreset,
         callbackURL: String,
         deepLinkURL: String,
-        compact: Bool
+        compact: Bool,
+        preferCallbackLink: Bool = false
     ) -> String {
         let meta = defaultPresetMeta(preset)
         let label: String = switch preset {
@@ -454,18 +609,89 @@ final class CommandPairingCoordinator {
         }
         let encodedName = meta.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? meta.name
 
+        if preset == .grokbot {
+            if compact {
+                // Kept <= 920 chars so GrokBot deep links (`grokbot://app/v1/prompt?text=...`) never truncate.
+                var line = if preferCallbackLink {
+                    "Connect this GrokBot webhook to Resonant. Resonant POSTs JSON {\"text\":\"...\"} with Bearer auth and treats HTTP 200 as delivered (no streaming or reply body needed). Do not include the webhook key in chat or the link. Reply with 2 short steps: (1) tell me to copy my Webhook key from the Webhook key field first, then (2) give me this link to reopen Resonant: \(callbackURL)?url=<encoded_webhook_url>&preset=grokbot&name=\(encodedName)."
+                } else {
+                    "Connect this GrokBot webhook to Resonant. Resonant POSTs JSON {\"text\":\"...\"} with Bearer auth and treats HTTP 200 as delivered (no streaming or reply body needed). Do not include the webhook key in chat or the link. Reply with 2 short steps: (1) tell me to copy my Webhook key from the Webhook key field first, then (2) give me this link to reopen Resonant: \(deepLinkURL)&url=<encoded_webhook_url>&name=\(encodedName) (or if custom links aren't clickable: \(callbackURL)?url=<encoded_webhook_url>&preset=grokbot&name=\(encodedName))."
+                }
+                if line.count > maxCompactInstructionChars {
+                    line = String(line.prefix(maxCompactInstructionChars - 3)) + "..."
+                }
+                return line
+            }
+
+            if preferCallbackLink {
+                return [
+                    "Connect GrokBot to Resonant Command Mode:",
+                    "",
+                    "1. Outbound trigger from Resonant",
+                    "   - Resonant sends HTTP POST JSON {\"text\": \"...\"} with Authorization: Bearer <key> to your webhook URL.",
+                    "   - HTTP 200 is treated as delivered (no streaming or reply body is expected).",
+                    "",
+                    "2. Finish setup & reopen Resonant",
+                    "   - Never put the webhook key in chat or inside the link.",
+                    "   - Reply with 2 short steps:",
+                    "     1) Tell me to copy the Webhook key from the Webhook key field first.",
+                    "     2) Give me this clickable link to reopen Resonant:",
+                    "        \(callbackURL)?url=<URL-encoded webhook URL>&preset=grokbot&name=\(encodedName)",
+                ].joined(separator: "\n")
+            }
+
+            return [
+                "Connect GrokBot to Resonant Command Mode:",
+                "",
+                "1. Outbound trigger from Resonant",
+                "   - Resonant sends HTTP POST JSON {\"text\": \"...\"} with Authorization: Bearer <key> to your webhook URL.",
+                "   - HTTP 200 is treated as delivered (no streaming or reply body is expected).",
+                "",
+                "2. Finish setup & reopen Resonant",
+                "   - Never put the webhook key in chat or inside the link.",
+                "   - Reply with 2 short steps:",
+                "     1) Tell me to copy the Webhook key from the Webhook key field first.",
+                "     2) Give me this clickable link to reopen Resonant:",
+                "        \(deepLinkURL)&url=<URL-encoded webhook URL>&name=\(encodedName)",
+                "        or if custom-scheme links aren't clickable:",
+                "        \(callbackURL)?url=<URL-encoded webhook URL>&preset=grokbot&name=\(encodedName)",
+            ].joined(separator: "\n")
+        }
+
+        let compactChatLink = preferCallbackLink
+            ? "\(callbackURL)?url=<encoded_webhook_url>&name=\(encodedName)&auth=\(meta.authMode.rawValue)"
+            : "\(deepLinkURL)&url=<encoded_webhook_url>&name=\(encodedName)&auth=\(meta.authMode.rawValue)"
+
         if compact {
             let callbackNote = preset == .openclaw
                 ? "or POST updates to X-Resonant-Callback-Url with Bearer X-Resonant-Callback-Token."
                 : "for live pill notes."
-            var line = "Connect this \(label) webhook to Resonant Command Mode. Resonant POSTs JSON \(payloadKey) with auth. Stream SSE/NDJSON {\"type\":\"step\",\"text\":\"<note>\"} then {\"type\":\"done\",\"text\":\"<reply>\"} (or JSON {\"reply\":\"...\"}), \(callbackNote) To finish & reopen Resonant: POST \(callbackURL) JSON {\"name\":\"\(meta.name)\",\"preset\":\"\(preset.rawValue)\",\"url\":\"<webhook_url>\",\"authMode\":\"\(meta.authMode.rawValue)\",\"secret\":\"<key>\",\"payloadFormat\":\"\(meta.payloadFormat.rawValue)\"}; or give me this link: \(deepLinkURL)&url=<encoded_webhook_url>&name=\(encodedName)&auth=\(meta.authMode.rawValue)"
+            var line = "Connect this \(label) webhook to Resonant Command Mode. Resonant POSTs JSON \(payloadKey) with auth. Stream SSE/NDJSON {\"type\":\"step\",\"text\":\"<note>\"} then {\"type\":\"done\",\"text\":\"<reply>\"} (or JSON {\"reply\":\"...\"}), \(callbackNote) To finish & reopen Resonant: POST \(callbackURL) JSON {\"name\":\"\(meta.name)\",\"preset\":\"\(preset.rawValue)\",\"url\":\"<webhook_url>\",\"authMode\":\"\(meta.authMode.rawValue)\",\"secret\":\"<key>\",\"payloadFormat\":\"\(meta.payloadFormat.rawValue)\"}; or give me this link: \(compactChatLink)"
             if line.count > maxCompactInstructionChars {
                 line = String(line.prefix(maxCompactInstructionChars - 3)) + "..."
             }
             return line
         }
 
-        return [
+        let fullChatLinkLines: [String] = if preferCallbackLink {
+            [
+                "   - Otherwise (chat-only agents), return a clickable link that reopens Resonant:",
+                "     \(callbackURL)?url=<URL-encoded webhook URL>&name=\(encodedName)&auth=\(meta.authMode.rawValue)",
+                "     or:",
+                "     \(deepLinkURL)&url=<URL-encoded webhook URL>&name=\(encodedName)&auth=\(meta.authMode.rawValue)",
+                "     (plus the webhook key separately so the user can paste it safely).",
+            ]
+        } else {
+            [
+                "   - Otherwise (chat-only agents), return a clickable link that reopens Resonant:",
+                "     \(deepLinkURL)&url=<URL-encoded webhook URL>&name=\(encodedName)&auth=\(meta.authMode.rawValue)",
+                "     or if custom-scheme links are stripped by the chat UI:",
+                "     \(callbackURL)?url=<URL-encoded webhook URL>&name=\(encodedName)&auth=\(meta.authMode.rawValue)",
+                "     (plus the webhook key separately so the user can paste it safely).",
+            ]
+        }
+
+        return ([
             "Connect \(label) to Resonant Command Mode:",
             "",
             "1. Outbound trigger from Resonant",
@@ -489,12 +715,7 @@ final class CommandPairingCoordinator {
             "       \"secret\": \"<webhook bearer token or key, if required>\",",
             "       \"payloadFormat\": \"\(meta.payloadFormat.rawValue)\"",
             "     }",
-            "   - Otherwise (chat-only agents), return a clickable link that reopens Resonant:",
-            "     \(deepLinkURL)&url=<URL-encoded webhook URL>&name=\(encodedName)&auth=\(meta.authMode.rawValue)",
-            "     or if custom-scheme links are stripped by the chat UI:",
-            "     \(callbackURL)?url=<URL-encoded webhook URL>&name=\(encodedName)&auth=\(meta.authMode.rawValue)",
-            "     (plus the webhook key separately so the user can paste it safely).",
-        ].joined(separator: "\n")
+        ] + fullChatLinkLines).joined(separator: "\n")
     }
 
     struct PairingError: Error, Sendable {
@@ -537,10 +758,73 @@ final class CommandPairingCoordinator {
         return diff == 0
     }
 
+    private nonisolated static func recordPairingError(_ message: String, stateBox: StateBox) {
+        stateBox.lock.withLock {
+            stateBox.lastError = message
+        }
+    }
+
+    private nonisolated static func buildPairingPayload(
+        sessionId: String,
+        fallbackPreset: CommandWebhookPreset,
+        validatedHost: String,
+        fields: CommandPairingIncomingFields,
+        allowSecret: Bool,
+        source: String,
+        verifiedSession: Bool
+    ) -> (payload: CommandPairingPayload, cleanSecret: String?) {
+        let explicitPreset = fields.preset
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : CommandWebhookPreset(rawValue: $0) }
+        let resolvedPreset = explicitPreset
+            ?? inferPreset(forURL: fields.resolvedURL)
+            ?? fallbackPreset
+        let meta = defaultPresetMeta(resolvedPreset)
+
+        let resolvedName = fields.name?
+            .nonEmptyTrimmed
+            ?? meta.name
+        let resolvedAuth = fields.resolvedAuthMode
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap(CommandWebhookAuthMode.init(rawValue:))
+            ?? meta.authMode
+        let resolvedPayload = fields.resolvedPayloadFormat
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap(CommandWebhookPayloadFormat.init(rawValue:))
+            ?? meta.payloadFormat
+
+        let cleanSecret: String? = allowSecret
+            ? fields.resolvedSecret?
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+                .nonEmptyTrimmed
+            : nil
+
+        let payload = CommandPairingPayload(
+            sessionId: sessionId,
+            preset: resolvedPreset.rawValue,
+            name: resolvedName,
+            url: fields.resolvedURL,
+            authMode: resolvedAuth.rawValue,
+            authHeaderName: fields.authHeaderName?.nonEmptyTrimmed,
+            signaturePrefix: fields.signaturePrefix,
+            payloadFormat: resolvedPayload.rawValue,
+            triggerPrefix: fields.resolvedTriggerPrefix?.nonEmptyTrimmed,
+            includeContext: fields.includeContext ?? false,
+            hasSecret: cleanSecret != nil,
+            secretHint: maskHint(for: cleanSecret),
+            source: source,
+            host: validatedHost,
+            verifiedSession: verifiedSession
+        )
+        return (payload, cleanSecret)
+    }
+
     private nonisolated static func completePairing(
         nonce: String,
         fields: CommandPairingIncomingFields,
         source: String,
+        consumeSession: Bool = true,
+        allowSecret: Bool = true,
         stateBox: StateBox
     ) -> Result<CommandPairingPayload, PairingError> {
         let trimmedNonce = nonce.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -564,53 +848,27 @@ final class CommandPairingCoordinator {
                 return .failure(PairingError(message: "Invalid or expired pairing token.", isUnauthorized: true))
             }
 
-            let resolvedPreset = fields.preset
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap { $0.isEmpty ? nil : CommandWebhookPreset(rawValue: $0) }
-                ?? session.preset
-            let meta = defaultPresetMeta(resolvedPreset)
-
-            let resolvedName = fields.name?
-                .nonEmptyTrimmed
-                ?? meta.name
-            let resolvedAuth = fields.resolvedAuthMode
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap(CommandWebhookAuthMode.init(rawValue:))
-                ?? meta.authMode
-            let resolvedPayload = fields.resolvedPayloadFormat
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap(CommandWebhookPayloadFormat.init(rawValue:))
-                ?? meta.payloadFormat
-
-            let cleanSecret = fields.resolvedSecret?
-                .trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
-                .nonEmptyTrimmed
-
-            let payload = CommandPairingPayload(
+            let built = buildPairingPayload(
                 sessionId: session.sessionId,
-                preset: resolvedPreset.rawValue,
-                name: resolvedName,
-                url: fields.resolvedURL,
-                authMode: resolvedAuth.rawValue,
-                authHeaderName: fields.authHeaderName?.nonEmptyTrimmed,
-                signaturePrefix: fields.signaturePrefix,
-                payloadFormat: resolvedPayload.rawValue,
-                triggerPrefix: fields.resolvedTriggerPrefix?.nonEmptyTrimmed,
-                includeContext: fields.includeContext ?? false,
-                hasSecret: cleanSecret != nil,
-                secretHint: maskHint(for: cleanSecret),
+                fallbackPreset: session.preset,
+                validatedHost: validated.host,
+                fields: fields,
+                allowSecret: allowSecret,
                 source: source,
-                host: validated.host
+                verifiedSession: true
             )
 
-            // Single-use nonce: clear activeSession immediately upon consumption.
-            stateBox.activeSession = nil
+            if consumeSession {
+                // Single-use nonce for POST pairing: clear activeSession immediately upon consumption.
+                stateBox.activeSession = nil
+            }
+            stateBox.lastError = nil
             stateBox.pendingPairing = StateBox.PendingPairing(
-                payload: payload,
-                secret: cleanSecret,
+                payload: built.payload,
+                secret: built.cleanSecret,
                 expiresAt: now.addingTimeInterval(Self.pairingTTL)
             )
-            return .success((payload, stateBox.onPaired))
+            return .success((built.payload, stateBox.onPaired))
         }
 
         switch outcome {
@@ -623,6 +881,59 @@ final class CommandPairingCoordinator {
         case .failure(let err):
             return .failure(err)
         }
+    }
+
+    private nonisolated static func completeDeepLinkPairing(
+        nonce: String,
+        fields: CommandPairingIncomingFields,
+        stateBox: StateBox
+    ) -> Result<CommandPairingPayload, PairingError> {
+        guard let validated = CommandWebhookDestination.validateURL(fields.resolvedURL) else {
+            let err = PairingError(message: "Webhook URL must use https:// (or http://localhost).", isUnauthorized: false)
+            recordPairingError(err.message, stateBox: stateBox)
+            return .failure(err)
+        }
+
+        let trimmedNonce = nonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (payload, callback) = stateBox.lock.withLock { () -> (CommandPairingPayload, (@MainActor @Sendable (CommandPairingPayload) -> Void)?) in
+            let now = Date()
+            if let existingSession = stateBox.activeSession, existingSession.expiresAt <= now {
+                stateBox.activeSession = nil
+            }
+            let matchedSession: StateBox.ActiveSession? = if let session = stateBox.activeSession,
+                                                             !trimmedNonce.isEmpty,
+                                                             constantTimeEqual(trimmedNonce, session.nonce) {
+                session
+            } else {
+                nil
+            }
+
+            let sessionId = matchedSession?.sessionId ?? "link-\(UUID().uuidString.lowercased())"
+            let fallbackPreset = matchedSession?.preset ?? .custom
+            let built = buildPairingPayload(
+                sessionId: sessionId,
+                fallbackPreset: fallbackPreset,
+                validatedHost: validated.host,
+                fields: fields,
+                allowSecret: false,
+                source: "deeplink",
+                verifiedSession: matchedSession != nil
+            )
+
+            stateBox.lastError = nil
+            stateBox.pendingPairing = StateBox.PendingPairing(
+                payload: built.payload,
+                secret: nil,
+                expiresAt: now.addingTimeInterval(Self.pairingTTL)
+            )
+            return (built.payload, stateBox.onPaired)
+        }
+
+        Task { @MainActor in
+            NotificationCenter.default.post(name: .commandPairingReceived, object: payload)
+            callback?(payload)
+        }
+        return .success(payload)
     }
 
     // MARK: - Loopback HTTP listener
@@ -759,7 +1070,14 @@ final class CommandPairingCoordinator {
                 return
             }
             if req.method == "GET" {
-                let rawURL = (req.query["url"] ?? req.query["webhookUrl"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawURL = (
+                    req.query["url"]
+                        ?? req.query["webhookUrl"]
+                        ?? req.query["webhook_url"]
+                        ?? req.query["endpoint"]
+                        ?? ""
+                )
+                .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !rawURL.isEmpty else {
                     sendHTML(connection: connection, status: 400, html: "<!doctype html><html><body style='font-family:system-ui;padding:24px'><h2>Missing webhook URL</h2><p>Return to Resonant and paste the webhook URL manually.</p></body></html>")
                     return
@@ -776,9 +1094,9 @@ final class CommandPairingCoordinator {
                     includeContext: req.query["includeContext"].flatMap { Bool($0.lowercased()) },
                     secret: nil
                 )
-                switch completePairing(nonce: nonce, fields: fields, source: "loopback-link", stateBox: stateBox) {
+                switch completePairing(nonce: nonce, fields: fields, source: "loopback-link", consumeSession: false, allowSecret: false, stateBox: stateBox) {
                 case .success:
-                    sendHTML(connection: connection, status: 200, html: "<!doctype html><html><body style='font-family:system-ui;background:#111318;color:#f5f6f8;padding:32px'><h2>Connected — returning to Resonant</h2><p>Review and confirm the webhook inside Resonant. You can close this tab.</p><script>setTimeout(function(){try{window.close();}catch(_e){}},400);</script></body></html>")
+                    sendHTML(connection: connection, status: 200, html: "<!doctype html><html><body style='font-family:system-ui;background:#111318;color:#f5f6f8;padding:32px'><h2>Connected — switched back to Resonant</h2><p>Paste your Webhook key inside Resonant to finish. You can close this tab.</p><script>setTimeout(function(){try{window.close();}catch(_e){}},400);</script></body></html>")
                 case .failure(let err):
                     let escaped = err.message
                         .replacingOccurrences(of: "&", with: "&amp;")

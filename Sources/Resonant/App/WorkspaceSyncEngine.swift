@@ -1605,6 +1605,7 @@ final class WorkspaceSyncEngine {
 
         if let analyticsEnabled = snapshot.analyticsEnabled {
             settingsManager.analyticsEnabled = analyticsEnabled
+            AnalyticsManager.shared.syncOptState()
         }
 
         _ = await importLegacyAuthTokenIfPresent(from: snapshot)

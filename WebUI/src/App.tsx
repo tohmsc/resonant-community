@@ -2,8 +2,10 @@ import { cloneElement, useCallback, useEffect, useMemo, useRef, useState } from 
 import { Tabs } from "@base-ui/react/tabs";
 import { Menu } from "@base-ui/react/menu";
 import { ImportDialog } from "./components/Import";
-import { COMMANDS_HIDDEN, isSettingsPage, SETTINGS_PAGES, SettingsScreen, sidebarPageFor, type SettingsPage } from "./screens/Settings";
-import { AIStatusPill } from "./components/AIStatusPill";
+import { COMMANDS_HIDDEN, isSettingsPage, SettingsScreen, sidebarPageFor, type SettingsPage } from "./screens/Settings";
+import { SettingsOverview, SettingsSearchField, SettingsSidebarNav, SettingsTopBar, firstSettingsMatch, useSlashToFocus } from "./components/SettingsLayout";
+import { primedSummary } from "./components/LanguagePriming";
+import { languageLabel, normalizePrimedLanguages } from "./modelRecommend";
 import { VaultScreen } from "./screens/Vault";
 import { InsightsScreen } from "./screens/Insights";
 import { AIAppsScreen } from "./screens/AIApps";
@@ -25,6 +27,7 @@ import {
   type CompanySummary,
   type EntityRuleUndo,
   type FeedItem,
+  type FullSettings,
   type FeedKind,
   type FolderSummary,
   type HideableSection,
@@ -47,8 +50,8 @@ import { DictationStatus } from "./components/DictationStatus";
 import { TriggerKeyItem } from "./components/TriggerKeyItem";
 import { Keys } from "./components/Keys";
 import { BotLogo } from "./components/BrandLogos";
-import { commandBot, commandConnectionTooltip, commandSidebarTooltip, describeCommandConnection, folderDisplay } from "./commands";
-import { useHotkeyInfo } from "./hotkeys";
+import { commandBot, commandSidebarTooltip, describeCommandConnection, folderDisplay } from "./commands";
+import { announceSettingsChanged, useHotkeyInfo } from "./hotkeys";
 import { liveElapsed, useMeetings } from "./meetings";
 import { CommandPalette, type Command } from "./components/CommandPalette";
 import {
@@ -554,7 +557,7 @@ export function App() {
       // ⌘⇧N (Ctrl+Shift+N on Windows): new project dialog.
       if (modOnly && e.shiftKey && !e.altKey && key === "n") { e.preventDefault(); setNewFolderFor("sidebar"); }
       // ⌘, (Ctrl+, on Windows): open Settings.
-      if (modOnly && !e.shiftKey && !e.altKey && key === ",") { e.preventDefault(); openSettings("general"); }
+      if (modOnly && !e.shiftKey && !e.altKey && key === ",") { e.preventDefault(); openSettings("overview"); }
       if (e.key === "Escape") {
         // Let open dialogs, menus, ⌘K, or components that handled Escape dismiss first.
         const overlay = document.querySelector("[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox']");
@@ -593,6 +596,19 @@ export function App() {
     if (!keepDrawer) setDrawerOpen(false);
     mainScroll.current?.scrollTo({ top: 0 });
   };
+  // Land on a section ("Search settings…" hits, deep links) once its page has rendered it.
+  useEffect(() => {
+    if (view !== "settings" || !settingsAnchor) return;
+    let frame = 0;
+    let tries = 0;
+    const seek = () => {
+      const el = document.getElementById(settingsAnchor);
+      if (el) { el.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+      if (++tries < 60) frame = requestAnimationFrame(seek);
+    };
+    frame = requestAnimationFrame(seek);
+    return () => cancelAnimationFrame(frame);
+  }, [view, settingsPage, settingsAnchor]);
   const goHome = () => { setScope({ type: "all" }); setFilter("all"); setQuery(""); };
   // The sidebar's two modes. Going into Settings slides in from the right,
   // coming back from the left; the first render doesn't animate.
@@ -690,6 +706,31 @@ export function App() {
   const [mcpStatus, setMcpStatus] = useState<MCPStatus | null>(null);
   const [recording, setRecording] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
+  // Settings sidebar: "Search settings…" (press / to focus it).
+  const [settingsQuery, setSettingsQuery] = useState("");
+  const settingsSearchRef = useRef<HTMLInputElement>(null);
+  useSlashToFocus(settingsSearchRef, view === "settings");
+  // The dictation language and primed languages, for ⌘K's one-click language switch
+  // and the overview's summary. Refreshed when ⌘K opens and whenever Settings change.
+  const [langSettings, setLangSettings] = useState<Pick<FullSettings, "transcriptionLanguage" | "primedLanguages"> | null>(null);
+  const loadLangSettings = useCallback(() => {
+    call("settings.full")
+      .then((r) => setLangSettings({ transcriptionLanguage: r.transcriptionLanguage, primedLanguages: r.primedLanguages }))
+      .catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    if (cmdkOpen || view === "settings") loadLangSettings();
+  }, [cmdkOpen, view, settingsPage, loadLangSettings]);
+  useEffect(() => {
+    addEventListener("resonant:settings-changed", loadLangSettings);
+    return () => removeEventListener("resonant:settings-changed", loadLangSettings);
+  }, [loadLangSettings]);
+  const setDictationLanguage = (code: string) => {
+    setLangSettings((prev) => (prev ? { ...prev, transcriptionLanguage: code } : prev));
+    void call("settings.update", { patch: { transcriptionLanguage: code } })
+      .then(() => announceSettingsChanged())
+      .catch(() => loadLangSettings());
+  };
   const [recordingSince, setRecordingSince] = useState<string | null>(null);
   const [audioSource, setAudioSource] = useState<AudioSource | null>(null);
   const hotkey = useHotkeyInfo();
@@ -864,8 +905,11 @@ export function App() {
     }
     if (route.screen === "meetings") {
       if (route.itemId) {
+        setMeetingOpenTab("notes");
+        setMeetingOpenQuery("");
         setMeetingId(route.itemId);
         setView("meeting");
+        void loadLatest();
       } else {
         setScopeState({ type: "all" });
         setFilter("meeting");
@@ -1753,6 +1797,13 @@ export function App() {
     return buildItemMenuSpec(it, folders, {
       onOpenNotes: (x) => openMeeting(x.id, "notes"),
       onOpenTranscript: (x) => openMeeting(x.id, "transcript"),
+      onContinueMeeting: !isWindowsPlatform() && it.kind === "meeting" && it.canContinue !== false && !meetings.recording && live?.phase !== "processing"
+        ? (x) => {
+            void meetings.continueMeeting(x.id).then((err) => {
+              if (err) flashSidebarRuleNotice({ message: err });
+            });
+          }
+        : undefined,
       onAsk: (x) => {
         openMeeting(x.id, "transcript");
         requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("resonant:focus-ask"))));
@@ -2015,6 +2066,26 @@ export function App() {
       row?.querySelector<HTMLElement>(".row-hit")?.focus({ preventScroll: true });
     }));
   };
+  // ⌘K: switch the next dictation's language in one step (Auto, then each primed language).
+  const primedForPalette = normalizePrimedLanguages(langSettings?.primedLanguages);
+  const activeLang = (langSettings?.transcriptionLanguage ?? "auto").trim().toLowerCase() || "auto";
+  const languageCommands: Command[] = [
+    {
+      id: "lang:auto", group: "Actions",
+      label: `Dictation language: Auto-detect${activeLang === "auto" ? " (current)" : ""}`,
+      icon: <Icons.dictation />, keywords: "language auto detect transcription switch",
+      run: () => setDictationLanguage("auto"),
+    },
+    ...primedForPalette.map((code): Command => ({
+      id: `lang:${code}`, group: "Actions",
+      label: `Prime next dictation: ${languageLabel(code)}${activeLang === code ? " (current)" : ""}`,
+      icon: <Icons.dictation />, keywords: `language prime switch transcription ${code} ${languageLabel(code)}`,
+      run: () => setDictationLanguage(code),
+    })),
+    ...(primedForPalette.length === 0
+      ? [{ id: "lang:setup", group: "Go to" as const, label: "Prime dictation languages…", icon: <Icons.dictation />, keywords: "language primed second german english switch", run: () => openSettings("dictation", { anchor: "sec-languages" }) }]
+      : []),
+  ];
   const commands: Command[] = [];
   {
     const m = meetings;
@@ -2036,8 +2107,10 @@ export function App() {
       { id: "new-folder", group: "Actions", label: "New project", icon: <Icons.plus />, shortcut: byPlatform("⌘⇧N", "Ctrl+Shift+N"), keywords: "create organize project folder", run: () => setNewFolderFor("sidebar") },
       { id: "import", group: "Actions", label: "Import from…", icon: <Icons.download />, keywords: "granola otter fireflies", run: () => setImportOpen(true) },
       { id: "sidebar", group: "Actions", label: sidebarInline || drawerOpen ? "Hide sidebar" : "Show sidebar", icon: <Icons.sidebar />, shortcut: sidebarKey, run: toggleSidebar },
-      { id: "settings", group: "Actions", label: "Settings", icon: <Icons.gear />, keywords: "preferences general dock login beta", run: () => openSettings("general") },
+      { id: "settings", group: "Actions", label: "Settings", icon: <Icons.gear />, keywords: "preferences all overview", run: () => openSettings("overview") },
+      { id: "settings:general", group: "Actions", label: "General settings", icon: <Icons.gear />, keywords: "preferences general dock login beta updates", run: () => openSettings("general") },
       { id: "settings:dictation", group: "Actions", label: "Dictation settings", icon: <Icons.dictation />, keywords: "preferences hotkey trigger microphone", run: () => openSettings("dictation") },
+      ...languageCommands,
       { id: "settings:speech-models", group: "Actions", label: "Speech models", icon: <Icons.speech />, keywords: "settings models parakeet nemotron qwen cohere language recommend download transcription", run: () => openSettings("speech-models") },
       ...(!COMMANDS_HIDDEN
         ? [{ id: "settings:commands", group: "Actions" as const, label: "Command settings", icon: <Icons.command />, keywords: "voice commands agent bot webhook grokbot openclaw claude code cursor folder routing", run: () => openSettings("commands") }]
@@ -2045,7 +2118,7 @@ export function App() {
       { id: "settings:memos", group: "Actions", label: "Memo settings", icon: <Icons.memo />, keywords: "preferences", run: () => openSettings("memos") },
       { id: "settings:indicators", group: "Actions", label: "Indicators", icon: <Icons.indicator />, keywords: "settings microphone recording indicator notch pill glass orb caret dot bezel menu bar sliver chamfer pip screen edge look", run: () => openSettings("indicators") },
       { id: "settings:meetings", group: "Actions", label: "Meeting settings", icon: <Icons.meeting />, keywords: "preferences calendar detect", run: () => openSettings("meetings") },
-      { id: "settings:ai", group: "Actions", label: "AI & Processing", icon: <Icons.cpu />, keywords: "settings ai model engine apple intelligence ollama lm studio local byok api key claude codex cli cleanup ask", run: () => openSettings("ai") },
+      { id: "settings:ai", group: "Actions", label: "AI & Notes", icon: <Icons.cpu />, keywords: "settings ai model engine apple intelligence ollama lm studio local byok api key claude codex cli cleanup ask", run: () => openSettings("ai") },
       { id: "settings:diagnostics", group: "Actions", label: "Diagnostics", icon: <Icons.pulse />, keywords: "settings logs report bug test mic paste", run: () => openSettings("account", { anchor: "diagnostics" }) },
       { id: "help", group: "Actions", label: "Help & support", icon: <Icons.support />, keywords: "support contact feedback bug feature question", run: () => openSettings("account") },
       { id: "diagnostics", group: "Actions", label: "Export diagnostic report", icon: <Icons.download />, keywords: "logs bug", run: () => call("app.exportDiagnostics") },
@@ -2105,15 +2178,29 @@ export function App() {
               <button type="button" className="side-back" onClick={goHome} title="Back to Home (Esc)">
                 <Icons.back />Back to Home
               </button>
+              <SettingsSearchField
+                value={settingsQuery}
+                onChange={setSettingsQuery}
+                inputRef={settingsSearchRef}
+                onEnter={() => {
+                  const hit = firstSettingsMatch(settingsQuery);
+                  if (hit) openSettings(hit.page, { anchor: hit.anchor });
+                }}
+              />
               <div className={"side-scroll side-mode" + (sideAnim ? ` in-${sideAnim}` : "")} key="settings">
-                <div className="nav-h eyebrow" id="side-settings-h">Settings</div>
-                <nav className="nav" aria-labelledby="side-settings-h">
-                  {SETTINGS_PAGES.filter((pg) => !pg.hidden).map((pg) => (
-                    <button key={pg.id} aria-current={sidebarPageFor(settingsPage) === pg.id ? "page" : undefined} onClick={() => openSettings(pg.id)}>
-                      {pg.icon()}<span className="nav-l">{pg.label}</span>
-                    </button>
-                  ))}
-                </nav>
+                <button
+                  type="button"
+                  className="sl-side-head"
+                  aria-current={settingsPage === "overview" ? "page" : undefined}
+                  onClick={() => openSettings("overview")}
+                >
+                  <span className="eyebrow" id="side-settings-h">All settings</span>
+                </button>
+                <SettingsSidebarNav
+                  query={settingsQuery}
+                  current={sidebarPageFor(settingsPage)}
+                  onOpen={(pg, anchor) => openSettings(pg, { anchor: anchor ?? null })}
+                />
               </div>
             </>
           ) : (
@@ -2145,14 +2232,14 @@ export function App() {
                     type="button"
                     className={"side-live" + (live.paused ? " paused" : live.phase === "processing" ? " processing" : live.phase === "saved" ? " saved" : "")}
                     onClick={() => {
-                      if (live.phase === "processing" || live.phase === "error") {
+                      if (live.meetingId) {
+                        openMeeting(live.meetingId, "notes");
+                      } else {
                         setScope({ type: "all" });
                         setFilter("meeting");
-                      } else {
-                        void call("companion.mode", { mode: "panel" });
                       }
                     }}
-                    data-tip={live.phase === "recording" ? "Open Meeting Companion" : "View live meeting"}
+                    data-tip={live.meetingId ? "Open meeting in workspace" : "View meetings"}
                   >
                     <span className="side-live-top">
                       <span className="side-live-dot" aria-hidden="true" />
@@ -2246,7 +2333,7 @@ export function App() {
             <SideTool label="Vault" current={view === "vault"} onClick={openVault}><Icons.vault /></SideTool>
             <SideTool label="Support" current={view === "settings" && sidebarPageFor(settingsPage) === "account"} onClick={() => openSettings("account", { keepDrawer: true })}><Icons.support /></SideTool>
             <SideTool label="Discord community" onClick={() => void call("app.openCommunity")}><Icons.discord /></SideTool>
-            <SideTool label="Settings" current={view === "settings" && sidebarPageFor(settingsPage) !== "account"} onClick={() => openSettings(view === "settings" ? settingsPage : "general", { keepDrawer: true })}><Icons.gear /></SideTool>
+            <SideTool label="Settings" current={view === "settings" && sidebarPageFor(settingsPage) !== "account"} onClick={() => openSettings(view === "settings" ? settingsPage : "overview", { keepDrawer: true })}><Icons.gear /></SideTool>
           </div>
           {appUpdate?.available && (
             <div className="side-upd" role="status">
@@ -2279,7 +2366,7 @@ export function App() {
                   <Menu.Popup className="menu">
                     <TriggerKeyItem onOpen={() => openSettings("dictation")} />
                     <div className="msep" />
-                    <Menu.Item className="mi" onClick={() => openSettings("general")}><Icons.gear />Settings…</Menu.Item>
+                    <Menu.Item className="mi" onClick={() => openSettings("overview")}><Icons.gear />Settings…</Menu.Item>
                     <Menu.Item className="mi" onClick={() => setImportOpen(true)}><Icons.download />Import from…</Menu.Item>
                     <Menu.Item className="mi" onClick={() => openSettings("account")}><Icons.support />Support &amp; Backup</Menu.Item>
                     <Menu.Item className="mi" onClick={() => call("vault.reveal")}><Icons.folder />Reveal Local Vault</Menu.Item>
@@ -2310,7 +2397,6 @@ export function App() {
               audioStartedAt={recordingSince}
             />
             <span className="tb-right">
-              <AIStatusPill compact task="meetings" onOpenSettings={() => openSettings("ai")} />
               <button
                 className={"mcp-pill" + (mcpActive ? " active" : "")}
                 aria-current={view === "settings" && settingsPage === "mcp" ? "page" : undefined}
@@ -2335,13 +2421,21 @@ export function App() {
             <div
               className={
                 "content" +
-                (view === "settings" ? " is-settings" : "") +
+                (view === "settings" ? " is-settings" + (settingsPage === "speech-models" || settingsPage === "indicators" ? " is-wide" : "") : "") +
                 ((view === "meeting" && meetingId) || view === "project" || view === "company" || view === "person" || view === "unfiled" ? " is-meeting" : "")
               }
               ref={mainScroll}
             >
               {view === "settings" ? (
-                settingsPage === "mcp" ? <AIAppsScreen onBack={sidebarInline ? undefined : goHome} />
+                <div className="sl-shell">
+                <SettingsTopBar page={settingsPage} onOverview={() => openSettings("overview")} />
+                {settingsPage === "overview" ? (
+                  <SettingsOverview
+                    onOpen={(pg, anchor) => openSettings(pg, { anchor: anchor ?? null })}
+                    meta={langSettings ? { dictation: primedSummary(langSettings) } : undefined}
+                  />
+                )
+                : settingsPage === "mcp" ? <AIAppsScreen onBack={sidebarInline ? undefined : goHome} />
                 : settingsPage === "speech-models" ? <SpeechModelsScreen onBack={sidebarInline ? undefined : goHome} />
                 : settingsPage === "commands" ? <CommandsScreen onBack={sidebarInline ? undefined : goHome} />
                 : settingsPage === "ai" ? <AIProcessingScreen onBack={sidebarInline ? undefined : goHome} onOpenMCP={() => openAIApps()} />
@@ -2359,7 +2453,8 @@ export function App() {
                       void load();
                     }}
                   />
-                )
+                )}
+                </div>
               ) : view === "insights" ? (
                 <InsightsScreen
                   onBack={sidebarInline ? undefined : goHome}
@@ -2496,40 +2591,7 @@ export function App() {
                   {scope.type === "all" ? (
                     <>
                       <span className="eyebrow">{new Date().toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}</span>
-                      <h1>{greeting()}{snap?.firstName ? `, ${snap.firstName}` : ""}. <span>{(snap?.wordsToday ?? 0).toLocaleString()} words today.</span></h1>
-                      {showCommands && commandConnection && (
-                        <div className="home-cmd-wrap">
-                          <button
-                            type="button"
-                            className={"home-cmd-pill" + (commandConnection.status === "warn" ? " warn" : "")}
-                            onClick={() => openSettings("commands")}
-                            data-tip={commandConnectionTooltip(commandConnection, hotkey.commandKeys)}
-                            aria-label={`Commands connected to ${commandConnection.name}${commandConnection.statusNote ? `, ${commandConnection.statusNote}` : commandConnection.detail ? `, ${commandConnection.detail}` : ""}. Open Command settings`}
-                          >
-                            <span className={"home-cmd-dot s-" + commandConnection.status} aria-hidden="true" />
-                            <span className="home-cmd-k">Commands</span>
-                            <span className="home-cmd-sep" aria-hidden="true">→</span>
-                            <span className="home-cmd-target">
-                              <BotLogo id={commandConnection.targetId} name={commandConnection.name} preset={commandConnection.preset} size={14} />
-                              <span className="home-cmd-name">{commandConnection.name}</span>
-                            </span>
-                            {(commandConnection.statusNote || commandConnection.detail) && (
-                              <span className={"home-cmd-meta" + (commandConnection.statusNote ? " warn" : "")}>
-                                {commandConnection.statusNote ?? commandConnection.detail}
-                              </span>
-                            )}
-                            {commandConnection.extraCount > 0 && (
-                              <span className="home-cmd-more">+{commandConnection.extraCount}</span>
-                            )}
-                            <span className="home-cmd-chev" aria-hidden="true"><Icons.chev /></span>
-                          </button>
-                          {filter === "command" && (
-                            <span className="home-cmd-hk">
-                              <Keys verb={hotkey.verb} keys={hotkey.commandKeys} size="inline" />
-                            </span>
-                          )}
-                        </div>
-                      )}
+                      <h1>{greeting()}{snap?.firstName ? `, ${snap.firstName}` : ""}.</h1>
                       {!query && isYoungVault(snap?.counts) && (
                         <HomeWelcome onOpenVault={openVault} onOpenSupport={() => openSettings("account")} />
                       )}

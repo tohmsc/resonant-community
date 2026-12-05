@@ -1,5 +1,15 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { byNewest, formatReleased, releasedOn, sharedWeightsOf } from "../modelCatalog";
+import {
+  byNewest,
+  combinedDownloadMB,
+  formatReleased,
+  meetingBackendOf,
+  parseSizeLabelMB,
+  releasedOn,
+  sharedWeightsOf,
+  speechBackendOf,
+} from "../modelCatalog";
 
 describe("model catalog", () => {
   it("sorts newest first and keeps undated models last, in order", () => {
@@ -26,5 +36,59 @@ describe("model catalog", () => {
   it("maps meeting backends to the dictation weights they share", () => {
     expect(sharedWeightsOf("qwen3")).toBe("qwen3-asr-0.6b");
     expect(sharedWeightsOf("deepgram")).toBeNull();
+    expect(meetingBackendOf("qwen3-asr-0.6b")).toBe("qwen3");
+    expect(meetingBackendOf("bark-3.0-clean")).toBeNull();
+  });
+
+  it("maps catalog dictation and meeting ids to typed speech backends", () => {
+    expect(speechBackendOf("parakeet-tdt-0.6b-v3")).toBe("parakeet");
+    expect(speechBackendOf("parakeet")).toBe("parakeet");
+    expect(speechBackendOf("nemotron-streaming-en-1120")).toBe("nemotron");
+    expect(speechBackendOf("qwen3-asr-0.6b")).toBe("qwen3");
+    expect(speechBackendOf("cohere")).toBe("cohere");
+    expect(speechBackendOf("bark-3.0-clean")).toBe("bark");
+    expect(speechBackendOf("unknown-id")).toBeNull();
+  });
+
+  it("parses grouped MB, decimal GB, comma GB, and built-in size labels", () => {
+    expect(parseSizeLabelMB("~600 MB")).toBe(600);
+    expect(parseSizeLabelMB("1,300 MB")).toBe(1300);
+    expect(parseSizeLabelMB("~1.3 GB")).toBe(1300);
+    expect(parseSizeLabelMB("1,3 GB")).toBe(1300);
+    expect(parseSizeLabelMB("Built-in")).toBe(0);
+    expect(parseSizeLabelMB("")).toBe(0);
+  });
+
+  it("deduplicates shared-weights downloads across both residency directions", () => {
+    expect(
+      combinedDownloadMB(
+        { id: "parakeet-tdt-0.6b-v3", sizeLabel: "~600 MB", isDownloaded: false },
+        { id: "parakeet", sizeLabel: "~600 MB", isDownloaded: false },
+      ),
+    ).toBe(600);
+    expect(
+      combinedDownloadMB(
+        { id: "parakeet-tdt-0.6b-v3", sizeLabel: "~600 MB", isDownloaded: true },
+        { id: "parakeet", sizeLabel: "~600 MB", isDownloaded: false },
+      ),
+    ).toBe(0);
+    expect(
+      combinedDownloadMB(
+        { id: "parakeet-tdt-0.6b-v3", sizeLabel: "~600 MB", isDownloaded: false },
+        { id: "parakeet", sizeLabel: "~600 MB", isDownloaded: true },
+      ),
+    ).toBe(0);
+    expect(
+      combinedDownloadMB(
+        { id: "parakeet-tdt-0.6b-v3", sizeLabel: "Built-in", isDownloaded: false },
+        { id: "parakeet", sizeLabel: "~600 MB", isDownloaded: false },
+      ),
+    ).toBe(600);
+    expect(
+      combinedDownloadMB(
+        { id: "parakeet-unified-en-1120", sizeLabel: "~600 MB", isDownloaded: false },
+        { id: "qwen3", sizeLabel: "~1.2 GB", isDownloaded: false },
+      ),
+    ).toBe(1800);
   });
 });

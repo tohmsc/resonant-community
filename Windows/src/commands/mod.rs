@@ -1412,15 +1412,35 @@ impl CommandWebhookSender {
                     steps: Vec::new(),
                     is_async_ack: false,
                 },
-                SingleResponseOutcome::AsyncAck(detail) => CommandStreamSummary {
-                    ok: true,
-                    status_code: Some(status),
-                    latency_ms,
-                    message: detail.unwrap_or_else(|| format!("Sent to {}", destination.name)),
-                    reply_text: None,
-                    steps: Vec::new(),
-                    is_async_ack: true,
-                },
+                SingleResponseOutcome::AsyncAck(detail) => {
+                    let clean_detail = detail.as_deref().map(str::trim).filter(|d| {
+                        !d.is_empty()
+                            && !matches!(
+                                d.to_ascii_lowercase().as_str(),
+                                "ok" | "accepted"
+                                    | "queued"
+                                    | "triggered"
+                                    | "received"
+                                    | "success"
+                                    | "succeeded"
+                                    | "started"
+                                    | "pending"
+                                    | "dispatched"
+                                    | "scheduled"
+                            )
+                    });
+                    CommandStreamSummary {
+                        ok: true,
+                        status_code: Some(status),
+                        latency_ms,
+                        message: clean_detail
+                            .map(|d| format!("{d} · {}", destination.name))
+                            .unwrap_or_else(|| format!("Sent to {}", destination.name)),
+                        reply_text: None,
+                        steps: Vec::new(),
+                        is_async_ack: true,
+                    }
+                }
                 SingleResponseOutcome::Error(err) => CommandStreamSummary {
                     ok: false,
                     status_code: Some(status),

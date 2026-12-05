@@ -487,16 +487,49 @@ pub fn parse_single_response(
             return SingleResponseOutcome::Reply(scrub_credentials(anthropic_text, secrets));
         }
 
-        let has_run_id =
-            first_str(&map, &["runId", "run_id", "jobId", "job_id", "taskId", "task_id"]).is_some();
+        let has_run_id = first_str(
+            &map,
+            &[
+                "id",
+                "runId",
+                "run_id",
+                "jobId",
+                "job_id",
+                "taskId",
+                "task_id",
+                "executionId",
+                "execution_id",
+                "automationRunId",
+                "requestId",
+                "request_id",
+            ],
+        )
+        .is_some();
         let status_lower = map
             .get("status")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase());
-        let is_ack_status = status_lower
-            .as_deref()
-            .is_some_and(|s| matches!(s, "queued" | "accepted" | "started" | "running" | "pending" | "ok"));
-        let is_ok_only = map.get("ok").and_then(Value::as_bool) == Some(true);
+        let is_ack_status = status_lower.as_deref().is_some_and(|s| {
+            matches!(
+                s,
+                "queued"
+                    | "accepted"
+                    | "started"
+                    | "running"
+                    | "pending"
+                    | "ok"
+                    | "triggered"
+                    | "received"
+                    | "dispatched"
+                    | "success"
+                    | "succeeded"
+                    | "scheduled"
+            )
+        });
+        let is_ok_only = map.get("ok").and_then(Value::as_bool) == Some(true)
+            || map.get("success").and_then(Value::as_bool) == Some(true)
+            || map.get("accepted").and_then(Value::as_bool) == Some(true)
+            || map.get("triggered").and_then(Value::as_bool) == Some(true);
 
         if let Some(reply) = first_str(
             &map,
@@ -509,11 +542,22 @@ pub fn parse_single_response(
             let msg_lower = msg.trim().to_ascii_lowercase();
             let is_trivial_ack_msg = matches!(
                 msg_lower.as_str(),
-                "ok" | "queued" | "accepted" | "started" | "received" | "dispatched" | "pending"
+                "ok" | "ok."
+                    | "queued"
+                    | "accepted"
+                    | "accepted."
+                    | "started"
+                    | "received"
+                    | "dispatched"
+                    | "pending"
+                    | "triggered"
+                    | "success"
+                    | "webhook received"
             );
-            if !(is_trivial_ack_msg && (has_run_id || is_ack_status || is_ok_only)) {
-                return SingleResponseOutcome::Reply(scrub_credentials(msg.trim(), secrets));
+            if is_trivial_ack_msg {
+                return SingleResponseOutcome::AsyncAck(None);
             }
+            return SingleResponseOutcome::Reply(scrub_credentials(msg.trim(), secrets));
         }
 
         if has_run_id || is_ack_status || is_ok_only {
@@ -523,6 +567,23 @@ pub fn parse_single_response(
         }
 
         return SingleResponseOutcome::Empty;
+    }
+
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        trimmed_lower.as_str(),
+        "ok" | "ok."
+            | "200 ok"
+            | "accepted"
+            | "accepted."
+            | "queued"
+            | "received"
+            | "triggered"
+            | "success"
+            | "started"
+            | "dispatched"
+    ) {
+        return SingleResponseOutcome::AsyncAck(None);
     }
 
     SingleResponseOutcome::Reply(scrub_credentials(trimmed, secrets))

@@ -1,0 +1,159 @@
+/* Settings design system (components/SettingsLayout.tsx).
+   Breadcrumb + back link, a 22px page title with one muted line, then sections:
+   title and line ABOVE a bordered card of divider-separated rows. Monochrome,
+   4px grid, styles.css tokens only; light and dark through --bg / --line. */
+
+/* ── page column ───────────────────────────────────────────────────────── */
+.content.is-settings { grid-template-columns: minmax(0, var(--doc-max)); }
+/* Speech Models and Indicators show tables and a stage, so they get the feed width. */
+.content.is-settings.is-wide { grid-template-columns: minmax(0, var(--col-max)); }
+.sl-shell { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+
+/* ── breadcrumb and back link ─────────────────────────────────────────── */
+.sl-top { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-2); margin: var(--s-2) 0 var(--s-5); }
+.sl-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0; margin: 0; padding: 0; list-style: none; font-size: 12.5px; line-height: 20px; color: var(--ink-3); }
+.sl-crumbs li { display: inline-flex; align-items: center; min-width: 0; }
+.sl-crumbs li + li::before { content: "/"; margin: 0 var(--s-2); color: var(--line-2); color: color-mix(in oklch, var(--ink-3) 45%, transparent); }
+.sl-crumbs li[aria-current] { color: var(--ink); font-weight: 500; }
+.sl-crumb { all: unset; box-sizing: border-box; border-radius: 4px; color: var(--ink-3); cursor: pointer; }
+.sl-crumb:hover { color: var(--ink); }
+.sl-crumb:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.sl-back {
+  all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1);
+  height: 24px; padding: 0 var(--s-2) 0 var(--s-1); margin-left: calc(-1 * var(--s-1)); border-radius: 6px;
+  font: 500 12.5px var(--sans); color: var(--ink-3); cursor: pointer;
+}
+.sl-back:hover { color: var(--ink); background: var(--line); }
+.sl-back:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.sl-back-ic { display: grid; place-items: center; }
+
+/* ── page header ───────────────────────────────────────────────────────── */
+.set-page .scr-head { align-items: flex-start; margin-bottom: var(--s-8); }
+.set-page .scr-head h1, .sl-head h1 { font: 600 22px/1.25 var(--sans); letter-spacing: -.025em; margin: 0; text-wrap: balance; }
+.set-page .scr-head .scr-sub { margin-top: var(--s-1); font-size: 13px; color: var(--ink-3); text-wrap: pretty; }
+.sl-head-actions { display: flex; align-items: center; gap: var(--s-2); flex: none; padding-top: var(--s-h); }
+
+/* ── sections ──────────────────────────────────────────────────────────── */
+.set-page .set-body { gap: var(--s-8); }
+.sl-sec { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-3); scroll-margin-top: var(--s-4); }
+.sl-sec-h { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s-4); min-width: 0; }
+.sl-sec-hw { min-width: 0; }
+.sl-sec-title { margin: 0; font: 600 14px/20px var(--sans); letter-spacing: -.012em; color: var(--ink); }
+.sl-sec-sub { margin: var(--s-h) 0 0; font-size: 12.5px; line-height: 18px; color: var(--ink-3); max-width: 64ch; text-wrap: pretty; }
+.sl-sec-act { display: flex; align-items: center; gap: var(--s-2); flex: none; }
+
+/* The card: one hairline, 12px corners, rows divided by hairlines. */
+.set-card.sl-card {
+  padding: 0 var(--s-4); border-radius: 12px;
+  background: var(--bg); box-shadow: none; border: 1px solid var(--line-2);
+}
+.theme-dark .set-card.sl-card, .theme-dark .aip-who-card { background: var(--bg-2); }
+@media (prefers-color-scheme: dark) { :root:not(.theme-light) .set-card.sl-card, :root:not(.theme-light) .aip-who-card { background: var(--bg-2); } }
+.sl-sec:has(> .danger-zone) .sl-sec-title { color: var(--live-text); }
+.set-card.sl-card.danger-zone { background: color-mix(in oklch, var(--live) 5%, var(--bg)); border-color: color-mix(in oklch, var(--live-text) 35%, transparent); }
+
+.set-card.sl-card .set,
+.set-card.sl-card .set:first-of-type,
+.set-card.sl-card .set:last-child { min-height: 60px; padding: 14px 0; }
+.set-card.sl-card .set b { font-weight: 500; line-height: 20px; }
+.set-card.sl-card .set small { margin-top: var(--s-h); font-size: 12.5px; line-height: 18px; max-width: 52ch; text-wrap: pretty; }
+/* Blocks that aren't rows (notes, lists, keyboards, hints) still breathe inside the card.
+   `.set-flush` opts out: tables and row lists that bring their own row padding. */
+.set-card.sl-card > :first-child:not(.set):not(.sl-nav-row):not(.set-embed, .set-flush) { margin-top: var(--s-4); }
+.set-card.sl-card > :last-child:not(.set):not(.sl-nav-row):not(.set-embed, .set-flush) { margin-bottom: var(--s-4); }
+.set-card.sl-card > .set-card-desc:first-child { margin-top: var(--s-4); }
+.set-card.sl-card > .set-warn { margin: 0 0 var(--s-4); }
+.set-card.sl-card > .set + .set-warn { margin-top: 0; }
+.set-card.sl-card > .set-card-desc { font-size: 12.5px; }
+
+/* A heading still inside a card (a sub-group) reads as a small title, not a label. */
+.set-page .set-card > .eyebrow:first-child,
+.set-page .set-card > .set-card-h .eyebrow,
+.set-page .set-card > .ins-card-head .eyebrow,
+.set-page .set-card > .notes-head .eyebrow {
+  display: block; font: 600 13px/20px var(--sans); letter-spacing: -.01em; text-transform: none; color: var(--ink);
+}
+.set-page .set-card:not(.sl-card) > .eyebrow:first-child { margin-bottom: var(--s-1); }
+.set-page .set-card.sl-card .wr-subblock > .eyebrow { font: 500 12px/18px var(--sans); letter-spacing: 0; text-transform: none; color: var(--ink-2); }
+
+/* Cards not (yet) inside a SettingsSection (disclosures, embedded editors) share the same surface. */
+.set-page .set-card:not(.sl-card) { background: var(--bg); box-shadow: none; border: 1px solid var(--line-2); }
+.theme-dark .set-page .set-card:not(.sl-card) { background: var(--bg-2); }
+@media (prefers-color-scheme: dark) { :root:not(.theme-light) .set-page .set-card:not(.sl-card) { background: var(--bg-2); } }
+.set-page .set-card.danger-zone:not(.sl-card) { background: color-mix(in oklch, var(--live) 5%, var(--bg)); }
+
+
+
+/* AI apps draws its own title block; it reads like every other page header. */
+.set-page .mcp-title h1 { font: 600 22px/1.25 var(--sans); letter-spacing: -.025em; margin: 0; }
+.set-page .mcp-title .scr-sub { margin-top: var(--s-1); color: var(--ink-3); }
+
+/* Indicators: the stage keeps its own rhythm; the rail is a titled section under it. */
+.mu .sl-sec + .sl-sec { margin-top: var(--s-8); }
+.mu-stage { gap: 0; }
+.mu-stage > .mu-wings { justify-self: start; }
+
+/* ── icon badge ────────────────────────────────────────────────────────── */
+.sl-ic {
+  flex: none; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center;
+  color: var(--ink-2); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line);
+}
+.sl-ic .ico { width: 15px; height: 15px; }
+
+/* ── nav rows (overview, links into other pages) ──────────────────────── */
+.sl-nav-row {
+  all: unset; box-sizing: border-box; display: flex; align-items: center; gap: var(--s-3);
+  width: calc(100% + 2 * var(--s-4)); min-height: 60px; margin: 0 calc(-1 * var(--s-4)); padding: var(--s-3) var(--s-4);
+  cursor: pointer; transition: background-color .12s ease-out;
+}
+.sl-nav-row + .sl-nav-row { box-shadow: inset 0 1px 0 var(--line); }
+.sl-nav-row:hover { background: var(--bg-3); }
+.theme-dark .sl-nav-row:hover { background: var(--line); }
+@media (prefers-color-scheme: dark) { :root:not(.theme-light) .sl-nav-row:hover { background: var(--line); } }
+.sl-nav-row:hover .sl-chev { color: var(--ink); translate: 2px 0; }
+.sl-nav-row:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; border-radius: 10px; }
+.sl-nav-row[aria-current] .sl-nav-w b { font-weight: 600; }
+.sl-nav-w { flex: 1; min-width: 0; display: grid; }
+.sl-nav-w b { font-weight: 500; line-height: 20px; color: var(--ink); }
+.sl-nav-w small { font-size: 12.5px; line-height: 18px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sl-nav-meta { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--ink-3); }
+.sl-chev { flex: none; display: grid; place-items: center; color: var(--ink-3); transition: translate .12s ease-out, color .12s; }
+.set-card.sl-card.sl-nav-card { overflow: hidden; }
+@media (prefers-reduced-motion: reduce) { .sl-nav-row:hover .sl-chev { translate: none; } }
+
+/* ── sidebar: search + groups ─────────────────────────────────────────── */
+.sl-search { margin: 0 0 var(--s-1); }
+.sl-search input[type="search"]::-webkit-search-cancel-button { display: none; }
+.sl-kbd {
+  flex: none; display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 var(--s-1); border-radius: 4px;
+  font: 500 11px/1 var(--mono); color: var(--ink-3); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.sl-search-x { all: unset; flex: none; width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; color: var(--ink-3); cursor: pointer; }
+.sl-search-x:hover { color: var(--ink); background: var(--line); }
+.sl-search-x:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.sl-search-x .ico { width: 12px; height: 12px; }
+.sl-side-head { all: unset; box-sizing: border-box; display: flex; align-items: center; height: 36px; padding: var(--s-4) var(--s-2) 0; border-radius: 6px; cursor: pointer; }
+.sl-side-head:hover .eyebrow { color: var(--ink); }
+.sl-side-head[aria-current] .eyebrow { color: var(--ink); }
+.sl-side-head:focus-visible { outline: 1.5px solid var(--ink); outline-offset: -1.5px; }
+.sl-side-group .nav-h { padding-top: var(--s-3); height: 32px; }
+.sl-side-hits .c { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sl-side-hits .ico { color: var(--ink-3); }
+.sl-side-empty { margin: var(--s-3) var(--s-2) 0; font-size: 12px; line-height: 1.45; color: var(--ink-3); }
+
+/* ── languages card ───────────────────────────────────────────────────── */
+.lp-seg { flex-wrap: wrap; justify-content: flex-end; }
+.lp-hint { display: flex; align-items: center; gap: var(--s-1); flex-wrap: wrap; }
+.lp-slots { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; justify-content: flex-end; }
+.lp-slot-k { font: 500 11px/1 var(--mono); color: var(--ink-3); }
+.lp-warn { display: flex; align-items: flex-start; gap: var(--s-2); }
+.lp-warn .mdl-tag { flex: none; }
+.set-card.sl-card > .set-warn.lp-warn { margin-top: 0; }
+
+/* ── narrow: controls go under their text ─────────────────────────────── */
+@container feed (max-width: 520px) {
+  .sl-sec-h { flex-direction: column; align-items: flex-start; gap: var(--s-2); }
+  .set-page .scr-head { flex-direction: column; gap: var(--s-3); }
+  .lp-slots, .lp-seg { justify-content: flex-start; }
+  .sl-nav-meta { display: none; }
+}

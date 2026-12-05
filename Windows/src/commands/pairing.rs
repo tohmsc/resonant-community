@@ -47,6 +47,7 @@ pub struct CommandPairingPayload {
     pub secret_hint: Option<String>,
     pub source: String,
     pub host: Option<String>,
+    pub verified_session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,6 +90,7 @@ struct InnerState {
     port: Option<u16>,
     active_session: Option<PairingSession>,
     pending_pairing: Option<PendingPairing>,
+    last_error: Option<String>,
     active_runs: HashMap<String, ActiveRunCallback>,
     on_paired: Option<Arc<dyn Fn(CommandPairingPayload) + Send + Sync>>,
     on_deeplink_url: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -142,6 +144,23 @@ fn default_preset_meta(preset: CommandWebhookPreset) -> (&'static str, CommandWe
     }
 }
 
+pub fn infer_preset_for_url(raw: &str) -> Option<CommandWebhookPreset> {
+    let (parsed, _, is_localhost) = validate_webhook_url(raw).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    if ((host == "api2.cursor.sh" || host.ends_with(".cursor.sh"))
+        && path.starts_with("/automations/webhook"))
+        || host == "hooks.grok.com"
+        || host.ends_with(".grok.com")
+    {
+        return Some(CommandWebhookPreset::Grokbot);
+    }
+    if is_localhost && (path.contains("/hooks/agent") || parsed.port() == Some(18789)) {
+        return Some(CommandWebhookPreset::Openclaw);
+    }
+    None
+}
+
 pub fn build_agent_setup_instructions(
     preset: CommandWebhookPreset,
     callback_url: &str,
@@ -162,6 +181,35 @@ pub fn build_agent_setup_instructions(
         }
         _ => r#"{"text": "..."}"#,
     };
+
+    if preset == CommandWebhookPreset::Grokbot {
+        let encoded_name = urlencoding_minimal(default_name);
+        if compact {
+            let mut line = format!(
+                "Connect this GrokBot webhook to Resonant. Resonant POSTs JSON {{\"text\":\"...\"}} with Bearer auth and treats HTTP 200 as delivered (no streaming or reply body needed). Do not include the webhook key in chat or the link. Reply with 2 short steps: (1) tell me to copy my Webhook key from the Webhook key field first, then (2) give me this link to reopen Resonant: {deep_link_url}&url=<encoded_webhook_url>&name={encoded_name} (or if custom links aren't clickable: {callback_url}?url=<encoded_webhook_url>&preset=grokbot&name={encoded_name})."
+            );
+            if line.chars().count() > 920 {
+                let truncated: String = line.chars().take(917).collect();
+                line = format!("{truncated}...");
+            }
+            return line;
+        }
+
+        return format!(
+            "Connect GrokBot to Resonant Command Mode:\n\n\
+1. Outbound trigger from Resonant\n\
+   - Resonant sends HTTP POST JSON {{\"text\": \"...\"}} with Authorization: Bearer <key> to your webhook URL.\n\
+   - HTTP 200 is treated as delivered (no streaming or reply body is expected).\n\n\
+2. Finish setup & reopen Resonant\n\
+   - Never put the webhook key in chat or inside the link.\n\
+   - Reply with 2 short steps:\n\
+     1) Tell me to copy the Webhook key from the Webhook key field first.\n\
+     2) Give me this clickable link to reopen Resonant:\n\
+        {deep_link_url}&url=<URL-encoded webhook URL>&name={encoded_name}\n\
+        or if custom-scheme links aren't clickable:\n\
+        {callback_url}?url=<URL-encoded webhook URL>&preset=grokbot&name={encoded_name}"
+        );
+    }
 
     if compact {
         let mut line = format!(
@@ -237,6 +285,7 @@ impl CommandCallbackCoordinator {
                 port: None,
                 active_session: None,
                 pending_pairing: None,
+                last_error: None,
                 active_runs: HashMap::new(),
                 on_paired: None,
                 on_deeplink_url: None,
@@ -334,6 +383,7 @@ impl CommandCallbackCoordinator {
             expires_at: expires_at_instant,
         });
         guard.pending_pairing = None;
+        guard.last_error = None;
 
         Ok(PairingStartInfo {
             session_id,
@@ -362,6 +412,7 @@ impl CommandCallbackCoordinator {
                     guard.pending_pairing = None;
                 }
             }
+            guard.last_error = None;
         }
     }
 
@@ -372,6 +423,44 @@ impl CommandCallbackCoordinator {
             guard.pending_pairing = None;
         }
         guard.pending_pairing.as_ref().map(|p| p.payload.clone())
+    }
+
+    pub fn pending_pairing_state(&self) -> (Option<CommandPairingPayload>, Option<String>) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return (None, None);
+        };
+        let now = Instant::now();
+        if guard.pending_pairing.as_ref().is_some_and(|p| p.expires_at <= now) {
+            guard.pending_pairing = None;
+        }
+        let err = guard.last_error.take();
+        (guard.pending_pairing.as_ref().map(|p| p.payload.clone()), err)
+    }
+
+    pub fn peek_pairing_secret(&self, session_id: &str, target_url: &str) -> Option<String> {
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let now = Instant::now();
+        if guard.pending_pairing.as_ref().is_some_and(|p| p.expires_at <= now) {
+            guard.pending_pairing = None;
+            return None;
+        }
+        let pending = guard.pending_pairing.as_ref()?;
+        if pending.payload.session_id != trimmed_sid {
+            return None;
+        }
+        let pending_origin = webhook_endpoint_origin(&pending.payload.url)?;
+        let target_origin = webhook_endpoint_origin(target_url)?;
+        if pending_origin != target_origin {
+            return None;
+        }
+        pending
+            .secret
+            .clone()
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn consume_pairing_secret(&self, session_id: &str, target_url: &str) -> Option<String> {
@@ -409,19 +498,31 @@ impl CommandCallbackCoordinator {
             if guard.pending_pairing.as_ref().is_some_and(|p| p.payload.session_id == session_id) {
                 guard.pending_pairing = None;
             }
+            guard.last_error = None;
         }
     }
 
     pub fn handle_deeplink_url(&self, raw_url: &str) -> Result<CommandPairingPayload, String> {
-        let parsed = Url::parse(raw_url.trim()).map_err(|_| "Invalid deep link URL.".to_string())?;
+        let parsed = match Url::parse(raw_url.trim()) {
+            Ok(p) => p,
+            Err(_) => {
+                let err = "Invalid deep link URL.".to_string();
+                record_pairing_error(&self.inner, &err);
+                return Err(err);
+            }
+        };
         let scheme = parsed.scheme().to_ascii_lowercase();
         if scheme != "resonant" && scheme != "resonantmac" && scheme != "resonant-dev" && scheme != "resonantmac-dev" {
-            return Err("Unsupported URL scheme.".to_string());
+            let err = "Unsupported URL scheme.".to_string();
+            record_pairing_error(&self.inner, &err);
+            return Err(err);
         }
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         let path = parsed.path().trim_matches('/').to_ascii_lowercase();
         if host != "commands" || path != "connect" {
-            return Err("Not a command pairing URL.".to_string());
+            let err = "Not a command pairing URL.".to_string();
+            record_pairing_error(&self.inner, &err);
+            return Err(err);
         }
 
         let mut query_map: HashMap<String, String> = HashMap::new();
@@ -443,10 +544,14 @@ impl CommandCallbackCoordinator {
         let raw_webhook_url = query_map
             .get("url")
             .or_else(|| query_map.get("webhookUrl"))
+            .or_else(|| query_map.get("webhook_url"))
+            .or_else(|| query_map.get("endpoint"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         if raw_webhook_url.is_empty() {
-            return Err("Missing webhook URL in connect link.".to_string());
+            let err = "Missing webhook URL in connect link.".to_string();
+            record_pairing_error(&self.inner, &err);
+            return Err(err);
         }
 
         let input = IncomingPairingFields {
@@ -463,7 +568,7 @@ impl CommandCallbackCoordinator {
             secret: None,
         };
 
-        complete_pairing_with_nonce(&self.inner, state_nonce, input, "deeplink")
+        complete_deeplink_pairing(&self.inner, state_nonce, input)
     }
 
     pub async fn register_run_callback(
@@ -549,11 +654,100 @@ struct IncomingPairingFields {
     secret: Option<String>,
 }
 
+fn record_pairing_error(inner: &Arc<Mutex<InnerState>>, msg: &str) {
+    if let Ok(mut guard) = inner.lock() {
+        guard.last_error = Some(msg.to_string());
+    }
+}
+
+fn build_pairing_payload(
+    session_id: String,
+    fallback_preset: CommandWebhookPreset,
+    host: String,
+    fields: &IncomingPairingFields,
+    allow_secret: bool,
+    source: &str,
+    verified_session: bool,
+) -> (CommandPairingPayload, Option<String>) {
+    let explicit_preset = fields
+        .preset
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(CommandWebhookPreset::from_wire);
+    let resolved_preset = explicit_preset
+        .or_else(|| infer_preset_for_url(&fields.url))
+        .unwrap_or(fallback_preset);
+    let (default_name, default_auth, default_payload) = default_preset_meta(resolved_preset);
+
+    let name = fields
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_name)
+        .to_string();
+    let auth_mode = fields
+        .auth_mode
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(CommandWebhookAuthMode::from_wire)
+        .unwrap_or(default_auth);
+    let payload_format = fields
+        .payload_format
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(CommandWebhookPayloadFormat::from_wire)
+        .unwrap_or(default_payload);
+
+    let secret_trimmed = if allow_secret {
+        fields
+            .secret
+            .as_deref()
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+
+    let payload = CommandPairingPayload {
+        session_id,
+        preset: resolved_preset.wire().to_string(),
+        name,
+        url: fields.url.trim().to_string(),
+        auth_mode: auth_mode.wire().to_string(),
+        auth_header_name: fields
+            .auth_header_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        signature_prefix: fields.signature_prefix.clone(),
+        payload_format: payload_format.wire().to_string(),
+        trigger_prefix: fields
+            .trigger_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        include_context: fields.include_context.unwrap_or(false),
+        has_secret: secret_trimmed.is_some(),
+        secret_hint: secret_trimmed.as_deref().and_then(key_hint),
+        source: source.to_string(),
+        host: Some(host),
+        verified_session,
+    };
+
+    (payload, secret_trimmed)
+}
+
 fn complete_pairing_with_nonce(
     inner: &Arc<Mutex<InnerState>>,
     nonce: &str,
     fields: IncomingPairingFields,
     source: &str,
+    consume_session: bool,
+    allow_secret: bool,
 ) -> Result<CommandPairingPayload, String> {
     let trimmed_nonce = nonce.trim();
     if trimmed_nonce.is_empty() {
@@ -576,73 +770,85 @@ fn complete_pairing_with_nonce(
             return Err("Invalid or expired pairing token.".to_string());
         }
 
-        let resolved_preset = fields
-            .preset
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(CommandWebhookPreset::from_wire)
-            .unwrap_or(session.preset);
-        let (default_name, default_auth, default_payload) = default_preset_meta(resolved_preset);
+        let (payload, secret_trimmed) = build_pairing_payload(
+            session.session_id.clone(),
+            session.preset,
+            host,
+            &fields,
+            allow_secret,
+            source,
+            true,
+        );
 
-        let name = fields
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_name)
-            .to_string();
-        let auth_mode = fields
-            .auth_mode
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(CommandWebhookAuthMode::from_wire)
-            .unwrap_or(default_auth);
-        let payload_format = fields
-            .payload_format
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(CommandWebhookPayloadFormat::from_wire)
-            .unwrap_or(default_payload);
-
-        let secret_trimmed = fields
-            .secret
-            .as_deref()
-            .map(|s| s.trim_matches([' ', '\t']))
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let payload = CommandPairingPayload {
-            session_id: session.session_id.clone(),
-            preset: resolved_preset.wire().to_string(),
-            name,
-            url: fields.url.trim().to_string(),
-            auth_mode: auth_mode.wire().to_string(),
-            auth_header_name: fields
-                .auth_header_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            signature_prefix: fields.signature_prefix.clone(),
-            payload_format: payload_format.wire().to_string(),
-            trigger_prefix: fields
-                .trigger_prefix
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            include_context: fields.include_context.unwrap_or(false),
-            has_secret: secret_trimmed.is_some(),
-            secret_hint: secret_trimmed.as_deref().and_then(key_hint),
-            source: source.to_string(),
-            host: Some(host),
-        };
-
-        // Single-use nonce consumed upon valid completion; pending payload remains until saved/cancelled.
-        guard.active_session = None;
+        if consume_session {
+            // Single-use nonce consumed upon valid POST pairing; pending payload remains until saved/cancelled.
+            guard.active_session = None;
+        }
+        guard.last_error = None;
         guard.pending_pairing = Some(PendingPairing {
             payload: payload.clone(),
             secret: secret_trimmed,
+            expires_at: now + PAIRING_TTL,
+        });
+
+        (payload, guard.on_paired.clone())
+    };
+
+    if let Some(callback) = cb {
+        callback(payload.clone());
+    }
+    Ok(payload)
+}
+
+fn complete_deeplink_pairing(
+    inner: &Arc<Mutex<InnerState>>,
+    nonce: &str,
+    fields: IncomingPairingFields,
+) -> Result<CommandPairingPayload, String> {
+    let (_, host, _) = match validate_webhook_url(&fields.url) {
+        Ok(v) => v,
+        Err(err) => {
+            record_pairing_error(inner, &err);
+            return Err(err);
+        }
+    };
+
+    let trimmed_nonce = nonce.trim();
+    let (payload, cb) = {
+        let mut guard = inner.lock().map_err(|_| "Internal lock error.".to_string())?;
+        let now = Instant::now();
+        if guard.active_session.as_ref().is_some_and(|s| s.expires_at <= now) {
+            guard.active_session = None;
+        }
+        let matched = guard
+            .active_session
+            .as_ref()
+            .filter(|s| !trimmed_nonce.is_empty() && constant_time_eq(trimmed_nonce.as_bytes(), s.nonce.as_bytes()))
+            .cloned();
+
+        let (session_id, fallback_preset, verified) = match matched {
+            Some(s) => (s.session_id, s.preset, true),
+            None => (
+                format!("link-{}", Uuid::new_v4().to_string().to_lowercase()),
+                CommandWebhookPreset::Custom,
+                false,
+            ),
+        };
+
+        let (payload, _) = build_pairing_payload(
+            session_id,
+            fallback_preset,
+            host,
+            &fields,
+            false,
+            "deeplink",
+            verified,
+        );
+
+        guard.last_error = None;
+        guard.pending_pairing = Some(PendingPairing {
+            payload: payload.clone(),
+            secret: None,
             expires_at: now + PAIRING_TTL,
         });
 
@@ -680,7 +886,7 @@ async fn post_pairing(
             Json(json!({ "ok": false, "error": "Invalid JSON pairing payload." })),
         );
     };
-    match complete_pairing_with_nonce(&inner, &nonce, fields, "loopback-post") {
+    match complete_pairing_with_nonce(&inner, &nonce, fields, "loopback-post", true, true) {
         Ok(payload) => (
             StatusCode::OK,
             Json(json!({
@@ -708,6 +914,8 @@ async fn get_pairing(
     let raw_url = query
         .get("url")
         .or_else(|| query.get("webhookUrl"))
+        .or_else(|| query.get("webhook_url"))
+        .or_else(|| query.get("endpoint"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     if raw_url.is_empty() {
@@ -730,10 +938,10 @@ async fn get_pairing(
         secret: None,
     };
 
-    match complete_pairing_with_nonce(&inner, &nonce, fields, "loopback-link") {
+    match complete_pairing_with_nonce(&inner, &nonce, fields, "loopback-link", false, false) {
         Ok(_) => (
             StatusCode::OK,
-            Html("<!doctype html><html><body style='font-family:system-ui;background:#111318;color:#f5f6f8;padding:32px'><h2>Connected — returning to Resonant</h2><p>Review and confirm the webhook inside Resonant. You can close this tab.</p><script>setTimeout(function(){try{window.close();}catch(_e){}},400);</script></body></html>".to_string()),
+            Html("<!doctype html><html><body style='font-family:system-ui;background:#111318;color:#f5f6f8;padding:32px'><h2>Connected — switched back to Resonant</h2><p>Paste your Webhook key inside Resonant to finish. You can close this tab.</p><script>setTimeout(function(){try{window.close();}catch(_e){}},400);</script></body></html>".to_string()),
         ),
         Err(err) => {
             let escaped = err
@@ -910,6 +1118,24 @@ mod tests {
             .unwrap();
         assert_eq!(reuse_resp.status(), 401);
 
+        // Non-destructive peek is origin-bound
+        assert_eq!(
+            coord.peek_pairing_secret(&start.session_id, "https://evil.example.com/steal"),
+            None
+        );
+        assert_eq!(
+            coord
+                .peek_pairing_secret(&start.session_id, "https://hooks.grok.com/routines/r1")
+                .as_deref(),
+            Some("sk-grok-secret-9999")
+        );
+        assert_eq!(
+            coord
+                .peek_pairing_secret(&start.session_id, "https://hooks.grok.com/routines/r1")
+                .as_deref(),
+            Some("sk-grok-secret-9999")
+        );
+
         // Mismatched origin must NOT consume the secret
         assert_eq!(
             coord.consume_pairing_secret(&start.session_id, "https://evil.example.com/steal"),
@@ -924,18 +1150,33 @@ mod tests {
 
         // Deep link flow with nonce validation (no secrets allowed from URL)
         let start2 = coord.start_pairing(CommandWebhookPreset::Openclaw, &rt).await.unwrap();
-        let bad_dl = coord.handle_deeplink_url("resonant://commands/connect?state=bad&url=https://hooks.example.com/a");
-        assert!(bad_dl.is_err());
+        let bad_scheme_or_http = coord.handle_deeplink_url("resonant://commands/connect?state=bad&url=http://insecure.example.com/a");
+        assert!(bad_scheme_or_http.is_err());
+        let (_, recorded_err) = coord.pending_pairing_state();
+        assert!(recorded_err.is_some());
 
-        let good_dl = coord.handle_deeplink_url(&format!(
+        let unverified_grok = coord.handle_deeplink_url("resonant://commands/connect?url=https%3A%2F%2Fapi2.cursor.sh%2Fautomations%2Fwebhook%2Fabc");
+        let unverified_payload = unverified_grok.unwrap();
+        assert!(!unverified_payload.verified_session);
+        assert_eq!(unverified_payload.preset, "grokbot");
+        assert_eq!(unverified_payload.auth_mode, "bearer");
+        assert_eq!(unverified_payload.payload_format, "text");
+
+        let dl_uri = format!(
             "{}&url=http%3A%2F%2F127.0.0.1%3A18789%2Fhooks%2Fagent&name=MyClaw&secret=leaked-in-url",
             start2.deep_link_url
-        )).unwrap();
+        );
+        let good_dl = coord.handle_deeplink_url(&dl_uri).unwrap();
         assert_eq!(good_dl.name, "MyClaw");
         assert!(!good_dl.has_secret);
         assert_eq!(good_dl.source, "deeplink");
+        assert!(good_dl.verified_session);
 
-        // GET callback returns HTML and stores pending without secret
+        // Clicking a verified deep link a second time before saving keeps working
+        let second_click = coord.handle_deeplink_url(&dl_uri).unwrap();
+        assert!(second_click.verified_session);
+
+        // GET callback returns HTML and stores pending without secret, and repeats cleanly
         let start3 = coord.start_pairing(CommandWebhookPreset::Custom, &rt).await.unwrap();
         let get_resp = client
             .get(format!("{}?url=https://example.com/hook&name=CustomBot", start3.callback_url))
@@ -946,6 +1187,13 @@ mod tests {
         let html = get_resp.text().await.unwrap();
         assert!(html.contains("Connected"));
         assert_eq!(coord.pending_pairing().unwrap().source, "loopback-link");
+
+        let get_resp_2 = client
+            .get(format!("{}?url=https://example.com/hook&name=CustomBot", start3.callback_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp_2.status(), 200);
     }
 
     #[tokio::test]

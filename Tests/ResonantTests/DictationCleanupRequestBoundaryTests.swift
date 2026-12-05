@@ -205,6 +205,88 @@ final class DictationCleanupRequestBoundaryTests: XCTestCase {
         XCTAssertFalse(copy.localizedCaseInsensitiveContains("private"))
     }
 
+    func testDirectAICleanupPathUsesClosedTokensWithoutLeakingModelLabels() {
+        let samples: [(label: String, expected: String)] = [
+            ("Apple Intelligence (On-device)", "direct_ai:apple_intelligence"),
+            ("Ollama · llama3.2:latest", "direct_ai:local_ai"),
+            ("LM Studio · custom-gguf-path", "direct_ai:local_ai"),
+            ("Claude Code (Subscription)", "direct_ai:subscription_cli"),
+            ("Codex CLI (Subscription)", "direct_ai:subscription_cli"),
+            ("Gemini CLI (Subscription)", "direct_ai:subscription_cli"),
+            ("Anthropic · claude-sonnet-4-6", "direct_ai:byok"),
+            ("OpenAI · ft:internal-org:model-42", "direct_ai:byok"),
+            ("Google Gemini · gemini-2.5-flash", "direct_ai:byok"),
+            ("OpenRouter · acme/private-model", "direct_ai:byok"),
+            ("Custom (OpenAI-compatible) · https://corp.internal/v1", "direct_ai:custom"),
+            ("Unknown Engine / secret-host", "direct_ai:other"),
+        ]
+
+        let allowedTokens: Set<String> = [
+            "direct_ai:apple_intelligence",
+            "direct_ai:local_ai",
+            "direct_ai:subscription_cli",
+            "direct_ai:byok",
+            "direct_ai:custom",
+            "direct_ai:other",
+        ]
+
+        for sample in samples {
+            let mapped = DictationCleanupPipeline.closedDirectAICleanupPath(for: sample.label)
+            XCTAssertEqual(mapped, sample.expected, "Unexpected mapping for \(sample.label)")
+            XCTAssertTrue(allowedTokens.contains(mapped))
+            XCTAssertFalse(mapped.contains("·"))
+            XCTAssertFalse(mapped.contains("internal"))
+            XCTAssertFalse(mapped.contains("secret"))
+        }
+    }
+
+    func testDirectAICleanupPipelineEmitsClosedPathInTrace() async {
+        let raw = "Um, let's check the quarterly budget numbers before Friday's meeting and send an update to Sarah."
+        let cleaned = "Let's check the quarterly budget numbers before Friday's meeting and send an update to Sarah."
+        var pipeline = DictationCleanupPipeline(
+            convexClient: makeClient(),
+            cloudProcessingEnabled: false,
+            lowLatencyMode: false,
+            isLoggedIn: false,
+            hasUnlimitedAccess: false,
+            isProEntitlement: false,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        pipeline.directAICleanupProvider = { _, _, _ in
+            (text: cleaned, engineLabel: "OpenAI · ft:secret-client-model")
+        }
+
+        let result = TranscriptionResult(
+            text: raw,
+            rawTranscript: raw,
+            duration: 4.0,
+            captureDiagnostics: nil,
+            recordingURL: nil,
+            selectedText: nil,
+            selectedRange: nil,
+            targetApp: "Notes",
+            targetBundleId: "com.apple.Notes",
+            windowTitle: "Notes",
+            browserURL: nil,
+            codeFileName: nil,
+            slackRecipient: nil,
+            focusedFieldContent: nil,
+            visibleTextSnippets: nil,
+            contextPacket: nil
+        )
+
+        let outcome = await pipeline.resolve(
+            transcript: raw,
+            result: result,
+            emailMode: .nonEmail
+        )
+
+        XCTAssertEqual(outcome.cleanup.status, .accepted)
+        XCTAssertEqual(outcome.cleanup.path, "direct_ai:byok")
+        XCTAssertFalse(outcome.cleanup.path?.contains("secret-client-model") ?? true)
+    }
+
     private func makeClient() -> ConvexClient {
         let authManager = AuthManager()
         authManager.userId = "cloud-consent-test-user"

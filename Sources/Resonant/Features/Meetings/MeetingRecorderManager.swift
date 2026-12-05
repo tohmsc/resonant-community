@@ -11,10 +11,22 @@ import SwiftData
 @MainActor
 @Observable
 final class MeetingRecorderManager {
+    struct RecoveredSessionRecord: Sendable, Equatable {
+        let id: UUID
+        let startedAt: Date
+        let endedAt: Date
+        let markdownPath: String
+        let syncUpdatedAt: Date?
+        let sourceDeviceID: String?
+        let deletionEpoch: UInt64?
+    }
+
     struct RecoveryResult: Sendable, Equatable {
         var recoveredCount = 0
         var missingCount = 0
         var recoveredWordCount = 0
+        var recoveredSessionIDs: [UUID] = []
+        var recoveredSessions: [RecoveredSessionRecord] = []
     }
 
     // MARK: - Callbacks (wired by AppState)
@@ -31,6 +43,9 @@ final class MeetingRecorderManager {
     var deepgramCredentialsProvider: ((UUID?) -> MeetingDeepgramBackend.CredentialsProvider)?
     var onSessionStarted: ((MeetingSessionInfo) async -> Void)?
     var onSessionEnded: ((CompletedMeetingSession) async -> Void)?
+    /// Durable persistence handler returning whether metadata + archive Markdown succeeded;
+    /// when `false`, active JSONL is preserved for orphan recovery.
+    var onSessionEndedDidPersist: ((CompletedMeetingSession) async -> Bool)?
     /// Optional durable-outcome callback for `importAudioFile(...)`. When set, its return value
     /// determines whether `importAudioFile` succeeded (false retains staging audio & retry state).
     var onImportSessionEnded: ((CompletedMeetingSession) async -> Bool)?
@@ -106,12 +121,27 @@ final class MeetingRecorderManager {
 
     func effectiveRecordingElapsed(now: Date = Date()) -> TimeInterval {
         guard isRecording, let start = recordingStartedAt else { return 0 }
+        let segmentStart = segmentRecordingStartedAt ?? start
         let activePause = isPaused ? (pauseStartedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0) : 0
-        return max(0, now.timeIntervalSince(start) - pausedDurationSeconds - activePause)
+        let segmentElapsed = max(0, now.timeIntervalSince(segmentStart) - pausedDurationSeconds - activePause)
+        return priorRecordedSeconds + segmentElapsed
     }
 
     var isSystemAudioSilent: Bool {
         systemAudioSilentSince != nil
+    }
+
+    var isSystemAudioQuietOrSilent: Bool {
+        if systemAudioSilentSince != nil { return true }
+        guard let lastSystemAudibleAt else { return false }
+        return Date().timeIntervalSince(lastSystemAudibleAt) >= MeetingAutoStopEvaluator.silentCallSpeechGrace
+    }
+
+    func secondsOfContinuousSilence(now: Date = Date()) -> TimeInterval? {
+        guard isRecording, !isPaused, let lastActivity = lastContinuousAudioActivityAt else {
+            return nil
+        }
+        return max(0, now.timeIntervalSince(lastActivity))
     }
 
     func secondsSinceLastUtterance(now: Date = Date()) -> TimeInterval? {
@@ -129,10 +159,17 @@ final class MeetingRecorderManager {
     private var elapsedTimerTask: Task<Void, Never>?
     private var lifecycle = MeetingSessionLifecycle()
     private var finalizationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private let lingeringTranscriberTasksCount = OSAllocatedUnfairLock(initialState: 0)
+    var hasUnexitedBackgroundInferenceTasks: Bool {
+        lingeringTranscriberTasksCount.withLock { $0 > 0 }
+    }
     private var workspaceClearPrepared = false
     private var pauseStartedAt: Date?
     private var pauseStartedUptime: TimeInterval?
     private var startupCompletedPauseIntervals: [(start: TimeInterval, end: TimeInterval)] = []
+    private var isMicMutedForDictation = false
+    private var lastSystemAudibleAt: Date?
+    private var lastContinuousAudioActivityAt: Date?
     private var engineHasStarted = false
     private var sessionRecordsSavedAudio = false
     private var activeSpeakerObserver: MeetingActiveSpeakerObserver?
@@ -143,6 +180,29 @@ final class MeetingRecorderManager {
     private var lastAutoMicrophoneSwitchAt: Date?
     private var micSilenceStartedAt: Date?
     private var isEvaluatingAutoMicrophoneSwitch = false
+    private var priorRecordedSeconds: TimeInterval = 0
+    private var segmentRecordingStartedAt: Date?
+    private var priorUtteranceCount = 0
+    private var priorSpeakerAliases: MeetingSpeakerAliasMap = [:]
+    private var priorAudioURL: URL?
+    private var isContinuationSession = false
+    private var continuationIsOfflineSyncOnly = false
+    private var continuationPriorDeletionEpoch: UInt64?
+    private var continuationPriorSyncUpdatedAt: Date?
+    private var continuationPriorSourceDeviceID: String?
+
+    private func resetContinuationState() {
+        priorRecordedSeconds = 0
+        segmentRecordingStartedAt = nil
+        priorUtteranceCount = 0
+        priorSpeakerAliases = [:]
+        priorAudioURL = nil
+        isContinuationSession = false
+        continuationIsOfflineSyncOnly = false
+        continuationPriorDeletionEpoch = nil
+        continuationPriorSyncUpdatedAt = nil
+        continuationPriorSourceDeviceID = nil
+    }
 
     private static let autoSwitchMicActiveThreshold: Float = 0.005
     private static let micSilenceReRouteDelaySeconds: TimeInterval = 6
@@ -158,6 +218,7 @@ final class MeetingRecorderManager {
 
     var importOverridesForTesting: ImportPipelineOverrides?
     var finalizeTeardownPolicyForTesting: MeetingTranscriptionEngine.TeardownPolicy = .finalize()
+    var terminationTeardownPolicyForTesting: MeetingTranscriptionEngine.TeardownPolicy = .applicationTermination()
     var beforeOrphanRecoveryDatabaseWriteForTesting: (@MainActor (UUID) async -> Void)?
     var sessionWriterForTesting: MeetingSessionWriter? { sessionWriter }
     var engineForTesting: MeetingTranscriptionEngine? { engine }
@@ -243,7 +304,8 @@ final class MeetingRecorderManager {
 
     func seedNotepadForSessionStart(
         initialLiveNotes: String,
-        initialPostMeetingNotes: String
+        initialPostMeetingNotes: String,
+        initialBookmarks: [MeetingBookmark] = []
     ) {
         notepad.onChange = nil
         notepad.clear()
@@ -252,6 +314,9 @@ final class MeetingRecorderManager {
                 liveNotes: initialLiveNotes,
                 postMeetingNotes: initialPostMeetingNotes
             )
+        }
+        if !initialBookmarks.isEmpty {
+            notepad.bookmarks = initialBookmarks
         }
     }
 
@@ -270,6 +335,7 @@ final class MeetingRecorderManager {
         initialLiveNotes: String = "",
         initialPostMeetingNotes: String = "",
         selectedTemplateID: String? = nil,
+        continuation: MeetingContinuationSeed? = nil,
         shouldContinue: @escaping @MainActor @Sendable () -> Bool = { true }
     ) async {
         guard !workspaceClearPrepared, shouldContinue() else { return }
@@ -300,6 +366,9 @@ final class MeetingRecorderManager {
         }
 
         let now = Date()
+        let effectiveStartedAt = continuation?.originalStartedAt ?? now
+        let isContinuation = continuation != nil
+        let initialPriorUtterances = continuation?.priorUtterances ?? []
         let sessionStartedUptime = ProcessInfo.processInfo.systemUptime
         let transcriptionBackendAtStart = SettingsManager.shared.meetingTranscriptionBackend.rawValue
         let resolvedCaptureMode = captureModeOverride ?? MeetingCaptureMode.resolve(
@@ -310,7 +379,7 @@ final class MeetingRecorderManager {
         // Create JSONL writer
         let writer: MeetingSessionWriter
         do {
-            writer = try MeetingSessionWriter(sessionID: sessionID)
+            writer = try MeetingSessionWriter(sessionID: sessionID, initialUtterances: initialPriorUtterances)
         } catch {
             log.error("Failed to create session writer: \(error.localizedDescription)")
             onError?("Could not start meeting recording.")
@@ -362,6 +431,7 @@ final class MeetingRecorderManager {
         let jsonlRelativePath = await writer.relativePath
         guard shouldContinue(), !workspaceClearPrepared else {
             lifecycle.markStartFailed()
+            resetContinuationState()
             await drainUtteranceAppendQueue()
             sessionRecordsSavedAudio = false
             _ = await writer.close()
@@ -374,7 +444,7 @@ final class MeetingRecorderManager {
 
         let info = MeetingSessionInfo(
             id: sessionID,
-            startedAt: now,
+            startedAt: effectiveStartedAt,
             detectedApp: detectedApp,
             suggestedTitle: (
                 suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -386,11 +456,27 @@ final class MeetingRecorderManager {
             jsonlRelativePath: jsonlRelativePath,
             jsonlURL: AppSupportPaths.resonantRoot()
                 .appendingPathComponent(jsonlRelativePath),
-            selectedTemplateID: selectedTemplateID
+            selectedTemplateID: selectedTemplateID,
+            isContinuation: isContinuation,
+            isOfflineSyncOnly: continuation?.isOfflineSyncOnly == true,
+            priorDeletionEpoch: continuation?.priorDeletionEpoch,
+            priorSyncUpdatedAt: continuation?.priorSyncUpdatedAt,
+            priorSourceDeviceID: continuation?.priorSourceDeviceID
         )
 
+        isContinuationSession = isContinuation
+        continuationIsOfflineSyncOnly = continuation?.isOfflineSyncOnly == true
+        continuationPriorDeletionEpoch = continuation?.priorDeletionEpoch
+        continuationPriorSyncUpdatedAt = continuation?.priorSyncUpdatedAt
+        continuationPriorSourceDeviceID = continuation?.priorSourceDeviceID
+        segmentRecordingStartedAt = now
+        priorRecordedSeconds = continuation?.priorRecordedSeconds ?? 0
+        priorUtteranceCount = initialPriorUtterances.count
+        priorSpeakerAliases = continuation?.priorSpeakerAliases ?? [:]
+        priorAudioURL = continuation?.priorAudioURL
+
         lifecycle.markRecordingStarted(info)
-        liveUtterances = []
+        liveUtterances = Array(initialPriorUtterances.suffix(Self.liveUtteranceLimit))
         activeMicrophoneUID = nil
         activeMicrophoneName = nil
         activeMicrophoneUsesSystemDefault = true
@@ -404,13 +490,14 @@ final class MeetingRecorderManager {
         pauseStartedUptime = nil
         startupCompletedPauseIntervals = []
         engineHasStarted = false
-        displayedElapsedSeconds = 0
+        displayedElapsedSeconds = priorRecordedSeconds
         self.selectedTemplateID = selectedTemplateID
         liveEchoFilter.reset()
         liveAudioMeter.reset()
         seedNotepadForSessionStart(
             initialLiveNotes: initialLiveNotes,
-            initialPostMeetingNotes: initialPostMeetingNotes
+            initialPostMeetingNotes: initialPostMeetingNotes,
+            initialBookmarks: continuation?.priorBookmarks ?? []
         )
 
         // Start transcription engine
@@ -491,6 +578,7 @@ final class MeetingRecorderManager {
                 captureMode: resolvedCaptureMode,
                 sessionStartedAt: now,
                 sessionStartedUptime: sessionStartedUptime,
+                baseMediaOffsetSeconds: continuation?.effectiveBaseMediaOffsetSeconds ?? 0,
                 initiallyPaused: isPaused,
                 initialPauseStartedUptime: pauseStartedUptime,
                 completedInitialPauseIntervals: startupCompletedPauseIntervals,
@@ -503,6 +591,7 @@ final class MeetingRecorderManager {
             if transcriptionEngine.isPaused != isPaused {
                 transcriptionEngine.setPaused(isPaused)
             }
+            transcriptionEngine.setMicMutedForDictation(isMicMutedForDictation)
             if workspaceClearPrepared || !shouldContinue() {
                 await discardSession()
                 return
@@ -515,6 +604,7 @@ final class MeetingRecorderManager {
             let shouldReportFailure = shouldContinue() && !workspaceClearPrepared
             log.error("Failed to start transcription: \(error.localizedDescription)")
             lifecycle.markStartFailed()
+            resetContinuationState()
             stopMicrophoneAutoRoutingMonitor()
             activeMicrophoneUID = nil
             activeMicrophoneName = nil
@@ -524,6 +614,9 @@ final class MeetingRecorderManager {
             systemAudioStatus = "System audio"
             captureMode = .onlineCall
             isPaused = false
+            isMicMutedForDictation = false
+            lastSystemAudibleAt = nil
+            lastContinuousAudioActivityAt = nil
             pausedDurationSeconds = 0
             pauseStartedAt = nil
             pauseStartedUptime = nil
@@ -536,7 +629,15 @@ final class MeetingRecorderManager {
             displayedElapsedSeconds = 0
             liveEchoFilter.reset()
             liveAudioMeter.reset()
-            _ = await transcriptionEngine.teardown(policy: .discard())
+            _ = await transcriptionEngine.teardown(
+                policy: .discard(),
+                onLingeringTasksRegistered: { [lingeringTranscriberTasksCount] in
+                    lingeringTranscriberTasksCount.withLock { $0 += 1 }
+                },
+                onLingeringTasksExited: { [lingeringTranscriberTasksCount] in
+                    lingeringTranscriberTasksCount.withLock { $0 = max(0, $0 - 1) }
+                }
+            )
             engine = nil
             await drainUtteranceAppendQueue()
             if let writer = sessionWriter {
@@ -577,12 +678,24 @@ final class MeetingRecorderManager {
         }
 
         // Elapsed timer for live pill & companion header
+        lastSystemAudibleAt = Date()
+        lastContinuousAudioActivityAt = Date()
         elapsedTimerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.isRecording else { break }
                 if !self.isPaused {
-                    self.displayedElapsedSeconds = self.effectiveRecordingElapsed()
+                    let tickNow = Date()
+                    self.displayedElapsedSeconds = self.effectiveRecordingElapsed(now: tickNow)
+                    if let engine = self.engine {
+                        if engine.systemLevel > 0.005 {
+                            self.lastSystemAudibleAt = tickNow
+                            self.lastContinuousAudioActivityAt = tickNow
+                        }
+                        if engine.micLevel > 0.01 {
+                            self.lastContinuousAudioActivityAt = tickNow
+                        }
+                    }
                     await self.checkSilentMicrophoneAutoReRouteIfNeeded()
                 } else {
                     self.micSilenceStartedAt = nil
@@ -620,11 +733,19 @@ final class MeetingRecorderManager {
         pauseStartedAt = nil
         pauseStartedUptime = nil
         isPaused = false
-        displayedElapsedSeconds = effectiveRecordingElapsed()
+        let resumedNow = Date()
+        lastSystemAudibleAt = resumedNow
+        lastContinuousAudioActivityAt = resumedNow
+        displayedElapsedSeconds = effectiveRecordingElapsed(now: resumedNow)
         engine?.setPaused(false)
         activeSpeakerObserver?.setPaused(false, uptime: nowUptime)
         liveAudioMeter.setPaused(false)
         log.info("Meeting recording resumed")
+    }
+
+    func setMicMutedForDictation(_ muted: Bool) {
+        isMicMutedForDictation = muted
+        engine?.setMicMutedForDictation(muted)
     }
 
     @discardableResult
@@ -649,7 +770,7 @@ final class MeetingRecorderManager {
         _ = lifecycle.updateActiveTemplateID(templateID)
     }
 
-    func endSession() async {
+    func endSession(forTermination: Bool = false) async {
         guard let session = lifecycle.beginEndingSession() else {
             // Defensive cleanup even if state is inconsistent
             notifyCaptureStateIdleIfNeeded()
@@ -663,6 +784,17 @@ final class MeetingRecorderManager {
         }
         let totalPaused = pausedDurationSeconds
         let currentTemplateID = session.selectedTemplateID ?? selectedTemplateID
+        let wasContinuation = isContinuationSession
+        let capturedContinuationIsOfflineSyncOnly = continuationIsOfflineSyncOnly
+        let capturedContinuationPriorDeletionEpoch = continuationPriorDeletionEpoch ?? session.priorDeletionEpoch
+        let capturedContinuationPriorSyncUpdatedAt = continuationPriorSyncUpdatedAt ?? session.priorSyncUpdatedAt
+        let capturedContinuationPriorSourceDeviceID = continuationPriorSourceDeviceID ?? session.priorSourceDeviceID
+        let segmentStart = segmentRecordingStartedAt ?? stopDate
+        let capturedPriorSeconds = priorRecordedSeconds
+        let capturedPriorUtteranceCount = priorUtteranceCount
+        let capturedPriorAliases = priorSpeakerAliases
+        let capturedPriorAudioURL = priorAudioURL
+        resetContinuationState()
 
         // Stop elapsed timer, active-speaker observer & auto-routing monitor
         let uiObservations = activeSpeakerObserver?.stopAndSnapshot() ?? []
@@ -682,7 +814,17 @@ final class MeetingRecorderManager {
         // Teardown transcription engine (strict order: drain accepted speech before closing writer)
         let teardownReport: MeetingTranscriptionEngine.TeardownReport
         if let transcriptionEngine = engine {
-            teardownReport = await transcriptionEngine.teardown(policy: finalizeTeardownPolicyForTesting)
+            let policy = forTermination ? terminationTeardownPolicyForTesting : finalizeTeardownPolicyForTesting
+            teardownReport = await transcriptionEngine.teardown(
+                policy: policy,
+                awaitResourceRelease: forTermination,
+                onLingeringTasksRegistered: { [lingeringTranscriberTasksCount] in
+                    lingeringTranscriberTasksCount.withLock { $0 += 1 }
+                },
+                onLingeringTasksExited: { [lingeringTranscriberTasksCount] in
+                    lingeringTranscriberTasksCount.withLock { $0 = max(0, $0 - 1) }
+                }
+            )
         } else {
             teardownReport = MeetingTranscriptionEngine.TeardownReport(
                 completedCleanly: true,
@@ -710,8 +852,8 @@ final class MeetingRecorderManager {
         let expectedAudio = saveAudio && audioRecorder != nil
         let finishedRecording = await audioRecorder?.finishWithStems(retainMix: saveAudio)
         defer { finishedRecording?.cleanupStems() }
-        let recordingURL = saveAudio ? finishedRecording?.mixURL : nil
-        let shouldDeleteRecordingAfterSave = recordingURL != nil
+        var recordingURL = saveAudio ? finishedRecording?.mixURL : nil
+        var shouldDeleteRecordingAfterSave = recordingURL != nil
         if expectedAudio && recordingURL == nil {
             // Init succeeded but finish() dropped the file — the recorder's
             // onCaptureFailed already fired for write/mix errors. This branch
@@ -720,24 +862,94 @@ final class MeetingRecorderManager {
             onWarning?("Meeting audio was not saved. Recording captured no audio.")
         }
 
+        if wasContinuation,
+           let priorAudio = capturedPriorAudioURL,
+           FileManager.default.fileExists(atPath: priorAudio.path),
+           let newMixURL = recordingURL {
+            let audioDir = AppSupportPaths.resonantRoot()
+                .appendingPathComponent("meetings-active/audio", isDirectory: true)
+            let combinedURL = audioDir
+                .appendingPathComponent("\(session.id.uuidString.lowercased())-combined.wav")
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try MeetingAudioRecorder.concatenateAudio(
+                        existingURL: priorAudio,
+                        appendingURL: newMixURL,
+                        outputURL: combinedURL
+                    )
+                }.value
+                await Self.removeFileOffMain(newMixURL)
+                recordingURL = combinedURL
+                shouldDeleteRecordingAfterSave = true
+            } catch {
+                let recoveredAudioDir = AppSupportPaths.resonantRoot()
+                    .appendingPathComponent("meetings-recovered/audio", isDirectory: true)
+                try? FileManager.default.createDirectory(at: recoveredAudioDir, withIntermediateDirectories: true)
+                let preservedURL = recoveredAudioDir
+                    .appendingPathComponent("\(session.id.uuidString.lowercased())-part-\(Int(Date().timeIntervalSince1970)).wav")
+                var finalPreservedPath = newMixURL.path
+                do {
+                    try FileManager.default.moveItem(at: newMixURL, to: preservedURL)
+                    finalPreservedPath = preservedURL.path
+                } catch {
+                    // Keep `newMixURL` in place if moving to `meetings-recovered/audio` fails.
+                }
+                log.error("Failed to concatenate continued meeting audio (\(error.localizedDescription)); preserved unmerged segment at \(finalPreservedPath, privacy: .public)")
+                onWarning?("Could not append new audio to the earlier recording; keeping previous audio and preserving the new segment on disk.")
+                recordingURL = nil
+                shouldDeleteRecordingAfterSave = false
+            }
+        }
+
+        let splitIndex = wasContinuation ? min(capturedPriorUtteranceCount, utterances.count) : 0
+        let priorUtterances = Array(utterances.prefix(splitIndex))
+        let newUtterances = Array(utterances.dropFirst(splitIndex))
+
         let droppedTargetChannel = finishedRecording?.droppedWriteChannels.contains(targetChannel) ?? false
-        let refined = await refineSpeakersAfterSession(
-            sessionID: session.id,
-            utterances: utterances,
-            spans: utteranceSpans,
-            captureMode: captureModeAtStop,
-            captureContext: session.captureContext,
-            targetChannel: targetChannel,
-            stemURL: droppedTargetChannel ? nil : finishedRecording?.stemURL(for: targetChannel),
-            stemDroppedWrites: droppedTargetChannel,
-            leadingSilence: max(recorderLeadingSilence, speakerTimeline?.leadingSilenceSeconds ?? 0),
-            liveTimeline: speakerTimeline,
-            uiObservations: uiObservations
-        )
+        let refined: (utterances: [MeetingUtterance], speakerAliases: MeetingSpeakerAliasMap)
+        if forTermination || newUtterances.isEmpty {
+            // During app termination, skip post-meeting offline CoreML diarization so
+            // C++ static destructors never race late CoreML/MPSGraph evaluations.
+            speakerTimeline?.diarizer.cleanup()
+            refined = (newUtterances, [:])
+        } else {
+            refined = await refineSpeakersAfterSession(
+                sessionID: session.id,
+                utterances: newUtterances,
+                spans: utteranceSpans,
+                captureMode: captureModeAtStop,
+                captureContext: session.captureContext,
+                targetChannel: targetChannel,
+                stemURL: droppedTargetChannel ? nil : finishedRecording?.stemURL(for: targetChannel),
+                stemDroppedWrites: droppedTargetChannel,
+                leadingSilence: max(recorderLeadingSilence, speakerTimeline?.leadingSilenceSeconds ?? 0),
+                liveTimeline: speakerTimeline,
+                uiObservations: uiObservations
+            )
+        }
         // Delete temporary unmixed stems immediately after diarization completes,
         // before `onSessionEnded` clears `activeJSONLPath` or persists to disk.
         finishedRecording?.cleanupStems()
-        utterances = refined.utterances
+
+        let finalSpeakerAliases: MeetingSpeakerAliasMap
+        if wasContinuation {
+            let merged = MeetingContinuationSpeakerMerger.merge(
+                priorUtterances: priorUtterances,
+                priorAliases: capturedPriorAliases,
+                newUtterances: refined.utterances,
+                newAliases: refined.speakerAliases,
+                captureMode: captureModeAtStop
+            )
+            utterances = merged.utterances
+            finalSpeakerAliases = merged.speakerAliases
+        } else {
+            utterances = refined.utterances
+            finalSpeakerAliases = refined.speakerAliases
+        }
+
+        let interSegmentGap = wasContinuation
+            ? max(0, segmentStart.timeIntervalSince(session.startedAt) - capturedPriorSeconds)
+            : 0
 
         let completed = CompletedMeetingSession(
             id: session.id,
@@ -746,7 +958,7 @@ final class MeetingRecorderManager {
             detectedApp: session.detectedApp,
             suggestedTitle: session.suggestedTitle,
             captureContext: session.captureContext,
-            speakerAliases: refined.speakerAliases,
+            speakerAliases: finalSpeakerAliases,
             utterances: utterances,
             liveNotes: notepad.liveNotes,
             postMeetingNotes: notepad.postMeetingNotes,
@@ -754,7 +966,13 @@ final class MeetingRecorderManager {
             shouldDeleteRecordingAfterSave: shouldDeleteRecordingAfterSave,
             bookmarks: notepad.bookmarks,
             selectedTemplateID: currentTemplateID,
-            pausedDurationSeconds: totalPaused
+            pausedDurationSeconds: interSegmentGap + totalPaused,
+            isOfflineSyncOnly: capturedContinuationIsOfflineSyncOnly,
+            isContinuation: wasContinuation,
+            priorUtteranceCount: priorUtterances.count,
+            priorDeletionEpoch: capturedContinuationPriorDeletionEpoch,
+            priorSyncUpdatedAt: capturedContinuationPriorSyncUpdatedAt,
+            priorSourceDeviceID: capturedContinuationPriorSourceDeviceID
         )
 
         log.info("Meeting session ended: \(session.id.uuidString) — \(utterances.count) utterances, \(completed.wordCount) words")
@@ -769,6 +987,9 @@ final class MeetingRecorderManager {
         systemAudioStatus = "System audio"
         captureMode = .onlineCall
         isPaused = false
+        isMicMutedForDictation = false
+        lastSystemAudibleAt = nil
+        lastContinuousAudioActivityAt = nil
         pausedDurationSeconds = 0
         pauseStartedAt = nil
         pauseStartedUptime = nil
@@ -787,7 +1008,13 @@ final class MeetingRecorderManager {
         // and `startSession` calls `notepad.clear()` before the next meeting boots.
         liveUtterances = []
 
-        await onSessionEnded?(completed)
+        let didPersist: Bool
+        if let persistHandler = onSessionEndedDidPersist {
+            didPersist = await persistHandler(completed)
+        } else {
+            await onSessionEnded?(completed)
+            didPersist = true
+        }
 
         // Hold `isFinalizing` true through the callback so a fast restart
         // (manual or auto-detect) cannot interleave a new session with the
@@ -796,8 +1023,8 @@ final class MeetingRecorderManager {
         lifecycle.finishFinalizingSession()
         notifyCaptureStateIdleIfNeeded()
 
-        // Clean up JSONL after successful finalization
-        if let writer = sessionWriter {
+        // Clean up JSONL only after successful finalization; preserve for recovery if archiving failed.
+        if didPersist, let writer = sessionWriter {
             await writer.deleteFile()
         }
         sessionWriter = nil
@@ -841,6 +1068,9 @@ final class MeetingRecorderManager {
         systemAudioStatus = "System audio"
         captureMode = .onlineCall
         isPaused = false
+        isMicMutedForDictation = false
+        lastSystemAudibleAt = nil
+        lastContinuousAudioActivityAt = nil
         pausedDurationSeconds = 0
         pauseStartedAt = nil
         pauseStartedUptime = nil
@@ -848,12 +1078,21 @@ final class MeetingRecorderManager {
         engineHasStarted = false
         selectedTemplateID = nil
         displayedElapsedSeconds = 0
+        resetContinuationState()
         liveEchoFilter.reset()
         liveAudioMeter.reset()
         notepad.clear()
 
         if let discardedEngine {
-            _ = await discardedEngine.teardown(policy: .discard())
+            _ = await discardedEngine.teardown(
+                policy: .discard(),
+                onLingeringTasksRegistered: { [lingeringTranscriberTasksCount] in
+                    lingeringTranscriberTasksCount.withLock { $0 += 1 }
+                },
+                onLingeringTasksExited: { [lingeringTranscriberTasksCount] in
+                    lingeringTranscriberTasksCount.withLock { $0 = max(0, $0 - 1) }
+                }
+            )
         }
 
         discardedAppendContinuation?.finish()
@@ -1790,6 +2029,42 @@ final class MeetingRecorderManager {
         }
     }
 
+    /// Stops or drains any active meeting recording/startup/finalization/discard
+    /// before app exit and returns `true` iff all background inference tasks exited.
+    func prepareForApplicationTermination(waitForLingeringTasks: Bool = false) async -> Bool {
+        while lifecycle.isStartingSession {
+            if Task.isCancelled {
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if lifecycle.isRecording {
+            await endSession(forTermination: true)
+        } else if lifecycle.isFinalizing {
+            await waitForFinalization()
+        } else if lifecycle.isDiscarding {
+            while lifecycle.isDiscarding {
+                if Task.isCancelled {
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        if waitForLingeringTasks {
+            while hasUnexitedBackgroundInferenceTasks {
+                if Task.isCancelled {
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        return !hasUnexitedBackgroundInferenceTasks
+            && !lifecycle.isRecording
+            && !lifecycle.isFinalizing
+            && !lifecycle.isStartingSession
+            && !lifecycle.isDiscarding
+    }
+
     // MARK: - Crash Recovery
 
     /// Captures existing persisted sessions that still carry an active JSONL
@@ -1803,12 +2078,49 @@ final class MeetingRecorderManager {
         return Set(entries.map(\.id)).subtracting(activeID.map { [$0] } ?? [])
     }
 
+    private struct OrphanMarkerSnapshot: Sendable {
+        let id: UUID
+        let activeJSONLPath: String
+        let startedAt: Date
+        let syncUpdatedAt: Date?
+        let sourceDeviceID: String?
+    }
+
+    @MainActor
+    private final class OrphanRecoveryAccumulator {
+        var result = RecoveryResult()
+        var preservedSessionIDs: Set<UUID> = []
+    }
+
+    private nonisolated static func matchesOrphanMarker(
+        _ candidate: MeetingEntry,
+        expected: OrphanMarkerSnapshot
+    ) -> Bool {
+        guard candidate.syncDeletedAt == nil,
+              candidate.activeJSONLPath == expected.activeJSONLPath,
+              candidate.sourceDeviceID == expected.sourceDeviceID,
+              abs(candidate.startedAt.timeIntervalSince(expected.startedAt)) < 0.0005 else {
+            return false
+        }
+        switch (candidate.syncUpdatedAt, expected.syncUpdatedAt) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return abs(lhs.timeIntervalSince(rhs)) < 0.0005
+        default:
+            return false
+        }
+    }
+
     func recoverOrphanedSessions(
         dataStore: DataStore,
         archiveWriter: ArchiveWriter,
         onlySessionIDs: Set<UUID>? = nil,
         appSupportRoot: URL? = nil,
-        temporaryDirectory: URL? = nil
+        temporaryDirectory: URL? = nil,
+        serializeMeetingMutation: (@Sendable (UUID, @escaping @Sendable () async -> Void) async -> Void)? = nil,
+        meetingSyncGuard: (@MainActor (UUID, Date, String?) -> (@Sendable () -> Bool))? = nil,
+        currentDeletionEpoch: (@MainActor (UUID) -> UInt64)? = nil
     ) async -> RecoveryResult {
         guard !Task.isCancelled else { return RecoveryResult() }
         let resolvedAppSupportRoot: URL?
@@ -1819,8 +2131,7 @@ final class MeetingRecorderManager {
         } else {
             resolvedAppSupportRoot = nil
         }
-        var result = RecoveryResult()
-        var preservedSessionIDs: Set<UUID> = []
+        let accumulator = OrphanRecoveryAccumulator()
 
         if let resolvedAppSupportRoot, onlySessionIDs.map({ !$0.isEmpty }) ?? true {
             let descriptor = FetchDescriptor<MeetingEntry>(
@@ -1831,174 +2142,286 @@ final class MeetingRecorderManager {
                 orphans = try await dataStore.fetchInBackgroundChecked(descriptor)
             } catch {
                 log.warning("Skipping orphaned meeting recovery because active marker lookup failed: \(error.localizedDescription)")
-                return result
+                return accumulator.result
             }
             guard !Task.isCancelled else { return RecoveryResult() }
 
-            var eligibleOrphans: [MeetingEntry] = []
+            var eligibleMarkers: [(marker: OrphanMarkerSnapshot, canCommit: @Sendable () -> Bool, deletionEpoch: UInt64?)] = []
             for entry in orphans {
                 if let activeID = activeSession?.id, entry.id == activeID {
-                    preservedSessionIDs.insert(entry.id)
+                    accumulator.preservedSessionIDs.insert(entry.id)
                     continue
                 }
                 if let onlySessionIDs, !onlySessionIDs.contains(entry.id) {
-                    preservedSessionIDs.insert(entry.id)
+                    accumulator.preservedSessionIDs.insert(entry.id)
                     continue
                 }
-                eligibleOrphans.append(entry)
+                guard let path = entry.activeJSONLPath else { continue }
+                let marker = OrphanMarkerSnapshot(
+                    id: entry.id,
+                    activeJSONLPath: path,
+                    startedAt: entry.startedAt,
+                    syncUpdatedAt: entry.syncUpdatedAt,
+                    sourceDeviceID: entry.sourceDeviceID
+                )
+                let canCommit: @Sendable () -> Bool
+                if let meetingSyncGuard {
+                    let baselineUpdatedAt = entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt
+                    canCommit = meetingSyncGuard(entry.id, baselineUpdatedAt, entry.sourceDeviceID)
+                } else {
+                    canCommit = { true }
+                }
+                let deletionEpoch = currentDeletionEpoch?(entry.id)
+                eligibleMarkers.append((marker, canCommit, deletionEpoch))
             }
 
-            if !eligibleOrphans.isEmpty {
-                log.info("Found \(eligibleOrphans.count) orphaned meeting session(s) — recovering")
+            if !eligibleMarkers.isEmpty {
+                log.info("Found \(eligibleMarkers.count) orphaned meeting session(s) — recovering")
 
-                for entry in eligibleOrphans {
+                for (marker, canCommit, initialDeletionEpoch) in eligibleMarkers {
                     guard !Task.isCancelled else { break }
-                    if let activeID = activeSession?.id, entry.id == activeID {
-                        preservedSessionIDs.insert(entry.id)
-                        continue
+                    let recoverSingleOrphan: @MainActor @Sendable () async -> Void = { [weak self] in
+                        guard let self, !Task.isCancelled else { return }
+                        let entryID = marker.id
+                        if let activeID = self.activeSession?.id, entryID == activeID {
+                            accumulator.preservedSessionIDs.insert(entryID)
+                            return
+                        }
+                        guard canCommit() else {
+                            return
+                        }
+
+                        var singleDescriptor = FetchDescriptor<MeetingEntry>(
+                            predicate: #Predicate { $0.id == entryID }
+                        )
+                        singleDescriptor.fetchLimit = 1
+                        let fetchedEntry: MeetingEntry?
+                        do {
+                            fetchedEntry = try await dataStore.fetchInBackgroundChecked(singleDescriptor).first
+                        } catch {
+                            accumulator.preservedSessionIDs.insert(entryID)
+                            self.log.warning("Preserving orphaned session \(entryID.uuidString) because revalidation lookup failed: \(error.localizedDescription)")
+                            return
+                        }
+
+                        guard !Task.isCancelled else { return }
+                        guard canCommit(),
+                              let entry = fetchedEntry,
+                              Self.matchesOrphanMarker(entry, expected: marker),
+                              let path = entry.activeJSONLPath else {
+                            return
+                        }
+
+                        let url = resolvedAppSupportRoot.appendingPathComponent(path)
+
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            let utterances = MeetingSessionWriter.reconstruct(from: url)
+                            guard !Task.isCancelled else { return }
+                            guard canCommit() else { return }
+
+                            let hasPriorAudioPath = entry.audioPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                            let isContinuedOrphan = entry.durationSeconds > 0 || hasPriorAudioPath
+                            let maxUtteranceOffset = utterances.compactMap(\.mediaOffsetSeconds).max() ?? 0
+                            let recoveredDurationOverride = isContinuedOrphan
+                                ? max(entry.durationSeconds, maxUtteranceOffset)
+                                : nil
+                            let completed = CompletedMeetingSession(
+                                id: entry.id,
+                                startedAt: entry.startedAt,
+                                endedAt: self.recoveredEndDate(for: entry, url: url),
+                                detectedApp: entry.detectedApp.map { MeetingApp(bundleID: "", name: $0) },
+                                suggestedTitle: entry.customTitle,
+                                captureContext: entry.captureContext,
+                                speakerAliases: entry.speakerAliases,
+                                utterances: utterances,
+                                liveNotes: entry.userNotes ?? "",
+                                postMeetingNotes: entry.postMeetingNotes ?? "",
+                                recordingURL: nil,
+                                shouldDeleteRecordingAfterSave: false,
+                                bookmarks: entry.bookmarks,
+                                selectedTemplateID: entry.templateID,
+                                durationSecondsOverride: recoveredDurationOverride
+                            )
+
+                            let recoveredEntry = MeetingEntry(
+                                id: entryID,
+                                startedAt: entry.startedAt,
+                                endedAt: completed.endedAt,
+                                detectedApp: entry.detectedApp,
+                                customTitle: entry.customTitle,
+                                durationSeconds: completed.durationSeconds,
+                                wordCount: completed.wordCount,
+                                markdownPath: entry.markdownPath,
+                                audioPath: entry.audioPath,
+                                activeJSONLPath: nil,
+                                userNotes: entry.userNotes,
+                                postMeetingNotes: entry.postMeetingNotes,
+                                summary: entry.summary,
+                                calendarEventID: entry.calendarEventID,
+                                scheduledStartAt: entry.scheduledStartAt,
+                                scheduledEndAt: entry.scheduledEndAt,
+                                organizerName: entry.organizerName,
+                                attendeeNamesJSON: entry.attendeeNamesJSON,
+                                attendeeEmailsJSON: entry.attendeeEmailsJSON,
+                                speakerAliasesJSON: entry.speakerAliasesJSON,
+                                conferencingURL: entry.conferencingURL,
+                                calendarName: entry.calendarName,
+                                recordingOriginRaw: entry.recordingOriginRaw,
+                                templateID: entry.templateID,
+                                folderID: entry.folderID,
+                                enhancedNotes: entry.enhancedNotes,
+                                enhancedNotesEngine: entry.enhancedNotesEngine,
+                                actionItemsJSON: entry.actionItemsJSON,
+                                bookmarksJSON: entry.bookmarksJSON,
+                                chatHistoryJSON: entry.chatHistoryJSON,
+                                isPinned: entry.isPinned
+                            )
+
+                            let previousRefinedTranscriptPath = entry.refinedTranscriptPath
+                            let previousMarkdownPath = entry.markdownPath
+                            let previousOriginalTranscriptPath = entry.originalTranscriptPath
+                            let hadOriginalBeforeRecovery = previousOriginalTranscriptPath != nil
+
+                            // Complete this session's archive + DB + cleanup commit boundary
+                            // before rechecking Task cancellation for the next orphan.
+                            let writeResult = await archiveWriter.writeMeeting(
+                                session: completed,
+                                entry: recoveredEntry,
+                                refreshOriginalTranscript: hadOriginalBeforeRecovery,
+                                shouldProceed: canCommit
+                            )
+                            guard canCommit() else {
+                                await archiveWriter.rollbackNewlyCreatedMeetingFiles(writeResult)
+                                return
+                            }
+                            guard let recoveredMarkdownPath = recoveredEntry.markdownPath,
+                                  !recoveredMarkdownPath.isEmpty
+                            else {
+                                await archiveWriter.rollbackNewlyCreatedMeetingFiles(writeResult)
+                                accumulator.preservedSessionIDs.insert(entryID)
+                                self.log.warning("Preserving orphaned session \(entryID.uuidString) because archive Markdown write failed")
+                                return
+                            }
+                            let recoveredAudioPath = recoveredEntry.audioPath ?? entry.audioPath
+                            let recoveredOriginalTranscriptPath = recoveredEntry.originalTranscriptPath
+                            if let beforeWriteHook = self.beforeOrphanRecoveryDatabaseWriteForTesting {
+                                await beforeWriteHook(entryID)
+                            }
+                            let didUpdateRow = await dataStore.performBackgroundWrite { context -> Bool in
+                                guard canCommit() else { return false }
+                                var descriptor = FetchDescriptor<MeetingEntry>(
+                                    predicate: #Predicate { $0.id == entryID }
+                                )
+                                descriptor.fetchLimit = 1
+                                guard let persisted = try context.fetch(descriptor).first,
+                                      Self.matchesOrphanMarker(persisted, expected: marker) else {
+                                    return false
+                                }
+                                persisted.endedAt = completed.endedAt
+                                persisted.wordCount = completed.wordCount
+                                persisted.durationSeconds = completed.durationSeconds
+                                persisted.activeJSONLPath = nil
+                                persisted.audioPath = recoveredAudioPath
+                                persisted.markdownPath = recoveredMarkdownPath
+                                if hadOriginalBeforeRecovery {
+                                    persisted.originalTranscriptPath = recoveredOriginalTranscriptPath
+                                } else if let recoveredOriginalTranscriptPath {
+                                    persisted.originalTranscriptPath = recoveredOriginalTranscriptPath
+                                }
+                                if persisted.refinedTranscriptPath != nil {
+                                    persisted.refinedTranscriptPath = nil
+                                    persisted.refinedTranscriptModel = nil
+                                    persisted.refinedTranscriptUpdatedAt = nil
+                                    persisted.preRefinementSummary = nil
+                                    persisted.hasPreRefinementSummaryBackup = nil
+                                }
+                                return true
+                            }
+                            guard didUpdateRow == true else {
+                                await archiveWriter.rollbackNewlyCreatedMeetingFiles(writeResult)
+                                accumulator.preservedSessionIDs.insert(entryID)
+                                self.log.warning("Preserving orphaned session \(entryID.uuidString) because database update failed")
+                                return
+                            }
+                            if previousRefinedTranscriptPath != nil {
+                                let overlayArchivePath = previousMarkdownPath ?? recoveredMarkdownPath
+                                await Task.detached(priority: .utility) {
+                                    try? ArchiveWriter.removeRefinedOverlays(
+                                        archivePath: overlayArchivePath,
+                                        refinedTranscriptPath: previousRefinedTranscriptPath,
+                                        originalTranscriptPath: previousOriginalTranscriptPath,
+                                        appSupportRoot: resolvedAppSupportRoot
+                                    )
+                                }.value
+                            }
+                            await Self.removeFileOffMain(url)
+                            // TODO: rebuild a mixed audio file from the mic/system stems
+                            // when `meetingSaveAudio` was on. For now we drop the audio
+                            // (transcript already recovered) and clean the stems so they
+                            // don't leak on disk.
+                            Self.removeOrphanedMeetingAudioStems(sessionID: entryID, appSupportRoot: resolvedAppSupportRoot)
+
+                            self.log.info("Recovered orphaned session: \(entry.id.uuidString) — \(utterances.count) utterances")
+                            accumulator.result.recoveredCount += 1
+                            accumulator.result.recoveredWordCount += completed.wordCount
+                            accumulator.result.recoveredSessionIDs.append(entryID)
+                            accumulator.result.recoveredSessions.append(
+                                RecoveredSessionRecord(
+                                    id: entryID,
+                                    startedAt: entry.startedAt,
+                                    endedAt: completed.endedAt,
+                                    markdownPath: recoveredMarkdownPath,
+                                    syncUpdatedAt: marker.syncUpdatedAt,
+                                    sourceDeviceID: marker.sourceDeviceID,
+                                    deletionEpoch: initialDeletionEpoch
+                                )
+                            )
+                        } else {
+                            // JSONL gone — stub the entry
+                            guard !Task.isCancelled else { return }
+                            guard canCommit() else { return }
+                            if let beforeWriteHook = self.beforeOrphanRecoveryDatabaseWriteForTesting {
+                                await beforeWriteHook(entryID)
+                            }
+                            let didStubRow = await dataStore.performBackgroundWrite { context -> Bool in
+                                guard canCommit() else { return false }
+                                var descriptor = FetchDescriptor<MeetingEntry>(
+                                    predicate: #Predicate { $0.id == entryID }
+                                )
+                                descriptor.fetchLimit = 1
+                                guard let persisted = try context.fetch(descriptor).first,
+                                      Self.matchesOrphanMarker(persisted, expected: marker) else {
+                                    return false
+                                }
+                                persisted.endedAt = persisted.startedAt
+                                persisted.durationSeconds = 0
+                                persisted.activeJSONLPath = nil
+                                return true
+                            }
+                            guard didStubRow == true else {
+                                accumulator.preservedSessionIDs.insert(entryID)
+                                self.log.warning("Preserving orphaned session stems for \(entryID.uuidString) because database stub write failed")
+                                return
+                            }
+                            Self.removeOrphanedMeetingAudioStems(sessionID: entryID, appSupportRoot: resolvedAppSupportRoot)
+                            self.log.warning("Orphaned session JSONL missing: \(entry.id.uuidString)")
+                            accumulator.result.missingCount += 1
+                        }
                     }
-                    guard let path = entry.activeJSONLPath else { continue }
-                    let entryID = entry.id
-                    let url = resolvedAppSupportRoot.appendingPathComponent(path)
 
-                    if FileManager.default.fileExists(atPath: url.path) {
-                        let utterances = MeetingSessionWriter.reconstruct(from: url)
-                        guard !Task.isCancelled else { break }
-
-                        let completed = CompletedMeetingSession(
-                            id: entry.id,
-                            startedAt: entry.startedAt,
-                            endedAt: recoveredEndDate(for: entry, url: url),
-                            detectedApp: entry.detectedApp.map { MeetingApp(bundleID: "", name: $0) },
-                            suggestedTitle: entry.customTitle,
-                            captureContext: entry.captureContext,
-                            speakerAliases: entry.speakerAliases,
-                            utterances: utterances,
-                            liveNotes: entry.userNotes ?? "",
-                            postMeetingNotes: entry.postMeetingNotes ?? "",
-                            recordingURL: nil,
-                            shouldDeleteRecordingAfterSave: false,
-                            bookmarks: entry.bookmarks,
-                            selectedTemplateID: entry.templateID
-                        )
-
-                        let recoveredEntry = MeetingEntry(
-                            id: entryID,
-                            startedAt: entry.startedAt,
-                            endedAt: completed.endedAt,
-                            detectedApp: entry.detectedApp,
-                            customTitle: entry.customTitle,
-                            durationSeconds: completed.durationSeconds,
-                            wordCount: completed.wordCount,
-                            markdownPath: entry.markdownPath,
-                            audioPath: entry.audioPath,
-                            activeJSONLPath: nil,
-                            userNotes: entry.userNotes,
-                            postMeetingNotes: entry.postMeetingNotes,
-                            summary: entry.summary,
-                            calendarEventID: entry.calendarEventID,
-                            scheduledStartAt: entry.scheduledStartAt,
-                            scheduledEndAt: entry.scheduledEndAt,
-                            organizerName: entry.organizerName,
-                            attendeeNamesJSON: entry.attendeeNamesJSON,
-                            attendeeEmailsJSON: entry.attendeeEmailsJSON,
-                            speakerAliasesJSON: entry.speakerAliasesJSON,
-                            conferencingURL: entry.conferencingURL,
-                            calendarName: entry.calendarName,
-                            recordingOriginRaw: entry.recordingOriginRaw,
-                            templateID: entry.templateID,
-                            folderID: entry.folderID,
-                            enhancedNotes: entry.enhancedNotes,
-                            enhancedNotesEngine: entry.enhancedNotesEngine,
-                            actionItemsJSON: entry.actionItemsJSON,
-                            bookmarksJSON: entry.bookmarksJSON,
-                            chatHistoryJSON: entry.chatHistoryJSON,
-                            isPinned: entry.isPinned
-                        )
-
-                        // Complete this session's archive + DB + cleanup commit boundary
-                        // before rechecking Task cancellation for the next orphan.
-                        await archiveWriter.writeMeeting(session: completed, entry: recoveredEntry)
-                        guard let recoveredMarkdownPath = recoveredEntry.markdownPath,
-                              !recoveredMarkdownPath.isEmpty
-                        else {
-                            preservedSessionIDs.insert(entryID)
-                            log.warning("Preserving orphaned session \(entryID.uuidString) because archive Markdown write failed")
-                            continue
+                    if let serializeMeetingMutation {
+                        await serializeMeetingMutation(marker.id) {
+                            await recoverSingleOrphan()
                         }
-                        let recoveredAudioPath = recoveredEntry.audioPath
-                        let recoveredOriginalTranscriptPath = recoveredEntry.originalTranscriptPath
-                        if let beforeWriteHook = beforeOrphanRecoveryDatabaseWriteForTesting {
-                            await beforeWriteHook(entryID)
-                        }
-                        let didUpdateRow = await dataStore.performBackgroundWrite { context -> Bool in
-                            var descriptor = FetchDescriptor<MeetingEntry>(
-                                predicate: #Predicate { $0.id == entryID }
-                            )
-                            descriptor.fetchLimit = 1
-                            guard let persisted = try context.fetch(descriptor).first else {
-                                return false
-                            }
-                            persisted.endedAt = completed.endedAt
-                            persisted.wordCount = completed.wordCount
-                            persisted.durationSeconds = completed.durationSeconds
-                            persisted.activeJSONLPath = nil
-                            persisted.audioPath = recoveredAudioPath
-                            persisted.markdownPath = recoveredMarkdownPath
-                            if let recoveredOriginalTranscriptPath {
-                                persisted.originalTranscriptPath = recoveredOriginalTranscriptPath
-                            }
-                            return true
-                        }
-                        guard didUpdateRow == true else {
-                            preservedSessionIDs.insert(entryID)
-                            log.warning("Preserving orphaned session \(entryID.uuidString) because database update failed")
-                            continue
-                        }
-                        await Self.removeFileOffMain(url)
-                        // TODO: rebuild a mixed audio file from the mic/system stems
-                        // when `meetingSaveAudio` was on. For now we drop the audio
-                        // (transcript already recovered) and clean the stems so they
-                        // don't leak on disk.
-                        Self.removeOrphanedMeetingAudioStems(sessionID: entryID, appSupportRoot: resolvedAppSupportRoot)
-
-                        log.info("Recovered orphaned session: \(entry.id.uuidString) — \(utterances.count) utterances")
-                        result.recoveredCount += 1
-                        result.recoveredWordCount += completed.wordCount
                     } else {
-                        // JSONL gone — stub the entry
-                        guard !Task.isCancelled else { break }
-                        if let beforeWriteHook = beforeOrphanRecoveryDatabaseWriteForTesting {
-                            await beforeWriteHook(entryID)
-                        }
-                        let didStubRow = await dataStore.performBackgroundWrite { context -> Bool in
-                            var descriptor = FetchDescriptor<MeetingEntry>(
-                                predicate: #Predicate { $0.id == entryID }
-                            )
-                            descriptor.fetchLimit = 1
-                            guard let persisted = try context.fetch(descriptor).first else {
-                                return false
-                            }
-                            persisted.endedAt = persisted.startedAt
-                            persisted.durationSeconds = 0
-                            persisted.activeJSONLPath = nil
-                            return true
-                        }
-                        guard didStubRow == true else {
-                            preservedSessionIDs.insert(entryID)
-                            log.warning("Preserving orphaned session stems for \(entryID.uuidString) because database stub write failed")
-                            continue
-                        }
-                        Self.removeOrphanedMeetingAudioStems(sessionID: entryID, appSupportRoot: resolvedAppSupportRoot)
-                        log.warning("Orphaned session JSONL missing: \(entry.id.uuidString)")
-                        result.missingCount += 1
+                        await recoverSingleOrphan()
                     }
                 }
             }
         }
 
         if !Task.isCancelled, !lifecycle.isStartingSession, !lifecycle.isFinalizing, !lifecycle.isDiscarding {
-            var excludedSessionIDs = preservedSessionIDs
+            var excludedSessionIDs = accumulator.preservedSessionIDs
             if resolvedAppSupportRoot != nil {
                 let remainingActiveDescriptor = FetchDescriptor<MeetingEntry>(
                     predicate: #Predicate { $0.activeJSONLPath != nil }
@@ -2008,10 +2431,10 @@ final class MeetingRecorderManager {
                     remainingActiveMarkers = try await dataStore.fetchInBackgroundChecked(remainingActiveDescriptor)
                 } catch {
                     log.warning("Skipping orphaned meeting audio sweep because active marker lookup failed: \(error.localizedDescription)")
-                    return result
+                    return accumulator.result
                 }
                 guard !Task.isCancelled, !lifecycle.isStartingSession, !lifecycle.isFinalizing, !lifecycle.isDiscarding else {
-                    return result
+                    return accumulator.result
                 }
                 excludedSessionIDs.formUnion(remainingActiveMarkers.map(\.id))
             }
@@ -2025,7 +2448,7 @@ final class MeetingRecorderManager {
                 temporaryDirectory: temporaryDirectory
             )
         }
-        return result
+        return accumulator.result
     }
 
     // MARK: - Audio Levels (for notch display)
@@ -2044,6 +2467,55 @@ final class MeetingRecorderManager {
                 try? FileManager.default.removeItem(at: url)
             }
         }.value
+    }
+
+    nonisolated static func preserveUnarchivedContinuationAudio(
+        from sourceURL: URL,
+        sessionID: UUID,
+        suffix: String = "combined",
+        appSupportRoot: URL = AppSupportPaths.resonantRoot()
+    ) -> URL? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceURL.path) else { return nil }
+        let recoveredAudioDir = appSupportRoot.appendingPathComponent("meetings-recovered/audio", isDirectory: true)
+        do {
+            try fm.createDirectory(at: recoveredAudioDir, withIntermediateDirectories: true)
+            let ext = sourceURL.pathExtension.isEmpty ? "wav" : sourceURL.pathExtension.lowercased()
+            let base = "\(sessionID.uuidString.lowercased())-\(suffix)-\(Int(Date().timeIntervalSince1970))"
+            var destinationURL = recoveredAudioDir.appendingPathComponent("\(base).\(ext)")
+            if fm.fileExists(atPath: destinationURL.path) {
+                let unique = UUID().uuidString.lowercased().prefix(8)
+                destinationURL = recoveredAudioDir.appendingPathComponent("\(base)-\(unique).\(ext)")
+            }
+            try fm.moveItem(at: sourceURL, to: destinationURL)
+            return destinationURL
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated static func clearRecoveredMeetingAudioDirectory(
+        appSupportRoot: URL = AppSupportPaths.resonantRoot()
+    ) -> Bool {
+        let fm = FileManager.default
+        let recoveredAudioDir = appSupportRoot.appendingPathComponent("meetings-recovered/audio", isDirectory: true)
+        guard fm.fileExists(atPath: recoveredAudioDir.path) else { return true }
+        guard let files = try? fm.contentsOfDirectory(
+            at: recoveredAudioDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        var allRemoved = true
+        for file in files {
+            do {
+                try fm.removeItem(at: file)
+            } catch {
+                allRemoved = false
+            }
+        }
+        return allRemoved
     }
 
     /// Removes any orphaned WAV files under `meetings-active/audio/` that do not
@@ -2129,7 +2601,7 @@ final class MeetingRecorderManager {
         let baseName = sessionID.uuidString.lowercased()
         let root = appSupportRoot
             .appendingPathComponent("meetings-active/audio", isDirectory: true)
-        for suffix in ["-mic.wav", "-system.wav", "-mix.wav"] {
+        for suffix in ["-mic.wav", "-system.wav", "-mix.wav", "-combined.wav"] {
             let url = root.appendingPathComponent(baseName + suffix)
             if FileManager.default.fileExists(atPath: url.path) {
                 try? FileManager.default.removeItem(at: url)

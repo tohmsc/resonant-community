@@ -172,7 +172,9 @@ enum SubscriptionCLIRunner {
         let fm = FileManager.default
         var detected: [DetectedCLI] = []
         for candidate in candidates {
+            if Task.isCancelled { return [] }
             for dir in searchDirs {
+                if Task.isCancelled { return [] }
                 let fullPath = (dir as NSString).appendingPathComponent(candidate.binary)
                 if fm.isExecutableFile(atPath: fullPath) {
                     detected.append(DetectedCLI(id: candidate.id, name: candidate.name, path: fullPath))

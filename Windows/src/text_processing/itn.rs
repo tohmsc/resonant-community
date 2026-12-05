@@ -1,5 +1,5 @@
 //! Inverse Text Normalization (ITN) wrapping `text-processing-rs` with Resonant's
-//! conservative house style from `UBIQUITOUS_LANGUAGE.md` and `ITNProcessor.swift`.
+//! conservative house style from `ITNProcessor.swift` and `Tests/ResonantTests/ITNNumberFormattingTests.swift`.
 //!
 //! Policy highlights:
 //! - Conservative by default: ambiguous phrases stay prose.
@@ -2182,7 +2182,7 @@ fn protecting_one_idioms(text: &str, replacements: &mut HashMap<String, String>)
 /// Shields casual currency slang (`"fifty bucks"`), vague plural phrases (`"dozens of"`,
 /// `"hundreds of"`, `"thousands of"`, `"a couple hundred"`, `"a few dozen"`), and
 /// qualified currencies (`"fifty Australian dollars"`, `"20 Canadian dollars"`) so they
-/// remain prose per `UBIQUITOUS_LANGUAGE.md`.
+/// remain prose per `ITNProcessor.swift` and `Tests/ResonantTests/ITNNumberFormattingTests.swift`.
 fn protecting_casual_and_qualified_phrases(
     text: &str,
     replacements: &mut HashMap<String, String>,

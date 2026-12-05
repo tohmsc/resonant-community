@@ -15,6 +15,7 @@ use crate::ai::{
     AIBYOKProvider, AIEngineConfig, AIEngineService, AIProcessingMode, AITaskKind,
     AuthEnvironmentConfig, ConvexClient, LocalAIProviderPreset,
 };
+use crate::analytics::{build_props, AnalyticsManager, AnalyticsSanitizer};
 use crate::api::http_server::{start_local_api_server, LocalApiConfig, LocalApiHandle};
 use crate::api::mcp_manager::MCPManager;
 use crate::archive::ArchiveWriter;
@@ -41,16 +42,16 @@ use crate::meetings::{
     CompanionMode, CompanionState, ExtractedActionItem, LocalMeetingNoteSynthesizer,
     LocalMeetingQAEngine, MeetingAskRecipe, MeetingAskTemplateStore, MeetingPhase, MeetingQAContext,
     MeetingRecorderState, MeetingSummaryStyle, MeetingTemplate, MeetingTemplateStore,
-    MeetingTranscriptLine, MicSummary, SavedFolderSummary, SynthesizedNotes, WebhookDispatcher,
+    MeetingTranscriptLine, MicSummary, SynthesizedNotes, WebhookDispatcher,
 };
 use crate::memory::{MemoryIndexManager, MemoryStatusDTO};
 use crate::models::{
     assign_speakers_to_tokens, dictation_model_catalog, dictation_model_spec, format_model_size,
     is_dictation_model_downloaded, is_meeting_backend_downloaded, is_speaker_model_downloaded,
-    meeting_backend_catalog, speaker_model_catalog, speaker_model_spec, DictationModelDTO,
-    DownloadCancelToken, LocalDiarizer, LocalSttEngine, MeetingModelDTO, ModelDownloader,
-    ModelsSnapshot, SpeakerModelDTO, VoiceEnrollmentManager, VoiceProfileStatusDTO,
-    DEFAULT_MEETING_BACKEND_ID,
+    meeting_backend_catalog, meeting_backend_spec, speaker_model_catalog, speaker_model_spec,
+    DictationModelDTO, DownloadCancelToken, DownloadPhase, LocalDiarizer, LocalSttEngine,
+    MeetingModelDTO, ModelDownloader, ModelsSnapshot, SpeakerModelDTO, VoiceEnrollmentManager,
+    VoiceProfileStatusDTO, DEFAULT_MEETING_BACKEND_ID,
 };
 use crate::paths::AppPaths;
 use crate::settings::{
@@ -100,6 +101,18 @@ pub struct IndicatorMicOption {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IndicatorModelTransferState {
+    pub model_name: String,
+    pub status_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    pub is_loading: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +194,8 @@ pub struct IndicatorVisualState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notch_idle_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_transfer: Option<IndicatorModelTransferState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command_agent_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_agent_preset: Option<String>,
@@ -244,6 +259,7 @@ impl Default for IndicatorVisualState {
             word_learn_duration_ms: None,
             paste_hint_kind: None,
             notch_idle_visible: None,
+            model_transfer: None,
             command_agent_name: None,
             command_agent_preset: None,
             command_step_note: None,
@@ -274,6 +290,9 @@ pub enum HostEvent {
     ShowMain {
         route: Option<Value>,
     },
+    ShowMainBackground {
+        route: Option<Value>,
+    },
     ShowAuth,
     ShowOnboarding,
     CloseWindow(Surface),
@@ -290,18 +309,22 @@ pub enum HostEvent {
 
 pub type HostSink = Arc<dyn Fn(HostEvent) + Send + Sync>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadStatus {
     pub progress: f64,
     pub status_text: Option<String>,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub phase: DownloadPhase,
 }
 
 #[derive(Default)]
 pub struct DownloadTrackingState {
     pub dictation_active: HashMap<String, DownloadCancelToken>,
     pub dictation_status: HashMap<String, DownloadStatus>,
+    pub dictation_loading: Option<(String, indicator_policy::ModelPreparationSource)>,
+    pub dictation_source: HashMap<String, indicator_policy::ModelPreparationSource>,
     pub meeting_active: HashMap<String, DownloadCancelToken>,
     pub meeting_status: HashMap<String, DownloadStatus>,
     pub speaker_active: HashMap<String, DownloadCancelToken>,
@@ -489,6 +512,233 @@ pub mod onboarding_gate {
     }
 }
 
+/// Pure presentation, launch-readiness, and model-transfer resolution rules
+/// matching macOS `AppState.isOverlayReadyForPresentation` and
+/// `IndicatorModelTransferResolver`.
+pub mod indicator_policy {
+    use std::time::{Duration, Instant};
+
+    use super::IndicatorModelTransferState;
+    use crate::models::DownloadPhase;
+
+    pub const TRANSFER_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+
+    /// Caret-anchored styles need the caret or active window rect, which is only
+    /// known after the UIA context capture. Showing them before that would draw
+    /// the dot at a fallback spot and then jump, so they skip the instant show.
+    pub fn shows_instant_trigger_overlay(style: &str) -> bool {
+        !matches!(style, "caretDot" | "windowCornerPip")
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum ModelPreparationState {
+        Idle,
+        Downloading(f64),
+        Loading,
+        Ready,
+        Failed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ModelPreparationSource {
+        AppLaunch,
+        OnboardingPrefetch,
+        OnboardingDownload,
+        Settings,
+        Dictation,
+    }
+
+    impl ModelPreparationSource {
+        pub fn as_analytics_str(self) -> &'static str {
+            match self {
+                Self::AppLaunch => "app_launch",
+                Self::OnboardingPrefetch => "onboarding_prefetch",
+                Self::OnboardingDownload => "onboarding_download",
+                Self::Settings => "settings",
+                Self::Dictation => "dictation_start",
+            }
+        }
+    }
+
+    /// Mirrors macOS `AppState.isOverlayReadyForPresentation`.
+    pub fn is_overlay_ready(
+        has_loaded_local_model: bool,
+        active_model_loaded: bool,
+        has_user_triggered_overlay: bool,
+    ) -> bool {
+        has_loaded_local_model || active_model_loaded || has_user_triggered_overlay
+    }
+
+    /// Determines whether the indicator overlay window should be shown on Windows.
+    /// Active states and transient cards always show; idle overlays wait until
+    /// `overlay_ready` unless an active model transfer is in progress.
+    pub fn should_show_indicator(
+        kind: &str,
+        state: &str,
+        style: &str,
+        notch_hidden: bool,
+        notch_idle_visible: bool,
+        overlay_ready: bool,
+        has_model_transfer: bool,
+    ) -> bool {
+        match kind {
+            "hidden" => false,
+            "meeting" | "wordLearn" | "pasteHint" | "commandReply" => true,
+            _ => {
+                if state != "idle" {
+                    return true;
+                }
+                if has_model_transfer {
+                    return !(style == "notch" && notch_hidden);
+                }
+                if !overlay_ready || notch_hidden {
+                    return false;
+                }
+                style == "glassOrb" || (style == "bottomPill" && notch_idle_visible)
+            }
+        }
+    }
+
+    /// Guards delayed transient auto-dismiss timers against dismissing newer
+    /// overlays (such as an immediate recording pill replacing an error).
+    pub fn should_auto_dismiss_transient(
+        current_epoch: u64,
+        scheduled_epoch: u64,
+        dictation_phase: &str,
+    ) -> bool {
+        current_epoch == scheduled_epoch && dictation_phase == "idle"
+    }
+
+    /// Strips a trailing `(Beta)` suffix and trims whitespace, matching
+    /// Swift `DictationModelDownloadGuidance.cleanModelName`.
+    pub fn clean_model_name(display_name: Option<&str>) -> Option<String> {
+        let raw = display_name?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let stripped = if lower.ends_with("(beta)") {
+            raw[..raw.len() - "(beta)".len()].trim()
+        } else {
+            raw
+        };
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_string())
+        }
+    }
+
+    fn clamp01(v: f64) -> f64 {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Resolves the idle indicator's active model download or loading state,
+    /// mirroring macOS `IndicatorModelTransferResolver.resolve`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_model_transfer(
+        onboarding_completed: bool,
+        active_model_display_name: Option<&str>,
+        preparation_state: ModelPreparationState,
+        is_downloading: bool,
+        download_progress: f64,
+        download_phase: DownloadPhase,
+        active_preparation_source: Option<ModelPreparationSource>,
+        meeting_download_display_name: Option<&str>,
+        meeting_download_progress: f64,
+    ) -> Option<IndicatorModelTransferState> {
+        if onboarding_completed {
+            let clean_name = clean_model_name(active_model_display_name)
+                .unwrap_or_else(|| "Speech model".to_string());
+            match preparation_state {
+                ModelPreparationState::Downloading(state_progress) => {
+                    let resolved_progress = clamp01(state_progress).max(clamp01(download_progress));
+                    let detail_text = match download_phase {
+                        DownloadPhase::Preparing => Some("Connecting…".to_string()),
+                        DownloadPhase::Downloading => None,
+                        DownloadPhase::Finalizing => Some("Preparing files…".to_string()),
+                    };
+                    return Some(IndicatorModelTransferState {
+                        model_name: clean_name.clone(),
+                        status_text: format!("Downloading {clean_name}…"),
+                        detail_text,
+                        progress: Some(resolved_progress),
+                        is_loading: false,
+                    });
+                }
+                ModelPreparationState::Loading => {
+                    let should_show_loading = !matches!(
+                        active_preparation_source,
+                        Some(
+                            ModelPreparationSource::AppLaunch
+                                | ModelPreparationSource::OnboardingPrefetch
+                        )
+                    );
+                    if should_show_loading {
+                        return Some(IndicatorModelTransferState {
+                            model_name: clean_name.clone(),
+                            status_text: format!("Loading {clean_name}…"),
+                            detail_text: None,
+                            progress: None,
+                            is_loading: true,
+                        });
+                    }
+                }
+                ModelPreparationState::Idle
+                | ModelPreparationState::Ready
+                | ModelPreparationState::Failed => {
+                    if is_downloading {
+                        let resolved_progress = clamp01(download_progress);
+                        return Some(IndicatorModelTransferState {
+                            model_name: clean_name.clone(),
+                            status_text: format!("Downloading {clean_name}…"),
+                            detail_text: (download_phase == DownloadPhase::Preparing)
+                                .then(|| "Connecting…".to_string()),
+                            progress: Some(resolved_progress),
+                            is_loading: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(meeting_name) = meeting_download_display_name {
+            let clean_name = clean_model_name(Some(meeting_name))
+                .unwrap_or_else(|| meeting_name.to_string());
+            let resolved_progress = clamp01(meeting_download_progress);
+            return Some(IndicatorModelTransferState {
+                model_name: clean_name.clone(),
+                status_text: format!("Downloading {clean_name}…"),
+                detail_text: None,
+                progress: Some(resolved_progress),
+                is_loading: false,
+            });
+        }
+
+        None
+    }
+
+    /// Throttles model download indicator refreshes to at most a few per second,
+    /// while always emitting phase transitions and completion.
+    pub fn should_emit_transfer_refresh(
+        last_emit: Option<Instant>,
+        last_phase: Option<DownloadPhase>,
+        now: Instant,
+        phase: DownloadPhase,
+        fraction: f64,
+        min_interval: Duration,
+    ) -> bool {
+        if last_emit.is_none() || last_phase != Some(phase) || fraction >= 1.0 {
+            return true;
+        }
+        last_emit.is_some_and(|t| now.saturating_duration_since(t) >= min_interval)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OnboardingSnapshotDTO {
@@ -595,8 +845,89 @@ pub struct AppState {
     pub auth_pending_email: Mutex<Option<String>>,
     pub dismissed_meeting_keys: Mutex<Vec<String>>,
     pub voice_enroll_push_running: AtomicBool,
+    pub has_loaded_local_model: AtomicBool,
+    pub has_user_triggered_overlay: AtomicBool,
+    pub dictation_waiting_stt: AtomicBool,
+    pub pending_main_route: Mutex<Option<Value>>,
+    pub indicator_epoch: AtomicU64,
+    pub indicator_showing_transient: AtomicBool,
 
+    pub analytics: Arc<AnalyticsManager>,
     pub tokio_rt: tokio::runtime::Handle,
+}
+
+struct FinalizableMeetingJob {
+    id: String,
+    title: String,
+    app_name: Option<String>,
+    started_at: String,
+    ended_at: String,
+    fallback_secs: f64,
+    user_notes: String,
+    bookmarks_vec: Vec<crate::meetings::MeetingBookmark>,
+    event_id: Option<String>,
+    detect_url: Option<String>,
+    retry_mixed: Option<Vec<f32>>,
+    retry_wav: Option<std::path::PathBuf>,
+    loopback: Option<MeetingLoopbackSession>,
+    room_mode: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsAutoStopSource {
+    WindowGone,
+    ExtendedSilence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsAutoStopDecision {
+    NoChange,
+    ClearPending,
+    ArmWindowGone,
+    ArmExtendedSilence,
+    TriggerStop,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_windows_auto_stop(
+    auto_stop_enabled: bool,
+    is_paused: bool,
+    suppress_auto_stop: bool,
+    has_tracked_app: bool,
+    app_detected: bool,
+    pending_deadline_reached: bool,
+    pending_source: Option<WindowsAutoStopSource>,
+    system_silent_secs: f64,
+    any_audio_silent_secs: f64,
+    elapsed_secs: f64,
+) -> WindowsAutoStopDecision {
+    if !auto_stop_enabled || is_paused || suppress_auto_stop {
+        return if pending_source.is_some() {
+            WindowsAutoStopDecision::ClearPending
+        } else {
+            WindowsAutoStopDecision::NoChange
+        };
+    }
+    if let Some(src) = pending_source {
+        let active_audio_resumed = match src {
+            WindowsAutoStopSource::WindowGone => app_detected || system_silent_secs < 5.0,
+            WindowsAutoStopSource::ExtendedSilence => any_audio_silent_secs < 5.0,
+        };
+        if active_audio_resumed {
+            return WindowsAutoStopDecision::ClearPending;
+        }
+        if pending_deadline_reached {
+            return WindowsAutoStopDecision::TriggerStop;
+        }
+        return WindowsAutoStopDecision::NoChange;
+    }
+    if has_tracked_app && !app_detected && system_silent_secs >= 15.0 {
+        return WindowsAutoStopDecision::ArmWindowGone;
+    }
+    if elapsed_secs >= 180.0 && any_audio_silent_secs >= 180.0 {
+        return WindowsAutoStopDecision::ArmExtendedSilence;
+    }
+    WindowsAutoStopDecision::NoChange
 }
 
 #[derive(Default)]
@@ -650,6 +981,7 @@ impl AppState {
         let stt = LocalSttEngine::new(paths.models_dir.clone());
         let diarizer = LocalDiarizer::new(paths.models_dir.clone());
         let voice_enrollment = VoiceEnrollmentManager::new(paths.voiceprints_dir.clone());
+        let analytics = AnalyticsManager::new(&paths.data_root, tokio_rt.clone());
 
         let state = Arc::new(Self {
             paths,
@@ -689,6 +1021,13 @@ impl AppState {
             auth_pending_email: Mutex::new(None),
             dismissed_meeting_keys: Mutex::new(Vec::new()),
             voice_enroll_push_running: AtomicBool::new(false),
+            has_loaded_local_model: AtomicBool::new(false),
+            has_user_triggered_overlay: AtomicBool::new(false),
+            dictation_waiting_stt: AtomicBool::new(false),
+            pending_main_route: Mutex::new(None),
+            indicator_epoch: AtomicU64::new(0),
+            indicator_showing_transient: AtomicBool::new(false),
+            analytics,
             tokio_rt,
         });
 
@@ -713,6 +1052,67 @@ impl AppState {
 
         state.sync_local_api_server();
         Ok(state)
+    }
+
+    pub fn begin_gui_analytics_session(&self) {
+        let s = self.settings.snapshot();
+        let ctx = self.analytics.start_gui_session(
+            s.analytics_enabled,
+            s.hipaa_mode,
+            s.beta_updates,
+            s.user_id.as_deref(),
+            s.user_email.as_deref(),
+        );
+        self.analytics.capture(
+            "app_launched",
+            build_props([
+                ("is_first_launch", json!(ctx.is_first_launch)),
+                ("is_new_day", json!(ctx.is_new_day)),
+                ("launch_number", json!(ctx.launch_number)),
+                (
+                    "days_since_install",
+                    ctx.days_since_install.map(|d| json!(d)).unwrap_or(Value::Null),
+                ),
+                (
+                    "previous_session_unclean_exit",
+                    json!(ctx.previous_session_unclean_exit),
+                ),
+                ("os_family", json!("Windows")),
+                ("arch", json!(std::env::consts::ARCH)),
+            ]),
+        );
+        if let Some(prev) = ctx.updated_from_version {
+            self.analytics.capture(
+                "app_updated",
+                build_props([("previous_version", json!(prev))]),
+            );
+        }
+        if ctx.is_new_day {
+            self.analytics.capture(
+                "daily_active",
+                build_props([
+                    (
+                        "days_since_install",
+                        ctx.days_since_install.map(|d| json!(d)).unwrap_or(Value::Null),
+                    ),
+                    ("launch_number", json!(ctx.launch_number)),
+                ]),
+            );
+        }
+    }
+
+    pub fn finish_gui_analytics_session(&self) {
+        let dictating = self
+            .dictation
+            .lock()
+            .map(|g| g.is_recording)
+            .unwrap_or(false);
+        let in_meeting = self
+            .meeting
+            .lock()
+            .map(|m| m.is_recording())
+            .unwrap_or(false);
+        self.analytics.finish_gui_session(dictating || in_meeting);
     }
 
     pub fn memory_status_dto(&self) -> MemoryStatusDTO {
@@ -814,6 +1214,193 @@ impl AppState {
         });
     }
 
+    fn active_dictation_model_id(&self) -> String {
+        let s = self.settings.snapshot();
+        if s.selected_model_id.is_empty() {
+            crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
+        } else {
+            s.selected_model_id
+        }
+    }
+
+    pub fn is_overlay_ready(&self) -> bool {
+        let active_id = self.active_dictation_model_id();
+        indicator_policy::is_overlay_ready(
+            self.has_loaded_local_model.load(Ordering::SeqCst),
+            self.stt.is_loaded(&active_id),
+            self.has_user_triggered_overlay.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn mark_local_model_loaded(&self) {
+        let prev = self.has_loaded_local_model.swap(true, Ordering::SeqCst);
+        if !prev {
+            self.refresh_idle_indicator_if_applicable();
+        }
+    }
+
+    pub fn mark_overlay_user_triggered(&self) {
+        self.has_user_triggered_overlay.store(true, Ordering::SeqCst);
+    }
+
+    fn emit_indicator(&self, vis: IndicatorVisualState, transient: bool) -> u64 {
+        self.indicator_showing_transient.store(transient, Ordering::SeqCst);
+        let epoch = self
+            .indicator_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        epoch
+    }
+
+    pub fn dismiss_error_immediately(&self) {
+        self.indicator_showing_transient.store(false, Ordering::SeqCst);
+        self.indicator_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn current_model_transfer(&self) -> Option<IndicatorModelTransferState> {
+        let s = self.settings.snapshot();
+        let active_id = if s.selected_model_id.is_empty() {
+            crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
+        } else {
+            s.selected_model_id.clone()
+        };
+        let active_display_name = dictation_model_spec(&active_id).map(|m| m.display_name);
+
+        let (
+            is_downloading,
+            download_progress,
+            download_phase,
+            preparation_state,
+            active_source,
+            meeting_name,
+            meeting_progress,
+        ) = match self.downloads.lock() {
+            Ok(dl) => {
+                let active_dl = dl.dictation_active.contains_key(&active_id);
+                let status = dl.dictation_status.get(&active_id);
+                let status_progress = status.map(|st| st.progress).unwrap_or(0.0);
+                let phase = status.map(|st| st.phase).unwrap_or(DownloadPhase::Preparing);
+                let is_loading = dl
+                    .dictation_loading
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &active_id);
+                let source = dl
+                    .dictation_loading
+                    .as_ref()
+                    .filter(|(id, _)| id == &active_id)
+                    .map(|(_, src)| *src)
+                    .or_else(|| dl.dictation_source.get(&active_id).copied());
+
+                let prep_state = if active_dl {
+                    indicator_policy::ModelPreparationState::Downloading(status_progress)
+                } else if is_loading {
+                    indicator_policy::ModelPreparationState::Loading
+                } else if status.and_then(|st| st.error.as_ref()).is_some() {
+                    indicator_policy::ModelPreparationState::Failed
+                } else if self.stt.is_loaded(&active_id) {
+                    indicator_policy::ModelPreparationState::Ready
+                } else {
+                    indicator_policy::ModelPreparationState::Idle
+                };
+
+                let active_meeting_id = if dl.meeting_active.contains_key(&s.meeting_transcription_backend) {
+                    Some(s.meeting_transcription_backend.as_str())
+                } else {
+                    dl.meeting_active.keys().next().map(String::as_str)
+                };
+                let (m_name, m_prog) = match active_meeting_id {
+                    Some(mid) => (
+                        meeting_backend_spec(mid).map(|m| m.display_name),
+                        dl.meeting_status.get(mid).map(|st| st.progress).unwrap_or(0.0),
+                    ),
+                    None => (None, 0.0),
+                };
+
+                (
+                    active_dl,
+                    status_progress,
+                    phase,
+                    prep_state,
+                    source,
+                    m_name,
+                    m_prog,
+                )
+            }
+            Err(_) => (
+                false,
+                0.0,
+                DownloadPhase::Preparing,
+                if self.stt.is_loaded(&active_id) {
+                    indicator_policy::ModelPreparationState::Ready
+                } else {
+                    indicator_policy::ModelPreparationState::Idle
+                },
+                None,
+                None,
+                0.0,
+            ),
+        };
+
+        indicator_policy::resolve_model_transfer(
+            s.onboarding_completed,
+            active_display_name,
+            preparation_state,
+            is_downloading,
+            download_progress,
+            download_phase,
+            active_source,
+            meeting_name,
+            meeting_progress,
+        )
+    }
+
+    pub fn refresh_idle_indicator_if_applicable(&self) {
+        if !self.is_dictation_idle() || self.indicator_showing_transient.load(Ordering::SeqCst) {
+            return;
+        }
+        let meeting_active = self
+            .meeting
+            .try_lock()
+            .ok()
+            .and_then(|m| m.phase)
+            .is_some_and(|p| matches!(p, MeetingPhase::Starting | MeetingPhase::Recording));
+        if meeting_active {
+            return;
+        }
+        self.hide_indicator();
+    }
+
+    fn maybe_refresh_transfer_indicator(
+        &self,
+        throttle: &Mutex<(Option<Instant>, Option<DownloadPhase>)>,
+        phase: DownloadPhase,
+        fraction: f64,
+    ) {
+        let now = Instant::now();
+        let should_refresh = if let Ok(mut guard) = throttle.lock() {
+            let (last_emit, last_phase) = *guard;
+            if indicator_policy::should_emit_transfer_refresh(
+                last_emit,
+                last_phase,
+                now,
+                phase,
+                fraction,
+                indicator_policy::TRANSFER_REFRESH_INTERVAL,
+            ) {
+                *guard = (Some(now), Some(phase));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_refresh {
+            self.refresh_idle_indicator_if_applicable();
+        }
+    }
+
     pub fn update_indicator_from_settings(
         &self,
         kind: &str,
@@ -868,6 +1455,11 @@ impl AppState {
         let hotkey_label = Some(hotkey_trigger_display_name(&s.hotkey_trigger));
         let hotkey_mode = Some(s.hotkey_mode.clone());
         let mic_selection = Some(s.microphone_selection.clone());
+        let model_transfer = if kind == "dictation" && state == "idle" {
+            self.current_model_transfer()
+        } else {
+            None
+        };
         let vis = IndicatorVisualState {
             kind: kind.to_string(),
             style: if kind == "meeting" {
@@ -899,13 +1491,36 @@ impl AppState {
             mic_selection,
             available_mics,
             notch_idle_visible: Some(s.notch_idle_visible),
+            model_transfer,
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        self.emit_indicator(vis, false);
     }
 
     pub fn hide_indicator(&self) {
         self.update_indicator_from_settings("dictation", "idle", 0.0, None);
+    }
+
+    pub fn is_meeting_recording(&self) -> bool {
+        self.meeting
+            .lock()
+            .map(|m| matches!(m.phase, Some(MeetingPhase::Starting | MeetingPhase::Recording)))
+            .unwrap_or(false)
+    }
+
+    pub fn set_meeting_mic_muted(&self, muted: bool) {
+        if let Ok(lb) = self.meeting_loopback.lock() {
+            if let Some(ref sess) = *lb {
+                sess.set_mic_muted(muted);
+            }
+        }
+    }
+
+    pub fn restore_indicator_after_transient(&self) {
+        self.hide_indicator();
+        if self.is_meeting_recording() {
+            self.emit_meeting_indicator(0.0);
+        }
     }
 
     pub fn refresh_active_indicator(&self) {
@@ -1011,7 +1626,7 @@ impl AppState {
             created_at: Utc::now().to_rfc3339(),
         });
         self.push("feed.changed", Value::Null);
-        self.hide_indicator();
+        self.restore_indicator_after_transient();
     }
 
     pub fn undo_word_learn(&self, spoken: &str, written: &str) {
@@ -1025,7 +1640,7 @@ impl AppState {
             }
         }
         self.push("feed.changed", Value::Null);
-        self.hide_indicator();
+        self.restore_indicator_after_transient();
     }
 
     pub fn show_dictation_done(self: &Arc<Self>, label: String) {
@@ -1044,17 +1659,21 @@ impl AppState {
             done_text: Some(label),
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        let epoch = self.emit_indicator(vis, true);
         let clear_state = Arc::clone(self);
         self.tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(1100)).await;
-            let is_idle = clear_state
+            let phase = clear_state
                 .dictation
                 .lock()
-                .map(|g| g.phase == "idle")
-                .unwrap_or(false);
-            if is_idle {
-                clear_state.hide_indicator();
+                .map(|g| g.phase.clone())
+                .unwrap_or_default();
+            if indicator_policy::should_auto_dismiss_transient(
+                clear_state.indicator_epoch.load(Ordering::SeqCst),
+                epoch,
+                &phase,
+            ) {
+                clear_state.restore_indicator_after_transient();
             }
         });
     }
@@ -1099,17 +1718,21 @@ impl AppState {
             error_action_kind: Some(action_kind),
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        let epoch = self.emit_indicator(vis, true);
         let clear_state = Arc::clone(self);
         self.tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(4500)).await;
-            let is_idle = clear_state
+            let phase = clear_state
                 .dictation
                 .lock()
-                .map(|g| g.phase == "idle")
-                .unwrap_or(false);
-            if is_idle {
-                clear_state.hide_indicator();
+                .map(|g| g.phase.clone())
+                .unwrap_or_default();
+            if indicator_policy::should_auto_dismiss_transient(
+                clear_state.indicator_epoch.load(Ordering::SeqCst),
+                epoch,
+                &phase,
+            ) {
+                clear_state.restore_indicator_after_transient();
             }
         });
     }
@@ -1124,17 +1747,21 @@ impl AppState {
             paste_hint_kind: Some("clipboard".to_string()),
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        let epoch = self.emit_indicator(vis, true);
         let clear_state = Arc::clone(self);
         self.tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(4)).await;
-            let is_idle = clear_state
+            let phase = clear_state
                 .dictation
                 .lock()
-                .map(|g| g.phase == "idle")
-                .unwrap_or(false);
-            if is_idle {
-                clear_state.hide_indicator();
+                .map(|g| g.phase.clone())
+                .unwrap_or_default();
+            if indicator_policy::should_auto_dismiss_transient(
+                clear_state.indicator_epoch.load(Ordering::SeqCst),
+                epoch,
+                &phase,
+            ) {
+                clear_state.restore_indicator_after_transient();
             }
         });
     }
@@ -1210,7 +1837,7 @@ impl AppState {
             command_run_id: Some(run_id.to_string()),
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        self.emit_indicator(vis, true);
     }
 
     pub fn show_command_reply(
@@ -1260,7 +1887,7 @@ impl AppState {
             command_item_id: Some(item_id.to_string()),
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        let epoch = self.emit_indicator(vis, true);
         let clear_state = Arc::clone(self);
         let expected_item = item_id.to_string();
         let wait_secs = if is_long { 30 } else { 20 };
@@ -1271,8 +1898,19 @@ impl AppState {
                 .lock()
                 .map(|g| g.as_ref().is_some_and(|(id, _)| id == &expected_item))
                 .unwrap_or(false);
-            if still_same && clear_state.is_dictation_idle() {
-                clear_state.hide_indicator();
+            let phase = clear_state
+                .dictation
+                .lock()
+                .map(|g| g.phase.clone())
+                .unwrap_or_default();
+            if still_same
+                && indicator_policy::should_auto_dismiss_transient(
+                    clear_state.indicator_epoch.load(Ordering::SeqCst),
+                    epoch,
+                    &phase,
+                )
+            {
+                clear_state.restore_indicator_after_transient();
             }
         });
     }
@@ -1284,7 +1922,7 @@ impl AppState {
             }
         }
         if self.is_dictation_idle() {
-            self.hide_indicator();
+            self.restore_indicator_after_transient();
         }
     }
 
@@ -1293,7 +1931,7 @@ impl AppState {
             *guard = None;
         }
         if self.is_dictation_idle() {
-            self.hide_indicator();
+            self.restore_indicator_after_transient();
         }
     }
 
@@ -1361,17 +1999,21 @@ impl AppState {
             word_learn_duration_ms: Some(8000),
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        let epoch = self.emit_indicator(vis, true);
         let clear_state = Arc::clone(self);
         self.tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(8)).await;
-            let is_idle = clear_state
+            let phase = clear_state
                 .dictation
                 .lock()
-                .map(|g| g.phase == "idle")
-                .unwrap_or(false);
-            if is_idle {
-                clear_state.hide_indicator();
+                .map(|g| g.phase.clone())
+                .unwrap_or_default();
+            if indicator_policy::should_auto_dismiss_transient(
+                clear_state.indicator_epoch.load(Ordering::SeqCst),
+                epoch,
+                &phase,
+            ) {
+                clear_state.restore_indicator_after_transient();
             }
         });
     }
@@ -1416,7 +2058,7 @@ impl AppState {
             paused: Some(paused),
             ..Default::default()
         };
-        self.emit_host(HostEvent::IndicatorUpdate(vis));
+        self.emit_indicator(vis, false);
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -1742,6 +2384,70 @@ impl AppState {
     }
 
     pub fn spawn_download_dictation_model(self: &Arc<Self>, model_id: &str) {
+        self.spawn_download_dictation_model_with_source(
+            model_id,
+            indicator_policy::ModelPreparationSource::Settings,
+        );
+    }
+
+    fn emit_model_prepare_started(
+        &self,
+        model_id: &str,
+        source: indicator_policy::ModelPreparationSource,
+        phase: &str,
+        download_required: bool,
+    ) {
+        self.analytics.capture(
+            "model_prepare_started",
+            build_props([
+                ("schema_version", json!(1)),
+                (
+                    "model_family",
+                    json!(AnalyticsSanitizer::classify_model_family(model_id)),
+                ),
+                ("source", json!(source.as_analytics_str())),
+                ("phase", json!(phase)),
+                ("download_required", json!(download_required)),
+            ]),
+        );
+    }
+
+    fn emit_model_prepare_finished(
+        &self,
+        model_id: &str,
+        source: indicator_policy::ModelPreparationSource,
+        phase: &str,
+        download_required: bool,
+        download_performed: bool,
+        started: Instant,
+        error_kind: Option<&str>,
+    ) {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let mut props = build_props([
+            ("schema_version", json!(1)),
+            (
+                "model_family",
+                json!(AnalyticsSanitizer::classify_model_family(model_id)),
+            ),
+            ("source", json!(source.as_analytics_str())),
+            ("phase", json!(phase)),
+            ("download_required", json!(download_required)),
+            ("download_performed", json!(download_performed)),
+            ("duration_ms", json!(duration_ms)),
+        ]);
+        if let Some(kind) = error_kind {
+            props.insert("error_kind".to_string(), json!(kind));
+            self.analytics.capture("model_prepare_failed", props);
+        } else {
+            self.analytics.capture("model_prepare_succeeded", props);
+        }
+    }
+
+    pub fn spawn_download_dictation_model_with_source(
+        self: &Arc<Self>,
+        model_id: &str,
+        source: indicator_policy::ModelPreparationSource,
+    ) {
         let id = model_id.to_string();
         if dictation_model_spec(&id).is_none() {
             return;
@@ -1757,30 +2463,39 @@ impl AppState {
                 return;
             }
             dl.dictation_active.insert(id.clone(), cancel.clone());
+            dl.dictation_source.insert(id.clone(), source);
             dl.dictation_status.insert(
                 id.clone(),
                 DownloadStatus {
                     progress: 0.0,
                     status_text: Some("Starting download…".to_string()),
                     error: None,
+                    phase: DownloadPhase::Preparing,
                 },
             );
         }
         self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
         self.push("onboarding.changed", serde_json::to_value(self.onboarding_snapshot_dto()).unwrap_or(Value::Null));
+        self.refresh_idle_indicator_if_applicable();
 
         let this = Arc::clone(self);
         self.tokio_rt.spawn(async move {
+            this.emit_model_prepare_started(&id, source, "download", true);
+            let dl_started = Instant::now();
             let progress_state = Arc::clone(&this);
             let progress_id = id.clone();
+            let throttle = Mutex::new((None::<Instant>, None::<DownloadPhase>));
             let cb = Arc::new(move |prog: crate::models::DownloadProgress| {
+                let phase = prog.phase;
+                let fraction = prog.fraction;
                 if let Ok(mut dl) = progress_state.downloads.lock() {
                     dl.dictation_status.insert(
                         progress_id.clone(),
                         DownloadStatus {
-                            progress: prog.fraction,
+                            progress: fraction,
                             status_text: Some(prog.status_text),
                             error: None,
+                            phase,
                         },
                     );
                 }
@@ -1792,6 +2507,7 @@ impl AppState {
                     "onboarding.changed",
                     serde_json::to_value(progress_state.onboarding_snapshot_dto()).unwrap_or(Value::Null),
                 );
+                progress_state.maybe_refresh_transfer_indicator(&throttle, phase, fraction);
             });
 
             let result = this
@@ -1801,24 +2517,50 @@ impl AppState {
 
             match result {
                 Ok(_) => {
+                    this.emit_model_prepare_finished(
+                        &id,
+                        source,
+                        "download",
+                        true,
+                        true,
+                        dl_started,
+                        None,
+                    );
                     if let Ok(mut dl) = this.downloads.lock() {
                         dl.dictation_active.remove(&id);
+                        dl.dictation_loading = Some((id.clone(), source));
                         dl.dictation_status.insert(
                             id.clone(),
                             DownloadStatus {
                                 progress: 1.0,
                                 status_text: Some(onboarding_gate::LOADING_MODEL_STATUS.to_string()),
                                 error: None,
+                                phase: DownloadPhase::Finalizing,
                             },
                         );
                     }
                     this.push("models.changed", serde_json::to_value(this.models_snapshot()).unwrap_or(Value::Null));
                     this.push_onboarding_changed();
+                    this.refresh_idle_indicator_if_applicable();
+                    this.emit_model_prepare_started(&id, source, "load", false);
+                    let load_started = Instant::now();
                     let stt_this = Arc::clone(&this);
                     let load_id = id.clone();
                     let preload_res =
                         tokio::task::spawn_blocking(move || stt_this.stt.preload(&load_id)).await;
+                    let preload_ok = matches!(preload_res, Ok(Ok(_)));
+                    let preload_err_kind = match &preload_res {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(e)) => {
+                            Some(AnalyticsSanitizer::classify_model_error_kind(&e.to_string()))
+                        }
+                        Err(_) => Some("load_failed"),
+                    };
                     if let Ok(mut dl) = this.downloads.lock() {
+                        if dl.dictation_loading.as_ref().is_some_and(|(cur, _)| cur == &id) {
+                            dl.dictation_loading = None;
+                        }
+                        dl.dictation_source.remove(&id);
                         match preload_res {
                             Ok(Ok(_)) => {
                                 dl.dictation_status.insert(
@@ -1827,6 +2569,7 @@ impl AppState {
                                         progress: 1.0,
                                         status_text: None,
                                         error: None,
+                                        phase: DownloadPhase::Finalizing,
                                     },
                                 );
                             }
@@ -1837,6 +2580,7 @@ impl AppState {
                                         progress: 1.0,
                                         status_text: None,
                                         error: Some(e.to_string()),
+                                        phase: DownloadPhase::Finalizing,
                                     },
                                 );
                             }
@@ -1847,13 +2591,27 @@ impl AppState {
                                         progress: 1.0,
                                         status_text: None,
                                         error: Some(e.to_string()),
+                                        phase: DownloadPhase::Finalizing,
                                     },
                                 );
                             }
                         }
                     }
+                    this.emit_model_prepare_finished(
+                        &id,
+                        source,
+                        "load",
+                        false,
+                        false,
+                        load_started,
+                        preload_err_kind,
+                    );
+                    if preload_ok {
+                        this.mark_local_model_loaded();
+                    }
                 }
                 Err(err) => {
+                    let err_kind = AnalyticsSanitizer::classify_model_error_kind(&err.to_string());
                     send_windows_toast(
                         "Speech model download failed",
                         &format!("Couldn't download {id}. {err}"),
@@ -1861,21 +2619,134 @@ impl AppState {
                     );
                     if let Ok(mut dl) = this.downloads.lock() {
                         dl.dictation_active.remove(&id);
+                        dl.dictation_source.remove(&id);
                         dl.dictation_status.insert(
                             id.clone(),
                             DownloadStatus {
                                 progress: 0.0,
                                 status_text: None,
                                 error: Some(err.to_string()),
+                                phase: DownloadPhase::Preparing,
                             },
                         );
                     }
+                    this.emit_model_prepare_finished(
+                        &id,
+                        source,
+                        "download",
+                        true,
+                        true,
+                        dl_started,
+                        Some(err_kind),
+                    );
                 }
             }
 
             this.push("models.changed", serde_json::to_value(this.models_snapshot()).unwrap_or(Value::Null));
             this.push("onboarding.changed", serde_json::to_value(this.onboarding_snapshot_dto()).unwrap_or(Value::Null));
+            this.refresh_idle_indicator_if_applicable();
         });
+    }
+
+    fn spawn_preload_model(
+        self: &Arc<Self>,
+        model_id: &str,
+        source: indicator_policy::ModelPreparationSource,
+    ) {
+        let id = model_id.to_string();
+        if self.stt.is_loaded(&id) {
+            self.mark_local_model_loaded();
+            self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
+            self.push_onboarding_changed();
+            self.refresh_idle_indicator_if_applicable();
+            return;
+        }
+        {
+            let mut dl = self.downloads.lock().expect("downloads lock poisoned");
+            if dl.dictation_active.contains_key(&id)
+                || dl
+                    .dictation_loading
+                    .as_ref()
+                    .is_some_and(|(cur, _)| cur == &id)
+            {
+                return;
+            }
+            dl.dictation_loading = Some((id.clone(), source));
+            dl.dictation_source.insert(id.clone(), source);
+        }
+        self.refresh_idle_indicator_if_applicable();
+
+        let stt_this = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            stt_this.emit_model_prepare_started(&id, source, "load", false);
+            let load_started = Instant::now();
+            let load_id = id.clone();
+            let block_state = Arc::clone(&stt_this);
+            let res = tokio::task::spawn_blocking(move || block_state.stt.preload(&load_id)).await;
+            let ok = matches!(res, Ok(Ok(_)));
+            let err_kind = match &res {
+                Ok(Ok(_)) => None,
+                Ok(Err(e)) => Some(AnalyticsSanitizer::classify_model_error_kind(&e.to_string())),
+                Err(_) => Some("load_failed"),
+            };
+            if let Ok(mut dl) = stt_this.downloads.lock() {
+                if dl.dictation_loading.as_ref().is_some_and(|(cur, _)| cur == &id) {
+                    dl.dictation_loading = None;
+                }
+                dl.dictation_source.remove(&id);
+                if let Ok(Err(ref err)) = res {
+                    dl.dictation_status.insert(
+                        id.clone(),
+                        DownloadStatus {
+                            progress: 1.0,
+                            status_text: None,
+                            error: Some(err.to_string()),
+                            phase: DownloadPhase::Finalizing,
+                        },
+                    );
+                } else if ok {
+                    dl.dictation_status.insert(
+                        id.clone(),
+                        DownloadStatus {
+                            progress: 1.0,
+                            status_text: None,
+                            error: None,
+                            phase: DownloadPhase::Finalizing,
+                        },
+                    );
+                }
+            }
+            stt_this.emit_model_prepare_finished(
+                &id,
+                source,
+                "load",
+                false,
+                false,
+                load_started,
+                err_kind,
+            );
+            if ok {
+                stt_this.mark_local_model_loaded();
+            }
+            stt_this.push(
+                "models.changed",
+                serde_json::to_value(stt_this.models_snapshot()).unwrap_or(Value::Null),
+            );
+            stt_this.push_onboarding_changed();
+            stt_this.refresh_idle_indicator_if_applicable();
+        });
+    }
+
+    pub fn preload_active_model_on_launch(self: &Arc<Self>) {
+        let s = self.settings.snapshot();
+        if !s.onboarding_completed {
+            return;
+        }
+        let model_id = self.active_dictation_model_id();
+        if !is_dictation_model_downloaded(&self.paths.models_dir, &model_id) {
+            return;
+        }
+        self.spawn_preload_model(&model_id, indicator_policy::ModelPreparationSource::AppLaunch);
     }
 
     pub fn select_dictation_model(self: &Arc<Self>, model_id: &str) -> Result<()> {
@@ -1885,23 +2756,13 @@ impl AppState {
         self.settings.update(|s| {
             s.selected_model_id = model_id.to_string();
         })?;
-        if is_dictation_model_downloaded(&self.paths.models_dir, model_id) {
-            let stt_this = Arc::clone(self);
-            let id = model_id.to_string();
-            self.tokio_rt.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if stt_this.stt.preload(&id).is_ok() {
-                        stt_this.push(
-                            "models.changed",
-                            serde_json::to_value(stt_this.models_snapshot()).unwrap_or(Value::Null),
-                        );
-                    }
-                })
-                .await;
-            });
-        }
         self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
         self.push("onboarding.changed", serde_json::to_value(self.onboarding_snapshot_dto()).unwrap_or(Value::Null));
+        if is_dictation_model_downloaded(&self.paths.models_dir, model_id) {
+            self.spawn_preload_model(model_id, indicator_policy::ModelPreparationSource::Settings);
+        } else {
+            self.refresh_idle_indicator_if_applicable();
+        }
         Ok(())
     }
 
@@ -1914,11 +2775,16 @@ impl AppState {
                 tok.cancel();
             }
             dl.dictation_status.remove(model_id);
+            dl.dictation_source.remove(model_id);
+            if dl.dictation_loading.as_ref().is_some_and(|(cur, _)| cur == model_id) {
+                dl.dictation_loading = None;
+            }
         }
         self.stt.unload_if(model_id);
         self.downloader.delete_dictation_model(model_id)?;
         self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
         self.push("onboarding.changed", serde_json::to_value(self.onboarding_snapshot_dto()).unwrap_or(Value::Null));
+        self.refresh_idle_indicator_if_applicable();
         Ok(())
     }
 
@@ -1948,23 +2814,29 @@ impl AppState {
                     progress: 0.0,
                     status_text: Some("Downloading meeting model…".to_string()),
                     error: None,
+                    phase: DownloadPhase::Preparing,
                 },
             );
         }
         self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
+        self.refresh_idle_indicator_if_applicable();
 
         let this = Arc::clone(self);
         self.tokio_rt.spawn(async move {
             let pstate = Arc::clone(&this);
             let pbid = bid.clone();
+            let throttle = Mutex::new((None::<Instant>, None::<DownloadPhase>));
             let cb = Arc::new(move |prog: crate::models::DownloadProgress| {
+                let phase = prog.phase;
+                let fraction = prog.fraction;
                 if let Ok(mut dl) = pstate.downloads.lock() {
                     dl.meeting_status.insert(
                         pbid.clone(),
                         DownloadStatus {
-                            progress: prog.fraction,
+                            progress: fraction,
                             status_text: Some(prog.status_text),
                             error: None,
+                            phase,
                         },
                     );
                 }
@@ -1972,6 +2844,7 @@ impl AppState {
                     "models.changed",
                     serde_json::to_value(pstate.models_snapshot()).unwrap_or(Value::Null),
                 );
+                pstate.maybe_refresh_transfer_indicator(&throttle, phase, fraction);
             });
             let res = this
                 .downloader
@@ -1987,6 +2860,7 @@ impl AppState {
                                 progress: 1.0,
                                 status_text: None,
                                 error: None,
+                                phase: DownloadPhase::Finalizing,
                             },
                         );
                     }
@@ -2002,12 +2876,14 @@ impl AppState {
                                 progress: 0.0,
                                 status_text: None,
                                 error: Some(e.to_string()),
+                                phase: DownloadPhase::Preparing,
                             },
                         );
                     }
                 }
             }
             this.push("models.changed", serde_json::to_value(this.models_snapshot()).unwrap_or(Value::Null));
+            this.refresh_idle_indicator_if_applicable();
         });
     }
 
@@ -2029,6 +2905,7 @@ impl AppState {
                     progress: 0.0,
                     status_text: Some("Downloading speaker model…".to_string()),
                     error: None,
+                    phase: DownloadPhase::Preparing,
                 },
             );
         }
@@ -2046,6 +2923,7 @@ impl AppState {
                             progress: prog.fraction,
                             status_text: Some(prog.status_text),
                             error: None,
+                            phase: prog.phase,
                         },
                     );
                 }
@@ -2068,6 +2946,7 @@ impl AppState {
                                 progress: 1.0,
                                 status_text: None,
                                 error: None,
+                                phase: DownloadPhase::Finalizing,
                             },
                         );
                     }
@@ -2083,6 +2962,7 @@ impl AppState {
                                 progress: 0.0,
                                 status_text: None,
                                 error: Some(e.to_string()),
+                                phase: DownloadPhase::Preparing,
                             },
                         );
                     }
@@ -2361,12 +3241,12 @@ impl AppState {
         if s.onboarding_completed {
             return;
         }
-        let model_id = if s.selected_model_id.is_empty() {
-            crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
-        } else {
-            s.selected_model_id.clone()
-        };
+        let model_id = self.active_dictation_model_id();
         if is_dictation_model_downloaded(&self.paths.models_dir, &model_id) {
+            self.spawn_preload_model(
+                &model_id,
+                indicator_policy::ModelPreparationSource::OnboardingPrefetch,
+            );
             return;
         }
         let already = self
@@ -2376,7 +3256,10 @@ impl AppState {
             .unwrap_or(true);
         if !already {
             info!(model = %model_id, "Prefetching speech model during onboarding");
-            self.spawn_download_dictation_model(&model_id);
+            self.spawn_download_dictation_model_with_source(
+                &model_id,
+                indicator_policy::ModelPreparationSource::OnboardingPrefetch,
+            );
         }
     }
 
@@ -2484,6 +3367,7 @@ impl AppState {
                     });
                     drop(guard);
                     self.push("recording.changed", payload.clone());
+                    self.refresh_active_indicator();
                     return Ok(payload);
                 }
                 return Ok(json!({
@@ -2509,6 +3393,14 @@ impl AppState {
             guard.target_caret = None;
             guard.target_window_rect = None;
             guard.last_live_text = None;
+        }
+
+        // Show the recording pill/indicator at trigger press before UIA, mic routing,
+        // cue playback, audio ducking, or WASAPI session startup, and dismiss any error.
+        self.mark_overlay_user_triggered();
+        self.dismiss_error_immediately();
+        if indicator_policy::shows_instant_trigger_overlay(&s.dictation_indicator_style) {
+            self.update_indicator_from_settings("dictation", "recording", 0.0, None);
         }
 
         let target_context = if s.context_metadata_enabled && !s.hipaa_mode && mode_str != "memo" {
@@ -2567,7 +3459,8 @@ impl AppState {
             s.sounds_volume as f32,
         );
 
-        let ducker = if s.duck_system_audio_while_recording {
+        let meeting_active = self.is_meeting_recording();
+        let ducker = if s.duck_system_audio_while_recording && !meeting_active {
             let mut d = SystemAudioDucker::new();
             if d.duck(0.25).is_ok() {
                 Some(d)
@@ -2577,6 +3470,9 @@ impl AppState {
         } else {
             None
         };
+        if meeting_active {
+            self.set_meeting_mic_muted(true);
+        }
 
         let state_lvl = Arc::clone(&self);
         let mode_lvl = mode_str.clone();
@@ -2594,6 +3490,13 @@ impl AppState {
             state_lvl.update_indicator_from_settings("dictation", "recording", snap.level, None);
         });
 
+        let active_model_id = if s.selected_model_id.is_empty() {
+            crate::models::DEFAULT_DICTATION_MODEL_ID
+        } else {
+            s.selected_model_id.as_str()
+        };
+        let model_family = AnalyticsSanitizer::classify_model_family(active_model_id);
+
         let session = match AudioCaptureSession::start(
             CaptureConfig {
                 device_uid,
@@ -2606,6 +3509,8 @@ impl AppState {
         ) {
             Ok(sess) => sess,
             Err(err) => {
+                self.set_meeting_mic_muted(false);
+                let mut cleared_current = false;
                 if let Ok(mut guard) = self.dictation.lock() {
                     if guard.session_id.as_deref() == Some(&new_session_id) {
                         guard.phase = "idle".to_string();
@@ -2613,10 +3518,36 @@ impl AppState {
                         guard.session_id = None;
                         guard.started_at_iso = None;
                         guard.started_instant = None;
+                        cleared_current = true;
                     }
                 }
                 drop(ducker);
+                if cleared_current {
+                    // The pill already shows "recording" from the trigger press. Go straight
+                    // to the error state instead of idle: an idle refresh hides the window and
+                    // the caller's error re-shows it, which flickers the overlay.
+                    self.show_dictation_error(err.to_string());
+                }
                 self.record_onboarding_practice_failure(true);
+                let err_event = if mode_str == "memo" {
+                    "memo_error"
+                } else {
+                    "dictation_error"
+                };
+                self.analytics.capture(
+                    err_event,
+                    build_props([
+                        ("stage", json!("start")),
+                        (
+                            "error_kind",
+                            json!(AnalyticsSanitizer::classify_dictation_error_kind(
+                                &err.to_string()
+                            )),
+                        ),
+                        ("model_family", json!(model_family)),
+                        ("mode", json!(mode_str)),
+                    ]),
+                );
                 return Err(err);
             }
         };
@@ -2642,6 +3573,7 @@ impl AppState {
             }
         };
         if !committed {
+            self.set_meeting_mic_muted(false);
             return Ok(json!({
                 "isRecording": false,
                 "startedAt": null,
@@ -2666,6 +3598,17 @@ impl AppState {
         }
         if !s.onboarding_completed {
             self.push_onboarding_changed();
+        }
+        if mode_str == "dictation" {
+            self.analytics.capture(
+                "dictation_started",
+                build_props([
+                    ("mode", json!(mode_str)),
+                    ("model_family", json!(model_family)),
+                    ("hotkey_mode", json!(s.hotkey_mode)),
+                    ("mic_fallback", json!(mic_fallback)),
+                ]),
+            );
         }
         Ok(payload)
     }
@@ -2699,6 +3642,7 @@ impl AppState {
             (sess, duck, md, iso, el, ctx, sid)
         };
 
+        self.set_meeting_mic_muted(false);
         if let Ok(hh) = self.hotkey_handle.lock() {
             if let Some(ref h) = *hh {
                 h.sync_recording_active(false);
@@ -2716,7 +3660,11 @@ impl AppState {
         }
 
         self.update_indicator_from_settings("dictation", "transcribing", 0.0, None);
-        self.emit_host(HostEvent::TrayState(TrayVisualState::Idle));
+        self.emit_host(HostEvent::TrayState(if self.is_meeting_recording() {
+            TrayVisualState::Meeting
+        } else {
+            TrayVisualState::Idle
+        }));
 
         let idle_payload = json!({
             "isRecording": false,
@@ -2733,7 +3681,7 @@ impl AppState {
                     g.session_id = None;
                 }
             }
-            self.update_indicator_from_settings("dictation", "idle", 0.0, None);
+            self.restore_indicator_after_transient();
             self.push("recording.changed", idle_payload.clone());
             if onboarding_open {
                 if let Ok(mut onb) = self.onboarding.lock() {
@@ -2760,15 +3708,37 @@ impl AppState {
             .filter(|c| c.pid != own_pid && !c.app_name.trim().is_empty())
             .map(|c| c.app_name.clone());
 
-        let result: Result<Option<(String, bool, f64)>> = (|| {
+        let model_id = if s.selected_model_id.is_empty() {
+            crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
+        } else {
+            s.selected_model_id.clone()
+        };
+        let model_family = AnalyticsSanitizer::classify_model_family(&model_id);
+        let pipeline_started = Instant::now();
+
+        struct DictationStopTelemetry {
+            final_text: String,
+            show_clipboard_hint: bool,
+            duration_secs: f64,
+            transcription_ms: u64,
+            post_process_ms: u64,
+            cleanup_ms: u64,
+            paste_ms: u64,
+            did_paste: bool,
+            copied_to_clipboard: bool,
+            auto_sent: bool,
+            paste_method_used: Option<&'static str>,
+            used_cleanup: bool,
+            cleanup_engine: Option<String>,
+            used_transform: bool,
+            cleanup_attempted: bool,
+            transform_attempted: bool,
+        }
+
+        let result: Result<DictationStopTelemetry> = (|| {
             let capture = sess.stop()?;
             let duration_secs = capture.duration_secs.max(elapsed_fallback);
 
-            let model_id = if s.selected_model_id.is_empty() {
-                crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
-            } else {
-                s.selected_model_id.clone()
-            };
             let lang = if s.transcription_language == "auto" {
                 None
             } else {
@@ -2780,11 +3750,23 @@ impl AppState {
                     "Speech model '{model_id}' is not downloaded yet. Open Settings -> Speech Models to download it."
                 ));
             }
+            struct SttWaitGuard<'a>(&'a AtomicBool);
+            impl Drop for SttWaitGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let stt_started = Instant::now();
             let stt_out = {
+                self.dictation_waiting_stt.store(true, Ordering::Release);
+                let wait_guard = SttWaitGuard(&self.dictation_waiting_stt);
                 let _lock = self.stt_lock.lock().expect("stt lock poisoned");
+                drop(wait_guard);
                 self.stt
                     .transcribe_samples(&model_id, &capture.samples_16k, lang)?
             };
+            let transcription_ms = stt_started.elapsed().as_millis() as u64;
+            self.mark_local_model_loaded();
 
             let timings: Vec<TranscriptTokenTiming> = stt_out
                 .tokens
@@ -2792,13 +3774,22 @@ impl AppState {
                 .map(|t| TranscriptTokenTiming::new(t.text.clone(), t.start as f64, t.end as f64))
                 .collect();
 
+            let post_started = Instant::now();
             let post = self.run_post_processing(
                 &stt_out.text,
                 &timings,
                 target_ctx.as_ref(),
                 lang,
             );
+            let post_process_ms = post_started.elapsed().as_millis() as u64;
             let mut final_text = post.text.trim().to_string();
+
+            let mut transform_attempted = false;
+            let mut used_transform = false;
+            let mut cleanup_attempted = false;
+            let mut used_cleanup = false;
+            let mut cleanup_engine: Option<String> = None;
+            let mut cleanup_ms: u64 = 0;
 
             if !final_text.is_empty() {
                 let ai_cfg = self.ai_config();
@@ -2808,14 +3799,17 @@ impl AppState {
                         .and_then(|c| c.selected_text.as_deref())
                         .filter(|t| !t.trim().is_empty())
                     {
+                        transform_attempted = true;
                         if let Some(fp) =
                             SelectionTransformSupport::apply_local_fast_path(&final_text, selected)
                         {
                             final_text = fp.text;
+                            used_transform = true;
                         }
                     }
                 }
                 if ai_cfg.dictation_cleanup_enabled && ai_cfg.mode != AIProcessingMode::Offline {
+                    cleanup_attempted = true;
                     let terms: Vec<String> = self
                         .store
                         .list_dictionary_words(false)
@@ -2825,16 +3819,21 @@ impl AppState {
                         .collect();
                     let ctx_hint = target_ctx.as_ref().map(|c| c.app_name.clone());
                     let rt = self.tokio_rt.clone();
-                    if let Some((cleaned, _engine)) = tokio::task::block_in_place(|| {
+                    let cleanup_started = Instant::now();
+                    let cleaned_opt = tokio::task::block_in_place(|| {
                         rt.block_on(AIEngineService::cleanup_dictation(
                             &final_text,
                             ctx_hint.as_deref(),
                             &terms,
                             &ai_cfg,
                         ))
-                    }) {
+                    });
+                    cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
+                    if let Some((cleaned, engine)) = cleaned_opt {
                         if !cleaned.trim().is_empty() {
                             final_text = cleaned.trim().to_string();
+                            used_cleanup = true;
+                            cleanup_engine = Some(engine);
                         }
                     }
                 }
@@ -2856,6 +3855,11 @@ impl AppState {
             let audio_path_str = capture.wav_path.as_ref().map(|p| p.to_string_lossy().to_string());
 
             let mut show_clipboard_hint = false;
+            let mut paste_ms: u64 = 0;
+            let mut did_paste = false;
+            let mut copied_to_clipboard = false;
+            let mut auto_sent = false;
+            let mut paste_method_used: Option<&'static str> = None;
             if !final_text.is_empty() {
                 if mode == "memo" {
                     let memo = MemoRecord {
@@ -2898,6 +3902,7 @@ impl AppState {
                     self.memory.index_dictation(&rec);
 
                     let paste_mode = PasteDeliveryMode::from_wire(&s.paste_delivery_mode);
+                    let paste_started = Instant::now();
                     let outcome = deliver_text(
                         &final_text,
                         true,
@@ -2906,7 +3911,11 @@ impl AppState {
                         paste_mode,
                     )
                     .ok();
-                    let did_paste = outcome.as_ref().is_some_and(|o| o.pasted);
+                    paste_ms = paste_started.elapsed().as_millis() as u64;
+                    did_paste = outcome.as_ref().is_some_and(|o| o.pasted);
+                    copied_to_clipboard = outcome.as_ref().is_some_and(|o| o.copied_to_clipboard);
+                    auto_sent = outcome.as_ref().is_some_and(|o| o.auto_sent);
+                    paste_method_used = outcome.as_ref().map(|o| o.method_used);
                     show_clipboard_hint = outcome
                         .as_ref()
                         .is_some_and(|o| !o.pasted && o.copied_to_clipboard);
@@ -2990,7 +3999,24 @@ impl AppState {
                 }
             }
 
-            Ok(Some((final_text, show_clipboard_hint, duration_secs)))
+            Ok(DictationStopTelemetry {
+                final_text,
+                show_clipboard_hint,
+                duration_secs,
+                transcription_ms,
+                post_process_ms,
+                cleanup_ms,
+                paste_ms,
+                did_paste,
+                copied_to_clipboard,
+                auto_sent,
+                paste_method_used,
+                used_cleanup,
+                cleanup_engine,
+                used_transform,
+                cleanup_attempted,
+                transform_attempted,
+            })
         })();
 
         let mut cmd_gen: u64 = 0;
@@ -3008,9 +4034,8 @@ impl AppState {
         self.push("recording.changed", idle_payload.clone());
         self.emit_host(HostEvent::RefreshTrayMenu);
 
-        let (final_text, show_clipboard_hint, duration_secs) = match result {
-            Ok(Some((t, hint, dur))) => (t, hint, dur),
-            Ok(None) => (String::new(), false, elapsed_fallback),
+        let telemetry = match result {
+            Ok(t) => t,
             Err(err) => {
                 if let Ok(mut onb) = self.onboarding.lock() {
                     onb.is_finishing_capture = false;
@@ -3020,10 +4045,32 @@ impl AppState {
                 } else if onboarding_open {
                     self.push_onboarding_changed();
                 }
+                let err_event = if mode == "memo" {
+                    "memo_error"
+                } else {
+                    "dictation_error"
+                };
+                self.analytics.capture(
+                    err_event,
+                    build_props([
+                        ("stage", json!("finish")),
+                        (
+                            "error_kind",
+                            json!(AnalyticsSanitizer::classify_dictation_error_kind(
+                                &err.to_string()
+                            )),
+                        ),
+                        ("model_family", json!(model_family)),
+                        ("mode", json!(mode)),
+                    ]),
+                );
                 self.show_dictation_error(err.to_string());
                 return Err(err);
             }
         };
+        let final_text = telemetry.final_text;
+        let show_clipboard_hint = telemetry.show_clipboard_hint;
+        let duration_secs = telemetry.duration_secs;
 
         if mode == "command" {
             if let Ok(mut onb) = self.onboarding.lock() {
@@ -3033,7 +4080,7 @@ impl AppState {
                 self.push_onboarding_changed();
             }
             if final_text.trim().is_empty() {
-                self.hide_indicator();
+                self.restore_indicator_after_transient();
                 return Ok(idle_payload);
             }
             let st = Arc::clone(&self);
@@ -3071,12 +4118,12 @@ impl AppState {
                         }
                     } else if let Some(msg) = outcome.message {
                         if msg.to_ascii_lowercase().contains("cancelled") {
-                            st.hide_indicator();
+                            st.restore_indicator_after_transient();
                         } else {
                             st.show_dictation_error(msg);
                         }
                     } else {
-                        st.hide_indicator();
+                        st.restore_indicator_after_transient();
                     }
                 }
             });
@@ -3099,7 +4146,172 @@ impl AppState {
             };
             self.show_dictation_done(label.to_string());
         } else {
-            self.hide_indicator();
+            self.restore_indicator_after_transient();
+        }
+
+        let total_ms = pipeline_started.elapsed().as_millis() as u64;
+        let duration_ms = (duration_secs.max(0.0) * 1000.0).round() as u64;
+        if !has_text {
+            self.analytics.capture(
+                "dictation_audio_unrecognized",
+                build_props([
+                    ("duration_ms", json!(duration_ms)),
+                    ("model_family", json!(model_family)),
+                    ("mode", json!(mode)),
+                ]),
+            );
+        } else {
+            let word_count = final_text.split_whitespace().count() as u64;
+            if mode == "memo" {
+                self.analytics.capture(
+                    "memo_saved",
+                    build_props([
+                        ("duration_ms", json!(duration_ms)),
+                        ("duration_seconds", json!(duration_secs)),
+                        ("word_count", json!(word_count)),
+                        ("save_audio_enabled", json!(s.save_audio_enabled)),
+                        ("transcription_ms", json!(telemetry.transcription_ms)),
+                        ("model_family", json!(model_family)),
+                    ]),
+                );
+            } else {
+                let (total_dictations_lifetime, is_first_dictation) =
+                    self.analytics.record_dictation_completed(word_count);
+                let length_bucket =
+                    AnalyticsSanitizer::length_bucket(final_text.chars().count());
+                let completed_props = build_props([
+                    ("mode", json!(mode)),
+                    ("model_family", json!(model_family)),
+                    ("auto_paste_enabled", json!(true)),
+                    ("auto_send_enabled", json!(s.auto_send_enabled)),
+                    ("auto_pasted", json!(telemetry.did_paste)),
+                    ("auto_sent", json!(telemetry.auto_sent)),
+                    ("copy_to_clipboard_enabled", json!(s.copy_to_clipboard_enabled)),
+                    ("copied_to_clipboard", json!(telemetry.copied_to_clipboard)),
+                    ("paste_delivery_mode", json!(s.paste_delivery_mode)),
+                    (
+                        "paste_method_used",
+                        telemetry
+                            .paste_method_used
+                            .map(|m| json!(m))
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("selection_transform_used", json!(telemetry.used_transform)),
+                    ("ai_cleanup_used", json!(telemetry.used_cleanup)),
+                    (
+                        "ai_engine",
+                        telemetry
+                            .cleanup_engine
+                            .as_deref()
+                            .map(|e| json!(e))
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("duration_ms", json!(duration_ms)),
+                    ("duration_seconds", json!(duration_secs)),
+                    ("word_count", json!(word_count)),
+                    ("pasted_length_bucket", json!(length_bucket)),
+                    ("total_ms", json!(total_ms)),
+                    ("transcription_ms", json!(telemetry.transcription_ms)),
+                    ("post_process_ms", json!(telemetry.post_process_ms)),
+                    ("cleanup_ms", json!(telemetry.cleanup_ms)),
+                    ("paste_ms", json!(telemetry.paste_ms)),
+                    ("is_first_dictation", json!(is_first_dictation)),
+                    (
+                        "total_dictations_lifetime",
+                        json!(total_dictations_lifetime),
+                    ),
+                    ("self_targeted", json!(self_targeted)),
+                ]);
+                self.analytics
+                    .capture("dictation_completed", completed_props.clone());
+                if is_first_dictation {
+                    self.analytics
+                        .capture("first_dictation_completed", completed_props);
+                }
+
+                let delivery_status = if telemetry.did_paste {
+                    "pasted"
+                } else if show_clipboard_hint {
+                    "clipboard_fallback"
+                } else {
+                    "failed"
+                };
+                let cleanup_status = if !telemetry.cleanup_attempted {
+                    "not_run"
+                } else if telemetry.used_cleanup {
+                    "applied"
+                } else {
+                    "failed"
+                };
+                let transform_status = if !telemetry.transform_attempted {
+                    "not_run"
+                } else if telemetry.used_transform {
+                    "applied"
+                } else {
+                    "no_change"
+                };
+                self.analytics.capture(
+                    "dictation_quality_v1",
+                    build_props([
+                        ("schema_version", json!(4)),
+                        ("pipeline_name", json!("dictation_quality")),
+                        ("measurement_point", json!("windows_delivery")),
+                        ("delivery_status", json!(delivery_status)),
+                        ("mode", json!(mode)),
+                        ("model_family", json!(model_family)),
+                        ("paste_delivery_mode", json!(s.paste_delivery_mode)),
+                        ("auto_paste_enabled", json!(true)),
+                        ("auto_send_enabled", json!(s.auto_send_enabled)),
+                        ("copy_to_clipboard_enabled", json!(s.copy_to_clipboard_enabled)),
+                        ("cloud_processing_enabled", json!(false)),
+                        ("low_latency_mode", json!(false)),
+                        ("selection_transform_used", json!(telemetry.used_transform)),
+                        ("cleanup_status", json!(cleanup_status)),
+                        ("cleanup_attempted", json!(telemetry.cleanup_attempted)),
+                        ("transform_status", json!(transform_status)),
+                        ("transform_attempted", json!(telemetry.transform_attempted)),
+                        ("readback_status", json!("unavailable")),
+                        ("quality_evaluable", json!(false)),
+                        ("readback_evaluable", json!(false)),
+                        ("accepted_readback", json!(false)),
+                        ("corrected_readback", json!(false)),
+                        ("zero_edit_proxy", json!(false)),
+                        ("pasted_length_bucket", json!(length_bucket)),
+                        ("total_ms", json!(total_ms)),
+                        ("transcription_ms", json!(telemetry.transcription_ms)),
+                        ("post_process_ms", json!(telemetry.post_process_ms)),
+                        ("cloud_cleanup_ms", json!(telemetry.cleanup_ms)),
+                        ("paste_ms", json!(telemetry.paste_ms)),
+                    ]),
+                );
+
+                if !telemetry.did_paste {
+                    let delivery_event = if show_clipboard_hint {
+                        "dictation_delivery_recovered"
+                    } else {
+                        "dictation_delivery_failed"
+                    };
+                    self.analytics.capture(
+                        delivery_event,
+                        build_props([
+                            ("paste_delivery_mode", json!(s.paste_delivery_mode)),
+                            (
+                                "paste_method_used",
+                                telemetry
+                                    .paste_method_used
+                                    .map(|m| json!(m))
+                                    .unwrap_or(Value::Null),
+                            ),
+                            ("auto_send_enabled", json!(s.auto_send_enabled)),
+                            ("copy_to_clipboard_enabled", json!(s.copy_to_clipboard_enabled)),
+                            ("copied_fallback", json!(show_clipboard_hint)),
+                            ("word_count", json!(word_count)),
+                            ("mode", json!(mode)),
+                            ("model_family", json!(model_family)),
+                        ]),
+                    );
+                }
+            }
         }
 
         if onboarding_open {
@@ -3137,6 +4349,7 @@ impl AppState {
             guard.target_window_rect = None;
             (guard.session.take(), guard.ducker.take())
         };
+        self.set_meeting_mic_muted(false);
         if let Ok(hh) = self.hotkey_handle.lock() {
             if let Some(ref h) = *hh {
                 h.sync_recording_active(false);
@@ -3148,8 +4361,12 @@ impl AppState {
         if let Some(mut d) = ducker {
             let _ = d.restore();
         }
-        self.emit_host(HostEvent::TrayState(TrayVisualState::Idle));
-        self.hide_indicator();
+        self.emit_host(HostEvent::TrayState(if self.is_meeting_recording() {
+            TrayVisualState::Meeting
+        } else {
+            TrayVisualState::Idle
+        }));
+        self.restore_indicator_after_transient();
         self.push(
             "recording.changed",
             json!({ "isRecording": false, "startedAt": null, "source": null, "micName": null }),
@@ -3283,6 +4500,7 @@ impl AppState {
             })
             .collect();
 
+        let mut raw_audio_health: Option<crate::audio::MeetingAudioHealth> = None;
         let live = self
             .meeting
             .lock()
@@ -3290,19 +4508,16 @@ impl AppState {
             .and_then(|g| g.snapshot(mics))
             .map(|mut snap| {
                 if snap.phase == "recording" && !snap.paused {
-                    snap.audio_health = self
+                    raw_audio_health = self
                         .meeting_loopback
                         .lock()
                         .ok()
-                        .and_then(|g| {
-                            // A quiet stretch from one side is normal (listening, or
-                            // talking alone); only flag a lost device or total silence.
-                            g.as_ref().map(|l| l.health()).and_then(|h| match h {
-                                crate::audio::MeetingAudioHealth::DeviceLost(_)
-                                | crate::audio::MeetingAudioHealth::BothSilent => h.as_status_string(),
-                                _ => None,
-                            })
-                        });
+                        .and_then(|g| g.as_ref().map(|l| l.health()));
+                    snap.audio_health = raw_audio_health.as_ref().and_then(|h| match h {
+                        crate::audio::MeetingAudioHealth::DeviceLost(_)
+                        | crate::audio::MeetingAudioHealth::BothSilent => h.as_status_string(),
+                        _ => None,
+                    });
                 }
                 snap
             })
@@ -3322,6 +4537,7 @@ impl AppState {
                 }
                 Some(crate::meetings::LiveMeetingSnapshot {
                     phase: "detecting".to_string(),
+                    meeting_id: None,
                     title: Some(det.window_title),
                     app_name: Some(det.app_name),
                     started_at: None,
@@ -3352,6 +4568,36 @@ impl AppState {
                     ai_engine_label: None,
                 })
             });
+
+        if let Some(health) = raw_audio_health {
+            let new_kind: Option<&'static str> = match health {
+                crate::audio::MeetingAudioHealth::SystemSilent => Some("system_silent"),
+                crate::audio::MeetingAudioHealth::BothSilent => Some("both_silent"),
+                crate::audio::MeetingAudioHealth::DeviceLost(_) => Some("device_lost"),
+                crate::audio::MeetingAudioHealth::Healthy
+                | crate::audio::MeetingAudioHealth::MicSilent => None,
+            };
+            let transition = self.meeting.lock().ok().and_then(|mut m| {
+                if !m.is_recording() || m.paused {
+                    return None;
+                }
+                let prev = m.last_audio_health_alert.clone();
+                let next_str = new_kind.map(str::to_string);
+                if prev == next_str {
+                    return None;
+                }
+                m.last_audio_health_alert = next_str;
+                match (prev, new_kind) {
+                    (_, Some(kind)) => Some(("meeting_system_audio_silent", kind.to_string())),
+                    (Some(prev_kind), None) => Some(("meeting_system_audio_recovered", prev_kind)),
+                    (None, None) => None,
+                }
+            });
+            if let Some((ev, kind)) = transition {
+                self.analytics
+                    .capture(ev, build_props([("health_kind", json!(kind))]));
+            }
+        }
 
         json!({
             "calendarAccess": s.meeting_use_calendar_hints,
@@ -3401,6 +4647,11 @@ impl AppState {
         let (_, routing) = self.resolve_mic_routing();
         let mic_uid = routing.resolved_device.as_ref().map(|d| d.id.clone());
         let mic_name = routing.resolved_device_name.clone();
+
+        let normalized_app =
+            AnalyticsSanitizer::normalize_meeting_app_name(app_name.as_deref(), room_mode);
+        let is_calendar_backed = cal_ev.is_some();
+        let capture_mode = if room_mode { "room" } else { "meeting" };
 
         let session_id = {
             let mut m = self.meeting.lock().expect("meeting lock poisoned");
@@ -3478,6 +4729,19 @@ impl AppState {
                 if paused_media {
                     let _ = toggle_media_play_pause();
                 }
+                self.analytics.capture(
+                    "meeting_recording_error",
+                    build_props([
+                        ("phase", json!("start")),
+                        (
+                            "error_kind",
+                            json!(AnalyticsSanitizer::classify_meeting_error_kind(
+                                &err.to_string()
+                            )),
+                        ),
+                        ("backend", json!(s.meeting_transcription_backend)),
+                    ]),
+                );
                 self.push("meeting.changed", Value::Null);
                 return Err(err);
             }
@@ -3493,6 +4757,9 @@ impl AppState {
                 && !m.cancel_requested
             {
                 if let Ok(mut lb) = self.meeting_loopback.lock() {
+                    if self.dictation.try_lock().map(|d| d.is_recording).unwrap_or(false) {
+                        loopback.set_mic_muted(true);
+                    }
                     *lb = Some(loopback);
                     m.phase = Some(MeetingPhase::Recording);
                     m.paused_media = paused_media;
@@ -3548,6 +4815,16 @@ impl AppState {
             self.emit_meeting_indicator(0.0);
         }
         self.push("meeting.changed", Value::Null);
+        self.analytics.capture(
+            "meeting_recording_started",
+            build_props([
+                ("app_name", json!(normalized_app)),
+                ("capture_mode", json!(capture_mode)),
+                ("backend", json!(s.meeting_transcription_backend)),
+                ("is_calendar_backed", json!(is_calendar_backed)),
+                ("room_mode", json!(room_mode)),
+            ]),
+        );
         Ok(self.meetings_today_dto())
     }
 
@@ -3568,13 +4845,74 @@ impl AppState {
         paused_now
     }
 
+    fn close_companion_immediately(&self) {
+        if let Ok(mut c) = self.companion.lock() {
+            c.set_mode("closed");
+        }
+        self.emit_host(HostEvent::SetCompanionMode("closed".to_string()));
+    }
+
+    fn transcribe_meeting_chunked(
+        &self,
+        model_id: &str,
+        mixed: &[f32],
+    ) -> Result<crate::models::TranscriptionOutput> {
+        const CHUNK_SAMPLES: usize = 30 * 16_000;
+        if mixed.len() <= CHUNK_SAMPLES {
+            let _lock = self.stt_lock.lock().expect("stt lock poisoned");
+            return self.stt.transcribe_samples(model_id, mixed, None);
+        }
+        let mut texts = Vec::new();
+        let mut tokens = Vec::new();
+        let mut backend = String::new();
+        let mut execution_backend = crate::models::ExecutionBackend::Cpu;
+        let mut offset = 0usize;
+        while offset < mixed.len() {
+            if self.dictation_waiting_stt.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let end = (offset + CHUNK_SAMPLES).min(mixed.len());
+            let chunk_offset_secs = offset as f32 / 16_000.0;
+            let out = {
+                let _lock = self.stt_lock.lock().expect("stt lock poisoned");
+                self.stt.transcribe_samples(model_id, &mixed[offset..end], None)?
+            };
+            backend = out.backend;
+            execution_backend = out.execution_backend;
+            let trimmed = out.text.trim();
+            if !trimmed.is_empty() {
+                texts.push(trimmed.to_string());
+            }
+            for mut tok in out.tokens {
+                tok.start += chunk_offset_secs;
+                tok.end += chunk_offset_secs;
+                tokens.push(tok);
+            }
+            offset = end;
+        }
+        Ok(crate::models::TranscriptionOutput {
+            text: texts.join(" "),
+            tokens,
+            duration_seconds: mixed.len() as f64 / 16_000.0,
+            backend,
+            model_id: model_id.to_string(),
+            execution_backend,
+        })
+    }
+
     pub fn stop_meeting(self: Arc<Self>) -> Result<Value> {
+        self.stop_meeting_with_reason(false)
+    }
+
+    pub fn stop_meeting_with_reason(self: Arc<Self>, auto_stopped: bool) -> Result<Value> {
         let retry_payload = {
             let mut m = self.meeting.lock().expect("meeting lock poisoned");
             if m.phase == Some(MeetingPhase::Error) && m.pending_retry.is_some() {
                 m.phase = Some(MeetingPhase::Processing);
                 m.set_processing_stage(0);
                 m.error_message = None;
+                m.auto_stop_at = None;
+                m.paused = false;
                 m.pending_retry.take()
             } else {
                 None
@@ -3582,138 +4920,245 @@ impl AppState {
         };
 
         let s = self.settings.snapshot();
-        let (id, title, app_name, started_at, ended_at, duration_secs, user_notes, bookmarks_vec, _event_id, detect_url, mixed, wav_path_opt) =
-            if let Some(retry) = retry_payload {
-                self.push("meeting.changed", Value::Null);
-                (
-                    retry.session_id,
-                    retry.title,
-                    retry.app_name,
-                    retry.started_at,
-                    retry.ended_at,
-                    retry.duration_secs,
-                    retry.user_notes,
-                    retry.bookmarks,
-                    retry.event_id,
-                    retry.detect_url,
-                    retry.mixed_16k,
-                    retry.wav_path,
-                )
-            } else {
-                let (snapshot, loopback, paused_media, cancelled_starting) = {
-                    let mut m = self.meeting.lock().expect("meeting lock poisoned");
-                    if m.phase == Some(MeetingPhase::Starting) {
-                        m.cancel_requested = true;
-                        let pm = std::mem::take(&mut m.paused_media);
-                        (None, None, pm, true)
-                    } else if !m.is_recording() {
-                        let pm = std::mem::take(&mut m.paused_media);
-                        drop(m);
-                        if pm {
-                            let _ = toggle_media_play_pause();
-                        }
-                        return Ok(self.meetings_today_dto());
-                    } else {
-                        m.phase = Some(MeetingPhase::Processing);
-                        m.set_processing_stage(0);
-                        m.error_message = None;
-                        let pm = std::mem::take(&mut m.paused_media);
-                        let snap = (
-                            m.session_id
-                                .clone()
-                                .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                            m.title.clone().unwrap_or_else(|| "Meeting".to_string()),
-                            m.app_name.clone(),
-                            m.started_at_iso
-                                .clone()
-                                .unwrap_or_else(|| Utc::now().to_rfc3339()),
-                            m.active_seconds(),
-                            m.notes.clone(),
-                            m.bookmarks.clone(),
-                            m.event_id.clone(),
-                            m.detect_url.clone(),
-                        );
-                        let lb = self
-                            .meeting_loopback
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.take());
-                        (Some(snap), lb, pm, false)
-                    }
-                };
-
-                if cancelled_starting {
-                    if paused_media {
+        let job = if let Some(retry) = retry_payload {
+            FinalizableMeetingJob {
+                id: retry.session_id,
+                title: retry.title,
+                app_name: retry.app_name,
+                started_at: retry.started_at,
+                ended_at: retry.ended_at,
+                fallback_secs: retry.duration_secs,
+                user_notes: retry.user_notes,
+                bookmarks_vec: retry.bookmarks,
+                event_id: retry.event_id,
+                detect_url: retry.detect_url,
+                retry_mixed: Some(retry.mixed_16k),
+                retry_wav: retry.wav_path,
+                loopback: None,
+                room_mode: false,
+            }
+        } else {
+            let (snapshot, loopback, paused_media, cancelled_starting) = {
+                let mut m = self.meeting.lock().expect("meeting lock poisoned");
+                if m.phase == Some(MeetingPhase::Starting) {
+                    m.cancel_requested = true;
+                    let pm = std::mem::take(&mut m.paused_media);
+                    (None, None, pm, true)
+                } else if !m.is_recording() {
+                    let pm = std::mem::take(&mut m.paused_media);
+                    drop(m);
+                    if pm {
                         let _ = toggle_media_play_pause();
                     }
-                    self.push("meeting.changed", Value::Null);
+                    self.close_companion_immediately();
                     return Ok(self.meetings_today_dto());
+                } else {
+                    m.phase = Some(MeetingPhase::Processing);
+                    m.set_processing_stage(0);
+                    m.error_message = None;
+                    m.auto_stop_at = None;
+                    let pm = std::mem::take(&mut m.paused_media);
+                    let snap = (
+                        m.session_id
+                            .clone()
+                            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                        m.title.clone().unwrap_or_else(|| "Meeting".to_string()),
+                        m.app_name.clone(),
+                        m.started_at_iso
+                            .clone()
+                            .unwrap_or_else(|| Utc::now().to_rfc3339()),
+                        m.active_seconds(),
+                        m.notes.clone(),
+                        m.bookmarks.clone(),
+                        m.event_id.clone(),
+                        m.detect_url.clone(),
+                        !m.system_audio_enabled,
+                    );
+                    let lb = self
+                        .meeting_loopback
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
+                    (Some(snap), lb, pm, false)
                 }
+            };
 
-                let snapshot = snapshot.expect("recording snapshot");
+            if cancelled_starting {
                 if paused_media {
                     let _ = toggle_media_play_pause();
                 }
-                self.emit_host(HostEvent::TrayState(TrayVisualState::Idle));
-                self.hide_indicator();
+                self.close_companion_immediately();
                 self.push("meeting.changed", Value::Null);
+                return Ok(self.meetings_today_dto());
+            }
 
-                let (id, title, app_name, started_at, fallback_secs, user_notes, bookmarks_vec, event_id, detect_url) =
-                    snapshot;
-                let ended_at = Utc::now().to_rfc3339();
-                let (mixed, duration_secs, wav_path_opt) = if let Some(lb) = loopback {
-                    match lb.stop() {
-                        Ok(cap) => (
-                            cap.mixed_16k,
-                            cap.duration_secs.max(fallback_secs),
-                            cap.wav_path,
-                        ),
-                        Err(err) => {
-                            let err_msg = format!(
-                                "Audio capture failed to finalize ({err}). Retry to save your notes and bookmarks, or dismiss."
-                            );
-                            if let Ok(mut m) = self.meeting.lock() {
-                                m.phase = Some(MeetingPhase::Error);
-                                m.error_message = Some(err_msg);
-                                m.notes = user_notes.clone();
-                                m.bookmarks = bookmarks_vec.clone();
-                                m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
-                                    session_id: id,
-                                    title,
-                                    app_name,
-                                    started_at,
-                                    ended_at,
-                                    duration_secs: fallback_secs,
-                                    user_notes,
-                                    bookmarks: bookmarks_vec,
-                                    event_id,
-                                    detect_url,
-                                    mixed_16k: Vec::new(),
-                                    wav_path: None,
-                                });
-                            }
-                            self.push("meeting.changed", Value::Null);
-                            return Err(err);
-                        }
+            let (id, title, app_name, started_at, fallback_secs, user_notes, bookmarks_vec, event_id, detect_url, room_mode) =
+                snapshot.expect("recording snapshot");
+            if paused_media {
+                let _ = toggle_media_play_pause();
+            }
+            FinalizableMeetingJob {
+                id,
+                title,
+                app_name,
+                started_at,
+                ended_at: Utc::now().to_rfc3339(),
+                fallback_secs,
+                user_notes,
+                bookmarks_vec,
+                event_id,
+                detect_url,
+                retry_mixed: None,
+                retry_wav: None,
+                loopback,
+                room_mode,
+            }
+        };
+
+        // Close floating companion immediately and clear live recording indicators.
+        self.close_companion_immediately();
+        self.emit_host(HostEvent::TrayState(TrayVisualState::Idle));
+        self.emit_host(HostEvent::RefreshTrayMenu);
+        self.hide_indicator();
+
+        // Persist provisional record immediately so Main App opens directly to this meeting
+        // while transcription and AI enhancement finish inline in the background.
+        let provisional_bookmarks: Vec<Bookmark> = job
+            .bookmarks_vec
+            .iter()
+            .map(|b| Bookmark {
+                label: b.label.clone(),
+                seconds: b.seconds,
+            })
+            .collect();
+        let provisional = MeetingRecord {
+            id: job.id.clone(),
+            title: job.title.clone(),
+            started_at: job.started_at.clone(),
+            ended_at: Some(job.ended_at.clone()),
+            scheduled_start: None,
+            scheduled_end: None,
+            duration_seconds: job.fallback_secs,
+            word_count: 0,
+            app_name: job.app_name.clone(),
+            conferencing_url: job.detect_url.clone(),
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            calendar_account: None,
+            is_recurring: false,
+            summary: None,
+            enhanced_notes: None,
+            user_notes: if job.user_notes.trim().is_empty() {
+                None
+            } else {
+                Some(job.user_notes.clone())
+            },
+            post_meeting_notes: None,
+            action_items: Vec::new(),
+            bookmarks: provisional_bookmarks,
+            people: Vec::<Person>::new(),
+            transcript_md: None,
+            refined_transcript_md: None,
+            speaker_aliases: HashMap::new(),
+            has_audio: job.retry_wav.is_some(),
+            audio_path: job
+                .retry_wav
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            folder_id: None,
+            pinned: false,
+            template_id: None,
+            active_jsonl_path: None,
+            tags: Vec::new(),
+            enhanced_notes_engine: None,
+        };
+        let _ = self.store.insert_meeting(&provisional);
+        if let Ok(mut set) = self.enhancing_meeting_ids.lock() {
+            set.insert(job.id.clone());
+        }
+        self.push("feed.changed", Value::Null);
+        self.push("meeting.changed", Value::Null);
+
+        if s.meeting_auto_open_enhanced_notes {
+            let route = json!({ "screen": "meetings", "itemId": job.id });
+            if auto_stopped {
+                self.emit_host(HostEvent::ShowMainBackground { route: Some(route) });
+            } else {
+                self.emit_host(HostEvent::ShowMain { route: Some(route) });
+            }
+        }
+
+        let dto = self.meetings_today_dto();
+        let st = Arc::clone(&self);
+        self.tokio_rt.spawn_blocking(move || {
+            st.finalize_meeting_in_background(job);
+        });
+        Ok(dto)
+    }
+
+    fn finalize_meeting_in_background(self: Arc<Self>, mut job: FinalizableMeetingJob) {
+        let s = self.settings.snapshot();
+        let id = job.id.clone();
+        let room_mode = job.room_mode;
+
+        let (mixed, duration_secs, wav_path_opt) = if let Some(pre_mixed) = job.retry_mixed.take() {
+            (pre_mixed, job.fallback_secs, job.retry_wav.take())
+        } else if let Some(lb) = job.loopback.take() {
+            match lb.stop() {
+                Ok(cap) => (
+                    cap.mixed_16k,
+                    cap.duration_secs.max(job.fallback_secs),
+                    cap.wav_path,
+                ),
+                Err(err) => {
+                    if let Ok(mut set) = self.enhancing_meeting_ids.lock() {
+                        set.remove(&id);
                     }
-                } else {
-                    (Vec::new(), fallback_secs, None)
-                };
-                (
-                    id,
-                    title,
-                    app_name,
-                    started_at,
-                    ended_at,
-                    duration_secs,
-                    user_notes,
-                    bookmarks_vec,
-                    event_id,
-                    detect_url,
-                    mixed,
-                    wav_path_opt,
-                )
-            };
+                    let err_msg = format!(
+                        "Audio capture failed to finalize ({err}). Retry to save your notes and bookmarks, or dismiss."
+                    );
+                    if let Ok(mut m) = self.meeting.lock() {
+                        m.phase = Some(MeetingPhase::Error);
+                        m.error_message = Some(err_msg);
+                        m.notes = job.user_notes.clone();
+                        m.bookmarks = job.bookmarks_vec.clone();
+                        m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
+                            session_id: id,
+                            title: job.title,
+                            app_name: job.app_name,
+                            started_at: job.started_at,
+                            ended_at: job.ended_at,
+                            duration_secs: job.fallback_secs,
+                            user_notes: job.user_notes,
+                            bookmarks: job.bookmarks_vec,
+                            event_id: job.event_id,
+                            detect_url: job.detect_url,
+                            mixed_16k: Vec::new(),
+                            wav_path: None,
+                        });
+                    }
+                    self.analytics.capture(
+                        "meeting_recording_error",
+                        build_props([
+                            ("phase", json!("finalize")),
+                            (
+                                "error_kind",
+                                json!(AnalyticsSanitizer::classify_meeting_error_kind(
+                                    &err.to_string()
+                                )),
+                            ),
+                            ("backend", json!(s.meeting_transcription_backend)),
+                        ]),
+                    );
+                    self.push("meeting.changed", Value::Null);
+                    self.push("feed.changed", Value::Null);
+                    return;
+                }
+            }
+        } else {
+            (Vec::new(), job.fallback_secs, None)
+        };
 
         let model_id = meeting_backend_catalog()
             .into_iter()
@@ -3724,6 +5169,8 @@ impl AppState {
 
         let mut transcript_lines = Vec::new();
         let mut word_count: i64 = 0;
+        let mut used_diarizer = false;
+        let mut transcription_ms: u64 = 0;
 
         if !mixed.is_empty() {
             if let Ok(mut m) = self.meeting.lock() {
@@ -3731,37 +5178,47 @@ impl AppState {
             }
             self.push("meeting.changed", Value::Null);
             if !is_dictation_model_downloaded(&self.paths.models_dir, &model_id) {
+                if let Ok(mut set) = self.enhancing_meeting_ids.lock() {
+                    set.remove(&id);
+                }
                 let err_msg = format!(
                     "Meeting transcription model '{model_id}' is not downloaded yet. Download it in Settings -> Speech Models, then retry."
                 );
                 if let Ok(mut m) = self.meeting.lock() {
                     m.phase = Some(MeetingPhase::Error);
-                    m.error_message = Some(err_msg.clone());
+                    m.error_message = Some(err_msg);
                     m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
                         session_id: id,
-                        title,
-                        app_name,
-                        started_at,
-                        ended_at,
+                        title: job.title,
+                        app_name: job.app_name,
+                        started_at: job.started_at,
+                        ended_at: job.ended_at,
                         duration_secs,
-                        user_notes,
-                        bookmarks: bookmarks_vec,
-                        event_id: _event_id,
-                        detect_url,
+                        user_notes: job.user_notes,
+                        bookmarks: job.bookmarks_vec,
+                        event_id: job.event_id,
+                        detect_url: job.detect_url,
                         mixed_16k: mixed,
                         wav_path: wav_path_opt,
                     });
                 }
+                self.analytics.capture(
+                    "meeting_recording_error",
+                    build_props([
+                        ("phase", json!("model_missing")),
+                        ("error_kind", json!("model_unavailable")),
+                        ("backend", json!(s.meeting_transcription_backend)),
+                    ]),
+                );
                 self.push("meeting.changed", Value::Null);
-                return Err(anyhow!(err_msg));
+                self.push("feed.changed", Value::Null);
+                return;
             }
-            let stt_res = {
-                let _lock = self.stt_lock.lock().expect("stt lock poisoned");
-                self.stt.transcribe_samples(&model_id, &mixed, None)
-            };
+            let tx_started = Instant::now();
+            let stt_res = self.transcribe_meeting_chunked(&model_id, &mixed);
             match stt_res {
                 Ok(stt_out) => {
-                    let mut used_diarizer = false;
+                    self.mark_local_model_loaded();
                     if self.diarizer.is_model_available() && !stt_out.tokens.is_empty() {
                         if let Ok(diar) = self.diarizer.diarize_samples(
                             &mixed,
@@ -3796,31 +5253,49 @@ impl AppState {
                     }
                 }
                 Err(err) => {
+                    if let Ok(mut set) = self.enhancing_meeting_ids.lock() {
+                        set.remove(&id);
+                    }
                     let err_msg = format!(
                         "Meeting transcription failed ({err}). Retry or dismiss without losing notes."
                     );
                     if let Ok(mut m) = self.meeting.lock() {
                         m.phase = Some(MeetingPhase::Error);
-                        m.error_message = Some(err_msg.clone());
+                        m.error_message = Some(err_msg);
                         m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
                             session_id: id,
-                            title,
-                            app_name,
-                            started_at,
-                            ended_at,
+                            title: job.title,
+                            app_name: job.app_name,
+                            started_at: job.started_at,
+                            ended_at: job.ended_at,
                             duration_secs,
-                            user_notes,
-                            bookmarks: bookmarks_vec,
-                            event_id: _event_id,
-                            detect_url,
+                            user_notes: job.user_notes,
+                            bookmarks: job.bookmarks_vec,
+                            event_id: job.event_id,
+                            detect_url: job.detect_url,
                             mixed_16k: mixed,
                             wav_path: wav_path_opt,
                         });
                     }
+                    self.analytics.capture(
+                        "meeting_recording_error",
+                        build_props([
+                            ("phase", json!("transcribe")),
+                            (
+                                "error_kind",
+                                json!(AnalyticsSanitizer::classify_meeting_error_kind(
+                                    &err.to_string()
+                                )),
+                            ),
+                            ("backend", json!(s.meeting_transcription_backend)),
+                        ]),
+                    );
                     self.push("meeting.changed", Value::Null);
-                    return Err(anyhow!(err_msg));
+                    self.push("feed.changed", Value::Null);
+                    return;
                 }
             }
+            transcription_ms = tx_started.elapsed().as_millis() as u64;
         }
 
         let transcript_md = if transcript_lines.is_empty() {
@@ -3850,18 +5325,31 @@ impl AppState {
         let tpl = self
             .template_store
             .read()
-            .map(|ts| ts.suggested_template(Some(&title), Some(&s.meeting_default_template_id)))
+            .map(|ts| ts.suggested_template(Some(&job.title), Some(&s.meeting_default_template_id)))
             .unwrap_or_else(|_| crate::meetings::MeetingTemplate::built_in_templates().remove(0));
 
+        let synth_started = Instant::now();
         let synth = self.synthesize_meeting_notes_sync(
-            &title,
+            &job.title,
             &transcript_lines,
-            &user_notes,
+            &job.user_notes,
             &tpl,
             MeetingSummaryStyle::from_wire(&s.meeting_summary_style),
         );
+        let summary_ms = synth_started.elapsed().as_millis() as u64;
+        let summary_length = synth.summary.chars().count() as u64;
+        let action_item_count = synth.action_items.len() as u64;
+        let summary_engine = synth.engine_name.clone();
+        let has_notes = !job.user_notes.trim().is_empty();
+        let utterance_count = transcript_lines.len() as u64;
+        let speaker_count = transcript_lines
+            .iter()
+            .map(|l| l.speaker_label.as_str())
+            .collect::<HashSet<_>>()
+            .len() as u64;
 
-        let bookmarks: Vec<Bookmark> = bookmarks_vec
+        let bookmarks: Vec<Bookmark> = job
+            .bookmarks_vec
             .iter()
             .map(|b| Bookmark {
                 label: b.label.clone(),
@@ -3883,15 +5371,15 @@ impl AppState {
 
         let rec = MeetingRecord {
             id: id.clone(),
-            title,
-            started_at,
-            ended_at: Some(ended_at),
+            title: job.title.clone(),
+            started_at: job.started_at.clone(),
+            ended_at: Some(job.ended_at.clone()),
             scheduled_start: None,
             scheduled_end: None,
             duration_seconds: duration_secs,
             word_count,
-            app_name,
-            conferencing_url: detect_url,
+            app_name: job.app_name.clone(),
+            conferencing_url: job.detect_url.clone(),
             organizer: None,
             calendar_name: None,
             location: None,
@@ -3899,10 +5387,10 @@ impl AppState {
             is_recurring: false,
             summary: Some(synth.summary),
             enhanced_notes: Some(synth.enhanced_notes),
-            user_notes: if user_notes.trim().is_empty() {
+            user_notes: if job.user_notes.trim().is_empty() {
                 None
             } else {
-                Some(user_notes)
+                Some(job.user_notes.clone())
             },
             post_meeting_notes: None,
             action_items,
@@ -3922,12 +5410,15 @@ impl AppState {
         };
 
         if let Err(err) = self.store.insert_meeting(&rec) {
+            if let Ok(mut set) = self.enhancing_meeting_ids.lock() {
+                set.remove(&id);
+            }
             let err_msg = format!(
                 "Failed saving meeting ({err}). Retry or dismiss without losing notes."
             );
             if let Ok(mut m) = self.meeting.lock() {
                 m.phase = Some(MeetingPhase::Error);
-                m.error_message = Some(err_msg.clone());
+                m.error_message = Some(err_msg);
                 m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
                     session_id: rec.id,
                     title: rec.title,
@@ -3936,22 +5427,82 @@ impl AppState {
                     ended_at: rec.ended_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
                     duration_secs: rec.duration_seconds,
                     user_notes: rec.user_notes.unwrap_or_default(),
-                    bookmarks: bookmarks_vec,
-                    event_id: _event_id,
+                    bookmarks: job.bookmarks_vec,
+                    event_id: job.event_id,
                     detect_url: rec.conferencing_url,
                     mixed_16k: mixed,
                     wav_path: wav_path_opt,
                 });
             }
+            self.analytics.capture(
+                "meeting_recording_error",
+                build_props([
+                    ("phase", json!("save")),
+                    (
+                        "error_kind",
+                        json!(AnalyticsSanitizer::classify_meeting_error_kind(
+                            &err.to_string()
+                        )),
+                    ),
+                    ("backend", json!(s.meeting_transcription_backend)),
+                ]),
+            );
             self.push("meeting.changed", Value::Null);
-            return Err(err.into());
+            self.push("feed.changed", Value::Null);
+            return;
         }
         let _ = self.archive.write_meeting(&rec);
         self.memory.index_meeting(&rec);
 
+        self.analytics.capture(
+            "meeting_recording_completed",
+            build_props([
+                (
+                    "app_name",
+                    json!(AnalyticsSanitizer::normalize_meeting_app_name(
+                        rec.app_name.as_deref(),
+                        room_mode,
+                    )),
+                ),
+                ("duration_seconds", json!(rec.duration_seconds)),
+                ("word_count", json!(rec.word_count)),
+                ("has_notes", json!(has_notes)),
+                (
+                    "summarization_enabled",
+                    json!(s.meeting_summarization_enabled),
+                ),
+                ("backend", json!(s.meeting_transcription_backend)),
+                ("speaker_count", json!(speaker_count)),
+                ("utterance_count", json!(utterance_count)),
+                ("used_diarizer", json!(used_diarizer)),
+                ("transcription_ms", json!(transcription_ms)),
+                ("summary_ms", json!(summary_ms)),
+                ("has_audio", json!(rec.has_audio)),
+                ("room_mode", json!(room_mode)),
+            ]),
+        );
+        if s.meeting_summarization_enabled {
+            self.analytics.capture(
+                "meeting_summary_generated",
+                build_props([
+                    ("duration_seconds", json!(rec.duration_seconds)),
+                    ("word_count", json!(rec.word_count)),
+                    ("summary_length", json!(summary_length)),
+                    (
+                        "engine",
+                        summary_engine
+                            .as_deref()
+                            .map(|e| json!(e))
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("latency_ms", json!(summary_ms)),
+                    ("action_item_count", json!(action_item_count)),
+                ]),
+            );
+        }
+
         let saved_id = rec.id.clone();
         let saved_title = rec.title.clone();
-        let saved_folder_id = rec.folder_id.clone();
         let live_s = self.settings.snapshot();
         if live_s.meeting_webhook_enabled
             && !live_s.meeting_webhook_url.trim().is_empty()
@@ -3998,30 +5549,12 @@ impl AppState {
             });
         }
 
-        let saved_folders: Vec<SavedFolderSummary> =
-            crate::organization::ensure_built_in_folders(&self.store)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| SavedFolderSummary {
-                    id: f.id,
-                    name: f.name,
-                    count: 0,
-                })
-                .collect();
+        if let Ok(mut set) = self.enhancing_meeting_ids.lock() {
+            set.remove(&saved_id);
+        }
         let residual_paused_media = if let Ok(mut m) = self.meeting.lock() {
             let pm = std::mem::take(&mut m.paused_media);
-            m.phase = Some(MeetingPhase::Saved);
-            m.processing_stages.clear();
-            m.error_message = None;
-            m.pending_retry = None;
-            m.saved_meeting_id = Some(saved_id.clone());
-            m.saved_folder_id = saved_folder_id.clone();
-            m.saved_folder_name = saved_folder_id
-                .as_deref()
-                .and_then(|fid| saved_folders.iter().find(|f| f.id == fid).map(|f| f.name.clone()));
-            m.saved_filed_reason = None;
-            m.saved_folders = saved_folders;
-            m.saved_filing_dismissed = false;
+            *m = MeetingRecorderState::default();
             pm
         } else {
             false
@@ -4037,50 +5570,6 @@ impl AppState {
         self.emit_host(HostEvent::RefreshTrayMenu);
         self.push("meeting.changed", Value::Null);
         self.push("feed.changed", Value::Null);
-
-        let clear_meet = Arc::clone(&self);
-        self.tokio_rt.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(18)).await;
-            let should_close_companion = {
-                let Ok(mut m) = clear_meet.meeting.lock() else {
-                    return;
-                };
-                if m.phase == Some(MeetingPhase::Saved)
-                    && m.saved_meeting_id.as_deref() == Some(&saved_id)
-                {
-                    let companion_in_panel = clear_meet
-                        .companion
-                        .lock()
-                        .map(|c| c.mode == CompanionMode::Panel)
-                        .unwrap_or(false);
-                    if companion_in_panel {
-                        false
-                    } else {
-                        *m = MeetingRecorderState::default();
-                        true
-                    }
-                } else {
-                    false
-                }
-            };
-            if should_close_companion {
-                if let Ok(mut c) = clear_meet.companion.lock() {
-                    if !matches!(c.mode, CompanionMode::Panel | CompanionMode::Detect) {
-                        c.set_mode("closed");
-                    }
-                }
-                let close_mode = clear_meet
-                    .companion
-                    .lock()
-                    .map(|c| c.mode)
-                    .unwrap_or(CompanionMode::Closed);
-                if close_mode == CompanionMode::Closed {
-                    clear_meet.emit_host(HostEvent::SetCompanionMode("closed".to_string()));
-                }
-                clear_meet.push("meeting.changed", Value::Null);
-            }
-        });
-        Ok(self.meetings_today_dto())
     }
 
     pub fn ask_meeting(
@@ -4237,6 +5726,7 @@ impl AppState {
         let samples_16k =
             crate::importers::resample_mono(&decoded.samples_mono, decoded.sample_rate, 16_000);
         let stt_out = self.stt.transcribe_samples(&model_id, &samples_16k, None)?;
+        self.mark_local_model_loaded();
         let title = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -4511,6 +6001,7 @@ impl AppState {
         self.tokio_rt.spawn(async move {
             let mut last_prompted_key: Option<String> = None;
             let mut last_auto_started_app: Option<String> = None;
+            let mut pending_auto_stop_source: Option<WindowsAutoStopSource> = None;
             let mut notified_cal_ids: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             loop {
@@ -4545,7 +6036,7 @@ impl AppState {
                     .ok()
                     .flatten();
 
-                let (is_active, is_recording, has_app_name, suppress_auto_stop, auto_stop_at) =
+                let (mut is_active, is_recording, mut has_app_name, paused, suppress_auto_stop, auto_stop_at, elapsed_secs) =
                     meet_state
                         .meeting
                         .lock()
@@ -4554,21 +6045,28 @@ impl AppState {
                                 m.is_active_or_starting() || m.phase == Some(MeetingPhase::Error),
                                 m.is_recording(),
                                 m.app_name.is_some(),
+                                m.paused,
                                 m.suppress_auto_stop,
                                 m.auto_stop_at,
+                                m.active_seconds(),
                             )
                         })
-                        .unwrap_or((false, false, false, false, None));
+                        .unwrap_or((false, false, false, false, false, None, 0.0));
 
-                if let Some(det) = detected {
+                if let Some(ref det) = detected {
                     if is_recording {
-                        if auto_stop_at.is_some() {
+                        // Lazy lifecycle attachment for manually started calls.
+                        if !has_app_name {
                             if let Ok(mut m) = meet_state.meeting.lock() {
-                                m.auto_stop_at = None;
+                                if m.app_name.is_none() {
+                                    m.app_name = Some(det.app_name.clone());
+                                    has_app_name = true;
+                                }
                             }
                             meet_state.push("meeting.changed", Value::Null);
                         }
                     } else if !is_active {
+                        is_active = false;
                         let is_dismissed = meet_state
                             .dismissed_meeting_keys
                             .lock()
@@ -4618,57 +6116,106 @@ impl AppState {
                             }
                         }
                     }
-                } else if is_recording {
-                    if s.meeting_auto_stop_enabled && has_app_name && !suppress_auto_stop {
-                        match auto_stop_at {
-                            None => {
-                                if let Ok(mut m) = meet_state.meeting.lock() {
-                                    m.auto_stop_at =
-                                        Some(Utc::now() + chrono::Duration::seconds(15));
-                                }
-                                meet_state.push("meeting.changed", Value::Null);
+                }
+
+                if is_recording {
+                    let (sys_silent_secs, any_audio_silent_secs) = meet_state
+                        .meeting_loopback
+                        .lock()
+                        .ok()
+                        .and_then(|lb| {
+                            lb.as_ref().map(|sess| {
+                                (
+                                    sess.seconds_since_system_audible(),
+                                    sess.seconds_since_last_audible(),
+                                )
+                            })
+                        })
+                        .unwrap_or((0.0, 0.0));
+                    let pending_src = if auto_stop_at.is_some() {
+                        Some(pending_auto_stop_source.unwrap_or(WindowsAutoStopSource::WindowGone))
+                    } else {
+                        pending_auto_stop_source = None;
+                        None
+                    };
+                    let deadline_reached = auto_stop_at.is_some_and(|d| Utc::now() >= d);
+                    match evaluate_windows_auto_stop(
+                        s.meeting_auto_stop_enabled,
+                        paused,
+                        suppress_auto_stop,
+                        has_app_name,
+                        detected.is_some(),
+                        deadline_reached,
+                        pending_src,
+                        sys_silent_secs,
+                        any_audio_silent_secs,
+                        elapsed_secs,
+                    ) {
+                        WindowsAutoStopDecision::ClearPending => {
+                            pending_auto_stop_source = None;
+                            if let Ok(mut m) = meet_state.meeting.lock() {
+                                m.auto_stop_at = None;
                             }
-                            Some(deadline) if Utc::now() >= deadline => {
-                                if let Ok(mut m) = meet_state.meeting.lock() {
-                                    m.auto_stop_at = None;
-                                }
-                                let st = Arc::clone(&meet_state);
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = st.stop_meeting();
-                                });
-                            }
-                            Some(_) => {}
+                            meet_state.push("meeting.changed", Value::Null);
                         }
-                    }
-                } else if !is_active {
-                    last_prompted_key = None;
-                    last_auto_started_app = None;
-                    let had_dismissed = meet_state
-                        .dismissed_meeting_keys
-                        .lock()
-                        .map(|mut d| {
-                            let had = !d.is_empty();
-                            d.clear();
-                            had
-                        })
-                        .unwrap_or(false);
-                    let was_detect = meet_state
-                        .companion
-                        .lock()
-                        .map(|mut c| {
-                            if c.mode == CompanionMode::Detect {
-                                c.set_mode("closed");
-                                true
-                            } else {
-                                false
+                        WindowsAutoStopDecision::ArmWindowGone => {
+                            pending_auto_stop_source = Some(WindowsAutoStopSource::WindowGone);
+                            if let Ok(mut m) = meet_state.meeting.lock() {
+                                m.auto_stop_at = Some(Utc::now() + chrono::Duration::seconds(15));
                             }
-                        })
-                        .unwrap_or(false);
-                    if was_detect {
-                        meet_state.emit_host(HostEvent::SetCompanionMode("closed".to_string()));
+                            meet_state.push("meeting.changed", Value::Null);
+                        }
+                        WindowsAutoStopDecision::ArmExtendedSilence => {
+                            pending_auto_stop_source = Some(WindowsAutoStopSource::ExtendedSilence);
+                            if let Ok(mut m) = meet_state.meeting.lock() {
+                                m.auto_stop_at = Some(Utc::now() + chrono::Duration::seconds(30));
+                            }
+                            meet_state.push("meeting.changed", Value::Null);
+                        }
+                        WindowsAutoStopDecision::TriggerStop => {
+                            pending_auto_stop_source = None;
+                            if let Ok(mut m) = meet_state.meeting.lock() {
+                                m.auto_stop_at = None;
+                            }
+                            let st = Arc::clone(&meet_state);
+                            tokio::task::spawn_blocking(move || {
+                                let _ = st.stop_meeting_with_reason(true);
+                            });
+                        }
+                        WindowsAutoStopDecision::NoChange => {}
                     }
-                    if had_dismissed || was_detect {
-                        meet_state.push("meeting.changed", Value::Null);
+                } else {
+                    pending_auto_stop_source = None;
+                    if !is_active && detected.is_none() {
+                        last_prompted_key = None;
+                        last_auto_started_app = None;
+                        let had_dismissed = meet_state
+                            .dismissed_meeting_keys
+                            .lock()
+                            .map(|mut d| {
+                                let had = !d.is_empty();
+                                d.clear();
+                                had
+                            })
+                            .unwrap_or(false);
+                        let was_detect = meet_state
+                            .companion
+                            .lock()
+                            .map(|mut c| {
+                                if c.mode == CompanionMode::Detect {
+                                    c.set_mode("closed");
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if was_detect {
+                            meet_state.emit_host(HostEvent::SetCompanionMode("closed".to_string()));
+                        }
+                        if had_dismissed || was_detect {
+                            meet_state.push("meeting.changed", Value::Null);
+                        }
                     }
                 }
             }
@@ -5333,6 +6880,17 @@ pub fn play_wav_file_background(wav_path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instant_trigger_overlay_skips_caret_anchored_styles() {
+        use super::indicator_policy::shows_instant_trigger_overlay as f;
+        assert!(f("bottomPill"));
+        assert!(f("notch"));
+        assert!(f("glassOrb"));
+        assert!(f("bezelSlit"));
+        assert!(!f("caretDot"));
+        assert!(!f("windowCornerPip"));
+    }
+
     use super::*;
 
     #[test]
@@ -5397,5 +6955,392 @@ mod tests {
         assert_eq!(gate::step_index("nonsense"), 0);
         assert!(gate::agent_access_default(None));
         assert!(!gate::agent_access_default(Some(false)));
+    }
+
+    use super::indicator_policy as ind;
+
+    #[test]
+    fn indicator_policy_overlay_readiness_matches_mac_rules() {
+        assert!(!ind::is_overlay_ready(false, false, false));
+        assert!(ind::is_overlay_ready(true, false, false));
+        assert!(ind::is_overlay_ready(false, true, false));
+        assert!(ind::is_overlay_ready(false, false, true));
+    }
+
+    #[test]
+    fn indicator_policy_should_show_hides_idle_before_ready_unless_transfer_or_active() {
+        // Before launch readiness: idle glassOrb and idle bottomPill stay hidden.
+        assert!(!ind::should_show_indicator("dictation", "idle", "glassOrb", false, true, false, false));
+        assert!(!ind::should_show_indicator("dictation", "idle", "bottomPill", false, true, false, false));
+
+        // Once ready (and not notchHidden), idle glassOrb and idle bottomPill (when notchIdleVisible) show.
+        assert!(ind::should_show_indicator("dictation", "idle", "glassOrb", false, false, true, false));
+        assert!(ind::should_show_indicator("dictation", "idle", "bottomPill", false, true, true, false));
+        assert!(!ind::should_show_indicator("dictation", "idle", "bottomPill", false, false, true, false));
+        assert!(!ind::should_show_indicator("dictation", "idle", "glassOrb", true, true, true, false));
+
+        // Active dictation states and other overlay kinds always show even before launch readiness.
+        for st in ["recording", "transcribing", "processing", "done", "error"] {
+            assert!(ind::should_show_indicator("dictation", st, "bottomPill", true, false, false, false));
+        }
+        for kind in ["meeting", "wordLearn", "pasteHint", "commandReply"] {
+            assert!(ind::should_show_indicator(kind, "active", "bottomPill", true, false, false, false));
+        }
+        assert!(!ind::should_show_indicator("hidden", "recording", "bottomPill", false, true, true, true));
+
+        // Active model transfer forces idle indicators to show even before overlay_ready or notchIdleVisible.
+        assert!(ind::should_show_indicator("dictation", "idle", "bottomPill", false, false, false, true));
+        assert!(ind::should_show_indicator("dictation", "idle", "glassOrb", false, false, false, true));
+        assert!(ind::should_show_indicator("dictation", "idle", "notch", false, false, false, true));
+        assert!(!ind::should_show_indicator("dictation", "idle", "notch", true, false, false, true));
+    }
+
+    #[test]
+    fn indicator_policy_clean_model_name_and_resolver_match_mac_cases() {
+        assert_eq!(ind::clean_model_name(None), None);
+        assert_eq!(ind::clean_model_name(Some("   ")), None);
+        assert_eq!(ind::clean_model_name(Some("Cohere Transcribe (Beta)")), Some("Cohere Transcribe".to_string()));
+        assert_eq!(ind::clean_model_name(Some("Nemotron 3.5 Lite (beta) ")), Some("Nemotron 3.5 Lite".to_string()));
+        assert_eq!(ind::clean_model_name(Some("(Beta)")), None);
+
+        // Active model downloading with Preparing / Downloading / Finalizing phases.
+        let prep = ind::resolve_model_transfer(
+            true,
+            Some("Cohere Transcribe (Beta)"),
+            ind::ModelPreparationState::Downloading(0.15),
+            true,
+            0.10,
+            DownloadPhase::Preparing,
+            Some(ind::ModelPreparationSource::Settings),
+            None,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(prep.model_name, "Cohere Transcribe");
+        assert_eq!(prep.status_text, "Downloading Cohere Transcribe…");
+        assert_eq!(prep.detail_text.as_deref(), Some("Connecting…"));
+        assert_eq!(prep.progress, Some(0.15));
+        assert!(!prep.is_loading);
+
+        let dl = ind::resolve_model_transfer(
+            true,
+            Some("Parakeet Ultra"),
+            ind::ModelPreparationState::Downloading(0.45),
+            true,
+            0.55,
+            DownloadPhase::Downloading,
+            Some(ind::ModelPreparationSource::Settings),
+            None,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(dl.detail_text, None);
+        assert_eq!(dl.progress, Some(0.55));
+
+        let fin = ind::resolve_model_transfer(
+            true,
+            Some("Parakeet Ultra"),
+            ind::ModelPreparationState::Downloading(1.2),
+            true,
+            0.99,
+            DownloadPhase::Finalizing,
+            Some(ind::ModelPreparationSource::Settings),
+            None,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(fin.detail_text.as_deref(), Some("Preparing files…"));
+        assert_eq!(fin.progress, Some(1.0));
+
+        // Loading shows for Settings, suppressed for AppLaunch and OnboardingPrefetch.
+        let loading = ind::resolve_model_transfer(
+            true,
+            Some("Parakeet Ultra"),
+            ind::ModelPreparationState::Loading,
+            false,
+            1.0,
+            DownloadPhase::Finalizing,
+            Some(ind::ModelPreparationSource::Settings),
+            None,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(loading.status_text, "Loading Parakeet Ultra…");
+        assert!(loading.is_loading);
+        assert_eq!(loading.progress, None);
+
+        assert!(ind::resolve_model_transfer(
+            true,
+            Some("Parakeet Ultra"),
+            ind::ModelPreparationState::Loading,
+            false,
+            1.0,
+            DownloadPhase::Finalizing,
+            Some(ind::ModelPreparationSource::AppLaunch),
+            None,
+            0.0,
+        )
+        .is_none());
+        assert!(ind::resolve_model_transfer(
+            true,
+            Some("Parakeet Ultra"),
+            ind::ModelPreparationState::Loading,
+            false,
+            1.0,
+            DownloadPhase::Finalizing,
+            Some(ind::ModelPreparationSource::OnboardingPrefetch),
+            None,
+            0.0,
+        )
+        .is_none());
+
+        // Meeting backend download shows when dictation is ready/idle, even during onboarding.
+        let meeting = ind::resolve_model_transfer(
+            true,
+            Some("Parakeet v3"),
+            ind::ModelPreparationState::Ready,
+            false,
+            1.0,
+            DownloadPhase::Downloading,
+            None,
+            Some("Qwen3 ASR"),
+            0.65,
+        )
+        .unwrap();
+        assert_eq!(meeting.status_text, "Downloading Qwen3 ASR…");
+        assert_eq!(meeting.progress, Some(0.65));
+
+        // Onboarding incomplete hides active dictation model transfer.
+        assert!(ind::resolve_model_transfer(
+            false,
+            Some("Parakeet Ultra"),
+            ind::ModelPreparationState::Downloading(0.5),
+            true,
+            0.5,
+            DownloadPhase::Downloading,
+            Some(ind::ModelPreparationSource::OnboardingDownload),
+            None,
+            0.0,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn indicator_policy_throttle_and_transient_epoch_guards() {
+        let t0 = Instant::now();
+        let interval = Duration::from_millis(200);
+        assert!(ind::should_emit_transfer_refresh(None, None, t0, DownloadPhase::Preparing, 0.0, interval));
+        assert!(!ind::should_emit_transfer_refresh(
+            Some(t0),
+            Some(DownloadPhase::Downloading),
+            t0 + Duration::from_millis(50),
+            DownloadPhase::Downloading,
+            0.25,
+            interval
+        ));
+        assert!(ind::should_emit_transfer_refresh(
+            Some(t0),
+            Some(DownloadPhase::Preparing),
+            t0 + Duration::from_millis(10),
+            DownloadPhase::Downloading,
+            0.05,
+            interval
+        ));
+        assert!(ind::should_emit_transfer_refresh(
+            Some(t0),
+            Some(DownloadPhase::Downloading),
+            t0 + Duration::from_millis(20),
+            DownloadPhase::Downloading,
+            1.0,
+            interval
+        ));
+        assert!(ind::should_emit_transfer_refresh(
+            Some(t0),
+            Some(DownloadPhase::Downloading),
+            t0 + Duration::from_millis(210),
+            DownloadPhase::Downloading,
+            0.5,
+            interval
+        ));
+
+        assert!(ind::should_auto_dismiss_transient(5, 5, "idle"));
+        assert!(!ind::should_auto_dismiss_transient(6, 5, "idle"));
+        assert!(!ind::should_auto_dismiss_transient(5, 5, "recording"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_state_immediate_recording_pill_and_model_readiness_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        state
+            .settings
+            .update(|s| {
+                s.sounds_enabled = false;
+                s.context_metadata_enabled = false;
+                s.duck_system_audio_while_recording = false;
+                s.save_audio_enabled = false;
+            })
+            .unwrap();
+
+        let emitted: Arc<Mutex<Vec<IndicatorVisualState>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&emitted);
+        state.set_host_sink(Some(Arc::new(move |ev| {
+            if let HostEvent::IndicatorUpdate(vis) = ev {
+                sink_buf.lock().unwrap().push(vis);
+            }
+        })));
+
+        assert!(!state.is_overlay_ready());
+        state.mark_local_model_loaded();
+        assert!(state.is_overlay_ready());
+        {
+            let events = emitted.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].state, "idle");
+        }
+
+        // Simulate showing an error, then immediately starting dictation.
+        emitted.lock().unwrap().clear();
+        state.show_dictation_error("Microphone error".to_string());
+        let epoch_after_err = state.indicator_epoch.load(Ordering::SeqCst);
+
+        let st_clone = Arc::clone(&state);
+        let res = tokio::task::spawn_blocking(move || st_clone.start_dictation("dictation"))
+            .await
+            .unwrap();
+
+        assert!(state.indicator_epoch.load(Ordering::SeqCst) > epoch_after_err);
+        {
+            let events = emitted.lock().unwrap();
+            assert!(events.len() >= 2, "expected error then immediate recording");
+            assert_eq!(events[0].state, "error");
+            assert_eq!(events[1].state, "recording");
+            assert_eq!(events[1].level, 0.0);
+            if res.is_err() {
+                // A failed start goes recording -> error with no idle (hidden) frame between.
+                assert_eq!(events.last().unwrap().state, "error");
+                assert!(events[1..].iter().all(|e| e.state != "idle"));
+            }
+        }
+        if res.is_ok() {
+            state.cancel_dictation();
+        }
+    }
+
+    #[test]
+    fn windows_auto_stop_guards_against_tab_switch_and_supports_silence_failsafe() {
+        // Tab switched away from Google Meet while call audio is still flowing: do NOT auto-stop.
+        assert_eq!(
+            evaluate_windows_auto_stop(true, false, false, true, false, false, None, 2.0, 2.0, 120.0),
+            WindowsAutoStopDecision::NoChange
+        );
+        // Active audio clears an existing WindowGone countdown even if window is hidden.
+        assert_eq!(
+            evaluate_windows_auto_stop(
+                true,
+                false,
+                false,
+                true,
+                false,
+                false,
+                Some(WindowsAutoStopSource::WindowGone),
+                1.5,
+                1.5,
+                120.0
+            ),
+            WindowsAutoStopDecision::ClearPending
+        );
+        // Window gone + 15s system audio silence arms WindowGone countdown.
+        assert_eq!(
+            evaluate_windows_auto_stop(true, false, false, true, false, false, None, 15.0, 15.0, 120.0),
+            WindowsAutoStopDecision::ArmWindowGone
+        );
+        // Deadline reached while still silent triggers stop.
+        assert_eq!(
+            evaluate_windows_auto_stop(
+                true,
+                false,
+                false,
+                true,
+                false,
+                true,
+                Some(WindowsAutoStopSource::WindowGone),
+                30.0,
+                30.0,
+                135.0
+            ),
+            WindowsAutoStopDecision::TriggerStop
+        );
+        // Manual recording without tracked app stops after 3 min continuous silence failsafe.
+        assert_eq!(
+            evaluate_windows_auto_stop(true, false, false, false, false, false, None, 180.0, 180.0, 185.0),
+            WindowsAutoStopDecision::ArmExtendedSilence
+        );
+        // Speech cancels ExtendedSilence countdown even if window is still open.
+        assert_eq!(
+            evaluate_windows_auto_stop(
+                true,
+                false,
+                false,
+                true,
+                true,
+                false,
+                Some(WindowsAutoStopSource::ExtendedSilence),
+                190.0,
+                1.0,
+                195.0
+            ),
+            WindowsAutoStopDecision::ClearPending
+        );
+        // Pause clears pending countdown.
+        assert_eq!(
+            evaluate_windows_auto_stop(
+                true,
+                true,
+                false,
+                true,
+                false,
+                false,
+                Some(WindowsAutoStopSource::WindowGone),
+                20.0,
+                20.0,
+                140.0
+            ),
+            WindowsAutoStopDecision::ClearPending
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_state_analytics_session_and_hipaa_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+
+        state.begin_gui_analytics_session();
+        // Unit tests disable live PostHog transport via cfg!(test).
+        assert!(!state.analytics.is_configured());
+        assert!(!state.analytics.is_telemetry_allowed());
+        assert!(state.analytics.distinct_id().is_none());
+
+        let state_file = state.paths.data_root.join("analytics_state.json");
+        let after_start: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(after_start["launchCount"], 1);
+        assert_eq!(after_start["lastSessionCleanExit"], false);
+
+        state
+            .settings
+            .update(|s| {
+                s.hipaa_mode = true;
+            })
+            .unwrap();
+        state.analytics.sync_hipaa_mode(true);
+        assert!(!state.analytics.is_telemetry_allowed());
+
+        state.finish_gui_analytics_session();
+        let after_finish: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(after_finish["lastSessionCleanExit"], true);
     }
 }

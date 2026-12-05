@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import Darwin
 import LaunchAtLogin
 import KeyboardShortcuts
 import Observation
@@ -36,6 +37,7 @@ enum UpdateChannelPolicy {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
 
     private static let log = Logger.resonant("AppDelegate")
+    static let statusItemAutosaveName: NSStatusItem.AutosaveName = "ResonantStatusItem"
 
     let appState = AppState()
     private let devHarnessSupervisor = DevHarnessSupervisor()
@@ -96,6 +98,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         appState.onMenuBarRecordingActivityChange = { [weak self] isRecording in
             self?.updateStatusItemIcon(isRecording: isRecording)
             self?.rebuildMenu()
+        }
+        appState.onLanguageSettingsChange = { [weak self] in
+            self?.rebuildMenu()
+        }
+        NotificationCenter.default.addObserver(
+            forName: .languageSettingsChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.rebuildMenu()
+            }
         }
         appState.onDeliveryRecoveryChange = { [weak self] in
             guard let self else { return }
@@ -159,20 +173,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard appState.needsDeferredTerminationForMeetingFinalization else {
+        guard appState.needsDeferredTermination else {
+            AppTerminationGate.markTerminating()
             return .terminateNow
         }
         if !isDeferringTermination {
             isDeferringTermination = true
             Task { @MainActor [weak self] in
-                await self?.appState.waitForMeetingFinalizationBeforeTermination(timeout: .seconds(15))
-                sender.reply(toApplicationShouldTerminate: true)
+                guard let self else {
+                    sender.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                let readiness = await self.appState.prepareForApplicationTermination(timeout: .seconds(8))
+                if readiness.allInferenceQuiesced {
+                    sender.reply(toApplicationShouldTerminate: true)
+                } else {
+                    Self.log.error("Background CoreML inference did not quiesce before exit timeout; bypassing C++ static destructors via _exit(0)")
+                    MainThreadStallMonitor.shared.stop()
+                    self.devHarnessSupervisor.stop()
+                    self.appState.shutdown()
+                    Darwin._exit(0)
+                }
             }
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AppTerminationGate.markTerminating()
         MainThreadStallMonitor.shared.stop()
         devHarnessSupervisor.stop()
         appState.shutdown()
@@ -203,8 +231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // MARK: - Status item
 
     private func setupStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        guard let button = statusItem?.button else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = Self.statusItemAutosaveName
+        statusItem = item
+        guard let button = item.button else { return }
         button.setAccessibilityLabel("Resonant")
         updateStatusItemIcon(isRecording: appState.isRecording)
         let anchorRect: @MainActor () -> CGRect? = { [weak self] in
@@ -365,6 +395,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 companionItem.target = self
                 menu.addItem(companionItem)
             } else {
+                if !manager.isStartingSession && !manager.isFinalizing,
+                   let continuable = appState.recentContinuableMeetingSync() {
+                    let cleanTitle = continuable.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let displayTitle = cleanTitle.count > 36
+                        ? "\(cleanTitle.prefix(35))…"
+                        : cleanTitle
+                    let continueItem = NSMenuItem(
+                        title: "Continue “\(displayTitle)”",
+                        action: #selector(continueRecentMeetingFromMenuBar(_:)),
+                        keyEquivalent: ""
+                    )
+                    continueItem.representedObject = continuable.entryID
+                    continueItem.target = self
+                    continueItem.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: "Continue meeting")
+                    continueItem.image?.size = NSSize(width: 14, height: 14)
+                    menu.addItem(continueItem)
+                }
                 let openMeetingsItem = NSMenuItem(
                     title: "Open Meetings & Notes",
                     action: #selector(openMeetingsTabFromMenuBar),
@@ -401,6 +448,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         indicatorItem.badge = NSMenuItemBadge(string: appState.settingsManager.dictationIndicatorStyle.shortName)
         indicatorItem.submenu = buildDictationIndicatorMenu()
         menu.addItem(indicatorItem)
+
+        let languageItem = NSMenuItem(title: "Language", action: nil, keyEquivalent: "")
+        languageItem.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Language")
+        languageItem.image?.size = NSSize(width: 14, height: 14)
+        languageItem.badge = NSMenuItemBadge(string: Self.menuLanguageBadge(for: appState.settingsManager.transcriptionLanguage))
+        languageItem.submenu = buildLanguageMenu()
+        menu.addItem(languageItem)
         menu.addItem(.separator())
 
         if AppRuntime.appEnvironment == .development {
@@ -769,6 +823,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         appState.showPrimaryWindow(selectedTab: .meetings)
     }
 
+    @objc private func continueRecentMeetingFromMenuBar(_ sender: NSMenuItem) {
+        guard let meetingID = sender.representedObject as? UUID else { return }
+        Task {
+            let started = await appState.continueMeetingRecording(meetingID: meetingID, startOrigin: .menuBar)
+            if !started && appState.meetingRecorderManager?.isRecording != true {
+                appState.notchCoordinator.showError("Could not continue that meeting recording.")
+            }
+            rebuildMenu()
+        }
+    }
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
@@ -841,10 +906,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     "app_name": detectedMeeting.app.name,
                     "has_calendar_hint": detectedMeeting.calendarHint != nil
                 ])
+                if let rawContinuingID = response.notification.request.content.userInfo[MeetingPromptNotifier.userInfoContinuingMeetingIDKey] as? String,
+                   let continuingID = UUID(uuidString: rawContinuingID) {
+                    let started = await self.appState.continueMeetingRecording(
+                        meetingID: continuingID,
+                        detectedApp: detectedMeeting.app,
+                        lifecycleMeeting: detectedMeeting,
+                        startOrigin: .prompt
+                    )
+                    if !started
+                        && !self.appState.isRecording
+                        && !self.appState.isStartingRecording
+                        && !self.appState.isFinishingCapture
+                        && self.appState.meetingRecorderManager?.isRecording != true {
+                        await self.appState.startMeetingRecording(
+                            lifecycleMeeting: detectedMeeting,
+                            recordingOriginOverride: .promptAccepted,
+                            startOrigin: .prompt,
+                            allowAutoContinuation: false
+                        )
+                    }
+                } else {
+                    await self.appState.startMeetingRecording(
+                        lifecycleMeeting: detectedMeeting,
+                        recordingOriginOverride: .promptAccepted,
+                        startOrigin: .prompt
+                    )
+                }
+                self.rebuildMenu()
+                return
+            }
+
+            if response.actionIdentifier == MeetingPromptNotifier.startNewRecordingActionIdentifier,
+               let detectedMeeting = self.detectedMeeting(from: response.notification) {
+                self.appState.analyticsManager.capture("meeting_prompt_accepted", properties: [
+                    "app_name": detectedMeeting.app.name,
+                    "has_calendar_hint": detectedMeeting.calendarHint != nil,
+                    "force_new": true
+                ])
                 await self.appState.startMeetingRecording(
                     lifecycleMeeting: detectedMeeting,
                     recordingOriginOverride: .promptAccepted,
-                    startOrigin: .prompt
+                    startOrigin: .prompt,
+                    allowAutoContinuation: false
                 )
                 self.rebuildMenu()
                 return
@@ -1073,6 +1177,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         appState.settingsManager.inputDeviceUID = deviceID
         appState.didChangeInputSelection()
         rebuildMenu()
+    }
+
+    @objc private func selectTranscriptionLanguage(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String else { return }
+        appState.setActiveLanguage(code)
+        rebuildMenu()
+    }
+
+    @objc private func openDictationLanguageSettings() {
+        guard appState.settingsManager.onboardingCompleted else {
+            appState.onboardingWindowController.show(appState: appState)
+            return
+        }
+        appState.showPrimaryWindow(selectedTab: .dictation)
+    }
+
+    private func buildLanguageMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let active = appState.settingsManager.transcriptionLanguage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedActive = active.isEmpty ? "auto" : active
+        let primed = appState.settingsManager.primedLanguages
+
+        let autoItem = NSMenuItem(
+            title: "Auto-detect",
+            action: #selector(selectTranscriptionLanguage(_:)),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoItem.representedObject = "auto"
+        autoItem.state = resolvedActive == "auto" ? .on : .off
+        menu.addItem(autoItem)
+
+        var listedCodes: [String] = primed
+        if listedCodes.isEmpty {
+            listedCodes = ["en"]
+        }
+        if resolvedActive != "auto", !listedCodes.contains(resolvedActive) {
+            listedCodes.append(resolvedActive)
+        }
+
+        if !listedCodes.isEmpty {
+            menu.addItem(.separator())
+            for code in listedCodes {
+                let item = NSMenuItem(
+                    title: Self.menuLanguageTitle(for: code),
+                    action: #selector(selectTranscriptionLanguage(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = code
+                item.state = resolvedActive == code ? .on : .off
+                menu.addItem(item)
+            }
+        }
+
+        menu.addItem(.separator())
+        let configureTitle = primed.count < 2 ? "Configure Primed Languages…" : "Language Settings…"
+        let configureItem = NSMenuItem(
+            title: configureTitle,
+            action: #selector(openDictationLanguageSettings),
+            keyEquivalent: ""
+        )
+        configureItem.target = self
+        menu.addItem(configureItem)
+        return menu
+    }
+
+    private static func menuLanguageBadge(for code: String) -> String {
+        let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.isEmpty || normalized == "auto" {
+            return "Auto"
+        }
+        let base = normalized.split(separator: "-").first.map(String.init) ?? normalized
+        return base.uppercased()
+    }
+
+    private static func menuLanguageTitle(for code: String) -> String {
+        let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.isEmpty || normalized == "auto" {
+            return "Auto-detect"
+        }
+        let base = normalized.split(separator: "-").first.map(String.init) ?? normalized
+        let name = Locale(identifier: "en_US_POSIX").localizedString(forLanguageCode: base)
+            ?? Locale.current.localizedString(forLanguageCode: base)
+            ?? base.uppercased()
+        return "\(name) (\(base.uppercased()))"
     }
 
     @objc private func openDevTestHarness() {

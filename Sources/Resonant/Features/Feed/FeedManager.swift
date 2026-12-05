@@ -341,6 +341,7 @@ final class FeedManager {
                 "hasNotes": hasNotes ? "1" : "0",
                 "hasTranscript": hasTranscript ? "1" : "0",
                 "calendarEventID": meeting.calendarEventID ?? "",
+                "canContinue": (!meeting.isPrepEligible && meeting.needsRemoteTranscription != true && meeting.activeJSONLPath == nil) ? "1" : "0",
             ]
         )
     }

@@ -493,6 +493,8 @@ pub struct BackupBundle {
     #[serde(default)]
     pub transcription_language: Option<String>,
     #[serde(default)]
+    pub primed_languages: Option<Vec<String>>,
+    #[serde(default)]
     pub mcp_server_enabled: Option<bool>,
     #[serde(default)]
     pub settings: Option<PersistedSettings>,
@@ -1737,6 +1739,7 @@ impl DataStore {
             hotkey_trigger: Some(snap.hotkey_trigger.clone()),
             hotkey_mode: Some(snap.hotkey_mode.clone()),
             transcription_language: Some(snap.transcription_language.clone()),
+            primed_languages: Some(snap.primed_languages.clone()),
             mcp_server_enabled: Some(snap.mcp_server_enabled),
             settings: Some(snap),
             dictionary_entries: dict_words
@@ -1815,6 +1818,12 @@ impl DataStore {
                         Value::String(lang.clone()),
                     );
                 }
+            }
+            if let Some(ref primed) = bundle.primed_languages {
+                patch_map.insert(
+                    "primedLanguages".to_string(),
+                    Value::Array(primed.iter().cloned().map(Value::String).collect()),
+                );
             }
             if !patch_map.is_empty() {
                 settings.apply_settings_patch(&Value::Object(patch_map))?;

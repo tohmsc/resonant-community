@@ -152,6 +152,10 @@ final class MacAppPolishTests: XCTestCase {
         XCTAssertEqual(WebMainWindowController.windowFrameAutosaveName, "ResonantWebMainWindow")
     }
 
+    func testStatusItemAutosaveNameIsStable() {
+        XCTAssertEqual(AppDelegate.statusItemAutosaveName, "ResonantStatusItem")
+    }
+
     // MARK: - Sparkle Beta Channel Policy
 
     func testUpdateChannelPolicyMatchesBetaOptIn() {

@@ -448,6 +448,162 @@ final class MeetingAudioRecorder: @unchecked Sendable {
             interleaved: format.isInterleaved
         )
     }
+
+    static func audioDurationSeconds(at url: URL) -> TimeInterval? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let file = try? AVAudioFile(forReading: url),
+              file.processingFormat.sampleRate > 0 else {
+            return nil
+        }
+        return Double(file.length) / file.processingFormat.sampleRate
+    }
+
+    /// Concatenates `existingURL` followed by `appendingURL` into `outputURL`
+    /// as 16 kHz mono Float32 PCM WAV, resampling if either source differs.
+    static func concatenateAudio(
+        existingURL: URL,
+        appendingURL: URL,
+        outputURL: URL
+    ) throws {
+        let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: false
+        )!
+        let fm = FileManager.default
+        let parent = outputURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        let stagedURL = parent.appendingPathComponent(".\(UUID().uuidString)-\(outputURL.lastPathComponent)")
+        defer { try? fm.removeItem(at: stagedURL) }
+
+        do {
+            try writeConcatenatedWAV(
+                sources: [existingURL, appendingURL],
+                to: stagedURL,
+                targetFormat: targetFormat
+            )
+        }
+
+        if fm.fileExists(atPath: outputURL.path) {
+            try fm.removeItem(at: outputURL)
+        }
+        try fm.moveItem(at: stagedURL, to: outputURL)
+    }
+
+    private static func writeConcatenatedWAV(
+        sources: [URL],
+        to stagedURL: URL,
+        targetFormat: AVAudioFormat
+    ) throws {
+        var outFile: AVAudioFile? = try makeFile(at: stagedURL, format: targetFormat)
+        if let file = outFile {
+            for sourceURL in sources {
+                try appendAudioFile(sourceURL, into: file, targetFormat: targetFormat)
+            }
+        }
+        // Release AVAudioFile so CoreAudio flushes the RIFF data-chunk header before move.
+        outFile = nil
+    }
+
+    private static func appendAudioFile(
+        _ sourceURL: URL,
+        into outFile: AVAudioFile,
+        targetFormat: AVAudioFormat
+    ) throws {
+        let inputFile = try AVAudioFile(forReading: sourceURL)
+        let sourceFormat = inputFile.processingFormat
+        let sourceFrameCapacity = AVAudioFrameCount(chunkFrameCount)
+
+        let matchesTarget = sourceFormat.sampleRate == targetFormat.sampleRate
+            && sourceFormat.channelCount == targetFormat.channelCount
+            && sourceFormat.commonFormat == targetFormat.commonFormat
+            && sourceFormat.isInterleaved == targetFormat.isInterleaved
+
+        if matchesTarget {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: sourceFrameCapacity) else {
+                throw MeetingAudioRecorderError.bufferAllocationFailed
+            }
+            while inputFile.framePosition < inputFile.length {
+                let remaining = AVAudioFrameCount(min(
+                    AVAudioFramePosition(sourceFrameCapacity),
+                    inputFile.length - inputFile.framePosition
+                ))
+                guard remaining > 0 else { break }
+                buffer.frameLength = 0
+                try inputFile.read(into: buffer, frameCount: remaining)
+                guard buffer.frameLength > 0 else { break }
+                try outFile.write(from: buffer)
+            }
+            return
+        }
+
+        guard let converter = AVAudioConverter(from: sourceFormat, to: targetFormat),
+              let readBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: sourceFrameCapacity) else {
+            throw MeetingAudioRecorderError.bufferAllocationFailed
+        }
+        let ratio = sourceFormat.sampleRate > 0 ? (targetFormat.sampleRate / sourceFormat.sampleRate) : 1.0
+        let outputCapacity = max(
+            AVAudioFrameCount(1024),
+            AVAudioFrameCount(ceil(Double(sourceFrameCapacity) * ratio)) + 64
+        )
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputCapacity) else {
+            throw MeetingAudioRecorderError.bufferAllocationFailed
+        }
+
+        var reachedEOF = false
+        while !reachedEOF {
+            outputBuffer.frameLength = 0
+            var didProvideInput = false
+            var readError: Error?
+            var conversionError: NSError?
+
+            let status = autoreleasepool {
+                converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+                    if reachedEOF || inputFile.framePosition >= inputFile.length {
+                        reachedEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    if didProvideInput {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    readBuffer.frameLength = 0
+                    do {
+                        let remaining = AVAudioFrameCount(min(
+                            AVAudioFramePosition(sourceFrameCapacity),
+                            inputFile.length - inputFile.framePosition
+                        ))
+                        try inputFile.read(into: readBuffer, frameCount: remaining)
+                        guard readBuffer.frameLength > 0 else {
+                            reachedEOF = true
+                            outStatus.pointee = .endOfStream
+                            return nil
+                        }
+                        didProvideInput = true
+                        outStatus.pointee = .haveData
+                        return readBuffer
+                    } catch {
+                        readError = error
+                        reachedEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                }
+            }
+
+            if let readError { throw readError }
+            if let conversionError { throw conversionError }
+            if outputBuffer.frameLength > 0 {
+                try outFile.write(from: outputBuffer)
+            }
+            if status == .endOfStream || status == .error || (!didProvideInput && outputBuffer.frameLength == 0) {
+                break
+            }
+        }
+    }
 }
 
 private enum MeetingAudioRecorderError: Error {

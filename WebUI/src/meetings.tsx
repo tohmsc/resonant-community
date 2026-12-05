@@ -54,13 +54,16 @@ export function relative(ev: MeetingEvent, now: number): string {
 interface MeetingsValue {
   data: MeetingsToday | null;
   busy: boolean;
+  actionError: string | null;
+  clearActionError: () => void;
   now: number;
   recording: boolean;
   /** The meeting that matters right now: live recording, else now, else next. */
   focus: MeetingEvent | undefined;
   focusStatus: EventStatus | null;
-  record: (eventId?: string) => Promise<void>;
-  joinAndRecord: (eventId?: string) => Promise<void>;
+  record: (eventId?: string, opts?: { forceNew?: boolean }) => Promise<void>;
+  joinAndRecord: (eventId?: string, opts?: { forceNew?: boolean }) => Promise<void>;
+  continueMeeting: (meetingId: string) => Promise<string | null>;
   stop: () => Promise<void>;
   dismiss: () => Promise<void>;
   join: (eventId: string) => void;
@@ -79,6 +82,24 @@ const Ctx = createContext<MeetingsValue | null>(null);
 export function MeetingsProvider({ children }: { children: ReactNode }) {
   const [data, setData] = useState<MeetingsToday | null>(null);
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (errorTimer.current != null) clearTimeout(errorTimer.current); }, []);
+  const clearActionError = useCallback(() => {
+    if (errorTimer.current != null) {
+      clearTimeout(errorTimer.current);
+      errorTimer.current = null;
+    }
+    setActionError(null);
+  }, []);
+  const reportActionError = useCallback((message: string) => {
+    if (errorTimer.current != null) clearTimeout(errorTimer.current);
+    setActionError(message);
+    errorTimer.current = setTimeout(() => {
+      errorTimer.current = null;
+      setActionError(null);
+    }, 6000);
+  }, []);
   // Newest request wins: a refresh that started before Record/Stop and lands
   // after it must not put the old state back.
   const seq = useRef(0);
@@ -107,14 +128,27 @@ export function MeetingsProvider({ children }: { children: ReactNode }) {
     const liveMatch = live?.eventId ? events.find((e) => e.id === live.eventId) : undefined;
     const focus = liveMatch ?? upcoming.find((e) => eventStatus(e, now) === "now") ?? upcoming[0];
     const act = async (fn: () => Promise<MeetingsToday>) => {
+      clearActionError();
       setBusy(true);
       try { await apply(fn()); } finally { setBusy(false); }
     };
     return {
-      data, busy, now, recording, focus,
+      data, busy, actionError, clearActionError, now, recording, focus,
       focusStatus: focus ? eventStatus(focus, now) : null,
-      record: (eventId?: string) => act(() => call("meetings.record", eventId ? { eventId } : {})),
-      joinAndRecord: (eventId?: string) => act(() => call("meetings.joinAndRecord", eventId ? { eventId } : {})),
+      record: (eventId?: string, opts?: { forceNew?: boolean }) =>
+        act(() => call("meetings.record", { ...(eventId ? { eventId } : {}), ...(opts?.forceNew ? { forceNew: true } : {}) })),
+      joinAndRecord: (eventId?: string, opts?: { forceNew?: boolean }) =>
+        act(() => call("meetings.joinAndRecord", { ...(eventId ? { eventId } : {}), ...(opts?.forceNew ? { forceNew: true } : {}) })),
+      continueMeeting: async (meetingId: string) => {
+        try {
+          await act(() => call("meetings.continue", { meetingId }));
+          return null;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          reportActionError(msg);
+          return msg;
+        }
+      },
       stop: () => act(async () => { await notesDraft.flush(); return call("meetings.stop"); }),
       dismiss: () => act(() => call("meetings.dismiss")),
       join: (eventId: string) => { call("meetings.join", { eventId }); },
@@ -128,7 +162,7 @@ export function MeetingsProvider({ children }: { children: ReactNode }) {
         setData(today);
       },
     };
-  }, [data, busy, now, recording, live?.eventId, apply]);
+  }, [data, busy, actionError, clearActionError, reportActionError, now, recording, live?.eventId, apply]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
@@ -153,6 +187,10 @@ export const notesDraft = {
     return call("meetings.notes", { text, session }).catch(() => undefined);
   },
 };
+
+export function useOptionalMeetings(): MeetingsValue | null {
+  return useContext(Ctx);
+}
 
 export function useMeetings(): MeetingsValue {
   const v = useContext(Ctx);

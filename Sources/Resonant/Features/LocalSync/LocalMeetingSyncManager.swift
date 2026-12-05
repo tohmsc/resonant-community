@@ -33,6 +33,13 @@ final class LocalMeetingSyncTombstoneStore: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    /// Leaf snapshot lock so L5 archive writers (`dayMutationLock`) can check tombstones
+    /// without reversing lock order against L4 (`lock` -> `dayMutationLock` in `commit`).
+    private let meetingTombstoneSnapshotLock: OSAllocatedUnfairLock<[UUID: Tombstone]>
+    /// Monotonic leaf deletion epoch per meeting ID, incremented only after a deletion
+    /// commits (never cleared on peer re-upserts), invalidating stale continuations.
+    private let meetingDeletionEpochLock = OSAllocatedUnfairLock<[UUID: UInt64]>(initialState: [:])
+    private let beforePersistAfterRowSaveHookForTesting = OSAllocatedUnfairLock<(@Sendable () throws -> Void)?>(initialState: nil)
     private let fileURL: URL
     private var meetingTombstones: [UUID: Tombstone] = [:]
     private var dictionaryTombstones: [UUID: Tombstone] = [:]
@@ -41,6 +48,7 @@ final class LocalMeetingSyncTombstoneStore: @unchecked Sendable {
         self.fileURL = rootDirectory.appendingPathComponent("local-sync-tombstones.json")
         let loaded = Self.loadFromDisk(url: fileURL)
         self.meetingTombstones = loaded.meetings
+        self.meetingTombstoneSnapshotLock = OSAllocatedUnfairLock(initialState: loaded.meetings)
         self.dictionaryTombstones = loaded.dictionary
     }
 
@@ -51,11 +59,70 @@ final class LocalMeetingSyncTombstoneStore: @unchecked Sendable {
     }
 
     func tombstone(for id: UUID) -> Tombstone? {
-        lock.withLock { meetingTombstones[id] }
+        meetingTombstoneSnapshotLock.withLock { $0[id] }
     }
 
     func hasMeetingTombstone(id: UUID) -> Bool {
-        lock.withLock { meetingTombstones[id] != nil }
+        meetingTombstoneSnapshotLock.withLock { $0[id] != nil }
+    }
+
+    func meetingDeletionEpoch(for id: UUID) -> UInt64 {
+        meetingDeletionEpochLock.withLock { $0[id] ?? 0 }
+    }
+
+    func setBeforePersistAfterRowSaveHookForTesting(_ hook: (@Sendable () throws -> Void)?) {
+        beforePersistAfterRowSaveHookForTesting.withLock { $0 = hook }
+    }
+
+    func winningMeetingTombstone(
+        for id: UUID,
+        overRowUpdatedAt rowUpdatedAt: Date,
+        rowDeletedAt: Date?,
+        rowSourceDeviceID: String
+    ) -> Tombstone? {
+        guard let tombstone = tombstone(for: id) else { return nil }
+        let tombstoneEntry = SyncManifestEntry(
+            id: tombstone.id,
+            syncUpdatedAt: tombstone.deletedAt,
+            syncDeletedAt: tombstone.deletedAt,
+            sourceDeviceID: tombstone.sourceDeviceID
+        )
+        let rowEntry = SyncManifestEntry(
+            id: id,
+            syncUpdatedAt: rowUpdatedAt,
+            syncDeletedAt: rowDeletedAt,
+            sourceDeviceID: rowSourceDeviceID
+        )
+        let comparison = SyncDiffEngine.compare(tombstoneEntry, rowEntry)
+        if comparison == .orderedDescending || (comparison == .orderedSame && rowDeletedAt == nil) {
+            return tombstone
+        }
+        return nil
+    }
+
+    func hasWinningMeetingTombstone(
+        for id: UUID,
+        overRowUpdatedAt rowUpdatedAt: Date,
+        rowDeletedAt: Date?,
+        rowSourceDeviceID: String
+    ) -> Bool {
+        winningMeetingTombstone(
+            for: id,
+            overRowUpdatedAt: rowUpdatedAt,
+            rowDeletedAt: rowDeletedAt,
+            rowSourceDeviceID: rowSourceDeviceID
+        ) != nil
+    }
+
+    func withLockIfMeetingTombstoneMatches<T>(
+        id: UUID,
+        expected: Tombstone,
+        _ body: () throws -> T
+    ) rethrows -> T? {
+        try lock.withLock {
+            guard meetingTombstones[id] == expected else { return nil }
+            return try body()
+        }
     }
 
     // MARK: - Dictionary Tombstones
@@ -91,6 +158,7 @@ final class LocalMeetingSyncTombstoneStore: @unchecked Sendable {
                 try Self.saveToDisk(StoredPayload(meetings: Array(snapshot.meetings.values),
                                                   dictionary: Array(snapshot.dictionary.values)), url: fileURL)
                 meetingTombstones = snapshot.meetings
+                meetingTombstoneSnapshotLock.withLock { $0 = snapshot.meetings }
                 dictionaryTombstones = snapshot.dictionary
             }
             try persist(next)
@@ -103,23 +171,84 @@ final class LocalMeetingSyncTombstoneStore: @unchecked Sendable {
         }
     }
 
+    /// Saves replacement rows first so an interruption or failure keeps any prior deletion
+    /// revision durable on disk, then removes/updates obsolete tombstones atomically.
+    func commitAfterSavingRows(savingRows: () throws -> Void, _ update: (inout Snapshot) -> Void) throws {
+        try lock.withLock {
+            try savingRows()
+            let previous = Snapshot(meetings: meetingTombstones, dictionary: dictionaryTombstones)
+            var next = previous
+            update(&next)
+            guard next != previous else { return }
+            if let hook = beforePersistAfterRowSaveHookForTesting.withLock({ $0 }) {
+                try hook()
+            }
+            try Self.saveToDisk(
+                StoredPayload(
+                    meetings: Array(next.meetings.values),
+                    dictionary: Array(next.dictionary.values)
+                ),
+                url: fileURL
+            )
+            let committedMeetings = next.meetings
+            meetingTombstones = committedMeetings
+            meetingTombstoneSnapshotLock.withLock { $0 = committedMeetings }
+            dictionaryTombstones = next.dictionary
+        }
+    }
+
     func recordBatchDeletions(
         meetingIDs: [UUID], dictionaryIDs: [UUID], deletedAt: Date = Date(), sourceDeviceID: String,
         savingRows: () throws -> Void = {}
     ) throws {
         try commit({ snapshot in
-            for id in meetingIDs where snapshot.meetings[id].map({ $0.deletedAt > deletedAt }) != true {
-                snapshot.meetings[id] = Tombstone(id: id, deletedAt: deletedAt, sourceDeviceID: sourceDeviceID)
+            for id in meetingIDs {
+                let incoming = SyncManifestEntry(
+                    id: id,
+                    syncUpdatedAt: deletedAt,
+                    syncDeletedAt: deletedAt,
+                    sourceDeviceID: sourceDeviceID
+                )
+                let shouldOverwrite: Bool
+                if let existing = snapshot.meetings[id] {
+                    let existingEntry = SyncManifestEntry(
+                        id: existing.id,
+                        syncUpdatedAt: existing.deletedAt,
+                        syncDeletedAt: existing.deletedAt,
+                        sourceDeviceID: existing.sourceDeviceID
+                    )
+                    shouldOverwrite = SyncDiffEngine.compare(incoming, existingEntry) == .orderedDescending
+                } else {
+                    shouldOverwrite = true
+                }
+                if shouldOverwrite {
+                    snapshot.meetings[id] = Tombstone(id: id, deletedAt: deletedAt, sourceDeviceID: sourceDeviceID)
+                }
             }
             for id in dictionaryIDs where snapshot.dictionary[id].map({ $0.deletedAt > deletedAt }) != true {
                 snapshot.dictionary[id] = Tombstone(id: id, deletedAt: deletedAt, sourceDeviceID: sourceDeviceID)
             }
-        }, savingRows: savingRows)
+        }, savingRows: {
+            try savingRows()
+            if !meetingIDs.isEmpty {
+                meetingDeletionEpochLock.withLock { epochs in
+                    for id in meetingIDs {
+                        epochs[id, default: 0] &+= 1
+                    }
+                }
+            }
+        })
     }
 
     func clear() {
         lock.withLock {
             meetingTombstones.removeAll()
+            meetingTombstoneSnapshotLock.withLock { $0.removeAll() }
+            meetingDeletionEpochLock.withLock { epochs in
+                for id in epochs.keys {
+                    epochs[id, default: 0] &+= 1
+                }
+            }
             dictionaryTombstones.removeAll()
             try? FileManager.default.removeItem(at: fileURL)
         }
@@ -148,9 +277,9 @@ final class LocalMeetingSyncTombstoneStore: @unchecked Sendable {
     }
 }
 
-/// Serializes async sync mutations per meeting UUID so concurrent metadata, audio, and
-/// transcription commits can never race or violate LWW ordering.
-private actor MeetingMutationSerializer {
+/// Serializes async sync and continuation mutations per meeting UUID so concurrent metadata,
+/// audio, transcription, and cleanup commits can never race or violate LWW ordering.
+actor MeetingMutationSerializer {
     private var tails: [UUID: Task<Void, Never>] = [:]
 
     func withLock<T: Sendable>(for id: UUID, operation: @escaping @Sendable () async throws -> T) async throws -> T {
@@ -172,6 +301,23 @@ private actor MeetingMutationSerializer {
             tails.removeValue(forKey: id)
         }
         return try outcome.get()
+    }
+
+    func withLock<T: Sendable>(for id: UUID, operation: @escaping @Sendable () async -> T) async -> T {
+        let previous = tails[id]
+        let typedTask = Task<T, Never> {
+            await previous?.value
+            return await operation()
+        }
+        let voidTail = Task<Void, Never> {
+            _ = await typedTask.value
+        }
+        tails[id] = voidTail
+        let outcome = await typedTask.value
+        if tails[id] == voidTail {
+            tails.removeValue(forKey: id)
+        }
+        return outcome
     }
 }
 
@@ -206,6 +352,38 @@ private actor SyncAudioHashCache {
     }
 }
 
+/// Tracks in-flight peer deletions waiting on `MeetingMutationSerializer` so queued
+/// local summary persistence can abort before writing or bumping `syncUpdatedAt`.
+final class PendingPeerDeletionTracker: Sendable {
+    private let lock = OSAllocatedUnfairLock<[UUID: [UUID: SyncManifestEntry]]>(initialState: [:])
+
+    func register(for id: UUID, entry: SyncManifestEntry) -> UUID {
+        let token = UUID()
+        lock.withLock { state in
+            state[id, default: [:]][token] = entry
+        }
+        return token
+    }
+
+    func unregister(for id: UUID, token: UUID) {
+        lock.withLock { state in
+            state[id]?.removeValue(forKey: token)
+            if state[id]?.isEmpty == true {
+                state.removeValue(forKey: id)
+            }
+        }
+    }
+
+    func hasSupersedingDeletion(for id: UUID, baseline: SyncManifestEntry) -> Bool {
+        lock.withLock { state in
+            guard let entries = state[id]?.values else { return false }
+            return entries.contains { candidate in
+                SyncDiffEngine.compare(candidate, baseline) == .orderedDescending
+            }
+        }
+    }
+}
+
 /// Bridges `ResonantSync`'s `LocalSyncStorageAdapter` to macOS Resonant's `DataStore`,
 /// `ArchiveWriter`, `DictionaryStore`, and meeting archive/audio files.
 final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Sendable {
@@ -228,7 +406,9 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
     private let localDeviceID: String
     private let rootDirectory: URL
     private let audioHashCache = SyncAudioHashCache()
-    private let mutationSerializer = MeetingMutationSerializer()
+    private let mutationSerializer: MeetingMutationSerializer
+    private let pendingPeerDeletionTracker: PendingPeerDeletionTracker
+    private let onMeetingDeletedByPeer: @MainActor (UUID) -> Void
     private let onRemoteAudioNeedingTranscription: @MainActor (UUID) -> Void
 
     init(
@@ -239,6 +419,9 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
         tombstoneStore: LocalMeetingSyncTombstoneStore,
         localDeviceID: String,
         rootDirectory: URL = AppSupportPaths.resonantRoot(),
+        mutationSerializer: MeetingMutationSerializer = MeetingMutationSerializer(),
+        pendingPeerDeletionTracker: PendingPeerDeletionTracker = PendingPeerDeletionTracker(),
+        onMeetingDeletedByPeer: @escaping @MainActor (UUID) -> Void = { _ in },
         onRemoteAudioNeedingTranscription: @escaping @MainActor (UUID) -> Void
     ) {
         self.dataStore = dataStore
@@ -248,7 +431,24 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
         self.tombstoneStore = tombstoneStore
         self.localDeviceID = localDeviceID
         self.rootDirectory = rootDirectory
+        self.mutationSerializer = mutationSerializer
+        self.pendingPeerDeletionTracker = pendingPeerDeletionTracker
+        self.onMeetingDeletedByPeer = onMeetingDeletedByPeer
         self.onRemoteAudioNeedingTranscription = onRemoteAudioNeedingTranscription
+    }
+
+    private func winningTombstone(
+        for id: UUID,
+        overRowUpdatedAt rowUpdatedAt: Date,
+        rowDeletedAt: Date?,
+        rowSourceDeviceID: String
+    ) -> LocalMeetingSyncTombstoneStore.Tombstone? {
+        tombstoneStore.winningMeetingTombstone(
+            for: id,
+            overRowUpdatedAt: rowUpdatedAt,
+            rowDeletedAt: rowDeletedAt,
+            rowSourceDeviceID: rowSourceDeviceID
+        )
     }
 
     func fetchSyncManifest(deviceID: String, deviceName: String) async throws -> SyncManifest {
@@ -278,6 +478,24 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
 
         for row in rows {
             seenIDs.insert(row.id)
+            if let tombstone = winningTombstone(
+                for: row.id,
+                overRowUpdatedAt: row.updatedAt,
+                rowDeletedAt: row.deletedAt,
+                rowSourceDeviceID: row.sourceDeviceID
+            ) {
+                entries.append(SyncManifestEntry(
+                    id: tombstone.id,
+                    syncUpdatedAt: tombstone.deletedAt,
+                    syncDeletedAt: tombstone.deletedAt,
+                    sourceDeviceID: tombstone.sourceDeviceID,
+                    audioFileName: nil,
+                    audioByteCount: nil,
+                    audioSHA256: nil,
+                    needsTranscription: false
+                ))
+                continue
+            }
             var audioMeta: (fileName: String, byteCount: Int64, sha256: String)?
             if let path = row.audioPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
                 let url = resolveURL(forRelativeOrAbsolutePath: path)
@@ -331,6 +549,27 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
             for id in ids {
                 if let meeting = dataStore.meetingEntry(id: id) {
                     let updatedAt = meeting.syncUpdatedAt ?? meeting.endedAt ?? meeting.startedAt
+                    let sourceDeviceID = meeting.sourceDeviceID ?? localDeviceID
+                    if let tombstone = winningTombstone(
+                        for: id,
+                        overRowUpdatedAt: updatedAt,
+                        rowDeletedAt: meeting.syncDeletedAt,
+                        rowSourceDeviceID: sourceDeviceID
+                    ) {
+                        results.append(PendingRecord(
+                            record: SyncMeetingRecord(
+                                id: tombstone.id,
+                                title: nil,
+                                startedAt: tombstone.deletedAt,
+                                syncUpdatedAt: tombstone.deletedAt,
+                                syncDeletedAt: tombstone.deletedAt,
+                                sourceDeviceID: tombstone.sourceDeviceID
+                            ),
+                            audioPath: nil,
+                            markdownPath: nil
+                        ))
+                        continue
+                    }
                     let record = SyncMeetingRecord(
                         id: meeting.id,
                         title: meeting.customTitle ?? meeting.displayTitle,
@@ -365,7 +604,7 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
                         audioOmittedByPolicy: (meeting.audioOmittedByPolicy ?? false) && meeting.audioPath == nil,
                         syncUpdatedAt: updatedAt,
                         syncDeletedAt: meeting.syncDeletedAt,
-                        sourceDeviceID: meeting.sourceDeviceID ?? localDeviceID
+                        sourceDeviceID: sourceDeviceID
                     )
                     results.append(PendingRecord(
                         record: record,
@@ -416,9 +655,7 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
         var idsNeedingTranscription: [UUID] = []
 
         for record in records {
-            let needsTranscription = try await mutationSerializer.withLock(for: record.id) { [self] in
-                try await self.applySingleMeetingRecord(record)
-            }
+            let needsTranscription = try await applySerializedSyncRecord(record)
             if needsTranscription {
                 idsNeedingTranscription.append(record.id)
             }
@@ -431,43 +668,403 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
         }
     }
 
-    private func applySingleMeetingRecord(_ record: SyncMeetingRecord) async throws -> Bool {
-        if let deletedAt = record.syncDeletedAt {
-            try await MainActor.run {
-                guard let context = dataStore.context else {
-                    throw LocalSyncPersistenceError.deleteFailed("Meeting store is unavailable.")
+    private func applySerializedSyncRecord(
+        _ record: SyncMeetingRecord,
+        allowEqualRevisionDeletion: Bool = false
+    ) async throws -> Bool {
+        let pendingToken: UUID? = record.syncDeletedAt != nil
+            ? pendingPeerDeletionTracker.register(for: record.id, entry: record.manifestEntry)
+            : nil
+        defer {
+            if let pendingToken {
+                pendingPeerDeletionTracker.unregister(for: record.id, token: pendingToken)
+            }
+        }
+        return try await mutationSerializer.withLock(for: record.id) { [self] in
+            try await self.applySingleMeetingRecord(
+                record,
+                allowEqualRevisionDeletion: allowEqualRevisionDeletion
+            )
+        }
+    }
+
+    /// Finishes deleting any crash-stranded meeting row whose durable tombstone outranks it,
+    /// and prunes obsolete tombstones left behind if a process crashed after committing a newer replacement row.
+    @discardableResult
+    func reconcileStrandedTombstonedMeetings() async throws -> Int {
+        let tombstones = tombstoneStore.all()
+        guard !tombstones.isEmpty else { return 0 }
+
+        struct ReconciliationPlan: Sendable {
+            let strandedDeletions: [SyncMeetingRecord]
+            let supersededTombstones: [LocalMeetingSyncTombstoneStore.Tombstone]
+        }
+
+        let plan: ReconciliationPlan = try await MainActor.run {
+            guard let context = dataStore.context else {
+                throw LocalSyncPersistenceError.deleteFailed("Meeting store is unavailable.")
+            }
+            let rows = try context.fetch(FetchDescriptor<MeetingEntry>())
+            var rowsByID: [UUID: MeetingEntry] = [:]
+            rowsByID.reserveCapacity(rows.count)
+            for row in rows {
+                rowsByID[row.id] = row
+            }
+
+            var deletions: [SyncMeetingRecord] = []
+            var superseded: [LocalMeetingSyncTombstoneStore.Tombstone] = []
+            for tombstone in tombstones {
+                guard let current = rowsByID[tombstone.id] else {
+                    InterruptedMeetingMarkerStore.clearIfMatching(meetingID: tombstone.id)
+                    continue
                 }
-                let id = record.id
-                var descriptor = FetchDescriptor<MeetingEntry>(predicate: #Predicate { $0.id == id })
-                descriptor.fetchLimit = 1
-                let current = try context.fetch(descriptor).first
-                if let current {
-                    let live = SyncManifestEntry(id: id, syncUpdatedAt: current.syncUpdatedAt ?? current.endedAt ?? current.startedAt,
-                                                 sourceDeviceID: current.sourceDeviceID ?? localDeviceID)
-                    guard SyncDiffEngine.compare(record.manifestEntry, live) == .orderedDescending else { return }
+                let rowUpdatedAt = current.syncUpdatedAt ?? current.endedAt ?? current.startedAt
+                let rowSourceDeviceID = current.sourceDeviceID ?? localDeviceID
+                if winningTombstone(
+                    for: tombstone.id,
+                    overRowUpdatedAt: rowUpdatedAt,
+                    rowDeletedAt: current.syncDeletedAt,
+                    rowSourceDeviceID: rowSourceDeviceID
+                ) != nil {
+                    InterruptedMeetingMarkerStore.clearIfMatching(meetingID: tombstone.id)
+                    deletions.append(
+                        SyncMeetingRecord(
+                            id: tombstone.id,
+                            title: nil,
+                            startedAt: tombstone.deletedAt,
+                            syncUpdatedAt: tombstone.deletedAt,
+                            syncDeletedAt: tombstone.deletedAt,
+                            sourceDeviceID: tombstone.sourceDeviceID
+                        )
+                    )
+                } else if current.syncDeletedAt == nil {
+                    superseded.append(tombstone)
                 }
-                if let tombstone = tombstoneStore.tombstone(for: id) {
-                    let live = SyncManifestEntry(id: id, syncUpdatedAt: tombstone.deletedAt, sourceDeviceID: tombstone.sourceDeviceID)
-                    guard SyncDiffEngine.compare(record.manifestEntry, live) == .orderedDescending else { return }
+            }
+            return ReconciliationPlan(strandedDeletions: deletions, supersededTombstones: superseded)
+        }
+
+        var reconciledCount = 0
+        var firstError: Error?
+        for record in plan.strandedDeletions {
+            do {
+                _ = try await applySerializedSyncRecord(record, allowEqualRevisionDeletion: true)
+                reconciledCount += 1
+            } catch {
+                Logger.resonant("LocalMeetingSyncManager").error(
+                    "Failed to reconcile crash-stranded tombstoned meeting \(record.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                if firstError == nil {
+                    firstError = error
                 }
-                try DataStore.saveContext(context, operation: "before_sync_meeting_delete")
-                let media = current.map { ($0.markdownPath, $0.originalTranscriptPath, $0.refinedTranscriptPath, $0.audioPath, $0.activeJSONLPath) }
-                do {
-                    try tombstoneStore.recordBatchDeletions(meetingIDs: [id], dictionaryIDs: [],
-                                                            deletedAt: deletedAt, sourceDeviceID: record.sourceDeviceID) {
-                        if let current {
-                            context.delete(current)
-                            try DataStore.saveContext(context, operation: "sync_meeting_delete")
+            }
+        }
+        for tombstone in plan.supersededTombstones {
+            do {
+                let didPrune: Bool = try await mutationSerializer.withLock(for: tombstone.id) { [self] in
+                    try await MainActor.run {
+                        guard let current = dataStore.meetingEntry(id: tombstone.id),
+                              current.syncDeletedAt == nil,
+                              tombstoneStore.tombstone(for: tombstone.id) == tombstone,
+                              winningTombstone(
+                                  for: tombstone.id,
+                                  overRowUpdatedAt: current.syncUpdatedAt ?? current.endedAt ?? current.startedAt,
+                                  rowDeletedAt: current.syncDeletedAt,
+                                  rowSourceDeviceID: current.sourceDeviceID ?? localDeviceID
+                              ) == nil else {
+                            return false
                         }
+                        try tombstoneStore.commit { snapshot in
+                            if snapshot.meetings[tombstone.id] == tombstone {
+                                snapshot.meetings.removeValue(forKey: tombstone.id)
+                            }
+                        }
+                        return true
                     }
-                } catch {
-                    context.rollback()
-                    throw error
                 }
-                feedManager.remove(id: id)
-                if let media {
-                    try? DataStore.removeMeetingFiles(markdownPath: media.0, originalTranscriptPath: media.1,
-                                                      refinedTranscriptPath: media.2, audioPath: media.3, activeJSONLPath: media.4)
+                if didPrune {
+                    reconciledCount += 1
+                }
+            } catch {
+                Logger.resonant("LocalMeetingSyncManager").error(
+                    "Failed to prune superseded tombstone for meeting \(tombstone.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+        if let firstError {
+            throw firstError
+        }
+        return reconciledCount
+    }
+
+    private func applySingleMeetingRecord(
+        _ record: SyncMeetingRecord,
+        allowEqualRevisionDeletion: Bool = false
+    ) async throws -> Bool {
+        if let deletedAt = record.syncDeletedAt {
+            struct PeerDeleteMediaSnapshot: Equatable, Sendable {
+                let markdownPath: String?
+                let originalTranscriptPath: String?
+                let refinedTranscriptPath: String?
+                let audioPath: String?
+                let activeJSONLPath: String?
+            }
+            struct PeerDeletePlan: Sendable {
+                let shouldDelete: Bool
+                let media: PeerDeleteMediaSnapshot
+                let ownershipState: MeetingArtifactOwnershipState
+                let survivingProtectedFiles: ProtectedFileSet
+                let candidateTargetPaths: Set<String>
+            }
+            enum PeerDeleteCommitOutcome: Sendable {
+                case committed
+                case abortedNotNewer
+                case retryMediaChanged
+            }
+
+            let id = record.id
+            try await MeetingArtifactCoordinator.withExclusiveLock(appSupportRoot: rootDirectory) { [self] in
+                for attempt in 0..<2 {
+                    let plan: PeerDeletePlan = try await MainActor.run {
+                        guard let context = dataStore.context else {
+                            throw LocalSyncPersistenceError.deleteFailed("Meeting store is unavailable.")
+                        }
+                        let allMeetings = try context.fetch(FetchDescriptor<MeetingEntry>())
+                        let snapshots = allMeetings.map {
+                            MeetingArtifactOwnershipSnapshot(
+                                id: $0.id,
+                                markdownPath: $0.markdownPath,
+                                originalTranscriptPath: $0.originalTranscriptPath,
+                                refinedTranscriptPath: $0.refinedTranscriptPath,
+                                audioPath: $0.audioPath,
+                                activeJSONLPath: $0.activeJSONLPath
+                            )
+                        }
+                        let ownershipState = MeetingArtifactOwnershipState(
+                            snapshots: snapshots,
+                            appSupportRoot: rootDirectory
+                        )
+                        let current = allMeetings.first { $0.id == id }
+                        var shouldDelete = true
+                        if let current {
+                            let live = SyncManifestEntry(
+                                id: id,
+                                syncUpdatedAt: current.syncUpdatedAt ?? current.endedAt ?? current.startedAt,
+                                syncDeletedAt: current.syncDeletedAt,
+                                sourceDeviceID: current.sourceDeviceID ?? localDeviceID
+                            )
+                            let comparison = SyncDiffEngine.compare(record.manifestEntry, live)
+                            let acceptsDeletion = comparison == .orderedDescending
+                                || (allowEqualRevisionDeletion && current.syncDeletedAt == nil && comparison != .orderedAscending)
+                            if !acceptsDeletion {
+                                shouldDelete = false
+                            }
+                        } else if let tombstone = tombstoneStore.tombstone(for: id) {
+                            let live = SyncManifestEntry(
+                                id: id,
+                                syncUpdatedAt: tombstone.deletedAt,
+                                sourceDeviceID: tombstone.sourceDeviceID
+                            )
+                            if SyncDiffEngine.compare(record.manifestEntry, live) != .orderedDescending {
+                                shouldDelete = false
+                            }
+                        }
+                        let media = PeerDeleteMediaSnapshot(
+                            markdownPath: current?.markdownPath,
+                            originalTranscriptPath: current?.originalTranscriptPath,
+                            refinedTranscriptPath: current?.refinedTranscriptPath,
+                            audioPath: current?.audioPath,
+                            activeJSONLPath: current?.activeJSONLPath
+                        )
+                        let survivingProtectedFiles = ownershipState.protectedFiles(excludingMeetingIDs: [id])
+                        var candidateTargetPaths: Set<String> = current.map { entry in
+                            MeetingArtifactOwnershipState.standardizedOwnedPaths(
+                                for: MeetingArtifactOwnershipSnapshot(
+                                    id: entry.id,
+                                    markdownPath: entry.markdownPath,
+                                    originalTranscriptPath: entry.originalTranscriptPath,
+                                    refinedTranscriptPath: entry.refinedTranscriptPath,
+                                    audioPath: entry.audioPath,
+                                    activeJSONLPath: entry.activeJSONLPath
+                                ),
+                                appSupportRoot: rootDirectory
+                            )
+                        } ?? []
+                        let recoveredAudioDir = rootDirectory.appendingPathComponent("meetings-recovered/audio", isDirectory: true)
+                        let recoveredPrefix = "\(id.uuidString.lowercased())-"
+                        if let recoveredEntries = try? FileManager.default.contentsOfDirectory(
+                            at: recoveredAudioDir,
+                            includingPropertiesForKeys: nil,
+                            options: [.skipsHiddenFiles]
+                        ) {
+                            for url in recoveredEntries where url.lastPathComponent.lowercased().hasPrefix(recoveredPrefix) {
+                                candidateTargetPaths.insert(url.standardizedFileURL.path)
+                            }
+                        }
+                        return PeerDeletePlan(
+                            shouldDelete: shouldDelete,
+                            media: media,
+                            ownershipState: ownershipState,
+                            survivingProtectedFiles: survivingProtectedFiles,
+                            candidateTargetPaths: candidateTargetPaths
+                        )
+                    }
+
+                    let reconcileReport = await Task.detached(priority: .utility) { [rootDirectory] in
+                        MeetingArtifactCoordinator.reconcileStagedRemovalsLocked(
+                            appSupportRoot: rootDirectory,
+                            ownershipState: plan.ownershipState,
+                            excludedMeetingIDs: plan.shouldDelete ? [id] : []
+                        )
+                    }.value
+                    guard plan.shouldDelete else {
+                        return
+                    }
+                    if reconcileReport.blocksOperation(targetingPaths: plan.candidateTargetPaths) {
+                        throw LocalSyncPersistenceError.deleteFailed(
+                            "Unresolved staged removal blocks peer deletion of \(id.uuidString)."
+                        )
+                    }
+
+                    let staging = StagedFileRemoval(
+                        appSupportRoot: rootDirectory,
+                        operation: .delete(meetingIDs: [id])
+                    )
+                    let journalEntries: [PendingRefinedOverlayCleanupEntry]
+                    do {
+                        journalEntries = try await Task.detached(priority: .utility) { [rootDirectory] in
+                            let entries = try PendingRefinedOverlayCleanupJournal.entries(
+                                forMeetingIDs: [id],
+                                appSupportRoot: rootDirectory
+                            )
+                            do {
+                                try DataStore.stageMeetingFiles(
+                                    meetingID: id,
+                                    markdownPath: plan.media.markdownPath,
+                                    originalTranscriptPath: plan.media.originalTranscriptPath,
+                                    refinedTranscriptPath: plan.media.refinedTranscriptPath,
+                                    audioPath: plan.media.audioPath,
+                                    activeJSONLPath: plan.media.activeJSONLPath,
+                                    pendingCleanupJournalEntries: entries,
+                                    survivingProtectedFiles: plan.survivingProtectedFiles,
+                                    staging: staging,
+                                    appSupportRoot: rootDirectory
+                                )
+                                return entries
+                            } catch {
+                                _ = staging.rollback()
+                                throw error
+                            }
+                        }.value
+                    } catch {
+                        throw LocalSyncPersistenceError.deleteFailed(error.localizedDescription)
+                    }
+
+                    let commitOutcome: PeerDeleteCommitOutcome
+                    do {
+                        commitOutcome = try await MainActor.run {
+                            guard let context = dataStore.context else {
+                                throw LocalSyncPersistenceError.deleteFailed("Meeting store is unavailable.")
+                            }
+                            var descriptor = FetchDescriptor<MeetingEntry>(predicate: #Predicate { $0.id == id })
+                            descriptor.fetchLimit = 1
+                            let current = try context.fetch(descriptor).first
+                            if let current {
+                                let live = SyncManifestEntry(
+                                    id: id,
+                                    syncUpdatedAt: current.syncUpdatedAt ?? current.endedAt ?? current.startedAt,
+                                    syncDeletedAt: current.syncDeletedAt,
+                                    sourceDeviceID: current.sourceDeviceID ?? localDeviceID
+                                )
+                                let comparison = SyncDiffEngine.compare(record.manifestEntry, live)
+                                let acceptsDeletion = comparison == .orderedDescending
+                                    || (allowEqualRevisionDeletion && current.syncDeletedAt == nil && comparison != .orderedAscending)
+                                guard acceptsDeletion else {
+                                    return .abortedNotNewer
+                                }
+                            } else if let tombstone = tombstoneStore.tombstone(for: id) {
+                                let live = SyncManifestEntry(
+                                    id: id,
+                                    syncUpdatedAt: tombstone.deletedAt,
+                                    sourceDeviceID: tombstone.sourceDeviceID
+                                )
+                                guard SyncDiffEngine.compare(record.manifestEntry, live) == .orderedDescending else {
+                                    return .abortedNotNewer
+                                }
+                            }
+                            let freshMedia = PeerDeleteMediaSnapshot(
+                                markdownPath: current?.markdownPath,
+                                originalTranscriptPath: current?.originalTranscriptPath,
+                                refinedTranscriptPath: current?.refinedTranscriptPath,
+                                audioPath: current?.audioPath,
+                                activeJSONLPath: current?.activeJSONLPath
+                            )
+                            guard freshMedia == plan.media else {
+                                return .retryMediaChanged
+                            }
+                            try DataStore.saveContext(context, operation: "before_sync_meeting_delete")
+                            do {
+                                try tombstoneStore.recordBatchDeletions(
+                                    meetingIDs: [id],
+                                    dictionaryIDs: [],
+                                    deletedAt: deletedAt,
+                                    sourceDeviceID: record.sourceDeviceID
+                                ) {
+                                    if let current {
+                                        context.delete(current)
+                                        try dataStore.preSaveHookForTesting?("sync_meeting_delete")
+                                        try DataStore.saveContext(context, operation: "sync_meeting_delete")
+                                    }
+                                }
+                            } catch {
+                                context.rollback()
+                                throw error
+                            }
+                            InterruptedMeetingMarkerStore.clearIfMatching(meetingID: id)
+                            feedManager.remove(id: id)
+                            onMeetingDeletedByPeer(id)
+                            return .committed
+                        }
+                    } catch {
+                        await Task.detached(priority: .utility) {
+                            _ = staging.rollback()
+                        }.value
+                        throw error
+                    }
+
+                    switch commitOutcome {
+                    case .abortedNotNewer:
+                        await Task.detached(priority: .utility) {
+                            _ = staging.rollback()
+                        }.value
+                        return
+                    case .retryMediaChanged:
+                        await Task.detached(priority: .utility) {
+                            _ = staging.rollback()
+                        }.value
+                        if attempt == 0 {
+                            continue
+                        }
+                        throw LocalSyncPersistenceError.deleteFailed(
+                            "Meeting files changed concurrently during peer deletion of \(id.uuidString)."
+                        )
+                    case .committed:
+                        let finalizeResult = await Task.detached(priority: .utility) {
+                            staging.finalize(
+                                protectedFiles: plan.survivingProtectedFiles,
+                                journalEntriesToPrune: journalEntries
+                            )
+                        }.value
+                        if !finalizeResult.succeeded {
+                            Logger.resonant("LocalMeetingSyncManager").error(
+                                "Failed to finalize staged peer deletion files for meeting \(id.uuidString, privacy: .public)"
+                            )
+                        }
+                        return
+                    }
                 }
             }
             return false
@@ -493,18 +1090,30 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
             var descriptor = FetchDescriptor<MeetingEntry>(predicate: #Predicate { $0.id == id })
             descriptor.fetchLimit = 1
             let existing = try context.fetch(descriptor).first
+            var isLogicalRecreation = existing == nil
             if let current = existing {
+                let currentUpdatedAt = current.syncUpdatedAt ?? current.endedAt ?? current.startedAt
+                let currentSourceDeviceID = current.sourceDeviceID ?? localDeviceID
                 let currentEntry = SyncManifestEntry(
                     id: current.id,
-                    syncUpdatedAt: current.syncUpdatedAt ?? current.endedAt ?? current.startedAt,
+                    syncUpdatedAt: currentUpdatedAt,
                     syncDeletedAt: current.syncDeletedAt,
-                    sourceDeviceID: current.sourceDeviceID ?? localDeviceID
+                    sourceDeviceID: currentSourceDeviceID
                 )
                 let comparison = SyncDiffEngine.compare(record.manifestEntry, currentEntry)
                 guard comparison == .orderedDescending else {
                     return false
                 }
-            } else if let tombstone = tombstoneStore.tombstone(for: record.id) {
+                if tombstoneStore.hasWinningMeetingTombstone(
+                    for: id,
+                    overRowUpdatedAt: currentUpdatedAt,
+                    rowDeletedAt: current.syncDeletedAt,
+                    rowSourceDeviceID: currentSourceDeviceID
+                ) {
+                    isLogicalRecreation = true
+                }
+            }
+            if let tombstone = tombstoneStore.tombstone(for: record.id) {
                 let currentTombstoneEntry = SyncManifestEntry(
                     id: tombstone.id,
                     syncUpdatedAt: tombstone.deletedAt,
@@ -524,6 +1133,21 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
             }
             if context.hasChanges { try saveRow() }
             let entry = existing ?? MeetingEntry(id: id, startedAt: record.startedAt)
+            if isLogicalRecreation && existing != nil {
+                entry.markdownPath = nil
+                entry.originalTranscriptPath = nil
+                entry.refinedTranscriptPath = nil
+                entry.refinedTranscriptModel = nil
+                entry.refinedTranscriptUpdatedAt = nil
+                entry.preRefinementSummary = nil
+                entry.hasPreRefinementSummaryBackup = nil
+                entry.audioPath = nil
+                entry.audioOmittedByPolicy = nil
+                entry.offlineSyncOnly = nil
+                entry.chatHistoryJSON = nil
+                entry.enhancedNotesEngine = nil
+            }
+            let shouldOverwriteOriginal = isLogicalRecreation || entry.originalTranscriptPath == nil
 
             entry.startedAt = record.startedAt
             entry.endedAt = record.endedAt
@@ -541,7 +1165,7 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
             entry.distilledSummary = record.distilledSummary
             if let staged {
                 entry.markdownPath = staged.relativePath
-                if entry.originalTranscriptPath == nil {
+                if shouldOverwriteOriginal {
                     entry.originalTranscriptPath = ArchiveWriter.originalTranscriptRelativePath(for: staged.relativePath)
                 }
             }
@@ -559,6 +1183,7 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
             entry.isPinned = record.isPinned ? true : nil
             entry.syncUpdatedAt = record.syncUpdatedAt
             entry.syncDeletedAt = nil
+            entry.activeJSONLPath = nil
             entry.sourceDeviceID = record.sourceDeviceID
             entry.needsRemoteTranscription = record.needsTranscription
             if record.sourceDeviceID != localDeviceID {
@@ -574,13 +1199,23 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
             if existing == nil {
                 context.insert(entry)
             }
+            let shouldClearInterruptedMarker = isLogicalRecreation || record.sourceDeviceID != localDeviceID
             do {
-                try tombstoneStore.commit({ $0.meetings.removeValue(forKey: id) }) {
+                try tombstoneStore.commitAfterSavingRows(savingRows: {
                     if let staged {
-                        try archiveWriter.commitSyncMarkdown(staged, saveRow: saveRow)
+                        try archiveWriter.commitSyncMarkdown(
+                            staged,
+                            overwriteOriginal: shouldOverwriteOriginal,
+                            saveRow: saveRow
+                        )
                     } else {
                         try saveRow()
                     }
+                    if shouldClearInterruptedMarker {
+                        InterruptedMeetingMarkerStore.clearIfMatching(meetingID: id)
+                    }
+                }) { snapshot in
+                    snapshot.meetings.removeValue(forKey: id)
                 }
             } catch {
                 context.rollback()
@@ -598,6 +1233,13 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
     func audioFileURL(forMeetingID id: UUID) async throws -> URL? {
         await MainActor.run {
             guard let meeting = dataStore.meetingEntry(id: id),
+                  meeting.syncDeletedAt == nil,
+                  winningTombstone(
+                      for: id,
+                      overRowUpdatedAt: meeting.syncUpdatedAt ?? meeting.endedAt ?? meeting.startedAt,
+                      rowDeletedAt: meeting.syncDeletedAt,
+                      rowSourceDeviceID: meeting.sourceDeviceID ?? localDeviceID
+                  ) == nil,
                   let path = meeting.audioPath?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !path.isEmpty else {
                 return nil
@@ -618,23 +1260,37 @@ final class MacMeetingSyncStorageAdapter: LocalSyncStorageAdapter, @unchecked Se
     func finalizeReceivedAudio(
         forMeetingID id: UUID, tempURL: URL, fileName: String, expectedSHA256: String, byteCount: Int64
     ) async throws {
-        try await installReceivedAudio(id: id, tempURL: tempURL, fileName: fileName,
-                                       sha256: expectedSHA256.lowercased(), revision: nil)
+        let sha256 = expectedSHA256.lowercased()
+        try await mutationSerializer.withLock(for: id) { [self] in
+            try await self.installReceivedAudio(
+                id: id, tempURL: tempURL, fileName: fileName, sha256: sha256, revision: nil
+            )
+        }
     }
 
     func finalizeReceivedAudio(
         forMeetingID id: UUID, tempURL: URL, fileName: String, expectedSHA256: String,
         byteCount: Int64, revision: SyncAudioTransferRevision
     ) async throws {
-        try await installReceivedAudio(id: id, tempURL: tempURL, fileName: fileName,
-                                       sha256: expectedSHA256.lowercased(), revision: revision)
+        let sha256 = expectedSHA256.lowercased()
+        try await mutationSerializer.withLock(for: id) { [self] in
+            try await self.installReceivedAudio(
+                id: id, tempURL: tempURL, fileName: fileName, sha256: sha256, revision: revision
+            )
+        }
     }
 
     @MainActor private func installReceivedAudio(
         id: UUID, tempURL: URL, fileName: String, sha256: String, revision: SyncAudioTransferRevision?
     ) throws {
-        guard !tombstoneStore.hasMeetingTombstone(id: id), let entry = dataStore.meetingEntry(id: id),
+        guard let entry = dataStore.meetingEntry(id: id),
               entry.syncDeletedAt == nil,
+              !tombstoneStore.hasWinningMeetingTombstone(
+                  for: id,
+                  overRowUpdatedAt: entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt,
+                  rowDeletedAt: entry.syncDeletedAt,
+                  rowSourceDeviceID: entry.sourceDeviceID ?? localDeviceID
+              ),
               entry.audioOmittedByPolicy != true || entry.needsRemoteTranscription == true else {
             throw LocalSyncPersistenceError.saveFailed("Meeting no longer accepts audio.")
         }
@@ -903,6 +1559,9 @@ final class LocalMeetingSyncManager {
     @ObservationIgnored private var localDeviceIDCache: String = "mac"
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     @ObservationIgnored private var isStoppedForClear: Bool = false
+    @ObservationIgnored private let mutationSerializer = MeetingMutationSerializer()
+    @ObservationIgnored private let pendingPeerDeletionTracker = PendingPeerDeletionTracker()
+    @ObservationIgnored var onMeetingDeletedByPeer: (@MainActor (UUID) -> Void)?
 
     private static var isRunningUnderTests: Bool {
         if NSClassFromString("XCTestCase") != nil { return true }
@@ -959,6 +1618,180 @@ final class LocalMeetingSyncManager {
         tombstoneStore.hasMeetingTombstone(id: id)
     }
 
+    func winningMeetingTombstone(
+        for id: UUID,
+        overRowUpdatedAt rowUpdatedAt: Date,
+        rowDeletedAt: Date?,
+        rowSourceDeviceID: String?
+    ) -> LocalMeetingSyncTombstoneStore.Tombstone? {
+        tombstoneStore.winningMeetingTombstone(
+            for: id,
+            overRowUpdatedAt: rowUpdatedAt,
+            rowDeletedAt: rowDeletedAt,
+            rowSourceDeviceID: rowSourceDeviceID ?? localDeviceIDCache
+        )
+    }
+
+    func hasWinningMeetingTombstone(
+        for id: UUID,
+        overRowUpdatedAt rowUpdatedAt: Date,
+        rowDeletedAt: Date?,
+        rowSourceDeviceID: String?
+    ) -> Bool {
+        tombstoneStore.hasWinningMeetingTombstone(
+            for: id,
+            overRowUpdatedAt: rowUpdatedAt,
+            rowDeletedAt: rowDeletedAt,
+            rowSourceDeviceID: rowSourceDeviceID ?? localDeviceIDCache
+        )
+    }
+
+    func anyWinningMeetingTombstoneChecker() -> @Sendable (
+        _ id: UUID,
+        _ rowUpdatedAt: Date,
+        _ rowDeletedAt: Date?,
+        _ rowSourceDeviceID: String?
+    ) -> Bool {
+        let store = tombstoneStore
+        let fallbackDeviceID = localDeviceIDCache
+        return { id, rowUpdatedAt, rowDeletedAt, rowSourceDeviceID in
+            store.hasWinningMeetingTombstone(
+                for: id,
+                overRowUpdatedAt: rowUpdatedAt,
+                rowDeletedAt: rowDeletedAt,
+                rowSourceDeviceID: rowSourceDeviceID ?? fallbackDeviceID
+            )
+        }
+    }
+
+    func winningMeetingTombstonePredicate(
+        for id: UUID,
+        rowUpdatedAt: Date,
+        rowDeletedAt: Date?,
+        rowSourceDeviceID: String?
+    ) -> @Sendable () -> Bool {
+        let store = tombstoneStore
+        let resolvedSourceDeviceID = rowSourceDeviceID ?? localDeviceIDCache
+        return {
+            store.hasWinningMeetingTombstone(
+                for: id,
+                overRowUpdatedAt: rowUpdatedAt,
+                rowDeletedAt: rowDeletedAt,
+                rowSourceDeviceID: resolvedSourceDeviceID
+            )
+        }
+    }
+
+    func winningMeetingTombstoneChecker(
+        for id: UUID
+    ) -> @Sendable (_ rowUpdatedAt: Date, _ rowDeletedAt: Date?, _ rowSourceDeviceID: String?) -> Bool {
+        let store = tombstoneStore
+        let fallbackDeviceID = localDeviceIDCache
+        return { rowUpdatedAt, rowDeletedAt, rowSourceDeviceID in
+            store.hasWinningMeetingTombstone(
+                for: id,
+                overRowUpdatedAt: rowUpdatedAt,
+                rowDeletedAt: rowDeletedAt,
+                rowSourceDeviceID: rowSourceDeviceID ?? fallbackDeviceID
+            )
+        }
+    }
+
+    func meetingTombstonePredicate(for id: UUID) -> @Sendable () -> Bool {
+        let store = tombstoneStore
+        return { store.hasMeetingTombstone(id: id) }
+    }
+
+    func meetingTombstoneMatchesPredicate(
+        for id: UUID,
+        expected: LocalMeetingSyncTombstoneStore.Tombstone
+    ) -> @Sendable () -> Bool {
+        let store = tombstoneStore
+        return { store.tombstone(for: id) == expected }
+    }
+
+    func meetingTombstone(for id: UUID) -> LocalMeetingSyncTombstoneStore.Tombstone? {
+        tombstoneStore.tombstone(for: id)
+    }
+
+    func withLockedMatchingTombstone<T>(
+        id: UUID,
+        expected: LocalMeetingSyncTombstoneStore.Tombstone,
+        _ body: () throws -> T
+    ) rethrows -> T? {
+        try tombstoneStore.withLockIfMeetingTombstoneMatches(id: id, expected: expected, body)
+    }
+
+    func meetingDeletionEpoch(for id: UUID) -> UInt64 {
+        tombstoneStore.meetingDeletionEpoch(for: id)
+    }
+
+    func setBeforeTombstoneRemovalAfterRowSaveHookForTesting(_ hook: (@Sendable () throws -> Void)?) {
+        tombstoneStore.setBeforePersistAfterRowSaveHookForTesting(hook)
+    }
+
+    func meetingDeletionEpochMatchesPredicate(
+        for id: UUID,
+        expected: UInt64
+    ) -> @Sendable () -> Bool {
+        let store = tombstoneStore
+        return { store.meetingDeletionEpoch(for: id) == expected }
+    }
+
+    func pendingPeerDeletionPredicate(
+        for id: UUID,
+        baselineUpdatedAt: Date,
+        baselineSourceDeviceID: String?
+    ) -> @Sendable () -> Bool {
+        let tracker = pendingPeerDeletionTracker
+        let baseline = SyncManifestEntry(
+            id: id,
+            syncUpdatedAt: baselineUpdatedAt,
+            sourceDeviceID: baselineSourceDeviceID ?? localDeviceIDCache
+        )
+        return { tracker.hasSupersedingDeletion(for: id, baseline: baseline) }
+    }
+
+    func serializeMeetingMutation<T: Sendable>(
+        for id: UUID,
+        _ operation: @escaping @Sendable () async -> T
+    ) async -> T {
+        await mutationSerializer.withLock(for: id, operation: operation)
+    }
+
+    func serializeMeetingMutation<T: Sendable>(
+        for id: UUID,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await mutationSerializer.withLock(for: id, operation: operation)
+    }
+
+    @discardableResult
+    func reconcileStrandedTombstonedMeetings() async throws -> Int {
+        let adapter = makeStorageAdapter { _ in }
+        return try await adapter.reconcileStrandedTombstonedMeetings()
+    }
+
+    func makeStorageAdapter(
+        onRemoteAudioNeedingTranscription: @escaping @MainActor (UUID) -> Void
+    ) -> MacMeetingSyncStorageAdapter {
+        MacMeetingSyncStorageAdapter(
+            dataStore: dataStore,
+            archiveWriter: archiveWriter,
+            feedManager: feedManager,
+            dictionaryStore: dictionaryStore,
+            tombstoneStore: tombstoneStore,
+            localDeviceID: localDeviceIDCache,
+            rootDirectory: dataStore.appSupportRootOverrideForTesting ?? archiveWriter.appSupportRoot,
+            mutationSerializer: mutationSerializer,
+            pendingPeerDeletionTracker: pendingPeerDeletionTracker,
+            onMeetingDeletedByPeer: { [weak self] meetingID in
+                self?.onMeetingDeletedByPeer?(meetingID)
+            },
+            onRemoteAudioNeedingTranscription: onRemoteAudioNeedingTranscription
+        )
+    }
+
     // MARK: - Server Lifecycle
 
     func syncEnabledState() {
@@ -981,14 +1814,7 @@ final class LocalMeetingSyncManager {
         lifecycleGeneration &+= 1
         let expectedGeneration = lifecycleGeneration
 
-        let adapter = MacMeetingSyncStorageAdapter(
-            dataStore: dataStore,
-            archiveWriter: archiveWriter,
-            feedManager: feedManager,
-            dictionaryStore: dictionaryStore,
-            tombstoneStore: tombstoneStore,
-            localDeviceID: localDeviceIDCache
-        ) { [weak self] meetingID in
+        let adapter = makeStorageAdapter { [weak self] meetingID in
             guard let self, self.lifecycleGeneration == expectedGeneration else { return }
             self.enqueueRemoteTranscription(meetingID: meetingID)
         }
@@ -1053,6 +1879,13 @@ final class LocalMeetingSyncManager {
                 return
             }
             do {
+                _ = try await adapter.reconcileStrandedTombstonedMeetings()
+                guard !Task.isCancelled,
+                      self.lifecycleGeneration == expectedGeneration,
+                      !self.isStoppedForClear else {
+                    syncServer.stop()
+                    return
+                }
                 _ = try await syncServer.start()
                 if Task.isCancelled || self.lifecycleGeneration != expectedGeneration || self.isStoppedForClear {
                     await syncServer.stopAndDrain()
@@ -1227,7 +2060,14 @@ final class LocalMeetingSyncManager {
 
     private func scanPendingMobileTranscriptions() {
         let meetings = dataStore.fetch(FetchDescriptor<MeetingEntry>())
-        for meeting in meetings where meeting.needsRemoteTranscription == true && meeting.syncDeletedAt == nil {
+        for meeting in meetings where meeting.needsRemoteTranscription == true
+            && meeting.syncDeletedAt == nil
+            && !tombstoneStore.hasWinningMeetingTombstone(
+                for: meeting.id,
+                overRowUpdatedAt: meeting.syncUpdatedAt ?? meeting.endedAt ?? meeting.startedAt,
+                rowDeletedAt: meeting.syncDeletedAt,
+                rowSourceDeviceID: meeting.sourceDeviceID ?? localDeviceIDCache
+            ) {
             guard let audioPath = meeting.audioPath, !audioPath.isEmpty else { continue }
             let url = audioPath.hasPrefix("/")
                 ? URL(fileURLWithPath: audioPath)
@@ -1341,14 +2181,17 @@ final class LocalMeetingSyncManager {
 
         // If the meeting was deleted or tombstoned while transcription ran, abort cleanly
         // and remove any orphaned staging audio rather than resurrecting it.
-        if tombstoneStore.hasMeetingTombstone(id: id) || dataStore.meetingEntry(id: id) == nil {
+        guard let updated = dataStore.meetingEntry(id: id),
+              updated.syncDeletedAt == nil,
+              !tombstoneStore.hasWinningMeetingTombstone(
+                  for: id,
+                  overRowUpdatedAt: updated.syncUpdatedAt ?? updated.endedAt ?? updated.startedAt,
+                  rowDeletedAt: updated.syncDeletedAt,
+                  rowSourceDeviceID: updated.sourceDeviceID ?? localDeviceIDCache
+              ) else {
             if audioPath.hasPrefix("local-sync-audio/") {
                 try? FileManager.default.removeItem(at: audioURL)
             }
-            return .skipped
-        }
-
-        guard let updated = dataStore.meetingEntry(id: id), updated.syncDeletedAt == nil else {
             return .skipped
         }
 

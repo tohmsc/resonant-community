@@ -6,12 +6,21 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/indicator.html");
     println!("cargo:rerun-if-changed=assets/resonant.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
+    println!("cargo:rerun-if-env-changed=RESONANT_POSTHOG_API_KEY");
+    println!("cargo:rerun-if-env-changed=RESONANT_POSTHOG_HOST");
+    println!("cargo:rerun-if-env-changed=RESONANT_BUILD_NUMBER");
 
     // Embed Windows manifest + application icon when present on disk.
     let has_ico = Path::new("assets/resonant.ico").exists();
     let has_manifest = Path::new("assets/app.manifest").exists();
     if has_ico || has_manifest {
         let mut res = winresource::WindowsResource::new();
+        res.set("ProductName", "Resonant");
+        res.set("FileDescription", "Resonant");
+        res.set("CompanyName", "Resonant");
+        res.set("OriginalFilename", "resonant.exe");
+        res.set("InternalName", "resonant");
+        res.set("LegalCopyright", "Copyright © Resonant");
         if has_ico {
             res.set_icon("assets/resonant.ico");
         }

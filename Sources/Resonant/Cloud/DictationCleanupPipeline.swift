@@ -319,15 +319,90 @@ struct DictationCleanupPipeline {
             await directAICleanupProvider(transcript, contextHint.isEmpty ? nil : contextHint, terms)
         }
         guard case let .some(.some(resolved)) = aiResult else { return nil }
-        let candidate = resolved.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else { return nil }
+        let closedPath = Self.closedDirectAICleanupPath(for: resolved.engineLabel)
+        let rawCandidate = resolved.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawCandidate.isEmpty else {
+            return directAIFallbackOutcome(
+                transcript: transcript,
+                result: result,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                path: closedPath,
+                fallbackReason: "empty-output",
+                sanitizerRejectReason: "empty-output"
+            )
+        }
+
+        // Route direct AI output through the exact same sanitizer, fact guard,
+        // language-change guard, and question/perspective checks as hosted cloud cleanup.
+        // Direct AI always uses the strict clean-only prompt (`directAICleanupInstruction`),
+        // so always sanitize with `.clean` rather than loosening thresholds for `.polish`.
+        let sanitized = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: transcript,
+            result: rawCandidate,
+            profile: cleanupProfile,
+            polishLevel: .clean
+        )
+        guard sanitized.accepted else {
+            let rejectReason = sanitized.reason ?? "sanitizer_rejected"
+            let fallback = directAIFallbackOutcome(
+                transcript: transcript,
+                result: result,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                path: closedPath,
+                fallbackReason: rejectReason,
+                sanitizerRejectReason: rejectReason
+            )
+            if rejectReason == CloudProcessingSupport.wordBoundaryFusedRejectReason {
+                var trace = fallback.cleanup
+                let fusedCount = WordBoundaryGuard.fusedSpanCount(before: transcript, after: rawCandidate)
+                trace.wordBoundaryFusedSpanCount += max(1, fusedCount)
+                if !trace.qualityIssues.contains(DictationQualityIssue.wordBoundaryFused.rawValue) {
+                    trace.qualityIssues.append(DictationQualityIssue.wordBoundaryFused.rawValue)
+                }
+                return Outcome(text: fallback.text, cleanup: trace)
+            }
+            return fallback
+        }
+
+        let candidate = sanitized.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else {
+            return directAIFallbackOutcome(
+                transcript: transcript,
+                result: result,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                path: closedPath,
+                fallbackReason: "empty-output",
+                sanitizerRejectReason: "empty-output"
+            )
+        }
 
         let gateDecision = DictationCleanupCandidateGate.resolve(
             original: transcript,
             candidate: candidate
         )
         guard gateDecision.accepted else {
-            return nil
+            let reason = gateDecision.issue?.rawValue
+                ?? DictationQualityIssue.parallelClauseContentDeletion.rawValue
+            let fallback = directAIFallbackOutcome(
+                transcript: transcript,
+                result: result,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                path: closedPath,
+                fallbackReason: reason,
+                sanitizerRejectReason: nil
+            )
+            return Outcome(
+                text: fallback.text,
+                cleanup: gateDecision.applying(to: fallback.cleanup)
+            )
         }
 
         let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
@@ -342,9 +417,46 @@ struct DictationCleanupPipeline {
             listIntent: listIntent.rawValue,
             attempted: true,
             accepted: true,
-            path: resolved.engineLabel,
+            path: closedPath,
             fallbackReason: nil,
             sanitizerRejectReason: nil,
+            clientDurationMs: nil,
+            serverDurationMs: nil
+        )
+        return localQualityOutcome(
+            transcript: transcript,
+            normalizedText: normalized,
+            result: result,
+            cleanupProfile: cleanupProfile,
+            cleanupTrace: trace
+        )
+    }
+
+    private func directAIFallbackOutcome(
+        transcript: String,
+        result: TranscriptionResult,
+        cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
+        listIntent: CloudProcessingSupport.ListIntent,
+        emailMode: CloudProcessingSupport.EmailDictationMode,
+        path: String,
+        fallbackReason: String,
+        sanitizerRejectReason: String?
+    ) -> Outcome {
+        let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
+            transcript,
+            mode: emailMode,
+            fallbackSenderName: fallbackSenderName,
+            existingFieldContent: result.focusedFieldContent
+        )
+        let trace = DictationQualityTrace.Cleanup(
+            status: .fallbackLocal,
+            profile: String(describing: cleanupProfile),
+            listIntent: listIntent.rawValue,
+            attempted: true,
+            accepted: false,
+            path: path,
+            fallbackReason: fallbackReason,
+            sanitizerRejectReason: sanitizerRejectReason,
             clientDurationMs: nil,
             serverDurationMs: nil
         )
@@ -533,6 +645,7 @@ struct DictationCleanupPipeline {
         )
         let locallyRepaired = DictationQualityLint.applyLocalRepairs(
             to: normalizedText,
+            original: transcript,
             policy: lint.policy,
             language: language,
             knownTerms: knownTerms(for: result)
@@ -599,5 +712,40 @@ struct DictationCleanupPipeline {
                 windowTitle: result.windowTitle,
                 browserURL: result.browserURL
             ).kind.rawValue
+    }
+
+    /// Maps free-form AI engine labels (which may include custom model IDs or hostnames)
+    /// onto a closed, identifier-free token set before telemetry serialization.
+    static func closedDirectAICleanupPath(for engineLabel: String) -> String {
+        let trimmed = engineLabel
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if trimmed.hasPrefix("apple intelligence") {
+            return "direct_ai:apple_intelligence"
+        }
+        if trimmed.hasPrefix("ollama")
+            || trimmed.hasPrefix("lm studio")
+            || trimmed.hasPrefix("local ai")
+        {
+            return "direct_ai:local_ai"
+        }
+        if trimmed.hasSuffix("(subscription)")
+            || trimmed.hasPrefix("claude code")
+            || trimmed.hasPrefix("codex")
+            || trimmed.hasPrefix("gemini cli")
+        {
+            return "direct_ai:subscription_cli"
+        }
+        if trimmed.hasPrefix("anthropic")
+            || trimmed.hasPrefix("openai")
+            || trimmed.hasPrefix("google gemini")
+            || trimmed.hasPrefix("openrouter")
+        {
+            return "direct_ai:byok"
+        }
+        if trimmed.hasPrefix("custom (openai-compatible)") {
+            return "direct_ai:custom"
+        }
+        return "direct_ai:other"
     }
 }

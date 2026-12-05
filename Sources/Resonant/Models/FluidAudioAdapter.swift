@@ -263,6 +263,8 @@ final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecke
         let models = try await AsrModels.loadFromCache(version: variant.modelVersion)
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
+        try await warmUp(manager)
+        try Task.checkCancellation()
         let generation = lock.withLock { () -> UInt64 in
             asrManager = manager
             loadedModels = models
@@ -274,17 +276,22 @@ final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecke
         } else if variant == .parakeetUltra {
             Task { await MeetingSharedModelStore.shared.registerDictationParakeetUltraModels(models, generation: generation) }
         }
-        warmUp(manager)
     }
 
     /// The first prediction after a load pays Core ML's ANE program setup.
-    /// Spend it on a second of silence now instead of on the user's first
-    /// dictation. Detached so the load watchdog and "ready" state don't wait.
-    private func warmUp(_ manager: AsrManager) {
-        Task.detached(priority: .utility) { [weak self] in
-            let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
-            _ = try? await self?.transcribe(manager, samples: silence, language: nil)
+    /// Spend it on a second of silence inline before reporting ready so the
+    /// user's first dictation runs against an already-compiled ANE graph.
+    private func warmUp(_ manager: AsrManager) async throws {
+        try Task.checkCancellation()
+        let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
+        do {
+            _ = try await transcribe(manager, samples: silence, language: nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.log.debug("Parakeet warm-up pass skipped: \(error.localizedDescription, privacy: .public)")
         }
+        try Task.checkCancellation()
     }
 
     func transcribe(audioURL: URL, language: String? = nil) async throws -> String {

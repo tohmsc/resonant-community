@@ -11,7 +11,9 @@ export default defineConfig({
   base: "./",
   build: {
     outDir: fileURLToPath(new URL("../Sources/Resonant/WebUIBundle", import.meta.url)),
-    emptyOutDir: true,
+    // Keep the previous single-file index.html in place until Vite writes the
+    // new one, instead of wiping the directory upfront.
+    emptyOutDir: false,
     assetsInlineLimit: 100_000_000,
     rollupOptions: { input: fileURLToPath(new URL("./index.html", import.meta.url)) },
   },

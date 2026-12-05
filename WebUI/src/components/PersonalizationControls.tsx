@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Switch } from "@base-ui/react/switch";
 import type { PersonalizationStatus } from "../bridge";
 import { localizeCopy, thisDevice } from "../platform";
+import { SettingsSection } from "./SettingsLayout";
 
 export function PersonalizationCloudExamplesRow({
   pers,
@@ -111,12 +112,7 @@ export function PersonalizationPrivacyCard({
   onReset: () => Promise<void>;
 }) {
   return (
-    <div className="set-card" id="personalization">
-      <span className="eyebrow">Personalization</span>
-      <p className="set-card-desc">
-        {localizeCopy(pers?.disclosureLocalMemory ??
-          "Learned memory is stored on this Mac. Cloud cleanup can use structured writing preferences without sending raw correction snippets.")}
-      </p>
+    <SettingsSection title="Personalization" description={<>{localizeCopy(pers?.disclosureLocalMemory ?? "Learned memory is stored on this Mac. Cloud cleanup can use structured writing preferences without sending raw correction snippets.")}</>} id="personalization">
       {pers && (
         <>
           <PersonalizationCloudExamplesRow
@@ -127,6 +123,6 @@ export function PersonalizationPrivacyCard({
           <PersonalizationResetRow onReset={onReset} />
         </>
       )}
-    </div>
+    </SettingsSection>
   );
 }

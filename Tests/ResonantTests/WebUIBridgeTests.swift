@@ -186,6 +186,128 @@ final class WebUIBridgeTests: XCTestCase {
         }
         XCTAssertTrue(html.contains("Resonant native bridge unavailable"), "built from the bridge without the mock fallback")
     }
+
+    func testContinueBridgeContractsMetadataDetailAndRPC() async throws {
+        InterruptedMeetingMarkerStore.clear()
+        defer { InterruptedMeetingMarkerStore.clear() }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WebUIBridgeContinue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        let bridge = WebUIBridge(appState: appState, surface: .main)
+        defer { bridge.tearDown() }
+
+        let continuableID = UUID()
+        let prepID = UUID()
+        let remotePendingID = UUID()
+        let now = Date()
+        _ = await dataStore.performBackgroundWrite { context in
+            context.insert(MeetingEntry(
+                id: continuableID,
+                startedAt: now.addingTimeInterval(-600),
+                endedAt: now.addingTimeInterval(-120),
+                detectedApp: "Zoom",
+                customTitle: "Design Review",
+                durationSeconds: 480,
+                wordCount: 40,
+                calendarEventID: "cal-bridge-1",
+                scheduledStartAt: now.addingTimeInterval(-600),
+                scheduledEndAt: now.addingTimeInterval(600),
+                recordingOriginRaw: MeetingRecordingOrigin.manual.rawValue
+            ))
+            context.insert(MeetingEntry(
+                id: prepID,
+                startedAt: now.addingTimeInterval(-300),
+                endedAt: nil,
+                customTitle: "Prep Note",
+                durationSeconds: 0,
+                wordCount: 0,
+                userNotes: "Agenda bullets",
+                recordingOriginRaw: MeetingRecordingOrigin.manualNotes.rawValue
+            ))
+            context.insert(MeetingEntry(
+                id: remotePendingID,
+                startedAt: now.addingTimeInterval(-200),
+                endedAt: now.addingTimeInterval(-100),
+                customTitle: "Pending iPhone Sync",
+                durationSeconds: 100,
+                wordCount: 0,
+                recordingOriginRaw: MeetingRecordingOrigin.manual.rawValue,
+                needsRemoteTranscription: true
+            ))
+        }
+
+        // FeedManager + WebUIBridge.items propagates canContinue per row.
+        let feedManager = FeedManager()
+        await feedManager.load(from: dataStore)
+        let bridgedItems = WebUIBridge.items(from: feedManager.items)
+        let contItem = try XCTUnwrap(bridgedItems.first(where: { $0.id == continuableID.uuidString }))
+        let prepItem = try XCTUnwrap(bridgedItems.first(where: { $0.id == prepID.uuidString }))
+        let remoteItem = try XCTUnwrap(bridgedItems.first(where: { $0.id == remotePendingID.uuidString }))
+        XCTAssertEqual(contItem.canContinue, true)
+        XCTAssertEqual(prepItem.canContinue, false)
+        XCTAssertEqual(remoteItem.canContinue, false)
+
+        // meetings.detail reports canContinue accurately for all three states.
+        let contDetail = try await bridge.meetingDetail(params: ["id": continuableID.uuidString])
+        let prepDetail = try await bridge.meetingDetail(params: ["id": prepID.uuidString])
+        let remoteDetail = try await bridge.meetingDetail(params: ["id": remotePendingID.uuidString])
+        XCTAssertTrue(contDetail.canContinue)
+        XCTAssertFalse(prepDetail.canContinue)
+        XCTAssertFalse(remoteDetail.canContinue)
+
+        // meetings.today populates recentContinuable and maps recordedMeetingId onto events.
+        InterruptedMeetingMarkerStore.save(meetingID: continuableID, endedAt: now.addingTimeInterval(-120))
+        let rawToday = try await bridge.handleMeetings(.meetingsToday, params: [:])
+        let today = try XCTUnwrap(rawToday as? WebUIBridge.MeetingsToday)
+        XCTAssertEqual(today.recentContinuable?.id, continuableID.uuidString)
+        XCTAssertEqual(today.recentContinuable?.interrupted, true)
+
+        let eventDTOs = WebUIBridge.meetingEvents(
+            from: [
+                MeetingCalendarEvent(
+                    id: "cal-bridge-1",
+                    title: "Design Review",
+                    startDate: now.addingTimeInterval(-600),
+                    endDate: now.addingTimeInterval(600),
+                    organizerName: nil,
+                    attendeeNames: [],
+                    attendeeEmails: [],
+                    conferencingURL: nil,
+                    calendarName: nil,
+                    calendarColor: nil,
+                    isRecurring: false
+                ),
+            ],
+            candidates: await appState.recentMeetingContinuationCandidates()
+        )
+        XCTAssertEqual(eventDTOs.first?.recordedMeetingId, continuableID.uuidString)
+
+        // meetings.continue rejects invalid UUIDs and non-continuable prep entries.
+        do {
+            _ = try await bridge.handleMeetings(.meetingsContinue, params: ["meetingId": "not-a-uuid"])
+            XCTFail("Expected invalid UUID to throw")
+        } catch {}
+
+        do {
+            _ = try await bridge.handleMeetings(.meetingsContinue, params: ["meetingId": prepID.uuidString])
+            XCTFail("Expected prep-only entry to fail meetings.continue")
+        } catch {}
+    }
 }
 
 @MainActor
@@ -252,6 +374,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertTrue(S.main.allows("org.autoTag"))
         XCTAssertTrue(S.main.allows("item.delete"))
         XCTAssertTrue(S.main.allows("clipboard.write"))
+        XCTAssertTrue(S.main.allows("clipboard.read"))
         XCTAssertTrue(S.main.allows("mcp.status"))
         XCTAssertTrue(S.main.allows("mcp.setEnabled"))
         XCTAssertTrue(S.main.allows("settings.full"))
@@ -407,6 +530,63 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertEqual(dict["claudeCliCommand"] as? String, "claude mcp add -s user resonant -- /Users/example/.local/bin/resonant-mcp")
     }
 
+    func testClearGlassPillSettingRoundTripsThroughTheBridge() throws {
+        let suite = AppDefaults.suite
+        let key = "glassPillClearGlass"
+        let savedObject = suite.persistentDomain(forName: AppRuntime.defaultsSuiteName)?[key]
+        defer {
+            if let savedObject {
+                suite.set(savedObject, forKey: key)
+            } else {
+                suite.removeObject(forKey: key)
+            }
+        }
+        suite.removeObject(forKey: key)
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        func full() -> WebUIBridge.FullSettings {
+            WebUIBridge.makeFullSettings(
+                settings: settings,
+                mics: [],
+                templates: [],
+                calendarAuthorized: false,
+                isLoggedIn: false,
+                hasHardwareNotch: true
+            )
+        }
+        // Off by default, and sent as a plain boolean.
+        XCTAssertFalse(settings.glassPillClearGlass)
+        XCTAssertFalse(settings.hasExplicitGlassPillClearGlassPreference)
+        XCTAssertFalse(full().glassPillClearGlass)
+        let offDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try WebUIBridge.json(full()).utf8)) as? [String: Any])
+        XCTAssertEqual(offDict[key] as? Bool, false)
+
+        WebUIBridge.applySettingsPatch([key: true], to: settings)
+        XCTAssertTrue(settings.glassPillClearGlass)
+        XCTAssertTrue(full().glassPillClearGlass)
+        XCTAssertEqual(suite.object(forKey: key) as? Bool, true)
+        let onDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try WebUIBridge.json(full()).utf8)) as? [String: Any])
+        XCTAssertEqual(onDict[key] as? Bool, true)
+
+        // Anything but a boolean leaves the choice alone.
+        WebUIBridge.applySettingsPatch([key: "yes"], to: settings)
+        XCTAssertTrue(settings.glassPillClearGlass)
+
+        WebUIBridge.applySettingsPatch([key: false], to: settings)
+        XCTAssertFalse(settings.glassPillClearGlass)
+        XCTAssertFalse(full().glassPillClearGlass)
+        XCTAssertEqual(suite.object(forKey: key) as? Bool, false)
+        XCTAssertTrue(settings.hasExplicitGlassPillClearGlassPreference, "turned off is a choice too")
+    }
+
     func testFullSettingsBuildAndPatch() throws {
         let settings = SettingsManager(
             launchAtLoginAccess: .init(read: { false }, write: { _ in }),
@@ -558,17 +738,17 @@ final class WebUIBridgeTrustTests: XCTestCase {
 
         let dock = controller.frame(for: .dock, visibleFrame: screen, dockFraction: 0.62)
         let detect = controller.frame(for: .detect, visibleFrame: screen, dockFraction: 0.62)
-        XCTAssertEqual(detect.maxX, screen.maxX)
+        XCTAssertEqual(detect.maxX, screen.maxX - WebCompanionModeStateMachine.Layout.panelInset)
         XCTAssertEqual(detect.minY, dock.minY, "detect container anchors to the docked tab baseline")
         XCTAssertGreaterThan(detect.maxY, dock.maxY, "detect tooltip extends above the docked tab")
-        XCTAssertGreaterThanOrEqual(detect.height, dock.height + 70)
+        XCTAssertEqual(detect.height, WebCompanionModeStateMachine.Layout.detect.height)
         XCTAssertTrue(screen.contains(detect))
 
         // When the dock is near the top of the screen, detect clamps downward so the tooltip stays on screen.
         let topDock = controller.frame(for: .dock, visibleFrame: screen, dockFraction: 0.98)
         let topDetect = controller.frame(for: .detect, visibleFrame: screen, dockFraction: 0.98)
-        XCTAssertEqual(topDetect.maxX, screen.maxX)
-        XCTAssertLessThanOrEqual(topDetect.maxY, screen.maxY)
+        XCTAssertEqual(topDetect.maxX, screen.maxX - WebCompanionModeStateMachine.Layout.panelInset)
+        XCTAssertLessThanOrEqual(topDetect.maxY, screen.maxY - WebCompanionModeStateMachine.Layout.panelInset)
         XCTAssertLessThan(topDetect.minY, topDock.minY, "clamps downward when near the top edge")
         XCTAssertTrue(screen.contains(topDetect))
     }

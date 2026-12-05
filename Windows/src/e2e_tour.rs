@@ -16,7 +16,8 @@ use tempfile::TempDir;
 use wry::WebContext;
 
 use crate::app_state::{
-    AppState, HostEvent, IndicatorMicOption, IndicatorVisualState, Surface, SurfaceTarget,
+    AppState, HostEvent, IndicatorMicOption, IndicatorModelTransferState, IndicatorVisualState,
+    Surface, SurfaceTarget,
 };
 use crate::db::{
     ActionItem, Bookmark, DictationRecord, DictionaryWordRecord, FolderRecord, MeetingRecord,
@@ -58,6 +59,9 @@ enum TourAction {
     CaptureIndicatorPasteHint,
     CaptureIndicatorOrb,
     CaptureIndicatorMeeting,
+    CaptureIndicatorImmediateRecording,
+    CaptureIndicatorModelDownload,
+    CaptureIndicatorOrbModelDownload,
 }
 
 fn push_indicator_tour(ind: &IndicatorWindow, w: f64, h: f64, vis: &IndicatorVisualState, extra_js: Option<&str>) {
@@ -301,6 +305,21 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
             action: TourAction::CaptureIndicatorMeeting,
             wait_ms: 700,
         },
+        TourStep {
+            file_name: "live_28_indicator_immediate_recording.png",
+            action: TourAction::CaptureIndicatorImmediateRecording,
+            wait_ms: 550,
+        },
+        TourStep {
+            file_name: "live_29_indicator_model_download.png",
+            action: TourAction::CaptureIndicatorModelDownload,
+            wait_ms: 550,
+        },
+        TourStep {
+            file_name: "live_30_indicator_orb_model_download.png",
+            action: TourAction::CaptureIndicatorOrbModelDownload,
+            wait_ms: 850,
+        },
     ];
 
     let out_dir_owned = out_dir.to_path_buf();
@@ -451,14 +470,14 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                     position_companion_window(
                                         &companion_win.window,
                                         &companion_win.webview,
-                                        CompanionMode::DockOpen,
+                                        CompanionMode::Dock,
                                     );
                                     companion_win.window.set_visible(true);
                                     restore_or_focus_hwnd(companion_win.window.hwnd());
                                     eval_push(
                                         &companion_win.webview,
                                         "companion.mode",
-                                        &json!({ "mode": "dock-open" }),
+                                        &json!({ "mode": "dock" }),
                                     );
                                 }
                                 TourAction::CaptureCompanionDetect => {
@@ -646,6 +665,61 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                     };
                                     push_indicator_tour(&indicator_win, 140.0, 260.0, &vis, None);
                                 }
+                                TourAction::CaptureIndicatorImmediateRecording => {
+                                    let vis = IndicatorVisualState {
+                                        kind: "dictation".into(),
+                                        style: "bottomPill".into(),
+                                        state: "recording".into(),
+                                        mode: Some("dictation".into()),
+                                        level: 0.0,
+                                        hue: 0.6,
+                                        hotkey_label: Some("Right Alt".into()),
+                                        hotkey_mode: Some("hold".into()),
+                                        bottom_pill_layout: "classic".into(),
+                                        preview_text: None,
+                                        mic_name: None,
+                                        mic_selection: Some("automatic".into()),
+                                        ..Default::default()
+                                    };
+                                    push_indicator_tour(&indicator_win, 760.0, 260.0, &vis, None);
+                                }
+                                TourAction::CaptureIndicatorModelDownload => {
+                                    let vis = IndicatorVisualState {
+                                        kind: "dictation".into(),
+                                        style: "bottomPill".into(),
+                                        state: "idle".into(),
+                                        bottom_pill_layout: "classic".into(),
+                                        model_transfer: Some(IndicatorModelTransferState {
+                                            model_name: "Parakeet Ultra".into(),
+                                            status_text: "Downloading Parakeet Ultra…".into(),
+                                            detail_text: Some("Preparing files…".into()),
+                                            progress: Some(0.64),
+                                            is_loading: false,
+                                        }),
+                                        ..Default::default()
+                                    };
+                                    push_indicator_tour(&indicator_win, 760.0, 260.0, &vis, None);
+                                }
+                                TourAction::CaptureIndicatorOrbModelDownload => {
+                                    let vis = IndicatorVisualState {
+                                        kind: "dictation".into(),
+                                        style: "glassOrb".into(),
+                                        state: "idle".into(),
+                                        hue: 0.65,
+                                        glass_orb_size: "large".into(),
+                                        glass_orb_tint: "indigo".into(),
+                                        glass_orb_opacity: 0.95,
+                                        model_transfer: Some(IndicatorModelTransferState {
+                                            model_name: "Parakeet Ultra".into(),
+                                            status_text: "Loading Parakeet Ultra…".into(),
+                                            detail_text: None,
+                                            progress: None,
+                                            is_loading: true,
+                                        }),
+                                        ..Default::default()
+                                    };
+                                    push_indicator_tour(&indicator_win, 320.0, 248.0, &vis, None);
+                                }
                             }
                         }
                     }
@@ -666,7 +740,10 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                 | TourAction::CaptureIndicatorWordLearn
                                 | TourAction::CaptureIndicatorPasteHint
                                 | TourAction::CaptureIndicatorOrb
-                                | TourAction::CaptureIndicatorMeeting => {
+                                | TourAction::CaptureIndicatorMeeting
+                                | TourAction::CaptureIndicatorImmediateRecording
+                                | TourAction::CaptureIndicatorModelDownload
+                                | TourAction::CaptureIndicatorOrbModelDownload => {
                                     indicator_win.window.hwnd()
                                 }
                                 _ => main_win.window.hwnd(),

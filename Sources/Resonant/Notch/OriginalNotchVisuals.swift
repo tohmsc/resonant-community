@@ -1201,14 +1201,57 @@ struct RecordingMicChip: View {
 
     static let revealDuration: Duration = .milliseconds(2400)
 
+    @MainActor
+    private static var lastRevealedMicName: String?
+
+    @MainActor
+    static func shouldRevealInitially(
+        display: MicChipDisplay,
+        info: RecordingMicrophoneInfo
+    ) -> Bool {
+        guard display == .revealThenCollapse else { return true }
+        if info.isFallback { return true }
+        return lastRevealedMicName != info.name
+    }
+
+    #if DEBUG
+    @MainActor
+    static func resetRevealMemory() {
+        lastRevealedMicName = nil
+    }
+
+    @MainActor
+    static func markRevealedForTesting(_ name: String) {
+        lastRevealedMicName = name
+    }
+    #endif
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isHovered = false
     @State private var anchorScreenRect: CGRect = .zero
     @State private var isTooltipVisible = false
     @State private var allowsNameTransition = false
-    @State private var isRevealed = true
+    @State private var isRevealed: Bool
     @State private var hoverToken = UUID()
+
+    @MainActor
+    init(
+        info: RecordingMicrophoneInfo,
+        isAudioSilent: Bool = false,
+        tooltipEdge: FloatingTooltipEdge = .below,
+        display: MicChipDisplay = .name,
+        hasProblem: Bool = false,
+        maxNameWidth: CGFloat = 120
+    ) {
+        self.info = info
+        self.isAudioSilent = isAudioSilent
+        self.tooltipEdge = tooltipEdge
+        self.display = display
+        self.hasProblem = hasProblem
+        self.maxNameWidth = maxNameWidth
+        _isRevealed = State(initialValue: Self.shouldRevealInitially(display: display, info: info))
+    }
 
     private var showsName: Bool {
         display.showsName(isRevealed: isRevealed, isFallback: info.isFallback, hasProblem: hasProblem)
@@ -1264,11 +1307,11 @@ struct RecordingMicChip: View {
         .padding(.horizontal, showsName ? 6.5 : 4.5)
         .padding(.vertical, 2.5)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(Color.white.opacity(isHovered ? 0.13 : 0.06))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(Color.white.opacity(isHovered ? 0.24 : 0.11), lineWidth: 0.5)
         )
         .overlay {
@@ -1300,6 +1343,13 @@ struct RecordingMicChip: View {
         .animation(.easeInOut(duration: isAudioSilent ? 0.35 : 0.16), value: isAudioSilent)
         .task(id: info.name) {
             guard display == .revealThenCollapse else { return }
+            if !Self.shouldRevealInitially(display: display, info: info) {
+                isRevealed = false
+                return
+            }
+            if !info.isFallback {
+                Self.lastRevealedMicName = info.name
+            }
             if !isRevealed {
                 withAnimation(collapseAnimation) { isRevealed = true }
             }
@@ -1548,7 +1598,7 @@ final class FloatingTooltipPresenter {
             panel.setFrame(panelRect, display: true)
         }
 
-        // Tooltips appear at once: no open delay, no fade-in (CLAUDE.md).
+        // Tooltips appear at once: no open delay, no fade-in (enforced by scripts/check_repo_invariants.py).
         if isNewPresentation {
             panel.alphaValue = 1
             panel.orderFrontRegardless()
@@ -1723,11 +1773,13 @@ private struct OriginalRecordingLockPill: View {
 }
 
 struct OriginalRecordingLockBadge: View {
+    var size: CGFloat = 11
+
     var body: some View {
         Image(systemName: "lock.fill")
-            .font(.system(size: 6, weight: .bold))
+            .font(.system(size: max(5.5, size * 0.55), weight: .bold))
             .foregroundStyle(.black.opacity(0.85))
-            .frame(width: 11, height: 11)
+            .frame(width: size, height: size)
             .background(
                 Circle()
                     .fill(Color.white.opacity(0.95))

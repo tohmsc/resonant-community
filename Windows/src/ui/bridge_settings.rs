@@ -5,6 +5,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::ai::convex::{run_oauth_loopback, EmailSignInOutcome, OAuthProvider};
+use crate::analytics::build_props;
 use crate::api::mcp_manager::expand_env_path;
 use crate::api::WorkspaceTools;
 use crate::app_state::{AppState, HostEvent, Surface, SECRET_CONVEX_TOKEN};
@@ -52,6 +53,8 @@ pub async fn handle(
             } else if key == "dictationAtBottom" {
                 state.emit_host(HostEvent::RefreshIndicator);
                 state.emit_host(HostEvent::RefreshTrayMenu);
+            } else if key == "betaUpdates" {
+                state.analytics.set_beta_tester(value);
             }
             Ok(serde_json::to_value(state.settings.quick_settings())?)
         }
@@ -64,6 +67,15 @@ pub async fn handle(
             let prev = state.settings.snapshot();
             state.settings.apply_settings_patch(patch)?;
             let next = state.settings.snapshot();
+            if prev.hipaa_mode != next.hipaa_mode {
+                state.analytics.sync_hipaa_mode(next.hipaa_mode);
+            }
+            if prev.analytics_enabled != next.analytics_enabled {
+                state.analytics.set_analytics_enabled(next.analytics_enabled);
+            }
+            if prev.beta_updates != next.beta_updates {
+                state.analytics.set_beta_tester(next.beta_updates);
+            }
             if prev.launch_at_login != next.launch_at_login {
                 let exe = std::env::current_exe().ok();
                 let _ = set_launch_at_login(next.launch_at_login, exe.as_deref());
@@ -85,6 +97,8 @@ pub async fn handle(
                 || prev.microphone_selection != next.microphone_selection
                 || prev.input_device_uid != next.input_device_uid
                 || prev.follow_system_microphone != next.follow_system_microphone
+                || prev.transcription_language != next.transcription_language
+                || prev.primed_languages != next.primed_languages
             {
                 state.emit_host(HostEvent::RefreshIndicator);
                 state.emit_host(HostEvent::RefreshTrayMenu);
@@ -555,6 +569,11 @@ pub async fn handle(
                 })?;
                 next_gen
             };
+            state.analytics.capture(
+                "auth_signed_out",
+                build_props([("source", json!("settings"))]),
+            );
+            state.analytics.reset_identity();
             state.emit_host(HostEvent::SyncGeneration(next_gen));
             Ok(serde_json::to_value(state.full_settings_dto())?)
         }
@@ -597,6 +616,14 @@ pub async fn handle(
                 s.onboarding_resume_step = step.clone();
             })?;
             state.onboarding_enter_step(&step);
+            state.analytics.capture(
+                "onboarding_started",
+                build_props([
+                    ("schema_version", json!(2)),
+                    ("session_type", json!("reopened")),
+                    ("initial_step", json!(step)),
+                ]),
+            );
             state.emit_host(HostEvent::ShowOnboarding);
             Ok(json!({ "ok": true }))
         }
@@ -606,11 +633,36 @@ pub async fn handle(
             if !matches!(step.as_str(), "welcome" | "permissions" | "practice" | "done") {
                 return Err(BridgeError::new(format!("Unknown onboarding step {step}")));
             }
+            let prev_s = state.settings.snapshot();
             state.settings.update(|s| {
                 s.onboarding_has_started = true;
                 s.onboarding_resume_step = step.clone();
             })?;
             state.onboarding_enter_step(&step);
+            let session_type = if prev_s.onboarding_completed {
+                "reopened"
+            } else {
+                "first_run"
+            };
+            if !prev_s.onboarding_has_started && !prev_s.onboarding_completed {
+                state.analytics.capture(
+                    "onboarding_started",
+                    build_props([
+                        ("schema_version", json!(2)),
+                        ("session_type", json!("first_run")),
+                        ("initial_step", json!(step)),
+                    ]),
+                );
+            }
+            state.analytics.capture(
+                "onboarding_step_viewed",
+                build_props([
+                    ("schema_version", json!(2)),
+                    ("step", json!(step)),
+                    ("step_id", json!(step)),
+                    ("session_type", json!(session_type)),
+                ]),
+            );
             let snap = state.onboarding_snapshot_dto();
             state.push_onboarding_changed();
             Ok(serde_json::to_value(snap)?)
@@ -660,7 +712,10 @@ pub async fn handle(
                     s.selected_model_id
                 }
             };
-            state.spawn_download_dictation_model(&id);
+            state.spawn_download_dictation_model_with_source(
+                &id,
+                crate::app_state::indicator_policy::ModelPreparationSource::OnboardingDownload,
+            );
             Ok(serde_json::to_value(state.onboarding_snapshot_dto())?)
         }
         "onboarding.skipPractice" => {
@@ -675,18 +730,43 @@ pub async fn handle(
             state.settings.update(|s| {
                 s.onboarding_resume_step = "done".to_string();
             })?;
-            Ok(serde_json::to_value(state.onboarding_snapshot_dto())?)
+            let snap = state.onboarding_snapshot_dto();
+            state.analytics.capture(
+                "onboarding_practice_resolved",
+                build_props([
+                    ("schema_version", json!(2)),
+                    (
+                        "outcome",
+                        json!(snap
+                            .practice_outcome
+                            .clone()
+                            .unwrap_or_else(|| "skipped".to_string())),
+                    ),
+                    (
+                        "skip_reason",
+                        snap.skip_reason
+                            .clone()
+                            .map(|r| json!(r))
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("failed_attempts", json!(snap.failed_attempts)),
+                ]),
+            );
+            Ok(serde_json::to_value(snap)?)
         }
         "onboarding.finish" => {
             let current = state.settings.snapshot();
+            let snap = state.onboarding_snapshot_dto();
             let enable_agent = opt_bool(params, "enableAgentAccess")
-                .unwrap_or_else(|| state.onboarding_snapshot_dto().agent_access_enabled);
-            let has_agent_clients = state
+                .unwrap_or(snap.agent_access_enabled);
+            let detected_agent_clients_count = state
                 .mcp_manager
                 .clients_snapshot(current.mcp_server_enabled)
                 .clients
                 .iter()
-                .any(|c| c.detected);
+                .filter(|c| c.detected)
+                .count();
+            let has_agent_clients = detected_agent_clients_count > 0;
             state.settings.update(|s| {
                 s.onboarding_completed = true;
                 s.onboarding_resume_step = "done".to_string();
@@ -705,8 +785,41 @@ pub async fn handle(
             if enable_agent && has_agent_clients {
                 let _ = state.mcp_manager.connect_all_detected();
             }
+            let total_dictations = state.store.count_dictations().unwrap_or(0);
+            state.analytics.capture(
+                "onboarding_completed",
+                build_props([
+                    ("schema_version", json!(2)),
+                    (
+                        "session_type",
+                        json!(if current.onboarding_completed {
+                            "reopened"
+                        } else {
+                            "first_run"
+                        }),
+                    ),
+                    ("last_step_id", json!("done")),
+                    (
+                        "outcome",
+                        json!(snap
+                            .practice_outcome
+                            .unwrap_or_else(|| "unknown".to_string())),
+                    ),
+                    (
+                        "skip_reason",
+                        snap.skip_reason.map(|r| json!(r)).unwrap_or(Value::Null),
+                    ),
+                    ("failed_attempts", json!(snap.failed_attempts)),
+                    ("total_dictations", json!(total_dictations)),
+                    ("trigger_key", json!(current.hotkey_trigger)),
+                    ("mcp_auto_enabled", json!(has_agent_clients && enable_agent)),
+                    ("mcp_opted_out", json!(has_agent_clients && !enable_agent)),
+                    ("mcp_detected_clients", json!(detected_agent_clients_count)),
+                ]),
+            );
             state.emit_host(HostEvent::ShowMain { route: None });
             state.emit_host(HostEvent::CloseWindow(Surface::Onboarding));
+            state.emit_host(HostEvent::RefreshIndicator);
             Ok(json!({ "ok": true }))
         }
 
@@ -761,6 +874,14 @@ async fn finish_sign_in(
         lc.active_attempt = None;
         lc.cancel_tx = None;
     }
+    if let Some(ref uid) = profile.user_id {
+        let email = profile.email.as_deref().or(fallback_email);
+        state.analytics.identify(uid, email);
+    }
+    state.analytics.capture(
+        "auth_signed_in",
+        build_props([("source", json!("auth"))]),
+    );
     state.emit_host(HostEvent::CloseWindowIfGeneration {
         surface: Surface::Auth,
         generation: expected_generation,
@@ -1186,6 +1307,7 @@ mod tests {
                     progress: 0.42,
                     status_text: Some("Downloading Parakeet v3…".into()),
                     error: None,
+                    phase: crate::models::DownloadPhase::Downloading,
                 },
             );
         }
@@ -1200,7 +1322,12 @@ mod tests {
             dl.dictation_active.remove(&model_id);
             dl.dictation_status.insert(
                 model_id.clone(),
-                crate::app_state::DownloadStatus { progress: 0.0, status_text: None, error: Some("network down".into()) },
+                crate::app_state::DownloadStatus {
+                    progress: 0.0,
+                    status_text: None,
+                    error: Some("network down".into()),
+                    phase: crate::models::DownloadPhase::Preparing,
+                },
             );
         }
         let snap = state.onboarding_snapshot_dto();

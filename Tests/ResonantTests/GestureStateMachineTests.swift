@@ -141,6 +141,7 @@ final class GestureStateMachineTests: XCTestCase {
     }
 
     private func assertTimerConstants() {
+        XCTAssertEqual(GestureStateMachine.doubleTapMinGapDuration, 0.025)
         XCTAssertEqual(GestureStateMachine.doubleTapMaxHoldDuration, 0.35)
         XCTAssertEqual(GestureStateMachine.doubleTapMaxSecondHoldDuration, 0.45)
         XCTAssertEqual(GestureStateMachine.doubleTapMaxGapDuration, 0.50)
@@ -681,6 +682,37 @@ final class GestureStateMachineTests: XCTestCase {
         ])
     }
 
+    func testDoubleTapMinGapConstantAndSub25msBounceRescuesToHold() {
+        XCTAssertEqual(GestureStateMachine.doubleTapMinGapDuration, 0.025)
+        let config = GestureConfiguration(mode: .hold, observesFnTrigger: true, holdToTalkLockEnabled: true, doubleTapLockEnabled: true)
+
+        // 1. Sub-25ms bounce (12ms gap) rescues back to .hold so later release ends instead of locking.
+        run(config: config, steps: [
+            Step(at: 100.00, .triggerDown(), effects: [.prepareCapture(uptime: 100.00), .captureCommand(.start(generation: 1, mode: .dictation, triggerUptime: 100.00))]),
+            Step(at: 100.10, .triggerUp(), effects: [.setDoubleTapWindowDeadline(100.60), .armTimer(.doubleTapGap(generation: 1))]),
+            Step(at: 100.112, .triggerDown(), effects: [.cancelTimer(.doubleTapGap(generation: 1)), .setDoubleTapWindowDeadline(nil)]) { state in
+                XCTAssertEqual(state.lastTriggerSource, "doubleTap: bounceRescuedToHold")
+                XCTAssertEqual(state.state, .hold(generation: 1, triggerDownAt: 100.00, startPhase: .startDispatched, holdStartUptime: 100.00, releaseConfirmationPending: false))
+                XCTAssertFalse(state.isRecordingLocked)
+            },
+            Step(at: 100.30, .triggerUp(bypassReleaseConfirmation: true), effects: [.captureCommand(.end(generation: 1, mode: .dictation, stopUptime: 100.30, effectiveEndUptime: nil))]) { state in
+                XCTAssertFalse(state.isRecordingLocked)
+            }
+        ])
+
+        // 2. Deliberate double-tap with >= 25ms gap (26ms) still enters .secondDown and locks on release.
+        run(config: config, steps: [
+            Step(at: 100.00, .triggerDown(), effects: [.prepareCapture(uptime: 100.00), .captureCommand(.start(generation: 1, mode: .dictation, triggerUptime: 100.00))]),
+            Step(at: 100.10, .triggerUp(), effects: [.setDoubleTapWindowDeadline(100.60), .armTimer(.doubleTapGap(generation: 1))]),
+            Step(at: 100.126, .triggerDown(), effects: [.cancelTimer(.doubleTapGap(generation: 1)), .setDoubleTapWindowDeadline(nil)]) { state in
+                XCTAssertEqual(state.lastTriggerSource, "doubleTap: secondDown")
+            },
+            Step(at: 100.20, .triggerUp(bypassReleaseConfirmation: true), effects: [.captureCommand(.lock(generation: 1))]) { state in
+                XCTAssertTrue(state.isRecordingLocked)
+            }
+        ])
+    }
+
     // MARK: - 6. Space Lock, Grace & Terminal Stop Immunity
 
     func testSpaceChordLockStopGraceAndTerminalStopImmunity() {
@@ -785,6 +817,39 @@ final class GestureStateMachineTests: XCTestCase {
             },
             Step(at: 100.08, .triggerUp(), effects: []) { state in
                 XCTAssertFalse(state.suppressNextTriggerUp)
+            }
+        ])
+    }
+
+    func testSpaceChordTypingAndInterveningKeyDisarm() {
+        let config = GestureConfiguration(mode: .hold, observesFnTrigger: true, holdToTalkLockEnabled: true, doubleTapLockEnabled: true)
+
+        // 1. Intervening typing key during 250ms Space grace disarms .lockAfterTrigger so trigger stays unlocked.
+        run(config: config, steps: [
+            Step(at: 100.00, .spaceDown(), effects: [.cancelTimer(.lockChordGrace)]) { state in
+                XCTAssertEqual(state.state, .idle(spaceChordArm: .lockAfterTrigger))
+            },
+            Step(at: 100.04, .spaceUp, effects: [.armTimer(.lockChordGrace)]),
+            Step(at: 100.08, .interveningKeyDown, effects: [.cancelTimer(.lockChordGrace)]) { state in
+                XCTAssertEqual(state.state, .idle(spaceChordArm: .none))
+            },
+            Step(at: 100.12, .triggerDown(), effects: [.prepareCapture(uptime: 100.12), .captureCommand(.start(generation: 1, mode: .dictation, triggerUptime: 100.12))]) { state in
+                XCTAssertFalse(state.isRecordingLocked)
+                XCTAssertEqual(state.state, .firstDown(generation: 1, triggerDownAt: 100.12, startPhase: .startDispatched, holdStartUptime: 100.12))
+            }
+        ])
+
+        // 2. Space tap flagged as recent typing does not arm .lockAfterTrigger.
+        run(config: config, steps: [
+            Step(at: 100.00, .spaceDown(isRecentTyping: true), effects: []) { state in
+                XCTAssertEqual(state.state, .idle(spaceChordArm: .none))
+            },
+            Step(at: 100.04, .spaceUp, effects: []) { state in
+                XCTAssertEqual(state.state, .idle(spaceChordArm: .none))
+            },
+            Step(at: 100.08, .triggerDown(), effects: [.prepareCapture(uptime: 100.08), .captureCommand(.start(generation: 1, mode: .dictation, triggerUptime: 100.08))]) { state in
+                XCTAssertFalse(state.isRecordingLocked)
+                XCTAssertEqual(state.state, .firstDown(generation: 1, triggerDownAt: 100.08, startPhase: .startDispatched, holdStartUptime: 100.08))
             }
         ])
     }

@@ -1,0 +1,268 @@
+// @vitest-environment jsdom
+import { createElement } from "react";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MeetingDetail, MeetingsToday } from "../bridge";
+import { MeetingsProvider } from "../meetings";
+import { Companion } from "../screens/Companion";
+import { MeetingDetailScreen } from "../screens/MeetingDetail";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root;
+let host: HTMLDivElement;
+let calls: { method: string; params: unknown }[];
+let todayState: MeetingsToday;
+let detailState: MeetingDetail;
+
+function resetURL(search: string) {
+  window.history.replaceState({}, "", search);
+}
+
+beforeEach(() => {
+  calls = [];
+  todayState = {
+    calendarAccess: true,
+    events: [
+      {
+        id: "ev1",
+        title: "Architecture Sync",
+        start: new Date(Date.now() - 10 * 60_000).toISOString(),
+        end: new Date(Date.now() + 20 * 60_000).toISOString(),
+        url: "https://meet.google.com/abc-defg-hij",
+        attendees: 3,
+      },
+    ],
+    live: {
+      phase: "recording",
+      meetingId: "m1",
+      title: "Architecture Sync",
+      appName: "Google Meet",
+      startedAt: new Date(Date.now() - 65_000).toISOString(),
+      status: "Recording locally",
+      micName: "MacBook Pro Microphone",
+      systemAudio: true,
+      paused: false,
+      activeSeconds: 65,
+      clockStartedAt: new Date(Date.now() - 65_000).toISOString(),
+      eventId: "ev1",
+      mics: [{ uid: "builtin", name: "MacBook Pro Microphone" }],
+      micUid: null,
+      activeMicUid: "builtin",
+      aiEngineId: "cli",
+      aiEngineLabel: "Claude Code (Subscription)",
+    },
+  };
+
+  detailState = {
+    id: "m1",
+    title: "Architecture Sync",
+    startedAt: new Date(Date.now() - 120_000).toISOString(),
+    endedAt: new Date().toISOString(),
+    scheduledStart: null,
+    scheduledEnd: null,
+    durationSeconds: 120,
+    wordCount: 0,
+    appName: "Google Meet",
+    conferencingURL: null,
+    organizer: "Sara",
+    people: [],
+    calendarName: "Work",
+    summary: null,
+    enhancedNotes: null,
+    userNotes: null,
+    postMeetingNotes: null,
+    actionItems: [],
+    bookmarks: [],
+    transcript: "**Sara** (0:10)\nHello team",
+    hasRefinedTranscript: false,
+    hasAudio: false,
+    folderId: null,
+    enhancedNotesEngine: null,
+    isEnhancingNotes: true,
+  };
+
+  window.webkit = {
+    messageHandlers: {
+      resonant: {
+        postMessage: vi.fn(async (msg: { method: string; params: unknown }) => {
+          calls.push(msg);
+          switch (msg.method) {
+            case "meetings.today":
+            case "meetings.pause":
+            case "meetings.stop":
+            case "meetings.keepRecording":
+            case "meetings.dismiss":
+              return JSON.stringify(todayState);
+            case "meetings.detail":
+              return JSON.stringify(detailState);
+            case "meetings.recipes":
+            case "templates.list":
+              return JSON.stringify([]);
+            case "ai.status":
+              return JSON.stringify({
+                mode: "auto",
+                resolvedMeetings: {
+                  engineId: "cli",
+                  label: "Claude Code (Subscription)",
+                  available: true,
+                  isFallback: false,
+                },
+                resolvedDictation: {
+                  engineId: "local",
+                  label: "Built-in Local Engine",
+                  available: true,
+                  isFallback: true,
+                },
+              });
+            default:
+              return JSON.stringify({ ok: true });
+          }
+        }),
+      },
+    },
+  };
+
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  delete window.webkit;
+  resetURL("/");
+  vi.restoreAllMocks();
+});
+
+const flush = () =>
+  act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+
+describe("Floating Companion redesign & Main App handoff", () => {
+  it("renders minimal pill in dock mode without Ask, Notes, AI engine pill, or hover resizing", async () => {
+    resetURL("/?view=companion&mode=dock");
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+
+    expect(host.querySelector(".comp-pill")).not.toBeNull();
+    expect(host.textContent).not.toContain("Claude Code");
+    expect(host.querySelector('textarea[aria-label="Meeting notes"]')).toBeNull();
+    expect(host.querySelector('input[aria-label="Ask about this meeting"]')).toBeNull();
+
+    // Hovering over the pill must not send dock-open or resize calls.
+    await act(async () => {
+      host.querySelector(".comp-pill")?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "dock-open")).toBe(false);
+
+    // Expanding controls opens the compact popover with Open in Resonant button.
+    const controlsBtn = host.querySelector('button[aria-label="Meeting controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    await act(async () => { controlsBtn.click(); });
+    await flush();
+
+    expect(host.querySelector(".comp-pop")).not.toBeNull();
+    expect(host.textContent).not.toContain("Claude Code");
+    expect(host.querySelector('textarea[aria-label="Meeting notes"]')).toBeNull();
+    expect(host.querySelector('input[aria-label="Ask about this meeting"]')).toBeNull();
+
+    const openMainBtn = Array.from(host.querySelectorAll("button"))
+      .find((b) => b.textContent?.includes("Open in Resonant")) as HTMLButtonElement;
+    expect(openMainBtn).toBeDefined();
+    await act(async () => { openMainBtn.click(); });
+    await flush();
+
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "open-main")).toBe(true);
+  });
+
+  it("renders inline auto-stop countdown in the fixed pill and hides immediately on processing/saved", async () => {
+    resetURL("/?view=companion&mode=dock");
+    todayState = {
+      ...todayState,
+      live: {
+        ...todayState.live!,
+        autoStopAt: new Date(Date.now() + 14_000).toISOString(),
+      },
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+
+    expect(host.querySelector(".comp-countdown")?.textContent).toContain("Stops in");
+    expect(host.textContent).toContain("Keep");
+
+    // Push processing phase: floating companion disappears immediately.
+    todayState = {
+      ...todayState,
+      live: {
+        phase: "processing",
+        meetingId: "m1",
+        title: "Architecture Sync",
+        appName: "Google Meet",
+        startedAt: null,
+        status: "Writing up",
+        processing: [{ title: "Transcribing audio", state: "active" }],
+      },
+    };
+    await act(async () => {
+      window.__resonantPush?.("meeting.changed", null);
+    });
+    await flush();
+
+    expect(host.querySelector(".companion-root")).toBeNull();
+  });
+
+  it("renders live post-processing stages inline on MeetingDetailScreen and keeps Notes tab active", async () => {
+    todayState = {
+      ...todayState,
+      live: {
+        phase: "processing",
+        meetingId: "m1",
+        title: "Architecture Sync",
+        appName: "Google Meet",
+        startedAt: null,
+        status: "Writing up meeting notes…",
+        processing: [
+          { title: "Transcribing audio", state: "complete" },
+          { title: "Enhancing notes", state: "active" },
+        ],
+        aiEngineId: "cli",
+        aiEngineLabel: "Claude Code (Subscription)",
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        createElement(
+          MeetingsProvider,
+          null,
+          createElement(MeetingDetailScreen, {
+            id: "m1",
+            item: undefined,
+            folders: [],
+            backLabel: "Home",
+            onBack: () => {},
+            onOpenPerson: () => {},
+            onNewFolder: () => {},
+            onEditTags: () => {},
+            onDelete: () => {},
+          }),
+        ),
+      );
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Writing up meeting notes…");
+    expect(host.textContent).toContain("Transcribing audio");
+    expect(host.textContent).toContain("Enhancing notes");
+    expect(host.textContent).not.toContain("No notes for this meeting yet.");
+  });
+});

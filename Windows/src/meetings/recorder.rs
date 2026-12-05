@@ -15,8 +15,7 @@ impl CompanionMode {
     pub fn from_wire(raw: &str) -> Option<Self> {
         match raw {
             "closed" => Some(Self::Closed),
-            "dock" => Some(Self::Dock),
-            "dock-open" | "dockOpen" => Some(Self::DockOpen),
+            "dock" | "dock-open" | "dockOpen" => Some(Self::Dock),
             "detect" => Some(Self::Detect),
             "panel" => Some(Self::Panel),
             _ => None,
@@ -26,21 +25,18 @@ impl CompanionMode {
     pub fn wire(self) -> &'static str {
         match self {
             Self::Closed => "closed",
-            Self::Dock => "dock",
-            Self::DockOpen => "dock-open",
+            Self::Dock | Self::DockOpen => "dock",
             Self::Detect => "detect",
             Self::Panel => "panel",
         }
     }
 
-    /// Exact window dimensions matching `WebMeetingCompanionController.swift`.
+    /// Fixed-size window dimensions matching `WebCompanionModeStateMachine.swift`.
     pub fn size_dip(self) -> (u32, u32) {
         match self {
-            Self::Closed => (54, 60),
-            Self::Dock => (54, 60),
-            Self::DockOpen => (422, 60),
-            Self::Detect => (372, 152),
-            Self::Panel => (392, 620),
+            Self::Closed | Self::Dock | Self::DockOpen => (264, 44),
+            Self::Detect => (340, 96),
+            Self::Panel => (280, 220),
         }
     }
 }
@@ -149,6 +145,8 @@ pub struct SavedFolderSummary {
 #[serde(rename_all = "camelCase")]
 pub struct LiveMeetingSnapshot {
     pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting_id: Option<String>,
     pub title: Option<String>,
     pub app_name: Option<String>,
     pub started_at: Option<String>,
@@ -247,6 +245,7 @@ pub struct MeetingRecorderState {
     pub saved_filed_reason: Option<String>,
     pub saved_folders: Vec<SavedFolderSummary>,
     pub saved_filing_dismissed: bool,
+    pub last_audio_health_alert: Option<String>,
 }
 
 impl Default for MeetingRecorderState {
@@ -282,6 +281,7 @@ impl Default for MeetingRecorderState {
             saved_filed_reason: None,
             saved_folders: Vec::new(),
             saved_filing_dismissed: false,
+            last_audio_health_alert: None,
         }
     }
 }
@@ -307,6 +307,7 @@ impl MeetingRecorderState {
         self.auto_stop_at = None;
         self.auto_started = false;
         self.suppress_auto_stop = false;
+        self.last_audio_health_alert = None;
     }
 
     pub fn start_session(
@@ -345,6 +346,7 @@ impl MeetingRecorderState {
         self.saved_filed_reason = None;
         self.saved_folders.clear();
         self.saved_filing_dismissed = false;
+        self.last_audio_health_alert = None;
         id
     }
 
@@ -426,6 +428,7 @@ impl MeetingRecorderState {
         };
         Some(LiveMeetingSnapshot {
             phase: phase.wire().to_string(),
+            meeting_id: self.session_id.clone().or_else(|| self.saved_meeting_id.clone()),
             title: self.title.clone(),
             app_name: self.app_name.clone(),
             started_at: self.started_at_iso.clone(),
@@ -477,10 +480,10 @@ mod tests {
 
     #[test]
     fn companion_sizes_match_mac_geometry() {
-        assert_eq!(CompanionMode::Dock.size_dip(), (54, 60));
-        assert_eq!(CompanionMode::DockOpen.size_dip(), (422, 60));
-        assert_eq!(CompanionMode::Detect.size_dip(), (372, 152));
-        assert_eq!(CompanionMode::Panel.size_dip().0, 392);
+        assert_eq!(CompanionMode::Dock.size_dip(), (264, 44));
+        assert_eq!(CompanionMode::from_wire("dock-open"), Some(CompanionMode::Dock));
+        assert_eq!(CompanionMode::Detect.size_dip(), (340, 96));
+        assert_eq!(CompanionMode::Panel.size_dip(), (280, 220));
     }
 
     #[test]

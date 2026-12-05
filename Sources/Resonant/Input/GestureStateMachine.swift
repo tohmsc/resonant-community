@@ -294,7 +294,7 @@ enum GestureEvent: Equatable {
     case nonTriggerModifierChanged(isHeld: Bool)
     case capsLockToggled(isOn: Bool)
     case interveningKeyDown
-    case spaceDown(isTriggerPhysicallyPressed: Bool = false)
+    case spaceDown(isTriggerPhysicallyPressed: Bool = false, isRecentTyping: Bool = false)
     case spaceUp
     case commandChordChanged(triggerDown: Bool, shiftDown: Bool)
     case escapeDown
@@ -340,6 +340,7 @@ enum GestureEffect: Equatable, Sendable {
 
 /// Pure deterministic state machine governing Resonant's hotkey gestures.
 enum GestureStateMachine {
+    static let doubleTapMinGapDuration: TimeInterval = 0.025
     static let doubleTapMaxHoldDuration: TimeInterval = 0.35
     static let doubleTapMaxSecondHoldDuration: TimeInterval = 0.45
     static let doubleTapMaxGapDuration: TimeInterval = 0.50
@@ -387,8 +388,8 @@ enum GestureStateMachine {
             handleCapsLockToggled(&next, effects: &effects, isOn: isOn)
         case .interveningKeyDown:
             handleInterveningKeyDown(&next, effects: &effects)
-        case .spaceDown(let isTriggerPhysicallyPressed):
-            handleSpaceDown(&next, effects: &effects, isTriggerPhysicallyPressed: isTriggerPhysicallyPressed, now: now)
+        case .spaceDown(let isTriggerPhysicallyPressed, let isRecentTyping):
+            handleSpaceDown(&next, effects: &effects, isTriggerPhysicallyPressed: isTriggerPhysicallyPressed, isRecentTyping: isRecentTyping, now: now)
         case .spaceUp:
             handleSpaceUp(&next, effects: &effects)
         case .commandChordChanged(let triggerDown, let shiftDown):
@@ -488,13 +489,33 @@ enum GestureStateMachine {
 
         case .gap(let gen, let firstReleasedAt, let triggerDownAt, let startPhase):
             let gap = now - firstReleasedAt
+            if gap >= 0,
+               gap < doubleTapMinGapDuration,
+               next.config.mode == .hold,
+               !effectiveControlHeld,
+               !next.spaceKeyDown,
+               !effectiveNonTriggerMod {
+                effects.append(.cancelTimer(.doubleTapGap(generation: gen)))
+                effects.append(.setDoubleTapWindowDeadline(nil))
+                next.activeCaptureTriggerUptime = triggerDownAt
+                next.lastTriggerSource = "doubleTap: bounceRescuedToHold"
+                next.state = .hold(
+                    generation: gen,
+                    triggerDownAt: triggerDownAt,
+                    startPhase: startPhase,
+                    holdStartUptime: triggerDownAt,
+                    releaseConfirmationPending: false
+                )
+                return
+            }
+
             let canTrackDoubleTap = next.config.mode == .hold
                 && next.config.doubleTapLockEnabled
                 && !effectiveControlHeld
                 && !next.spaceKeyDown
                 && !effectiveNonTriggerMod
 
-            if canTrackDoubleTap, gap >= 0, gap <= doubleTapMaxGapDuration {
+            if canTrackDoubleTap, gap >= doubleTapMinGapDuration, gap <= doubleTapMaxGapDuration {
                 effects.append(.cancelTimer(.doubleTapGap(generation: gen)))
                 effects.append(.setDoubleTapWindowDeadline(nil))
                 next.activeCaptureTriggerUptime = triggerDownAt
@@ -1109,6 +1130,38 @@ enum GestureStateMachine {
         updateChordMode(&next, effects: &effects, controlHeld: true, now: now)
     }
 
+    private static func disarmSpaceChordIfIdleOrLocked(
+        _ next: inout GestureMachineState,
+        effects: inout [GestureEffect]
+    ) {
+        switch next.state {
+        case .idle(let spaceChordArm) where spaceChordArm != .none:
+            effects.append(.cancelTimer(.lockChordGrace))
+            next.state = .idle(spaceChordArm: .none)
+        case .lockPending(let gen, let mode, let triggerHeld, let triggerDownAt, let startPhase, let spaceChordArm, let lockSource) where spaceChordArm != .none:
+            effects.append(.cancelTimer(.lockChordGrace))
+            next.state = .lockPending(
+                generation: gen,
+                mode: mode,
+                triggerHeld: triggerHeld,
+                triggerDownAt: triggerDownAt,
+                startPhase: startPhase,
+                spaceChordArm: .none,
+                lockSource: lockSource
+            )
+        case .locked(let gen, let mode, let triggerHeld, let spaceChordArm) where spaceChordArm != .none:
+            effects.append(.cancelTimer(.lockChordGrace))
+            next.state = .locked(
+                generation: gen,
+                mode: mode,
+                triggerHeld: triggerHeld,
+                spaceChordArm: .none
+            )
+        default:
+            break
+        }
+    }
+
     private static func handleNonTriggerModifierChanged(
         _ next: inout GestureMachineState,
         effects: inout [GestureEffect],
@@ -1117,6 +1170,7 @@ enum GestureStateMachine {
         next.nonTriggerModifierHeld = isHeld
         guard isHeld else { return }
         invalidateDoubleTapOrToggleCandidate(&next, effects: &effects)
+        disarmSpaceChordIfIdleOrLocked(&next, effects: &effects)
     }
 
     private static func handleCapsLockToggled(
@@ -1127,6 +1181,7 @@ enum GestureStateMachine {
         // Caps Lock never latches `nonTriggerModifierHeld`; toggling it only
         // invalidates an active double-tap candidate (and ON invalidates toggle tap).
         invalidateDoubleTapCandidate(&next, effects: &effects)
+        disarmSpaceChordIfIdleOrLocked(&next, effects: &effects)
         if isOn {
             invalidateToggleTapCandidateIfHeld(&next, effects: &effects)
         }
@@ -1137,12 +1192,14 @@ enum GestureStateMachine {
         effects: inout [GestureEffect]
     ) {
         invalidateDoubleTapOrToggleCandidate(&next, effects: &effects)
+        disarmSpaceChordIfIdleOrLocked(&next, effects: &effects)
     }
 
     private static func handleSpaceDown(
         _ next: inout GestureMachineState,
         effects: inout [GestureEffect],
         isTriggerPhysicallyPressed: Bool,
+        isRecentTyping: Bool,
         now: TimeInterval
     ) {
         // Bare Space during Gap invalidates the double-tap candidate FIRST,
@@ -1214,7 +1271,8 @@ enum GestureStateMachine {
             guard next.config.mode == .hold,
                   !next.suppressNextTriggerUp,
                   !next.externalRecordingActive,
-                  !isTriggerPhysicallyPressed else {
+                  !isTriggerPhysicallyPressed,
+                  !isRecentTyping else {
                 return
             }
             next.spaceKeyDown = true

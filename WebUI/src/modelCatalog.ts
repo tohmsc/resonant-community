@@ -62,3 +62,70 @@ const SHARED_WEIGHTS: Record<string, string> = {
 export function sharedWeightsOf(meetingId: string): string | null {
   return SHARED_WEIGHTS[meetingId] ?? null;
 }
+
+export type SpeechBackend = "parakeet" | "nemotron" | "qwen3" | "cohere" | "bark";
+
+const SPEECH_BACKENDS: Record<string, SpeechBackend> = {
+  "parakeet-tdt-0.6b-v3": "parakeet",
+  "parakeet-unified-en-1120": "parakeet",
+  "parakeet-ultra-0.6b": "parakeet",
+  "nemotron-streaming-en-1120": "nemotron",
+  "nemotron-3.5-transcribe-lite": "nemotron",
+  "nemotron-unified-multilingual-int8": "nemotron",
+  "qwen3-asr-0.6b": "qwen3",
+  "cohere-transcribe-q8": "cohere",
+  "bark-3.0-clean": "bark",
+  parakeet: "parakeet",
+  parakeetUltra: "parakeet",
+  nemotron35Lite: "nemotron",
+  qwen3: "qwen3",
+  cohere: "cohere",
+};
+
+const MEETING_BACKEND_BY_WEIGHTS: Record<string, string> = Object.fromEntries(
+  Object.entries(SHARED_WEIGHTS).map(([meetingId, weightsId]) => [weightsId, meetingId]),
+);
+
+/** The meeting backend id that shares `dictationId`'s weights, or null. */
+export function meetingBackendOf(dictationId: string): string | null {
+  return MEETING_BACKEND_BY_WEIGHTS[dictationId] ?? null;
+}
+
+/** The typed engine backend for a catalog dictation or meeting id, or null if unknown. */
+export function speechBackendOf(modelId: string): SpeechBackend | null {
+  return SPEECH_BACKENDS[modelId] ?? null;
+}
+
+/** "~600 MB", "1,300 MB", "~1.3 GB", "1,3 GB" → megabytes (0 when unsized). */
+export function parseSizeLabelMB(label: string): number {
+  const m = /([\d.,]+)\s*(MB|GB)\b/i.exec(label);
+  if (!m) return 0;
+  let num = m[1];
+  if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(num)) {
+    num = num.replace(/,/g, "");
+  } else {
+    num = num.replace(",", ".");
+  }
+  const n = Number.parseFloat(num);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return /gb/i.test(m[2]) ? Math.round(n * 1000) : Math.round(n);
+}
+
+export interface DownloadSlotInput {
+  id: string;
+  sizeLabel: string;
+  isDownloaded: boolean;
+}
+
+/** Combined MB still to download across dictation + meeting, deduplicating shared weights. */
+export function combinedDownloadMB(
+  dictation: DownloadSlotInput | null,
+  meeting: DownloadSlotInput | null,
+): number {
+  const dictMB = dictation && !dictation.isDownloaded ? parseSizeLabelMB(dictation.sizeLabel) : 0;
+  const meetMB = meeting && !meeting.isDownloaded ? parseSizeLabelMB(meeting.sizeLabel) : 0;
+  const shares = Boolean(dictation && meeting && sharedWeightsOf(meeting.id) === dictation.id);
+  if (!shares) return dictMB + meetMB;
+  if (dictation!.isDownloaded || meeting!.isDownloaded) return 0;
+  return Math.max(dictMB, meetMB);
+}

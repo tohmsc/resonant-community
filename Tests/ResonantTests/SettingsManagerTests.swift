@@ -518,4 +518,30 @@ final class SettingsManagerTests: XCTestCase {
         XCTAssertFalse(settings.cloudPersonalizationExamplesEnabled)
         XCTAssertFalse(settings.effectiveCloudPersonalizationExamplesEnabled)
     }
+
+    func testPrimedLanguagesNormalizeAndCycleCleanly() {
+        XCTAssertEqual(
+            SettingsManager.normalizePrimedLanguages(["auto", " EN ", "de", "en", "fr"]),
+            ["en", "de"]
+        )
+        XCTAssertEqual(
+            SettingsManager.normalizePrimedLanguages(["  ", "AUTO"]),
+            []
+        )
+
+        let settings = SettingsManager.shared
+        let originalLang = settings.transcriptionLanguage
+        let originalPrimed = settings.primedLanguages
+        defer {
+            settings.transcriptionLanguage = originalLang
+            settings.primedLanguages = originalPrimed
+        }
+
+        settings.primedLanguages = ["en", "de"]
+        settings.transcriptionLanguage = "auto"
+
+        XCTAssertEqual(settings.cycleActiveLanguage(), "en")
+        XCTAssertEqual(settings.cycleActiveLanguage(), "de")
+        XCTAssertEqual(settings.cycleActiveLanguage(), "auto")
+    }
 }

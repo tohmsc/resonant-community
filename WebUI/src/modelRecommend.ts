@@ -168,22 +168,141 @@ function reasonFor(m: SpeechModelLike, lang: string | null | undefined): string 
   return m.isDownloaded ? `${why} Already on ${thisDevice()}.` : why;
 }
 
-function recommend<M extends SpeechModelLike>(models: M[], lang: string | null | undefined): Recommendation<M> | null {
-  const ranked = models
-    .map((m, i) => ({ m, i, s: fitScore(m, lang) }))
+// ── primed languages ──────────────────────────────────────────────────────
+// You can prime up to two languages you switch between (say English and German).
+// Recommendations then need a model that covers both, and a model that can't is
+// flagged, so a German sentence never lands in an English-only model.
+
+/** At most two primed language codes: trimmed, lowercased, no "auto", no repeats. */
+export function normalizePrimedLanguages(codes?: readonly (string | null | undefined)[] | null): string[] {
+  const out: string[] = [];
+  for (const raw of codes ?? []) {
+    const c = String(raw ?? "").trim().toLowerCase();
+    if (!c || c === "auto" || out.includes(c)) continue;
+    out.push(c);
+    if (out.length === 2) break;
+  }
+  return out;
+}
+
+/** Every concrete language you dictate in: the active one (unless Auto-detect), then the primed ones. */
+export function effectiveTargetLanguages(activeLanguage?: string | null, primedLanguages?: readonly string[] | null): string[] {
+  const out: string[] = [];
+  const add = (code: string | null | undefined) => {
+    const c = normalizeLanguage(code);
+    if (c !== "auto" && !out.includes(c)) out.push(c);
+  };
+  add(activeLanguage);
+  for (const p of normalizePrimedLanguages(primedLanguages)) add(p);
+  return out;
+}
+
+/** Can this model transcribe every one of `codes` ("auto" means it must detect the language)? */
+export function modelSupportsAllLanguages(m: SpeechModelLike, codes: readonly string[]): boolean {
+  return codes.every((c) => modelSupportsLanguage(m, c));
+}
+
+/** The codes a model must cover: Auto-detect (when active) plus every target language. */
+function requiredLanguages(activeLanguage?: string | null, primedLanguages?: readonly string[] | null): string[] {
+  const targets = effectiveTargetLanguages(activeLanguage, primedLanguages);
+  return normalizeLanguage(activeLanguage) === "auto" && targets.length > 0 ? ["auto", ...targets] : targets;
+}
+
+/** "English", "English and German". */
+function joinLabels(codes: readonly string[]): string {
+  const labels = codes.map((c) => languageLabel(c));
+  return labels.length <= 1 ? (labels[0] ?? "") : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+}
+
+function rank<M extends SpeechModelLike>(models: M[], score: (m: M) => number) {
+  return models
+    .map((m, i) => ({ m, i, s: score(m) }))
     .filter((x) => x.s > -Infinity)
-    .sort((a, b) => b.s - a.s || Number(b.m.isDownloaded) - Number(a.m.isDownloaded) || a.i - b.i);
+    .sort(
+      (a, b) =>
+        Number(isBeta(a.m)) - Number(isBeta(b.m))
+        || b.s - a.s
+        || Number(b.m.isDownloaded) - Number(a.m.isDownloaded)
+        || a.i - b.i,
+    );
+}
+
+function recommend<M extends SpeechModelLike>(
+  models: M[],
+  lang: string | null | undefined,
+  primedLanguages?: readonly string[] | null,
+): Recommendation<M> | null {
+  const required = requiredLanguages(lang, primedLanguages);
+  // Two or more languages to cover (or Auto-detect plus one): the model must handle all of them.
+  if (required.length > 1) {
+    const ranked = rank(models, (m) =>
+      modelSupportsAllLanguages(m, required) ? required.reduce((sum, c) => sum + fitScore(m, c), 0) : -Infinity,
+    );
+    const best = ranked[0];
+    if (best) {
+      const targets = required.filter((c) => c !== "auto");
+      const why = `Covers ${joinLabels(targets)}${required.includes("auto") ? " and detects which one you speak" : ""}, so you can switch without changing models.`;
+      return {
+        model: best.m,
+        reason: best.m.isDownloaded ? `${why} Already on ${thisDevice()}.` : why,
+        alternatives: ranked.slice(1, 3).map((x) => x.m),
+      };
+    }
+    // Nothing covers every primed language: fall back to the active one alone.
+  }
+  const ranked = rank(models, (m) => fitScore(m, lang));
   const best = ranked[0];
   if (!best) return null;
   return { model: best.m, reason: reasonFor(best.m, lang), alternatives: ranked.slice(1, 3).map((x) => x.m) };
 }
 
-/** The best dictation model for the spoken language, or null when none covers it. */
-export function recommendDictationModels<M extends DictationModel>(models: M[], lang: string | null | undefined): Recommendation<M> | null {
-  return recommend(models, lang);
+/** The best dictation model for the spoken language (and any primed languages), or null when none covers it. */
+export function recommendDictationModel<M extends DictationModel>(
+  models: M[],
+  activeLanguage: string | null | undefined,
+  primedLanguages?: readonly string[] | null,
+): Recommendation<M> | null {
+  return recommend(models, activeLanguage, primedLanguages);
 }
 
-/** The best meeting transcription model for the spoken language, or null when none covers it. */
-export function recommendMeetingModel<M extends MeetingModel>(models: M[], lang: string | null | undefined): Recommendation<M> | null {
-  return recommend(models, lang);
+/** Older name for {@link recommendDictationModel}. */
+export const recommendDictationModels = recommendDictationModel;
+
+/** The best meeting transcription model for the spoken language (and any primed languages), or null when none covers it. */
+export function recommendMeetingModel<M extends MeetingModel>(
+  models: M[],
+  activeLanguage: string | null | undefined,
+  primedLanguages?: readonly string[] | null,
+): Recommendation<M> | null {
+  return recommend(models, activeLanguage, primedLanguages);
+}
+
+/** One plain sentence when `model` can't handle the language you'll speak next or a
+ *  language you primed (an English-only model with German primed, say); null when it fits. */
+export function dictationModelLanguageWarning(
+  model: SpeechModelLike | null | undefined,
+  activeLanguage: string | null | undefined,
+  best?: Recommendation<SpeechModelLike> | null,
+  primedLanguages?: readonly string[] | null,
+): string | null {
+  if (!model) return null;
+  const required = requiredLanguages(activeLanguage, primedLanguages);
+  const missing = required.filter((c) => !modelSupportsLanguage(model, c));
+  if (missing.length === 0) return null;
+  const name = model.displayName.replace(/\s*\(beta\)\s*/i, "").trim();
+  const missingLangs = missing.filter((c) => c !== "auto");
+  const missingAuto = missing.includes("auto");
+  let text = isEnglishOnly(model) && missingLangs.length
+    ? `${name} only understands English, so ${joinLabels(missingLangs)} won’t come out right`
+    : missingLangs.length
+      ? `${name} doesn’t support ${joinLabels(missingLangs)}`
+      : `${name} can’t detect the language on its own`;
+  if (missingLangs.length && missingAuto) text += " and can’t detect the language on its own";
+  text += ".";
+  if (best && best.model.id !== model.id) {
+    const targets = required.filter((c) => c !== "auto");
+    const bestName = best.model.displayName.replace(/\s*\(beta\)\s*/i, "").trim();
+    text += ` ${bestName} covers ${joinLabels(targets) || "every language"}${required.includes("auto") ? " with Auto-detect" : ""}.`;
+  }
+  return text;
 }

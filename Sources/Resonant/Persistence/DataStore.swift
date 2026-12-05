@@ -552,6 +552,7 @@ final class DataStore {
     func saveChanges() -> Bool {
         guard let ctx = context else { return false }
         do {
+            try preSaveHookForTesting?("main_context_save_changes")
             try Self.saveContext(ctx, operation: "main_context_save_changes")
             return true
         } catch {
@@ -884,6 +885,7 @@ final class DataStore {
                     do {
                         for entry in expiredMeetings {
                             try Self.stageMeetingFiles(
+                                meetingID: entry.id,
                                 markdownPath: entry.markdownPath,
                                 originalTranscriptPath: entry.originalTranscriptPath,
                                 refinedTranscriptPath: entry.refinedTranscriptPath,
@@ -1093,6 +1095,7 @@ final class DataStore {
                     let stageError: Error? = await Task.detached(priority: .utility) {
                         do {
                             try Self.stageMeetingFiles(
+                                meetingID: meeting.id,
                                 markdownPath: snapshot.markdownPath,
                                 originalTranscriptPath: snapshot.originalTranscriptPath,
                                 refinedTranscriptPath: snapshot.refinedTranscriptPath,
@@ -1331,6 +1334,7 @@ final class DataStore {
                         for snapshot in meetingSnapshots {
                             handledMeetingIDs.insert(snapshot.id)
                             try Self.stageMeetingFiles(
+                                meetingID: snapshot.id,
                                 markdownPath: snapshot.markdownPath,
                                 originalTranscriptPath: snapshot.originalTranscriptPath,
                                 refinedTranscriptPath: snapshot.refinedTranscriptPath,
@@ -1483,6 +1487,7 @@ final class DataStore {
     /// Throws on any non-ENOENT directory-listing or staging error without finalizing deletion
     /// so the caller can roll back cleanly.
     nonisolated static func stageMeetingFiles(
+        meetingID: UUID? = nil,
         markdownPath: String?,
         originalTranscriptPath: String? = nil,
         refinedTranscriptPath: String? = nil,
@@ -1583,6 +1588,25 @@ final class DataStore {
             try staging.stageFile(at: url)
         }
 
+        if let meetingID {
+            let recoveredAudioDir = appSupportRoot.appendingPathComponent("meetings-recovered/audio", isDirectory: true)
+            if fileManager.fileExists(atPath: recoveredAudioDir.path) {
+                let recoveredEntries = try fileManager.contentsOfDirectory(
+                    at: recoveredAudioDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )
+                let prefix = "\(meetingID.uuidString.lowercased())-"
+                for url in recoveredEntries.sorted(by: { $0.path < $1.path }) {
+                    guard url.lastPathComponent.lowercased().hasPrefix(prefix) else { continue }
+                    let standardized = url.standardizedFileURL.path
+                    if protectedFiles.contains(url) { continue }
+                    guard seenStandardizedPaths.insert(standardized).inserted else { continue }
+                    try staging.stageFile(at: url)
+                }
+            }
+        }
+
         // 3. Handle journaled superseded overlays via identity-verified staging (preserving
         //    replacements and never deleting unverified occupants when `fileIdentity == nil`).
         for entry in pendingCleanupJournalEntries {
@@ -1652,6 +1676,7 @@ final class DataStore {
         )
         do {
             try stageMeetingFiles(
+                meetingID: meetingID,
                 markdownPath: markdownPath,
                 originalTranscriptPath: originalTranscriptPath,
                 refinedTranscriptPath: refinedTranscriptPath,

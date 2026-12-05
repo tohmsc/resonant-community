@@ -98,6 +98,15 @@ final class DictationManager {
         }.value
     }
 
+    /// Lets in-flight dictation respect a live language switch (e.g. clicking
+    /// the bottom pill language chip while recording before release/transcribe).
+    func updateCaptureLanguageIfRecording(_ language: String) {
+        guard captureTranscriber != nil else { return }
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return }
+        captureLanguage = trimmed
+    }
+
     // MARK: - Recording
 
     @discardableResult
@@ -157,6 +166,7 @@ final class DictationManager {
         latencyLogger: DictationLatencyLogger? = nil,
         onCaptureStopped: (() -> Void)? = nil,
         onModelWaitBegan: (() -> Void)? = nil,
+        onModelWaitEnded: (() -> Void)? = nil,
         recordingRetention: DictationRecordingRetentionPolicy = .recoverable,
         effectiveEndUptime: TimeInterval? = nil,
         effectiveDuration: TimeInterval? = nil
@@ -177,6 +187,7 @@ final class DictationManager {
                 latencyLogger: latencyLogger,
                 onCaptureStopped: onCaptureStopped,
                 onModelWaitBegan: onModelWaitBegan,
+                onModelWaitEnded: onModelWaitEnded,
                 recordingRetention: recordingRetention,
                 recordedDurationOverride: effectiveDuration,
                 effectiveEndUptime: effectiveEndUptime
@@ -205,7 +216,8 @@ final class DictationManager {
         duration: TimeInterval,
         targetApplication: NSRunningApplication?,
         latencyLogger: DictationLatencyLogger? = nil,
-        onModelWaitBegan: (() -> Void)? = nil
+        onModelWaitBegan: (() -> Void)? = nil,
+        onModelWaitEnded: (() -> Void)? = nil
     ) async throws -> TranscriptionResult {
         if let activePipeline {
             return try await activePipeline.task.value
@@ -223,6 +235,7 @@ final class DictationManager {
                 latencyLogger: latencyLogger,
                 onCaptureStopped: nil,
                 onModelWaitBegan: onModelWaitBegan,
+                onModelWaitEnded: onModelWaitEnded,
                 recordingRetention: .recoverable,
                 acquireRecording: { url },
                 recordedDurationOverride: duration,
@@ -254,6 +267,7 @@ final class DictationManager {
         latencyLogger: DictationLatencyLogger?,
         onCaptureStopped: (() -> Void)?,
         onModelWaitBegan: (() -> Void)? = nil,
+        onModelWaitEnded: (() -> Void)? = nil,
         recordingRetention: DictationRecordingRetentionPolicy,
         acquireRecording: (() async throws -> URL?)? = nil,
         recordedDurationOverride: TimeInterval? = nil,
@@ -345,8 +359,7 @@ final class DictationManager {
         // stop-time waits for it cleanly instead of racing a duplicate self-load.
         if !transcriber.isLoaded, transcriber.id == modelRegistry.active?.id {
             if !modelRegistry.preparationState.isPreparing, transcriber.isDownloaded {
-                Task { try? await self.modelRegistry.prepareActive(source: .dictationStart, joinInFlight: true) }
-                await Task.yield()
+                _ = modelRegistry.ensureActivePreparationStarted(source: .dictationStart)
             }
             if modelRegistry.preparationState.isPreparing {
                 onModelWaitBegan?()
@@ -362,7 +375,29 @@ final class DictationManager {
                     try? await Task.sleep(nanoseconds: DictationModelReadinessPolicy.pollIntervalNanoseconds)
                 }
                 latencyLogger?.mark("modelWaitEnd")
+                try cancellationToken.check()
             }
+            if !transcriber.isLoaded {
+                let preparationFailed: Bool
+                if case .failed = modelRegistry.preparationState {
+                    preparationFailed = true
+                } else {
+                    preparationFailed = false
+                }
+                if modelRegistry.preparationState.isPreparing || preparationFailed {
+                    lastCaptureDiagnostics = estimatedCaptureDiagnostics
+                    lastCaptureWallDurationSeconds = duration
+                    if recordingRetention == .recoverable,
+                       FileManager.default.fileExists(atPath: url.path) {
+                        lastFailedRecordingStash = FailedRecordingStash(url: url, duration: duration)
+                    }
+                    throw TranscriberError.notLoaded
+                }
+            }
+        }
+        if transcriber.isLoaded {
+            try cancellationToken.check()
+            onModelWaitEnded?()
         }
         let canonicalSamples: [Float]?
         do {

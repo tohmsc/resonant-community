@@ -33,6 +33,7 @@ extension Defaults.Keys {
     // Model
     static let selectedModelId       = Key<String>("selectedModelId", default: "parakeet-tdt-0.6b-v3", suite: AppDefaults.suite)
     static let transcriptionLanguage = Key<String>("transcriptionLanguage", default: "auto", suite: AppDefaults.suite)
+    static let primedLanguages       = Key<[String]>("primedLanguages", default: [], suite: AppDefaults.suite)
 
     // Text processing
     static let removeFillersEnabled      = Key<Bool>("removeFillersEnabled",      default: true, suite: AppDefaults.suite)
@@ -88,6 +89,7 @@ extension Defaults.Keys {
     static let recoverableDictationIssueNoticesEnabled = Key<Bool>("recoverableDictationIssueNoticesEnabled", default: false, suite: AppDefaults.suite)
     static let dictationOrbHue           = Key<Double>("dictationOrbHue",         default: 0.60, suite: AppDefaults.suite)
     static let bottomPillLayout          = Key<String>("bottomPillLayout",        default: BottomPillLayout.classic.rawValue, suite: AppDefaults.suite)
+    static let glassPillClearGlass       = Key<Bool>("glassPillClearGlass",       default: false, suite: AppDefaults.suite)
     static let glassOrbSize              = Key<String>("glassOrbSize",            default: GlassOrbSize.medium.rawValue, suite: AppDefaults.suite)
     static let glassOrbTint              = Key<String>("glassOrbTint",            default: GlassOrbTint.clear.rawValue, suite: AppDefaults.suite)
     static let glassOrbOpacity           = Key<Double>("glassOrbOpacity",         default: 1.0, suite: AppDefaults.suite)
@@ -338,6 +340,7 @@ final class SettingsManager {
         "hotkeyDoubleTapLockEnabled",
         "selectedModelId",
         "transcriptionLanguage",
+        "primedLanguages",
         "removeFillersEnabled",
         "removeFalseStartsEnabled",
         "itnEnabled",
@@ -380,6 +383,7 @@ final class SettingsManager {
         "recoverableDictationIssueNoticesEnabled",
         "dictationOrbHue",
         "bottomPillLayout",
+        "glassPillClearGlass",
         "glassOrbSize",
         "glassOrbTint",
         "glassOrbOpacity",
@@ -503,7 +507,43 @@ final class SettingsManager {
 
     // Model
     var selectedModelId: String          { didSet { Defaults[.selectedModelId]       = selectedModelId } }
-    var transcriptionLanguage: String    { didSet { Defaults[.transcriptionLanguage] = transcriptionLanguage } }
+    var transcriptionLanguage: String {
+        didSet {
+            Defaults[.transcriptionLanguage] = transcriptionLanguage
+            NotificationCenter.default.post(name: .languageSettingsChanged, object: nil)
+        }
+    }
+    var primedLanguages: [String] {
+        didSet {
+            let normalized = Self.normalizePrimedLanguages(primedLanguages)
+            if normalized != primedLanguages {
+                primedLanguages = normalized
+                return
+            }
+            Defaults[.primedLanguages] = normalized
+            NotificationCenter.default.post(name: .languageSettingsChanged, object: nil)
+        }
+    }
+
+    var activePrimedLanguageFallback: String? {
+        primedLanguages.first
+    }
+
+    /// Cycles the active dictation language across Auto and the user's primed languages.
+    @discardableResult
+    func cycleActiveLanguage() -> String {
+        let cycle = ["auto"] + primedLanguages
+        guard cycle.count > 1 else { return transcriptionLanguage }
+        let normalizedCurrent = transcriptionLanguage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let next: String
+        if let idx = cycle.firstIndex(of: normalizedCurrent) {
+            next = cycle[(idx + 1) % cycle.count]
+        } else {
+            next = cycle[1]
+        }
+        transcriptionLanguage = next
+        return next
+    }
 
     // Text processing
     var removeFillersEnabled: Bool       { didSet { Defaults[.removeFillersEnabled]     = removeFillersEnabled } }
@@ -706,6 +746,12 @@ final class SettingsManager {
     /// live dictation indicator to either the bottom pill, menu bar, or micro panel.
     var dictationIndicatorStyle: DictationIndicatorStyle {
         didSet {
+            // Only the offered indicator can be chosen, whoever asks.
+            let offered = IndicatorOffering.dictationStyle(dictationIndicatorStyle)
+            guard dictationIndicatorStyle == offered else {
+                dictationIndicatorStyle = offered
+                return
+            }
             Defaults[.dictationIndicatorStyle] = dictationIndicatorStyle.rawValue
             if !isSyncingDictationIndicator {
                 isSyncingDictationIndicator = true
@@ -717,6 +763,17 @@ final class SettingsManager {
             }
             NotificationCenter.default.post(name: .dictationIndicatorStyleChanged, object: nil)
         }
+    }
+    /// Copies the indicator choices to `…BeforeGlass` keys the first time a
+    /// glass-only build runs, before anything overwrites them.
+    private static func rememberIndicatorChoicesBeforeGlass(style: String) {
+        guard IndicatorOffering.glassOnly else { return }
+        let suite = AppDefaults.suite
+        guard suite.object(forKey: "indicatorChoicesBeforeGlassSaved") == nil else { return }
+        suite.set(style, forKey: "dictationIndicatorStyleBeforeGlass")
+        suite.set(Defaults[.bottomPillLayout], forKey: "bottomPillLayoutBeforeGlass")
+        suite.set(Defaults[.meetingIndicatorStyle], forKey: "meetingIndicatorStyleBeforeGlass")
+        suite.set(true, forKey: "indicatorChoicesBeforeGlassSaved")
     }
 
     /// Resolves the dictation indicator style at launch:
@@ -751,7 +808,37 @@ final class SettingsManager {
 
     /// Bottom Pill sub-option: how much the pill shows while recording.
     var bottomPillLayout: BottomPillLayout {
-        didSet { Defaults[.bottomPillLayout] = bottomPillLayout.rawValue }
+        didSet {
+            let offered = IndicatorOffering.pillLayout(bottomPillLayout)
+            guard bottomPillLayout == offered else {
+                bottomPillLayout = offered
+                return
+            }
+            Defaults[.bottomPillLayout] = bottomPillLayout.rawValue
+        }
+    }
+
+    /// Beta, off by default: the Glass pill on clear glass, with ink that
+    /// follows the system appearance, instead of dark glass. Kept on this
+    /// Mac only. See `GlassPillFeatureFlag` for what else can turn it on.
+    var glassPillClearGlass: Bool {
+        didSet { Defaults[.glassPillClearGlass] = glassPillClearGlass }
+    }
+
+    /// True once the toggle has been used on this Mac. Until then the key
+    /// is absent and a remote flag may decide.
+    var hasExplicitGlassPillClearGlassPreference: Bool {
+        Self.hasExplicitGlassPillClearGlassPreference(in: AppDefaults.suite)
+    }
+
+    /// Looks in what is stored, not at what `object(forKey:)` answers:
+    /// Defaults registers every key's default with the suite, so that
+    /// answers `false` for a key nobody has ever written.
+    nonisolated static func hasExplicitGlassPillClearGlassPreference(
+        in suite: UserDefaults,
+        domain: String = AppRuntime.defaultsSuiteName
+    ) -> Bool {
+        suite.persistentDomain(forName: domain)?["glassPillClearGlass"] != nil
     }
 
     // Glass Orb customization (only read while the Glass Orb style is active).
@@ -1333,6 +1420,11 @@ final class SettingsManager {
     /// A display preference for this Mac, so it doesn't roam with the workspace.
     var meetingIndicatorStyle: MeetingIndicatorStyle {
         didSet {
+            let offered = IndicatorOffering.meetingStyle(meetingIndicatorStyle)
+            guard meetingIndicatorStyle == offered else {
+                meetingIndicatorStyle = offered
+                return
+            }
             Defaults[.meetingIndicatorStyle] = meetingIndicatorStyle.rawValue
             guard meetingIndicatorStyle != oldValue else { return }
             NotificationCenter.default.post(name: .meetingIndicatorStyleChanged, object: nil)
@@ -1627,6 +1719,11 @@ final class SettingsManager {
         hotkeyDoubleTapLockEnabled = Defaults[.hotkeyDoubleTapLockEnabled]
         selectedModelId          = Defaults[.selectedModelId]
         transcriptionLanguage   = Defaults[.transcriptionLanguage]
+        let initialPrimedLanguages = Self.normalizePrimedLanguages(Defaults[.primedLanguages])
+        primedLanguages          = initialPrimedLanguages
+        if Defaults[.primedLanguages] != initialPrimedLanguages {
+            Defaults[.primedLanguages] = initialPrimedLanguages
+        }
         removeFillersEnabled     = Defaults[.removeFillersEnabled]
         removeFalseStartsEnabled = Defaults[.removeFalseStartsEnabled]
         itnEnabled               = Defaults[.itnEnabled]
@@ -1676,11 +1773,18 @@ final class SettingsManager {
             storedStyleRaw: storedIndicatorStyleRaw,
             storedLegacyAtBottom: storedLegacyAtBottom
         )
-        dictationIndicatorStyle = resolvedIndicatorStyle
-        dictationIndicatorAtBottom = (resolvedIndicatorStyle == .bottomPill)
+        // What you had picked before this version is kept aside, once, so it
+        // can come back if the other indicators do.
+        Self.rememberIndicatorChoicesBeforeGlass(
+            style: storedIndicatorStyleRaw.isEmpty ? resolvedIndicatorStyle.rawValue : storedIndicatorStyleRaw
+        )
+        let offeredIndicatorStyle = IndicatorOffering.dictationStyle(resolvedIndicatorStyle)
+        dictationIndicatorStyle = offeredIndicatorStyle
+        dictationIndicatorAtBottom = (offeredIndicatorStyle == .bottomPill)
         recoverableDictationIssueNoticesEnabled = Defaults[.recoverableDictationIssueNoticesEnabled]
         dictationOrbHue          = Defaults[.dictationOrbHue]
-        bottomPillLayout         = BottomPillLayout(rawValue: Defaults[.bottomPillLayout]) ?? .classic
+        bottomPillLayout         = IndicatorOffering.pillLayout(BottomPillLayout(rawValue: Defaults[.bottomPillLayout]) ?? .classic)
+        glassPillClearGlass      = Defaults[.glassPillClearGlass]
         glassOrbSize             = GlassOrbSize(rawValue: Defaults[.glassOrbSize]) ?? .medium
         glassOrbTint             = GlassOrbTint(rawValue: Defaults[.glassOrbTint]) ?? .clear
         glassOrbOpacity          = GlassOrbGeometry.clampedOpacity(Defaults[.glassOrbOpacity])
@@ -1764,7 +1868,7 @@ final class SettingsManager {
         meetingEnhancementMode   = MeetingEnhancementMode(rawValue: Defaults[.meetingEnhancementMode]) ?? .automatic
         meetingDefaultTemplateID = Defaults[.meetingDefaultTemplateID]
         meetingAutoOpenEnhancedNotes = Defaults[.meetingAutoOpenEnhancedNotes]
-        meetingIndicatorStyle    = MeetingIndicatorStyle(rawValue: Defaults[.meetingIndicatorStyle]) ?? .defaultStyle
+        meetingIndicatorStyle    = IndicatorOffering.meetingStyle(MeetingIndicatorStyle(rawValue: Defaults[.meetingIndicatorStyle]) ?? .defaultStyle)
         meetingWebhookURL        = Defaults[.meetingWebhookURL]
         meetingWebhookEnabled    = Defaults[.meetingWebhookEnabled]
         meetingTranscriptEmailEnabled = Defaults[.meetingTranscriptEmailEnabled]
@@ -1819,6 +1923,7 @@ final class SettingsManager {
         Defaults[.hotkeyDoubleTapLockEnabled] = hotkeyDoubleTapLockEnabled
         Defaults[.selectedModelId] = selectedModelId
         Defaults[.transcriptionLanguage] = transcriptionLanguage
+        Defaults[.primedLanguages] = primedLanguages
         Defaults[.removeFillersEnabled] = removeFillersEnabled
         Defaults[.removeFalseStartsEnabled] = removeFalseStartsEnabled
         Defaults[.itnEnabled] = itnEnabled
@@ -1861,6 +1966,11 @@ final class SettingsManager {
         Defaults[.recoverableDictationIssueNoticesEnabled] = recoverableDictationIssueNoticesEnabled
         Defaults[.dictationOrbHue] = dictationOrbHue
         Defaults[.bottomPillLayout] = bottomPillLayout.rawValue
+        // Written only once chosen: while the key is absent a remote flag
+        // may still decide (`GlassPillFeatureFlag`).
+        if glassPillClearGlass || hasExplicitGlassPillClearGlassPreference {
+            Defaults[.glassPillClearGlass] = glassPillClearGlass
+        }
         Defaults[.glassOrbSize] = glassOrbSize.rawValue
         Defaults[.glassOrbTint] = glassOrbTint.rawValue
         Defaults[.glassOrbOpacity] = glassOrbOpacity
@@ -2563,6 +2673,17 @@ final class SettingsManager {
     private nonisolated static func normalizedHotkeyAlternates(_ triggers: [HotkeyTrigger], excluding primary: HotkeyTrigger) -> [HotkeyTrigger] {
         HotkeyTrigger.deduplicated(triggers.filter { $0 != primary })
     }
+
+    nonisolated static func normalizePrimedLanguages(_ codes: [String]) -> [String] {
+        var result: [String] = []
+        for raw in codes {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty, trimmed != "auto", !result.contains(trimmed) else { continue }
+            result.append(trimmed)
+            if result.count == 2 { break }
+        }
+        return result
+    }
 }
 
 private extension String {
@@ -2607,5 +2728,6 @@ extension Notification.Name {
     static let contextMetadataEnabledChanged = Notification.Name("contextMetadataEnabledChanged")
     static let cloudProcessingEnabledChanged = Notification.Name("cloudProcessingEnabledChanged")
     static let workspaceRoamingSettingsChanged = Notification.Name("workspaceRoamingSettingsChanged")
+    static let languageSettingsChanged = Notification.Name("languageSettingsChanged")
     static let onboardingCompleted = Notification.Name("onboardingCompleted")
 }

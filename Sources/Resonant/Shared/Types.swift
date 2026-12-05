@@ -8,6 +8,30 @@ enum DictationMode: String, Codable, Sendable {
     case command
 }
 
+/// Which indicators this version offers. It ships one look: the Glass pill
+/// for dictation and the glass tab on the screen edge for meetings. Every
+/// other indicator is still in the code, just not offered: set `glassOnly`
+/// to false to bring the whole museum back.
+enum IndicatorOffering {
+    /// True in the app. Under XCTest it starts false so the parked indicators
+    /// keep their tests; `IndicatorOfferingTests` turns it on to test the gate.
+    nonisolated(unsafe) static var glassOnly =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            && NSClassFromString("XCTestCase") == nil
+
+    static func dictationStyle(_ style: DictationIndicatorStyle) -> DictationIndicatorStyle {
+        glassOnly ? .bottomPill : style
+    }
+
+    static func pillLayout(_ layout: BottomPillLayout) -> BottomPillLayout {
+        glassOnly ? .glass : layout
+    }
+
+    static func meetingStyle(_ style: MeetingIndicatorStyle) -> MeetingIndicatorStyle {
+        glassOnly ? .screenEdge : style
+    }
+}
+
 enum DictationIndicatorStyle: String, Codable, CaseIterable, Sendable {
     /// Default dictation indicator for new installs and users who have never picked one.
     static let defaultStyle: DictationIndicatorStyle = .bottomPill
@@ -142,6 +166,15 @@ enum BottomPillLayout: String, Codable, CaseIterable, Sendable {
     case classic
     /// Orb, mic glyph and timer only.
     case minimal
+    /// Liquid Glass. The model maker's logo, a waveform that follows your
+    /// voice, and the state icon. No words.
+    case glass
+
+    /// Layouts with no room for the command agent's name and note: those
+    /// show in a chip above the pill instead.
+    var hidesCommandThinkingDetail: Bool {
+        self == .minimal || self == .glass
+    }
 }
 
 enum HotkeyTrigger: Hashable, Equatable {

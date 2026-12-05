@@ -8,12 +8,12 @@ import Foundation
 struct WebCompanionModeStateMachine: Sendable, Equatable {
 
     enum Mode: String, Sendable, Equatable, CaseIterable {
-        case dock                    // the edge tab
-        case dockOpen = "dock-open"  // the tab widened on hover
-        case detect                  // "Meeting detected" card above the tab
-        case panel                   // full-height notes panel on the right edge
+        case dock                    // compact floating pill
+        case dockOpen = "dock-open"  // legacy alias normalized to .dock
+        case detect                  // compact "Meeting detected" card
+        case panel                   // compact control popover anchored at pill Y
 
-        /// The edge tab, narrow or widened.
+        /// The edge pill, narrow or legacy alias.
         var isTab: Bool { self == .dock || self == .dockOpen }
     }
 
@@ -48,12 +48,11 @@ struct WebCompanionModeStateMachine: Sendable, Equatable {
     }
 
     enum Layout {
-        // The page pads 6pt on every side so its own shadow isn't clipped.
-        static let dock = CGSize(width: 54, height: 60) // 48pt tab + 6pt shadow room
-        static let dockOpen = CGSize(width: 422, height: 60)
-        static let detect = CGSize(width: 372, height: 152) // docked tab + tooltip stacked above it + shadow room
-        static let panelWidth: CGFloat = 392
-        static let panelInset: CGFloat = 6
+        static let dock = CGSize(width: 264, height: 44)
+        static let dockOpen = CGSize(width: 264, height: 44)
+        static let detect = CGSize(width: 340, height: 96)
+        static let panel = CGSize(width: 280, height: 220)
+        static let panelInset: CGFloat = 12
     }
 
     /// Where the tab sits until you drag it: 62% of the way up the screen.
@@ -94,7 +93,7 @@ struct WebCompanionModeStateMachine: Sendable, Equatable {
             // The host's close handler records the collapse itself.
             return Transition(kind: .closeToDock, previousMode: previous, mode: .dock, shouldAnimate: !previous.isTab, userExpandedChoiceDelta: nil)
         }
-        let next = Mode(rawValue: raw) ?? .dock
+        let next: Mode = (raw == "dock-open") ? .dock : (Mode(rawValue: raw) ?? .dock)
         let tabResize = previous.isTab && next.isTab
         let delta: Bool?
         if tabResize {
@@ -117,31 +116,37 @@ struct WebCompanionModeStateMachine: Sendable, Equatable {
     /// the tab's baseline so it holds the tab and the tooltip above it, clamped
     /// down inside `visibleFrame` when the tab is near the top edge.
     static func frame(for mode: Mode, visibleFrame visible: CGRect, dockFraction: Double) -> CGRect {
+        let minY = min(visible.minY + Layout.panelInset, visible.maxY)
         switch mode {
         case .dock, .dockOpen:
-            let size = mode == .dock ? Layout.dock : Layout.dockOpen
+            let size = Layout.dock
+            let y = dockY(in: visible, height: size.height, dockFraction: dockFraction)
+            let maxY = max(minY, visible.maxY - size.height - Layout.panelInset)
             return CGRect(
-                x: visible.maxX - size.width,
-                y: dockY(in: visible, height: size.height, dockFraction: dockFraction),
+                x: visible.maxX - size.width - Layout.panelInset,
+                y: min(max(y, minY), maxY),
                 width: size.width,
                 height: size.height
             )
         case .detect:
             let size = Layout.detect
-            let tabY = dockY(in: visible, height: Layout.dock.height, dockFraction: dockFraction)
-            let clampedY = min(max(tabY, visible.minY), visible.maxY - size.height - Layout.panelInset)
+            let y = dockY(in: visible, height: size.height, dockFraction: dockFraction)
+            let maxY = max(minY, visible.maxY - size.height - Layout.panelInset)
             return CGRect(
-                x: visible.maxX - size.width,
-                y: clampedY,
+                x: visible.maxX - size.width - Layout.panelInset,
+                y: min(max(y, minY), maxY),
                 width: size.width,
                 height: size.height
             )
         case .panel:
+            let size = Layout.panel
+            let y = dockY(in: visible, height: Layout.dock.height, dockFraction: dockFraction)
+            let maxY = max(minY, visible.maxY - size.height - Layout.panelInset)
             return CGRect(
-                x: visible.maxX - Layout.panelWidth - Layout.panelInset,
-                y: visible.minY + Layout.panelInset,
-                width: Layout.panelWidth,
-                height: visible.height - Layout.panelInset * 2
+                x: visible.maxX - size.width - Layout.panelInset,
+                y: min(max(y, minY), maxY),
+                width: size.width,
+                height: size.height
             )
         }
     }

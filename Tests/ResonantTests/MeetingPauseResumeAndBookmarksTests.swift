@@ -87,7 +87,7 @@ final class MeetingPauseResumeAndBookmarksTests: XCTestCase {
             secondsSinceLastUtterance: 300,
             recordingDuration: 600,
             calendarPastEndGrace: true,
-            pendingStopStartedAt: now.addingTimeInterval(-30),
+            pendingStopStartedAt: now.addingTimeInterval(-(MeetingAutoStopEvaluator.strongPendingStopGrace - 5)),
             now: now,
             isPaused: true
         )
@@ -101,7 +101,7 @@ final class MeetingPauseResumeAndBookmarksTests: XCTestCase {
             secondsSinceLastUtterance: 300,
             recordingDuration: 600,
             calendarPastEndGrace: true,
-            pendingStopStartedAt: now.addingTimeInterval(-MeetingAutoStopEvaluator.pendingStopGrace),
+            pendingStopStartedAt: now.addingTimeInterval(-MeetingAutoStopEvaluator.strongPendingStopGrace),
             now: now,
             isPaused: true
         )

@@ -16,6 +16,8 @@
 .md-top .scr-back { margin: 0 0 0 calc(-1 * var(--s-1)); }
 /* The last icon's ink (the gear) ends on the 720px column's right edge, like the feed's gear. */
 .md-acts { display: inline-flex; align-items: center; gap: 2px; margin-right: -8px; }
+.md-continue { margin-right: 6px; }
+.md-rec-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; margin-right: 6px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--live-text); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
 .md-ia, .md-acts .row-act { all: unset; box-sizing: border-box; width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--ink-3); background: none; box-shadow: none; }
 .md-ia:hover, .md-acts .row-act:hover, .md-acts .row-act[data-popup-open] { color: var(--ink); background: var(--line); }
 .md-ia.danger:hover { color: var(--live-text); }
@@ -279,3 +281,12 @@ button.md-cite:hover { color: var(--ink); background: var(--bg); box-shadow: ins
 /* Windows: Segoe UI Variable's descenders sit lower than SF Pro's, so a 1.0 line box
    with overflow hidden clipped "g" and "y" in chip labels. Give the label a 16px line. */
 .platform-win .md-chip-n { line-height: 16px; }
+
+/* Inline live-recording bar in the meeting workspace */
+.md-live { display: grid; gap: 10px; margin-top: var(--s-5); padding: 12px 14px; border-radius: 12px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line-2); }
+.md-live-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.md-live-status { font: 600 12.5px var(--sans); color: var(--ink); }
+.md-live-time { font: 500 12.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.md-live-top .mp-mic { margin: 0; }
+.md-live-acts { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.md-live .mp-notes { background: var(--bg); min-height: 88px; }

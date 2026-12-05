@@ -289,4 +289,301 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertFalse(queuedMainTaskRanAfterTeardown.withLock { $0 })
         XCTAssertNil(weakContext, "Context must be released once the queued teardown block completes")
     }
+
+    // MARK: - Shutdown CoreML/MPSGraph race prevention
+
+    @available(macOS 15.0, *)
+    func testAppTerminationGateAbortsInferenceBackendsBeforeModelPrediction() async throws {
+        defer { AppTerminationGate.resetForTesting() }
+
+        AppTerminationGate.resetForTesting()
+        XCTAssertFalse(AppTerminationGate.isTerminating)
+
+        AppTerminationGate.markTerminating()
+        XCTAssertTrue(AppTerminationGate.isTerminating)
+
+        let nemotronBackend = MeetingNemotron35LiteBackend()
+        do {
+            _ = try await nemotronBackend.transcribeSegments([0.1, 0.2], locale: Locale(identifier: "en"))
+            XCTFail("Expected CancellationError when AppTerminationGate is active")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let cohereBackend = MeetingCohereBackend()
+        do {
+            _ = try await cohereBackend.transcribeSegments([0.1, 0.2], locale: Locale(identifier: "en"))
+            XCTFail("Expected CancellationError when AppTerminationGate is active")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        AppTerminationGate.resetForTesting()
+        XCTAssertFalse(AppTerminationGate.isTerminating)
+    }
+
+    @MainActor
+    func testEndSessionForTerminationQuiescesAndTracksHungBackgroundInferenceTasks() async throws {
+        defer { AppTerminationGate.resetForTesting() }
+
+        // Case A: Responsive task exits before termination deadline -> quiesced == true
+        let responsiveWriter = try MeetingSessionWriter(sessionID: UUID())
+        let responsiveManager = MeetingRecorderManager()
+        let responsiveEngine = MeetingTranscriptionEngine()
+        let responsiveBackend = TerminationTestBackend()
+        XCTAssertTrue(responsiveManager.configureForStopTesting(writer: responsiveWriter, engine: responsiveEngine))
+        let responsiveTask = Task.detached {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        responsiveEngine.configureForTeardownTesting(micBackend: responsiveBackend, micTranscriberTask: responsiveTask)
+        responsiveManager.terminationTeardownPolicyForTesting = .finalize(
+            flushTimeout: .milliseconds(50),
+            cancelGrace: .milliseconds(250)
+        )
+
+        let cleanQuiesce = await responsiveManager.prepareForApplicationTermination()
+        XCTAssertTrue(cleanQuiesce)
+        XCTAssertFalse(responsiveManager.hasUnexitedBackgroundInferenceTasks)
+        XCTAssertTrue(responsiveBackend.didTearDown)
+        await responsiveWriter.deleteFile()
+
+        // Case B: Non-cooperative hung thread blocks beyond cancelGrace -> reports not quiesced and avoids premature tearDown
+        let hungWriter = try MeetingSessionWriter(sessionID: UUID())
+        let hungManager = MeetingRecorderManager()
+        let hungEngine = MeetingTranscriptionEngine()
+        let hungBackend = TerminationTestBackend()
+        let semaphore = DispatchSemaphore(value: 0)
+        let entered = expectation(description: "hung inference entered")
+        XCTAssertTrue(hungManager.configureForStopTesting(writer: hungWriter, engine: hungEngine))
+        let hungTask = Task.detached {
+            entered.fulfill()
+            // Simulate a non-cooperative blocking CoreML call off-main without emitting async-semaphore warning.
+            Self.waitSyncOnSemaphore(semaphore)
+        }
+        hungEngine.configureForTeardownTesting(micBackend: hungBackend, micTranscriberTask: hungTask)
+        hungManager.terminationTeardownPolicyForTesting = .finalize(
+            flushTimeout: .milliseconds(20),
+            cancelGrace: .milliseconds(30)
+        )
+        await fulfillment(of: [entered], timeout: 2)
+
+        let hungQuiesce = await hungManager.prepareForApplicationTermination()
+        XCTAssertFalse(hungQuiesce)
+        XCTAssertTrue(hungManager.hasUnexitedBackgroundInferenceTasks)
+        XCTAssertFalse(hungBackend.didTearDown)
+
+        semaphore.signal()
+        let drained = await hungBackend.waitForTearDown(timeoutSeconds: 2.0)
+        XCTAssertTrue(drained)
+        XCTAssertFalse(hungManager.hasUnexitedBackgroundInferenceTasks)
+        await hungWriter.deleteFile()
+    }
+
+    @MainActor
+    func testAppStateNeedsDeferredTerminationPreparesMarkerAndQuiesces() async throws {
+        defer {
+            AppTerminationGate.resetForTesting()
+            InterruptedMeetingMarkerStore.clear()
+        }
+        InterruptedMeetingMarkerStore.clear()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CrashRegressionTermination-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        XCTAssertFalse(appState.needsDeferredTermination)
+
+        let manager = try XCTUnwrap(appState.meetingRecorderManager)
+        let sessionID = UUID()
+        manager.debugBeginSyntheticRecordingForTesting(sessionID: sessionID)
+        XCTAssertTrue(appState.needsDeferredTermination)
+
+        let readiness = await appState.prepareForApplicationTermination(timeout: .seconds(2))
+        XCTAssertTrue(readiness.allInferenceQuiesced)
+        XCTAssertTrue(AppTerminationGate.isTerminating)
+        XCTAssertEqual(InterruptedMeetingMarkerStore.loadValid()?.meetingID, sessionID)
+        XCTAssertFalse(appState.needsDeferredTermination)
+    }
+
+    @MainActor
+    func testNeedsDeferredTerminationRemainsTrueWhileBackgroundInferenceLingers() async throws {
+        defer { AppTerminationGate.resetForTesting() }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CrashRegressionLingering-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+
+        let manager = try XCTUnwrap(appState.meetingRecorderManager)
+        let writer = try MeetingSessionWriter(sessionID: UUID())
+        let engine = MeetingTranscriptionEngine()
+        let backend = TerminationTestBackend()
+        let semaphore = DispatchSemaphore(value: 0)
+        let entered = expectation(description: "hung inference entered")
+        XCTAssertTrue(manager.configureForStopTesting(writer: writer, engine: engine))
+        let hungTask = Task.detached {
+            entered.fulfill()
+            Self.waitSyncOnSemaphore(semaphore)
+        }
+        engine.configureForTeardownTesting(micBackend: backend, micTranscriberTask: hungTask)
+        manager.terminationTeardownPolicyForTesting = .finalize(
+            flushTimeout: .milliseconds(20),
+            cancelGrace: .milliseconds(30)
+        )
+        await fulfillment(of: [entered], timeout: 2)
+
+        await manager.endSession(forTermination: true)
+        XCTAssertFalse(manager.isRecording)
+        XCTAssertFalse(manager.isFinalizing)
+        XCTAssertTrue(manager.hasUnexitedBackgroundInferenceTasks)
+        XCTAssertTrue(appState.needsDeferredTermination, "Idle recorder must still defer termination while CoreML inference lingers")
+
+        semaphore.signal()
+        let drained = await backend.waitForTearDown(timeoutSeconds: 2.0)
+        XCTAssertTrue(drained)
+        let drainDeadline = ContinuousClock.now + .seconds(1)
+        while manager.hasUnexitedBackgroundInferenceTasks && ContinuousClock.now < drainDeadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(manager.hasUnexitedBackgroundInferenceTasks)
+        XCTAssertFalse(appState.needsDeferredTermination)
+        await writer.deleteFile()
+    }
+
+    @MainActor
+    func testPrepareForApplicationTerminationReturnsPromptlyWhenCleanupBlocks() async throws {
+        defer {
+            AppTerminationGate.resetForTesting()
+            InterruptedMeetingMarkerStore.clear()
+        }
+        InterruptedMeetingMarkerStore.clear()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CrashRegressionTimeout-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+
+        let manager = try XCTUnwrap(appState.meetingRecorderManager)
+        let writer = try MeetingSessionWriter(sessionID: UUID())
+        let engine = MeetingTranscriptionEngine()
+        let backend = TerminationTestBackend()
+        let semaphore = DispatchSemaphore(value: 0)
+        defer { semaphore.signal() }
+        let entered = expectation(description: "non-cooperative worker entered")
+        XCTAssertTrue(manager.configureForStopTesting(writer: writer, engine: engine))
+        let hungTask = Task.detached {
+            entered.fulfill()
+            Self.waitSyncOnSemaphore(semaphore)
+        }
+        engine.configureForTeardownTesting(micBackend: backend, micTranscriberTask: hungTask)
+        manager.terminationTeardownPolicyForTesting = .finalize(
+            flushTimeout: .seconds(2),
+            cancelGrace: .seconds(2)
+        )
+        await fulfillment(of: [entered], timeout: 2)
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let readiness = await appState.prepareForApplicationTermination(timeout: .milliseconds(120))
+        let elapsed = start.duration(to: clock.now)
+
+        XCTAssertFalse(readiness.allInferenceQuiesced)
+        XCTAssertTrue(AppTerminationGate.isTerminating)
+        XCTAssertLessThan(elapsed, .milliseconds(800), "Deadline must not block waiting on non-cooperative cleanup")
+        semaphore.signal()
+        _ = await backend.waitForTearDown(timeoutSeconds: 2.0)
+        await writer.deleteFile()
+    }
+
+    private nonisolated static func waitSyncOnSemaphore(_ semaphore: DispatchSemaphore) {
+        _ = semaphore.wait(timeout: .now() + .seconds(5))
+    }
+}
+
+private final class TerminationTestBackend: MeetingTranscriptionBackend, @unchecked Sendable {
+    let displayName = "TerminationTestBackend"
+    private let state = OSAllocatedUnfairLock(initialState: false)
+    private let waiters = OSAllocatedUnfairLock(initialState: [CheckedContinuation<Void, Never>]())
+
+    var didTearDown: Bool { state.withLock { $0 } }
+
+    func prepare(onStatus: @Sendable (String) -> Void) async throws {}
+    func transcribe(_ samples: [Float], locale: Locale) async throws -> String { "" }
+
+    func tearDown() async {
+        state.withLock { $0 = true }
+        let continuations = waiters.withLock {
+            let list = $0
+            $0.removeAll()
+            return list
+        }
+        continuations.forEach { $0.resume() }
+    }
+
+    func waitForTearDown(timeoutSeconds: TimeInterval) async -> Bool {
+        if didTearDown { return true }
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await withCheckedContinuation { continuation in
+                    let alreadyDone = self.state.withLock { done -> Bool in
+                        if done { return true }
+                        self.waiters.withLock { $0.append(continuation) }
+                        return false
+                    }
+                    if alreadyDone {
+                        continuation.resume()
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+    }
 }

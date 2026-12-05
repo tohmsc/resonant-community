@@ -402,6 +402,11 @@ struct MeetingSessionInfo: Sendable {
     let jsonlRelativePath: String
     let jsonlURL: URL
     var selectedTemplateID: String? = nil
+    var isContinuation: Bool = false
+    var isOfflineSyncOnly: Bool = false
+    var priorDeletionEpoch: UInt64? = nil
+    var priorSyncUpdatedAt: Date? = nil
+    var priorSourceDeviceID: String? = nil
 }
 
 /// The metadata revision and recording used by an offline transcription attempt.
@@ -440,6 +445,12 @@ struct CompletedMeetingSession: Sendable {
     let isOfflineSyncOnly: Bool
     /// Checked against the live meeting before the offline result commits.
     let mobileInput: MobileTranscriptionInput?
+    let isContinuation: Bool
+    let priorUtteranceCount: Int
+    let durationSecondsOverride: TimeInterval?
+    let priorDeletionEpoch: UInt64?
+    let priorSyncUpdatedAt: Date?
+    let priorSourceDeviceID: String?
 
     init(
         id: UUID,
@@ -458,7 +469,13 @@ struct CompletedMeetingSession: Sendable {
         selectedTemplateID: String? = nil,
         pausedDurationSeconds: TimeInterval = 0,
         isOfflineSyncOnly: Bool = false,
-        mobileInput: MobileTranscriptionInput? = nil
+        mobileInput: MobileTranscriptionInput? = nil,
+        isContinuation: Bool = false,
+        priorUtteranceCount: Int = 0,
+        durationSecondsOverride: TimeInterval? = nil,
+        priorDeletionEpoch: UInt64? = nil,
+        priorSyncUpdatedAt: Date? = nil,
+        priorSourceDeviceID: String? = nil
     ) {
         self.id = id
         self.startedAt = startedAt
@@ -477,10 +494,16 @@ struct CompletedMeetingSession: Sendable {
         self.pausedDurationSeconds = max(0, pausedDurationSeconds)
         self.isOfflineSyncOnly = isOfflineSyncOnly
         self.mobileInput = mobileInput
+        self.isContinuation = isContinuation
+        self.priorUtteranceCount = max(0, priorUtteranceCount)
+        self.durationSecondsOverride = durationSecondsOverride.map { max(0, $0) }
+        self.priorDeletionEpoch = priorDeletionEpoch
+        self.priorSyncUpdatedAt = priorSyncUpdatedAt
+        self.priorSourceDeviceID = priorSourceDeviceID
     }
 
     var durationSeconds: Double {
-        max(0, endedAt.timeIntervalSince(startedAt) - pausedDurationSeconds)
+        durationSecondsOverride ?? max(0, endedAt.timeIntervalSince(startedAt) - pausedDurationSeconds)
     }
 
     var wordCount: Int {

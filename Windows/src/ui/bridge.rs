@@ -41,8 +41,8 @@ impl From<serde_json::Error> for BridgeError {
     }
 }
 
-/// Exact 1:1 mirror of `BRIDGE_METHODS` in `WebUI/src/bridge.ts` (185 methods).
-pub const SUPPORTED_BRIDGE_METHODS: [&str; 185] = [
+/// Exact 1:1 mirror of `BRIDGE_METHODS` in `WebUI/src/bridge.ts` (187 methods).
+pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
     "home.snapshot",
     "settings.get",
     "settings.set",
@@ -51,6 +51,7 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 185] = [
     "item.copy",
     "item.delete",
     "clipboard.write",
+    "clipboard.read",
     "app.exportDiagnostics",
     "app.openCommunity",
     "app.ready",
@@ -60,6 +61,7 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 185] = [
     "meetings.today",
     "meetings.record",
     "meetings.joinAndRecord",
+    "meetings.continue",
     "meetings.stop",
     "meetings.dismiss",
     "meetings.join",
@@ -382,12 +384,21 @@ pub async fn dispatch_bridge_rpc(
         return Err(BridgeError::new("Stale window generation."));
     }
 
-    match method {
+    let analytics = Arc::clone(&state.analytics);
+    let surface_label = match surface {
+        Surface::Main => "main",
+        Surface::Companion => "companion",
+        Surface::Auth => "auth",
+        Surface::Onboarding => "onboarding",
+    };
+
+    let result = match method {
         // --- Home / App / Org / Vault / Import / Icons / Memos / Window ---
         "home.snapshot"
         | "item.copy"
         | "item.delete"
         | "clipboard.write"
+        | "clipboard.read"
         | "app.exportDiagnostics"
         | "app.openCommunity"
         | "app.ready"
@@ -500,6 +511,7 @@ pub async fn dispatch_bridge_rpc(
         "meetings.today"
         | "meetings.record"
         | "meetings.joinAndRecord"
+        | "meetings.continue"
         | "meetings.stop"
         | "meetings.dismiss"
         | "meetings.join"
@@ -579,7 +591,12 @@ pub async fn dispatch_bridge_rpc(
         | "commands.pairing.cancel" => bridge_ai_writing::handle(state, method, params).await,
 
         _ => Err(BridgeError::new(format!("Unknown bridge method '{method}'"))),
+    };
+
+    if result.is_ok() {
+        analytics.record_ui_feature_usage(surface_label, method);
     }
+    result
 }
 
 pub fn emit_surface_event(state: &AppState, event: HostEvent) {

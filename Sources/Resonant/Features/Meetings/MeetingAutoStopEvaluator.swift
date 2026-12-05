@@ -5,6 +5,7 @@ struct MeetingAutoStopEvaluator {
         case strongLifecycleEnd = "strong_lifecycle_end"
         case weakLifecycleInactivity = "weak_lifecycle_inactivity"
         case calendarInactivity = "calendar_inactivity"
+        case continuousSilence = "continuous_silence"
     }
 
     enum Decision: Equatable {
@@ -23,6 +24,8 @@ struct MeetingAutoStopEvaluator {
         let pendingStopStartedAt: Date?
         let now: Date
         let isPaused: Bool
+        let trackedAppHoldingMic: Bool
+        let continuousSilenceSeconds: TimeInterval?
 
         init(
             lifecycleSignal: MeetingContextDetector.LifecycleSignal,
@@ -33,7 +36,9 @@ struct MeetingAutoStopEvaluator {
             calendarPastEndGrace: Bool,
             pendingStopStartedAt: Date?,
             now: Date,
-            isPaused: Bool = false
+            isPaused: Bool = false,
+            trackedAppHoldingMic: Bool = true,
+            continuousSilenceSeconds: TimeInterval? = nil
         ) {
             self.lifecycleSignal = lifecycleSignal
             self.cameraActive = cameraActive
@@ -44,16 +49,29 @@ struct MeetingAutoStopEvaluator {
             self.pendingStopStartedAt = pendingStopStartedAt
             self.now = now
             self.isPaused = isPaused
+            self.trackedAppHoldingMic = trackedAppHoldingMic
+            self.continuousSilenceSeconds = continuousSilenceSeconds
         }
     }
 
     static let speechInactivityGrace: TimeInterval = 60
     /// With the call's audio silent, this much quiet from you is enough.
     static let silentCallSpeechGrace: TimeInterval = 20
-    /// The rejoin buffer: after the meeting looks closed, keep recording this
-    /// long so going straight back in (a window closed by accident, a dropped
-    /// call) keeps one recording. Returning to the meeting cancels the stop.
-    static let pendingStopGrace: TimeInterval = 45
+    /// Short rejoin buffer after explicit close signals (closed tab/app or "call ended").
+    static let strongPendingStopGrace: TimeInterval = 15
+    /// Countdown after inactivity, background ambiguity, or silence failsafe.
+    static let pendingStopGrace: TimeInterval = 30
+    /// Universal silence failsafe when both call audio and mic stay silent.
+    static let continuousSilenceThreshold: TimeInterval = 180
+
+    static func grace(for reason: StopReason) -> TimeInterval {
+        switch reason {
+        case .strongLifecycleEnd:
+            return strongPendingStopGrace
+        case .weakLifecycleInactivity, .calendarInactivity, .continuousSilence:
+            return pendingStopGrace
+        }
+    }
 
     static func evaluate(_ snapshot: Snapshot) -> Decision {
         // The meeting window or app closed: stop after the rejoin buffer, even
@@ -64,6 +82,17 @@ struct MeetingAutoStopEvaluator {
 
         if snapshot.isPaused {
             return .keepRecording
+        }
+
+        // Universal 3-minute continuous silence failsafe across all platforms.
+        if !snapshot.cameraActive,
+           snapshot.systemAudioSilent,
+           let continuousSilence = snapshot.continuousSilenceSeconds {
+            let micSilent = snapshot.secondsSinceLastUtterance.map { $0 >= continuousSilenceThreshold }
+                ?? (snapshot.recordingDuration >= continuousSilenceThreshold)
+            if continuousSilence >= continuousSilenceThreshold && micSilent {
+                return bufferedStop(.continuousSilence, snapshot)
+            }
         }
 
         if case .active = snapshot.lifecycleSignal {
@@ -87,10 +116,11 @@ struct MeetingAutoStopEvaluator {
 
     /// Stop once the rejoin buffer has run out; until then, a pending stop.
     static func bufferedStop(_ reason: StopReason, _ snapshot: Snapshot) -> Decision {
+        let requiredGrace = grace(for: reason)
         guard let pendingStopStartedAt = snapshot.pendingStopStartedAt else {
             return .pendingStop(reason)
         }
-        if snapshot.now.timeIntervalSince(pendingStopStartedAt) >= pendingStopGrace {
+        if snapshot.now.timeIntervalSince(pendingStopStartedAt) >= requiredGrace {
             return .stop(reason)
         }
         return .pendingStop(reason)
@@ -114,11 +144,14 @@ struct MeetingAutoStopEvaluator {
             return true
         }
 
-        if case .weakEndSignal = snapshot.lifecycleSignal {
+        switch snapshot.lifecycleSignal {
+        case .weakEndSignal:
             return true
+        case .ambiguous:
+            return !snapshot.trackedAppHoldingMic && snapshot.systemAudioSilent
+        case .active, .strongEndSignal:
+            return false
         }
-
-        return false
     }
 
     /// Nobody is still in the call: the camera is off and either no one has

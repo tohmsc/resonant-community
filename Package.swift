@@ -16,7 +16,7 @@ let package = Package(
         .package(url: "https://github.com/PostHog/posthog-ios.git", from: "4.1.1"),
         .package(url: "https://github.com/sindresorhus/Defaults", from: "9.0.9"),
         // Vendored 3.1.0, patched so its localized strings never touch SwiftPM's
-        // `Bundle.module`, which traps in the packaged app (Vendor/KeyboardShortcuts.md).
+        // `Bundle.module`, which traps in the packaged app (enforced by scripts/check_repo_invariants.py).
         .package(path: "Vendor/KeyboardShortcuts"),
         .package(path: "Packages/ResonantSync"),
         .package(url: "https://github.com/sindresorhus/LaunchAtLogin", from: "5.0.0"),

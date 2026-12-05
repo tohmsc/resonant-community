@@ -926,11 +926,23 @@ final class CommandWebhookSender: Sendable {
                     isAsyncAck: false
                 )
             case .asyncAck(let note):
+                let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let genericStatuses: Set<String> = [
+                    "ok", "accepted", "queued", "triggered", "received",
+                    "success", "succeeded", "started", "pending", "dispatched", "scheduled"
+                ]
+                let displayMessage: String = if let trimmedNote,
+                                                !trimmedNote.isEmpty,
+                                                !genericStatuses.contains(trimmedNote.lowercased()) {
+                    "\(trimmedNote) · \(destination.name)"
+                } else {
+                    "Sent to \(destination.name)."
+                }
                 return CommandStreamSummary(
                     ok: true,
                     statusCode: status,
                     latencyMs: latency,
-                    message: note.map { "\($0) · \(destination.name)" } ?? "Sent to \(destination.name).",
+                    message: displayMessage,
                     replyText: nil,
                     steps: [],
                     isAsyncAck: true
@@ -950,7 +962,7 @@ final class CommandWebhookSender: Sendable {
                     ok: true,
                     statusCode: status,
                     latencyMs: latency,
-                    message: "HTTP \(status) · \(validated.host)",
+                    message: "Sent to \(destination.name).",
                     replyText: nil,
                     steps: [],
                     isAsyncAck: true

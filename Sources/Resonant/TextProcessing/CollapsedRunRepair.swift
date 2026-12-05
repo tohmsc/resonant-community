@@ -591,6 +591,9 @@ enum CollapsedRunRepair {
             var preferred: [String] = []
             let chosen = Defaults[.transcriptionLanguage]
             if FragmentedWordRepair.isExplicitLanguage(chosen) { preferred.append(chosen) }
+            for primed in Defaults[.primedLanguages] where FragmentedWordRepair.isExplicitLanguage(primed) {
+                preferred.append(primed)
+            }
             preferred += Locale.preferredLanguages
             let spellCheckerList = SpellCheckSerialization.lock.withLock { () -> [String] in
                 let checker = NSSpellChecker.shared

@@ -1,4 +1,5 @@
 import AppKit
+import os
 import WebKit
 
 /// The main window: the React + Base UI interface from `WebUI/`, built to
@@ -6,12 +7,25 @@ import WebKit
 ///
 /// Set `RESONANT_WEBUI_DEV_URL=http://localhost:5178` to load the Vite dev server instead.
 enum WebMainWindow {
+    private static let log = Logger.resonant("WebMainWindow")
+
     /// The `window.webkit.messageHandlers` name every web surface talks to.
     static let scriptMessageHandlerName = "resonant"
 
-    static func bundledIndexURL() -> URL? {
-        AppResources.bundle(named: AppResources.appBundleName)?
-            .url(forResource: "index", withExtension: "html", subdirectory: "WebUIBundle")
+    static func bundledIndexURL(
+        mainBundleResourceURL: URL? = Bundle.main.resourceURL,
+        mainBundleURL: URL = Bundle.main.bundleURL,
+        executableURL: URL? = Bundle.main.executableURL
+    ) -> URL? {
+        AppResources.resourceURL(
+            forResource: "index",
+            withExtension: "html",
+            subdirectory: "WebUIBundle",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: mainBundleResourceURL,
+            mainBundleURL: mainBundleURL,
+            executableURL: executableURL
+        )
     }
 
     static func devServerURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
@@ -35,6 +49,12 @@ enum WebMainWindow {
         } else if let index = bundledIndexURL(), let url = resolvedURL(base: index, view: view, queryItems: queryItems) {
             webView.loadFileURL(url, allowingReadAccessTo: index.deletingLastPathComponent())
         } else {
+            let candidates = AppResources.candidateBundleURLs(named: AppResources.appBundleName)
+                .map { "\($0.path) [exists=\(FileManager.default.fileExists(atPath: $0.path))]" }
+                .joined(separator: ", ")
+            let viewLabel = view ?? "main"
+            let bundlePath = Bundle.main.bundleURL.path
+            log.error("Missing WebUIBundle/index.html for view=\(viewLabel, privacy: .public) mainBundle=\(bundlePath, privacy: .public) candidates=[\(candidates, privacy: .public)]")
             webView.loadHTMLString(
                 "<p style='font:13px -apple-system;padding:48px;color:#888'>The web UI bundle is missing. Run <code>npm run build</code> in WebUI/.</p>",
                 baseURL: nil
@@ -90,10 +110,14 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    func show(appState: AppState, route: WebNavigationRoute? = nil) {
+    func show(appState: AppState, route: WebNavigationRoute? = nil, activate: Bool = true) {
         if let window {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            if activate {
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate()
+            } else {
+                window.orderFront(nil)
+            }
             // Restarts observers after a close; only refreshes if already open.
             bridge?.setVisible(true)
             if let route {
@@ -156,8 +180,12 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         self.messageProxy = proxy
         self.registeredContentController = config.userContentController
 
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        if activate {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+        } else {
+            win.orderFront(nil)
+        }
         bridge.setVisible(true)
     }
 

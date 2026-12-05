@@ -401,6 +401,19 @@ extension HotkeyManager {
         handleKeyEvent(type: .keyUp, keyCode: 49, eventUptime: eventUptime)
     }
 
+    var debugRegistrationGeneration: UInt64 {
+        registrationGeneration
+    }
+
+    func debugMakeRetainedEventTapContext() -> InputCallbackContext {
+        InputCallbackContext(
+            manager: self,
+            spaceChordSuppressionState: spaceChordSuppressionState,
+            triggerDownOffMainHandler: triggerDownOffMainHandler,
+            registrationGenerationLock: sharedRegistrationGeneration
+        )
+    }
+
     var debugActiveMode: DictationMode {
         gestureState.activeMode
     }

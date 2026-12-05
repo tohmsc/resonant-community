@@ -439,7 +439,7 @@ final class MeetingFolderStore {
         entry.folderID = folderID
     }
 
-    /// SF Symbols the app no longer uses (see CLAUDE.md: never a sparkle or star icon).
+    /// SF Symbols the app no longer uses (enforced by scripts/check_repo_invariants.py).
     static func isRetiredIcon(_ name: String) -> Bool {
         name.hasPrefix("sparkle") || name.hasPrefix("star") || name == "wand.and.stars" || name == "wand.and.stars.inverse"
     }

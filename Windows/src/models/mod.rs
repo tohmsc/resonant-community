@@ -21,8 +21,9 @@ pub use diarizer::{
     extract_acoustic_voiceprint,
 };
 pub use downloader::{
-    DownloadCancelToken, DownloadError, DownloadProgress, MIN_FREE_DISK_HEADROOM_BYTES,
-    ModelDownloader, available_disk_space_bytes, ensure_disk_space_for_download,
+    DownloadCancelToken, DownloadError, DownloadPhase, DownloadProgress,
+    MIN_FREE_DISK_HEADROOM_BYTES, ModelDownloader, available_disk_space_bytes,
+    ensure_disk_space_for_download,
 };
 pub use stt::{
     ExecutionBackend, LocalSttEngine, SttTimedToken, TranscriptionOutput,

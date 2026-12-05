@@ -31,6 +31,7 @@ extension WebUIBridge {
         var hasNotes: Bool = false
         var hasTranscript: Bool = false
         var calendarEventID: String? = nil
+        var canContinue: Bool? = nil
         var filedReason: String? = nil
         var replyText: String? = nil
         var commandSteps: [String]? = nil
@@ -315,6 +316,7 @@ extension WebUIBridge {
                 hasNotes: item.kind == .meeting && item.metadata["hasNotes"] == "1",
                 hasTranscript: item.kind == .meeting && item.metadata["hasTranscript"] == "1",
                 calendarEventID: item.kind == .meeting ? (item.metadata["calendarEventID"]).flatMap { $0.isEmpty ? nil : $0 } : nil,
+                canContinue: item.kind == .meeting ? item.metadata["canContinue"].map { $0 == "1" } : nil,
                 replyText: item.kind == .command ? (item.metadata["commandReply"]).flatMap { $0.isEmpty ? nil : $0 } : nil,
                 commandSteps: decodedSteps
             )
@@ -899,7 +901,7 @@ extension WebUIBridge {
         switch key {
         case "showInDock": settings.showInDock = value
         case "launchAtLogin": settings.launchAtLogin = value
-        case "betaUpdates": settings.betaTesterEnabled = value
+        case "betaUpdates": appState.setBetaTesterEnabled(value)
         case "dictationAtBottom": settings.dictationIndicatorAtBottom = value
         default: break
         }

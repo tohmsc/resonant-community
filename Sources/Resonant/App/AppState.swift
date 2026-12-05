@@ -26,7 +26,7 @@ final class AppState {
     }
 
     private struct PendingMeetingAutoStop {
-        let meeting: MeetingContextDetector.DetectedMeeting
+        let meeting: MeetingContextDetector.DetectedMeeting?
         let reason: MeetingAutoStopEvaluator.StopReason
         let startedAt: Date
     }
@@ -116,7 +116,7 @@ final class AppState {
     let recoveryStore: RecoveryStore
     let meetingPromptNotifier = MeetingPromptNotifier()
     let wordLearnPromptNotifier = WordLearnPromptNotifier()
-    let meetingWebhookSender = MeetingWebhookSender()
+    let meetingWebhookSender: MeetingWebhookSender
     let calendarHintSource = EventKitMeetingCalendarHintSource()
     let ambientContextCollector: AmbientContextCollector
     let mcpManager: MCPManager
@@ -157,6 +157,7 @@ final class AppState {
     let subscriptionAccess: any SubscriptionAccessing
     @ObservationIgnored let microphoneLidObserver = MicrophoneLidObserver()
     @ObservationIgnored private let meetingContextDetector: MeetingContextDetector
+    var currentDetectedMeeting: MeetingContextDetector.DetectedMeeting? { meetingContextDetector.currentMeeting }
 
     // MARK: - Mutable state
 
@@ -222,6 +223,7 @@ final class AppState {
         let appName: String?
         let bundleId: String?
         let expectedSessionID: UUID?
+        let originatingFinalizationRetirement: CaptureFinalizationRetirement?
     }
 
     private var recordingPreselectedText: String?
@@ -229,6 +231,7 @@ final class AppState {
     private var pendingSelectionTransformUndo: PendingSelectionTransformUndo?
     private var pendingUnclearSelectionChoice: PendingUnclearSelectionChoice?
     private var selectionFollowUpGeneration: UInt64 = 0
+    private var selectionFollowUpOwningProcessingGeneration: UInt64?
     @ObservationIgnored private var activeSelectionFollowUpTask: Task<Void, Never>?
     @ObservationIgnored private var notchTargetContextRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var preloadedHotContextTask: Task<ContextExtractor.HotContext, Never>?
@@ -519,9 +522,10 @@ final class AppState {
     private(set) var meetingCalendarDataVersion: Int = 0
     private(set) var activeMeetingRefinementIDs: Set<UUID> = []
     private(set) var meetingRefinementErrors: [UUID: String] = [:]
-    @ObservationIgnored private var cancelledMeetingRefinementIDs: Set<UUID> = []
+    @ObservationIgnored private(set) var cancelledMeetingRefinementIDs: Set<UUID> = []
     @ObservationIgnored private var distributedRefinementObserver: NSObjectProtocol?
     var pendingAutoOpenMeetingID: UUID?
+    private(set) var activeProcessingMeetingID: UUID?
     private(set) var lastSavedMeetingID: UUID?
     let meetingFolderStore = MeetingFolderStore.shared
     let meetingTemplateStore = MeetingTemplateStore.shared
@@ -535,14 +539,28 @@ final class AppState {
         folderStore: meetingFolderStore
     )
     /// 100% offline, login-free Wi-Fi/AWDL peer-to-peer sync with paired iPhones.
-    @ObservationIgnored lazy var localMeetingSyncManager = LocalMeetingSyncManager(
-        settingsManager: settingsManager,
-        dataStore: dataStore,
-        archiveWriter: archiveWriter,
-        feedManager: feedManager,
-        dictionaryStore: dictionaryStore,
-        meetingRecorderManager: meetingRecorderManager
-    )
+    @ObservationIgnored lazy var localMeetingSyncManager: LocalMeetingSyncManager = {
+        let manager = LocalMeetingSyncManager(
+            settingsManager: settingsManager,
+            dataStore: dataStore,
+            archiveWriter: archiveWriter,
+            feedManager: feedManager,
+            dictionaryStore: dictionaryStore,
+            meetingRecorderManager: meetingRecorderManager
+        )
+        manager.onMeetingDeletedByPeer = { [weak self] meetingID in
+            guard let self else { return }
+            self.cancelMeetingContinuationCompetingTasks(for: meetingID)
+            InterruptedMeetingMarkerStore.clearIfMatching(meetingID: meetingID)
+            if let recorder = self.meetingRecorderManager,
+               recorder.activeSession?.id == meetingID {
+                self.meetingNoteAutosaver.stop(for: recorder.notepad)
+            }
+        }
+        return manager
+    }()
+    /// Test hook to pause tombstoned continuation cleanup while holding per-meeting sync lock.
+    @ObservationIgnored var beforeTombstonedContinuationCleanupForTesting: (@Sendable () async -> Void)?
     @ObservationIgnored private var granolaSyncTask: Task<Void, Never>?
     @ObservationIgnored private var activeMeetingInitialFolderID: [UUID: String] = [:]
     @ObservationIgnored private var activeMeetingInitialPinned: [UUID: Bool] = [:]
@@ -554,6 +572,7 @@ final class AppState {
     @ObservationIgnored private var meetingStartOwnership = CaptureStartAttemptOwnership()
     private var startingRecordingWatchdog: Task<Void, Never>?
     @ObservationIgnored private let launchCoordinator = AppLaunchCoordinator()
+    @ObservationIgnored private var postOnboardingAIWarmupTask: Task<Void, Never>?
     nonisolated static let modelWarmingNoticeTitle = "Warming up local model…"
     @ObservationIgnored private var dictationFinalizationCommitted = false
     @ObservationIgnored private var memoFinalizationCommitted = false
@@ -565,6 +584,11 @@ final class AppState {
     /// The signed-in session each meeting started under; its completion
     /// email goes to that account only.
     @ObservationIgnored private var meetingAuthSessionAtStart: [UUID: UUID?] = [:]
+    @ObservationIgnored private var continuationPriorEndedAt: [UUID: Date?] = [:]
+    @ObservationIgnored private var continuationStartDeletionEpoch: [UUID: UInt64] = [:]
+    @ObservationIgnored private var continuationBaselineRevision: [UUID: (updatedAt: Date, sourceDeviceID: String?)] = [:]
+    @ObservationIgnored private var activeSessionStartDeletionEpoch: [UUID: UInt64] = [:]
+    @ObservationIgnored private var lastAutoStoppedMeetingID: UUID?
     @ObservationIgnored private let journalGenerationDebouncer = KeyedTaskDebouncer<Date>()
     @ObservationIgnored private let memoDistillationDebouncer = KeyedTaskDebouncer<UUID>()
     @ObservationIgnored private let memoTitleDebouncer = KeyedTaskDebouncer<UUID>()
@@ -592,7 +616,7 @@ final class AppState {
     @ObservationIgnored private var pendingMeetingAutoStop: PendingMeetingAutoStop? {
         didSet {
             let deadline = pendingMeetingAutoStop.map {
-                $0.startedAt.addingTimeInterval(MeetingAutoStopEvaluator.pendingStopGrace)
+                $0.startedAt.addingTimeInterval(MeetingAutoStopEvaluator.grace(for: $0.reason))
             }
             if meetingAutoStopDeadline != deadline { meetingAutoStopDeadline = deadline }
         }
@@ -603,12 +627,16 @@ final class AppState {
     /// "Keep recording" on a closing meeting: no auto-stop for it until it's
     /// seen live again.
     @ObservationIgnored private var autoStopWaivedMeeting: MeetingContextDetector.DetectedMeeting?
+    @ObservationIgnored private var silenceFailsafeWaivedForSessionID: UUID?
+    @ObservationIgnored private var meetingAutoStopMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var pendingMeetingAutoStopRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var approvedMeetingAutoStopReason: MeetingAutoStopEvaluator.StopReason?
     @ObservationIgnored private var approvedMeetingAutoStopCandidate: MeetingContextDetector.MeetingEndCandidate?
     private var currentMeetingSystemTransport: MeetingAudioTransport?
     private var hasWarnedBluetoothThisSession = false
     var onMenuBarRecordingActivityChange: ((Bool) -> Void)?
+    var onLanguageSettingsChange: (() -> Void)?
+    @ObservationIgnored private var languagePrewarmTask: Task<Void, Never>?
     private(set) var lastSettingsEntryTab: SettingsTab = .dictation
     /// Tab the user came from when they drilled into the current settings tab,
     /// used to render a "Back to ..." link. Cleared automatically on the next
@@ -744,8 +772,6 @@ final class AppState {
         let task: Task<Void, Never>
     }
 
-    private static let minimumMeetingScratchpadProcessingDuration: TimeInterval = 1.2
-
     // MARK: - Init
 
     /// - Parameters: the persistence stores, for tests that need them
@@ -760,7 +786,8 @@ final class AppState {
         pasteManager injectedPasteManager: PasteManager? = nil,
         memoryExtractionTransport injectedMemoryExtractionTransport: (any MemoryHTTPTransport)? = nil,
         memoryExtractionAppleExtractor injectedMemoryExtractionAppleExtractor: AppleIntelligenceMemoryExtractor? = nil,
-        memoryExtractionLocalAIProbe injectedMemoryExtractionLocalAIProbe: MemoryExtractionRouter.LocalAIProbe? = nil
+        memoryExtractionLocalAIProbe injectedMemoryExtractionLocalAIProbe: MemoryExtractionRouter.LocalAIProbe? = nil,
+        meetingWebhookSender injectedMeetingWebhookSender: MeetingWebhookSender? = nil
     ) {
         modelRegistry = injectedModelRegistry ?? ModelRegistry()
         pasteManager = injectedPasteManager ?? PasteManager()
@@ -768,6 +795,7 @@ final class AppState {
         activityStreamWriter = injectedActivityStreamWriter ?? ActivityStreamWriter()
         archiveWriter = injectedArchiveWriter ?? ArchiveWriter()
         recoveryStore = injectedRecoveryStore ?? RecoveryStore()
+        meetingWebhookSender = injectedMeetingWebhookSender ?? MeetingWebhookSender()
         self.audioInputDeviceManager = audioInputDeviceManager ?? AudioInputDeviceManager()
         // Inline-initialized properties are ready before this body runs.
         if injectedModelRegistry == nil {
@@ -1176,6 +1204,7 @@ final class AppState {
         observeDefault(.sentryDiagnosticsConfigurationChanged) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.syncSentryRuntimeConfiguration()
+                self?.analyticsManager.syncHIPAAModeState()
             }
         }
 
@@ -1218,6 +1247,7 @@ final class AppState {
             "os_version": ProcessInfo.processInfo.operatingSystemVersionString,
             "was_quarantined": Self.appWasQuarantined(),
             "install_source": Self.installSource(),
+            "previous_session_unclean_exit": launchContext.previousSessionUncleanExit,
         ])
         if let previousVersion = launchContext.updatedFromVersion {
             analyticsManager.capture("app_updated", properties: [
@@ -1553,6 +1583,11 @@ final class AppState {
     private func runLaunchModelPreparation() async {
         guard !Task.isCancelled, !isShuttingDown else { return }
         if settingsManager.onboardingCompleted {
+            let capabilityPrewarmTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+                await AIEngineService.prewarmCapabilityCache(settings: self.settingsManager)
+            }
+            defer { capabilityPrewarmTask.cancel() }
             let prepared = await Self.executeOnboardedLaunchModelPreparation(
                 notchCoordinator: notchCoordinator,
                 isShuttingDown: { [weak self] in self?.isShuttingDown ?? true },
@@ -1581,6 +1616,9 @@ final class AppState {
                 }
             )
             guard prepared, !Task.isCancelled, !isShuttingDown else { return }
+
+            await AIEngineService.prewarmAppleDictationIfResolved(settings: settingsManager)
+            guard !Task.isCancelled, !isShuttingDown else { return }
 
             if settingsManager.hotMicEnabled {
                 // Let the ready check breathe before hot mic claims the strip.
@@ -1645,15 +1683,48 @@ final class AppState {
             guard !Task.isCancelled, !isShuttingDown else { return }
         }
         syncMeetingCalendarPromptSchedule()
+        let syncManager = localMeetingSyncManager
         let meetingRecovery = await manager.recoverOrphanedSessions(
             dataStore: dataStore,
             archiveWriter: archiveWriter,
-            onlySessionIDs: orphanedSessionIDs
+            onlySessionIDs: orphanedSessionIDs,
+            serializeMeetingMutation: { meetingID, operation in
+                await syncManager.serializeMeetingMutation(for: meetingID, operation)
+            },
+            meetingSyncGuard: { meetingID, baselineUpdatedAt, baselineSourceDeviceID in
+                let hasBlockingTombstone = syncManager.winningMeetingTombstonePredicate(
+                    for: meetingID,
+                    rowUpdatedAt: baselineUpdatedAt,
+                    rowDeletedAt: nil,
+                    rowSourceDeviceID: baselineSourceDeviceID
+                )
+                let initialDeletionEpoch = syncManager.meetingDeletionEpoch(for: meetingID)
+                let deletionEpochUnchanged = syncManager.meetingDeletionEpochMatchesPredicate(
+                    for: meetingID,
+                    expected: initialDeletionEpoch
+                )
+                let hasSupersedingPendingPeerDeletion = syncManager.pendingPeerDeletionPredicate(
+                    for: meetingID,
+                    baselineUpdatedAt: baselineUpdatedAt,
+                    baselineSourceDeviceID: baselineSourceDeviceID
+                )
+                return {
+                    !hasBlockingTombstone()
+                        && deletionEpochUnchanged()
+                        && !hasSupersedingPendingPeerDeletion()
+                }
+            },
+            currentDeletionEpoch: { meetingID in
+                syncManager.meetingDeletionEpoch(for: meetingID)
+            }
         )
         guard !Task.isCancelled, !isShuttingDown else { return }
         await feedManager.reload()
         guard !Task.isCancelled, !isShuttingDown else { return }
         if meetingRecovery.recoveredCount > 0 {
+            if let lastRecovered = meetingRecovery.recoveredSessions.last {
+                _ = await publishInterruptedMarkerIfStillValid(for: lastRecovered)
+            }
             workspaceSyncEngine.markExportNeeded()
             appleNotesSyncManager.scheduleAutoSyncAll()
             let recoveredLabel = meetingRecovery.recoveredCount == 1 ? "meeting" : "meetings"
@@ -1666,11 +1737,134 @@ final class AppState {
                 timeout: .seconds(7)
             )
         }
+        if InterruptedMeetingMarkerStore.loadValid() != nil, settingsManager.meetingRecordingEnabled {
+            await meetingContextDetector.reevaluateDetection()
+        }
+    }
+
+    @discardableResult
+    func publishInterruptedMarkerIfStillValid(
+        for recovered: MeetingRecorderManager.RecoveredSessionRecord,
+        now: Date = .now,
+        defaults: UserDefaults = AppDefaults.suite
+    ) async -> Bool {
+        guard now.timeIntervalSince(recovered.endedAt) <= InterruptedMeetingMarkerStore.maxAgeSeconds else {
+            return false
+        }
+        let meetingID = recovered.id
+        return await localMeetingSyncManager.serializeMeetingMutation(for: meetingID) { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, !self.isShuttingDown else {
+                return false
+            }
+            guard !self.localMeetingSyncManager.hasWinningMeetingTombstone(
+                for: meetingID,
+                overRowUpdatedAt: recovered.syncUpdatedAt ?? recovered.endedAt,
+                rowDeletedAt: nil,
+                rowSourceDeviceID: recovered.sourceDeviceID
+            ) else {
+                return false
+            }
+            if let expectedEpoch = recovered.deletionEpoch,
+               self.localMeetingSyncManager.meetingDeletionEpoch(for: meetingID) != expectedEpoch {
+                return false
+            }
+            var descriptor = FetchDescriptor<MeetingEntry>(
+                predicate: #Predicate { $0.id == meetingID }
+            )
+            descriptor.fetchLimit = 1
+            let liveEntry: MeetingEntry?
+            do {
+                liveEntry = try await self.dataStore.fetchInBackgroundChecked(descriptor).first
+            } catch {
+                return false
+            }
+            guard !Task.isCancelled, !self.isShuttingDown else {
+                return false
+            }
+            if let expectedEpoch = recovered.deletionEpoch,
+               self.localMeetingSyncManager.meetingDeletionEpoch(for: meetingID) != expectedEpoch {
+                return false
+            }
+            guard let live = liveEntry,
+                  live.syncDeletedAt == nil,
+                  !self.localMeetingSyncManager.hasWinningMeetingTombstone(
+                      for: meetingID,
+                      overRowUpdatedAt: live.syncUpdatedAt ?? live.endedAt ?? live.startedAt,
+                      rowDeletedAt: live.syncDeletedAt,
+                      rowSourceDeviceID: live.sourceDeviceID
+                  ),
+                  live.activeJSONLPath == nil,
+                  live.markdownPath == recovered.markdownPath,
+                  live.sourceDeviceID == recovered.sourceDeviceID,
+                  abs(live.startedAt.timeIntervalSince(recovered.startedAt)) < 0.0005,
+                  let liveEndedAt = live.endedAt,
+                  abs(liveEndedAt.timeIntervalSince(recovered.endedAt)) < 0.0005 else {
+                return false
+            }
+            switch (live.syncUpdatedAt, recovered.syncUpdatedAt) {
+            case (nil, nil):
+                break
+            case let (lhs?, rhs?):
+                guard abs(lhs.timeIntervalSince(rhs)) < 0.0005 else { return false }
+            default:
+                return false
+            }
+            let hasPendingDeletion = self.localMeetingSyncManager.pendingPeerDeletionPredicate(
+                for: meetingID,
+                baselineUpdatedAt: live.syncUpdatedAt ?? liveEndedAt,
+                baselineSourceDeviceID: live.sourceDeviceID
+            )
+            guard !hasPendingDeletion() else {
+                return false
+            }
+            InterruptedMeetingMarkerStore.save(
+                meetingID: meetingID,
+                endedAt: recovered.endedAt,
+                expectedSyncUpdatedAt: recovered.syncUpdatedAt,
+                expectedSourceDeviceID: recovered.sourceDeviceID,
+                bindRevision: true,
+                defaults: defaults
+            )
+            return true
+        }
+    }
+
+    func validatedInterruptedMeetingID(
+        now: Date = Date(),
+        defaults: UserDefaults = AppDefaults.suite
+    ) -> UUID? {
+        guard let marker = InterruptedMeetingMarkerStore.loadValid(now: now, defaults: defaults) else {
+            return nil
+        }
+        guard let entry = dataStore.meetingEntry(id: marker.meetingID),
+              entry.syncDeletedAt == nil else {
+            InterruptedMeetingMarkerStore.clearIfMatching(meetingID: marker.meetingID, defaults: defaults)
+            return nil
+        }
+        let rowUpdatedAt = entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt
+        let hasWinningTombstone = localMeetingSyncManager.hasWinningMeetingTombstone(
+            for: marker.meetingID,
+            overRowUpdatedAt: rowUpdatedAt,
+            rowDeletedAt: entry.syncDeletedAt,
+            rowSourceDeviceID: entry.sourceDeviceID
+        )
+        guard !hasWinningTombstone,
+              marker.matches(
+                  syncUpdatedAt: entry.syncUpdatedAt,
+                  sourceDeviceID: entry.sourceDeviceID,
+                  endedAt: entry.endedAt
+              ) else {
+            InterruptedMeetingMarkerStore.clearIfMatching(meetingID: marker.meetingID, defaults: defaults)
+            return nil
+        }
+        return marker.meetingID
     }
 
     private func presentMeetingCompanion(
         manager: MeetingRecorderManager,
+        detectedMeeting: MeetingContextDetector.DetectedMeeting? = nil,
         onStartDetected: @escaping () -> Void = {},
+        onStartNewDetected: (() -> Void)? = nil,
         onStartRoomMode: @escaping () -> Void = {},
         onDismissDetected: @escaping () -> Void = {},
         onClose: (() -> Void)? = nil
@@ -1685,7 +1879,9 @@ final class AppState {
                     await self?.stopMeetingRecording()
                 }
             },
+            detectedMeeting: detectedMeeting,
             onStartDetected: onStartDetected,
+            onStartNewDetected: onStartNewDetected,
             onStartRoomMode: onStartRoomMode,
             onDismissDetected: onDismissDetected,
             onTogglePause: { [weak self] in
@@ -2492,12 +2688,56 @@ final class AppState {
 
     private func presentDetectedMeetingCompanion(
         _ detectedMeeting: MeetingContextDetector.DetectedMeeting,
-        manager: MeetingRecorderManager
+        manager: MeetingRecorderManager,
+        continuableMatch: MeetingContinuationMatcher.Match? = nil
     ) {
-        meetingCompanionState.showDetected(detectedMeeting)
+        meetingCompanionState.showDetected(
+            detectedMeeting,
+            continuableMeetingID: continuableMatch?.entryID,
+            continuableMeetingTitle: continuableMatch?.title
+        )
         presentMeetingCompanion(
             manager: manager,
+            detectedMeeting: detectedMeeting,
             onStartDetected: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.meetingCompanionState.beginStarting(
+                        origin: .prompt,
+                        title: continuableMatch?.title ?? detectedMeeting.calendarHint?.title,
+                        detectedAppName: detectedMeeting.app.name,
+                        subtitle: continuableMatch != nil ? "Continuing previous meeting" : "Started from detection prompt"
+                    )
+                    self.meetingScratchpadWindowController.setExpanded(true)
+                    if let continuableMatch {
+                        let continued = await self.continueMeetingRecording(
+                            meetingID: continuableMatch.entryID,
+                            detectedApp: detectedMeeting.app,
+                            lifecycleMeeting: detectedMeeting,
+                            startOrigin: .prompt
+                        )
+                        if !continued
+                            && self.meetingRecorderManager?.isRecording != true
+                            && self.meetingRecorderManager?.isFinalizing != true {
+                            await self.startMeetingRecording(
+                                detectedApp: detectedMeeting.app,
+                                lifecycleMeeting: detectedMeeting,
+                                recordingOriginOverride: .promptAccepted,
+                                startOrigin: .prompt,
+                                allowAutoContinuation: false
+                            )
+                        }
+                    } else {
+                        await self.startMeetingRecording(
+                            detectedApp: detectedMeeting.app,
+                            lifecycleMeeting: detectedMeeting,
+                            recordingOriginOverride: .promptAccepted,
+                            startOrigin: .prompt
+                        )
+                    }
+                }
+            },
+            onStartNewDetected: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.meetingCompanionState.beginStarting(
@@ -2511,7 +2751,8 @@ final class AppState {
                         detectedApp: detectedMeeting.app,
                         lifecycleMeeting: detectedMeeting,
                         recordingOriginOverride: .promptAccepted,
-                        startOrigin: .prompt
+                        startOrigin: .prompt,
+                        allowAutoContinuation: false
                     )
                 }
             },
@@ -2520,18 +2761,40 @@ final class AppState {
                     guard let self else { return }
                     self.meetingCompanionState.beginStarting(
                         origin: .prompt,
-                        title: detectedMeeting.calendarHint?.title,
+                        title: continuableMatch?.title ?? detectedMeeting.calendarHint?.title,
                         detectedAppName: detectedMeeting.app.name,
                         subtitle: "Room Mode · Microphone only"
                     )
                     self.meetingScratchpadWindowController.setExpanded(true)
-                    await self.startMeetingRecording(
-                        detectedApp: detectedMeeting.app,
-                        lifecycleMeeting: detectedMeeting,
-                        recordingOriginOverride: .promptAccepted,
-                        startOrigin: .prompt,
-                        captureModeOverride: .room
-                    )
+                    if let continuableMatch {
+                        let continued = await self.continueMeetingRecording(
+                            meetingID: continuableMatch.entryID,
+                            detectedApp: detectedMeeting.app,
+                            lifecycleMeeting: detectedMeeting,
+                            startOrigin: .prompt,
+                            captureModeOverride: .room
+                        )
+                        if !continued
+                            && self.meetingRecorderManager?.isRecording != true
+                            && self.meetingRecorderManager?.isFinalizing != true {
+                            await self.startMeetingRecording(
+                                detectedApp: detectedMeeting.app,
+                                lifecycleMeeting: detectedMeeting,
+                                recordingOriginOverride: .promptAccepted,
+                                startOrigin: .prompt,
+                                captureModeOverride: .room,
+                                allowAutoContinuation: false
+                            )
+                        }
+                    } else {
+                        await self.startMeetingRecording(
+                            detectedApp: detectedMeeting.app,
+                            lifecycleMeeting: detectedMeeting,
+                            recordingOriginOverride: .promptAccepted,
+                            startOrigin: .prompt,
+                            captureModeOverride: .room
+                        )
+                    }
                 }
             },
             onDismissDetected: { [weak self] in
@@ -2554,6 +2817,14 @@ final class AppState {
         meetingScratchpadWindowController.setExpanded(false, animated: false)
     }
 
+    #if DEBUG
+    func wireMeetingRecorderForTesting() {
+        if let manager = meetingRecorderManager {
+            wireMeetingRecorder(manager)
+        }
+    }
+    #endif
+
     private func wireMeetingRecorder(_ manager: MeetingRecorderManager) {
         // The account a meeting or import belongs to is the one signed in when
         // it was accepted, before any async preparation (a sign-in meanwhile
@@ -2565,7 +2836,51 @@ final class AppState {
             }
         }
         manager.onSessionAborted = { [weak self] sessionID in
-            self?.meetingAuthSessionAtStart.removeValue(forKey: sessionID)
+            guard let self else { return }
+            self.meetingAuthSessionAtStart.removeValue(forKey: sessionID)
+            self.meetingBackendAtStart.removeValue(forKey: sessionID)
+            let continuationEpoch = self.continuationStartDeletionEpoch.removeValue(forKey: sessionID)
+            let activeEpoch = self.activeSessionStartDeletionEpoch.removeValue(forKey: sessionID)
+            let expectedDeletionEpoch = continuationEpoch ?? activeEpoch
+            let baselineRevision = self.continuationBaselineRevision.removeValue(forKey: sessionID)
+            if let priorEndedAt = self.continuationPriorEndedAt.removeValue(forKey: sessionID) {
+                self.meetingNoteAutosaver.stop(for: manager.notepad)
+                let baselineUpdatedAt = baselineRevision?.updatedAt ?? priorEndedAt ?? .distantPast
+                let hasBlockingTombstone = self.localMeetingSyncManager.winningMeetingTombstonePredicate(
+                    for: sessionID,
+                    rowUpdatedAt: baselineUpdatedAt,
+                    rowDeletedAt: nil,
+                    rowSourceDeviceID: baselineRevision?.sourceDeviceID
+                )
+                let deletionEpochUnchanged: @Sendable () -> Bool
+                if let expectedDeletionEpoch {
+                    deletionEpochUnchanged = self.localMeetingSyncManager.meetingDeletionEpochMatchesPredicate(
+                        for: sessionID,
+                        expected: expectedDeletionEpoch
+                    )
+                } else {
+                    deletionEpochUnchanged = { true }
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.localMeetingSyncManager.serializeMeetingMutation(for: sessionID) {
+                        _ = await self.dataStore.performBackgroundWrite { context in
+                            guard !hasBlockingTombstone(), deletionEpochUnchanged() else { return }
+                            var descriptor = FetchDescriptor<MeetingEntry>(
+                                predicate: #Predicate { $0.id == sessionID }
+                            )
+                            descriptor.fetchLimit = 1
+                            guard let entry = try? context.fetch(descriptor).first,
+                                  entry.syncDeletedAt == nil else {
+                                return
+                            }
+                            entry.activeJSONLPath = nil
+                            entry.endedAt = priorEndedAt
+                        }
+                    }
+                    self.meetingDataVersion &+= 1
+                }
+            }
         }
         manager.onCaptureStateBecameIdle = { [weak self] in
             self?.drainPendingMemoryExtractions()
@@ -2600,6 +2915,7 @@ final class AppState {
         manager.onSessionStarted = { [weak self] session in
             guard let self else { return }
             self.cancelPendingMeetingAutoStop()
+            self.silenceFailsafeWaivedForSessionID = nil
             let backendAtStart = session.transcriptionBackendAtStart
             self.meetingBackendAtStart[session.id] = backendAtStart
             if self.meetingAuthSessionAtStart.index(forKey: session.id) == nil {
@@ -2623,6 +2939,10 @@ final class AppState {
 
             let sessionID = session.id
             let startedAt = session.startedAt
+            let isContinuationSession = session.isContinuation
+            if isContinuationSession {
+                self.cancelMeetingContinuationCompetingTasks(for: sessionID)
+            }
             let detectedAppName = session.detectedApp?.name
             let suggestedTitle = session.suggestedTitle
             let jsonlRelativePath = session.jsonlRelativePath
@@ -2637,60 +2957,153 @@ final class AppState {
                 speakers: initialSpeakers,
                 captureContext: captureContext
             )
-            _ = await self.dataStore.performBackgroundWrite { context in
-                var existingDescriptor = FetchDescriptor<MeetingEntry>(
-                    predicate: #Predicate { $0.id == sessionID }
+            let expectedDeletionEpoch = session.priorDeletionEpoch
+                ?? self.continuationStartDeletionEpoch[sessionID]
+                ?? self.activeSessionStartDeletionEpoch[sessionID]
+                ?? self.localMeetingSyncManager.meetingDeletionEpoch(for: sessionID)
+            let baselineUpdatedAt: Date?
+            let baselineSourceDeviceID: String?
+            if isContinuationSession {
+                self.continuationStartDeletionEpoch[sessionID] = expectedDeletionEpoch
+                let resolvedUpdatedAt = session.priorSyncUpdatedAt
+                    ?? self.continuationBaselineRevision[sessionID]?.updatedAt
+                    ?? startedAt
+                let resolvedSourceDeviceID = session.priorSourceDeviceID
+                    ?? self.continuationBaselineRevision[sessionID]?.sourceDeviceID
+                self.continuationBaselineRevision[sessionID] = (resolvedUpdatedAt, resolvedSourceDeviceID)
+                baselineUpdatedAt = resolvedUpdatedAt
+                baselineSourceDeviceID = resolvedSourceDeviceID
+            } else {
+                baselineUpdatedAt = nil
+                baselineSourceDeviceID = nil
+            }
+            self.activeSessionStartDeletionEpoch[sessionID] = expectedDeletionEpoch
+            let hasBlockingTombstone: @Sendable () -> Bool
+            let deletionEpochUnchanged: @Sendable () -> Bool
+            if isContinuationSession, let baselineUpdatedAt {
+                hasBlockingTombstone = self.localMeetingSyncManager.winningMeetingTombstonePredicate(
+                    for: sessionID,
+                    rowUpdatedAt: baselineUpdatedAt,
+                    rowDeletedAt: nil,
+                    rowSourceDeviceID: baselineSourceDeviceID
                 )
-                existingDescriptor.fetchLimit = 1
-                let entry: MeetingEntry
-                if let existing = try? context.fetch(existingDescriptor).first {
-                    guard existing.isPrepEligible else { return }
-                    entry = existing
-                    entry.startedAt = startedAt
-                    entry.endedAt = nil
-                    entry.detectedApp = detectedAppName
-                    entry.customTitle = suggestedTitle ?? entry.customTitle
-                    entry.activeJSONLPath = jsonlRelativePath
-                } else {
-                    entry = MeetingEntry(
-                        id: sessionID,
-                        startedAt: startedAt,
-                        detectedApp: detectedAppName,
-                        customTitle: suggestedTitle,
-                        durationSeconds: 0,
-                        wordCount: 0,
-                        activeJSONLPath: jsonlRelativePath
+                deletionEpochUnchanged = self.localMeetingSyncManager.meetingDeletionEpochMatchesPredicate(
+                    for: sessionID,
+                    expected: expectedDeletionEpoch
+                )
+            } else {
+                hasBlockingTombstone = self.localMeetingSyncManager.meetingTombstonePredicate(for: sessionID)
+                deletionEpochUnchanged = { true }
+            }
+            let sessionIsOfflineSyncOnly = session.isOfflineSyncOnly
+            let persistStartedSession: @MainActor @Sendable () async -> Void = {
+                _ = await self.dataStore.performBackgroundWrite { context in
+                    var existingDescriptor = FetchDescriptor<MeetingEntry>(
+                        predicate: #Predicate { $0.id == sessionID }
                     )
-                    context.insert(entry)
-                }
-                entry.applyCaptureContext(captureContext)
-                if !initialNotes.isEmpty {
-                    entry.userNotes = initialNotes
-                }
-                if !initialPostMeetingNotes.isEmpty {
-                    entry.postMeetingNotes = initialPostMeetingNotes
-                }
-                if let templateID {
-                    entry.templateID = templateID
-                }
-                if let initialFolderID, entry.folderID == nil {
-                    entry.folderID = initialFolderID
-                }
-                if let initialPinned {
-                    entry.isPinned = initialPinned ? true : nil
-                }
-                if entry.speakerAliases.isEmpty {
-                    entry.speakerAliases = initialSpeakerAliases
+                    existingDescriptor.fetchLimit = 1
+                    let entry: MeetingEntry
+                    if let existing = try? context.fetch(existingDescriptor).first {
+                        if isContinuationSession {
+                            guard existing.syncDeletedAt == nil && !hasBlockingTombstone() && deletionEpochUnchanged() else { return }
+                            entry = existing
+                            entry.endedAt = nil
+                            entry.activeJSONLPath = jsonlRelativePath
+                            if entry.detectedApp == nil {
+                                entry.detectedApp = detectedAppName
+                            }
+                            if sessionIsOfflineSyncOnly {
+                                entry.offlineSyncOnly = true
+                            }
+                            let preservedTitle = entry.customTitle
+                            entry.applyCaptureContext(captureContext)
+                            if let preservedTitle,
+                               !preservedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                entry.customTitle = preservedTitle
+                            } else if entry.customTitle == nil {
+                                entry.customTitle = suggestedTitle
+                            }
+                        } else {
+                            guard existing.isPrepEligible else { return }
+                            entry = existing
+                            entry.startedAt = startedAt
+                            entry.endedAt = nil
+                            entry.detectedApp = detectedAppName
+                            entry.customTitle = suggestedTitle ?? entry.customTitle
+                            entry.activeJSONLPath = jsonlRelativePath
+                            entry.applyCaptureContext(captureContext)
+                        }
+                    } else {
+                        if isContinuationSession && (hasBlockingTombstone() || !deletionEpochUnchanged()) {
+                            return
+                        }
+                        entry = MeetingEntry(
+                            id: sessionID,
+                            startedAt: startedAt,
+                            detectedApp: detectedAppName,
+                            customTitle: suggestedTitle,
+                            durationSeconds: 0,
+                            wordCount: 0,
+                            activeJSONLPath: jsonlRelativePath
+                        )
+                        if sessionIsOfflineSyncOnly {
+                            entry.offlineSyncOnly = true
+                        }
+                        context.insert(entry)
+                        entry.applyCaptureContext(captureContext)
+                    }
+                    if !initialNotes.isEmpty {
+                        entry.userNotes = initialNotes
+                    }
+                    if !initialPostMeetingNotes.isEmpty {
+                        entry.postMeetingNotes = initialPostMeetingNotes
+                    }
+                    if let templateID {
+                        entry.templateID = templateID
+                    }
+                    if let initialFolderID, entry.folderID == nil {
+                        entry.folderID = initialFolderID
+                    }
+                    if let initialPinned {
+                        entry.isPinned = initialPinned ? true : nil
+                    }
+                    if entry.speakerAliases.isEmpty {
+                        entry.speakerAliases = initialSpeakerAliases
+                    }
                 }
             }
+            if isContinuationSession {
+                await self.localMeetingSyncManager.serializeMeetingMutation(for: sessionID) {
+                    await persistStartedSession()
+                }
+            } else {
+                await persistStartedSession()
+            }
             let activeEntry = self.dataStore.meetingEntry(id: sessionID)
-            self.meetingNoteAutosaver.configure(
-                sessionID: sessionID,
-                notepad: manager.notepad
-            )
-            // Webhooks go out only for the meeting's owner while signed in.
+            let canPersistNotes = self.activeSessionNotePersistPredicate(for: session)
+            let syncManager = self.localMeetingSyncManager
+            if canPersistNotes(),
+               activeEntry?.syncDeletedAt == nil,
+               activeEntry?.activeJSONLPath == jsonlRelativePath {
+                self.meetingNoteAutosaver.configure(
+                    sessionID: sessionID,
+                    notepad: manager.notepad,
+                    expectedActiveJSONLPath: jsonlRelativePath,
+                    canPersist: canPersistNotes,
+                    serializeMutation: { id, operation in
+                        await syncManager.serializeMeetingMutation(for: id, operation)
+                    }
+                )
+            } else {
+                self.meetingNoteAutosaver.stop(for: manager.notepad)
+            }
+            // Webhooks go out only for the meeting's owner while signed in, and never
+            // for strictly offline iPhone synced meetings or peer-deleted continuations.
             let ownerSessionID = self.meetingAuthSessionAtStart[session.id] ?? nil
             if self.canFireMeetingWebhooks,
+               !session.isOfflineSyncOnly,
+               activeEntry?.offlineSyncOnly != true,
+               !(isContinuationSession && (hasBlockingTombstone() || !deletionEpochUnchanged())),
                !self.settingsManager.meetingWebhookURL.isEmpty,
                ownerSessionID != nil,
                self.authManager.activeSessionID == ownerSessionID {
@@ -2716,7 +3129,7 @@ final class AppState {
                 enabled: self.settingsManager.pauseMediaWhileRecording
             )
             self.notchCoordinator.meetingDetectedApp = session.detectedApp?.name
-            self.notchCoordinator.meetingElapsed = 0
+            self.notchCoordinator.meetingElapsed = manager.effectiveRecordingElapsed()
             self.meetingCompanionState.markRecording(session: session)
             self.presentMeetingCompanion(manager: manager)
             self.applyMeetingIndicatorStyle()
@@ -2725,6 +3138,8 @@ final class AppState {
             guard let self else { return false }
             let meetingOwnerSessionID: UUID? = self.meetingAuthSessionAtStart.removeValue(forKey: completed.id) ?? nil
             self.cancelPendingMeetingAutoStop()
+            self.stopMeetingAutoStopMonitor()
+            self.silenceFailsafeWaivedForSessionID = nil
             // Capture has stopped: the notch ears go while the notes write up.
             self.applyMeetingIndicatorStyle()
             self.meetingNoteAutosaver.stop(for: manager.notepad)
@@ -2747,7 +3162,13 @@ final class AppState {
 
             // Run utterances through the standard post-processing pipeline
             // (filler removal, ITN, dictionary corrections, formatting)
-            let cleanedUtterances = await self.cleanupMeetingUtterances(completed.utterances)
+            let splitIndex = completed.isContinuation
+                ? min(completed.priorUtteranceCount, completed.utterances.count)
+                : 0
+            let priorUtterances = Array(completed.utterances.prefix(splitIndex))
+            let newUtterances = Array(completed.utterances.dropFirst(splitIndex))
+            let cleanedNewUtterances = await self.cleanupMeetingUtterances(newUtterances)
+            let cleanedUtterances = priorUtterances + cleanedNewUtterances
             self.updateMeetingScratchpadProcessing(
                 manager.notepad,
                 stage: .understandContext,
@@ -2785,7 +3206,13 @@ final class AppState {
                 selectedTemplateID: completed.selectedTemplateID,
                 pausedDurationSeconds: completed.pausedDurationSeconds,
                 isOfflineSyncOnly: completed.isOfflineSyncOnly,
-                mobileInput: completed.mobileInput
+                mobileInput: completed.mobileInput,
+                isContinuation: completed.isContinuation,
+                priorUtteranceCount: completed.priorUtteranceCount,
+                durationSecondsOverride: completed.durationSecondsOverride,
+                priorDeletionEpoch: completed.priorDeletionEpoch,
+                priorSyncUpdatedAt: completed.priorSyncUpdatedAt,
+                priorSourceDeviceID: completed.priorSourceDeviceID
             )
             self.updateMeetingScratchpadProcessing(
                 manager.notepad,
@@ -2848,211 +3275,106 @@ final class AppState {
                 status: .active
             )
 
-            let archiveEntry = MeetingEntry(
-                id: cleaned.id,
-                startedAt: cleaned.startedAt
-            )
-            archiveEntry.startedAt = cleaned.startedAt
-            archiveEntry.endedAt = cleaned.endedAt
-            archiveEntry.detectedApp = cleaned.detectedApp?.name
-            archiveEntry.customTitle = cleaned.suggestedTitle
-            archiveEntry.durationSeconds = cleaned.durationSeconds
-            archiveEntry.wordCount = cleaned.wordCount
-            archiveEntry.activeJSONLPath = nil
-            archiveEntry.userNotes = cleaned.liveNotes.isEmpty ? nil : cleaned.liveNotes
-            archiveEntry.postMeetingNotes = cleaned.postMeetingNotes.isEmpty ? nil : cleaned.postMeetingNotes
-            archiveEntry.applyCaptureContext(cleaned.captureContext)
-            archiveEntry.speakerAliases = cleaned.speakerAliases
-            archiveEntry.templateID = resolvedTemplate.id
-            archiveEntry.folderID = resolvedFolderID
-            archiveEntry.enhancedNotes = instantEnhanced.markdown
-            archiveEntry.enhancedNotesEngine = instantEnhanced.engineName
-            archiveEntry.summary = existingEntryMetadata?.summary ?? instantEnhanced.summaryLine
-            archiveEntry.actionItems = instantEnhanced.actionItems
-            archiveEntry.bookmarks = cleaned.bookmarks
-            archiveEntry.chatHistoryJSON = resolvedChatHistoryJSON
-            archiveEntry.isPinned = resolvedPinned
-            let archiveWrite = await self.archiveWriter.writeMeeting(session: cleaned, entry: archiveEntry)
+            let isContinuationSession = cleaned.isContinuation
             let meetingID = cleaned.id
-            let endedAt = cleaned.endedAt
-            let detectedApp = cleaned.detectedApp?.name
-            let customTitle = cleaned.suggestedTitle
-            let durationSeconds = cleaned.durationSeconds
-            let wordCount = cleaned.wordCount
-            let userNotes = cleaned.liveNotes.isEmpty ? nil : cleaned.liveNotes
-            let postMeetingNotes = cleaned.postMeetingNotes.isEmpty ? nil : cleaned.postMeetingNotes
-            let audioPath = archiveEntry.audioPath
-            let markdownPath = archiveEntry.markdownPath
-            let originalTranscriptPath = archiveEntry.originalTranscriptPath
-            let captureContext = cleaned.captureContext
-            let enhancedMarkdown = instantEnhanced.markdown
-            let enhancedEngine = instantEnhanced.engineName
-            let initialSummary = existingEntryMetadata?.summary ?? instantEnhanced.summaryLine
-            let actionItemsJSON = instantEnhanced.actionItems.isEmpty
-                ? nil
-                : encodeJSONCodable(instantEnhanced.actionItems)
-            let bookmarksJSON = encodeJSONCodable(cleaned.bookmarks)
-            let localDeviceIDForSession = self.localMeetingSyncManager.localDeviceID
-            let isOfflineSyncSession = cleaned.isOfflineSyncOnly
-                || existingEntryMetadata?.offlineSyncOnly == true
-                || self.localMeetingSyncManager.isActiveOfflineTranscription(meetingID: meetingID)
-            let isMeetingTombstoned = self.localMeetingSyncManager.hasMeetingTombstone(id: meetingID)
-            let input = cleaned.mobileInput
+            let resolvedTemplateID = resolvedTemplate.id
+            let synthesisPayload = FinalizeMeetingSynthesisPayload(
+                summaryLine: instantEnhanced.summaryLine,
+                enhancedMarkdown: instantEnhanced.markdown,
+                engineName: instantEnhanced.engineName,
+                actionItems: instantEnhanced.actionItems
+            )
+            let fallbackMetadata = FinalizeMeetingFallbackMetadata(
+                folderID: resolvedFolderID,
+                isPinned: resolvedPinned,
+                chatHistoryJSON: resolvedChatHistoryJSON,
+                summary: existingEntryMetadata?.summary,
+                audioPath: existingEntryMetadata?.audioPath,
+                refinedTranscriptPath: existingEntryMetadata?.refinedTranscriptPath,
+                markdownPath: existingEntryMetadata?.markdownPath,
+                originalTranscriptPath: existingEntryMetadata?.originalTranscriptPath,
+                offlineSyncOnly: existingEntryMetadata?.offlineSyncOnly == true
+            )
+            let isActiveOfflineAtDecision = self.localMeetingSyncManager.isActiveOfflineTranscription(meetingID: meetingID)
 
-            // For offline iPhone transcriptions, verify archive durability BEFORE mutating SwiftData.
-            // If archiving failed (or the meeting was deleted/tombstoned while transcribing), abort
-            // cleanly without clearing `needsRemoteTranscription` or resurrecting a deleted row.
-            if isOfflineSyncSession {
-                let archiveMarkdownFailed = markdownPath == nil
-                let archiveAudioFailed = cleaned.recordingURL != nil && !archiveWrite.didCopyRecordingToArchive
-                if isMeetingTombstoned || archiveMarkdownFailed || archiveAudioFailed {
-                    do {
-                        try DataStore.removeMeetingFiles(
-                            markdownPath: markdownPath,
-                            originalTranscriptPath: originalTranscriptPath,
-                            refinedTranscriptPath: nil,
-                            audioPath: audioPath,
-                            activeJSONLPath: nil
-                        )
-                    } catch {
-                        Self.log.error("Failed to clean up aborted offline meeting files: \(error.localizedDescription, privacy: .public)")
-                    }
-                    self.resumeMediaAfterRecording()
-                    manager.notepad.resetProcessing()
-                    return false
-                }
-            }
-
-            let mergeMeeting: @Sendable (ModelContext) -> Bool = { context in
-                var descriptor = FetchDescriptor<MeetingEntry>(
-                    predicate: #Predicate { $0.id == meetingID }
-                )
-                descriptor.fetchLimit = 1
-                let existing = try? context.fetch(descriptor).first
-                if isOfflineSyncSession {
-                    // Never resurrect a meeting that was deleted or tombstoned during transcription,
-                    // never overwrite a meeting whose audio/transcript was superseded by a newer sync,
-                    // and merge ONLY transcription-derived fields so newer live title/notes survive.
-                    guard let entry = existing,
-                          entry.syncDeletedAt == nil,
-                          entry.needsRemoteTranscription == true else {
-                        return false
-                    }
-                    if let input, !input.matches(entry) { return false }
-                    entry.wordCount = wordCount
-                    entry.durationSeconds = durationSeconds > 0 ? durationSeconds : entry.durationSeconds
-                    entry.activeJSONLPath = nil
-                    entry.markdownPath = markdownPath
-                    if entry.originalTranscriptPath == nil {
-                        entry.originalTranscriptPath = originalTranscriptPath
-                    }
-                    if let archivedAudioPath = audioPath, !archivedAudioPath.isEmpty {
-                        entry.audioPath = archivedAudioPath
-                        entry.audioOmittedByPolicy = nil
-                    } else if cleaned.recordingURL == nil {
-                        entry.audioPath = nil
-                        entry.expectedAudioSHA256 = nil
-                        entry.audioOmittedByPolicy = true
-                    }
-                    if !cleaned.speakerAliases.isEmpty {
-                        var mergedAliases = entry.speakerAliases
-                        for (k, v) in cleaned.speakerAliases where mergedAliases[k] == nil {
-                            mergedAliases[k] = v
-                        }
-                        entry.speakerAliases = mergedAliases
-                    }
-                    entry.enhancedNotes = enhancedMarkdown
-                    entry.enhancedNotesEngine = enhancedEngine
-                    entry.summary = entry.summary ?? initialSummary
-                    entry.actionItemsJSON = actionItemsJSON ?? entry.actionItemsJSON
-                    entry.offlineSyncOnly = true
-                    entry.syncUpdatedAt = Date()
-                    entry.syncDeletedAt = nil
-                    entry.sourceDeviceID = localDeviceIDForSession
-                    entry.needsRemoteTranscription = false
-                    return true
-                }
-
-                let entry: MeetingEntry
-                if let existing {
-                    entry = existing
-                } else {
-                    entry = MeetingEntry(id: meetingID, startedAt: cleaned.startedAt)
-                    context.insert(entry)
-                }
-                entry.startedAt = cleaned.startedAt
-                entry.endedAt = endedAt
-                entry.detectedApp = detectedApp
-                entry.customTitle = customTitle
-                entry.durationSeconds = durationSeconds
-                entry.wordCount = wordCount
-                entry.activeJSONLPath = nil
-                entry.userNotes = userNotes
-                entry.postMeetingNotes = postMeetingNotes
-                entry.audioPath = audioPath
-                entry.markdownPath = markdownPath
-                if entry.originalTranscriptPath == nil {
-                    entry.originalTranscriptPath = originalTranscriptPath
-                }
-                entry.applyCaptureContext(captureContext)
-                entry.speakerAliases = cleaned.speakerAliases
-                entry.templateID = resolvedTemplate.id
-                entry.folderID = resolvedFolderID ?? entry.folderID
-                entry.enhancedNotes = enhancedMarkdown
-                entry.enhancedNotesEngine = enhancedEngine
-                entry.summary = initialSummary
-                entry.actionItemsJSON = actionItemsJSON
-                entry.bookmarksJSON = cleaned.bookmarks.isEmpty ? nil : bookmarksJSON
-                entry.syncUpdatedAt = Date()
-                entry.syncDeletedAt = nil
-                entry.sourceDeviceID = localDeviceIDForSession
-                entry.needsRemoteTranscription = false
-                return true
-            }
-            let didSaveMeetingRow: Bool
-            if isOfflineSyncSession {
-                // Commit on the same actor as incoming sync edits, with no suspension between
-                // the live revision check, field merge and save.
-                if let context = self.dataStore.context, self.dataStore.saveChanges(), mergeMeeting(context) {
-                    didSaveMeetingRow = self.dataStore.saveChanges()
-                    if !didSaveMeetingRow { context.rollback() }
-                } else {
-                    didSaveMeetingRow = false
+            let finalizeOutcome: FinalizeMeetingPersistenceOutcome
+            if isContinuationSession {
+                finalizeOutcome = await self.localMeetingSyncManager.serializeMeetingMutation(for: meetingID) { @MainActor [weak self] () -> FinalizeMeetingPersistenceOutcome in
+                    guard let self else { return .failed(resetNotchUI: false) }
+                    return await self.persistMeetingFinalization(
+                        cleaned: cleaned,
+                        resolvedTemplateID: resolvedTemplateID,
+                        synthesis: synthesisPayload,
+                        fallback: fallbackMetadata,
+                        isActiveOfflineTranscriptionAtDecision: isActiveOfflineAtDecision
+                    )
                 }
             } else {
-                didSaveMeetingRow = await self.dataStore.performBackgroundWrite(mergeMeeting) ?? false
+                finalizeOutcome = await self.persistMeetingFinalization(
+                    cleaned: cleaned,
+                    resolvedTemplateID: resolvedTemplateID,
+                    synthesis: synthesisPayload,
+                    fallback: fallbackMetadata,
+                    isActiveOfflineTranscriptionAtDecision: isActiveOfflineAtDecision
+                )
             }
 
-            if !didSaveMeetingRow {
-                if isOfflineSyncSession {
-                    do {
-                        try DataStore.removeMeetingFiles(
-                            markdownPath: markdownPath,
-                            originalTranscriptPath: originalTranscriptPath,
-                            refinedTranscriptPath: nil,
-                            audioPath: audioPath,
-                            activeJSONLPath: nil
-                        )
-                    } catch {
-                        Self.log.error("Failed to clean up unsaved offline meeting files: \(error.localizedDescription, privacy: .public)")
-                    }
+            let didCopyRecordingToArchive: Bool
+            let isOfflineSyncMeeting: Bool
+            switch finalizeOutcome {
+            case .abortedTombstoned, .abortedSupersededByPeer:
+                if cleaned.shouldDeleteRecordingAfterSave, let recordingURL = cleaned.recordingURL {
+                    self.cleanupTemporaryRecording(at: recordingURL)
                 }
+                self.continuationPriorEndedAt.removeValue(forKey: meetingID)
+                self.continuationStartDeletionEpoch.removeValue(forKey: meetingID)
+                self.continuationBaselineRevision.removeValue(forKey: meetingID)
+                self.activeSessionStartDeletionEpoch.removeValue(forKey: meetingID)
+                self.meetingBackendAtStart.removeValue(forKey: meetingID)
+                self.activeProcessingMeetingID = nil
                 self.resumeMediaAfterRecording()
+                self.notchCoordinator.isMeetingRecording = false
+                self.notchCoordinator.meetingDetectedApp = nil
+                self.notchCoordinator.meetingElapsed = 0
+                self.meetingCompanionState.hide()
                 manager.notepad.resetProcessing()
                 self.meetingScratchpadWindowController.close()
+                return true
+            case .failed(let resetNotchUI):
+                self.continuationPriorEndedAt.removeValue(forKey: meetingID)
+                self.continuationStartDeletionEpoch.removeValue(forKey: meetingID)
+                self.continuationBaselineRevision.removeValue(forKey: meetingID)
+                self.activeSessionStartDeletionEpoch.removeValue(forKey: meetingID)
+                self.activeProcessingMeetingID = nil
+                self.resumeMediaAfterRecording()
+                manager.notepad.resetProcessing()
+                if resetNotchUI {
+                    self.meetingBackendAtStart.removeValue(forKey: cleaned.id)
+                    self.notchCoordinator.isMeetingRecording = false
+                    self.notchCoordinator.meetingDetectedApp = nil
+                    self.notchCoordinator.meetingElapsed = 0
+                    self.meetingCompanionState.hide()
+                    self.meetingScratchpadWindowController.close()
+                }
                 return false
+            case .saved(let copiedAudio, let offlineSync):
+                didCopyRecordingToArchive = copiedAudio
+                isOfflineSyncMeeting = offlineSync
             }
+            let wordCount = cleaned.wordCount
 
             self.meetingDataVersion &+= 1
-            self.notifyMemorySourceUpdated(type: .meeting, id: meetingID)
+            if !self.isShuttingDown {
+                self.notifyMemorySourceUpdated(type: .meeting, id: meetingID)
+            }
             let backendAtStart = self.meetingBackendAtStart.removeValue(forKey: cleaned.id)
                 ?? self.settingsManager.meetingTranscriptionBackend.rawValue
             guard let entry = self.dataStore.meetingEntry(id: meetingID) else {
+                self.activeProcessingMeetingID = nil
                 manager.notepad.resetProcessing()
                 self.meetingScratchpadWindowController.close()
                 return false
             }
-            let didCopyRecordingToArchive = archiveWrite.didCopyRecordingToArchive
             if cleaned.shouldDeleteRecordingAfterSave,
                let recordingURL = cleaned.recordingURL,
                didCopyRecordingToArchive {
@@ -3067,30 +3389,25 @@ final class AppState {
                 status: .complete,
                 detail: "Meeting saved."
             )
-            await self.ensureMinimumMeetingScratchpadProcessingDuration(manager.notepad)
+            let wasOpenedForProcessing = (self.activeProcessingMeetingID == meetingID)
+            self.activeProcessingMeetingID = nil
             self.resumeMediaAfterRecording()
             self.notchCoordinator.isMeetingRecording = false
             self.notchCoordinator.meetingDetectedApp = nil
             self.notchCoordinator.meetingElapsed = 0
             manager.notepad.resetProcessing()
-            let hasSavedTriagePrompt = await WebUIBridge.prepareSavedMeetingFiling(entry: entry, appState: self)
             self.lastSavedMeetingID = meetingID
-            self.meetingCompanionState.markSaved(wordCount: wordCount)
-            self.presentMeetingCompanion(manager: manager)
-            if self.settingsManager.meetingAutoOpenEnhancedNotes
-                && cleaned.captureContext?.recordingOrigin != .importedAudio
-                && !self.isShuttingDown
-                && !self.isClearingWorkspace {
-                self.openMeetingInWorkspace(id: meetingID)
+            self.meetingScratchpadWindowController.close()
+            if !self.isShuttingDown {
+                _ = await WebUIBridge.prepareSavedMeetingFiling(entry: entry, appState: self)
+                if !wasOpenedForProcessing
+                    && self.settingsManager.meetingAutoOpenEnhancedNotes
+                    && cleaned.captureContext?.recordingOrigin != .importedAudio
+                    && !self.isClearingWorkspace {
+                    self.openMeetingInWorkspace(id: meetingID, activate: false)
+                }
+                self.playAudioCue(.stop)
             }
-            let expectedSavedID = meetingID
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(hasSavedTriagePrompt ? 12 : 2))
-                guard self?.meetingCompanionState.phase == .saved,
-                      self?.lastSavedMeetingID == expectedSavedID else { return }
-                self?.meetingScratchpadWindowController.close()
-            }
-            self.playAudioCue(.stop)
             let speakerCount = Set(cleaned.utterances.map { $0.speaker }).count
             self.analyticsManager.capture("meeting_recording_completed", properties: [
                 "app_name": cleaned.detectedApp?.name ?? "unknown",
@@ -3104,10 +3421,13 @@ final class AppState {
                 "speaker_count": speakerCount,
                 "utterance_count": cleaned.utterances.count
             ])
+            guard !self.isShuttingDown else {
+                return true
+            }
 
             // Strictly offline iPhone synced meetings must NEVER leave the Mac (no completion
             // email via Convex, no webhooks, and no remote AI provider enhancement).
-            if !isOfflineSyncSession {
+            if !isOfflineSyncMeeting {
                 self.sendMeetingCompletionEmailIfNeeded(
                     session: cleaned,
                     entry: entry,
@@ -3136,7 +3456,7 @@ final class AppState {
 
             // Back up completed meeting to Apple Notes when auto-sync is enabled.
             // Never auto-export offline-only iPhone meetings to iCloud Notes.
-            if !isOfflineSyncSession {
+            if !isOfflineSyncMeeting {
                 self.appleNotesSyncManager.scheduleAutoSync(for: meetingID)
             }
 
@@ -3149,7 +3469,7 @@ final class AppState {
             let enhancementMode = self.settingsManager.meetingEnhancementMode
             let aiMode = self.settingsManager.aiProcessingModeEnum
             let hasAIProcessor = aiMode != .offline
-            if !isOfflineSyncSession,
+            if !isOfflineSyncMeeting,
                (enhancementMode != .local || self.settingsManager.meetingSummarizationEnabled) && hasAIProcessor {
                 self.startMeetingSummaryTask(
                     for: cleaned,
@@ -3162,12 +3482,17 @@ final class AppState {
         manager.onSessionEnded = { completed in
             _ = await finalizeMeetingSession(completed)
         }
+        manager.onSessionEndedDidPersist = { completed in
+            await finalizeMeetingSession(completed)
+        }
         manager.onImportSessionEnded = { completed in
             await finalizeMeetingSession(completed)
         }
         manager.onError = { [weak self] message in
             guard let self else { return }
             self.cancelPendingMeetingAutoStop()
+            self.stopMeetingAutoStopMonitor()
+            self.silenceFailsafeWaivedForSessionID = nil
             self.activeMeetingLifecycleContext = nil
             self.currentMeetingSystemTransport = nil
             self.hasWarnedBluetoothThisSession = false
@@ -3181,7 +3506,7 @@ final class AppState {
                 self.meetingBackendAtStart.removeValue(forKey: activeID)
             }
             self.analyticsManager.capture("meeting_recording_error", properties: [
-                "error_message": String(message.prefix(120))
+                "error_kind": AnalyticsEventSanitizer.meetingErrorKind(for: message)
             ])
             // If the fatal error landed mid-recording, the session is still
             // alive but the UI hides Stop in `.error` — finalize so the
@@ -3247,6 +3572,527 @@ final class AppState {
         }
     }
 
+    private enum FinalizeMeetingPersistenceOutcome: Sendable {
+        case abortedTombstoned
+        case abortedSupersededByPeer
+        case failed(resetNotchUI: Bool)
+        case saved(didCopyRecordingToArchive: Bool, isOfflineSyncMeeting: Bool)
+    }
+
+    private struct FinalizeMeetingFallbackMetadata: Sendable {
+        let folderID: String?
+        let isPinned: Bool?
+        let chatHistoryJSON: String?
+        let summary: String?
+        let audioPath: String?
+        let refinedTranscriptPath: String?
+        let markdownPath: String?
+        let originalTranscriptPath: String?
+        let offlineSyncOnly: Bool
+    }
+
+    private struct FinalizeMeetingSynthesisPayload: Sendable {
+        let summaryLine: String
+        let enhancedMarkdown: String
+        let engineName: String
+        let actionItems: [MeetingActionItem]
+    }
+
+    private func cleanUpTombstonedContinuationLocked(
+        meetingID: UUID,
+        expectedTombstone: LocalMeetingSyncTombstoneStore.Tombstone,
+        removeArchiveFiles: Bool,
+        writtenMarkdownPath: String?,
+        writtenOriginalPath: String?,
+        writtenAudioPath: String?
+    ) async {
+        guard localMeetingSyncManager.meetingTombstone(for: meetingID) == expectedTombstone else {
+            return
+        }
+        if let hook = beforeTombstonedContinuationCleanupForTesting {
+            await hook()
+        }
+        let tombstoneMatches = localMeetingSyncManager.meetingTombstoneMatchesPredicate(
+            for: meetingID,
+            expected: expectedTombstone
+        )
+        guard tombstoneMatches() else { return }
+        let archiveRootForCleanup = archiveWriter.appSupportRoot
+        let markdownToRemove = removeArchiveFiles ? writtenMarkdownPath : nil
+        let originalToRemove = removeArchiveFiles ? writtenOriginalPath : nil
+        let audioToRemove = removeArchiveFiles ? writtenAudioPath : nil
+        let log = Self.log
+        await Task.detached(priority: .utility) {
+            guard tombstoneMatches() else { return }
+            do {
+                try DataStore.removeMeetingFiles(
+                    meetingID: meetingID,
+                    markdownPath: markdownToRemove,
+                    originalTranscriptPath: originalToRemove,
+                    refinedTranscriptPath: nil,
+                    audioPath: audioToRemove,
+                    activeJSONLPath: nil,
+                    appSupportRoot: archiveRootForCleanup
+                )
+            } catch {
+                log.error("Failed to clean up tombstoned continuation files: \(error.localizedDescription, privacy: .public)")
+            }
+        }.value
+        _ = localMeetingSyncManager.withLockedMatchingTombstone(
+            id: meetingID,
+            expected: expectedTombstone
+        ) {
+            if let context = self.dataStore.context {
+                if context.hasChanges {
+                    _ = self.dataStore.saveChanges()
+                }
+                var descriptor = FetchDescriptor<MeetingEntry>(
+                    predicate: #Predicate { $0.id == meetingID }
+                )
+                descriptor.fetchLimit = 1
+                if let stray = try? context.fetch(descriptor).first {
+                    let strayUpdatedAt = stray.syncUpdatedAt ?? stray.endedAt ?? stray.startedAt
+                    guard stray.syncDeletedAt != nil || self.localMeetingSyncManager.hasWinningMeetingTombstone(
+                        for: meetingID,
+                        overRowUpdatedAt: strayUpdatedAt,
+                        rowDeletedAt: stray.syncDeletedAt,
+                        rowSourceDeviceID: stray.sourceDeviceID
+                    ) else {
+                        return
+                    }
+                    context.delete(stray)
+                    if !self.dataStore.saveChanges() {
+                        context.rollback()
+                    }
+                }
+            }
+            self.feedManager.remove(id: meetingID)
+        }
+    }
+
+    private func persistMeetingFinalization(
+        cleaned: CompletedMeetingSession,
+        resolvedTemplateID: String,
+        synthesis: FinalizeMeetingSynthesisPayload,
+        fallback: FinalizeMeetingFallbackMetadata,
+        isActiveOfflineTranscriptionAtDecision: Bool
+    ) async -> FinalizeMeetingPersistenceOutcome {
+        let isContinuationSession = cleaned.isContinuation
+        let meetingID = cleaned.id
+        let latestExistingEntryMetadata = dataStore.meetingEntry(id: meetingID)
+        let baselineUpdatedAt = cleaned.priorSyncUpdatedAt
+            ?? continuationBaselineRevision[meetingID]?.updatedAt
+            ?? latestExistingEntryMetadata?.syncUpdatedAt
+            ?? latestExistingEntryMetadata?.endedAt
+            ?? cleaned.startedAt
+        let baselineSourceDeviceID = cleaned.priorSourceDeviceID
+            ?? continuationBaselineRevision[meetingID]?.sourceDeviceID
+            ?? latestExistingEntryMetadata?.sourceDeviceID
+        let hasBlockingTombstone: @Sendable () -> Bool = localMeetingSyncManager.winningMeetingTombstonePredicate(
+            for: meetingID,
+            rowUpdatedAt: baselineUpdatedAt,
+            rowDeletedAt: nil,
+            rowSourceDeviceID: baselineSourceDeviceID
+        )
+        let expectedDeletionEpoch = cleaned.priorDeletionEpoch ?? continuationStartDeletionEpoch[meetingID]
+        let deletionEpochUnchanged: @Sendable () -> Bool
+        if let expectedDeletionEpoch {
+            deletionEpochUnchanged = localMeetingSyncManager.meetingDeletionEpochMatchesPredicate(
+                for: meetingID,
+                expected: expectedDeletionEpoch
+            )
+        } else {
+            deletionEpochUnchanged = { true }
+        }
+
+        if isContinuationSession,
+           let observedTombstone = localMeetingSyncManager.winningMeetingTombstone(
+               for: meetingID,
+               overRowUpdatedAt: baselineUpdatedAt,
+               rowDeletedAt: nil,
+               rowSourceDeviceID: baselineSourceDeviceID
+           ) {
+            await cleanUpTombstonedContinuationLocked(
+                meetingID: meetingID,
+                expectedTombstone: observedTombstone,
+                removeArchiveFiles: false,
+                writtenMarkdownPath: nil,
+                writtenOriginalPath: nil,
+                writtenAudioPath: nil
+            )
+            return .abortedTombstoned
+        }
+        if isContinuationSession && !deletionEpochUnchanged() {
+            return .abortedSupersededByPeer
+        }
+
+        let resolvedInitialSummary = isContinuationSession
+            ? synthesis.summaryLine
+            : (latestExistingEntryMetadata?.summary ?? fallback.summary ?? synthesis.summaryLine)
+        let previousAudioPath = latestExistingEntryMetadata?.audioPath ?? fallback.audioPath
+        let previousRefinedTranscriptPath = latestExistingEntryMetadata?.refinedTranscriptPath ?? fallback.refinedTranscriptPath
+        let previousMarkdownPath = latestExistingEntryMetadata?.markdownPath ?? fallback.markdownPath
+        let previousOriginalTranscriptPath = latestExistingEntryMetadata?.originalTranscriptPath ?? fallback.originalTranscriptPath
+        let latestFolderID = latestExistingEntryMetadata?.folderID ?? fallback.folderID
+        let latestPinned = latestExistingEntryMetadata?.isPinned ?? fallback.isPinned
+        let latestChatHistoryJSON = latestExistingEntryMetadata?.chatHistoryJSON ?? fallback.chatHistoryJSON
+        let isOfflineSyncMeeting = cleaned.isOfflineSyncOnly
+            || fallback.offlineSyncOnly
+            || latestExistingEntryMetadata?.offlineSyncOnly == true
+            || isActiveOfflineTranscriptionAtDecision
+
+        let archiveEntry = MeetingEntry(
+            id: cleaned.id,
+            startedAt: cleaned.startedAt
+        )
+        archiveEntry.startedAt = cleaned.startedAt
+        archiveEntry.endedAt = cleaned.endedAt
+        archiveEntry.detectedApp = cleaned.detectedApp?.name
+        archiveEntry.customTitle = cleaned.suggestedTitle
+        archiveEntry.durationSeconds = cleaned.durationSeconds
+        archiveEntry.wordCount = cleaned.wordCount
+        archiveEntry.activeJSONLPath = nil
+        archiveEntry.userNotes = cleaned.liveNotes.isEmpty ? nil : cleaned.liveNotes
+        archiveEntry.postMeetingNotes = cleaned.postMeetingNotes.isEmpty ? nil : cleaned.postMeetingNotes
+        archiveEntry.applyCaptureContext(cleaned.captureContext)
+        archiveEntry.speakerAliases = cleaned.speakerAliases
+        archiveEntry.templateID = resolvedTemplateID
+        archiveEntry.folderID = latestFolderID
+        archiveEntry.enhancedNotes = synthesis.enhancedMarkdown
+        archiveEntry.enhancedNotesEngine = synthesis.engineName
+        archiveEntry.summary = resolvedInitialSummary
+        archiveEntry.actionItems = synthesis.actionItems
+        archiveEntry.bookmarks = cleaned.bookmarks
+        archiveEntry.chatHistoryJSON = latestChatHistoryJSON
+        archiveEntry.isPinned = latestPinned
+        let shouldProceedArchiveWrite: (@Sendable () -> Bool)?
+        if isContinuationSession {
+            shouldProceedArchiveWrite = { !hasBlockingTombstone() && deletionEpochUnchanged() }
+        } else {
+            shouldProceedArchiveWrite = nil
+        }
+        let archiveWrite = await archiveWriter.writeMeeting(
+            session: cleaned,
+            entry: archiveEntry,
+            refreshOriginalTranscript: isContinuationSession,
+            shouldProceed: shouldProceedArchiveWrite
+        )
+        let writtenMarkdownPathForCleanup = archiveEntry.markdownPath
+        let writtenOriginalPathForCleanup = archiveEntry.originalTranscriptPath
+        let writtenAudioPathForCleanup = archiveEntry.audioPath
+
+        let endedAt = cleaned.endedAt
+        let detectedApp = cleaned.detectedApp?.name
+        let customTitle = cleaned.suggestedTitle
+        let durationSeconds = cleaned.durationSeconds
+        let wordCount = cleaned.wordCount
+        let userNotes = cleaned.liveNotes.isEmpty ? nil : cleaned.liveNotes
+        let postMeetingNotes = cleaned.postMeetingNotes.isEmpty ? nil : cleaned.postMeetingNotes
+        let audioPath = archiveEntry.audioPath ?? (isContinuationSession ? previousAudioPath : nil)
+        let markdownPath = archiveEntry.markdownPath
+        let originalTranscriptPath = archiveEntry.originalTranscriptPath
+        let captureContext = cleaned.captureContext
+        let enhancedMarkdown = synthesis.enhancedMarkdown
+        let enhancedEngine = synthesis.engineName
+        let initialSummary = resolvedInitialSummary
+        let actionItemsJSON = synthesis.actionItems.isEmpty
+            ? nil
+            : encodeJSONCodable(synthesis.actionItems)
+        let bookmarksJSON = encodeJSONCodable(cleaned.bookmarks)
+        let localDeviceIDForSession = localMeetingSyncManager.localDeviceID
+        let isOfflineSyncImport = !isContinuationSession && isOfflineSyncMeeting
+        let hasWinningTombstoneForRow = localMeetingSyncManager.winningMeetingTombstoneChecker(for: meetingID)
+        let input = cleaned.mobileInput
+
+        if isContinuationSession,
+           let observedTombstone = localMeetingSyncManager.winningMeetingTombstone(
+               for: meetingID,
+               overRowUpdatedAt: baselineUpdatedAt,
+               rowDeletedAt: nil,
+               rowSourceDeviceID: baselineSourceDeviceID
+           ) {
+            await cleanUpTombstonedContinuationLocked(
+                meetingID: meetingID,
+                expectedTombstone: observedTombstone,
+                removeArchiveFiles: true,
+                writtenMarkdownPath: writtenMarkdownPathForCleanup,
+                writtenOriginalPath: writtenOriginalPathForCleanup,
+                writtenAudioPath: writtenAudioPathForCleanup
+            )
+            return .abortedTombstoned
+        }
+        if isContinuationSession && !deletionEpochUnchanged() {
+            await archiveWriter.rollbackNewlyCreatedMeetingFiles(archiveWrite)
+            return .abortedSupersededByPeer
+        }
+
+        if isContinuationSession,
+           cleaned.shouldDeleteRecordingAfterSave,
+           !archiveWrite.didCopyRecordingToArchive,
+           let recordingURL = cleaned.recordingURL {
+            let archiveRootForRecovery = archiveWriter.appSupportRoot
+            let preservedURL = await Task.detached(priority: .utility) {
+                MeetingRecorderManager.preserveUnarchivedContinuationAudio(
+                    from: recordingURL,
+                    sessionID: meetingID,
+                    suffix: "combined",
+                    appSupportRoot: archiveRootForRecovery
+                )
+            }.value
+            if let preservedURL {
+                Self.log.error("Failed to copy continued meeting audio to archive; preserved unarchived mix at \(preservedURL.path, privacy: .public)")
+            } else {
+                Self.log.error("Failed to copy or relocate continued meeting audio from \(recordingURL.path, privacy: .public)")
+            }
+        }
+
+        // For offline iPhone transcriptions, verify archive durability BEFORE mutating SwiftData.
+        // If archiving failed (or the meeting was deleted/tombstoned while transcribing), abort
+        // cleanly without clearing `needsRemoteTranscription` or resurrecting a deleted row.
+        if isOfflineSyncImport {
+            let isOfflineImportTombstoned: Bool
+            if let live = dataStore.meetingEntry(id: meetingID), live.syncDeletedAt == nil {
+                isOfflineImportTombstoned = hasWinningTombstoneForRow(
+                    input?.updatedAt ?? live.syncUpdatedAt ?? live.endedAt ?? live.startedAt,
+                    live.syncDeletedAt,
+                    input?.sourceDeviceID ?? live.sourceDeviceID
+                )
+            } else {
+                isOfflineImportTombstoned = true
+            }
+            let archiveMarkdownFailed = markdownPath == nil
+            let archiveAudioFailed = cleaned.recordingURL != nil && !archiveWrite.didCopyRecordingToArchive
+            if isOfflineImportTombstoned || archiveMarkdownFailed || archiveAudioFailed {
+                do {
+                    try DataStore.removeMeetingFiles(
+                        markdownPath: markdownPath == previousMarkdownPath ? nil : markdownPath,
+                        originalTranscriptPath: originalTranscriptPath == previousOriginalTranscriptPath ? nil : originalTranscriptPath,
+                        refinedTranscriptPath: nil,
+                        audioPath: audioPath == previousAudioPath ? nil : audioPath,
+                        activeJSONLPath: nil,
+                        appSupportRoot: archiveWriter.appSupportRoot
+                    )
+                } catch {
+                    Self.log.error("Failed to clean up aborted offline meeting files: \(error.localizedDescription, privacy: .public)")
+                }
+                return .failed(resetNotchUI: false)
+            }
+        }
+
+        if isContinuationSession && markdownPath == nil {
+            if archiveWrite.didCopyRecordingToArchive,
+               let audioPath,
+               audioPath != previousAudioPath {
+                try? DataStore.removeMeetingFiles(
+                    markdownPath: nil,
+                    originalTranscriptPath: nil,
+                    refinedTranscriptPath: nil,
+                    audioPath: audioPath,
+                    activeJSONLPath: nil,
+                    appSupportRoot: archiveWriter.appSupportRoot
+                )
+            }
+            return .failed(resetNotchUI: true)
+        }
+
+        let mergeMeeting: @Sendable (ModelContext) -> Bool = { context in
+            var descriptor = FetchDescriptor<MeetingEntry>(
+                predicate: #Predicate { $0.id == meetingID }
+            )
+            descriptor.fetchLimit = 1
+            let existing = try? context.fetch(descriptor).first
+            if isOfflineSyncImport {
+                // Never resurrect a meeting that was deleted or tombstoned during transcription,
+                // never overwrite a meeting whose audio/transcript was superseded by a newer sync,
+                // and merge ONLY transcription-derived fields so newer live title/notes survive.
+                guard let entry = existing,
+                      entry.syncDeletedAt == nil,
+                      entry.needsRemoteTranscription == true,
+                      !hasWinningTombstoneForRow(
+                          entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt,
+                          entry.syncDeletedAt,
+                          entry.sourceDeviceID
+                      ) else {
+                    return false
+                }
+                if let input, !input.matches(entry) { return false }
+                entry.wordCount = wordCount
+                entry.durationSeconds = durationSeconds > 0 ? durationSeconds : entry.durationSeconds
+                entry.activeJSONLPath = nil
+                entry.markdownPath = markdownPath
+                if entry.originalTranscriptPath == nil {
+                    entry.originalTranscriptPath = originalTranscriptPath
+                }
+                if let archivedAudioPath = audioPath, !archivedAudioPath.isEmpty {
+                    entry.audioPath = archivedAudioPath
+                    entry.audioOmittedByPolicy = nil
+                } else if cleaned.recordingURL == nil {
+                    entry.audioPath = nil
+                    entry.expectedAudioSHA256 = nil
+                    entry.audioOmittedByPolicy = true
+                }
+                if !cleaned.speakerAliases.isEmpty {
+                    var mergedAliases = entry.speakerAliases
+                    for (k, v) in cleaned.speakerAliases where mergedAliases[k] == nil {
+                        mergedAliases[k] = v
+                    }
+                    entry.speakerAliases = mergedAliases
+                }
+                entry.enhancedNotes = enhancedMarkdown
+                entry.enhancedNotesEngine = enhancedEngine
+                entry.summary = entry.summary ?? initialSummary
+                entry.actionItemsJSON = actionItemsJSON ?? entry.actionItemsJSON
+                entry.offlineSyncOnly = true
+                entry.syncUpdatedAt = Date()
+                entry.syncDeletedAt = nil
+                entry.sourceDeviceID = localDeviceIDForSession
+                entry.needsRemoteTranscription = false
+                return true
+            }
+
+            let entry: MeetingEntry
+            if let existing {
+                if isContinuationSession && (existing.syncDeletedAt != nil || hasBlockingTombstone() || !deletionEpochUnchanged()) {
+                    return false
+                }
+                entry = existing
+            } else {
+                if isContinuationSession && (hasBlockingTombstone() || !deletionEpochUnchanged()) {
+                    return false
+                }
+                entry = MeetingEntry(id: meetingID, startedAt: cleaned.startedAt)
+                context.insert(entry)
+            }
+            entry.startedAt = cleaned.startedAt
+            entry.endedAt = endedAt
+            entry.detectedApp = detectedApp
+            entry.customTitle = customTitle
+            entry.durationSeconds = durationSeconds
+            entry.wordCount = wordCount
+            entry.activeJSONLPath = nil
+            entry.userNotes = userNotes
+            entry.postMeetingNotes = postMeetingNotes
+            entry.audioPath = audioPath
+            entry.markdownPath = markdownPath
+            if isContinuationSession {
+                // Clear stale Part 1 originalTranscriptPath if Part 2 refresh failed so future
+                // continuations read the updated markdownPath instead of an outdated original.
+                entry.originalTranscriptPath = originalTranscriptPath
+                entry.refinedTranscriptPath = nil
+                entry.refinedTranscriptModel = nil
+                entry.refinedTranscriptUpdatedAt = nil
+                entry.preRefinementSummary = nil
+                entry.hasPreRefinementSummaryBackup = nil
+                if isOfflineSyncMeeting {
+                    entry.offlineSyncOnly = true
+                }
+            } else if entry.originalTranscriptPath == nil {
+                entry.originalTranscriptPath = originalTranscriptPath
+            }
+            entry.applyCaptureContext(captureContext)
+            entry.speakerAliases = cleaned.speakerAliases
+            entry.templateID = resolvedTemplateID
+            entry.folderID = latestFolderID ?? entry.folderID
+            entry.enhancedNotes = enhancedMarkdown
+            entry.enhancedNotesEngine = enhancedEngine
+            entry.summary = initialSummary
+            entry.actionItemsJSON = actionItemsJSON
+            entry.bookmarksJSON = cleaned.bookmarks.isEmpty ? nil : bookmarksJSON
+            entry.syncUpdatedAt = Date()
+            entry.syncDeletedAt = nil
+            entry.sourceDeviceID = localDeviceIDForSession
+            entry.needsRemoteTranscription = false
+            return true
+        }
+        let didSaveMeetingRow: Bool
+        if isOfflineSyncImport {
+            // Commit on the same actor as incoming sync edits, with no suspension between
+            // the live revision check, field merge and save.
+            if let context = dataStore.context, dataStore.saveChanges(), mergeMeeting(context) {
+                didSaveMeetingRow = dataStore.saveChanges()
+                if !didSaveMeetingRow { context.rollback() }
+            } else {
+                didSaveMeetingRow = false
+            }
+        } else {
+            didSaveMeetingRow = await dataStore.performBackgroundWrite(mergeMeeting) ?? false
+        }
+
+        if !didSaveMeetingRow {
+            if isContinuationSession,
+               let observedTombstone = localMeetingSyncManager.winningMeetingTombstone(
+                   for: meetingID,
+                   overRowUpdatedAt: baselineUpdatedAt,
+                   rowDeletedAt: nil,
+                   rowSourceDeviceID: baselineSourceDeviceID
+               ) {
+                await cleanUpTombstonedContinuationLocked(
+                    meetingID: meetingID,
+                    expectedTombstone: observedTombstone,
+                    removeArchiveFiles: true,
+                    writtenMarkdownPath: writtenMarkdownPathForCleanup,
+                    writtenOriginalPath: writtenOriginalPathForCleanup,
+                    writtenAudioPath: writtenAudioPathForCleanup
+                )
+                return .abortedTombstoned
+            }
+            if isContinuationSession && !deletionEpochUnchanged() {
+                await archiveWriter.rollbackNewlyCreatedMeetingFiles(archiveWrite)
+                return .abortedSupersededByPeer
+            }
+            if isOfflineSyncImport {
+                do {
+                    try DataStore.removeMeetingFiles(
+                        markdownPath: markdownPath == previousMarkdownPath ? nil : markdownPath,
+                        originalTranscriptPath: originalTranscriptPath == previousOriginalTranscriptPath ? nil : originalTranscriptPath,
+                        refinedTranscriptPath: nil,
+                        audioPath: audioPath == previousAudioPath ? nil : audioPath,
+                        activeJSONLPath: nil,
+                        appSupportRoot: archiveWriter.appSupportRoot
+                    )
+                } catch {
+                    Self.log.error("Failed to clean up unsaved offline meeting files: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            return .failed(resetNotchUI: true)
+        }
+
+        continuationPriorEndedAt.removeValue(forKey: meetingID)
+        continuationStartDeletionEpoch.removeValue(forKey: meetingID)
+        continuationBaselineRevision.removeValue(forKey: meetingID)
+        activeSessionStartDeletionEpoch.removeValue(forKey: meetingID)
+        if isContinuationSession {
+            let archiveRootURL = archiveWriter.appSupportRoot
+            if let previousAudioPath, let audioPath, previousAudioPath != audioPath {
+                let staleAudioURL = ArchiveWriter.resolveAppSupportPath(
+                    previousAudioPath,
+                    appSupportRoot: archiveRootURL
+                )
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: staleAudioURL)
+                }.value
+            }
+            if previousRefinedTranscriptPath != nil {
+                let archivePath = previousMarkdownPath ?? markdownPath
+                await Task.detached(priority: .utility) {
+                    try? ArchiveWriter.removeRefinedOverlays(
+                        archivePath: archivePath,
+                        refinedTranscriptPath: previousRefinedTranscriptPath,
+                        originalTranscriptPath: previousOriginalTranscriptPath,
+                        appSupportRoot: archiveRootURL
+                    )
+                }.value
+            }
+            if let savedEntry = dataStore.meetingEntry(id: meetingID) {
+                feedManager.record(savedEntry)
+            }
+        }
+        return .saved(
+            didCopyRecordingToArchive: archiveWrite.didCopyRecordingToArchive,
+            isOfflineSyncMeeting: isOfflineSyncMeeting
+        )
+    }
+
     private func wireMeetingContextDetector() {
         meetingContextDetector.onMeetingJoined = { [weak self] detectedMeeting in
             guard let self,
@@ -3287,7 +4133,35 @@ final class AppState {
                 "app_name": detectedMeeting.app.name,
                 "has_calendar_hint": detectedMeeting.calendarHint != nil
             ])
-            await self.meetingPromptNotifier.deliverPrompt(for: detectedMeeting)
+            let match = await self.meetingContinuationMatch(for: detectedMeeting)
+            guard !recorder.isRecording,
+                  !recorder.isStartingSession,
+                  !recorder.isFinalizing,
+                  !self.isLocalCaptureSuppressingMeetingAutomation
+            else {
+                return
+            }
+            if let match {
+                self.presentDetectedMeetingCompanion(
+                    detectedMeeting,
+                    manager: recorder,
+                    continuableMatch: match
+                )
+            }
+            await self.meetingPromptNotifier.deliverPrompt(
+                for: detectedMeeting,
+                continuingMeetingID: match?.entryID,
+                continuingMeetingTitle: match?.title
+            )
+        }
+
+        meetingContextDetector.onDetectedMeetingCleared = { [weak self] in
+            guard let self,
+                  self.meetingContextDetector.currentMeeting == nil,
+                  self.meetingCompanionState.phase == .detecting else {
+                return
+            }
+            self.meetingScratchpadWindowController.close()
         }
 
         meetingContextDetector.onLifecycleMeetingUpdated = { [weak self] updatedMeeting in
@@ -3303,7 +4177,8 @@ final class AppState {
             // than let the rejoin buffer merge the two.
             if let pending = self.pendingMeetingAutoStop,
                pending.reason == .strongLifecycleEnd,
-               !pending.meeting.isSameCall(as: updatedMeeting) {
+               let pendingMeeting = pending.meeting,
+               !pendingMeeting.isSameCall(as: updatedMeeting) {
                 await self.finishClosedMeetingStop(pending)
                 return
             }
@@ -3339,6 +4214,8 @@ final class AppState {
             self.approvedMeetingAutoStopReason = nil
             self.approvedMeetingAutoStopCandidate = nil
             self.cancelPendingMeetingAutoStop()
+            self.stopMeetingAutoStopMonitor()
+            self.silenceFailsafeWaivedForSessionID = nil
             self.analyticsManager.capture(
                 "meeting_auto_stopped",
                 properties: self.meetingAutoStopAnalyticsProperties(
@@ -3349,7 +4226,9 @@ final class AppState {
                     cameraActive: approvedCandidate?.isCameraActive
                 )
             )
-            await self.stopMeetingRecording()
+            self.lastAutoStoppedMeetingID = manager.activeSession?.id
+            self.meetingContextDetector.clearPromptCooldown()
+            await self.stopMeetingRecording(isAutoStop: true)
         }
     }
 
@@ -3371,7 +4250,9 @@ final class AppState {
         }
 
         let now = Date()
-        let pending = pendingMeetingAutoStop.flatMap { $0.meeting.matchesLifecycleIdentity(of: candidate.meeting) ? $0 : nil }
+        let pending = pendingMeetingAutoStop.flatMap {
+            ($0.meeting?.matchesLifecycleIdentity(of: candidate.meeting) ?? false) ? $0 : nil
+        }
         // A confirmed close keeps counting down even if a later check reads
         // weaker (you switched away from the call's ended page); only seeing
         // the call live again cancels it.
@@ -3384,16 +4265,21 @@ final class AppState {
             if case .strongEndSignal = signal, pending.reason != .strongLifecycleEnd { return nil }
             return pending.startedAt
         }()
+        let silenceWaived = manager.activeSession.map { $0.id == silenceFailsafeWaivedForSessionID } ?? false
+        let continuousSilence = silenceWaived ? nil : meetingContinuousSilenceSeconds(manager: manager, now: now)
+        let trackedAppHoldingMic = meetingContextDetector.isBundleIDHoldingMicrophone(candidate.meeting.app.bundleID)
         let snapshot = MeetingAutoStopEvaluator.Snapshot(
             lifecycleSignal: signal,
             cameraActive: candidate.isCameraActive,
-            systemAudioSilent: manager.isSystemAudioSilent,
+            systemAudioSilent: manager.isSystemAudioQuietOrSilent,
             secondsSinceLastUtterance: manager.secondsSinceLastUtterance(now: now),
             recordingDuration: manager.effectiveRecordingElapsed(now: now),
             calendarPastEndGrace: MeetingContextDetector.calendarSuggestsMeetingEnded(candidate.meeting, now: now),
             pendingStopStartedAt: pendingStartedAt,
             now: now,
-            isPaused: manager.isPaused
+            isPaused: manager.isPaused,
+            trackedAppHoldingMic: trackedAppHoldingMic,
+            continuousSilenceSeconds: continuousSilence
         )
 
         switch MeetingAutoStopEvaluator.evaluate(snapshot) {
@@ -3414,17 +4300,40 @@ final class AppState {
         }
     }
 
+    private func meetingContinuousSilenceSeconds(
+        manager: MeetingRecorderManager,
+        now: Date
+    ) -> TimeInterval? {
+        guard let silenceDuration = manager.secondsOfContinuousSilence(now: now) else {
+            return nil
+        }
+        if let sinceUtterance = manager.secondsSinceLastUtterance(now: now) {
+            return min(silenceDuration, sinceUtterance)
+        }
+        return min(silenceDuration, manager.effectiveRecordingElapsed(now: now))
+    }
+
     private func armPendingMeetingAutoStop(
-        meeting: MeetingContextDetector.DetectedMeeting,
+        meeting: MeetingContextDetector.DetectedMeeting?,
         reason: MeetingAutoStopEvaluator.StopReason,
         startedAt: Date
     ) {
+        let sameMeeting: Bool = {
+            switch (pendingMeetingAutoStop?.meeting, meeting) {
+            case (nil, nil):
+                return true
+            case (let lhs?, let rhs?):
+                return lhs.matchesLifecycleIdentity(of: rhs)
+            default:
+                return false
+            }
+        }()
         if let pendingMeetingAutoStop,
-           pendingMeetingAutoStop.meeting.matchesLifecycleIdentity(of: meeting),
+           sameMeeting,
            pendingMeetingAutoStop.startedAt == startedAt,
            pendingMeetingAutoStop.reason == reason {
             if pendingMeetingAutoStopRefreshTask == nil {
-                schedulePendingMeetingAutoStopRefresh()
+                schedulePendingMeetingAutoStopRefresh(grace: MeetingAutoStopEvaluator.grace(for: reason))
             }
             return
         }
@@ -3434,18 +4343,118 @@ final class AppState {
             reason: reason,
             startedAt: startedAt
         )
-        schedulePendingMeetingAutoStopRefresh()
+        schedulePendingMeetingAutoStopRefresh(grace: MeetingAutoStopEvaluator.grace(for: reason))
     }
 
-    private func schedulePendingMeetingAutoStopRefresh() {
+    private func schedulePendingMeetingAutoStopRefresh(grace: TimeInterval) {
         pendingMeetingAutoStopRefreshTask?.cancel()
         pendingMeetingAutoStopRefreshTask = Task { @MainActor [weak self] in
-            let nanoseconds = UInt64(MeetingAutoStopEvaluator.pendingStopGrace * 1_000_000_000)
+            let nanoseconds = UInt64(max(0, grace) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanoseconds)
             guard !Task.isCancelled else { return }
             self?.pendingMeetingAutoStopRefreshTask = nil
             await self?.meetingContextDetector.refreshLifecycleTracking()
             await self?.finishExpiredClosedMeetingStop()
+            await self?.evaluateUniversalAutoStopMonitorTick()
+        }
+    }
+
+    private func startMeetingAutoStopMonitor() {
+        meetingAutoStopMonitorTask?.cancel()
+        meetingAutoStopMonitorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                guard let self, !Task.isCancelled else { return }
+                await self.evaluateUniversalAutoStopMonitorTick()
+            }
+        }
+    }
+
+    private func stopMeetingAutoStopMonitor() {
+        meetingAutoStopMonitorTask?.cancel()
+        meetingAutoStopMonitorTask = nil
+    }
+
+    private func evaluateUniversalAutoStopMonitorTick(now: Date = Date()) async {
+        guard let manager = meetingRecorderManager,
+              manager.isRecording,
+              !manager.isFinalizing,
+              settingsManager.meetingAutoStopEnabled
+        else {
+            stopMeetingAutoStopMonitor()
+            return
+        }
+
+        if activeMeetingLifecycleContext == nil,
+           let attached = await meetingContextDetector.detectActiveMeetingForLazyAttachment(),
+           manager.isRecording,
+           !manager.isFinalizing {
+            activeMeetingLifecycleContext = attached
+            meetingContextDetector.beginLifecycleTracking(for: attached)
+            await meetingContextDetector.refreshLifecycleTracking()
+        }
+
+        guard manager.isRecording, !manager.isFinalizing else { return }
+        if let sessionID = manager.activeSession?.id,
+           silenceFailsafeWaivedForSessionID == sessionID {
+            return
+        }
+        if let existing = pendingMeetingAutoStop, existing.reason != .continuousSilence {
+            return
+        }
+
+        guard let continuousSilence = meetingContinuousSilenceSeconds(manager: manager, now: now) else {
+            if pendingMeetingAutoStop?.reason == .continuousSilence {
+                cancelPendingMeetingAutoStop()
+            }
+            return
+        }
+
+        let lifecycleSignal: MeetingContextDetector.LifecycleSignal =
+            activeMeetingLifecycleContext.map { .active($0) } ?? .ambiguous
+        let snapshot = MeetingAutoStopEvaluator.Snapshot(
+            lifecycleSignal: lifecycleSignal,
+            cameraActive: meetingContextDetector.isCameraActive,
+            systemAudioSilent: manager.isSystemAudioQuietOrSilent,
+            secondsSinceLastUtterance: manager.secondsSinceLastUtterance(now: now),
+            recordingDuration: manager.effectiveRecordingElapsed(now: now),
+            calendarPastEndGrace: false,
+            pendingStopStartedAt: pendingMeetingAutoStop?.reason == .continuousSilence ? pendingMeetingAutoStop?.startedAt : nil,
+            now: now,
+            isPaused: manager.isPaused,
+            trackedAppHoldingMic: activeMeetingLifecycleContext.map {
+                meetingContextDetector.isBundleIDHoldingMicrophone($0.app.bundleID)
+            } ?? false,
+            continuousSilenceSeconds: continuousSilence
+        )
+
+        switch MeetingAutoStopEvaluator.evaluate(snapshot) {
+        case .keepRecording:
+            if pendingMeetingAutoStop?.reason == .continuousSilence {
+                cancelPendingMeetingAutoStop()
+            }
+        case .pendingStop(let reason) where reason == .continuousSilence:
+            armPendingMeetingAutoStop(
+                meeting: activeMeetingLifecycleContext,
+                reason: .continuousSilence,
+                startedAt: pendingMeetingAutoStop?.startedAt ?? now
+            )
+        case .stop(let reason) where reason == .continuousSilence:
+            cancelPendingMeetingAutoStop()
+            self.analyticsManager.capture(
+                "meeting_auto_stopped",
+                properties: [
+                    "app_name": activeMeetingLifecycleContext?.app.name ?? "unknown",
+                    "reason": reason.rawValue,
+                    "lifecycle_signal": MeetingAutoStopEvaluator.lifecycleSignalName(lifecycleSignal),
+                    "continuous_silence_seconds": Int(continuousSilence),
+                ]
+            )
+            self.lastAutoStoppedMeetingID = manager.activeSession?.id
+            self.meetingContextDetector.clearPromptCooldown()
+            await stopMeetingRecording(isAutoStop: true)
+        default:
+            break
         }
     }
 
@@ -3456,36 +4465,48 @@ final class AppState {
     private func finishExpiredClosedMeetingStop(now: Date = Date()) async {
         guard let pending = pendingMeetingAutoStop,
               pending.reason == .strongLifecycleEnd,
-              now.timeIntervalSince(pending.startedAt) >= MeetingAutoStopEvaluator.pendingStopGrace,
+              let pendingMeeting = pending.meeting,
+              now.timeIntervalSince(pending.startedAt) >= MeetingAutoStopEvaluator.grace(for: pending.reason),
               let manager = meetingRecorderManager,
               manager.isRecording,
               !manager.isFinalizing,
               settingsManager.meetingAutoStopEnabled,
               let activeMeetingLifecycleContext,
-              activeMeetingLifecycleContext.matchesLifecycleIdentity(of: pending.meeting)
+              activeMeetingLifecycleContext.matchesLifecycleIdentity(of: pendingMeeting)
         else { return }
         await finishClosedMeetingStop(pending)
     }
 
     private func finishClosedMeetingStop(_ pending: PendingMeetingAutoStop) async {
-        guard let manager = meetingRecorderManager, manager.isRecording, !manager.isFinalizing else { return }
+        guard let manager = meetingRecorderManager,
+              manager.isRecording,
+              !manager.isFinalizing,
+              let pendingMeeting = pending.meeting else { return }
         cancelPendingMeetingAutoStop()
         analyticsManager.capture(
             "meeting_auto_stopped",
             properties: meetingAutoStopAnalyticsProperties(
-                detectedMeeting: pending.meeting,
+                detectedMeeting: pendingMeeting,
                 lifecycleSignal: .strongEndSignal,
                 reason: .strongLifecycleEnd,
                 manager: manager,
                 cameraActive: nil
             )
         )
-        await stopMeetingRecording()
+        self.lastAutoStoppedMeetingID = manager.activeSession?.id
+        self.meetingContextDetector.clearPromptCooldown()
+        await stopMeetingRecording(isAutoStop: true)
     }
 
     /// "Keep recording" on the closing-meeting notice: forget this close.
     func keepRecordingClosedMeeting() {
-        autoStopWaivedMeeting = pendingMeetingAutoStop?.meeting ?? activeMeetingLifecycleContext
+        if let meeting = pendingMeetingAutoStop?.meeting ?? activeMeetingLifecycleContext {
+            autoStopWaivedMeeting = meeting
+        }
+        if pendingMeetingAutoStop?.reason == .continuousSilence,
+           let sessionID = meetingRecorderManager?.activeSession?.id {
+            silenceFailsafeWaivedForSessionID = sessionID
+        }
         cancelPendingMeetingAutoStop()
     }
 
@@ -3532,6 +4553,489 @@ final class AppState {
         return properties
     }
 
+    private struct ContinuationRowSnapshot: Sendable {
+        let id: UUID
+        let startedAt: Date
+        let endedAt: Date?
+        let durationSeconds: Double
+        let speakerAliases: MeetingSpeakerAliasMap
+        let audioPath: String?
+        let markdownPath: String?
+        let originalTranscriptPath: String?
+        let userNotes: String
+        let postMeetingNotes: String
+        let bookmarks: [MeetingBookmark]
+        let customTitle: String?
+        let detectedApp: String?
+        let captureContext: MeetingCaptureContext?
+        let templateID: String?
+        let folderID: String?
+        let isPinned: Bool?
+        let refinedTranscriptPath: String?
+        let activeJSONLPath: String?
+        let syncUpdatedAt: Date?
+        let syncDeletedAt: Date?
+        let sourceDeviceID: String?
+        let isPrepEligible: Bool
+        let needsRemoteTranscription: Bool?
+        let offlineSyncOnly: Bool?
+    }
+
+    func recentMeetingContinuationCandidates(limit: Int = 50) async -> [MeetingContinuationMatcher.Candidate] {
+        var descriptor = FetchDescriptor<MeetingEntry>(
+            predicate: #Predicate { $0.syncDeletedAt == nil && $0.activeJSONLPath == nil },
+            sortBy: [SortDescriptor(\.startedAt, order: .reverse)]
+        )
+        descriptor.fetchLimit = limit
+        let hasWinningTombstone = localMeetingSyncManager.anyWinningMeetingTombstoneChecker()
+        return await dataStore.fetchMappedInBackground(descriptor) { entry -> MeetingContinuationMatcher.Candidate? in
+            let rowUpdatedAt = entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt
+            guard !hasWinningTombstone(entry.id, rowUpdatedAt, entry.syncDeletedAt, entry.sourceDeviceID) else {
+                return nil
+            }
+            return MeetingContinuationMatcher.Candidate(entry: entry)
+        }.compactMap { $0 }
+    }
+
+    func recentMeetingContinuationCandidatesSync(limit: Int = 50) -> [MeetingContinuationMatcher.Candidate] {
+        guard let context = dataStore.context else { return [] }
+        var descriptor = FetchDescriptor<MeetingEntry>(
+            predicate: #Predicate { $0.syncDeletedAt == nil && $0.activeJSONLPath == nil },
+            sortBy: [SortDescriptor(\.startedAt, order: .reverse)]
+        )
+        descriptor.fetchLimit = limit
+        let hasWinningTombstone = localMeetingSyncManager.anyWinningMeetingTombstoneChecker()
+        return (try? context.fetch(descriptor).compactMap { entry -> MeetingContinuationMatcher.Candidate? in
+            let rowUpdatedAt = entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt
+            guard !hasWinningTombstone(entry.id, rowUpdatedAt, entry.syncDeletedAt, entry.sourceDeviceID) else {
+                return nil
+            }
+            return MeetingContinuationMatcher.Candidate(entry: entry)
+        }) ?? []
+    }
+
+    func meetingContinuationMatch(
+        for detectedMeeting: MeetingContextDetector.DetectedMeeting,
+        now: Date = Date()
+    ) async -> MeetingContinuationMatcher.Match? {
+        let candidates = await recentMeetingContinuationCandidates()
+        let interruptedID = validatedInterruptedMeetingID(now: now)
+        let target = MeetingContinuationMatcher.Target(
+            calendarEventID: detectedMeeting.calendarHint?.id,
+            scheduledStartAt: detectedMeeting.calendarHint?.startDate,
+            conferencingURL: detectedMeeting.browserURL ?? detectedMeeting.calendarHint?.conferencingURL,
+            detectedAppName: detectedMeeting.app.name,
+            interruptedMeetingID: interruptedID,
+            lastAutoStoppedMeetingID: lastAutoStoppedMeetingID,
+            now: now
+        )
+        return MeetingContinuationMatcher.match(target: target, in: candidates)
+    }
+
+    func recentContinuableMeeting(now: Date = Date()) async -> MeetingContinuationMatcher.Match? {
+        let candidates = await recentMeetingContinuationCandidates()
+        let interruptedID = validatedInterruptedMeetingID(now: now)
+        return MeetingContinuationMatcher.mostRecentContinuable(
+            in: candidates,
+            interruptedMeetingID: interruptedID,
+            now: now
+        )
+    }
+
+    func recentContinuableMeetingSync(now: Date = Date()) -> MeetingContinuationMatcher.Match? {
+        let candidates = recentMeetingContinuationCandidatesSync()
+        let interruptedID = validatedInterruptedMeetingID(now: now)
+        return MeetingContinuationMatcher.mostRecentContinuable(
+            in: candidates,
+            interruptedMeetingID: interruptedID,
+            now: now
+        )
+    }
+
+    func loadContinuationSeed(for meetingID: UUID) async -> MeetingContinuationSeed? {
+        if let initialLive = dataStore.meetingEntry(id: meetingID) {
+            guard initialLive.syncDeletedAt == nil,
+                  !localMeetingSyncManager.hasWinningMeetingTombstone(
+                      for: meetingID,
+                      overRowUpdatedAt: initialLive.syncUpdatedAt ?? initialLive.endedAt ?? initialLive.startedAt,
+                      rowDeletedAt: initialLive.syncDeletedAt,
+                      rowSourceDeviceID: initialLive.sourceDeviceID
+                  ) else {
+                return nil
+            }
+        }
+        let priorDeletionEpoch = localMeetingSyncManager.meetingDeletionEpoch(for: meetingID)
+        var descriptor = FetchDescriptor<MeetingEntry>(
+            predicate: #Predicate { $0.id == meetingID }
+        )
+        descriptor.fetchLimit = 1
+        let snapshots = await dataStore.fetchMappedInBackground(descriptor) { entry in
+            ContinuationRowSnapshot(
+                id: entry.id,
+                startedAt: entry.startedAt,
+                endedAt: entry.endedAt,
+                durationSeconds: entry.durationSeconds,
+                speakerAliases: entry.speakerAliases,
+                audioPath: entry.audioPath,
+                markdownPath: entry.markdownPath,
+                originalTranscriptPath: entry.originalTranscriptPath,
+                userNotes: entry.userNotes ?? "",
+                postMeetingNotes: entry.postMeetingNotes ?? "",
+                bookmarks: entry.bookmarks,
+                customTitle: entry.customTitle,
+                detectedApp: entry.detectedApp,
+                captureContext: entry.captureContext,
+                templateID: entry.templateID,
+                folderID: entry.folderID,
+                isPinned: entry.isPinned,
+                refinedTranscriptPath: entry.refinedTranscriptPath,
+                activeJSONLPath: entry.activeJSONLPath,
+                syncUpdatedAt: entry.syncUpdatedAt,
+                syncDeletedAt: entry.syncDeletedAt,
+                sourceDeviceID: entry.sourceDeviceID,
+                isPrepEligible: entry.isPrepEligible,
+                needsRemoteTranscription: entry.needsRemoteTranscription,
+                offlineSyncOnly: entry.offlineSyncOnly
+            )
+        }
+        guard let row = snapshots.first,
+              row.activeJSONLPath == nil,
+              row.syncDeletedAt == nil,
+              !row.isPrepEligible,
+              row.needsRemoteTranscription != true
+        else {
+            return nil
+        }
+        let rowUpdatedAt = row.syncUpdatedAt ?? row.endedAt ?? row.startedAt
+        guard !localMeetingSyncManager.hasWinningMeetingTombstone(
+            for: meetingID,
+            overRowUpdatedAt: rowUpdatedAt,
+            rowDeletedAt: row.syncDeletedAt,
+            rowSourceDeviceID: row.sourceDeviceID
+        ) else {
+            return nil
+        }
+
+        let appSupportRoot = archiveWriter.appSupportRoot
+        let (priorUtterances, priorAudioURL, priorAudioDuration) = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let transcriptCandidates = [row.originalTranscriptPath, row.markdownPath].compactMap { $0 }
+            var markdown = ""
+            for relPath in transcriptCandidates {
+                let candidateURL = ArchiveWriter.resolveAppSupportPath(relPath, appSupportRoot: appSupportRoot)
+                if fm.fileExists(atPath: candidateURL.path),
+                   let contents = try? String(contentsOf: candidateURL, encoding: .utf8) {
+                    markdown = contents
+                    break
+                }
+            }
+            let reconstructed = markdown.isEmpty
+                ? []
+                : MeetingContinuationMatcher.reconstructPriorUtterances(
+                    fromMarkdown: markdown,
+                    startedAt: row.startedAt,
+                    speakerAliases: row.speakerAliases
+                )
+
+            var resolvedAudioURL: URL?
+            if let rawAudioPath = row.audioPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawAudioPath.isEmpty {
+                let directURL = ArchiveWriter.resolveAppSupportPath(rawAudioPath, appSupportRoot: appSupportRoot)
+                if fm.fileExists(atPath: directURL.path) {
+                    resolvedAudioURL = directURL
+                } else {
+                    let fallbackAudioURL = appSupportRoot
+                        .appendingPathComponent("audio", isDirectory: true)
+                        .appendingPathComponent(rawAudioPath)
+                    if fm.fileExists(atPath: fallbackAudioURL.path) {
+                        resolvedAudioURL = fallbackAudioURL
+                    }
+                }
+            }
+            let duration = resolvedAudioURL.flatMap { MeetingAudioRecorder.audioDurationSeconds(at: $0) }
+            return (reconstructed, resolvedAudioURL, duration)
+        }.value
+
+        let lastUtteranceOffset = priorUtterances.compactMap(\.mediaOffsetSeconds).max() ?? 0
+        let priorRecordedSeconds = max(priorAudioDuration ?? 0, row.durationSeconds, lastUtteranceOffset)
+        let sanitizedCaptureContext: MeetingCaptureContext? = row.captureContext.map { ctx in
+            if ctx.recordingOrigin == .importedAudio || ctx.recordingOrigin == .manualNotes {
+                return MeetingCaptureContext(
+                    calendarEventID: ctx.calendarEventID,
+                    scheduledStartAt: ctx.scheduledStartAt,
+                    scheduledEndAt: ctx.scheduledEndAt,
+                    organizerName: ctx.organizerName,
+                    attendeeNames: ctx.attendeeNames,
+                    attendeeEmails: ctx.attendeeEmails,
+                    conferencingURL: ctx.conferencingURL,
+                    calendarName: ctx.calendarName,
+                    title: ctx.title,
+                    recordingOrigin: .manual
+                )
+            }
+            return ctx
+        }
+
+        guard !localMeetingSyncManager.hasWinningMeetingTombstone(
+                  for: meetingID,
+                  overRowUpdatedAt: rowUpdatedAt,
+                  rowDeletedAt: row.syncDeletedAt,
+                  rowSourceDeviceID: row.sourceDeviceID
+              ),
+              localMeetingSyncManager.meetingDeletionEpoch(for: meetingID) == priorDeletionEpoch else {
+            return nil
+        }
+
+        return MeetingContinuationSeed(
+            meetingID: row.id,
+            originalStartedAt: row.startedAt,
+            priorEndedAt: row.endedAt,
+            priorRecordedSeconds: priorRecordedSeconds,
+            priorAudioDurationSeconds: priorAudioDuration,
+            priorUtterances: priorUtterances,
+            priorSpeakerAliases: row.speakerAliases,
+            priorAudioPath: row.audioPath,
+            priorAudioURL: priorAudioURL,
+            priorUserNotes: row.userNotes,
+            priorPostMeetingNotes: row.postMeetingNotes,
+            priorBookmarks: row.bookmarks,
+            priorTitle: row.customTitle,
+            priorDetectedApp: row.detectedApp,
+            priorCaptureContext: sanitizedCaptureContext,
+            priorTemplateID: row.templateID,
+            priorFolderID: row.folderID,
+            priorIsPinned: row.isPinned,
+            priorRefinedTranscriptPath: row.refinedTranscriptPath,
+            priorOriginalTranscriptPath: row.originalTranscriptPath,
+            isOfflineSyncOnly: row.offlineSyncOnly == true,
+            priorDeletionEpoch: priorDeletionEpoch,
+            priorSyncUpdatedAt: rowUpdatedAt,
+            priorSourceDeviceID: row.sourceDeviceID
+        )
+    }
+
+    private static func mergedCaptureContext(
+        prior: MeetingCaptureContext?,
+        incoming: MeetingCaptureContext?,
+        resolvedTitle: String?
+    ) -> MeetingCaptureContext? {
+        guard prior != nil || incoming != nil else { return nil }
+        func nonEmpty(_ raw: String?) -> String? {
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let priorNames = prior?.attendeeNames ?? []
+        let priorEmails = prior?.attendeeEmails ?? []
+        return MeetingCaptureContext(
+            calendarEventID: nonEmpty(prior?.calendarEventID) ?? nonEmpty(incoming?.calendarEventID),
+            scheduledStartAt: prior?.scheduledStartAt ?? incoming?.scheduledStartAt,
+            scheduledEndAt: prior?.scheduledEndAt ?? incoming?.scheduledEndAt,
+            organizerName: nonEmpty(prior?.organizerName) ?? nonEmpty(incoming?.organizerName),
+            attendeeNames: priorNames.isEmpty ? (incoming?.attendeeNames ?? []) : priorNames,
+            attendeeEmails: priorEmails.isEmpty ? (incoming?.attendeeEmails ?? []) : priorEmails,
+            conferencingURL: nonEmpty(prior?.conferencingURL) ?? nonEmpty(incoming?.conferencingURL),
+            calendarName: nonEmpty(prior?.calendarName) ?? nonEmpty(incoming?.calendarName),
+            title: nonEmpty(resolvedTitle) ?? nonEmpty(prior?.title) ?? nonEmpty(incoming?.title),
+            recordingOrigin: prior?.recordingOrigin ?? incoming?.recordingOrigin ?? .manual
+        )
+    }
+
+    @discardableResult
+    func continueMeetingRecording(
+        meetingID: UUID,
+        detectedApp: MeetingApp? = nil,
+        lifecycleMeeting: MeetingContextDetector.DetectedMeeting? = nil,
+        startOrigin: MeetingStartOrigin = .app,
+        captureModeOverride: MeetingCaptureMode? = nil
+    ) async -> Bool {
+        guard !isClearingWorkspace, !isSystemSleeping, !isShuttingDown else { return false }
+        guard !isRecording, !isStartingRecording, !isFinishingCapture else { return false }
+        guard let manager = meetingRecorderManager,
+              !manager.isRecording,
+              !manager.isStartingSession,
+              !manager.isFinalizing
+        else {
+            return false
+        }
+        guard let seed = await loadContinuationSeed(for: meetingID) else { return false }
+        cancelMeetingContinuationCompetingTasks(for: meetingID)
+        let currentDetected = lifecycleMeeting ?? meetingContextDetector.currentMeeting
+        let matchingCurrentApp: MeetingApp? = {
+            guard let current = currentDetected?.app else { return nil }
+            guard let priorName = seed.priorDetectedApp?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !priorName.isEmpty else {
+                return current
+            }
+            return current.name.caseInsensitiveCompare(priorName) == .orderedSame ? current : nil
+        }()
+        let resolvedApp = detectedApp
+            ?? matchingCurrentApp
+            ?? seed.priorDetectedApp.map { MeetingApp(bundleID: "", name: $0) }
+        await startMeetingRecording(
+            detectedApp: resolvedApp,
+            lifecycleMeeting: lifecycleMeeting,
+            suggestedTitle: seed.priorTitle,
+            captureContext: seed.priorCaptureContext,
+            startOrigin: startOrigin,
+            captureModeOverride: captureModeOverride,
+            selectedTemplateID: seed.priorTemplateID,
+            allowAutoContinuation: false,
+            continuationSeed: seed
+        )
+        return manager.isRecording
+    }
+
+    func resolveAutoContinuationSeed(
+        targetConferencingURL: String?,
+        initialCaptureContext: MeetingCaptureContext,
+        resolvedDetectedApp: MeetingApp?,
+        resolvedStartOrigin: MeetingStartOrigin,
+        now: Date = Date(),
+        defaults: UserDefaults = AppDefaults.suite,
+        fetchCandidates: (() async -> [MeetingContinuationMatcher.Candidate])? = nil,
+        beforeSeedLoadForTesting: (@MainActor (UUID) async -> Void)? = nil
+    ) async -> MeetingContinuationSeed? {
+        let allowInterruptedAutoMatch = resolvedStartOrigin != .quickStart
+            && initialCaptureContext.calendarEventID == nil
+        let hasInitialInterruptedMarker = allowInterruptedAutoMatch
+            && validatedInterruptedMeetingID(now: now, defaults: defaults) != nil
+        let hasSignals = initialCaptureContext.calendarEventID != nil
+            || targetConferencingURL != nil
+            || resolvedDetectedApp != nil
+            || hasInitialInterruptedMarker
+        guard hasSignals else { return nil }
+
+        let candidates: [MeetingContinuationMatcher.Candidate]
+        if let fetchCandidates {
+            candidates = await fetchCandidates()
+        } else {
+            candidates = await recentMeetingContinuationCandidates()
+        }
+        let interruptedMeetingID = allowInterruptedAutoMatch
+            ? validatedInterruptedMeetingID(now: now, defaults: defaults)
+            : nil
+        let target = MeetingContinuationMatcher.Target(
+            calendarEventID: initialCaptureContext.calendarEventID,
+            scheduledStartAt: initialCaptureContext.scheduledStartAt,
+            conferencingURL: targetConferencingURL,
+            detectedAppName: resolvedDetectedApp?.name,
+            interruptedMeetingID: interruptedMeetingID,
+            lastAutoStoppedMeetingID: lastAutoStoppedMeetingID,
+            now: now
+        )
+        guard let match = MeetingContinuationMatcher.match(target: target, in: candidates),
+              match.strength == .strong || (match.strength == .rejoin && resolvedStartOrigin == .prompt) else {
+            return nil
+        }
+
+        let matchRequiresInterruptedMarker: Bool
+        if match.isInterrupted {
+            let targetWithoutInterrupted = MeetingContinuationMatcher.Target(
+                calendarEventID: initialCaptureContext.calendarEventID,
+                scheduledStartAt: initialCaptureContext.scheduledStartAt,
+                conferencingURL: targetConferencingURL,
+                detectedAppName: resolvedDetectedApp?.name,
+                interruptedMeetingID: nil,
+                lastAutoStoppedMeetingID: lastAutoStoppedMeetingID,
+                now: now
+            )
+            if let fallbackMatch = MeetingContinuationMatcher.match(target: targetWithoutInterrupted, in: candidates),
+               fallbackMatch.entryID == match.entryID,
+               fallbackMatch.strength == .strong || (fallbackMatch.strength == .rejoin && resolvedStartOrigin == .prompt) {
+                matchRequiresInterruptedMarker = false
+            } else {
+                matchRequiresInterruptedMarker = true
+            }
+        } else {
+            matchRequiresInterruptedMarker = false
+        }
+
+        let epochBeforeSeedLoad = localMeetingSyncManager.meetingDeletionEpoch(for: match.entryID)
+        if let beforeSeedLoadForTesting {
+            await beforeSeedLoadForTesting(match.entryID)
+        }
+        guard let loaded = await loadContinuationSeed(for: match.entryID) else {
+            if match.isInterrupted {
+                _ = validatedInterruptedMeetingID(now: now, defaults: defaults)
+            }
+            return nil
+        }
+        guard loaded.priorDeletionEpoch == epochBeforeSeedLoad else {
+            if match.isInterrupted {
+                InterruptedMeetingMarkerStore.clearIfMatching(meetingID: match.entryID, defaults: defaults)
+            }
+            return nil
+        }
+        if matchRequiresInterruptedMarker {
+            guard validatedInterruptedMeetingID(now: now, defaults: defaults) == match.entryID else {
+                return nil
+            }
+        }
+        return loaded.withRequiresInterruptedMarker(matchRequiresInterruptedMarker)
+    }
+
+    @MainActor
+    func validateContinuationSeedForStart(
+        _ seed: MeetingContinuationSeed,
+        now: Date = Date(),
+        defaults: UserDefaults = AppDefaults.suite
+    ) -> Bool {
+        let baselineUpdatedAt = seed.priorSyncUpdatedAt ?? seed.priorEndedAt ?? seed.originalStartedAt
+        let isSeedTombstoned = localMeetingSyncManager.hasWinningMeetingTombstone(
+            for: seed.meetingID,
+            overRowUpdatedAt: baselineUpdatedAt,
+            rowDeletedAt: nil,
+            rowSourceDeviceID: seed.priorSourceDeviceID
+        )
+        let epochChanged = seed.priorDeletionEpoch.map {
+            localMeetingSyncManager.meetingDeletionEpoch(for: seed.meetingID) != $0
+        } ?? false
+        if isSeedTombstoned || epochChanged {
+            if seed.requiresInterruptedMarker {
+                InterruptedMeetingMarkerStore.clearIfMatching(meetingID: seed.meetingID, defaults: defaults)
+            }
+            return false
+        }
+        guard let live = dataStore.meetingEntry(id: seed.meetingID),
+              live.syncDeletedAt == nil,
+              live.activeJSONLPath == nil,
+              !live.isPrepEligible,
+              live.needsRemoteTranscription != true else {
+            if seed.requiresInterruptedMarker {
+                InterruptedMeetingMarkerStore.clearIfMatching(meetingID: seed.meetingID, defaults: defaults)
+            }
+            return false
+        }
+        let liveUpdatedAt = live.syncUpdatedAt ?? live.endedAt ?? live.startedAt
+        guard !localMeetingSyncManager.hasWinningMeetingTombstone(
+            for: seed.meetingID,
+            overRowUpdatedAt: liveUpdatedAt,
+            rowDeletedAt: live.syncDeletedAt,
+            rowSourceDeviceID: live.sourceDeviceID
+        ) else {
+            if seed.requiresInterruptedMarker {
+                InterruptedMeetingMarkerStore.clearIfMatching(meetingID: seed.meetingID, defaults: defaults)
+            }
+            return false
+        }
+        if let expectedUpdatedAt = seed.priorSyncUpdatedAt {
+            let revisionMatches = live.sourceDeviceID == seed.priorSourceDeviceID
+                && abs(liveUpdatedAt.timeIntervalSince(expectedUpdatedAt)) < 0.001
+            if !revisionMatches {
+                if seed.requiresInterruptedMarker {
+                    _ = validatedInterruptedMeetingID(now: now, defaults: defaults)
+                }
+                return false
+            }
+        }
+        if seed.requiresInterruptedMarker {
+            guard validatedInterruptedMeetingID(now: now, defaults: defaults) == seed.meetingID else {
+                return false
+            }
+        }
+        return true
+    }
+
     func startMeetingRecording(
         detectedApp: MeetingApp? = nil,
         lifecycleMeeting: MeetingContextDetector.DetectedMeeting? = nil,
@@ -3541,7 +5045,9 @@ final class AppState {
         startOrigin: MeetingStartOrigin? = nil,
         captureModeOverride: MeetingCaptureMode? = nil,
         prepEntryID: UUID? = nil,
-        selectedTemplateID: String? = nil
+        selectedTemplateID: String? = nil,
+        allowAutoContinuation: Bool = true,
+        continuationSeed: MeetingContinuationSeed? = nil
     ) async {
         guard !isClearingWorkspace, !isSystemSleeping, !isShuttingDown else { return }
         guard !isRecording, !isStartingRecording, !isFinishingCapture else { return }
@@ -3554,6 +5060,8 @@ final class AppState {
             return
         }
         cancelPendingMeetingAutoStop()
+        stopMeetingAutoStopMonitor()
+        silenceFailsafeWaivedForSessionID = nil
         meetingPromptNotifier.clearPrompt()
         let resolvedLifecycleMeeting = lifecycleMeeting ?? meetingContextDetector.currentMeeting
         if let resolvedLifecycleMeeting {
@@ -3581,6 +5089,10 @@ final class AppState {
             suggestedTitle: suggestedTitle,
             captureContextTitle: initialCaptureContext.effectiveTitle
         )
+        let initialURL = initialCaptureContext.conferencingURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detectedBrowserURL = resolvedLifecycleMeeting?.browserURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedConferencingURL = (initialURL?.isEmpty == false ? initialURL : nil)
+            ?? (detectedBrowserURL?.isEmpty == false ? detectedBrowserURL : nil)
         let resolvedCaptureContext = MeetingCaptureContext(
             calendarEventID: initialCaptureContext.calendarEventID,
             scheduledStartAt: initialCaptureContext.scheduledStartAt,
@@ -3588,7 +5100,7 @@ final class AppState {
             organizerName: initialCaptureContext.organizerName,
             attendeeNames: initialCaptureContext.attendeeNames,
             attendeeEmails: initialCaptureContext.attendeeEmails,
-            conferencingURL: initialCaptureContext.conferencingURL,
+            conferencingURL: resolvedConferencingURL,
             calendarName: initialCaptureContext.calendarName,
             title: resolvedTitle ?? initialCaptureContext.title,
             recordingOrigin: sanitizedOrigin
@@ -3605,6 +5117,20 @@ final class AppState {
                 recordingOrigin: resolvedCaptureContext.recordingOrigin,
                 isCalendarBacked: resolvedCaptureContext.isCalendarBacked
             )
+
+        var activeContinuationSeed = continuationSeed
+        if activeContinuationSeed == nil && prepSeed == nil && allowAutoContinuation {
+            let targetConferencingURL = resolvedLifecycleMeeting?.browserURL ?? initialCaptureContext.conferencingURL
+            if let loaded = await resolveAutoContinuationSeed(
+                targetConferencingURL: targetConferencingURL,
+                initialCaptureContext: initialCaptureContext,
+                resolvedDetectedApp: resolvedDetectedApp,
+                resolvedStartOrigin: resolvedStartOrigin
+            ) {
+                activeContinuationSeed = loaded
+                cancelMeetingContinuationCompetingTasks(for: loaded.meetingID)
+            }
+        }
 
         // The bridge token closes the gap before MeetingRecorderManager exposes
         // `isStartingSession`. Publish warm invalidation synchronously, then
@@ -3633,31 +5159,63 @@ final class AppState {
               !manager.isStartingSession,
               !manager.isFinalizing else { return }
 
-        manager.notepad.clear()
-        let targetSessionID = prepSeed?.id ?? UUID()
-        meetingAuthSessionAtStart[targetSessionID] = startingAuthSessionID
-        if let folderID = prepSeed?.folderID {
-            activeMeetingInitialFolderID[targetSessionID] = folderID
+        if let seed = activeContinuationSeed, !validateContinuationSeedForStart(seed) {
+            if continuationSeed != nil {
+                return
+            }
+            activeContinuationSeed = nil
         }
-        if let pinned = prepSeed?.isPinned, pinned {
-            activeMeetingInitialPinned[targetSessionID] = true
+
+        let effectiveTitle = activeContinuationSeed?.priorTitle ?? resolvedTitle
+        let effectiveCaptureContext = activeContinuationSeed.flatMap { seed in
+            Self.mergedCaptureContext(
+                prior: seed.priorCaptureContext,
+                incoming: resolvedCaptureContext,
+                resolvedTitle: effectiveTitle
+            )
+        } ?? resolvedCaptureContext
+        let effectiveTemplateID = selectedTemplateID
+            ?? activeContinuationSeed?.priorTemplateID
+            ?? resolvedTemplateID
+        let initialLiveNotes = activeContinuationSeed?.priorUserNotes ?? prepSeed?.userNotes ?? ""
+        let initialPostMeetingNotes = activeContinuationSeed?.priorPostMeetingNotes ?? prepSeed?.postMeetingNotes ?? ""
+
+        manager.notepad.clear()
+        let targetSessionID = activeContinuationSeed?.meetingID ?? prepSeed?.id ?? UUID()
+        meetingAuthSessionAtStart[targetSessionID] = startingAuthSessionID
+        if let seed = activeContinuationSeed {
+            continuationPriorEndedAt[seed.meetingID] = seed.priorEndedAt
+            continuationStartDeletionEpoch[seed.meetingID] = seed.priorDeletionEpoch
+                ?? localMeetingSyncManager.meetingDeletionEpoch(for: seed.meetingID)
+            continuationBaselineRevision[seed.meetingID] = (
+                seed.priorSyncUpdatedAt ?? seed.priorEndedAt ?? seed.originalStartedAt,
+                seed.priorSourceDeviceID
+            )
+        } else {
+            if let folderID = prepSeed?.folderID {
+                activeMeetingInitialFolderID[targetSessionID] = folderID
+            }
+            if let pinned = prepSeed?.isPinned, pinned {
+                activeMeetingInitialPinned[targetSessionID] = true
+            }
         }
         meetingCompanionState.beginStarting(
             origin: resolvedStartOrigin,
-            title: resolvedTitle,
+            title: effectiveTitle,
             detectedAppName: resolvedDetectedApp?.name,
-            subtitle: resolvedCaptureContext.calendarName ?? resolvedLifecycleMeeting?.windowTitle
+            subtitle: effectiveCaptureContext.calendarName ?? resolvedLifecycleMeeting?.windowTitle
         )
         presentMeetingCompanion(manager: manager)
         await manager.startSession(
             sessionID: targetSessionID,
             detectedApp: resolvedDetectedApp,
-            suggestedTitle: resolvedTitle,
-            captureContext: resolvedCaptureContext,
+            suggestedTitle: effectiveTitle,
+            captureContext: effectiveCaptureContext,
             captureModeOverride: captureModeOverride,
-            initialLiveNotes: prepSeed?.userNotes ?? "",
-            initialPostMeetingNotes: prepSeed?.postMeetingNotes ?? "",
-            selectedTemplateID: resolvedTemplateID,
+            initialLiveNotes: initialLiveNotes,
+            initialPostMeetingNotes: initialPostMeetingNotes,
+            selectedTemplateID: effectiveTemplateID,
+            continuation: activeContinuationSeed,
             shouldContinue: { [weak self] in
                 guard let self else { return false }
                 return self.canContinueAudioStart(
@@ -3678,37 +5236,56 @@ final class AppState {
             return
         }
 
-        // Tuck the main window into the Dock once recording is live —
-        // the floating scratchpad companion takes over for note-taking, so
-        // the main UI just gets in the user's way.
-        webMainWindowController.miniaturize()
+        lastAutoStoppedMeetingID = nil
+        if activeContinuationSeed != nil {
+            InterruptedMeetingMarkerStore.clearIfMatching(meetingID: targetSessionID)
+        }
+        meetingContextDetector.markMeetingRecorded(for: resolvedLifecycleMeeting)
 
-        notchCoordinator.meetingElapsed = manager.recordingElapsed
+        notchCoordinator.meetingElapsed = manager.effectiveRecordingElapsed()
         activeMeetingLifecycleContext = resolvedLifecycleMeeting
-        if settingsManager.meetingAutoStopEnabled, let resolvedLifecycleMeeting {
-            meetingContextDetector.beginLifecycleTracking(for: resolvedLifecycleMeeting)
-            await meetingContextDetector.refreshLifecycleTracking()
+        silenceFailsafeWaivedForSessionID = nil
+        if settingsManager.meetingAutoStopEnabled {
+            if let resolvedLifecycleMeeting {
+                meetingContextDetector.beginLifecycleTracking(for: resolvedLifecycleMeeting)
+                await meetingContextDetector.refreshLifecycleTracking()
+            } else {
+                meetingContextDetector.stopLifecycleTracking()
+            }
+            startMeetingAutoStopMonitor()
         } else {
             meetingContextDetector.stopLifecycleTracking()
+            stopMeetingAutoStopMonitor()
         }
     }
 
-    func stopMeetingRecording() async {
+    func stopMeetingRecording(isAutoStop: Bool = false) async {
         guard let manager = meetingRecorderManager, !manager.isFinalizing else { return }
         cancelPendingMeetingAutoStop()
+        stopMeetingAutoStopMonitor()
+        silenceFailsafeWaivedForSessionID = nil
         meetingPromptNotifier.clearPrompt()
         activeMeetingLifecycleContext = nil
         currentMeetingSystemTransport = nil
         hasWarnedBluetoothThisSession = false
         meetingContextDetector.stopLifecycleTracking()
+        let stoppingSession = manager.activeSession
         if manager.isRecording {
-            meetingCompanionState.markProcessing(title: manager.activeSession?.suggestedTitle)
-            presentMeetingCompanion(manager: manager)
+            activeProcessingMeetingID = stoppingSession?.id
+            meetingCompanionState.markProcessing(title: stoppingSession?.suggestedTitle)
             beginMeetingScratchpadProcessing(manager.notepad)
+            meetingScratchpadWindowController.hideFloatingWindowOnly()
+            if let stoppingID = stoppingSession?.id,
+               settingsManager.meetingAutoOpenEnhancedNotes,
+               stoppingSession?.captureContext?.recordingOrigin != .importedAudio,
+               !isShuttingDown,
+               !isClearingWorkspace {
+                openMeetingInWorkspace(id: stoppingID, activate: !isAutoStop)
+            }
         }
         // The ears come down the moment Stop is pressed: endSession() keeps the
         // session alive while it finalises, and a click on still-visible ears
-        // would read as "recording" again. The edge tab carries the write-up.
+        // would read as "recording" again.
         if notchCoordinator.isMeetingRecording {
             notchCoordinator.isMeetingRecording = false
             meetingScratchpadWindowController.refreshEdgeTabVisibility()
@@ -3761,9 +5338,8 @@ final class AppState {
         meetingRecorderManager?.addBookmark(label: label)
     }
 
-    func openMeetingInWorkspace(id: UUID) {
-        pendingAutoOpenMeetingID = id
-        showPrimaryWindow(selectedTab: .meetings)
+    func openMeetingInWorkspace(id: UUID, activate: Bool = true) {
+        openMeeting(id: id, activate: activate)
     }
 
     func regenerateEnhancedNotes(
@@ -3955,9 +5531,9 @@ final class AppState {
     /// Two scheduled start timestamps belong to the same calendar occurrence
     /// when they match within 15 minutes (covers minor in-place calendar edits
     /// without colliding across distinct occurrences of a recurring series).
-    private static let prepOccurrenceMatchTolerance: TimeInterval = 15 * 60
+    private nonisolated static let prepOccurrenceMatchTolerance: TimeInterval = 15 * 60
 
-    static func matchesScheduledOccurrence(
+    nonisolated static func matchesScheduledOccurrence(
         candidateScheduledStartAt: Date?,
         candidateStartedAt: Date,
         targetScheduledStartAt: Date?
@@ -4023,14 +5599,22 @@ final class AppState {
         manager.rebindActiveSession(to: context, suggestedTitle: context.effectiveTitle)
         if let session = manager.activeSession {
             let sessionID = session.id
+            let expectedActiveJSONLPath = session.jsonlRelativePath
+            let canPersist = activeSessionNotePersistPredicate(for: session)
             let captureContext = context
-            _ = await dataStore.performBackgroundWrite { context in
-                var descriptor = FetchDescriptor<MeetingEntry>(
-                    predicate: #Predicate { $0.id == sessionID }
-                )
-                descriptor.fetchLimit = 1
-                guard let entry = try? context.fetch(descriptor).first else { return }
-                entry.applyCaptureContext(captureContext)
+            await localMeetingSyncManager.serializeMeetingMutation(for: sessionID) { @MainActor [weak self] in
+                guard let self, canPersist() else { return }
+                _ = await self.dataStore.performBackgroundWrite { context in
+                    guard canPersist() else { return }
+                    var descriptor = FetchDescriptor<MeetingEntry>(
+                        predicate: #Predicate { $0.id == sessionID }
+                    )
+                    descriptor.fetchLimit = 1
+                    guard let entry = try? context.fetch(descriptor).first,
+                          entry.syncDeletedAt == nil,
+                          entry.activeJSONLPath == expectedActiveJSONLPath else { return }
+                    entry.applyCaptureContext(captureContext)
+                }
             }
             meetingDataVersion &+= 1
         }
@@ -5132,6 +6716,22 @@ final class AppState {
         )
     }
 
+    func persistMeetingSummaryForTesting(
+        for session: CompletedMeetingSession,
+        summary: String,
+        enhancedNotes: String? = nil,
+        enhancedNotesEngine: String? = nil,
+        actionItems: [MeetingActionItem]? = nil
+    ) async throws {
+        try await persistMeetingSummary(
+            for: session,
+            summary: summary,
+            enhancedNotes: enhancedNotes,
+            enhancedNotesEngine: enhancedNotesEngine,
+            actionItems: actionItems
+        )
+    }
+
     private func persistMeetingSummary(
         for session: CompletedMeetingSession,
         summary: String,
@@ -5141,127 +6741,267 @@ final class AppState {
         ownerSessionID: UUID? = nil
     ) async throws {
         let meetingID = session.id
+        let summaryRevisionAt = Date()
         let normalizedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedEnhanced = (enhancedNotes ?? normalizedSummary).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedSummary.isEmpty || !normalizedEnhanced.isEmpty else { return }
-        guard let existingEntry = dataStore.meetingEntry(id: meetingID) else { return }
+        guard let initialLiveEntry = dataStore.meetingEntry(id: meetingID),
+              initialLiveEntry.syncDeletedAt == nil,
+              !localMeetingSyncManager.hasWinningMeetingTombstone(
+                  for: meetingID,
+                  overRowUpdatedAt: initialLiveEntry.syncUpdatedAt ?? initialLiveEntry.endedAt ?? initialLiveEntry.startedAt,
+                  rowDeletedAt: initialLiveEntry.syncDeletedAt,
+                  rowSourceDeviceID: initialLiveEntry.sourceDeviceID
+              ) else { return }
 
-        let initialMerge = Self.mergeActionItemsPreservingCompletion(
-            existing: existingEntry.actionItems,
-            incoming: actionItems,
-            enhancedNotes: normalizedEnhanced
-        )
-        let initialStandaloneActionItems = initialMerge.items ?? existingEntry.actionItems
-        let initialBookmarks = existingEntry.bookmarks
+        let hasWinningTombstoneForRow = localMeetingSyncManager.winningMeetingTombstoneChecker(for: meetingID)
+        let callerCancelled = OSAllocatedUnfairLock(initialState: false)
+        let isSummaryWriteStillValid: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self,
+                  !Task.isCancelled,
+                  !callerCancelled.withLock({ $0 }) else {
+                return false
+            }
+            guard self.meetingRecorderManager?.activeSession?.id != meetingID else { return false }
+            guard let live = self.dataStore.meetingEntry(id: meetingID),
+                  live.activeJSONLPath == nil,
+                  live.syncDeletedAt == nil,
+                  !hasWinningTombstoneForRow(
+                      live.syncUpdatedAt ?? live.endedAt ?? live.startedAt,
+                      live.syncDeletedAt,
+                      live.sourceDeviceID
+                  ) else {
+                return false
+            }
+            return true
+        }
 
-        var rewrittenAudioPath: String?
-        var rewrittenMarkdownPath: String?
+        let didCompleteSummaryWrite = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await localMeetingSyncManager.serializeMeetingMutation(for: meetingID) { @MainActor [weak self] in
+                if callerCancelled.withLock({ $0 }) {
+                    throw CancellationError()
+                }
+                try Task.checkCancellation()
+                guard let self,
+                      isSummaryWriteStillValid(),
+                      let existingEntry = self.dataStore.meetingEntry(id: meetingID) else {
+                    return false
+                }
 
-        try Task.checkCancellation()
-        guard dataStore.meetingEntry(id: meetingID) != nil else { return }
-
-        if let markdownPath = existingEntry.markdownPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !markdownPath.isEmpty {
-            let didRewriteSummary = await archiveWriter.rewriteMeetingSummary(
-                markdownPath: markdownPath,
-                newSummary: normalizedSummary
-            )
-            let didRewriteEnhanced = await archiveWriter.rewriteMeetingSection(
-                markdownPath: markdownPath,
-                heading: "Enhanced Notes",
-                body: initialMerge.enhancedNotes,
-                standaloneActionItems: initialStandaloneActionItems,
-                standaloneBookmarks: initialBookmarks
-            )
-            if !didRewriteSummary || !didRewriteEnhanced {
-                let archiveEntry = makeSummaryArchiveEntry(
-                    from: existingEntry,
-                    session: session,
-                    summary: normalizedSummary,
-                    enhancedNotes: initialMerge.enhancedNotes,
-                    enhancedNotesEngine: enhancedNotesEngine,
-                    actionItems: initialMerge.items
+                let baselineUpdatedAt = existingEntry.syncUpdatedAt ?? existingEntry.endedAt ?? existingEntry.startedAt
+                let hasWinningTombstone = self.localMeetingSyncManager.winningMeetingTombstonePredicate(
+                    for: meetingID,
+                    rowUpdatedAt: baselineUpdatedAt,
+                    rowDeletedAt: existingEntry.syncDeletedAt,
+                    rowSourceDeviceID: existingEntry.sourceDeviceID
                 )
-                _ = await archiveWriter.writeMeeting(session: session, entry: archiveEntry, summary: normalizedSummary)
-                rewrittenAudioPath = archiveEntry.audioPath
-                rewrittenMarkdownPath = archiveEntry.markdownPath
-            }
-        } else {
-            let archiveEntry = makeSummaryArchiveEntry(
-                from: existingEntry,
-                session: session,
-                summary: normalizedSummary,
-                enhancedNotes: initialMerge.enhancedNotes,
-                enhancedNotesEngine: enhancedNotesEngine,
-                actionItems: initialMerge.items
-            )
-            _ = await archiveWriter.writeMeeting(session: session, entry: archiveEntry, summary: normalizedSummary)
-            rewrittenAudioPath = archiveEntry.audioPath
-            rewrittenMarkdownPath = archiveEntry.markdownPath
-        }
-
-        try Task.checkCancellation()
-        guard dataStore.meetingEntry(id: meetingID) != nil else { return }
-
-        let resolvedAudioPath = rewrittenAudioPath
-        let resolvedMarkdownPath = rewrittenMarkdownPath
-        let preWriteEnhanced = initialMerge.enhancedNotes
-        let localDeviceIDForSummary = localMeetingSyncManager.localDeviceID
-        struct SummaryBackgroundWriteOutcome: Sendable {
-            let refreshPayload: SummaryArchiveRefreshPayload?
-        }
-        let writeOutcome = await dataStore.performBackgroundWrite { context -> SummaryBackgroundWriteOutcome in
-            var descriptor = FetchDescriptor<MeetingEntry>(
-                predicate: #Predicate { $0.id == meetingID }
-            )
-            descriptor.fetchLimit = 1
-            guard let persisted = try? context.fetch(descriptor).first else {
-                return SummaryBackgroundWriteOutcome(refreshPayload: nil)
-            }
-            let persistedExistingItems = persisted.actionItems
-            let finalBookmarks = persisted.bookmarks
-            let txMerge = Self.mergeActionItemsPreservingCompletion(
-                existing: persistedExistingItems,
-                incoming: actionItems,
-                enhancedNotes: normalizedEnhanced
-            )
-            persisted.summary = normalizedSummary
-            persisted.enhancedNotes = txMerge.enhancedNotes
-            if let enhancedNotesEngine {
-                persisted.enhancedNotesEngine = enhancedNotesEngine
-            }
-            if let mergedItems = txMerge.items,
-               let json = encodeJSONCodable(mergedItems) {
-                persisted.actionItemsJSON = json
-            }
-            persisted.audioPath = resolvedAudioPath ?? persisted.audioPath
-            persisted.markdownPath = resolvedMarkdownPath ?? persisted.markdownPath
-            persisted.syncUpdatedAt = Date()
-            persisted.sourceDeviceID = localDeviceIDForSummary
-            let finalItems = txMerge.items ?? persistedExistingItems
-            return SummaryBackgroundWriteOutcome(
-                refreshPayload: Self.summaryArchiveRefreshPayload(
-                    preWriteEnhancedNotes: preWriteEnhanced,
-                    initialStandaloneActionItems: initialStandaloneActionItems,
-                    initialBookmarks: initialBookmarks,
-                    finalEnhancedNotes: txMerge.enhancedNotes,
-                    finalStandaloneActionItems: finalItems,
-                    finalBookmarks: finalBookmarks
+                let hasSupersedingPendingPeerDeletion = self.localMeetingSyncManager.pendingPeerDeletionPredicate(
+                    for: meetingID,
+                    baselineUpdatedAt: baselineUpdatedAt,
+                    baselineSourceDeviceID: existingEntry.sourceDeviceID
                 )
-            )
-        }
+                let isSummaryStillValidLocked: @MainActor @Sendable () -> Bool = {
+                    isSummaryWriteStillValid() && !hasSupersedingPendingPeerDeletion()
+                }
+                let summaryStillValidLockedAsync: @Sendable () async -> Bool = {
+                    await MainActor.run {
+                        isSummaryStillValidLocked()
+                    }
+                }
+                let shouldProceedSyncLocked: @Sendable () -> Bool = {
+                    !callerCancelled.withLock { $0 }
+                        && !hasWinningTombstone()
+                        && !hasSupersedingPendingPeerDeletion()
+                }
+                guard isSummaryStillValidLocked() else { return false }
 
-        if let refresh = writeOutcome?.refreshPayload,
-           let pathToRefresh = (resolvedMarkdownPath ?? existingEntry.markdownPath)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !pathToRefresh.isEmpty {
-            _ = await archiveWriter.rewriteMeetingSection(
-                markdownPath: pathToRefresh,
-                heading: "Enhanced Notes",
-                body: refresh.enhancedNotes,
-                standaloneActionItems: refresh.standaloneActionItems,
-                standaloneBookmarks: refresh.standaloneBookmarks
-            )
+                let initialMerge = Self.mergeActionItemsPreservingCompletion(
+                    existing: existingEntry.actionItems,
+                    incoming: actionItems,
+                    enhancedNotes: normalizedEnhanced
+                )
+                let initialStandaloneActionItems = initialMerge.items ?? existingEntry.actionItems
+                let initialBookmarks = existingEntry.bookmarks
+                let existingMarkdownPath = existingEntry.markdownPath
+
+                var rewrittenAudioPath: String?
+                var rewrittenMarkdownPath: String?
+                var rewrittenOriginalTranscriptPath: String?
+                var fallbackWriteResult: ArchiveWriter.MeetingWriteResult?
+
+                @MainActor
+                func rollbackFallbackFilesIfNeeded() async {
+                    guard let writeResult = fallbackWriteResult, writeResult.hasCreatedFiles else {
+                        fallbackWriteResult = nil
+                        return
+                    }
+                    fallbackWriteResult = nil
+                    await self.archiveWriter.rollbackNewlyCreatedMeetingFiles(writeResult)
+                }
+
+                if let markdownPath = existingMarkdownPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !markdownPath.isEmpty {
+                    let didRewriteSummary = await self.archiveWriter.rewriteMeetingSummary(
+                        markdownPath: markdownPath,
+                        newSummary: normalizedSummary,
+                        shouldProceed: summaryStillValidLockedAsync
+                    )
+                    guard isSummaryStillValidLocked() else { return false }
+                    let didRewriteEnhanced = await self.archiveWriter.rewriteMeetingSection(
+                        markdownPath: markdownPath,
+                        heading: "Enhanced Notes",
+                        body: initialMerge.enhancedNotes,
+                        standaloneActionItems: initialStandaloneActionItems,
+                        standaloneBookmarks: initialBookmarks,
+                        shouldProceed: summaryStillValidLockedAsync
+                    )
+                    guard isSummaryStillValidLocked() else { return false }
+                    if !didRewriteSummary || !didRewriteEnhanced {
+                        let archiveEntry = self.makeSummaryArchiveEntry(
+                            from: existingEntry,
+                            session: session,
+                            summary: normalizedSummary,
+                            enhancedNotes: initialMerge.enhancedNotes,
+                            enhancedNotesEngine: enhancedNotesEngine,
+                            actionItems: initialMerge.items
+                        )
+                        fallbackWriteResult = await self.archiveWriter.writeMeeting(
+                            session: session,
+                            entry: archiveEntry,
+                            summary: normalizedSummary,
+                            shouldProceed: shouldProceedSyncLocked
+                        )
+                        guard isSummaryStillValidLocked() else {
+                            await rollbackFallbackFilesIfNeeded()
+                            return false
+                        }
+                        rewrittenAudioPath = archiveEntry.audioPath
+                        rewrittenMarkdownPath = archiveEntry.markdownPath
+                        rewrittenOriginalTranscriptPath = archiveEntry.originalTranscriptPath
+                    }
+                } else {
+                    guard isSummaryStillValidLocked() else { return false }
+                    let archiveEntry = self.makeSummaryArchiveEntry(
+                        from: existingEntry,
+                        session: session,
+                        summary: normalizedSummary,
+                        enhancedNotes: initialMerge.enhancedNotes,
+                        enhancedNotesEngine: enhancedNotesEngine,
+                        actionItems: initialMerge.items
+                    )
+                    fallbackWriteResult = await self.archiveWriter.writeMeeting(
+                        session: session,
+                        entry: archiveEntry,
+                        summary: normalizedSummary,
+                        shouldProceed: shouldProceedSyncLocked
+                    )
+                    guard isSummaryStillValidLocked() else {
+                        await rollbackFallbackFilesIfNeeded()
+                        return false
+                    }
+                    rewrittenAudioPath = archiveEntry.audioPath
+                    rewrittenMarkdownPath = archiveEntry.markdownPath
+                    rewrittenOriginalTranscriptPath = archiveEntry.originalTranscriptPath
+                }
+
+                if Task.isCancelled {
+                    await rollbackFallbackFilesIfNeeded()
+                    throw CancellationError()
+                }
+                guard isSummaryStillValidLocked() else {
+                    await rollbackFallbackFilesIfNeeded()
+                    return false
+                }
+
+                let resolvedAudioPath = rewrittenAudioPath
+                let resolvedMarkdownPath = rewrittenMarkdownPath
+                let resolvedOriginalTranscriptPath = rewrittenOriginalTranscriptPath
+                let preWriteEnhanced = initialMerge.enhancedNotes
+                let localDeviceIDForSummary = self.localMeetingSyncManager.localDeviceID
+                struct SummaryBackgroundWriteOutcome: Sendable {
+                    let didCommit: Bool
+                    let refreshPayload: SummaryArchiveRefreshPayload?
+                }
+                let writeOutcome = await self.dataStore.performBackgroundWrite { context -> SummaryBackgroundWriteOutcome in
+                    guard !callerCancelled.withLock({ $0 }),
+                          !hasSupersedingPendingPeerDeletion() else {
+                        return SummaryBackgroundWriteOutcome(didCommit: false, refreshPayload: nil)
+                    }
+                    var descriptor = FetchDescriptor<MeetingEntry>(
+                        predicate: #Predicate { $0.id == meetingID }
+                    )
+                    descriptor.fetchLimit = 1
+                    guard let persisted = try? context.fetch(descriptor).first,
+                          persisted.activeJSONLPath == nil,
+                          persisted.syncDeletedAt == nil,
+                          !hasWinningTombstoneForRow(
+                              persisted.syncUpdatedAt ?? persisted.endedAt ?? persisted.startedAt,
+                              persisted.syncDeletedAt,
+                              persisted.sourceDeviceID
+                          ) else {
+                        return SummaryBackgroundWriteOutcome(didCommit: false, refreshPayload: nil)
+                    }
+                    let persistedExistingItems = persisted.actionItems
+                    let finalBookmarks = persisted.bookmarks
+                    let txMerge = Self.mergeActionItemsPreservingCompletion(
+                        existing: persistedExistingItems,
+                        incoming: actionItems,
+                        enhancedNotes: normalizedEnhanced
+                    )
+                    persisted.summary = normalizedSummary
+                    persisted.enhancedNotes = txMerge.enhancedNotes
+                    if let enhancedNotesEngine {
+                        persisted.enhancedNotesEngine = enhancedNotesEngine
+                    }
+                    if let mergedItems = txMerge.items,
+                       let json = encodeJSONCodable(mergedItems) {
+                        persisted.actionItemsJSON = json
+                    }
+                    persisted.audioPath = resolvedAudioPath ?? persisted.audioPath
+                    persisted.markdownPath = resolvedMarkdownPath ?? persisted.markdownPath
+                    persisted.originalTranscriptPath = resolvedOriginalTranscriptPath ?? persisted.originalTranscriptPath
+                    let existingUpdatedAt = persisted.syncUpdatedAt ?? persisted.endedAt ?? persisted.startedAt
+                    persisted.syncUpdatedAt = max(existingUpdatedAt, summaryRevisionAt)
+                    persisted.sourceDeviceID = localDeviceIDForSummary
+                    let finalItems = txMerge.items ?? persistedExistingItems
+                    return SummaryBackgroundWriteOutcome(
+                        didCommit: true,
+                        refreshPayload: Self.summaryArchiveRefreshPayload(
+                            preWriteEnhancedNotes: preWriteEnhanced,
+                            initialStandaloneActionItems: initialStandaloneActionItems,
+                            initialBookmarks: initialBookmarks,
+                            finalEnhancedNotes: txMerge.enhancedNotes,
+                            finalStandaloneActionItems: finalItems,
+                            finalBookmarks: finalBookmarks
+                        )
+                    )
+                }
+
+                guard let writeOutcome, writeOutcome.didCommit else {
+                    await rollbackFallbackFilesIfNeeded()
+                    return false
+                }
+
+                if let refresh = writeOutcome.refreshPayload,
+                   isSummaryStillValidLocked(),
+                   let pathToRefresh = (resolvedMarkdownPath ?? existingMarkdownPath)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !pathToRefresh.isEmpty {
+                    _ = await self.archiveWriter.rewriteMeetingSection(
+                        markdownPath: pathToRefresh,
+                        heading: "Enhanced Notes",
+                        body: refresh.enhancedNotes,
+                        standaloneActionItems: refresh.standaloneActionItems,
+                        standaloneBookmarks: refresh.standaloneBookmarks,
+                        shouldProceed: summaryStillValidLockedAsync
+                    )
+                }
+                return isSummaryStillValidLocked()
+            }
+        } onCancel: {
+            callerCancelled.withLock { $0 = true }
         }
+        guard didCompleteSummaryWrite else { return }
         meetingDataVersion &+= 1
 
         guard let refreshedEntry = dataStore.meetingEntry(id: meetingID) else { return }
@@ -5320,8 +7060,58 @@ final class AppState {
         return archiveEntry
     }
 
+    private func activeSessionNotePersistPredicate(for session: MeetingSessionInfo) -> @Sendable () -> Bool {
+        let sessionID = session.id
+        let hasBlockingTombstone: @Sendable () -> Bool
+        if session.isContinuation {
+            let baselineUpdatedAt = session.priorSyncUpdatedAt
+                ?? continuationBaselineRevision[sessionID]?.updatedAt
+                ?? session.startedAt
+            let baselineSourceDeviceID = session.priorSourceDeviceID
+                ?? continuationBaselineRevision[sessionID]?.sourceDeviceID
+            hasBlockingTombstone = localMeetingSyncManager.winningMeetingTombstonePredicate(
+                for: sessionID,
+                rowUpdatedAt: baselineUpdatedAt,
+                rowDeletedAt: nil,
+                rowSourceDeviceID: baselineSourceDeviceID
+            )
+        } else {
+            hasBlockingTombstone = localMeetingSyncManager.meetingTombstonePredicate(for: sessionID)
+        }
+        let expectedDeletionEpoch = session.priorDeletionEpoch
+            ?? continuationStartDeletionEpoch[sessionID]
+            ?? activeSessionStartDeletionEpoch[sessionID]
+        if let expectedDeletionEpoch {
+            let deletionEpochUnchanged = localMeetingSyncManager.meetingDeletionEpochMatchesPredicate(
+                for: sessionID,
+                expected: expectedDeletionEpoch
+            )
+            return { !hasBlockingTombstone() && deletionEpochUnchanged() }
+        }
+        return { !hasBlockingTombstone() }
+    }
+
+    func flushActiveMeetingNotesForShutdownForTesting(
+        session: MeetingSessionInfo,
+        notepad: MeetingNotepad
+    ) {
+        meetingNoteAutosaver.stop(for: notepad)
+        meetingNoteAutosaver.persistSync(
+            sessionID: session.id,
+            snapshot: notepad.snapshot,
+            expectedActiveJSONLPath: session.jsonlRelativePath,
+            canPersist: activeSessionNotePersistPredicate(for: session)
+        )
+    }
+
     private func cancelMeetingSummaryTask(for meetingID: UUID) {
         activeMeetingSummaryTasks.removeValue(forKey: meetingID)?.task.cancel()
+    }
+
+    private func cancelMeetingContinuationCompetingTasks(for meetingID: UUID) {
+        cancelMeetingSummaryTask(for: meetingID)
+        cancelledMeetingRefinementIDs.insert(meetingID)
+        meetingRefinementErrors.removeValue(forKey: meetingID)
     }
 
     private func cancelMeetingSummaryTasks(for meetingIDs: [UUID]) {
@@ -5462,6 +7252,7 @@ final class AppState {
                                 appSupportRoot: appSupportRoot
                             )
                             try DataStore.stageMeetingFiles(
+                                meetingID: meetingID,
                                 markdownPath: markdownPath,
                                 originalTranscriptPath: originalTranscriptPath,
                                 refinedTranscriptPath: refinedTranscriptPath,
@@ -5538,6 +7329,7 @@ final class AppState {
         }
 
         for meetingID in outcome.deletedIDs {
+            InterruptedMeetingMarkerStore.clearIfMatching(meetingID: meetingID)
             feedManager.remove(id: meetingID)
             await retractMemorySource(type: .meeting, id: meetingID)
         }
@@ -5917,14 +7709,6 @@ final class AppState {
         notepad.updateProcessingStage(id: stage.rawValue, status: status, detail: detail)
     }
 
-    private func ensureMinimumMeetingScratchpadProcessingDuration(_ notepad: MeetingNotepad) async {
-        guard let startedAt = notepad.processingStartedAt else { return }
-        let elapsed = Date().timeIntervalSince(startedAt)
-        let minimumDuration = Self.minimumMeetingScratchpadProcessingDuration
-        guard elapsed < minimumDuration else { return }
-        try? await Task.sleep(for: .seconds(minimumDuration - elapsed))
-    }
-
     nonisolated static func finalizeCleanedUtterance(
         _ utterance: MeetingUtterance,
         cleanedText: String
@@ -5994,10 +7778,16 @@ final class AppState {
         localMeetingSyncManager.syncEnabledState()
     }
 
+    struct TerminationReadiness: Sendable, Equatable {
+        let allInferenceQuiesced: Bool
+    }
+
     func shutdown() {
         isShuttingDown = true
         clearSpeculativeTriggerOverlayTracking()
         launchCoordinator.cancelAll()
+        postOnboardingAIWarmupTask?.cancel()
+        postOnboardingAIWarmupTask = nil
         cancelPendingCommandFollowUp()
         commandPairingCoordinator.stop()
         activeCommandTask?.cancel()
@@ -6022,6 +7812,7 @@ final class AppState {
         if let sessionDurationMs = analyticsManager.currentSessionDurationMs() {
             properties["session_duration_ms"] = sessionDurationMs
         }
+        analyticsManager.markCleanSessionExit()
         analyticsManager.capture("app_quit", properties: properties)
         analyticsManager.flush()
         hotkeyManager.teardown()
@@ -6036,7 +7827,6 @@ final class AppState {
         ) {
             dictationManager.cleanup(preserveRecoveryArtifact: false)
         }
-        Task { await hotMicManager.stop() }
         meetingContextDetector.stop()
         meetingPromptNotifier.clearPrompt()
         pendingModelReadyNotificationModelID = nil
@@ -6052,15 +7842,16 @@ final class AppState {
             // Synchronous on the main context — `applicationWillTerminate` returns
             // and the process exits immediately afterward, so a fire-and-forget
             // Task would lose the user's last edits.
-            meetingNoteAutosaver.persistSync(sessionID: session.id, snapshot: manager.notepad.snapshot)
+            meetingNoteAutosaver.persistSync(
+                sessionID: session.id,
+                snapshot: manager.notepad.snapshot,
+                expectedActiveJSONLPath: session.jsonlRelativePath,
+                canPersist: activeSessionNotePersistPredicate(for: session)
+            )
         }
         meetingRecorderManager?.flushActiveSession()
-        Task { await meetingRecorderManager?.teardown() }
         workspaceSyncEngine.stop()
         localAPIServer.stop()
-        Task { [reconciler = memoryReconciler] in
-            await reconciler.shutdown()
-        }
         localMeetingSyncManager.stop()
         microphoneLidObserver.stop()
         wordLearningPromptCoordinator.teardown()
@@ -6077,21 +7868,117 @@ final class AppState {
     }
 
     var needsDeferredTerminationForMeetingFinalization: Bool {
-        meetingRecorderManager?.isFinalizing == true
+        needsDeferredTermination
+    }
+
+    var needsDeferredTermination: Bool {
+        meetingRecorderManager?.isRecording == true
+            || meetingRecorderManager?.isStartingSession == true
+            || meetingRecorderManager?.isFinalizing == true
+            || meetingRecorderManager?.isDiscarding == true
+            || meetingRecorderManager?.hasUnexitedBackgroundInferenceTasks == true
+            || isFinishingCapture
+            || hotMicManager.isActive
+    }
+
+    func prepareForApplicationTermination(timeout: Duration = .seconds(8)) async -> TerminationReadiness {
+        isShuttingDown = true
+        launchCoordinator.cancelAll()
+        postOnboardingAIWarmupTask?.cancel()
+        postOnboardingAIWarmupTask = nil
+        cancelAllMeetingSummaryTasks()
+        retireInFlightAudioStartsForTerminalLifecycle(reason: "shutdown")
+        meetingContextDetector.stop()
+
+        if let manager = meetingRecorderManager,
+           manager.isRecording,
+           let activeID = manager.activeSession?.id {
+            if let session = manager.activeSession {
+                meetingNoteAutosaver.stop(for: manager.notepad)
+                let canPersistNotes = activeSessionNotePersistPredicate(for: session)
+                meetingNoteAutosaver.persistSync(
+                    sessionID: session.id,
+                    snapshot: manager.notepad.snapshot,
+                    expectedActiveJSONLPath: session.jsonlRelativePath,
+                    canPersist: canPersistNotes
+                )
+                if canPersistNotes() {
+                    InterruptedMeetingMarkerStore.save(meetingID: activeID, endedAt: Date())
+                }
+            }
+        }
+
+        let manager = meetingRecorderManager
+        let hotMic = hotMicManager
+        let reconciler = memoryReconciler
+
+        struct TerminationRaceState {
+            var settled = false
+            var cleanupTask: Task<Void, Never>?
+            var timeoutTask: Task<Void, Never>?
+        }
+        let raceState = OSAllocatedUnfairLock(initialState: TerminationRaceState())
+        let completedCleanly = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let cleanup = Task { @MainActor [weak self] in
+                let meetingQuiesced = await manager?.prepareForApplicationTermination(waitForLingeringTasks: true) ?? true
+                while !Task.isCancelled && (self?.isFinishingCapture == true) {
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                if hotMic.isActive {
+                    await hotMic.stop()
+                }
+                await reconciler.shutdown()
+                let finishingStillActive = self?.isFinishingCapture ?? false
+                let hasLingeringInference = manager?.hasUnexitedBackgroundInferenceTasks ?? false
+                let result = !Task.isCancelled && meetingQuiesced && !finishingStillActive && !hasLingeringInference
+                let outcome: (shouldResume: Bool, timer: Task<Void, Never>?) = raceState.withLock { state in
+                    guard !state.settled else { return (false, nil) }
+                    state.settled = true
+                    let timer = state.timeoutTask
+                    state.timeoutTask = nil
+                    state.cleanupTask = nil
+                    return (true, timer)
+                }
+                if outcome.shouldResume {
+                    outcome.timer?.cancel()
+                    continuation.resume(returning: result)
+                }
+            }
+
+            let timer = Task {
+                try? await Task.sleep(for: timeout)
+                let outcome: (shouldResume: Bool, cleanup: Task<Void, Never>?) = raceState.withLock { state in
+                    guard !state.settled else { return (false, nil) }
+                    state.settled = true
+                    let task = state.cleanupTask
+                    state.cleanupTask = nil
+                    state.timeoutTask = nil
+                    return (true, task)
+                }
+                if outcome.shouldResume {
+                    outcome.cleanup?.cancel()
+                    continuation.resume(returning: false)
+                }
+            }
+
+            let postRegister = raceState.withLock { state -> (cancelCleanup: Bool, cancelTimer: Bool) in
+                if state.settled {
+                    return (true, true)
+                }
+                state.cleanupTask = cleanup
+                state.timeoutTask = timer
+                return (false, false)
+            }
+            if postRegister.cancelCleanup { cleanup.cancel() }
+            if postRegister.cancelTimer { timer.cancel() }
+        }
+
+        AppTerminationGate.markTerminating()
+        return TerminationReadiness(allInferenceQuiesced: completedCleanly)
     }
 
     func waitForMeetingFinalizationBeforeTermination(timeout: Duration = .seconds(15)) async {
-        guard let manager = meetingRecorderManager, manager.isFinalizing else { return }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor in
-                await manager.waitForFinalization()
-            }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-            }
-            await group.next()
-            group.cancelAll()
-        }
+        _ = await prepareForApplicationTermination(timeout: timeout)
     }
 
     /// Registers a default-center observer on the main queue, retained by
@@ -6297,14 +8184,10 @@ final class AppState {
     }
 
     /// True when starting a capture right now would fail an upfront requirement
-    /// (microphone missing/denied, meeting active, or active model unusable).
+    /// (microphone missing/denied or active model unusable).
     /// Non-blocking errors clear immediately on the next trigger press.
     private func hasBlockingCaptureCondition() -> Bool {
         if !allowsLocalAudioCapture {
-            return true
-        }
-        if let manager = meetingRecorderManager,
-           manager.isRecording || manager.isStartingSession || manager.isFinalizing {
             return true
         }
         if startDictationRecordingOverrideForTesting == nil {
@@ -6341,10 +8224,7 @@ final class AppState {
         unlockOverlayForUserTrigger()
         guard allowsLocalAudioCapture, !isRecording, !isStartingRecording,
               !isFinishingCapture, !isRetryingDictation, !isInCommandMode,
-              activeStartPreflight == nil,
-              meetingRecorderManager?.isRecording != true,
-              meetingRecorderManager?.isStartingSession != true,
-              meetingRecorderManager?.isFinalizing != true else { return }
+              activeStartPreflight == nil else { return }
 
         isShowingSpeculativeTriggerOverlay = true
         speculativeTriggerOverlayTimeoutTask?.cancel()
@@ -6510,6 +8390,35 @@ final class AppState {
             audioRecorder.teardownWarmSession()
             setLowLatencyWarmActivity(false)
             activateLowLatencyMode()
+        }
+    }
+
+    func setActiveLanguage(_ language: String) {
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolved = trimmed.isEmpty ? "auto" : trimmed
+        settingsManager.transcriptionLanguage = resolved
+        dictationManager.updateCaptureLanguageIfRecording(resolved)
+        handleLanguageSettingsChanged()
+    }
+
+    @discardableResult
+    func cyclePrimedLanguage() -> String {
+        let next = settingsManager.cycleActiveLanguage()
+        dictationManager.updateCaptureLanguageIfRecording(next)
+        handleLanguageSettingsChanged()
+        return next
+    }
+
+    func handleLanguageSettingsChanged() {
+        languagePrewarmTask?.cancel()
+        onLanguageSettingsChange?()
+        let targetLanguage = settingsManager.transcriptionLanguage
+        if let active = modelRegistry.active, active.isLoaded {
+            languagePrewarmTask = Task(priority: .utility) {
+                await active.prewarm(language: targetLanguage)
+            }
+        } else {
+            languagePrewarmTask = nil
         }
     }
 
@@ -7248,13 +9157,20 @@ final class AppState {
         }
     }
 
+    private func setMeetingMicMutedForDictation(_ muted: Bool) {
+        meetingRecorderManager?.setMicMutedForDictation(muted)
+    }
+
     private func pauseMediaForRecordingIfNeeded() {
+        guard meetingRecorderManager?.isRecording != true else { return }
         systemOutputAudioController.beginDuckingIfNeeded(
             enabled: settingsManager.duckSystemAudioWhileRecording
         )
     }
 
     private func resumeMediaAfterRecording() {
+        setMeetingMicMutedForDictation(false)
+        guard meetingRecorderManager?.isRecording != true else { return }
         Task { [dictationMediaController] in
             await dictationMediaController.resumePlaybackIfNeeded()
         }
@@ -7979,12 +9895,16 @@ final class AppState {
         clearSpeculativeTriggerOverlayTracking()
         notchCoordinator.setState(.command(stage: .listening(level: 0, elapsed: 0)))
 
+        setMeetingMicMutedForDictation(true)
         let commandRecordingOverride = startCommandRecordingOverrideForTesting
         if commandRecordingOverride == nil {
             pauseMediaForRecordingIfNeeded()
             await pauseHotMicForDictation()
         }
-        guard recordingStartOwnership.owns(startAttemptID) else { return }
+        guard recordingStartOwnership.owns(startAttemptID) else {
+            setMeetingMicMutedForDictation(false)
+            return
+        }
 
         audioRecorder.onLevelUpdate = { [weak self] level in
             guard let self, self.isInCommandMode else { return }
@@ -7999,7 +9919,10 @@ final class AppState {
             } else {
                 try await startRecordingWithFallback(startAttemptID: startAttemptID)
             }
-            guard finishRecordingStartAttempt(startAttemptID), isStartingRecording else { return }
+            guard finishRecordingStartAttempt(startAttemptID), isStartingRecording else {
+                setMeetingMicMutedForDictation(false)
+                return
+            }
             isStartingRecording = false
             isRecording = true
             recordingStartedAt = Date()
@@ -8197,6 +10120,7 @@ final class AppState {
                             } else if outcome.method == "webhook-async" && initialIsLocal {
                                 self.playAudioCue(.agentSuccess)
                             } else {
+                                self.notchCoordinator.clearCommandActivity()
                                 self.notchCoordinator.setState(.command(stage: .result(
                                     text: outcome.message ?? "Sent to \(outcome.clientName).",
                                     success: true
@@ -8209,6 +10133,7 @@ final class AppState {
                             if msg.lowercased().contains("cancelled") {
                                 self.notchCoordinator.setState(.idle)
                             } else {
+                                self.notchCoordinator.clearCommandActivity()
                                 self.notchCoordinator.setState(.command(stage: .result(
                                     text: msg,
                                     success: false
@@ -8445,12 +10370,16 @@ final class AppState {
             status: "Opening microphone..."
         )))
 
+        setMeetingMicMutedForDictation(true)
         let followUpRecordingOverride = startCommandRecordingOverrideForTesting
         if followUpRecordingOverride == nil {
             pauseMediaForRecordingIfNeeded()
             await pauseHotMicForDictation()
         }
-        guard recordingStartOwnership.owns(startAttemptID) else { return }
+        guard recordingStartOwnership.owns(startAttemptID) else {
+            setMeetingMicMutedForDictation(false)
+            return
+        }
 
         audioRecorder.onLevelUpdate = { [weak self] level in
             guard let self,
@@ -8488,7 +10417,10 @@ final class AppState {
             }
             guard finishRecordingStartAttempt(startAttemptID),
                   activeCommandID == commandID,
-                  isStartingRecording else { return }
+                  isStartingRecording else {
+                setMeetingMicMutedForDictation(false)
+                return
+            }
             isStartingRecording = false
             isRecording = true
             recordingStartedAt = Date()
@@ -9001,12 +10933,16 @@ final class AppState {
         }
     }
 
-    func openMeeting(id: UUID) {
+    func openMeeting(id: UUID, activate: Bool = true) {
         isShowingSettings = false
         pendingSelectedMeetingID = id
         selectedSettingsTab = .meetings
         if settingsManager.onboardingCompleted {
-            webMainWindowController.show(appState: self, route: WebNavigationRoute(screen: "meetings", itemId: id.uuidString))
+            webMainWindowController.show(
+                appState: self,
+                route: WebNavigationRoute(screen: "meetings", itemId: id.uuidString),
+                activate: activate
+            )
         }
     }
 
@@ -9316,6 +11252,15 @@ final class AppState {
         _ = await reconcileMeetingArtifactsOnLaunch()
         guard !Task.isCancelled, !isShuttingDown else { return }
 
+        // Finish deleting any crash-stranded meeting rows that already have a durable tombstone
+        // even when peer-to-peer phone sync is disabled.
+        do {
+            _ = try await localMeetingSyncManager.reconcileStrandedTombstonedMeetings()
+        } catch {
+            Self.log.error("Stranded tombstoned meeting launch reconciliation failed: \(error.localizedDescription, privacy: .public)")
+        }
+        guard !Task.isCancelled, !isShuttingDown else { return }
+
         // Purge expired history entries on launch, record sync tombstones for purged meetings,
         // and immediately retract purged rows from Unified Memory (even if active capture defers
         // a full reconcile) ONLY when `purgeOldEntries` commits cleanly.
@@ -9532,11 +11477,10 @@ final class AppState {
                 guard self.authManager.activeSessionID == expectedSessionID else { return }
                 Self.log.error("Meeting completion self-email failed: \(error.localizedDescription, privacy: .private)")
                 self.notchCoordinator.showError("Transcript email failed", subtype: .generic)
-                self.analyticsManager.capture("meeting_completion_email_failed", properties: [
-                    "meeting_id": payload.meetingId,
-                    "latency_ms": max(0, Int(Date().timeIntervalSince(startedAt) * 1000)),
-                    "error": String(describing: error)
-                ])
+                var failureProperties = AnalyticsEventSanitizer.errorProperties(for: error)
+                failureProperties["meeting_id"] = payload.meetingId
+                failureProperties["latency_ms"] = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
+                self.analyticsManager.capture("meeting_completion_email_failed", properties: failureProperties)
             }
         }
     }
@@ -9633,6 +11577,13 @@ final class AppState {
         webMainWindowController.show(appState: self, route: selectedTab.webRoute)
         syncAmbientContextState()
         NotificationCenter.default.post(name: .onboardingCompleted, object: nil)
+        postOnboardingAIWarmupTask?.cancel()
+        postOnboardingAIWarmupTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+            await AIEngineService.prewarmCapabilityCache(settings: self.settingsManager)
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
+            await AIEngineService.prewarmAppleDictationIfResolved(settings: self.settingsManager)
+        }
     }
 
     func showTestNotch() {
@@ -10196,13 +12147,6 @@ final class AppState {
         // The capture belongs to whoever is signed in as it starts (after
         // the check, which can outlast an account switch).
         let captureAuthSessionID = authManager.activeSessionID
-        if let manager = meetingRecorderManager,
-           manager.isRecording || manager.isStartingSession || manager.isFinalizing {
-            await abortStartAfterPreflight(preflightID: preflightID)
-            playAudioCue(.error)
-            notchCoordinator.showError("Meeting is recording. Stop it to dictate.", subtype: .generic)
-            return
-        }
         // Capture is model-independent: while the model is merely loading we
         // record now and let stop-time wait for readiness, instead of bouncing
         // the press with an error the user can't act on.
@@ -10277,6 +12221,7 @@ final class AppState {
         notchCoordinator.recordingLocked = initiallyLocked
 
         // Pause media/hot mic after notch is visible — these can be slow
+        setMeetingMicMutedForDictation(true)
         if dictationRecordingOverride == nil {
             pauseMediaForRecordingIfNeeded()
         }
@@ -10286,6 +12231,7 @@ final class AppState {
             await pauseHotMicForDictation()
         }
         guard recordingStartOwnership.owns(startAttemptID) else {
+            setMeetingMicMutedForDictation(false)
             if !settingsManager.lowLatencyMode {
                 audioRecorder.teardownWarmSession()
             }
@@ -10327,8 +12273,12 @@ final class AppState {
             microphonePermissionGuidance.reset()
             // If cancellation retired this attempt while we were awaiting,
             // don't mutate or cancel a newer capture that now owns the manager.
-            guard finishRecordingStartAttempt(startAttemptID) else { return }
+            guard finishRecordingStartAttempt(startAttemptID) else {
+                setMeetingMicMutedForDictation(false)
+                return
+            }
             guard isStartingRecording else {
+                setMeetingMicMutedForDictation(false)
                 // This attempt still owned the start but no longer starts:
                 // its owner records go with it.
                 activeDictationAuthSessionID = nil
@@ -10633,10 +12583,11 @@ final class AppState {
         liveAudioLevel = 0
         audioRecorder.onLevelUpdate = nil
         clearRecordingAudioFeedback()
-        if keepWorkflowVisible {
-            notchCoordinator.setState(.processing(progress: 0, stage: "Transcribing…"))
+        let waitingForModel = modelRegistry.active.map { !$0.isLoaded } ?? false
+        if waitingForModel {
+            notchCoordinator.setState(.processing(progress: 0.05, stage: modelWaitStageLabel()))
         } else {
-            notchCoordinator.setState(.idle)
+            notchCoordinator.setState(.processing(progress: 0, stage: "Transcribing…"))
         }
         defer {
             dictationFinalizationCommitted = false
@@ -10689,18 +12640,29 @@ final class AppState {
                 fallbackSelectedRange: preselectedRange,
                 latencyLogger: latencyLogger,
                 onCaptureStopped: { [weak self] in
+                    guard let self else { return }
                     if !endTiming.deferStopCue {
-                        self?.playAudioCue(.stop)
+                        self.playAudioCue(.stop)
                     }
-                    self?.resumeMediaAfterRecording()
-                    self?.refreshMeetingDetectionAfterLocalCaptureIfNeeded()
+                    self.resumeMediaAfterRecording()
+                    self.refreshMeetingDetectionAfterLocalCaptureIfNeeded()
                 },
                 onModelWaitBegan: { [weak self] in
-                    guard let self else { return }
-                    let cleanName = DictationModelDownloadGuidance.cleanModelName(self.modelRegistry.active?.displayName)
-                    let stage = cleanName.map { "Preparing \($0)…" } ?? "Preparing model…"
+                    guard let self,
+                          !self.isRecording,
+                          !self.isStartingRecording,
+                          (dictationID == nil || self.activeDictationID == dictationID) else { return }
                     self.notchCoordinator.setState(
-                        .processing(progress: 0.05, stage: stage)
+                        .processing(progress: 0.05, stage: self.modelWaitStageLabel())
+                    )
+                },
+                onModelWaitEnded: { [weak self] in
+                    guard let self,
+                          !self.isRecording,
+                          !self.isStartingRecording,
+                          (dictationID == nil || self.activeDictationID == dictationID) else { return }
+                    self.notchCoordinator.setState(
+                        .processing(progress: 0.15, stage: "Transcribing…")
                     )
                 },
                 effectiveEndUptime: endTiming.effectiveEndUptime,
@@ -11007,6 +12969,11 @@ final class AppState {
     /// Re-runs transcription on the last failed dictation's saved audio. The
     /// notch "Retry" action lands here; delivery then follows the normal
     /// result path (paste/copy/persist) against the current frontmost app.
+    private func modelWaitStageLabel() -> String {
+        let cleanName = DictationModelDownloadGuidance.cleanModelName(modelRegistry.active?.displayName)
+        return cleanName.map { "Preparing \($0)…" } ?? "Preparing model…"
+    }
+
     func retryLastFailedDictation() async {
         // Nothing else may own the capture pipeline, including a start still
         // in its check (which may admit a capture that supersedes this clip).
@@ -11061,6 +13028,7 @@ final class AppState {
             "model": settingsManager.selectedModelId,
             "duration_ms": Int(capture.duration * 1000)
         ])
+        invalidateSelectionTransformFollowUps(hideCursorHint: true)
         notchCoordinator.setState(.processing(progress: 0.05, stage: "Retrying…"))
         let latencyLogger = DictationLatencyLogger(targetBundleId: capture.targetBundleId)
         activeLatencyLogger = latencyLogger
@@ -11074,10 +13042,14 @@ final class AppState {
                 latencyLogger: latencyLogger,
                 onModelWaitBegan: { [weak self] in
                     guard let self else { return }
-                    let cleanName = DictationModelDownloadGuidance.cleanModelName(self.modelRegistry.active?.displayName)
-                    let stage = cleanName.map { "Preparing \($0)…" } ?? "Preparing model…"
                     self.notchCoordinator.setState(
-                        .processing(progress: 0.05, stage: stage)
+                        .processing(progress: 0.05, stage: self.modelWaitStageLabel())
+                    )
+                },
+                onModelWaitEnded: { [weak self] in
+                    guard let self, !self.isRecording, !self.isStartingRecording else { return }
+                    self.notchCoordinator.setState(
+                        .processing(progress: 0.15, stage: "Transcribing…")
                     )
                 }
             )
@@ -11308,6 +13280,7 @@ final class AppState {
         showCaptureStartingState(mode: .memo, startAttemptID: startAttemptID)
 
         // Pause media/hot mic after notch is visible — these can be slow
+        setMeetingMicMutedForDictation(true)
         if startRecordingOverride == nil {
             pauseMediaForRecordingIfNeeded()
         }
@@ -11317,6 +13290,7 @@ final class AppState {
             await pauseHotMicForDictation()
         }
         guard recordingStartOwnership.owns(startAttemptID) else {
+            setMeetingMicMutedForDictation(false)
             if !settingsManager.lowLatencyMode {
                 audioRecorder.teardownWarmSession()
             }
@@ -11337,8 +13311,12 @@ final class AppState {
             }
             // The microphone opened, so any denied-permission guidance starts over.
             microphonePermissionGuidance.reset()
-            guard finishRecordingStartAttempt(startAttemptID) else { return }
+            guard finishRecordingStartAttempt(startAttemptID) else {
+                setMeetingMicMutedForDictation(false)
+                return
+            }
             guard isStartingRecording else {
+                setMeetingMicMutedForDictation(false)
                 activeMemoAuthSessionID = nil
                 return
             }
@@ -11427,10 +13405,11 @@ final class AppState {
         liveAudioLevel = 0
         audioRecorder.onLevelUpdate = nil
         clearRecordingAudioFeedback()
-        if keepWorkflowVisible {
-            notchCoordinator.setState(.processing(progress: 0, stage: "Saving memo…"))
+        let waitingForModel = modelRegistry.active.map { !$0.isLoaded } ?? false
+        if waitingForModel {
+            notchCoordinator.setState(.processing(progress: 0.05, stage: modelWaitStageLabel()))
         } else {
-            notchCoordinator.setState(.idle)
+            notchCoordinator.setState(.processing(progress: 0, stage: "Saving memo…"))
         }
         defer {
             memoFinalizationCommitted = false
@@ -11460,9 +13439,28 @@ final class AppState {
                 preloadedHotContext: preloadHandle,
                 extractColdContext: false,
                 onCaptureStopped: { [weak self] in
-                    self?.playAudioCue(.stop)
-                    self?.resumeMediaAfterRecording()
-                    self?.refreshMeetingDetectionAfterLocalCaptureIfNeeded()
+                    guard let self else { return }
+                    self.playAudioCue(.stop)
+                    self.resumeMediaAfterRecording()
+                    self.refreshMeetingDetectionAfterLocalCaptureIfNeeded()
+                },
+                onModelWaitBegan: { [weak self] in
+                    guard let self,
+                          self.currentMode == .memo,
+                          !self.isRecording,
+                          !self.isStartingRecording else { return }
+                    self.notchCoordinator.setState(
+                        .processing(progress: 0.05, stage: self.modelWaitStageLabel())
+                    )
+                },
+                onModelWaitEnded: { [weak self] in
+                    guard let self,
+                          self.currentMode == .memo,
+                          !self.isRecording,
+                          !self.isStartingRecording else { return }
+                    self.notchCoordinator.setState(
+                        .processing(progress: 0.15, stage: "Saving memo…")
+                    )
                 }
             )
             if screenContextBiasSession.end(ifGeneration: screenBiasGeneration) {
@@ -11554,7 +13552,13 @@ final class AppState {
         keepWorkflowVisible: Bool,
         startingAuthSessionID: UUID?
     ) async {
+        func clearStaleProcessingNotch() {
+            if case .processing = notchCoordinator.state, !isRecording, !isStartingRecording {
+                notchCoordinator.setState(.idle)
+            }
+        }
         guard currentMode == .memo, !Task.isCancelled else {
+            clearStaleProcessingNotch()
             result.coldContextTask?.cancel()
             cleanupTemporaryRecording(at: result.recordingURL)
             await clearOwnedActiveCapture(id: captureRecoveryID)
@@ -11574,6 +13578,7 @@ final class AppState {
             entryDate: memoDate,
             shouldPersistAudio: shouldPersistAudio
         ) else {
+            clearStaleProcessingNotch()
             result.coldContextTask?.cancel()
             return
         }
@@ -11587,6 +13592,7 @@ final class AppState {
         )
         let memo = saveResult.memo
         guard currentMode == .memo, !Task.isCancelled else {
+            clearStaleProcessingNotch()
             result.coldContextTask?.cancel()
             let discardPrepared: Bool
             if let captureRecoveryID {
@@ -11887,6 +13893,7 @@ final class AppState {
         disarmStartingRecordingWatchdog()
         let wasRecording = isRecording
         let cancelledMode = currentMode
+        setMeetingMicMutedForDictation(false)
         isRecording = false
         liveFieldStreaming.cancelSession(dictationID: nil)
         dictationLivePreview.end()
@@ -12067,6 +14074,7 @@ final class AppState {
     private func beginRecordingStartAttempt() -> UUID {
         let attemptID = recordingStartOwnership.begin()
         isStartingRecording = true
+        invalidateSelectionTransformFollowUps(hideCursorHint: true)
         capturedInputDeviceUID = nil
         // A delayed persistent warm must never fire into an accepted local
         // capture. The hardware deadline itself remains intact for finalization.
@@ -12233,7 +14241,8 @@ final class AppState {
             !Task.isCancelled && !authSessionSuperseded() && (dictationID.map { activeDictationID == $0 } ?? true)
         }
         func clearProcessingNotchIfSuperseded() {
-            if authSessionSuperseded(), case .processing = notchCoordinator.state {
+            if (authSessionSuperseded() || (Task.isCancelled && !isRecording && !isStartingRecording)),
+               case .processing = notchCoordinator.state {
                 notchCoordinator.setState(.idle)
             }
         }
@@ -12331,6 +14340,9 @@ final class AppState {
         }
         guard let resolvedResolution = resolvedTextCandidate else {
             liveFieldStreaming.cancelSession(dictationID: dictationID)
+            if !isRecording, !isStartingRecording, case .processing = notchCoordinator.state {
+                notchCoordinator.setState(.idle)
+            }
             // Selection transform failed or was blocked. The transcript was
             // already copied to the clipboard by abortSelectionTransform —
             // also keep a history entry so the words stay recoverable.
@@ -13295,9 +15307,9 @@ final class AppState {
            url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() == "connect" {
             NSApp.activate(ignoringOtherApps: true)
             if case .failure(let err) = commandPairingCoordinator.handleDeepLinkURL(url) {
-                NSLog("[Commands] Ignoring command pairing deep link: \(err.message)")
+                NSLog("[Commands] Command pairing deep link failed: \(err.message)")
+                showCommandWebhookSettings()
             }
-            showCommandWebhookSettings()
             return
         }
 
@@ -13574,6 +15586,9 @@ final class AppState {
             _ = await refreshMemoryIdentityResolution()
         }
         MeetingRecorderManager.sweepOrphanedMeetingAudioDirectory(excludingActiveSessionID: nil)
+        let recoveredAudioCleared = MeetingRecorderManager.clearRecoveredMeetingAudioDirectory(
+            appSupportRoot: archiveWriter.appSupportRoot
+        )
 
         selectedMemoID = nil
         selectedFeedItemID = nil
@@ -13593,6 +15608,7 @@ final class AppState {
             && pendingDiscardsCleared
             && memoryCleared
             && voiceprintsCleared
+            && recoveredAudioCleared
         if fullyCleared {
             notchCoordinator.showDone("Workspace cleared")
         } else if !memoryCleared {
@@ -15254,7 +17270,8 @@ final class AppState {
                 result: result,
                 keepWorkflowVisible: keepWorkflowVisible,
                 emailMode: emailMode,
-                expectedSessionID: expectedSessionID
+                expectedSessionID: expectedSessionID,
+                expectedDictationID: expectedDictationID
             )
         }
 
@@ -15276,7 +17293,8 @@ final class AppState {
                 result: result,
                 keepWorkflowVisible: keepWorkflowVisible,
                 emailMode: emailMode,
-                expectedSessionID: expectedSessionID
+                expectedSessionID: expectedSessionID,
+                expectedDictationID: expectedDictationID
             )
         case .edit:
             intentMode = .likelyEdit
@@ -15323,7 +17341,8 @@ final class AppState {
                 result: result,
                 keepWorkflowVisible: keepWorkflowVisible,
                 emailMode: emailMode,
-                expectedSessionID: expectedSessionID
+                expectedSessionID: expectedSessionID,
+                expectedDictationID: expectedDictationID
             )
         case .unclear:
             return keepSelectionForUnclearIntent(
@@ -15423,7 +17442,7 @@ final class AppState {
                 detailedEditProgressTask?.cancel()
             }
 
-            if keepWorkflowVisible && isStillCurrent() {
+            if isStillCurrent() {
                 notchCoordinator.setState(.processing(
                     progress: 0.55,
                     stage: (intentMode == .uncertain && !forceEdit)
@@ -15589,6 +17608,8 @@ final class AppState {
     }
 
     private func invalidateSelectionTransformFollowUps(hideCursorHint: Bool = true) {
+        let ownedProcessing = selectionFollowUpOwningProcessingGeneration != nil
+        selectionFollowUpOwningProcessingGeneration = nil
         selectionFollowUpGeneration &+= 1
         activeSelectionFollowUpTask?.cancel()
         activeSelectionFollowUpTask = nil
@@ -15597,6 +17618,14 @@ final class AppState {
         cursorPasteHint.cancelSelectionEditActivityWatch()
         if hideCursorHint {
             cursorPasteHint.hide(animated: false)
+        }
+        if ownedProcessing,
+           !isRecording,
+           !isStartingRecording,
+           !isFinishingCapture,
+           !isRetryingDictation,
+           case .processing = notchCoordinator.state {
+            notchCoordinator.setState(.idle)
         }
     }
 
@@ -15681,7 +17710,8 @@ final class AppState {
                 browserURL: destination?.browserURL ?? result.browserURL,
                 appName: targetApp?.localizedName ?? result.targetApp,
                 bundleId: targetApp?.bundleIdentifier ?? result.targetBundleId,
-                expectedSessionID: expectedSessionID
+                expectedSessionID: expectedSessionID,
+                originatingFinalizationRetirement: activeCaptureFinalizationRetirement
             )
         }
         let clipboardText = processedDictation.isEmpty ? command : processedDictation
@@ -15756,15 +17786,36 @@ final class AppState {
         pendingUnclearSelectionChoice = nil
         cursorPasteHint.hide(animated: true)
 
-        guard !Self.isAuthSessionSuperseded(
-            startingSessionID: pending.expectedSessionID,
-            currentSessionID: authManager.activeSessionID
-        ),
-        !isRecording,
-        !isStartingRecording else {
+        if let retirement = pending.originatingFinalizationRetirement {
+            await retirement.wait()
+        }
+
+        guard !Task.isCancelled,
+              selectionFollowUpGeneration == generation,
+              !Self.isAuthSessionSuperseded(
+                  startingSessionID: pending.expectedSessionID,
+                  currentSessionID: authManager.activeSessionID
+              ),
+              !isRecording,
+              !isStartingRecording,
+              !isFinishingCapture,
+              !isRetryingDictation else {
             return
         }
 
+        selectionFollowUpOwningProcessingGeneration = generation
+        defer {
+            if selectionFollowUpOwningProcessingGeneration == generation {
+                selectionFollowUpOwningProcessingGeneration = nil
+                if !isRecording,
+                   !isStartingRecording,
+                   !isFinishingCapture,
+                   !isRetryingDictation,
+                   case .processing = notchCoordinator.state {
+                    notchCoordinator.setState(.idle)
+                }
+            }
+        }
         notchCoordinator.setState(.processing(progress: 0.55, stage: "Editing selection..."))
         let pipelineResult = await resolveSelectionEdit(
             command: pending.command,
@@ -15787,7 +17838,7 @@ final class AppState {
                 return !Self.isAuthSessionSuperseded(
                     startingSessionID: pending.expectedSessionID,
                     currentSessionID: self.authManager.activeSessionID
-                ) && !self.isRecording && !self.isStartingRecording
+                ) && !self.isRecording && !self.isStartingRecording && !self.isFinishingCapture && !self.isRetryingDictation
             }
         )
 
@@ -15795,6 +17846,8 @@ final class AppState {
               selectionFollowUpGeneration == generation,
               !isRecording,
               !isStartingRecording,
+              !isFinishingCapture,
+              !isRetryingDictation,
               !Self.isAuthSessionSuperseded(
                   startingSessionID: pending.expectedSessionID,
                   currentSessionID: authManager.activeSessionID
@@ -16126,7 +18179,8 @@ final class AppState {
         result: TranscriptionResult,
         keepWorkflowVisible: Bool,
         emailMode: CloudProcessingSupport.EmailDictationMode,
-        expectedSessionID: UUID? = nil
+        expectedSessionID: UUID? = nil,
+        expectedDictationID: String? = nil
     ) async -> DeliveredTextResolution {
         // Cloud cleanup only for the account the capture was recorded under.
         let cloudAllowedForCapture = Self.allowsCloudProcessingForCapture(
@@ -16161,10 +18215,16 @@ final class AppState {
                 )
             }
         }
-        if keepWorkflowVisible {
-            pipeline.onStage = { [weak self] progress, stage in
-                self?.notchCoordinator.setState(.processing(progress: progress, stage: stage))
-            }
+        pipeline.onStage = { [weak self] progress, stage in
+            guard let self,
+                  !self.isRecording,
+                  !self.isStartingRecording,
+                  !Self.isAuthSessionSuperseded(
+                      startingSessionID: expectedSessionID,
+                      currentSessionID: self.authManager.activeSessionID
+                  ),
+                  (expectedDictationID == nil || self.activeDictationID == expectedDictationID) else { return }
+            self.notchCoordinator.setState(.processing(progress: progress, stage: stage))
         }
         pipeline.markLatency = { [activeLatencyLogger] label in
             activeLatencyLogger?.mark(label)

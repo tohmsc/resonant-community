@@ -52,6 +52,22 @@ final class NotchRecordingMetaTests: XCTestCase {
             NotchCoordinator.recordingHoldLabel(mode: .command, locked: true, hotkey: "fn", hotkeyMode: .hold),
             "Command · hands-free · fn to stop"
         )
+        XCTAssertEqual(
+            BottomDictationPill.recordingHoldLabel(mode: .dictation, locked: true, hotkey: "fn", hotkeyMode: .hold, layout: .compact),
+            "fn to stop"
+        )
+        XCTAssertEqual(
+            BottomDictationPill.recordingHoldLabel(mode: .dictation, locked: true, hotkey: "fn", hotkeyMode: .hold, layout: .classic),
+            "Hands-free · fn to stop"
+        )
+        XCTAssertEqual(
+            BottomDictationPill.recordingHoldLabel(mode: .memo, locked: true, hotkey: "fn", hotkeyMode: .hold, layout: .compact),
+            "Memo · fn to stop"
+        )
+        XCTAssertEqual(
+            BottomDictationPill.recordingHoldLabel(mode: .command, locked: true, hotkey: "fn", hotkeyMode: .hold, layout: .compact),
+            "Command · fn to stop"
+        )
     }
 
     func testKeycapTokenizerParsesChords() {
@@ -376,10 +392,10 @@ final class NotchRecordingMetaTests: XCTestCase {
         let visibleFrame = CGRect(x: 0, y: 76, width: 1512, height: 868)
         let panelSize = BottomDictationPillController.panelSize
         XCTAssertEqual(panelSize, CGSize(width: 600, height: 210))
-        XCTAssertEqual(BottomDictationPillController.shadowBottomPadding, 34)
+        XCTAssertEqual(BottomDictationPillController.shadowBottomPadding, 12)
 
         let shadowBottomReach = BottomDictationPillController.shadowOffsetY
-            + (3 * BottomDictationPillController.shadowRadius)
+            + (2 * BottomDictationPillController.shadowRadius)
         XCTAssertLessThanOrEqual(shadowBottomReach, BottomDictationPillController.shadowBleed)
         XCTAssertLessThanOrEqual(
             BottomDictationPillController.shadowBleed,
@@ -404,12 +420,12 @@ final class NotchRecordingMetaTests: XCTestCase {
         )
         XCTAssertEqual(customOrigin, CGPoint(x: 2340, y: 64))
 
-        let pillFrameInHost = CGRect(x: 150, y: 136, width: 300, height: 40)
+        let pillFrameInHost = CGRect(x: 150, y: 158, width: 300, height: 40)
         let viewRect = BottomDictationPillController.pillRectInAppKitView(
             pillFrameInTopLeftHost: pillFrameInHost,
             containerHeight: panelSize.height
         )
-        XCTAssertEqual(viewRect, CGRect(x: 150, y: 34, width: 300, height: 40))
+        XCTAssertEqual(viewRect, CGRect(x: 150, y: 12, width: 300, height: 40))
         XCTAssertEqual(
             BottomDictationPillController.pillRectInAppKitView(
                 pillFrameInTopLeftHost: .zero,

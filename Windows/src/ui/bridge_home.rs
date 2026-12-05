@@ -19,7 +19,7 @@ use crate::organization::{
 use crate::paths::sanitize_filename_component;
 use crate::ui::bridge::{opt_str, req_str, BridgeError};
 use crate::win32::icons::icon_data_url_for_app;
-use crate::win32::paste::copy_to_clipboard;
+use crate::win32::paste::{copy_to_clipboard, read_clipboard_text};
 use crate::win32::shell::{open_url, pick_open_files, reveal_in_explorer, FileDialogFilter};
 
 pub async fn handle(
@@ -63,6 +63,7 @@ pub async fn handle(
             copy_to_clipboard(&text)?;
             Ok(json!({ "ok": true }))
         }
+        "clipboard.read" => Ok(json!({ "text": read_clipboard_text() })),
         "app.exportDiagnostics" => {
             let out_path = export_diagnostics_zip(&state)?;
             let _ = reveal_in_explorer(&out_path);
@@ -86,7 +87,7 @@ pub async fn handle(
             "canRelaunch": false,
         })),
         "app.checkForUpdates" => {
-            let _ = open_url("https://www.onresonant.com/download");
+            let _ = open_url("https://www.onresonant.com/download?platform=windows&auto=0");
             Ok(json!({ "ok": true }))
         }
         "app.relaunchForUpdate" => Ok(json!({ "ok": false })),
@@ -576,6 +577,14 @@ fn replay_surface_state(state: &Arc<AppState>, surface: Surface) {
             };
             state.push_to(Surface::Main, "recording.changed", rec_payload);
             state.push_to(Surface::Main, "meeting.changed", Value::Null);
+            if let Some(pending_route) = state
+                .pending_main_route
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+            {
+                state.push_to(Surface::Main, "nav.open", pending_route);
+            }
             if let Some(pending) = state.command_pairing.pending_pairing() {
                 if let Ok(val) = serde_json::to_value(pending) {
                     state.push_to(Surface::Main, "commands.pairing", val);
@@ -588,11 +597,13 @@ fn replay_surface_state(state: &Arc<AppState>, surface: Surface) {
                 .lock()
                 .map(|c| c.mode.wire().to_string())
                 .unwrap_or_else(|_| "closed".to_string());
-            state.push_to(
-                Surface::Companion,
-                "companion.mode",
-                json!({ "mode": mode }),
-            );
+            if mode != "closed" {
+                state.push_to(
+                    Surface::Companion,
+                    "companion.mode",
+                    json!({ "mode": mode }),
+                );
+            }
             state.push_to(Surface::Companion, "meeting.changed", Value::Null);
         }
         Surface::Onboarding => {
@@ -1183,11 +1194,18 @@ fn export_diagnostics_zip(state: &AppState) -> Result<PathBuf, BridgeError> {
     let ps = state.settings.snapshot();
     let s = state.full_settings_dto();
     let has_webhook_secret = !s.meeting_webhook_secret.is_empty();
+    let posthog_id = state
+        .analytics
+        .distinct_id()
+        .unwrap_or_else(|| "off".to_string());
     let sanitized_settings = json!({
         "platform": "windows",
         "hipaaMode": s.hipaa_mode,
+        "analyticsEnabled": s.analytics_enabled,
+        "postHogId": posthog_id,
         "selectedModelId": ps.selected_model_id,
         "transcriptionLanguage": s.transcription_language,
+        "primedLanguages": s.primed_languages,
         "meetingTranscriptionBackend": ps.meeting_transcription_backend,
         "hotkeyMode": s.hotkey_mode,
         "hotkeyTrigger": s.hotkey_trigger,
@@ -1222,6 +1240,7 @@ fn export_diagnostics_zip(state: &AppState) -> Result<PathBuf, BridgeError> {
         "platform": "windows",
         "version": env!("CARGO_PKG_VERSION"),
         "arch": std::env::consts::ARCH,
+        "postHogId": posthog_id,
         "dictationCount": state.store.count_dictations().unwrap_or(0),
         "meetingCount": state.store.count_completed_meetings().unwrap_or(0),
         "memoCount": state.store.count_memos().unwrap_or(0),

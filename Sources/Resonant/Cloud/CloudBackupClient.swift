@@ -44,8 +44,29 @@ struct CloudBackupBundle: Codable, Equatable, Sendable {
     let hotkeyTrigger: String?
     let hotkeyMode: String?
     let transcriptionLanguage: String?
+    let primedLanguages: [String]?
     let mcpServerEnabled: Bool?
     let dictionaryEntries: [DictionaryBackupItem]
+
+    init(
+        version: Int,
+        exportedAt: String,
+        hotkeyTrigger: String?,
+        hotkeyMode: String?,
+        transcriptionLanguage: String?,
+        primedLanguages: [String]? = nil,
+        mcpServerEnabled: Bool?,
+        dictionaryEntries: [DictionaryBackupItem]
+    ) {
+        self.version = version
+        self.exportedAt = exportedAt
+        self.hotkeyTrigger = hotkeyTrigger
+        self.hotkeyMode = hotkeyMode
+        self.transcriptionLanguage = transcriptionLanguage
+        self.primedLanguages = primedLanguages
+        self.mcpServerEnabled = mcpServerEnabled
+        self.dictionaryEntries = dictionaryEntries
+    }
 
     struct DictionaryBackupItem: Codable, Equatable, Sendable {
         let spoken: String

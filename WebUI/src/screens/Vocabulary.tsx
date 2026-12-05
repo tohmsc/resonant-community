@@ -9,6 +9,7 @@ import {
 import { Icons } from "../components/Icons";
 import { SettingsHead } from "./Settings";
 import "../screens.css";
+import { SettingsSection } from "../components/SettingsLayout";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
@@ -392,16 +393,11 @@ export function VocabularyScreen({
           </label>
         )}
 
-        <div className="set-card vocab-card">
-          <div className="set-card-h vocab-card-h">
-            <span className="eyebrow">Your words</span>
-            {entries && totalCount > 0 && (
+        <SettingsSection title="Your words" description={<>Names and terms Resonant should always spell your way.</>} action={<>{entries && totalCount > 0 && (
               <span className="vocab-count">
                 {q ? `${filtered.length} of ${totalCount}` : wordsLabel(totalCount)}
               </span>
-            )}
-          </div>
-          <p className="set-card-desc">Names and terms Resonant should always spell your way.</p>
+            )}</>} cardClassName="vocab-card">
 
           <form className="vocab-form" noValidate onSubmit={handleAdd}>
             <label className="field">
@@ -472,12 +468,9 @@ export function VocabularyScreen({
               })}
             </div>
           )}
-        </div>
+        </SettingsSection>
 
-        <div className="set-card vocab-card" id="learned-terms">
-          <div className="set-card-h vocab-card-h">
-            <span className="eyebrow">Learned from your edits</span>
-            <Switch.Root
+        <SettingsSection title="Learned from your edits" action={<><Switch.Root
               className="sw"
               checked={autoLearn === true}
               disabled={autoLearn === null}
@@ -485,8 +478,7 @@ export function VocabularyScreen({
               aria-label="Learn from your edits"
             >
               <Switch.Thumb className="sw-th" />
-            </Switch.Root>
-          </div>
+            </Switch.Root></>} id="learned-terms" cardClassName="vocab-card">
           {settingsError ? (
             <p className="set-card-desc">
               Couldn’t load this setting.{" "}
@@ -615,7 +607,7 @@ export function VocabularyScreen({
               </TurnedOff>
             </div>
           )}
-        </div>
+        </SettingsSection>
       </div>
     </section>
   );

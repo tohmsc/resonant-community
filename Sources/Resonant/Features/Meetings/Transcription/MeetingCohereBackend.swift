@@ -29,6 +29,9 @@ final class MeetingCohereBackend: MeetingTranscriptionBackend, @unchecked Sendab
     }
 
     func transcribe(_ samples: [Float], locale: Locale) async throws -> String {
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
         guard let pipeline, let models else {
             throw MeetingTranscriptionBackendError.notPrepared
         }

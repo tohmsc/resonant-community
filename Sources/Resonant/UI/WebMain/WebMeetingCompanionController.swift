@@ -53,12 +53,21 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         appState: AppState,
         mode: Mode,
         onClose: @escaping () -> Void,
+        onOpenMain: (() -> Void)? = nil,
         onUserExpandedChoice: ((Bool) -> Void)? = nil
     ) {
         self.appState = appState
         if panel == nil { build(appState: appState, mode: mode) }
         bridge?.onCompanionMode = { [weak self] raw in
             guard let self else { return }
+            if raw == "open-main" {
+                if self.isCapturingMeeting {
+                    onUserExpandedChoice?(false)
+                    self.setMode(.dock, animated: false)
+                }
+                onOpenMain?()
+                return
+            }
             let transition = self.modeMachine.applyClientMode(raw, activeRecording: self.isCapturingMeeting)
             switch transition.kind {
             case .closeToDock, .closeAndHide:
@@ -293,7 +302,7 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     }
 
     private final class CompanionPanel: NSPanel {
-        override var canBecomeKey: Bool { true } // typing notes
+        override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
     }
 }

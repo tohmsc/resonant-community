@@ -13,7 +13,7 @@ actor MeetingSessionWriter {
         return e
     }()
 
-    init(sessionID: UUID) throws {
+    init(sessionID: UUID, initialUtterances: [MeetingUtterance] = []) throws {
         let dir = AppSupportPaths.resonantRoot()
             .appendingPathComponent("meetings-active", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -22,8 +22,27 @@ actor MeetingSessionWriter {
         FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [
             .posixPermissions: 0o600
         ])
-        fileHandle = try FileHandle(forWritingTo: url)
+        let handle = try FileHandle(forWritingTo: url)
+        fileHandle = handle
         fileURL = url
+        for utterance in initialUtterances {
+            utterances.append(utterance)
+            let record = MeetingSessionRecord(
+                id: utterance.id,
+                speaker: utterance.speaker,
+                text: utterance.text,
+                timestamp: utterance.timestamp,
+                mediaOffsetSeconds: utterance.mediaOffsetSeconds
+            )
+            if let data = try? encoder.encode(record) {
+                var line = data
+                line.append(contentsOf: "\n".utf8)
+                handle.write(line)
+            }
+        }
+        if !initialUtterances.isEmpty {
+            handle.synchronizeFile()
+        }
     }
 
     /// Relative path under App Support for persistence in MeetingEntry.

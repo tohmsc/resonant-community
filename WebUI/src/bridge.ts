@@ -68,6 +68,7 @@ export interface CommandPairingPayload {
   secretHint?: string | null;
   source: "loopback-post" | "loopback-link" | "deeplink";
   host: string | null;
+  verifiedSession?: boolean;
 }
 
 export interface CommandWebhookDTO {
@@ -353,6 +354,7 @@ export interface FeedItem {
   hasNotes?: boolean;
   hasTranscript?: boolean;
   calendarEventID?: string | null;
+  canContinue?: boolean | null;
   filedReason?: string | null;
   replyText?: string | null;
   commandSteps?: string[] | null;
@@ -698,7 +700,7 @@ export type DictationIndicatorStyle =
   | "windowCornerPip";
 
 /** Bottom Pill sub-option: how much the pill shows while recording. */
-export type BottomPillLayout = "compact" | "classic" | "minimal";
+export type BottomPillLayout = "compact" | "classic" | "minimal" | "glass";
 export type GlassOrbSize = "small" | "medium" | "large";
 export type GlassOrbTint = "clear" | "blue" | "violet" | "pink" | "amber" | "mint" | "graphite";
 /** Where a recording meeting shows itself: a tab on the right screen edge, or ears beside the notch. */
@@ -721,6 +723,8 @@ export interface FullSettings {
   liveTranscriptPreviewEnabled: boolean;
   liveFieldStreamingEnabled?: boolean;
   transcriptionLanguage: string;
+  /** Up to 2 preferred languages primed for fast advance switching & multilingual model hints. */
+  primedLanguages?: string[];
   inputDeviceUID: string | null;
   followSystemMicrophone?: boolean;
   availableMics: { uid: string; name: string }[];
@@ -744,6 +748,10 @@ export interface FullSettings {
   overlayMode?: "notch" | "panel" | string;
   dictationIndicatorStyle?: DictationIndicatorStyle;
   bottomPillLayout?: BottomPillLayout;
+  /** Beta, Mac only: the Glass pill on clear glass with ink that follows the appearance. Off by default. */
+  glassPillClearGlass?: boolean;
+  /** True when this version offers only the Glass pill (the other indicators are parked). */
+  glassOnlyIndicators?: boolean;
   glassOrbSize?: GlassOrbSize;
   glassOrbTint?: GlassOrbTint;
   /** 0.35–1: the orb's resting opacity (full on hover). */
@@ -923,12 +931,21 @@ export interface MeetingEvent {
   end: string;
   url: string | null;
   attendees: number;
+  recordedMeetingId?: string | null;
+}
+
+export interface ContinuableMeeting {
+  id: string;
+  title: string;
+  endedAt: string;
+  interrupted: boolean;
 }
 
 export type LivePhase = "detecting" | "starting" | "recording" | "processing" | "saved" | "error";
 
 export interface LiveMeeting {
   phase: LivePhase;
+  meetingId?: string | null;
   title: string | null;
   appName: string | null;
   startedAt: string | null;
@@ -956,6 +973,9 @@ export interface LiveMeeting {
   activeMicUid?: string | null;
   /** Join URL for a detected meeting when available. */
   detectUrl?: string | null;
+  /** Matching prior meeting when resuming/rejoining a detected call. */
+  continuingMeetingId?: string | null;
+  continuingMeetingTitle?: string | null;
   /** The meeting closed: recording stops at this time unless you go back in or keep recording. */
   autoStopAt?: string | null;
   /** Companion saved-state filing summary & triage prompt. */
@@ -1014,6 +1034,7 @@ export interface MeetingDetail {
   appleNotesSynced?: boolean;
   enhancedNotesEngine?: string | null;
   isEnhancingNotes?: boolean;
+  canContinue?: boolean;
 }
 
 export interface AppleNotesStatus {
@@ -1091,6 +1112,7 @@ export interface MeetingsToday {
   calendarAccess: boolean;
   events: MeetingEvent[];
   live: LiveMeeting | null;
+  recentContinuable?: ContinuableMeeting | null;
 }
 
 export interface CompanyLinkUndo {
@@ -1122,6 +1144,7 @@ interface Methods {
   "item.copy": { params: { id: string }; result: { ok: boolean } };
   "item.delete": { params: { id: string }; result: { ok: boolean } };
   "clipboard.write": { params: { text: string }; result: { ok: boolean } };
+  "clipboard.read": { params: undefined; result: { text: string | null } };
   "app.exportDiagnostics": { params: undefined; result: { ok: boolean } };
   /** Opens the Resonant Discord community in the browser. Swift owns the URL. */
   "app.openCommunity": { params: undefined; result: { ok: boolean } };
@@ -1130,8 +1153,9 @@ interface Methods {
   "app.checkForUpdates": { params: undefined; result: { ok: boolean } };
   "app.relaunchForUpdate": { params: undefined; result: { ok: boolean } };
   "meetings.today": { params: undefined; result: MeetingsToday };
-  "meetings.record": { params: { eventId?: string }; result: MeetingsToday };
-  "meetings.joinAndRecord": { params: { eventId?: string }; result: MeetingsToday };
+  "meetings.record": { params: { eventId?: string; forceNew?: boolean }; result: MeetingsToday };
+  "meetings.joinAndRecord": { params: { eventId?: string; forceNew?: boolean }; result: MeetingsToday };
+  "meetings.continue": { params: { meetingId: string }; result: MeetingsToday };
   "meetings.stop": { params: undefined; result: MeetingsToday };
   /** "Not now" on a detected meeting: hides it and stops re-prompting for it. */
   "meetings.dismiss": { params: undefined; result: MeetingsToday };
@@ -1177,7 +1201,7 @@ interface Methods {
   "commands.webhooks.delete": { params: { id: string }; result: CommandWebhookDTO[] };
   "commands.webhooks.test": { params: { id?: string; draft?: SaveCommandWebhookParams; prompt?: string }; result: CommandWebhookTestResult };
   "commands.pairing.start": { params: { preset: CommandWebhookPreset; launchApp?: boolean }; result: CommandPairingStartResult };
-  "commands.pairing.pending": { params: undefined; result: { pending: CommandPairingPayload | null } };
+  "commands.pairing.pending": { params: undefined; result: { pending: CommandPairingPayload | null; error?: string | null } };
   "commands.pairing.cancel": { params: { sessionId?: string }; result: { ok: boolean } };
   "appleNotes.status": { params: undefined; result: AppleNotesStatus };
   "appleNotes.configure": { params: { enabled?: boolean; folderName?: string; accountName?: string; includeTranscript?: boolean }; result: AppleNotesStatus };
@@ -1198,7 +1222,7 @@ interface Methods {
   "vault.reveal": { params: { path?: string } | undefined; result: { ok: boolean } };
   "import.sources": { params: undefined; result: ImportSource[] };
   "import.run": { params: { source: ImportSource["id"]; apiKey?: string }; result: { imported: number; skipped: number } };
-  "companion.mode": { params: { mode: CompanionMode | "close" }; result: { ok: boolean } };
+  "companion.mode": { params: { mode: CompanionMode | "close" | "open-main" }; result: { ok: boolean } };
   "org.createFolder": { params: { name: string; itemId?: string; origin?: string; templateId?: string }; result: { ok: boolean; folderId?: string } };
   "org.renameFolder": { params: { folderId: string; name: string }; result: { ok: boolean } };
   "org.deleteFolder": { params: { folderId: string }; result: { ok: boolean } };
@@ -1390,6 +1414,7 @@ export const BRIDGE_METHODS = [
   "item.copy",
   "item.delete",
   "clipboard.write",
+  "clipboard.read",
   "app.exportDiagnostics",
   "app.openCommunity",
   "app.ready",
@@ -1399,6 +1424,7 @@ export const BRIDGE_METHODS = [
   "meetings.today",
   "meetings.record",
   "meetings.joinAndRecord",
+  "meetings.continue",
   "meetings.stop",
   "meetings.dismiss",
   "meetings.join",

@@ -32,6 +32,34 @@ actor ArchiveFileMutationCoordinator {
         }
         return result
     }
+
+    func runAsync<T: Sendable>(
+        for url: URL,
+        operation: @escaping @Sendable () async -> T
+    ) async -> T {
+        let key = url.standardizedFileURL.path
+        let previous = tailsByPath[key]
+        countsByPath[key, default: 0] += 1
+
+        let workTask = Task<T, Never> {
+            await previous?.value
+            return await operation()
+        }
+        let markerTask = Task<Void, Never> {
+            _ = await workTask.value
+        }
+        tailsByPath[key] = markerTask
+
+        let result = await workTask.value
+        let remaining = (countsByPath[key] ?? 1) - 1
+        if remaining <= 0 {
+            countsByPath.removeValue(forKey: key)
+            tailsByPath.removeValue(forKey: key)
+        } else {
+            countsByPath[key] = remaining
+        }
+        return result
+    }
 }
 
 /// Writes per-entry markdown files and copies audio to a date-organized archive directory.
@@ -50,8 +78,35 @@ actor ArchiveFileMutationCoordinator {
 @MainActor
 final class ArchiveWriter {
 
-    struct MeetingWriteResult {
+    struct MeetingWriteResult: Sendable {
         let didCopyRecordingToArchive: Bool
+        let createdMarkdownRelativePath: String?
+        let createdOriginalTranscriptRelativePath: String?
+        let createdAudioRelativePath: String?
+
+        init(
+            didCopyRecordingToArchive: Bool,
+            createdMarkdownRelativePath: String? = nil,
+            createdOriginalTranscriptRelativePath: String? = nil,
+            createdAudioRelativePath: String? = nil
+        ) {
+            self.didCopyRecordingToArchive = didCopyRecordingToArchive
+            self.createdMarkdownRelativePath = createdMarkdownRelativePath
+            self.createdOriginalTranscriptRelativePath = createdOriginalTranscriptRelativePath
+            self.createdAudioRelativePath = createdAudioRelativePath
+        }
+
+        var newlyCreatedRelativePaths: [String] {
+            [
+                createdOriginalTranscriptRelativePath,
+                createdMarkdownRelativePath,
+                createdAudioRelativePath,
+            ].compactMap { $0 }
+        }
+
+        var hasCreatedFiles: Bool {
+            !newlyCreatedRelativePaths.isEmpty
+        }
     }
 
     struct MeetingRefinementWriteResult: Sendable {
@@ -73,6 +128,8 @@ final class ArchiveWriter {
         let audioRelativePath: String?
         let markdownRelativePath: String?
         let didCopyRecordingToArchive: Bool
+        let createdAudioRelativePath: String?
+        let createdMarkdownRelativePath: String?
     }
 
     private let fm = FileManager.default
@@ -83,8 +140,22 @@ final class ArchiveWriter {
     /// written after a rollback changed it. Never held across an await, and
     /// never taken together with `fileCoordinator`.
     private nonisolated static let dayMutationLock = NSLock()
+    private nonisolated static let beforeWriteArchiveDayLockHookForTesting = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    private nonisolated static let afterWriteArchiveFilesBeforePostCheckHookForTesting = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
     /// Tests pause a summary render here, before it takes the day lock.
     var beforeDailySummaryGenerationForTesting: (@Sendable () async -> Void)?
+
+    nonisolated static func setBeforeWriteArchiveDayLockHookForTesting(_ hook: (@Sendable () -> Void)?) {
+        beforeWriteArchiveDayLockHookForTesting.withLock { $0 = hook }
+    }
+
+    nonisolated static func setAfterWriteArchiveFilesBeforePostCheckHookForTesting(_ hook: (@Sendable () -> Void)?) {
+        afterWriteArchiveFilesBeforePostCheckHookForTesting.withLock { $0 = hook }
+    }
+
+    nonisolated static func withDayMutationLockForTesting<T>(_ body: () throws -> T) rethrows -> T {
+        try dayMutationLock.withLock(body)
+    }
 
     let appSupportRoot: URL
     private let archiveRoot: URL
@@ -235,7 +306,16 @@ final class ArchiveWriter {
     // MARK: - Meeting
 
     @discardableResult
-    func writeMeeting(session: CompletedMeetingSession, entry: MeetingEntry, summary: String? = nil) async -> MeetingWriteResult {
+    func writeMeeting(
+        session: CompletedMeetingSession,
+        entry: MeetingEntry,
+        summary: String? = nil,
+        refreshOriginalTranscript: Bool = false,
+        shouldProceed: (@Sendable () -> Bool)? = nil
+    ) async -> MeetingWriteResult {
+        if let shouldProceed, !shouldProceed() {
+            return MeetingWriteResult(didCopyRecordingToArchive: false)
+        }
         let parts = DateParts(session.startedAt, calendar: activeCalendar)
         // An offline import can lose its revision while these files are being written.
         // Its cleanup must only ever remove files created by this transcription attempt.
@@ -262,20 +342,112 @@ final class ArchiveWriter {
             baseName: baseName,
             markdown: md,
             recordingURL: session.recordingURL,
-            label: "meeting"
+            label: "meeting",
+            shouldProceed: shouldProceed
         )
+        if let shouldProceed, !shouldProceed() {
+            let pathsToRollback = [
+                result.createdMarkdownRelativePath,
+                result.createdAudioRelativePath,
+            ].compactMap { $0 }
+            if !pathsToRollback.isEmpty {
+                await Self.removeCreatedArchiveFilesOffMain(
+                    relativePaths: pathsToRollback,
+                    appSupportRoot: appSupportRoot
+                )
+            }
+            return MeetingWriteResult(didCopyRecordingToArchive: false)
+        }
+        let originalResult: (path: String?, createdNewFile: Bool)
+        if let markdownRelativePath = result.markdownRelativePath {
+            originalResult = await ensureImmutableOriginalTranscriptDetailed(
+                markdownPath: markdownRelativePath,
+                originalMarkdown: md,
+                overwriteExisting: refreshOriginalTranscript,
+                shouldProceed: shouldProceed
+            )
+        } else {
+            originalResult = (nil, false)
+        }
+        let createdOriginalPath = originalResult.createdNewFile ? originalResult.path : nil
+        if let shouldProceed, !shouldProceed() {
+            let pathsToRollback = [
+                createdOriginalPath,
+                result.createdMarkdownRelativePath,
+                result.createdAudioRelativePath,
+            ].compactMap { $0 }
+            if !pathsToRollback.isEmpty {
+                await Self.removeCreatedArchiveFilesOffMain(
+                    relativePaths: pathsToRollback,
+                    appSupportRoot: appSupportRoot
+                )
+            }
+            return MeetingWriteResult(didCopyRecordingToArchive: false)
+        }
         entry.audioPath = result.audioRelativePath
         entry.markdownPath = result.markdownRelativePath
-        if let markdownRelativePath = result.markdownRelativePath {
-            entry.originalTranscriptPath = await ensureImmutableOriginalTranscript(
-                markdownPath: markdownRelativePath,
-                originalMarkdown: md
-            )
-        }
+        entry.originalTranscriptPath = originalResult.path
 
         scheduleDailySummaryUpdate(for: target)
 
-        return MeetingWriteResult(didCopyRecordingToArchive: result.didCopyRecordingToArchive)
+        return MeetingWriteResult(
+            didCopyRecordingToArchive: result.didCopyRecordingToArchive,
+            createdMarkdownRelativePath: result.createdMarkdownRelativePath,
+            createdOriginalTranscriptRelativePath: createdOriginalPath,
+            createdAudioRelativePath: result.createdAudioRelativePath
+        )
+    }
+
+    /// Removes only the archive files created by an aborted `writeMeeting` call.
+    func rollbackNewlyCreatedMeetingFiles(_ result: MeetingWriteResult) async {
+        let paths = result.newlyCreatedRelativePaths
+        guard !paths.isEmpty else { return }
+        await Self.removeCreatedArchiveFilesOffMain(relativePaths: paths, appSupportRoot: appSupportRoot)
+    }
+
+    private nonisolated static func removeCreatedArchiveFilesOffMain(
+        relativePaths: [String],
+        appSupportRoot: URL
+    ) async {
+        guard !relativePaths.isEmpty else { return }
+        await Task.detached(priority: .utility) {
+            Self.dayMutationLock.withLock {
+                let fm = FileManager.default
+                var touchedDayDirs: [String: (dayDir: URL, dateString: String?)] = [:]
+                for relativePath in relativePaths {
+                    let url = Self.resolveAppSupportPath(relativePath, appSupportRoot: appSupportRoot)
+                    Self.restoreWritePermissionsIfNeeded(at: url)
+                    _ = Self.removeFileIfPresent(url, fileManager: fm)
+                    let dayDir = url.deletingLastPathComponent()
+                    let key = dayDir.standardizedFileURL.path
+                    if touchedDayDirs[key] == nil {
+                        touchedDayDirs[key] = (dayDir, Self.archiveDayDateString(for: dayDir))
+                    }
+                }
+                for target in touchedDayDirs.values {
+                    let summaryURL = target.dayDir.appendingPathComponent("_daily-summary.md")
+                    if let dateString = target.dateString, fm.fileExists(atPath: summaryURL.path) {
+                        _ = Self.generateDailySummaryLocked(dayDir: target.dayDir, dateString: dateString)
+                    }
+                }
+            }
+        }.value
+    }
+
+    private nonisolated static func archiveDayDateString(for dayDir: URL) -> String? {
+        let components = dayDir.standardizedFileURL.pathComponents
+        guard components.count >= 4,
+              components[components.count - 4] == "archive" else {
+            return nil
+        }
+        let year = components[components.count - 3]
+        let month = components[components.count - 2]
+        let day = components[components.count - 1]
+        guard year.count == 4, month.count == 2, day.count == 2,
+              Int(year) != nil, Int(month) != nil, Int(day) != nil else {
+            return nil
+        }
+        return "\(year)-\(month)-\(day)"
     }
 
     @discardableResult
@@ -326,11 +498,16 @@ final class ArchiveWriter {
     }
 
     /// Called synchronously after the revision check. Keep the prior file until the row is durable.
-    func commitSyncMarkdown(_ staged: StagedSyncMarkdown, saveRow: () throws -> Void) throws {
+    func commitSyncMarkdown(
+        _ staged: StagedSyncMarkdown,
+        overwriteOriginal: Bool = false,
+        saveRow: () throws -> Void
+    ) throws {
         let destination = resolveAppSupportPath(staged.relativePath)
         let day = destination.deletingLastPathComponent()
         let original = resolveAppSupportPath(Self.originalTranscriptRelativePath(for: staged.relativePath))
         let backup = day.appendingPathComponent(".sync-backup-" + UUID().uuidString)
+        let originalBackup = day.appendingPathComponent(".sync-original-backup-" + UUID().uuidString)
         try Self.dayMutationLock.withLock {
             let hadPrevious = fm.fileExists(atPath: destination.path)
             if hadPrevious {
@@ -341,11 +518,19 @@ final class ArchiveWriter {
                 if hadPrevious { try? fm.removeItem(at: backup) }
                 throw error
             }
-            var createdOriginal = false
+            let originalExistedBeforeCommit = fm.fileExists(atPath: original.path)
+            var backedUpOriginal = false
+            var replacedOrCreatedOriginal = false
             do {
+                if overwriteOriginal && originalExistedBeforeCommit {
+                    Self.restoreWritePermissionsIfNeeded(at: original)
+                    try fm.linkItem(at: original, to: originalBackup)
+                    backedUpOriginal = true
+                    try fm.removeItem(at: original)
+                }
                 if !fm.fileExists(atPath: original.path) {
                     try fm.copyItem(at: destination, to: original)
-                    createdOriginal = true
+                    replacedOrCreatedOriginal = true
                 }
                 try saveRow()
             } catch {
@@ -356,11 +541,21 @@ final class ArchiveWriter {
                 } else {
                     try fm.removeItem(at: destination)
                 }
-                if createdOriginal { try fm.removeItem(at: original) }
+                if backedUpOriginal {
+                    Self.restoreWritePermissionsIfNeeded(at: original)
+                    _ = rename(originalBackup.path, original.path)
+                    Self.lockImmutableFile(at: original)
+                } else if replacedOrCreatedOriginal {
+                    Self.restoreWritePermissionsIfNeeded(at: original)
+                    try? fm.removeItem(at: original)
+                } else if originalExistedBeforeCommit, fm.fileExists(atPath: original.path) {
+                    Self.lockImmutableFile(at: original)
+                }
                 throw error
             }
             Self.lockImmutableFile(at: original)
             if hadPrevious { try? fm.removeItem(at: backup) }
+            if backedUpOriginal { try? fm.removeItem(at: originalBackup) }
         }
         scheduleDailySummaryUpdate(for: PendingSummaryTarget(dayDir: day, dateString: staged.dateString))
     }
@@ -697,39 +892,91 @@ final class ArchiveWriter {
     @discardableResult
     func ensureImmutableOriginalTranscript(
         markdownPath: String,
-        originalMarkdown: String? = nil
+        originalMarkdown: String? = nil,
+        overwriteExisting: Bool = false,
+        shouldProceed: (@Sendable () -> Bool)? = nil
     ) async -> String? {
+        await ensureImmutableOriginalTranscriptDetailed(
+            markdownPath: markdownPath,
+            originalMarkdown: originalMarkdown,
+            overwriteExisting: overwriteExisting,
+            shouldProceed: shouldProceed
+        ).path
+    }
+
+    private func ensureImmutableOriginalTranscriptDetailed(
+        markdownPath: String,
+        originalMarkdown: String? = nil,
+        overwriteExisting: Bool = false,
+        shouldProceed: (@Sendable () -> Bool)? = nil
+    ) async -> (path: String?, createdNewFile: Bool) {
+        if let shouldProceed, !shouldProceed() {
+            return (nil, false)
+        }
         let originalRelativePath = Self.originalTranscriptRelativePath(for: markdownPath)
         let originalURL = resolveAppSupportPath(originalRelativePath)
         let sourceURL = resolveAppSupportPath(markdownPath)
 
-        return await Task.detached(priority: .utility) { () -> String? in
-            let fm = FileManager.default
-            if fm.fileExists(atPath: originalURL.path) {
-                Self.lockImmutableFile(at: originalURL)
-                return originalRelativePath
-            }
+        return await Task.detached(priority: .utility) { () -> (path: String?, createdNewFile: Bool) in
+            Self.dayMutationLock.withLock {
+                if let shouldProceed, !shouldProceed() {
+                    return (nil, false)
+                }
+                let fm = FileManager.default
+                let existedBeforeWrite = fm.fileExists(atPath: originalURL.path)
+                if existedBeforeWrite && !overwriteExisting {
+                    Self.lockImmutableFile(at: originalURL)
+                    return (originalRelativePath, false)
+                }
 
-            let content: String?
-            if let originalMarkdown {
-                content = originalMarkdown
-            } else {
-                content = try? String(contentsOf: sourceURL, encoding: .utf8)
-            }
-            guard let content, !content.isEmpty else { return nil }
+                let content: String?
+                if let originalMarkdown {
+                    content = originalMarkdown
+                } else {
+                    content = try? String(contentsOf: sourceURL, encoding: .utf8)
+                }
+                guard let content, !content.isEmpty else { return (nil, false) }
 
-            do {
-                try fm.createDirectory(
-                    at: originalURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try content.write(to: originalURL, atomically: true, encoding: .utf8)
-                Self.lockImmutableFile(at: originalURL)
-                return originalRelativePath
-            } catch {
-                Logger.resonant("ArchiveWriter")
-                    .error("Failed to write immutable original transcript: \(error.localizedDescription, privacy: .public)")
-                return nil
+                do {
+                    try fm.createDirectory(
+                        at: originalURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                } catch {
+                    Logger.resonant("ArchiveWriter")
+                        .error("Failed to create immutable original transcript directory: \(error.localizedDescription, privacy: .public)")
+                    return (nil, false)
+                }
+
+                if existedBeforeWrite {
+                    Self.restoreWritePermissionsIfNeeded(at: originalURL)
+                }
+                var shouldLockOnExit = true
+                defer {
+                    if shouldLockOnExit && fm.fileExists(atPath: originalURL.path) {
+                        Self.lockImmutableFile(at: originalURL)
+                    }
+                }
+
+                do {
+                    try content.write(to: originalURL, atomically: true, encoding: .utf8)
+                    if let shouldProceed, !shouldProceed() {
+                        if !existedBeforeWrite {
+                            Self.restoreWritePermissionsIfNeeded(at: originalURL)
+                            _ = Self.removeFileIfPresent(originalURL, fileManager: fm)
+                        }
+                        shouldLockOnExit = false
+                        return (nil, false)
+                    }
+                    return (originalRelativePath, !existedBeforeWrite)
+                } catch {
+                    if existedBeforeWrite && overwriteExisting {
+                        try? fm.removeItem(at: originalURL)
+                    }
+                    Logger.resonant("ArchiveWriter")
+                        .error("Failed to write immutable original transcript: \(error.localizedDescription, privacy: .public)")
+                    return (nil, false)
+                }
             }
         }.value
     }
@@ -885,14 +1132,21 @@ final class ArchiveWriter {
     }
 
     @discardableResult
-    func rewriteMeetingSummary(markdownPath: String, newSummary: String) async -> Bool {
+    func rewriteMeetingSummary(
+        markdownPath: String,
+        newSummary: String,
+        shouldProceed: (@Sendable () async -> Bool)? = nil
+    ) async -> Bool {
         let url = resolveAppSupportPath(markdownPath)
         let normalizedSummary = newSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedSummary.isEmpty else { return false }
 
-        let result = await Self.fileCoordinator.run(for: url) { () -> (didWrite: Bool, meetingDate: Date?) in
+        let result = await Self.fileCoordinator.runAsync(for: url) { () -> (didWrite: Bool, meetingDate: Date?, cancelled: Bool) in
+            if let shouldProceed, !(await shouldProceed()) {
+                return (false, nil, true)
+            }
             guard var markdown = try? String(contentsOf: url, encoding: .utf8) else {
-                return (false, nil)
+                return (false, nil, false)
             }
             let frontmatter = Self.parseFrontmatterStatic(markdown)
             let meetingDate = frontmatter["date"].flatMap {
@@ -901,12 +1155,15 @@ final class ArchiveWriter {
             markdown = Self.updatedMeetingMarkdown(markdown: markdown, newSummary: normalizedSummary)
             do {
                 try markdown.write(to: url, atomically: true, encoding: .utf8)
-                return (true, meetingDate)
+                return (true, meetingDate, false)
             } catch {
-                return (false, meetingDate)
+                return (false, meetingDate, false)
             }
         }
 
+        if result.cancelled {
+            return false
+        }
         guard result.didWrite else {
             log.error("Failed to rewrite meeting summary at \(markdownPath, privacy: .public)")
             return false
@@ -957,15 +1214,19 @@ final class ArchiveWriter {
         heading: String,
         body: String,
         standaloneActionItems: [MeetingActionItem]? = nil,
-        standaloneBookmarks: [MeetingBookmark]? = nil
+        standaloneBookmarks: [MeetingBookmark]? = nil,
+        shouldProceed: (@Sendable () async -> Bool)? = nil
     ) async -> Bool {
         let url = resolveAppSupportPath(markdownPath)
         let normalized = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
 
-        let didWrite = await Self.fileCoordinator.run(for: url) { () -> Bool in
+        let outcome = await Self.fileCoordinator.runAsync(for: url) { () -> (didWrite: Bool, cancelled: Bool) in
+            if let shouldProceed, !(await shouldProceed()) {
+                return (false, true)
+            }
             guard var markdown = try? String(contentsOf: url, encoding: .utf8) else {
-                return false
+                return (false, false)
             }
             markdown = Self.updatedMeetingSection(
                 markdown: markdown,
@@ -976,15 +1237,15 @@ final class ArchiveWriter {
             )
             do {
                 try markdown.write(to: url, atomically: true, encoding: .utf8)
-                return true
+                return (true, false)
             } catch {
-                return false
+                return (false, false)
             }
         }
-        if !didWrite {
+        if !outcome.didWrite && !outcome.cancelled {
             log.error("Failed to rewrite meeting section '\(heading, privacy: .public)' at \(markdownPath, privacy: .public)")
         }
-        return didWrite
+        return outcome.didWrite
     }
 
     @discardableResult
@@ -1519,30 +1780,53 @@ final class ArchiveWriter {
         markdown: String,
         markdownWhenAudioCopied: String? = nil,
         recordingURL: URL?,
-        label: String
+        label: String,
+        shouldProceed: (@Sendable () -> Bool)? = nil
     ) async -> FileWriteResult {
         await Task.detached(priority: .utility) {
+            Self.beforeWriteArchiveDayLockHookForTesting.withLock { $0 }?()
             // Under the day lock, so no summary render interleaves.
-            Self.dayMutationLock.withLock {
+            let writeResult = Self.dayMutationLock.withLock {
+                if let shouldProceed, !shouldProceed() {
+                    return FileWriteResult(
+                        audioRelativePath: nil,
+                        markdownRelativePath: nil,
+                        didCopyRecordingToArchive: false,
+                        createdAudioRelativePath: nil,
+                        createdMarkdownRelativePath: nil
+                    )
+                }
                 let fm = FileManager.default
                 try? fm.createDirectory(at: archiveRoot, withIntermediateDirectories: true)
                 try? fm.createDirectory(at: dayDir, withIntermediateDirectories: true)
 
                 var audioRelativePath: String?
+                var createdAudioRelativePath: String?
+                var copiedAudioURL: URL?
                 var didCopyRecordingToArchive = false
 
                 if let recordingURL, fm.fileExists(atPath: recordingURL.path) {
                     let ext = recordingURL.pathExtension.isEmpty ? "m4a" : recordingURL.pathExtension.lowercased()
                     let audioFileName = "\(baseName).\(ext)"
                     let destinationURL = dayDir.appendingPathComponent(audioFileName)
+                    let audioExistedBeforeWrite = fm.fileExists(atPath: destinationURL.path)
+                    let stagedURL = dayDir.appendingPathComponent(".\(audioFileName).\(UUID().uuidString.lowercased()).tmp")
                     do {
-                        if fm.fileExists(atPath: destinationURL.path) {
-                            try fm.removeItem(at: destinationURL)
+                        try fm.copyItem(at: recordingURL, to: stagedURL)
+                        if audioExistedBeforeWrite {
+                            _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedURL)
+                        } else {
+                            try fm.moveItem(at: stagedURL, to: destinationURL)
                         }
-                        try fm.copyItem(at: recordingURL, to: destinationURL)
-                        audioRelativePath = "\(dayRelativePath)/\(audioFileName)"
+                        let relativeAudio = "\(dayRelativePath)/\(audioFileName)"
+                        audioRelativePath = relativeAudio
                         didCopyRecordingToArchive = true
+                        if !audioExistedBeforeWrite {
+                            createdAudioRelativePath = relativeAudio
+                            copiedAudioURL = destinationURL
+                        }
                     } catch {
+                        try? fm.removeItem(at: stagedURL)
                         Logger.resonant("ArchiveWriter")
                             .error("Failed to copy \(label, privacy: .public) audio: \(error.localizedDescription, privacy: .public)")
                     }
@@ -1553,6 +1837,7 @@ final class ArchiveWriter {
                     : markdown
                 let markdownFileName = "\(baseName).md"
                 let markdownURL = dayDir.appendingPathComponent(markdownFileName)
+                let markdownExistedBeforeWrite = fm.fileExists(atPath: markdownURL.path)
                 do {
                     try resolvedMarkdown.write(to: markdownURL, atomically: true, encoding: .utf8)
                 } catch {
@@ -1560,16 +1845,43 @@ final class ArchiveWriter {
                     return FileWriteResult(
                         audioRelativePath: audioRelativePath,
                         markdownRelativePath: nil,
-                        didCopyRecordingToArchive: didCopyRecordingToArchive
+                        didCopyRecordingToArchive: didCopyRecordingToArchive,
+                        createdAudioRelativePath: createdAudioRelativePath,
+                        createdMarkdownRelativePath: nil
+                    )
+                }
+
+                let markdownRelativePath = "\(dayRelativePath)/\(markdownFileName)"
+                let createdMarkdownRelativePath = markdownExistedBeforeWrite ? nil : markdownRelativePath
+
+                if let shouldProceed, !shouldProceed() {
+                    if !markdownExistedBeforeWrite {
+                        _ = Self.removeFileIfPresent(markdownURL, fileManager: fm)
+                    }
+                    if let copiedAudioURL {
+                        _ = Self.removeFileIfPresent(copiedAudioURL, fileManager: fm)
+                    }
+                    return FileWriteResult(
+                        audioRelativePath: nil,
+                        markdownRelativePath: nil,
+                        didCopyRecordingToArchive: false,
+                        createdAudioRelativePath: nil,
+                        createdMarkdownRelativePath: nil
                     )
                 }
 
                 return FileWriteResult(
                     audioRelativePath: audioRelativePath,
-                    markdownRelativePath: "\(dayRelativePath)/\(markdownFileName)",
-                    didCopyRecordingToArchive: didCopyRecordingToArchive
+                    markdownRelativePath: markdownRelativePath,
+                    didCopyRecordingToArchive: didCopyRecordingToArchive,
+                    createdAudioRelativePath: createdAudioRelativePath,
+                    createdMarkdownRelativePath: createdMarkdownRelativePath
                 )
             }
+            if writeResult.createdMarkdownRelativePath != nil || writeResult.createdAudioRelativePath != nil {
+                Self.afterWriteArchiveFilesBeforePostCheckHookForTesting.withLock { $0 }?()
+            }
+            return writeResult
         }.value
     }
 

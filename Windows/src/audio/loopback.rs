@@ -339,6 +339,7 @@ impl LoopbackSharedState {
 pub struct MeetingLoopbackSession {
     stop_flag: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    mic_muted: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     shared: Arc<LoopbackSharedState>,
     save_stereo_wav_path: Option<PathBuf>,
@@ -357,6 +358,7 @@ impl MeetingLoopbackSession {
     ) -> Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let mic_muted = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
 
         let shared = Arc::new(LoopbackSharedState {
@@ -381,6 +383,7 @@ impl MeetingLoopbackSession {
         let mic_worker = {
             let stop_bg = Arc::clone(&stop_flag);
             let paused_bg = Arc::clone(&paused);
+            let mic_muted_bg = Arc::clone(&mic_muted);
             let shared_bg = Arc::clone(&shared);
             let preferred_uid = config.mic_device_uid.clone();
             thread::Builder::new()
@@ -391,6 +394,7 @@ impl MeetingLoopbackSession {
                         preferred_uid.as_deref(),
                         &stop_bg,
                         &paused_bg,
+                        &mic_muted_bg,
                         &shared_bg,
                         mic_tx,
                     ) {
@@ -512,6 +516,7 @@ impl MeetingLoopbackSession {
         Ok(Self {
             stop_flag,
             paused,
+            mic_muted,
             running,
             shared,
             save_stereo_wav_path: config.save_stereo_wav_path,
@@ -528,6 +533,56 @@ impl MeetingLoopbackSession {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Mutes/unmutes only the meeting microphone channel (for concurrent dictation) while keeping
+    /// zero-filled sample alignment and system loopback capture active.
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::SeqCst);
+        if muted {
+            if let Ok(mut lv) = self.shared.levels.lock() {
+                lv.me = 0.0;
+            }
+        }
+    }
+
+    /// Seconds elapsed since either microphone or system playback last carried audible audio.
+    pub fn seconds_since_last_audible(&self) -> f64 {
+        let mic_secs = self
+            .shared
+            .last_mic_audible
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or_else(|| self.shared.started_at.elapsed().as_secs_f64());
+        let sys_secs = self.seconds_since_system_audible();
+        if self.shared.capture_system {
+            mic_secs.min(sys_secs)
+        } else {
+            mic_secs
+        }
+    }
+
+    /// Seconds elapsed since system loopback last carried audible call audio (or mic if Room Mode).
+    pub fn seconds_since_system_audible(&self) -> f64 {
+        if !self.shared.capture_system {
+            return self
+                .shared
+                .last_mic_audible
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or_else(|| self.shared.started_at.elapsed().as_secs_f64());
+        }
+        self.shared
+            .last_system_audible
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or_else(|| self.shared.started_at.elapsed().as_secs_f64())
     }
 
     pub fn is_running(&self) -> bool {
@@ -654,6 +709,7 @@ fn run_meeting_mic_loop(
     preferred_uid: Option<&str>,
     stop_flag: &AtomicBool,
     paused: &AtomicBool,
+    mic_muted: &AtomicBool,
     shared: &LoopbackSharedState,
     ready_tx: std::sync::mpsc::Sender<Result<String>>,
 ) -> Result<()> {
@@ -770,18 +826,28 @@ fn run_meeting_mic_loop(
             resampled.clear();
             resampler.process_into(&mono, &mut resampled);
             if !resampled.is_empty() {
-                let (_rms, db) = compute_rms_and_db(&resampled);
-                let norm = normalized_audio_power(db);
-                if norm >= 0.03 {
-                    if let Ok(mut t) = shared.last_mic_audible.lock() {
-                        *t = Some(Instant::now());
+                if mic_muted.load(Ordering::Relaxed) {
+                    if let Ok(mut lv) = shared.levels.lock() {
+                        lv.me = 0.0;
                     }
-                }
-                if let Ok(mut lv) = shared.levels.lock() {
-                    lv.me = perceptual_mic_level(norm);
-                }
-                if let Ok(mut buf) = shared.mic_samples.lock() {
-                    buf.extend_from_slice(&resampled);
+                    if let Ok(mut buf) = shared.mic_samples.lock() {
+                        let new_len = buf.len() + resampled.len();
+                        buf.resize(new_len, 0.0);
+                    }
+                } else {
+                    let (_rms, db) = compute_rms_and_db(&resampled);
+                    let norm = normalized_audio_power(db);
+                    if norm >= 0.03 {
+                        if let Ok(mut t) = shared.last_mic_audible.lock() {
+                            *t = Some(Instant::now());
+                        }
+                    }
+                    if let Ok(mut lv) = shared.levels.lock() {
+                        lv.me = perceptual_mic_level(norm);
+                    }
+                    if let Ok(mut buf) = shared.mic_samples.lock() {
+                        buf.extend_from_slice(&resampled);
+                    }
                 }
             }
         }

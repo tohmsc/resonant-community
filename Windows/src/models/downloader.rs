@@ -46,6 +46,15 @@ impl DownloadCancelToken {
     }
 }
 
+/// Lifecycle phase of an active model download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadPhase {
+    #[default]
+    Preparing,
+    Downloading,
+    Finalizing,
+}
+
 /// Progress update emitted during a model download.
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
@@ -59,6 +68,8 @@ pub struct DownloadProgress {
     pub current_file: String,
     /// User-facing status label (e.g. `"Downloading encoder-model.int8.onnx…"`).
     pub status_text: String,
+    /// Current transfer phase (`Preparing`, `Downloading`, `Finalizing`).
+    pub phase: DownloadPhase,
 }
 
 /// Typed errors surfaced by the model downloader.
@@ -258,6 +269,15 @@ impl ModelDownloader {
         let total_expected: u64 = files.iter().map(|f| f.expected_bytes.max(1)).sum();
         let mut completed_before_file: u64 = 0;
 
+        emit_progress(
+            &on_progress,
+            0,
+            total_expected,
+            "",
+            "Connecting…".to_string(),
+            DownloadPhase::Preparing,
+        );
+
         for file in files {
             if cancel.is_cancelled() {
                 return Err(DownloadError::Cancelled);
@@ -273,6 +293,7 @@ impl ModelDownloader {
                     total_expected,
                     &file.relative_path,
                     format!("Verified {}", file.relative_path),
+                    DownloadPhase::Downloading,
                 );
                 continue;
             }
@@ -285,13 +306,19 @@ impl ModelDownloader {
 
             let base_done = completed_before_file;
             let file_bytes = self
-                .fetch_one_resumable(file, &dest, &cancel, |written| {
+                .fetch_one_resumable(file, &dest, &cancel, |written, phase| {
+                    let status = match phase {
+                        DownloadPhase::Preparing => "Connecting…".to_string(),
+                        DownloadPhase::Downloading => format!("Downloading {}…", file.relative_path),
+                        DownloadPhase::Finalizing => "Preparing files…".to_string(),
+                    };
                     emit_progress(
                         &on_progress,
                         base_done.saturating_add(written),
                         total_expected.max(base_done.saturating_add(written)),
                         &file.relative_path,
-                        format!("Downloading {}…", file.relative_path),
+                        status,
+                        phase,
                     );
                 })
                 .await?;
@@ -303,6 +330,7 @@ impl ModelDownloader {
                 total_expected,
                 &file.relative_path,
                 format!("Downloaded {}", file.relative_path),
+                DownloadPhase::Finalizing,
             );
         }
 
@@ -312,6 +340,7 @@ impl ModelDownloader {
             total_expected,
             "",
             "Download complete".to_string(),
+            DownloadPhase::Finalizing,
         );
         Ok(())
     }
@@ -321,7 +350,7 @@ impl ModelDownloader {
         file: &ModelFileSpec,
         dest: &Path,
         cancel: &DownloadCancelToken,
-        on_file_bytes: impl Fn(u64),
+        on_file_bytes: impl Fn(u64, DownloadPhase),
     ) -> std::result::Result<u64, DownloadError> {
         let partial = partial_path_for(dest);
         let mut last_err: Option<DownloadError> = None;
@@ -332,6 +361,7 @@ impl ModelDownloader {
             }
 
             let existing_len = fs::metadata(&partial).await.map(|m| m.len()).unwrap_or(0);
+            on_file_bytes(existing_len, DownloadPhase::Preparing);
             let mut req = self.client.get(&file.url);
             if existing_len > 0 {
                 req = req.header(RANGE, format!("bytes={existing_len}-"));
@@ -369,6 +399,7 @@ impl ModelDownloader {
                     .and_then(|s| s.rsplit('/').next())
                     .and_then(|n| n.parse::<u64>().ok());
                 if total_from_header == Some(existing_len) {
+                    on_file_bytes(existing_len, DownloadPhase::Finalizing);
                     finalize_partial(&partial, dest, file).await?;
                     return Ok(existing_len);
                 }
@@ -414,7 +445,7 @@ impl ModelDownloader {
                             break;
                         }
                         written = written.saturating_add(chunk.len() as u64);
-                        on_file_bytes(written);
+                        on_file_bytes(written, DownloadPhase::Downloading);
                     }
                     Err(e) => {
                         stream_err = Some(DownloadError::Io(format!(
@@ -436,6 +467,7 @@ impl ModelDownloader {
                 continue;
             }
 
+            on_file_bytes(written, DownloadPhase::Finalizing);
             finalize_partial(&partial, dest, file).await?;
             info!(file = %file.relative_path, bytes = written, "Downloaded model file");
             return Ok(written);
@@ -563,6 +595,7 @@ fn emit_progress(
     total: u64,
     file: &str,
     status_text: String,
+    phase: DownloadPhase,
 ) {
     if let Some(cb) = cb {
         let fraction = if total > 0 {
@@ -576,6 +609,7 @@ fn emit_progress(
             total_bytes: total,
             current_file: file.to_string(),
             status_text,
+            phase,
         });
     }
 }

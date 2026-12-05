@@ -478,10 +478,13 @@
 .mdl-rm:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 .mdl-rm:disabled { opacity: .4; }
 .mdl.off .mdl-name { color: var(--ink-3); }
-.mdl-prog { grid-column: 1 / -1; display: grid; gap: var(--s-2); padding-top: var(--s-2); }
-.mdl-bar { display: block; height: 4px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+/* Progress sits under the model's own text: a short meter and its stage on one
+   line. The percentage lives in the action column. */
+.mdl-prog { grid-column: 1 / -1; min-width: 0; display: flex; align-items: center; gap: var(--s-2); padding-top: var(--s-2); }
+.mdl-bar { display: block; width: 100%; max-width: 120px; height: 3px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+.mdl-prog .mdl-bar { flex: 0 1 120px; }
 .mdl-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--ink); transition: width .3s ease-out; }
-.mdl-status { font: 11.5px/16px var(--mono); color: var(--ink-3); }
+.mdl-status { min-width: 0; font: 11.5px/16px var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mdl-err { grid-column: 1 / -1; padding-top: var(--s-2); font-size: 12px; line-height: 16px; color: var(--live-text); }
 .mdl-card-err { margin: var(--s-3) 0 0; }
 .mdl.skel { grid-template-columns: minmax(0, 1fr); row-gap: var(--s-2); padding: var(--s-4) 0; }

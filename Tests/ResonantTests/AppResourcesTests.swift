@@ -30,6 +30,224 @@ final class AppResourcesTests: XCTestCase {
 
         XCTAssertEqual(resolvedURL?.standardizedFileURL, fixture.bundleURL.standardizedFileURL)
     }
+
+    func testResourceURLFindsWebUIIndexInShallowSwiftPMBundle() throws {
+        let fixture = try BundleFixture()
+        defer { fixture.remove() }
+
+        let indexURL = try fixture.writeWebUIIndex(in: fixture.bundleURL, deepBundleLayout: false)
+
+        let resourceURL = AppResources.resourceURL(
+            forResource: "index",
+            withExtension: "html",
+            subdirectory: "WebUIBundle",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: fixture.resourcesURL,
+            mainBundleURL: fixture.appURL,
+            executableURL: fixture.executableURL
+        )
+        let webMainURL = WebMainWindow.bundledIndexURL(
+            mainBundleResourceURL: fixture.resourcesURL,
+            mainBundleURL: fixture.appURL,
+            executableURL: fixture.executableURL
+        )
+
+        XCTAssertEqual(
+            resourceURL?.standardizedFileURL.resolvingSymlinksInPath(),
+            indexURL.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        XCTAssertEqual(
+            webMainURL?.standardizedFileURL.resolvingSymlinksInPath(),
+            indexURL.standardizedFileURL.resolvingSymlinksInPath()
+        )
+    }
+
+    func testResourceURLFindsWebUIIndexInDeepXcodeBundle() throws {
+        let fixture = try BundleFixture()
+        defer { fixture.remove() }
+
+        let indexURL = try fixture.writeWebUIIndex(in: fixture.bundleURL, deepBundleLayout: true)
+
+        let resourceURL = AppResources.resourceURL(
+            forResource: "index",
+            withExtension: "html",
+            subdirectory: "WebUIBundle",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: fixture.resourcesURL,
+            mainBundleURL: fixture.appURL,
+            executableURL: fixture.executableURL
+        )
+
+        XCTAssertEqual(
+            resourceURL?.standardizedFileURL.resolvingSymlinksInPath(),
+            indexURL.standardizedFileURL.resolvingSymlinksInPath()
+        )
+    }
+
+    func testResourceURLSkipsEmptyBundleAndFallsBackToExecutableSibling() throws {
+        let fixture = try BundleFixture()
+        defer { fixture.remove() }
+
+        // fixture.bundleURL in Contents/Resources exists, but contains no WebUIBundle/index.html.
+        let siblingBundleURL = fixture.executableURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(AppResources.appBundleName, isDirectory: true)
+        try FileManager.default.createDirectory(at: siblingBundleURL, withIntermediateDirectories: true)
+        let indexURL = try fixture.writeWebUIIndex(in: siblingBundleURL, deepBundleLayout: false)
+
+        let resourceURL = AppResources.resourceURL(
+            forResource: "index",
+            withExtension: "html",
+            subdirectory: "WebUIBundle",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: fixture.resourcesURL,
+            mainBundleURL: fixture.appURL,
+            executableURL: fixture.executableURL
+        )
+
+        XCTAssertEqual(
+            resourceURL?.standardizedFileURL.resolvingSymlinksInPath(),
+            indexURL.standardizedFileURL.resolvingSymlinksInPath()
+        )
+    }
+
+    func testResourceURLResolvesSymlinkedExecutableSibling() throws {
+        let fixture = try BundleFixture(packagedApp: false)
+        defer { fixture.remove() }
+
+        let indexURL = try fixture.writeWebUIIndex(in: fixture.bundleURL, deepBundleLayout: false)
+        let symlinkDir = fixture.workspaceURL.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+        let symlinkExecutableURL = symlinkDir.appendingPathComponent("Resonant")
+        try FileManager.default.createSymbolicLink(at: symlinkExecutableURL, withDestinationURL: fixture.executableURL)
+
+        let resourceURL = AppResources.resourceURL(
+            forResource: "index",
+            withExtension: "html",
+            subdirectory: "WebUIBundle",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: nil,
+            mainBundleURL: symlinkDir,
+            executableURL: symlinkExecutableURL
+        )
+
+        XCTAssertEqual(
+            resourceURL?.standardizedFileURL.resolvingSymlinksInPath(),
+            indexURL.standardizedFileURL.resolvingSymlinksInPath()
+        )
+    }
+
+    func testResourceURLReturnsNilWhenWebUIIndexIsMissing() throws {
+        let fixture = try BundleFixture()
+        defer { fixture.remove() }
+
+        let emptyWebUIDir = fixture.bundleURL.appendingPathComponent("WebUIBundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyWebUIDir, withIntermediateDirectories: true)
+
+        let resourceURL = AppResources.resourceURL(
+            forResource: "index",
+            withExtension: "html",
+            subdirectory: "WebUIBundle",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: fixture.resourcesURL,
+            mainBundleURL: fixture.appURL,
+            executableURL: fixture.executableURL
+        )
+
+        XCTAssertNil(resourceURL)
+    }
+
+    func testResourceURLSkipsZeroByteIndexAndFallsBackToValidCandidate() throws {
+        let fixture = try BundleFixture()
+        defer { fixture.remove() }
+
+        let emptyWebUIDir = fixture.bundleURL.appendingPathComponent("WebUIBundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyWebUIDir, withIntermediateDirectories: true)
+        let zeroByteIndexURL = emptyWebUIDir.appendingPathComponent("index.html")
+        try Data().write(to: zeroByteIndexURL)
+
+        XCTAssertNil(
+            AppResources.resourceURL(
+                forResource: "index",
+                withExtension: "html",
+                subdirectory: "WebUIBundle",
+                inBundleNamed: AppResources.appBundleName,
+                mainBundleResourceURL: fixture.resourcesURL,
+                mainBundleURL: fixture.appURL,
+                executableURL: fixture.executableURL
+            )
+        )
+
+        let siblingBundleURL = fixture.executableURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(AppResources.appBundleName, isDirectory: true)
+        try FileManager.default.createDirectory(at: siblingBundleURL, withIntermediateDirectories: true)
+        let validIndexURL = try fixture.writeWebUIIndex(in: siblingBundleURL, deepBundleLayout: false)
+
+        let resolvedURL = AppResources.resourceURL(
+            forResource: "index",
+            withExtension: "html",
+            subdirectory: "WebUIBundle",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: fixture.resourcesURL,
+            mainBundleURL: fixture.appURL,
+            executableURL: fixture.executableURL
+        )
+
+        XCTAssertEqual(
+            resolvedURL?.standardizedFileURL.resolvingSymlinksInPath(),
+            validIndexURL.standardizedFileURL.resolvingSymlinksInPath()
+        )
+    }
+
+    func testCandidateBundleURLsPreservesPriorityAndDeduplicates() throws {
+        let root = URL(fileURLWithPath: "/nonexistent/ResonantFixture", isDirectory: true)
+        let appURL = root.appendingPathComponent("Resonant.app", isDirectory: true)
+        let resourcesURL = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let executableURL = appURL.appendingPathComponent("Contents/MacOS/Resonant")
+
+        let directCandidates = AppResources.candidateBundleURLs(
+            named: AppResources.appBundleName,
+            mainBundleResourceURL: resourcesURL,
+            mainBundleURL: appURL,
+            executableURL: executableURL
+        )
+        XCTAssertEqual(
+            directCandidates.map(\.standardizedFileURL.path),
+            [
+                resourcesURL.appendingPathComponent(AppResources.appBundleName).standardizedFileURL.path,
+                executableURL.deletingLastPathComponent().appendingPathComponent(AppResources.appBundleName).standardizedFileURL.path,
+                appURL.appendingPathComponent(AppResources.appBundleName).standardizedFileURL.path,
+            ]
+        )
+
+        let fixture = try BundleFixture(packagedApp: false)
+        defer { fixture.remove() }
+        let resolvedWorkspace = fixture.workspaceURL.resolvingSymlinksInPath()
+        let realExecutableDir = resolvedWorkspace.appendingPathComponent("real", isDirectory: true)
+        let symlinkExecutableDir = resolvedWorkspace.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: realExecutableDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: symlinkExecutableDir, withIntermediateDirectories: true)
+        let realExecutableURL = realExecutableDir.appendingPathComponent("Resonant")
+        XCTAssertTrue(FileManager.default.createFile(atPath: realExecutableURL.path, contents: Data(), attributes: nil))
+        let symlinkExecutableURL = symlinkExecutableDir.appendingPathComponent("Resonant")
+        try FileManager.default.createSymbolicLink(at: symlinkExecutableURL, withDestinationURL: realExecutableURL)
+
+        let symlinkCandidates = AppResources.candidateBundleURLs(
+            named: AppResources.appBundleName,
+            mainBundleResourceURL: nil,
+            mainBundleURL: symlinkExecutableDir,
+            executableURL: symlinkExecutableURL
+        )
+        XCTAssertEqual(
+            symlinkCandidates.map(\.standardizedFileURL.path),
+            [
+                symlinkExecutableDir.appendingPathComponent("Contents/Resources/\(AppResources.appBundleName)").standardizedFileURL.path,
+                symlinkExecutableDir.appendingPathComponent(AppResources.appBundleName).standardizedFileURL.path,
+                realExecutableDir.appendingPathComponent(AppResources.appBundleName).standardizedFileURL.path,
+            ]
+        )
+    }
 }
 
 private struct BundleFixture {
@@ -63,6 +281,30 @@ private struct BundleFixture {
             contents: Data(),
             attributes: nil
         )
+    }
+
+    func writeWebUIIndex(in bundleURL: URL, deepBundleLayout: Bool) throws -> URL {
+        let resourceRoot: URL
+        if deepBundleLayout {
+            let contentsDir = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": "com.resonance.resonant.resources",
+                "CFBundlePackageType": "BNDL",
+                "CFBundleName": "Resonant",
+            ]
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try plistData.write(to: contentsDir.appendingPathComponent("Info.plist"))
+            resourceRoot = contentsDir.appendingPathComponent("Resources", isDirectory: true)
+        } else {
+            resourceRoot = bundleURL
+        }
+
+        let webUIDir = resourceRoot.appendingPathComponent("WebUIBundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: webUIDir, withIntermediateDirectories: true)
+        let indexURL = webUIDir.appendingPathComponent("index.html")
+        try Data("<!doctype html><html><body>ok</body></html>".utf8).write(to: indexURL)
+        return indexURL
     }
 
     func remove() {

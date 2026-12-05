@@ -94,8 +94,8 @@ function LiveAsk() {
   );
 }
 
-/** Which mic the meeting records, switchable mid-meeting (the old panel's picker). */
-export function MicPicker() {
+/** Which mic the meeting records, switchable mid-meeting. */
+export function MicPicker({ side = "bottom" }: { side?: "top" | "bottom" } = {}) {
   const { data, selectMic } = useMeetings();
   const live = data?.live;
   if (!live?.micName) return null;
@@ -117,7 +117,7 @@ export function MicPicker() {
         <Icons.chevDown />
       </Menu.Trigger>
       <Menu.Portal>
-        <Menu.Positioner side="bottom" align="start" sideOffset={4}>
+        <Menu.Positioner side={side} align="start" sideOffset={4} collisionPadding={8}>
           <Menu.Popup className="menu">
             <Menu.Group>
               <Menu.GroupLabel className="menu-label">Meeting microphone</Menu.GroupLabel>
@@ -149,7 +149,7 @@ export function MicPicker() {
 }
 
 export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, floating = false }: { onClose: () => void; onMini?: () => void; onOpenMcp?: () => void; onOpenAISettings?: () => void; floating?: boolean }) {
-  const { data, busy, now, recording, focus, focusStatus, record, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording, applyToday } = useMeetings();
+  const { data, busy, actionError, now, recording, focus, focusStatus, record, continueMeeting, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording, applyToday } = useMeetings();
   const [marked, setMarked] = useState(false);
   useEffect(() => { if (!marked) return; const id = setTimeout(() => setMarked(false), 1600); return () => clearTimeout(id); }, [marked]);
   if (!data) return <aside className="mp" />;
@@ -166,7 +166,9 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
   } else if (live?.phase === "error" && isWindowsPlatform()) {
     state = <span className="mp-dim">Transcription failed</span>;
   } else if (live?.phase === "detecting") {
-    state = <span className="mp-dim">Meeting detected{live.appName ? ` in ${live.appName}` : ""}</span>;
+    state = live.continuingMeetingId && !isWindowsPlatform()
+      ? <span className="mp-dim">Rejoined “{live.continuingMeetingTitle ?? title}”</span>
+      : <span className="mp-dim">Meeting detected{live.appName ? ` in ${live.appName}` : ""}</span>;
   } else if (focus) {
     state = <span className="mp-dim">{focusStatus === "now" ? "Started" : "Starts"} {relative(focus, now)} · {clock(focus.start)}–{clock(focus.end)}</span>;
   }
@@ -216,14 +218,47 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
                   <button className="btn g" onClick={dismiss} disabled={busy}>Dismiss</button>
                 </>
             : live?.phase === "detecting"
+              ? live.continuingMeetingId && !isWindowsPlatform()
+                ? <>
+                    <button className="btn p" onClick={() => continueMeeting(live.continuingMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
+                    <button className="btn s" onClick={() => record(undefined, { forceNew: true })} disabled={busy}>Start new</button>
+                    {live.canStartRoomMode && <button className="btn s" onClick={startRoom} disabled={busy} title="In the room: record the microphone only">Mic only</button>}
+                    <button className="btn g" onClick={dismiss} disabled={busy}>Not now</button>
+                  </>
+                : <>
+                    <button className="btn p" onClick={() => record()} disabled={busy}><span className="mp-dot" />Record</button>
+                    {live.canStartRoomMode && <button className="btn s" onClick={startRoom} disabled={busy} title="In the room: record the microphone only">Mic only</button>}
+                    <button className="btn g" onClick={dismiss} disabled={busy}>Not now</button>
+                  </>
+            : live?.phase === "saved" && live.savedMeetingId && !isWindowsPlatform()
               ? <>
-                  <button className="btn p" onClick={() => record()} disabled={busy}><span className="mp-dot" />Record</button>
-                  {live.canStartRoomMode && <button className="btn s" onClick={startRoom} disabled={busy} title="In the room: record the microphone only">Mic only</button>}
-                  <button className="btn g" onClick={dismiss} disabled={busy}>Not now</button>
+                  <button className="btn p" onClick={() => continueMeeting(live.savedMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
+                  <button className="btn s" onClick={() => record(focus?.id, { forceNew: true })} disabled={busy}>New</button>
                 </>
-              : live?.phase !== "processing" && <button className="btn p" onClick={() => record(focus?.id)} disabled={busy}><span className="mp-dot" />Record</button>}
+              : live?.phase !== "processing" && (
+                  focus?.recordedMeetingId && !isWindowsPlatform()
+                    ? <>
+                        <button className="btn p" onClick={() => continueMeeting(focus.recordedMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
+                        <button className="btn s" onClick={() => record(focus.id, { forceNew: true })} disabled={busy}>Start new</button>
+                      </>
+                    : <button className="btn p" onClick={() => record(focus?.id, !focus?.id && data.recentContinuable ? { forceNew: true } : undefined)} disabled={busy}><span className="mp-dot" />Record</button>
+                )}
           {focus?.url && !recording && live?.phase !== "processing" && live?.phase !== "detecting" && !(isWindowsPlatform() && live?.phase === "error") && <button className="btn s" onClick={() => join(focus.id)}>Join</button>}
         </div>
+
+        {actionError && <p className="mp-alert" role="alert">{actionError}</p>}
+
+        {!live && data.recentContinuable && !isWindowsPlatform() && (
+          <div className="mp-alert mp-continue-bar" role="region" aria-label="Continue recent meeting">
+            <span className="ttl">
+              {data.recentContinuable.interrupted ? "Interrupted: " : "Recent: "}
+              <b>{data.recentContinuable.title}</b>
+            </span>
+            <button className="btn s sm" onClick={() => continueMeeting(data.recentContinuable!.id)} disabled={busy}>
+              <span className="mp-dot" aria-hidden="true" />Continue
+            </button>
+          </div>
+        )}
 
         {recording && autoStopLeft(live, now) != null && (
           <div className="mp-alert mp-autostop" role="status">

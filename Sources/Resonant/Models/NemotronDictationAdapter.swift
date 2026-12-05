@@ -54,6 +54,7 @@ final class NemotronDictationAdapter: StreamingDictationTranscriber, @unchecked 
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
             try await manager.loadModels(to: Self.root) { onProgress(ModelDownloadProgress($0)) }
         }
+        try await Self.warmUp(manager)
         lock.withLock { engine = NemotronDictationEngine(manager: manager) }
     }
     func load() async throws {
@@ -68,7 +69,31 @@ final class NemotronDictationAdapter: StreamingDictationTranscriber, @unchecked 
                 try await manager.loadModels(to: Self.root)
             }
         }
+        try await Self.warmUp(manager)
         lock.withLock { engine = NemotronDictationEngine(manager: manager) }
+    }
+
+    private static func warmUp(_ manager: StreamingNemotronAsrManager) async throws {
+        try Task.checkCancellation()
+        let frameCount = 20_000
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let channel = pcm.floatChannelData?[0]
+        else {
+            return
+        }
+        pcm.frameLength = AVAudioFrameCount(frameCount)
+        channel.initialize(repeating: 0, count: frameCount)
+        do {
+            _ = try await manager.process(audioBuffer: pcm)
+            await manager.reset()
+        } catch is CancellationError {
+            await manager.reset()
+            throw CancellationError()
+        } catch {
+            await manager.reset()
+        }
+        try Task.checkCancellation()
     }
     func unload() { lock.withLock { engine = nil } }
     func purgeDownloadedModel() {

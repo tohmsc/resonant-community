@@ -8,6 +8,7 @@ extension Defaults.Keys {
     static let analyticsLastLaunchedVersion = Key<String?>("analyticsLastLaunchedVersion", default: nil, suite: AppDefaults.suite)
     static let analyticsInstallId = Key<String?>("analyticsInstallId", default: nil, suite: AppDefaults.suite)
     static let analyticsFirstSeenAppVersion = Key<String?>("analyticsFirstSeenAppVersion", default: nil, suite: AppDefaults.suite)
+    static let analyticsSessionCleanExit = Key<Bool>("analyticsSessionCleanExit", default: true, suite: AppDefaults.suite)
     static let marketingAttributionId = Key<String?>("marketingAttributionId", default: nil, suite: AppDefaults.suite)
     static let marketingInitialUTMSource = Key<String?>("marketingInitialUTMSource", default: nil, suite: AppDefaults.suite)
     static let marketingInitialUTMMedium = Key<String?>("marketingInitialUTMMedium", default: nil, suite: AppDefaults.suite)

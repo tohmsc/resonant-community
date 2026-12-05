@@ -8,18 +8,32 @@ import SwiftData
 @MainActor
 final class MeetingNoteAutosaver {
     private let dataStore: DataStore
+    private let debounceDuration: Duration
     private var autosaveTask: Task<Void, Never>?
     private var writeTask: Task<Void, Never>?
 
-    init(dataStore: DataStore) {
+    init(dataStore: DataStore, debounceDuration: Duration = .milliseconds(750)) {
         self.dataStore = dataStore
+        self.debounceDuration = debounceDuration
     }
 
     /// Starts autosaving `notepad`'s edits to the meeting identified by `sessionID`.
-    func configure(sessionID: UUID, notepad: MeetingNotepad) {
+    func configure(
+        sessionID: UUID,
+        notepad: MeetingNotepad,
+        expectedActiveJSONLPath: String? = nil,
+        canPersist: (@Sendable () -> Bool)? = nil,
+        serializeMutation: (@Sendable (UUID, @escaping @Sendable () async -> Void) async -> Void)? = nil
+    ) {
         stop(for: notepad)
         notepad.onChange = { [weak self] snapshot in
-            self?.schedule(sessionID: sessionID, snapshot: snapshot)
+            self?.schedule(
+                sessionID: sessionID,
+                snapshot: snapshot,
+                expectedActiveJSONLPath: expectedActiveJSONLPath,
+                canPersist: canPersist,
+                serializeMutation: serializeMutation
+            )
         }
     }
 
@@ -47,9 +61,20 @@ final class MeetingNoteAutosaver {
         await pendingWrite?.value
     }
 
+    func flushForTesting() async {
+        await autosaveTask?.value
+        await writeTask?.value
+    }
+
     /// Synchronous variant for shutdown — uses the main context so the write
     /// lands before `applicationWillTerminate` returns and the process exits.
-    func persistSync(sessionID: UUID, snapshot: MeetingNotepad.Snapshot) {
+    func persistSync(
+        sessionID: UUID,
+        snapshot: MeetingNotepad.Snapshot,
+        expectedActiveJSONLPath: String? = nil,
+        canPersist: (@Sendable () -> Bool)? = nil
+    ) {
+        if let canPersist, !canPersist() { return }
         guard let context = dataStore.context else { return }
 
         let normalizedUserNotes = Self.normalizedNoteString(snapshot.liveNotes)
@@ -60,6 +85,11 @@ final class MeetingNoteAutosaver {
         )
         descriptor.fetchLimit = 1
         guard let entry = try? context.fetch(descriptor).first else { return }
+        if let canPersist, !canPersist() { return }
+        guard entry.syncDeletedAt == nil else { return }
+        if let expectedActiveJSONLPath, entry.activeJSONLPath != expectedActiveJSONLPath {
+            return
+        }
         if entry.userNotes != normalizedUserNotes {
             entry.userNotes = normalizedUserNotes
         }
@@ -72,17 +102,31 @@ final class MeetingNoteAutosaver {
         dataStore.saveChanges()
     }
 
-    private func schedule(sessionID: UUID, snapshot: MeetingNotepad.Snapshot) {
+    private func schedule(
+        sessionID: UUID,
+        snapshot: MeetingNotepad.Snapshot,
+        expectedActiveJSONLPath: String?,
+        canPersist: (@Sendable () -> Bool)?,
+        serializeMutation: (@Sendable (UUID, @escaping @Sendable () async -> Void) async -> Void)?
+    ) {
+        let debounceDuration = self.debounceDuration
         autosaveTask?.cancel()
         autosaveTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(750))
+            try? await Task.sleep(for: debounceDuration)
             guard !Task.isCancelled, let self else { return }
+            if let canPersist, !canPersist() { return }
 
             let previousWriteTask = self.writeTask
             let writeTask = Task { [weak self] in
                 await previousWriteTask?.value
                 guard !Task.isCancelled, let self else { return }
-                await self.persist(sessionID: sessionID, snapshot: snapshot)
+                await self.persist(
+                    sessionID: sessionID,
+                    snapshot: snapshot,
+                    expectedActiveJSONLPath: expectedActiveJSONLPath,
+                    canPersist: canPersist,
+                    serializeMutation: serializeMutation
+                )
             }
 
             self.writeTask = writeTask
@@ -90,25 +134,49 @@ final class MeetingNoteAutosaver {
         }
     }
 
-    private func persist(sessionID: UUID, snapshot: MeetingNotepad.Snapshot) async {
+    private func persist(
+        sessionID: UUID,
+        snapshot: MeetingNotepad.Snapshot,
+        expectedActiveJSONLPath: String? = nil,
+        canPersist: (@Sendable () -> Bool)? = nil,
+        serializeMutation: (@Sendable (UUID, @escaping @Sendable () async -> Void) async -> Void)? = nil
+    ) async {
+        guard !Task.isCancelled else { return }
+        if let canPersist, !canPersist() { return }
         let normalizedUserNotes = Self.normalizedNoteString(snapshot.liveNotes)
         let normalizedPostMeetingNotes = Self.normalizedNoteString(snapshot.postMeetingNotes)
+        let dataStore = self.dataStore
 
-        _ = await dataStore.performBackgroundWrite { context in
-            var descriptor = FetchDescriptor<MeetingEntry>(
-                predicate: #Predicate { $0.id == sessionID }
-            )
-            descriptor.fetchLimit = 1
-            guard let entry = try? context.fetch(descriptor).first else { return }
-            if entry.userNotes != normalizedUserNotes {
-                entry.userNotes = normalizedUserNotes
+        let writeOperation: @Sendable () async -> Void = {
+            guard !Task.isCancelled else { return }
+            if let canPersist, !canPersist() { return }
+            _ = await dataStore.performBackgroundWrite { context in
+                if let canPersist, !canPersist() { return }
+                var descriptor = FetchDescriptor<MeetingEntry>(
+                    predicate: #Predicate { $0.id == sessionID }
+                )
+                descriptor.fetchLimit = 1
+                guard let entry = try? context.fetch(descriptor).first else { return }
+                guard entry.syncDeletedAt == nil else { return }
+                if let expectedActiveJSONLPath, entry.activeJSONLPath != expectedActiveJSONLPath {
+                    return
+                }
+                if entry.userNotes != normalizedUserNotes {
+                    entry.userNotes = normalizedUserNotes
+                }
+                if entry.postMeetingNotes != normalizedPostMeetingNotes {
+                    entry.postMeetingNotes = normalizedPostMeetingNotes
+                }
+                if entry.bookmarks != snapshot.bookmarks {
+                    entry.bookmarks = snapshot.bookmarks
+                }
             }
-            if entry.postMeetingNotes != normalizedPostMeetingNotes {
-                entry.postMeetingNotes = normalizedPostMeetingNotes
-            }
-            if entry.bookmarks != snapshot.bookmarks {
-                entry.bookmarks = snapshot.bookmarks
-            }
+        }
+
+        if let serializeMutation {
+            await serializeMutation(sessionID, writeOperation)
+        } else {
+            await writeOperation()
         }
     }
 

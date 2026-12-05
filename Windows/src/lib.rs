@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod analytics;
 pub mod api;
 pub mod app_state;
 pub mod archive;

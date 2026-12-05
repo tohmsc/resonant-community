@@ -1,23 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, isNative, onPush, type CompanionMode } from "../bridge";
-import { MeetingPanel } from "../components/MeetingPanel";
+import { call, isNative, onPush } from "../bridge";
+import { MicPicker } from "../components/MeetingPanel";
 import { BrandMark } from "../components/AppLogo";
-import { Hole } from "../components/Mark";
 import { Icons } from "../components/Icons";
 import { autoStopLeft, liveElapsed, notesDraft, useMeetings } from "../meetings";
-import { micDescription, shortMicName } from "../micLabel";
+import { isWindowsPlatform } from "../platform";
 
-// The floating meeting companion, laid out like Granola's meeting widget:
-// a tab on the right edge of the screen that shows the call's audio, widens
-// on hover and opens your notes on click; a card at the top right when a
-// meeting is detected. Drawn in Resonant's look: the hole is the tab.
+// Compact floating meeting companion:
+// - detect: non-focus-stealing prompt card when a call starts
+// - dock:   the glass tab (● waveform 12:34 ■; pause and ▾ on hover). Windows keeps the classic pill.
+// - panel:  compact controls popover (Pause, Bookmark, Stop, Mic, Open in Resonant)
+// Closes immediately when recording stops — post-processing happens in the main app.
+
+type ActiveCompanionMode = "dock" | "detect" | "panel";
+
+const isNativeRuntime = () => isNative || Boolean(window.webkit?.messageHandlers?.resonant);
+
+function normalizeMode(raw: string | null | undefined): ActiveCompanionMode {
+  if (raw === "detect") return "detect";
+  if (raw === "panel") return "panel";
+  return "dock";
+}
 
 function useMeetingLevel(active: boolean): { me: number; them: number } {
   const [lv, setLv] = useState({ me: 0, them: 0 });
   useEffect(() => {
     if (!active) { setLv({ me: 0, them: 0 }); return; }
-    if (isNative) return onPush((e) => { if (e.name === "meeting.level") setLv(e.payload); });
-    let t = 0; // dev server and canvas: a simulated conversation
+    if (isNativeRuntime()) return onPush((e) => { if (e.name === "meeting.level") setLv(e.payload); });
+    let t = 0; // dev server and canvas preview
     const id = setInterval(() => {
       t += 0.16;
       const turn = Math.sin(t * 0.35) > 0;
@@ -29,26 +39,38 @@ function useMeetingLevel(active: boolean): { me: number; them: number } {
   return lv;
 }
 
-function MeetingAvailableTooltip({
-  onDismiss,
-  autoFocus = false,
-}: {
-  onDismiss: () => void;
-  autoFocus?: boolean;
-}) {
-  const { data, busy, focus, focusStatus, record, joinAndRecord } = useMeetings();
+function MeterBars({ level, paused }: { level: number; paused: boolean }) {
+  const clamped = paused ? 0 : Math.max(0, Math.min(1, level));
+  const bars = [
+    Math.round(28 + clamped * 52),
+    Math.round(36 + clamped * 64),
+    Math.round(24 + clamped * 46),
+  ];
+  return (
+    <span className={"comp-bars" + (paused ? " paused" : "")} aria-hidden="true">
+      {bars.map((pct, idx) => (
+        <i key={idx} style={{ transform: `scaleY(${(pct / 100).toFixed(2)})` }} />
+      ))}
+    </span>
+  );
+}
+
+function DetectCard({ onDismiss }: { onDismiss: () => void }) {
+  const { data, busy, actionError, focus, focusStatus, record, join, joinAndRecord, continueMeeting, keepRecording } = useMeetings();
   const live = data?.live;
+  const isError = live?.phase === "error";
   const isDetecting = live?.phase === "detecting";
   const matchingFocus = !isDetecting && focusStatus === "now" ? focus : undefined;
   const title = live?.title ?? matchingFocus?.title ?? "Meeting";
   const appName = live?.appName ?? null;
   const joinUrl = isDetecting ? (live?.detectUrl ?? null) : (matchingFocus?.url ?? null);
   const targetEventId = isDetecting ? (live?.eventId ?? undefined) : matchingFocus?.id;
-  const cardRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (autoFocus) cardRef.current?.focus({ preventScroll: true });
-  }, [autoFocus]);
+  const continuingId = !isWindowsPlatform()
+    ? (isDetecting ? (live?.continuingMeetingId ?? null) : (matchingFocus?.recordedMeetingId ?? null))
+    : null;
+  const continuingTitle = isDetecting
+    ? (live?.continuingMeetingTitle ?? title)
+    : (matchingFocus?.title ?? title);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onDismiss(); };
@@ -56,35 +78,85 @@ function MeetingAvailableTooltip({
     return () => removeEventListener("keydown", onKey);
   }, [onDismiss]);
 
+  if (isError && live) {
+    return (
+      <div className="comp-detect is-err" role="alertdialog" aria-labelledby="detect-question">
+        <div className="comp-detect-w">
+          <span className="comp-detect-q" id="detect-question">{title}</span>
+          <span className="comp-detect-sub" title={live.error ?? "Recording failed"}>
+            <span className="ttl">{live.error ?? "Recording failed"}</span>
+          </span>
+        </div>
+        <div className="comp-detect-a">
+          <button type="button" className="btn p sm" onClick={() => void keepRecording()} disabled={busy}>
+            Retry
+          </button>
+          <button
+            type="button"
+            className="comp-x"
+            onClick={onDismiss}
+            disabled={busy}
+            aria-label="Dismiss"
+            title="Dismiss (Esc)"
+          >
+            <Icons.x />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const handleAction = () => {
-    if (joinUrl) joinAndRecord(targetEventId);
-    else record(targetEventId);
+    if (continuingId) {
+      if (joinUrl && !isDetecting && targetEventId) {
+        join(targetEventId);
+        void continueMeeting(continuingId);
+      } else if (joinUrl && isDetecting) {
+        void joinAndRecord(targetEventId);
+      } else {
+        void continueMeeting(continuingId);
+      }
+      return;
+    }
+    if (joinUrl) void joinAndRecord(targetEventId);
+    else void record(targetEventId);
   };
 
   return (
     <div
-      className="dock-tip"
-      ref={cardRef}
-      tabIndex={-1}
+      className="comp-detect"
       role="alertdialog"
       aria-labelledby="detect-question"
       aria-describedby="detect-title"
     >
-      <div className="dock-tip-w">
-        <span className="dock-tip-q" id="detect-question">Meeting available — record it?</span>
-        <span className="dock-tip-sub" id="detect-title" title={title}>
+      <div className="comp-detect-w">
+        <span className="comp-detect-q" id="detect-question">
+          {continuingId ? "Rejoined meeting — continue recording?" : "Meeting available — record it?"}
+        </span>
+        <span className="comp-detect-sub" id="detect-title" title={continuingId ? continuingTitle : title}>
           <BrandMark source={joinUrl ? { url: joinUrl } : { appName }} size={13} fallback={<Icons.meeting />} />
-          <span className="ttl">{title}</span>
+          <span className="ttl">{continuingId ? continuingTitle : title}</span>
           {appName && <span className="app">· {appName}</span>}
         </span>
       </div>
-      <div className="dock-tip-a">
-        <button className="btn p sm" onClick={handleAction} disabled={busy}>
+      <div className="comp-detect-a">
+        <button type="button" className="btn p sm" onClick={handleAction} disabled={busy}>
           <span className="mp-dot" />
-          {joinUrl ? "Join + Record" : "Record"}
+          {continuingId ? (joinUrl ? "Join + Continue" : "Continue") : (joinUrl ? "Join + Record" : "Record")}
         </button>
+        {continuingId && (
+          <button
+            type="button"
+            className="btn s sm"
+            onClick={() => void record(targetEventId, { forceNew: true })}
+            disabled={busy}
+          >
+            Start new
+          </button>
+        )}
         <button
-          className="dock-tip-x"
+          type="button"
+          className="comp-x"
           onClick={onDismiss}
           disabled={busy}
           aria-label="Not now"
@@ -94,185 +166,356 @@ function MeetingAvailableTooltip({
           <Icons.x />
         </button>
       </div>
+      {actionError && <p className="mp-alert" role="alert">{actionError}</p>}
     </div>
   );
 }
 
-function Dock({ open, setMode }: { open: boolean; setMode: (m: CompanionMode | "close") => void }) {
-  const { data, busy, now, recording, focus, focusStatus, stop, record, join, joinAndRecord, keepRecording, applyToday } = useMeetings();
-  const stopIn = recording ? autoStopLeft(data?.live, now) : null;
+/** Bar `i` of 15: the middle reaches highest, with a little unevenness so it
+ *  reads as a voice. The same shape as the dictation Glass pill's waveform. */
+const glassBarReach = (i: number) =>
+  (0.25 + 0.75 * Math.exp(-(((i - 7) / 4.4) ** 2))) * (0.62 + 0.38 * Math.abs(Math.sin(i * 2.1)));
+const GLASS_BAR_REACH = Array.from({ length: 15 }, (_, i) => glassBarReach(i).toFixed(3));
+
+/** The glass tab's waveform. The tips pick up who is talking: orange for
+ *  you, lilac for the other side of the call. */
+function GlassBars({ me, them, paused }: { me: number; them: number; paused: boolean }) {
+  const level = paused ? 0 : Math.max(0, Math.min(1, Math.max(me, them)));
+  return (
+    <span
+      className={"comp-g-bars" + (paused ? " paused" : "")}
+      data-voice={level < 0.06 ? undefined : me >= them ? "me" : "them"}
+      style={{ "--lvl": level.toFixed(3) } as React.CSSProperties}
+      aria-hidden="true"
+    >
+      {GLASS_BAR_REACH.map((k, i) => <i key={i} style={{ "--k": k } as React.CSSProperties} />)}
+    </span>
+  );
+}
+
+/** Which tab the dock shows: the glass tab on the Mac, where it is the one
+ *  meeting indicator; the classic pill elsewhere. */
+function DockPill(props: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
+  return isWindowsPlatform() ? <ClassicDockPill {...props} /> : <GlassDockPill {...props} />;
+}
+
+/** The meeting tab on the same principles as the dictation Glass pill:
+ *  34 high, 21 discs, 8 gaps, 6.5 inset. Left, what is happening (recording);
+ *  middle, the live sound; right, the one thing you can always do (stop).
+ *  Pause and the notes panel come out on hover or keyboard focus. */
+function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
+  const { data, busy, now, recording, stop, togglePause, keepRecording } = useMeetings();
   const live = data?.live;
-  const level = useMeetingLevel(recording);
-  const timer = useRef<number | undefined>(undefined);
+  const paused = Boolean(live?.paused);
+  const stopIn = recording ? autoStopLeft(live, now) : null;
+  const level = useMeetingLevel(recording && !paused);
   const down = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
-  // "closing" plays the CSS collapse before the window narrows.
-  const [closing, setClosing] = useState(false);
-  // A pending hover open/close must not fire after the dock is gone (e.g. the
-  // panel opened by keyboard mid-close would be forced back to the dock).
-  useEffect(() => () => clearTimeout(timer.current), []);
 
-  // Hover intent: open after 120ms so passing the edge doesn't flicker it;
-  // close 300ms after leaving, collapse first, then narrow the window.
-  const enter = () => {
-    clearTimeout(timer.current);
-    setClosing(false);
-    if (!open) timer.current = window.setTimeout(() => setMode("dock-open"), 120);
-  };
-  const leave = () => {
-    clearTimeout(timer.current);
-    if (!open) return;
-    timer.current = window.setTimeout(() => {
-      setClosing(true);
-      timer.current = window.setTimeout(() => { setClosing(false); setMode("dock"); }, 180);
-    }, 300);
-  };
-
-  // The whole tab is one target, edge margin included, so a click anywhere on
-  // it (or slammed against the screen edge) opens your notes; the buttons in
-  // the widened tab keep their own clicks.
-  // Press and move = drag the tab along the edge; press and release = open notes.
-  const onButton = (e: React.PointerEvent) => !!(e.target as HTMLElement).closest("button:not(.dock-tab)");
   const onPointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0 || onButton(e)) return;
+    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
     down.current = { x: e.screenX, y: e.screenY, dragging: false };
-    // The window widens under the pointer while hovering; keep the release ours.
-    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const d = down.current;
     if (!d || d.dragging) return;
-    if (Math.abs(e.screenX - d.x) + Math.abs(e.screenY - d.y) > 4) { d.dragging = true; if (isNative) call("window.drag"); }
+    if (Math.abs(e.screenX - d.x) + Math.abs(e.screenY - d.y) > 4) {
+      d.dragging = true;
+      if (isNativeRuntime()) void call("window.drag");
+    }
   };
-  const onPointerUp = () => {
-    const d = down.current; down.current = null;
-    if (d && !d.dragging) { clearTimeout(timer.current); setMode("panel"); }
+  const onPointerUp = (e: React.PointerEvent) => {
+    const d = down.current;
+    down.current = null;
+    if (d && !d.dragging && !(e.target as HTMLElement).closest("button")) setMode("panel");
   };
   const onPointerCancel = () => { down.current = null; };
 
-  const title = live?.title ?? focus?.title ?? "Meeting";
-  const processing = live?.phase === "processing";
-  const expanded = open && !closing;
-  // Which mic (and whether the call's audio) is being recorded, short enough
-  // to sit beside the clock; the full name is in the button's label.
-  const mic = recording ? shortMicName(live?.micName) : null;
-  const micHeard = recording ? micDescription(live?.micName, live?.systemAudio) : null;
-  const infoLabel = `Open notes for ${title}` + (micHeard ? `. Recording ${micHeard}` : "");
-  // Join the call that's on now (or about to be). Not recording yet: joining
-  // records it too, so the default is never "joined but forgot to record".
-  const canJoin = !!focus?.url && (focusStatus === "now" || focusStatus === "soon") && !processing;
-  const onJoin = () => {
-    if (!focus) return;
-    if (recording) join(focus.id);
-    else void joinAndRecord(focus.id);
-  };
+    // No tooltips here: the window is 44 pt tall, so a tip would cover the pill it describes.
+  const title = live?.title ?? "Meeting";
+  const stopButton = (
+    <button
+      type="button"
+      className="comp-g-btn comp-g-stop"
+      onClick={() => void stop()}
+      disabled={busy}
+      aria-label="Stop recording"
+    >
+      <span className="sq" aria-hidden="true" />
+    </button>
+  );
+
   return (
-    <div className="dock-wrap" onMouseEnter={enter} onMouseLeave={leave}
-      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerCancel}>
-      {/* One row on an 8px grid: every control is 32px tall with 8px clearance,
-          so the info button's hover shape, Stop and the hole all share the
-          tab's edges (24px end radius = 8px inset + 16px radius). */}
-      <div className={"dock" + (expanded ? " open" : "") + (recording ? " is-rec" : "")}>
-        {open && (
-          <button className="dock-info" onClick={() => setMode("panel")} aria-label={infoLabel}>
-            {recording
-              ? <span className={"mc-rec" + (live?.paused ? " paused" : "")} aria-hidden="true" />
-              : <BrandMark source={focus?.url ? { url: focus.url } : { appName: live?.appName ?? null }} size={14} fallback={<Icons.meeting />} />}
-            {/* While the stop countdown runs it is the one thing to read: it takes the
-                time and title's place, so Join, Keep and Stop still fit the 416px dock. */}
-            {recording && live && stopIn == null && <span className="dock-time">{liveElapsed(live, now)}</span>}
-            {(mic || live?.systemAudio) && stopIn == null && (
-              <span className="dock-mic" aria-hidden="true">
-                <Icons.mic />
-                {mic && <span className="dock-mic-n">{mic}</span>}
-                {live?.systemAudio && <Icons.speaker />}
-              </span>
-            )}
-            {processing && <span className="dock-status">Writing up</span>}
-            {stopIn != null
-              ? <span className="dock-t dock-countdown" role="timer" aria-live="off">Stops in {stopIn}s</span>
-              : <span className="dock-t">{title}</span>}
-          </button>
-        )}
-        {open && canJoin && (
-          <button className={"dock-join" + (recording ? "" : " primary")} onClick={onJoin} disabled={busy}
-            title={recording ? `Open ${focus?.title ?? "the call"}` : `Join ${focus?.title ?? "the call"} and record it`}>
-            {!recording && <span className="mp-dot" aria-hidden="true" />}Join
-          </button>
-        )}
-        {open && live?.phase === "saved" && live.savedMeetingId && !live.savedFolderName && !live.savedFilingDismissed && live.savedSuggestions?.[0] && (
+    <div
+      className={"comp-pill comp-glass" + (recording ? " is-rec" : "") + (paused ? " is-paused" : "")}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
+      aria-label={`Recording ${title}`}
+    >
+      <span className="comp-g-disc"><span className={"mc-rec" + (paused ? " paused" : "")} aria-hidden="true" /></span>
+      {stopIn != null ? (
+        <>
+          <span className="comp-g-time comp-countdown" role="timer" aria-live="off">Stops in {stopIn}s</span>
           <button
-            className="dock-join primary"
+            type="button"
+            className="comp-g-keep"
+            onClick={() => void keepRecording()}
             disabled={busy}
-            onClick={() => {
-              const s = live.savedSuggestions![0]!;
-              void call("meetings.fileSaved", {
-                meetingId: live.savedMeetingId!,
-                ...(s.folderID ? { folderId: s.folderID } : { newFolderName: s.name }),
-              }).then(applyToday);
-            }}
+            aria-label="Keep recording"
           >
-            {live.savedSuggestions[0].name}?
+            Keep
           </button>
-        )}
-        {open && live?.phase === "saved" && live.savedFolderName && (
-          <span className="dock-status">Filed · {live.savedFolderName}</span>
-        )}
-        {open && !recording && !processing && !canJoin && live?.phase !== "saved" && (
-          <button className="dock-join primary" onClick={() => record(focus && (focusStatus === "now" || focusStatus === "soon") ? focus.id : undefined)} disabled={busy}>
-            <span className="mp-dot" aria-hidden="true" />Record
+          {stopButton}
+        </>
+      ) : (
+        <>
+          <GlassBars me={level.me} them={level.them} paused={paused} />
+          <span className="comp-g-time">{live ? liveElapsed(live, now) : "0:00"}</span>
+          <span className="comp-g-more">
+            <button
+              type="button"
+              className="comp-g-btn"
+              onClick={() => void togglePause()}
+              disabled={busy}
+              aria-label={paused ? "Resume recording" : "Pause recording"}
+            >
+              {paused ? <Icons.play /> : <Icons.pause />}
+            </button>
+            <button
+              type="button"
+              className="comp-g-btn"
+              onClick={() => setMode("panel")}
+              aria-label="Meeting controls"
+            >
+              <Icons.chevDown />
+            </button>
+          </span>
+          {stopButton}
+        </>
+      )}
+    </div>
+  );
+}
+
+function ClassicDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
+  const { data, busy, now, recording, stop, togglePause, keepRecording } = useMeetings();
+  const live = data?.live;
+  const paused = Boolean(live?.paused);
+  const stopIn = recording ? autoStopLeft(live, now) : null;
+  const level = useMeetingLevel(recording && !paused);
+  const down = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+    down.current = { x: e.screenX, y: e.screenY, dragging: false };
+  };
+  const onPointerMove = (e: React.PointerEvent) => {
+    const d = down.current;
+    if (!d || d.dragging) return;
+    if (Math.abs(e.screenX - d.x) + Math.abs(e.screenY - d.y) > 4) {
+      d.dragging = true;
+      if (isNativeRuntime()) void call("window.drag");
+    }
+  };
+  const onPointerUp = (e: React.PointerEvent) => {
+    const d = down.current;
+    down.current = null;
+    if (d && !d.dragging && !(e.target as HTMLElement).closest("button")) {
+      setMode("panel");
+    }
+  };
+  const onPointerCancel = () => { down.current = null; };
+
+  const title = live?.title ?? "Meeting";
+
+  return (
+    <div
+      className={"comp-pill" + (recording ? " is-rec" : "") + (paused ? " is-paused" : "")}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
+      aria-label={`Recording ${title}`}
+    >
+      {stopIn != null ? (
+        <>
+          <span className="comp-countdown" role="timer" aria-live="off">Stops in {stopIn}s</span>
+          <span className="comp-pill-sp" />
+          <button
+            type="button"
+            className="comp-pill-keep"
+            onClick={() => void keepRecording()}
+            disabled={busy}
+            title="The call ended. Keep recording anyway."
+          >
+            Keep
           </button>
-        )}
-        {open && stopIn != null && (
-          <button className="dock-join" onClick={keepRecording} disabled={busy} title="The meeting closed. Keep recording anyway.">Keep</button>
-        )}
-        {open && recording && (
-          <button className="dock-stop" onClick={stop} disabled={busy}><span className="sq" aria-hidden="true" />Stop</button>
-        )}
+          <button
+            type="button"
+            className="comp-pill-stop"
+            onClick={() => void stop()}
+            disabled={busy}
+            aria-label="Stop recording"
+            title="Stop recording"
+          >
+            <span className="sq" aria-hidden="true" />
+          </button>
+        </>
+      ) : (
+        <>
+          <span className={"mc-rec" + (paused ? " paused" : "")} aria-hidden="true" />
+          <span className="comp-time">{live ? liveElapsed(live, now) : "0:00"}</span>
+          <MeterBars level={Math.max(level.me, level.them)} paused={paused} />
+          <span className="comp-pill-sp" />
+          <button
+            type="button"
+            className="comp-ico"
+            onClick={() => void togglePause()}
+            disabled={busy}
+            aria-label={paused ? "Resume recording" : "Pause recording"}
+            title={paused ? "Resume recording" : "Pause recording"}
+          >
+            {paused ? <Icons.play /> : <Icons.pause />}
+          </button>
+          <button
+            type="button"
+            className="comp-pill-stop"
+            onClick={() => void stop()}
+            disabled={busy}
+            aria-label="Stop recording"
+            title="Stop recording"
+          >
+            <span className="sq" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="comp-ico"
+            onClick={() => setMode("panel")}
+            aria-label="Meeting controls"
+            title="Meeting controls"
+          >
+            <Icons.chevDown />
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+function ControlPopover({ setMode }: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
+  const { data, busy, now, recording, stop, togglePause, bookmark, keepRecording } = useMeetings();
+  const [marked, setMarked] = useState(false);
+  useEffect(() => {
+    if (!marked) return;
+    const id = setTimeout(() => setMarked(false), 1600);
+    return () => clearTimeout(id);
+  }, [marked]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        setMode("dock");
+      }
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [setMode]);
+
+  const live = data?.live;
+  const paused = Boolean(live?.paused);
+  const stopIn = recording ? autoStopLeft(live, now) : null;
+  const title = live?.title ?? "Meeting";
+
+  return (
+    <aside className="comp-pop" aria-label="Meeting controls">
+      <header className="comp-pop-h">
+        <span className={"mc-rec" + (paused ? " paused" : "")} aria-hidden="true" />
+        <span className="comp-pop-t" title={title}>{title}</span>
+        <span className="comp-pop-time">{live ? liveElapsed(live, now) : "0:00"}</span>
         <button
-          className="dock-tab"
-          aria-label={`Open notes for ${title}`}
-          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setMode("panel"); } }}
+          type="button"
+          className="comp-ico"
+          onClick={() => setMode("dock")}
+          aria-label="Collapse controls"
+          title="Collapse controls (Esc)"
         >
-          <Hole level={recording ? Math.max(level.me, level.them, 0.05) : processing ? 0.3 : 0} active={recording} size={32} />
+          <Icons.x />
+        </button>
+      </header>
+
+      <div className="comp-pop-actions">
+        <button
+          type="button"
+          className="btn s sm"
+          onClick={() => void togglePause()}
+          disabled={busy}
+        >
+          {paused ? <><Icons.play />Resume</> : <><Icons.pause />Pause</>}
+        </button>
+        <button
+          type="button"
+          className="btn s sm"
+          onClick={async () => setMarked(await bookmark())}
+          disabled={paused}
+          aria-label="Bookmark this moment"
+          title="Bookmark this moment"
+        >
+          {marked ? <><Icons.check />Marked</> : <><Icons.bookmark />Bookmark</>}
+        </button>
+        <button
+          type="button"
+          className="btn p sm"
+          onClick={() => void stop()}
+          disabled={busy}
+        >
+          <span className="mp-sq" aria-hidden="true" />Stop
         </button>
       </div>
-    </div>
-  );
-}
+      <span className="sr-only" role="status">{marked ? "Bookmarked" : ""}</span>
 
-function DetectDock({ setMode, onDismissPrompt }: { setMode: (m: CompanionMode | "close") => void; onDismissPrompt: () => void }) {
-  const { data, focus, focusStatus } = useMeetings();
-  const live = data?.live;
-  const matchingFocus = live?.phase !== "detecting" && focusStatus === "now" ? focus : undefined;
-  const title = live?.title ?? matchingFocus?.title ?? "Meeting";
-  return (
-    <div className="dock-stack">
-      <MeetingAvailableTooltip onDismiss={onDismissPrompt} autoFocus />
-      <div className="dock-wrap">
-        <div className="dock">
-          <button
-            className="dock-tab"
-            aria-label={`Open notes for ${title}`}
-            onClick={() => setMode("panel")}
-          >
-            <Hole level={0.22} active size={32} />
+      {stopIn != null && (
+        <div className="comp-pop-alert" role="status">
+          <span>Call ended · Stops in <b>{stopIn}s</b></span>
+          <button type="button" className="btn s sm" onClick={() => void keepRecording()} disabled={busy}>
+            Keep
           </button>
         </div>
+      )}
+
+      {(live?.error || live?.audioHealth) && (
+        <p className="comp-pop-warn">{live.error ?? live.audioHealth}</p>
+      )}
+
+      <div className="comp-pop-mic">
+        <MicPicker side="top" />
       </div>
-    </div>
+
+      <footer className="comp-pop-f">
+        <button
+          type="button"
+          className="comp-open-main"
+          onClick={() => setMode("open-main")}
+        >
+          <Icons.external />
+          <span>Open in Resonant</span>
+        </button>
+      </footer>
+    </aside>
   );
 }
 
-/** The floating meeting companion (its own borderless panel, hidden from screen sharing). */
+/** Minimal floating meeting companion (detect card, fixed floating pill, or compact control popover). */
 export function Companion() {
-  const initial = new URLSearchParams(location.search).get("mode") as CompanionMode | null;
-  const [mode, setModeState] = useState<CompanionMode>(initial ?? "dock");
+  const initialParam = new URLSearchParams(location.search).get("mode");
+  const isPreview = !isNativeRuntime() && Boolean(initialParam);
+  const [mode, setModeState] = useState<ActiveCompanionMode>(() => normalizeMode(initialParam));
   const [dismissedKeys, setDismissedKeys] = useState<Set<string>>(() => new Set());
   const [recordedEventIds, setRecordedEventIds] = useState<Set<string>>(() => new Set());
   const pageOpenedDetect = useRef(false);
   const { data, recording, focus, focusStatus, dismiss } = useMeetings();
   const live = data?.live;
-  const processing = live?.phase === "processing";
+  const processing = live?.phase === "processing" || live?.phase === "saved";
 
   useEffect(() => {
     if (!recording) return;
@@ -289,8 +532,8 @@ export function Companion() {
   }, [recording, live?.eventId, focusStatus, focus?.id]);
 
   const calendarNowAvailable = focusStatus === "now" && Boolean(focus?.id) && !recordedEventIds.has(focus!.id);
-  const meetingAvailable = !recording && !processing && (live?.phase === "detecting" || calendarNowAvailable);
-  const promptKey = live?.phase === "detecting"
+  const meetingAvailable = !recording && !processing && (live?.phase === "detecting" || live?.phase === "error" || calendarNowAvailable);
+  const promptKey = live?.phase === "detecting" || live?.phase === "error"
     ? `detect:${live.eventId ?? live.title ?? live.appName ?? ""}`
     : `event:${focus?.id ?? ""}`;
   const shouldShowDetect = meetingAvailable && !dismissedKeys.has(promptKey);
@@ -298,26 +541,32 @@ export function Companion() {
   useEffect(() => {
     const unsubscribe = onPush((e) => {
       if (e.name === "companion.mode") {
-        if (e.payload.mode !== "detect") pageOpenedDetect.current = false;
-        setModeState(e.payload.mode);
+        const nextRaw = (e.payload as { mode: string }).mode;
+        if (nextRaw === "closed" || nextRaw === "close") return;
+        const next = normalizeMode(nextRaw);
+        if (next !== "detect") pageOpenedDetect.current = false;
+        setModeState(next);
       }
     });
-    // Listening now: ask the host to replay the current mode, which it may
-    // have pushed before this listener existed.
-    if (isNative) void call("app.ready").catch(() => undefined);
+    if (isNativeRuntime()) void call("app.ready").catch(() => undefined);
     return unsubscribe;
   }, []);
 
-  const setMode = useCallback(async (m: CompanionMode | "close") => {
+  const setMode = useCallback(async (m: ActiveCompanionMode | "close" | "open-main") => {
     if (m !== "detect") pageOpenedDetect.current = false;
-    // Send the last note edit before the panel (and its editor) goes away.
     await notesDraft.flush();
+    if (m === "open-main") {
+      setModeState("dock");
+      if (isNativeRuntime()) void call("companion.mode", { mode: "open-main" });
+      return;
+    }
     if (m !== "close") setModeState(m);
-    if (isNative) call("companion.mode", { mode: m });
+    if (isNativeRuntime()) void call("companion.mode", { mode: m });
   }, []);
 
   useEffect(() => {
-    if (mode === "dock" && shouldShowDetect) {
+    if (isPreview) return;
+    if (mode === "dock" && shouldShowDetect && !recording) {
       pageOpenedDetect.current = true;
       void setMode("detect");
     } else if (
@@ -327,12 +576,13 @@ export function Companion() {
       !recording &&
       !processing &&
       live?.phase !== "detecting" &&
+      live?.phase !== "error" &&
       !meetingAvailable
     ) {
       pageOpenedDetect.current = false;
       void setMode("dock");
     }
-  }, [mode, shouldShowDetect, data, recording, processing, live?.phase, meetingAvailable, setMode]);
+  }, [isPreview, mode, shouldShowDetect, data, recording, processing, live?.phase, meetingAvailable, setMode]);
 
   const handleDismissPrompt = useCallback(async () => {
     pageOpenedDetect.current = false;
@@ -342,22 +592,25 @@ export function Companion() {
       next.add(promptKey);
       return next;
     });
-    if (live?.phase === "detecting") {
+    if (live?.phase === "detecting" || live?.phase === "error") {
       await dismiss();
     } else {
-      await setMode("dock");
+      await setMode("close");
     }
   }, [promptKey, live?.phase, dismiss, setMode]);
 
+  // Never linger on processing or saved phases; those happen in the main app.
+  if (!isPreview && (!data || !live || processing) && !(mode === "detect" && calendarNowAvailable)) {
+    return null;
+  }
+
   return (
-    <>
-      <div className={"companion-root mode-" + mode}>
-        {mode === "panel"
-          ? <MeetingPanel floating onMini={() => setMode("dock")} onClose={() => setMode("close")} />
-          : mode === "detect"
-            ? <DetectDock setMode={setMode} onDismissPrompt={handleDismissPrompt} />
-            : <Dock open={mode === "dock-open"} setMode={setMode} />}
-      </div>
-    </>
+    <div className={"companion-root mode-" + mode}>
+      {mode === "panel"
+        ? <ControlPopover setMode={setMode} />
+        : mode === "detect"
+          ? <DetectCard onDismiss={handleDismissPrompt} />
+          : <DockPill setMode={setMode} />}
+    </div>
   );
 }

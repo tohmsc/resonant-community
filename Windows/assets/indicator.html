@@ -330,6 +330,40 @@
     font-size: 11.5px; color: var(--ink);
   }
 
+  /* Model download / load transfer row */
+  .transfer-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0; width: 100%; }
+  .transfer-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .transfer-ico { width: 14px; height: 14px; display: grid; place-items: center; color: var(--ink); opacity: .88; flex: none; }
+  .transfer-status { font-size: 12px; font-weight: 600; color: var(--ink); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .transfer-pct { font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--ink-2); flex: none; }
+  /* Fluent determinate ProgressBar: 3px rounded track, accent indicator. */
+  .transfer-track { height: 3px; width: 100%; border-radius: 999px; background: rgba(255,255,255,.14); overflow: hidden; }
+  .transfer-fill { height: 100%; min-width: 3px; border-radius: 999px; background: var(--accent); transition: width .16s linear; }
+  /* Indeterminate ProgressRing sized to the download glyph so the row doesn't shift. */
+  .transfer-head .spinner { width: 14px; height: 14px; border-width: 2px; }
+  .transfer-detail { font-size: 11px; font-weight: 500; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  #pill.state-transfer .body,
+  #pill[data-layout="compact"].state-transfer .body,
+  #pill[data-layout="minimal"].state-transfer .body {
+    border-radius: var(--r-ovl); padding: 9px 13px; min-width: 248px; max-width: min(340px, calc(100vw - 20px)); cursor: default;
+  }
+  #notch-transfer {
+    background: #0d0f13; border-radius: 0 0 var(--r-ovl) var(--r-ovl); border: 1px solid var(--edge); border-top: 0;
+    box-shadow: var(--shadow); padding: 9px 14px; min-width: 248px; max-width: min(360px, 86vw);
+  }
+  #callout.mode-transfer {
+    width: min(296px, calc(100vw - 16px)); padding: 9px 12px; border-radius: var(--r-ovl);
+    pointer-events: none; flex-direction: column; align-items: stretch; gap: 6px;
+  }
+  #callout.mode-transfer[data-anchor="orb"] { top: 10px; bottom: auto; left: 50%; right: auto; transform: translateX(-50%); }
+  #callout.mode-transfer[data-anchor="bezel"] { bottom: 22px; top: auto; left: 50%; right: auto; transform: translateX(-50%); }
+  #callout.mode-transfer[data-anchor="glyph"] { bottom: 52px; top: auto; right: 12px; left: auto; transform: none; }
+  #callout.mode-transfer[data-anchor="sliver"] { left: 16px; right: auto; top: 50%; bottom: auto; transform: translateY(-50%); }
+  #callout.mode-transfer[data-anchor="chamfer"] { bottom: 72px; top: auto; left: 10px; right: auto; transform: none; }
+  #callout.mode-transfer[data-anchor="caret"],
+  #callout.mode-transfer[data-anchor="pip"] { bottom: 24px; top: auto; left: 50%; right: auto; transform: translateX(-50%); }
+
   /* ── Meeting indicators (Bottom-center bar + Right screen-edge tab) ── */
   #mnotch { bottom: 10px; left: 50%; transform: translate(-50%, 8px); }
   #mnotch.on { transform: translate(-50%, 0); }
@@ -398,13 +432,26 @@
 
   /* Center Glass Orb inside its dedicated small square window */
   @media (max-height: 250px) {
-    #orb { top: 50%; bottom: auto; transform: translate(-50%, -50%) scale(.86); }
-    #orb.on { transform: translate(-50%, -50%) scale(1); }
+    #orb:not(.has-transfer) { top: 50%; bottom: auto; transform: translate(-50%, -50%) scale(.86); }
+    #orb:not(.has-transfer).on { transform: translate(-50%, -50%) scale(1); }
+  }
+  #orb.has-transfer, #orb.has-transfer.on {
+    top: auto; bottom: 14px; transform: translate(-50%, 0) scale(1);
   }
 
   @media (prefers-reduced-motion: reduce) {
     .surface { transition: opacity .1s linear; }
     .spinner, .dot { animation: none !important; }
+    .transfer-fill { transition: none; }
+  }
+
+  /* Windows High Contrast: keep the transfer row legible with system colors. */
+  @media (forced-colors: active) {
+    .glass, #callout, #notch-transfer { border-color: CanvasText; background: Canvas; }
+    .transfer-ico, .transfer-status, .transfer-pct, .transfer-detail { color: CanvasText; opacity: 1; }
+    .transfer-track { forced-color-adjust: none; background: Canvas; outline: 1px solid CanvasText; }
+    .transfer-fill { forced-color-adjust: none; background: Highlight; }
+    .transfer-head .spinner { forced-color-adjust: none; border-color: GrayText; border-top-color: Highlight; }
   }
 </style>
 </head>
@@ -416,6 +463,7 @@
 <div id="notch" class="surface" aria-live="polite">
   <div class="bar"><span class="dot"></span><span class="label">Listening</span><span class="wave sm" data-bars="9"></span></div>
   <div class="preview glass" hidden></div>
+  <div id="notch-transfer" hidden></div>
 </div>
 
 <div id="pill" class="surface interactive" data-layout="classic" aria-live="polite">
@@ -428,7 +476,8 @@
     </button>
   </div>
   <div class="body glass">
-    <div class="pill-top">
+    <div id="pill-transfer" hidden></div>
+    <div class="pill-top" id="pill-top">
       <span class="dot" id="pill-dot"></span>
       <span class="spinner" id="pill-spin" hidden></span>
       <span class="check-ico" id="pill-check" hidden>
@@ -472,9 +521,12 @@
 <div id="pip" class="surface"></div>
 
 <div id="callout" class="interactive" hidden>
-  <span class="dot"></span>
-  <span id="callout-text">Listening</span>
-  <button class="pill-btn stop" type="button" data-action="dictation.stop">Stop</button>
+  <div id="callout-live" style="display:flex;align-items:center;gap:8px;">
+    <span class="dot"></span>
+    <span id="callout-text">Listening</span>
+    <button class="pill-btn stop" type="button" data-action="dictation.stop">Stop</button>
+  </div>
+  <div id="callout-transfer" hidden></div>
 </div>
 
 <!-- meeting -->
@@ -576,6 +628,7 @@
   const MIC_OFF = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><path d="M8 5V3a2 2 0 0 0-3.8-.9M4 4.5V5.5a2 2 0 0 0 3.2 1.6M2.2 5.8a3.8 3.8 0 0 0 6.1 3M6 9.6V11M1.5 1.5l9 9"/></svg>';
   const PAUSE = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.5" y="2" width="2.4" height="8" rx=".8" fill="currentColor"/><rect x="7.1" y="2" width="2.4" height="8" rx=".8" fill="currentColor"/></svg>';
   const PLAY = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3.5 2.2v7.6a.6.6 0 0 0 .9.5l6-3.8a.6.6 0 0 0 0-1L4.4 1.7a.6.6 0 0 0-.9.5z" fill="currentColor"/></svg>';
+  const DOWNLOAD_ICO = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor" fill-opacity="0.18"/><path d="M8 4.4v5.8M5.6 8.1L8 10.6l2.4-2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   for (const w of document.querySelectorAll(".wave")) {
     const n = Number(w.dataset.bars || 7);
@@ -940,10 +993,77 @@
     $("pill-mic-btn").setAttribute("aria-expanded", micPickerOpen ? "true" : "false");
   }
 
+  // Updates the row in place (built once per container) so the bar's width transition runs
+  // and screen readers aren't handed a rebuilt subtree on every progress tick.
+  function renderTransferInto(container, mt) {
+    let r = container._transfer;
+    if (!r) {
+      r = {};
+      r.wrap = document.createElement("div");
+      r.wrap.className = "transfer-wrap";
+      r.wrap.setAttribute("role", "progressbar");
+      r.wrap.setAttribute("aria-valuemin", "0");
+      r.wrap.setAttribute("aria-valuemax", "100");
+      r.head = document.createElement("div");
+      r.head.className = "transfer-head";
+      r.spin = document.createElement("span");
+      r.spin.className = "spinner";
+      r.spin.setAttribute("aria-hidden", "true");
+      r.ico = document.createElement("span");
+      r.ico.className = "transfer-ico";
+      r.ico.innerHTML = DOWNLOAD_ICO;
+      r.status = document.createElement("span");
+      r.status.className = "transfer-status";
+      r.pct = document.createElement("span");
+      r.pct.className = "transfer-pct";
+      r.pct.setAttribute("aria-hidden", "true");
+      r.head.append(r.spin, r.ico, r.status, r.pct);
+      r.track = document.createElement("div");
+      r.track.className = "transfer-track";
+      r.track.setAttribute("aria-hidden", "true");
+      r.fill = document.createElement("div");
+      r.fill.className = "transfer-fill";
+      r.track.appendChild(r.fill);
+      r.detail = document.createElement("div");
+      r.detail.className = "transfer-detail";
+      r.wrap.append(r.head, r.track, r.detail);
+      container.textContent = "";
+      container.appendChild(r.wrap);
+      container._transfer = r;
+    }
+
+    const status = mt.statusText || "Downloading…";
+    const hasPct = !mt.isLoading && typeof mt.progress === "number" && isFinite(mt.progress);
+    const pct = hasPct ? Math.round(clamp01(mt.progress) * 100) : 0;
+
+    r.spin.hidden = !mt.isLoading;
+    r.ico.hidden = !!mt.isLoading;
+    if (r.status.textContent !== status) r.status.textContent = status;
+    r.wrap.setAttribute("aria-label", status);
+    r.pct.hidden = !hasPct;
+    r.track.hidden = !hasPct;
+    if (hasPct) {
+      r.pct.textContent = `${pct}%`;
+      r.fill.style.width = `${(clamp01(mt.progress) * 100).toFixed(1)}%`;
+      r.wrap.setAttribute("aria-valuenow", String(pct));
+      r.wrap.setAttribute("aria-valuetext", mt.detailText ? `${pct}%, ${mt.detailText}` : `${pct}%`);
+      r.wrap.removeAttribute("aria-busy");
+    } else {
+      // Indeterminate: no value, busy.
+      r.wrap.removeAttribute("aria-valuenow");
+      r.wrap.removeAttribute("aria-valuetext");
+      r.wrap.setAttribute("aria-busy", "true");
+    }
+    const detail = mt.detailText || "";
+    r.detail.hidden = !detail;
+    if (r.detail.textContent !== detail) r.detail.textContent = detail;
+  }
+
   function renderPill(s, st, text) {
     const p = $("pill");
     const locked = !!s.locked;
     const isIdle = st === "idle";
+    const isTransfer = isIdle && !!s.modelTransfer;
     const isProc = st === "processing" || st === "transcribing";
     const isDone = st === "done";
     const isErr = st === "error";
@@ -951,6 +1071,25 @@
 
     p.dataset.layout = ["compact", "classic", "minimal"].includes(s.bottomPillLayout) ? s.bottomPillLayout : "classic";
     p.classList.toggle("state-locked", locked && isLive);
+    p.classList.toggle("state-transfer", isTransfer);
+
+    const transferEl = $("pill-transfer");
+    const pillTop = $("pill-top");
+    if (isTransfer) {
+      pillTimerStart = null;
+      micPickerOpen = false;
+      p.querySelector(".body").dataset.action = "";
+      pillTop.hidden = true;
+      $("pill-meta").hidden = true;
+      $("cmd-note-chip").hidden = true;
+      $("mic-popover").hidden = true;
+      transferEl.hidden = false;
+      renderTransferInto(transferEl, s.modelTransfer);
+      return;
+    }
+    pillTop.hidden = false;
+    transferEl.hidden = true;
+
     p.querySelector(".body").dataset.action = isIdle ? "startDictation" : "";
 
     $("pill-dot").hidden = isProc || isDone;
@@ -1084,16 +1223,30 @@
     const text = st === "error" ? (s.errorMessage || "Something went wrong") : (s.previewText || "");
     for (const k of Object.values(DICTATION_SURFACES)) stateClass($(k), "state-", st);
 
+    const isIdleTransfer = st === "idle" && !!s.modelTransfer;
+    $("orb").classList.toggle("has-transfer", id === "orb" && isIdleTransfer);
+
     if (id === "notch") {
-      const label = $("notch").querySelector(".label");
-      const cmdPrefix = s.mode === "command" && s.commandAgentName ? `${s.commandAgentName}: ` : "";
-      const stageLabel = s.mode === "command" && (s.commandStepNote || s.processingStage)
-        ? `${cmdPrefix}${s.commandStepNote || s.processingStage}`
-        : (s.processingStage || "Transcribing");
-      label.textContent = st === "error" ? "Couldn’t dictate" : st === "done" ? (s.doneText || "Inserted") : live ? (s.locked ? "Locked" : "Listening") : stageLabel;
-      label.classList.toggle("errline", st === "error");
+      const notchBar = $("notch").querySelector(".bar");
       const pv = $("notch").querySelector(".preview");
-      pv.textContent = text; pv.hidden = !text;
+      const nt = $("notch-transfer");
+      if (isIdleTransfer) {
+        notchBar.hidden = true;
+        pv.hidden = true;
+        nt.hidden = false;
+        renderTransferInto(nt, s.modelTransfer);
+      } else {
+        notchBar.hidden = false;
+        nt.hidden = true;
+        const label = $("notch").querySelector(".label");
+        const cmdPrefix = s.mode === "command" && s.commandAgentName ? `${s.commandAgentName}: ` : "";
+        const stageLabel = s.mode === "command" && (s.commandStepNote || s.processingStage)
+          ? `${cmdPrefix}${s.commandStepNote || s.processingStage}`
+          : (s.processingStage || "Transcribing");
+        label.textContent = st === "error" ? "Couldn’t dictate" : st === "done" ? (s.doneText || "Inserted") : live ? (s.locked ? "Locked" : "Listening") : stageLabel;
+        label.classList.toggle("errline", st === "error");
+        pv.textContent = text; pv.hidden = !text;
+      }
     } else if (id === "pill") {
       renderPill(s, st, text);
     } else if (id === "orb") {
@@ -1114,6 +1267,27 @@
     } else if (id === "pip") {
       const r = s.windowRect && isFinite(s.windowRect.x) ? s.windowRect : { x: 0, y: 0, width: innerWidth, height: innerHeight };
       Object.assign($("pip").style, { left: r.x + r.width - 14 + "px", top: r.y + 14 + "px" });
+    }
+
+    const callout = $("callout");
+    const calloutLive = $("callout-live");
+    const calloutTransfer = $("callout-transfer");
+    const wasTransferCallout = callout.classList.contains("mode-transfer");
+    if (isIdleTransfer && id !== "pill" && id !== "notch") {
+      callout.classList.add("mode-transfer");
+      callout.dataset.anchor = id;
+      calloutLive.hidden = true;
+      calloutTransfer.hidden = false;
+      renderTransferInto(calloutTransfer, s.modelTransfer);
+      callout.hidden = false;
+    } else {
+      callout.classList.remove("mode-transfer");
+      delete callout.dataset.anchor;
+      calloutTransfer.hidden = true;
+      calloutLive.hidden = false;
+      if (wasTransferCallout || id === "pill" || id === "notch" || id === "orb" || st === "idle") {
+        callout.hidden = true;
+      }
     }
     show([id]);
   }
@@ -1227,7 +1401,11 @@
       case "wordLearn": renderWordLearn(s); break;
       case "pasteHint": renderPasteHint(s); break;
       case "commandReply": renderCommandReply(s); break;
-      default: live = false; targetLevel = 0; micPickerOpen = false; $("callout").hidden = true; show([]);
+      default:
+        live = false; targetLevel = 0; micPickerOpen = false;
+        $("callout").hidden = true; $("callout").classList.remove("mode-transfer");
+        $("orb").classList.remove("has-transfer");
+        show([]);
     }
   }
   window.__resonantIndicatorUpdate = update;
@@ -1284,23 +1462,32 @@
   });
 
   // Micro indicator hover callout + Glass Orb click/drag
+  const isTransferCallout = () => current.kind === "dictation" && current.state === "idle" && !!current.modelTransfer;
   for (const id of ["bezel", "glyph", "sliver", "chamfer"]) {
     $(id).addEventListener("mouseenter", () => {
-      if (current.kind !== "dictation") return;
+      if (current.kind !== "dictation" || isTransferCallout()) return;
       const mode = current.locked ? "Locked" : current.mode === "memo" ? "Memo" : "Listening";
       const mic = current.micName ? ` · ${current.micName}` : "";
       $("callout-text").textContent = `${mode}${mic}`;
+      $("callout").classList.remove("mode-transfer");
+      $("callout-transfer").hidden = true;
+      $("callout-live").hidden = false;
       $("callout").hidden = false;
       queueRegions(true);
     });
     $(id).addEventListener("mouseleave", (e) => {
+      if (isTransferCallout()) return;
       if (!e.relatedTarget?.closest?.("#callout")) {
         $("callout").hidden = true;
         queueRegions(true);
       }
     });
   }
-  $("callout").addEventListener("mouseleave", () => { $("callout").hidden = true; queueRegions(true); });
+  $("callout").addEventListener("mouseleave", () => {
+    if (isTransferCallout()) return;
+    $("callout").hidden = true;
+    queueRegions(true);
+  });
 
   let orbDrag = null;
   $("orb").addEventListener("pointerdown", (e) => {
@@ -1344,7 +1531,7 @@
         if (r.width && r.height) rects.push({ x: Math.round(r.left) - 4, y: Math.round(r.top) - 4, width: Math.round(r.width) + 8, height: Math.round(r.height) + 8 });
       }
     }
-    if (!$("callout").hidden) {
+    if (!$("callout").hidden && !$("callout-live").hidden) {
       const r = $("callout").getBoundingClientRect();
       if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
     }

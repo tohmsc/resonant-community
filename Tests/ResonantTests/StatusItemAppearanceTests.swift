@@ -99,29 +99,79 @@ final class StatusItemAppearanceTests: XCTestCase {
         return b
     }
 
-    func testGlyphIsACentredTemplateThatFillsItsBox() throws {
+    func testGlyphIsTemplateWithSharedSizeAndOpticalAlignment() throws {
+        XCTAssertEqual(StatusItemGlyph.opticalVerticalOffset, 0)
         for filled in [false, true] {
             let image = StatusItemGlyph.image(filled: filled)
             XCTAssertTrue(image.isTemplate)
+            XCTAssertEqual(image.accessibilityDescription, "Resonant")
             XCTAssertEqual(image.size, StatusItemGlyph.size)
-            let bounds = inkBounds(try render(image))
-            // Tip to tip it spans the box (within a pixel of anti-aliasing) and
-            // sits dead centre: the same margin on every side.
-            XCTAssertLessThanOrEqual(bounds.minX, 1)
-            XCTAssertGreaterThanOrEqual(bounds.maxX, 28)
-            XCTAssertEqual(bounds.minX, 29 - bounds.maxX)
-            XCTAssertEqual(bounds.minY, 29 - bounds.maxY)
-            XCTAssertEqual(bounds.minX, bounds.minY)
+
+            for scale in [1, 2] {
+                let bitmap = try render(image, scale: scale)
+                let bounds = inkBounds(bitmap)
+                XCTAssertEqual(bounds.minX, (bitmap.pixelsWide - 1) - bounds.maxX)
+
+                if scale == 2 {
+                    if !filled {
+                        XCTAssertEqual(bounds.minY, 3)
+                        XCTAssertEqual(bounds.maxY, 32)
+                        XCTAssertLessThanOrEqual(bounds.minX, 3)
+                        XCTAssertGreaterThanOrEqual(bounds.maxX, bitmap.pixelsWide - 4)
+                    }
+                    // Glyph is vertically centered on geometric midY.
+                    XCTAssertEqual(bounds.minY + bounds.maxY, bitmap.pixelsHigh - 1)
+                }
+            }
         }
     }
 
-    func testRecordingGlyphFillsTheSameOutline() throws {
-        let idle = try render(StatusItemGlyph.image(filled: false))
-        let recording = try render(StatusItemGlyph.image(filled: true))
-        XCTAssertEqual(inkBounds(idle).minX, inkBounds(recording).minX)
-        XCTAssertEqual(inkBounds(idle).maxY, inkBounds(recording).maxY)
-        // The idle diamond is an outline (hollow centre); recording is solid.
-        XCTAssertEqual(idle.colorAt(x: 15, y: 15)?.alphaComponent ?? -1, 0, accuracy: 0.01)
-        XCTAssertEqual(recording.colorAt(x: 15, y: 15)?.alphaComponent ?? -1, 1, accuracy: 0.01)
+    func testIdleBurstUsesMinimalSevenDotGeometryWithRadialHierarchy() throws {
+        let rings = StatusItemGlyph.idleRings
+        XCTAssertEqual(rings.count, 2)
+        XCTAssertEqual(rings.reduce(0) { $0 + $1.count }, 7)
+        XCTAssertGreaterThan(rings[0].alpha, rings[1].alpha)
+        XCTAssertEqual(StatusItemGlyph.tileCutoutRings.reduce(0) { $0 + $1.count }, 7)
+
+        let idle2x = try render(StatusItemGlyph.image(filled: false), scale: 2)
+        XCTAssertGreaterThanOrEqual(idle2x.colorAt(x: 16, y: 18)?.alphaComponent ?? -1, 0.99)
+        XCTAssertLessThanOrEqual(idle2x.colorAt(x: 0, y: 0)?.alphaComponent ?? -1, 0.01)
+    }
+
+    func testRecordingGlyphKnocksOutBurstWithoutErasingBackground() throws {
+        let recording2x = try render(StatusItemGlyph.image(filled: true), scale: 2)
+        let bounds = inkBounds(recording2x)
+        XCTAssertEqual(bounds.minX, 1)
+        XCTAssertEqual(bounds.maxX, 30)
+        XCTAssertEqual(bounds.minY, 3)
+        XCTAssertEqual(bounds.maxY, 32)
+        XCTAssertGreaterThanOrEqual(recording2x.colorAt(x: 5, y: 7)?.alphaComponent ?? -1, 0.99)
+        XCTAssertLessThanOrEqual(recording2x.colorAt(x: 16, y: 18)?.alphaComponent ?? -1, 0.01)
+
+        let width = Int(StatusItemGlyph.size.width) * 2
+        let height = Int(StatusItemGlyph.size.height) * 2
+        let backdrop = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        backdrop.size = StatusItemGlyph.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: backdrop)
+        NSColor(deviceRed: 1, green: 0, blue: 0, alpha: 1).setFill()
+        NSRect(origin: .zero, size: StatusItemGlyph.size).fill()
+        StatusItemGlyph.image(filled: true).draw(in: NSRect(origin: .zero, size: StatusItemGlyph.size))
+        NSGraphicsContext.restoreGraphicsState()
+
+        let cutoutCenter = try XCTUnwrap(backdrop.colorAt(x: 16, y: 18))
+        XCTAssertGreaterThanOrEqual(cutoutCenter.redComponent, 0.95)
+        XCTAssertGreaterThanOrEqual(cutoutCenter.alphaComponent, 0.99)
     }
 }

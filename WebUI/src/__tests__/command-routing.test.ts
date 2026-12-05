@@ -4,7 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import {
   addBinding,
   commandBot,
-  commandConnectionTooltip,
   commandSidebarTooltip,
   describeCommandConnection,
   FALLBACK_BOT_ID,
@@ -55,7 +54,7 @@ describe("folderMatches", () => {
     expect(folderMatches("~/Code", "")).toBe(false);
   });
   it("treats / as containing every absolute path", () => {
-    expect(folderMatches("/Users/example/work", "/")).toBe(true);
+    expect(folderMatches("/Users/example/", "/")).toBe(true);
   });
 });
 
@@ -481,9 +480,6 @@ describe("describeCommandConnection", () => {
       defaultFolderShort: "~/Code/resonant",
     });
     expect(commandSidebarTooltip(conn)).toBe("Connected to GrokBot (api2.cursor.sh)");
-    expect(commandConnectionTooltip(conn, ["fn", "⇧ Shift"])).toBe(
-      "Commands (fn + ⇧ Shift) → GrokBot (api2.cursor.sh) · Also: OpenClaw · 1 folder rule · Click to configure",
-    );
   });
 
   it("treats URL-token authMode=none without a secret as healthy", () => {
@@ -560,7 +556,7 @@ describe("describeCommandConnection", () => {
   });
 });
 
-describe("Home sidebar Commands item and connected destination pill", () => {
+describe("Home sidebar Commands item and tab", () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   let host: HTMLDivElement;
   let root: Root;
@@ -589,7 +585,7 @@ describe("Home sidebar Commands item and connected destination pill", () => {
     vi.unstubAllGlobals();
   });
 
-  it("shows Commands in the Home sidebar, filters feed on click, and shows connected target pill on Home", async () => {
+  it("shows Commands in the Home sidebar, filters feed on click, and shows no connection pill on Home", async () => {
     const { App } = await import("../App");
     const { MeetingsProvider } = await import("../meetings");
     const { call } = await import("../bridge");
@@ -607,15 +603,8 @@ describe("Home sidebar Commands item and connected destination pill", () => {
     expect(sidebarCmdBtn()?.textContent).toContain("Commands");
     expect(sidebarCmdBtn()?.getAttribute("data-tip")).toContain("Connected to Claude Code");
 
-    const pill = () => host.querySelector<HTMLButtonElement>(".home-cmd-pill");
-    expect(pill()).not.toBeNull();
-    expect(pill()?.textContent).toContain("Claude Code");
-    expect(pill()?.textContent).toContain("~/Code/resonant");
-
-    // Clicking the Home connection pill opens Settings › Commands.
-    act(() => { pill()!.click(); });
-    await settle();
-    expect(host.querySelector(".cmd-page")).not.toBeNull();
+    expect(host.querySelector("h1")?.textContent).not.toContain("today");
+    expect(host.querySelector(".home-cmd-pill")).toBeNull();
 
     // Save a GrokBot webhook as default and announce settings change.
     await act(async () => {
@@ -632,13 +621,6 @@ describe("Home sidebar Commands item and connected destination pill", () => {
     });
     await settle();
 
-    // Return Home and verify the pill shows GrokBot + host + logo.
-    act(() => { host.querySelector<HTMLButtonElement>(".side-back")!.click(); });
-    await settle();
-
-    expect(pill()?.textContent).toContain("GrokBot");
-    expect(pill()?.textContent).toContain("api2.cursor.sh");
-    expect(pill()?.querySelector("img.brand-img")?.getAttribute("src")).toContain("grokbot");
     expect(sidebarCmdBtn()?.getAttribute("data-tip")).toContain("Connected to GrokBot");
 
     // Clicking Commands in the left sidebar filters to command items and selects the Commands tab.
@@ -648,11 +630,10 @@ describe("Home sidebar Commands item and connected destination pill", () => {
     expect(sidebarCmdBtn()?.getAttribute("aria-current")).toBe("page");
     const activeTab = [...host.querySelectorAll<HTMLElement>(".tab")].find((t) => t.getAttribute("aria-selected") === "true");
     expect(activeTab?.textContent).toBe("Commands");
-    expect(host.querySelector(".home-cmd-hk")).not.toBeNull();
     expect(host.querySelectorAll(".row")).toHaveLength(2);
   });
 
-  it("hides Home sidebar Commands, tab, and pill when aiCommandsEnabled is false and restores when re-enabled", async () => {
+  it("hides Home sidebar Commands and tab when aiCommandsEnabled is false and restores when re-enabled", async () => {
     const { App } = await import("../App");
     const { MeetingsProvider } = await import("../meetings");
     const { call } = await import("../bridge");
@@ -685,7 +666,7 @@ describe("Home sidebar Commands item and connected destination pill", () => {
     const activeTabAfterDisable = [...host.querySelectorAll<HTMLElement>(".tab")].find((t) => t.getAttribute("aria-selected") === "true");
     expect(activeTabAfterDisable?.textContent).toBe("All");
 
-    // Re-enabling restores sidebar Commands, Home tab, and connection pill.
+    // Re-enabling restores sidebar Commands and Home tab.
     await act(async () => {
       await call("settings.update", { patch: { aiCommandsEnabled: true } });
       announceSettingsChanged();
@@ -694,7 +675,6 @@ describe("Home sidebar Commands item and connected destination pill", () => {
 
     expect(sidebarCmdBtn()).toBeDefined();
     expect(commandsTab()).toBeDefined();
-    expect(host.querySelector(".home-cmd-pill")).not.toBeNull();
   });
 });
 
@@ -734,6 +714,15 @@ describe("guided command pairing, setup snippets, and reply UI", () => {
     expect(compact.length).toBeLessThanOrEqual(920);
     expect(compact).toContain(deepLinkUrl);
     expect(compact).toContain(callbackUrl);
+    expect(compact).not.toContain("SSE/NDJSON");
+    expect(compact).not.toContain('"secret"');
+
+    const fullGrok = buildAgentSetupInstructions({ preset: "grokbot", callbackUrl, deepLinkUrl, compact: false });
+    expect(fullGrok).toContain(deepLinkUrl);
+    expect(fullGrok).toContain(`${callbackUrl}?url=`);
+    expect(fullGrok).toContain("Webhook key");
+    expect(fullGrok).not.toContain("SSE/NDJSON");
+    expect(fullGrok).not.toContain('"secret"');
 
     const full = buildAgentSetupInstructions({ preset: "openclaw", callbackUrl, deepLinkUrl, compact: false });
     expect(full).toContain(callbackUrl);
@@ -742,8 +731,13 @@ describe("guided command pairing, setup snippets, and reply UI", () => {
     expect(full).toContain("events");
   });
 
-  it("parses JSON snippets, bare HTTPS URLs, and rejects non-HTTPS setup links", async () => {
-    const { parseManualSetupSnippet } = await import("../commands");
+  it("parses JSON snippets, connect links, curl commands, bare HTTPS URLs, and rejects non-HTTPS setup links", async () => {
+    const { parseManualSetupSnippet, inferWebhookPresetFromUrl } = await import("../commands");
+
+    expect(inferWebhookPresetFromUrl("https://api2.cursor.sh/automations/webhook/abc")).toBe("grokbot");
+    expect(inferWebhookPresetFromUrl("https://hooks.grok.com/routines/1")).toBe("grokbot");
+    expect(inferWebhookPresetFromUrl("http://127.0.0.1:18789/hooks/agent")).toBe("openclaw");
+    expect(inferWebhookPresetFromUrl("https://example.com/hook")).toBeNull();
 
     const parsedJson = parseManualSetupSnippet(
       "```json\n{\"name\":\"GrokHook\",\"url\":\"https://hooks.grok.com/v1/run\",\"authMode\":\"bearer\",\"secret\":\"tok_abc123\",\"payloadFormat\":\"text\"}\n```",
@@ -755,20 +749,122 @@ describe("guided command pairing, setup snippets, and reply UI", () => {
       secret: "tok_abc123",
     });
 
-    const bareHttps = parseManualSetupSnippet("https://agents.example.com/webhook/42");
-    expect(bareHttps).toMatchObject({ url: "https://agents.example.com/webhook/42" });
+    const parsedDeepLink = parseManualSetupSnippet(
+      "resonant://commands/connect?state=s1&url=https%3A%2F%2Fapi2.cursor.sh%2Fautomations%2Fwebhook%2F19ff9cc0&secret=ignored_secret",
+    );
+    expect(parsedDeepLink).toMatchObject({
+      url: "https://api2.cursor.sh/automations/webhook/19ff9cc0",
+      preset: "grokbot",
+      name: "GrokBot",
+      authMode: "bearer",
+      payloadFormat: "text",
+    });
+    expect(parsedDeepLink?.secret).toBeUndefined();
+
+    const parsedDevLink = parseManualSetupSnippet(
+      "resonant-dev://commands/connect?url=https%3A%2F%2Fhooks.grok.com%2Fr1",
+    );
+    expect(parsedDevLink).toMatchObject({
+      url: "https://hooks.grok.com/r1",
+      preset: "grokbot",
+    });
+
+    const parsedWebBounce = parseManualSetupSnippet(
+      "https://www.onresonant.com/connect?url=https%3A%2F%2Fapi2.cursor.sh%2Fautomations%2Fwebhook%2Fxyz&name=Fig",
+    );
+    expect(parsedWebBounce).toMatchObject({
+      url: "https://api2.cursor.sh/automations/webhook/xyz",
+      name: "Fig",
+      preset: "grokbot",
+      authMode: "bearer",
+      payloadFormat: "text",
+    });
+
+    const parsedLoopbackLink = parseManualSetupSnippet(
+      "http://127.0.0.1:49111/pairing/abc?url=https%3A%2F%2Fapi2.cursor.sh%2Fautomations%2Fwebhook%2Floop",
+    );
+    expect(parsedLoopbackLink).toMatchObject({
+      url: "https://api2.cursor.sh/automations/webhook/loop",
+      preset: "grokbot",
+    });
+
+    const parsedCurl = parseManualSetupSnippet(
+      "curl -X POST https://api2.cursor.sh/automations/webhook/123 -H \"Authorization: Bearer gb_live_999\" -d '{\"text\":\"hello\"}'",
+    );
+    expect(parsedCurl).toMatchObject({
+      url: "https://api2.cursor.sh/automations/webhook/123",
+      preset: "grokbot",
+      authMode: "bearer",
+      payloadFormat: "text",
+      secret: "gb_live_999",
+    });
+
+    const bareGrok = parseManualSetupSnippet("https://api2.cursor.sh/automations/webhook/42");
+    expect(bareGrok).toMatchObject({
+      url: "https://api2.cursor.sh/automations/webhook/42",
+      preset: "grokbot",
+      authMode: "bearer",
+      payloadFormat: "text",
+    });
+
+    const proseSnippet = parseManualSetupSnippet(
+      "Webhook URL: https://api2.cursor.sh/automations/webhook/19ff9cc0-6199-5113-bd03-8954999aaa25\nAdvanced: Bearer auth with {\"text\": \"...\"}.",
+    );
+    expect(proseSnippet).toMatchObject({
+      url: "https://api2.cursor.sh/automations/webhook/19ff9cc0-6199-5113-bd03-8954999aaa25",
+      preset: "grokbot",
+      authMode: "bearer",
+      payloadFormat: "text",
+    });
 
     expect(parseManualSetupSnippet("http://insecure.example.com/hook")).toBeNull();
   });
 
-  it("drives guided pairing in CommandsScreen, receives push confirmation, and updates reply mode", async () => {
+  it("drives 1-click starter connect, Paste key & Connect, failure recovery, hasSecret confirm, and pairing errors", async () => {
+    const mockBridge = await import("../mockBridge");
+    const realMock = mockBridge.mock;
+    let forceTestFailure = false;
+    let pendingError: string | null = null;
+    let testCallCount = 0;
+    let lastTestedSecret: string | undefined;
+    vi.spyOn(mockBridge, "mock").mockImplementation(async (method, params) => {
+      if (method === "commands.pairing.pending" && pendingError) {
+        const err = pendingError;
+        pendingError = null;
+        return { pending: null, error: err };
+      }
+      if (method === "commands.webhooks.test") {
+        testCallCount += 1;
+        lastTestedSecret = (params as { draft?: { secret?: string } } | undefined)?.draft?.secret;
+      }
+      if (method === "commands.webhooks.test" && forceTestFailure) {
+        return {
+          ok: false,
+          statusCode: 401,
+          latencyMs: 35,
+          message: "Authentication rejected (HTTP 401). Check your webhook key.",
+          responsePreview: null,
+        };
+      }
+      if (
+        method === "commands.webhooks.test"
+        && (params as { draft?: { pairingSessionId?: string } } | undefined)?.draft?.pairingSessionId === "pair-sess-secret"
+      ) {
+        return {
+          ok: true,
+          statusCode: 200,
+          latencyMs: 42,
+          message: "HTTP 200 · 127.0.0.1:18789",
+          responsePreview: null,
+        };
+      }
+      return realMock(method, params);
+    });
+
     const { CommandsScreen } = await import("../screens/Commands");
     const { call } = await import("../bridge");
 
-    const startRes = await call("commands.pairing.start", { preset: "grokbot", launchApp: false });
-    expect(startRes.copiedToClipboard).toBe(true);
-    expect(startRes.launchedApp).toBe(false);
-    expect(startRes.callbackUrl).toContain("127.0.0.1");
+    await call("clipboard.write", { text: "Connect this GrokBot webhook to Resonant..." });
 
     act(() => {
       root.render(createElement(CommandsScreen, {}));
@@ -790,7 +886,7 @@ describe("guided command pairing, setup snippets, and reply UI", () => {
     const afterSettings = await call("settings.full");
     expect(afterSettings.aiCommandReplyMode).toBe("openApp");
 
-    // Clicking GrokBot starter opens the modal and offers guided Connect actions.
+    // Clicking GrokBot starter opens the modal AND immediately starts guided pairing.
     const starters = host.querySelectorAll<HTMLButtonElement>(".cmd-starter");
     expect(starters.length).toBeGreaterThanOrEqual(1);
     await act(async () => {
@@ -798,34 +894,125 @@ describe("guided command pairing, setup snippets, and reply UI", () => {
     });
     await settle();
 
-    const dlg = document.body.querySelector<HTMLElement>(".cmd-dlg");
-    expect(dlg).not.toBeNull();
+    const dlg = () => document.body.querySelector<HTMLElement>(".cmd-dlg");
+    expect(dlg()).not.toBeNull();
+    expect(dlg()?.textContent).toContain("Open GrokBot again");
 
-    // Simulate agent returning via loopback pairing / deep link push event.
+    // Push a link without secret (the real GrokBot deep link case).
     await act(async () => {
       window.__resonantPush?.("commands.pairing", {
-        sessionId: "pair-sess-1",
-        nonce: "nonce-1",
+        sessionId: "pair-grok-link",
         preset: "grokbot",
-        name: "GrokBot Paired",
-        url: "https://hooks.grok.com/routines/paired",
+        name: "GrokBot",
+        url: "https://api2.cursor.sh/automations/webhook/19ff9cc0",
         authMode: "bearer",
         authHeaderName: null,
         signaturePrefix: null,
         payloadFormat: "text",
-        hasSecret: true,
-        secretHint: "pair…7777",
-        host: "hooks.grok.com",
-        source: "loopback-post",
-        expiresAt: Date.now() + 600_000,
+        hasSecret: false,
+        secretHint: null,
+        host: "api2.cursor.sh",
+        source: "deeplink",
+        verifiedSession: true,
       });
     });
     await settle();
 
-    const dlgText = document.body.querySelector<HTMLElement>(".cmd-dlg")?.textContent ?? "";
-    expect(dlgText).toContain("Confirm GrokBot Paired");
-    expect(dlgText).toContain("hooks.grok.com");
-    expect(dlgText).toContain("Connect & Test");
+    expect(dlg()?.textContent).toContain("Connect GrokBot");
+    expect(dlg()?.textContent).toContain("api2.cursor.sh");
+    const pasteConnectBtn = Array.from(dlg()?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((b) =>
+      b.textContent?.includes("Paste key & Connect"),
+    );
+    expect(pasteConnectBtn).toBeDefined();
+
+    // Single-line prose on clipboard is rejected before calling commands.webhooks.test.
+    await act(async () => {
+      pasteConnectBtn?.click();
+    });
+    await settle();
+    expect(dlg()?.textContent).toContain("Copy the Webhook key");
+    expect(testCallCount).toBe(0);
+
+    // Copied "Bearer <key>\n" strips prefix + trailing newline, then failed test keeps modal open with "Save anyway".
+    await call("clipboard.write", { text: "Bearer gb_test_secret_12345\n" });
+    forceTestFailure = true;
+    await act(async () => {
+      pasteConnectBtn?.click();
+    });
+    await settle();
+    expect(testCallCount).toBe(1);
+    expect(lastTestedSecret).toBe("gb_test_secret_12345");
+    expect(dlg()?.textContent).toContain("HTTP 401");
+    expect(dlg()?.textContent).toContain("Save anyway");
+
+    // Now allow test to pass: Verify & Connect saves webhook and opens Connected screen!
+    forceTestFailure = false;
+    const verifyBtn = Array.from(dlg()?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((b) =>
+      b.textContent?.includes("Verify & Connect"),
+    );
+    expect(verifyBtn).toBeDefined();
+    await act(async () => {
+      verifyBtn?.click();
+    });
+    await settle();
+
+    expect(dlg()?.textContent).toContain("GrokBot connected");
+    expect(dlg()?.textContent).toContain("HTTP 200");
+    expect(dlg()?.textContent).toContain("Send test again");
+    const doneBtn = Array.from(dlg()?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((b) => b.textContent?.trim() === "Done");
+    await act(async () => {
+      doneBtn?.click();
+    });
+    await settle();
+
+    const listAfterSave = await call("commands.webhooks.list");
+    expect(listAfterSave).toHaveLength(1);
+    expect(listAfterSave[0]?.hasSecret).toBe(true);
+
+    // Push a pairing payload that already captured a secret (loopback-post) and verify in-place connect.
+    await act(async () => {
+      window.__resonantPush?.("commands.pairing", {
+        sessionId: "pair-sess-secret",
+        preset: "openclaw",
+        name: "OpenClaw Paired",
+        url: "http://127.0.0.1:18789/hooks/agent",
+        authMode: "bearer",
+        authHeaderName: null,
+        signaturePrefix: null,
+        payloadFormat: "message",
+        hasSecret: true,
+        secretHint: "pair…7777",
+        host: "127.0.0.1:18789",
+        source: "loopback-post",
+        verifiedSession: true,
+      });
+    });
+    await settle();
+
+    expect(dlg()?.textContent).toContain("Connect OpenClaw Paired");
+    expect(dlg()?.textContent).toContain("Verify & Connect");
+    const doneOrVerify = Array.from(dlg()?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((b) =>
+      b.textContent?.includes("Verify & Connect"),
+    );
+    await act(async () => {
+      doneOrVerify?.click();
+    });
+    await settle();
+    expect(dlg()?.textContent).toContain("OpenClaw Paired connected");
+
+    const closeBtn = Array.from(dlg()?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((b) => b.textContent?.trim() === "Done");
+    await act(async () => {
+      closeBtn?.click();
+    });
+    await settle();
+
+    // Pairing error returned from commands.pairing.pending renders alert banner on nav.open.
+    pendingError = "Webhook URL must use https:// (or http://localhost).";
+    await act(async () => {
+      window.__resonantPush?.("nav.open", { screen: "settings", section: "commands" });
+    });
+    await settle();
+    expect(host.querySelector(".cmd-pair-err")?.textContent).toContain("Webhook URL must use https://");
   });
 
   it("renders command reply & collapsible steps on Feed/Commands cards and expands on nav.open", async () => {

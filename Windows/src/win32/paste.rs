@@ -264,6 +264,25 @@ pub fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
     write_clipboard_unicode(text)
 }
 
+pub fn read_clipboard_text() -> Option<String> {
+    let _lock = ClipboardLock::acquire().ok()?;
+    let bytes = read_clipboard_raw(CF_UNICODETEXT)?;
+    if bytes.len() < 2 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 enum PriorClipboard {
     Formats(Vec<(u32, Vec<u8>)>),
     Empty,

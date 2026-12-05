@@ -1,6 +1,6 @@
 [package]
 name = "resonant"
-version = "1.0.0"
+version = "0.1.108"
 edition = "2024"
 description = "Resonant for Windows — Private local dictation, meetings, and voice workspace"
 
@@ -82,3 +82,6 @@ debug = 0
 
 [profile.release]
 debug = 0
+lto = "thin"
+codegen-units = 1
+strip = true

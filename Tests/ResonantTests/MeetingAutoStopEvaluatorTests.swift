@@ -23,7 +23,7 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
             lifecycleSignal: .strongEndSignal,
             cameraActive: true,
             secondsSinceLastUtterance: 2,
-            pendingStopStartedAt: now.addingTimeInterval(-MeetingAutoStopEvaluator.pendingStopGrace),
+            pendingStopStartedAt: now.addingTimeInterval(-MeetingAutoStopEvaluator.strongPendingStopGrace),
             now: now
         )
 
@@ -37,7 +37,7 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_000)
         let snapshot = makeSnapshot(
             lifecycleSignal: .strongEndSignal,
-            pendingStopStartedAt: now.addingTimeInterval(-(MeetingAutoStopEvaluator.pendingStopGrace - 5)),
+            pendingStopStartedAt: now.addingTimeInterval(-(MeetingAutoStopEvaluator.strongPendingStopGrace - 5)),
             now: now
         )
 
@@ -176,6 +176,54 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
         )
     }
 
+    func testAmbiguousLifecycleWithReleasedMicAndSilentCallEntersPendingStop() {
+        let snapshot = makeSnapshot(
+            lifecycleSignal: .ambiguous,
+            cameraActive: false,
+            systemAudioSilent: true,
+            secondsSinceLastUtterance: MeetingAutoStopEvaluator.silentCallSpeechGrace + 1,
+            recordingDuration: 300,
+            trackedAppHoldingMic: false
+        )
+
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(snapshot),
+            .pendingStop(.weakLifecycleInactivity)
+        )
+    }
+
+    func testUniversalContinuousSilenceFailsafeTriggersCountdownAndStop() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let pendingSnapshot = makeSnapshot(
+            lifecycleSignal: .active(meeting()),
+            cameraActive: false,
+            systemAudioSilent: true,
+            secondsSinceLastUtterance: 185,
+            recordingDuration: 600,
+            now: now,
+            continuousSilenceSeconds: 185
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(pendingSnapshot),
+            .pendingStop(.continuousSilence)
+        )
+
+        let stopSnapshot = makeSnapshot(
+            lifecycleSignal: .active(meeting()),
+            cameraActive: false,
+            systemAudioSilent: true,
+            secondsSinceLastUtterance: 215,
+            recordingDuration: 630,
+            pendingStopStartedAt: now.addingTimeInterval(-MeetingAutoStopEvaluator.pendingStopGrace),
+            now: now,
+            continuousSilenceSeconds: 215
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(stopSnapshot),
+            .stop(.continuousSilence)
+        )
+    }
+
     private func makeSnapshot(
         lifecycleSignal: MeetingContextDetector.LifecycleSignal,
         cameraActive: Bool = false,
@@ -184,7 +232,9 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
         recordingDuration: TimeInterval = 0,
         calendarPastEndGrace: Bool = false,
         pendingStopStartedAt: Date? = nil,
-        now: Date = Date(timeIntervalSince1970: 1_000)
+        now: Date = Date(timeIntervalSince1970: 1_000),
+        trackedAppHoldingMic: Bool = true,
+        continuousSilenceSeconds: TimeInterval? = nil
     ) -> MeetingAutoStopEvaluator.Snapshot {
         MeetingAutoStopEvaluator.Snapshot(
             lifecycleSignal: lifecycleSignal,
@@ -194,7 +244,9 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
             recordingDuration: recordingDuration,
             calendarPastEndGrace: calendarPastEndGrace,
             pendingStopStartedAt: pendingStopStartedAt,
-            now: now
+            now: now,
+            trackedAppHoldingMic: trackedAppHoldingMic,
+            continuousSilenceSeconds: continuousSilenceSeconds
         )
     }
 

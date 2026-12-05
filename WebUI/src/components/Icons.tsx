@@ -69,8 +69,10 @@ export const Icons = {
   pen: () => <Icon><path d="M11.5 2.5a1.5 1.5 0 0 1 2 2L6 12l-3.2.7.7-3.2Z" /></Icon>,
   note: () => <Icon size={14}><rect x="3" y="2.2" width="10" height="11.6" rx="1.6" /><path d="M5.5 5.5h5M5.5 8.2h5M5.5 10.9h3.2" /></Icon>,
   shield: () => <Icon><path d="M8 2 3 4.2v3.6c0 3.2 2.1 5.4 5 6.2 2.9-.8 5-3 5-6.2V4.2Z" /></Icon>,
-  /** Voice commands: a prompt chevron and cursor in a window. */
-  command: () => <Icon><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2" /><path d="m4.6 6.4 2 1.6-2 1.6M8.4 10h3" /></Icon>,
+  /** Voice commands: a dispatch paper plane for sending a task to an agent. */
+  command: () => <Icon><path d="M13.6 2.4 2.3 6.7l4.6 2.1 2.1 4.6 4.6-11ZM6.9 8.8l3.5-3.5" /></Icon>,
+  /** Keyboard shortcut / Input Monitoring (macOS ⌘). */
+  shortcut: () => <Icon><path d="M10 4v8a2 2 0 1 0 2-2H4a2 2 0 1 0 2 2V4a2 2 0 1 0-2 2h8a2 2 0 1 0-2-2Z" /></Icon>,
   /** Support: a lifebuoy. */
   support: () => <Icon><circle cx="8" cy="8" r="5.8" /><circle cx="8" cy="8" r="2.4" /><path d="m3.9 3.9 2.4 2.4M9.7 9.7l2.4 2.4M12.1 3.9 9.7 6.3M6.3 9.7l-2.4 2.4" /></Icon>,
   /** Speech models: a waveform inside a chip outline. */

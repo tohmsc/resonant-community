@@ -770,12 +770,12 @@ final class MeetingStreamingTranscriber: @unchecked Sendable {
         endSample: Int,
         pauseGeneration: UInt64
     ) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !AppTerminationGate.isTerminating else { return }
         let duration = Double(endSample - startSample) / 16000.0
         log.info("ASR segment start channel=\(self.channelLabel, privacy: .public) duration_s=\(duration, privacy: .public) start_s=\(Double(startSample) / 16000.0, privacy: .public) samples=\(samples.count, privacy: .public)")
         do {
             let segments = try await backend.transcribeSegments(samples, locale: locale)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !AppTerminationGate.isTerminating else { return }
             var emittedAnySegment = false
             for segment in segments {
                 if Task.isCancelled { return }

@@ -186,7 +186,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
              .importSources, .importRun, .iconsDomains, .iconsNative,
              .appUpdateState, .appCheckForUpdates, .appRelaunchForUpdate:
             return try await handleHomeAndFeed(rpc, params: params)
-        case .meetingsToday, .meetingsRecord, .meetingsJoinAndRecord, .meetingsDismiss, .meetingsStop,
+        case .meetingsToday, .meetingsRecord, .meetingsJoinAndRecord, .meetingsContinue, .meetingsDismiss, .meetingsStop,
              .meetingsJoin, .meetingsStartRoom, .meetingsKeepRecording, .meetingsPause, .meetingsBookmark,
              .meetingsSelectMic, .meetingsAudioSettings, .meetingsRecipes, .meetingsSaveRecipe, .meetingsDeleteRecipe,
              .meetingsAsk, .meetingsNotes, .meetingsFileSaved, .companionMode, .memoRecord, .memoStop:
@@ -223,7 +223,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
              .authOAuth, .authPassword, .authVerifyEmail, .authResendVerification,
              .authSendCode, .authVerifyCode:
             return try await handleAuth(method: rpc.rawValue, params: params)
-        case .clipboardWrite, .mcpStatus, .mcpSetEnabled, .mcpRefresh, .mcpRegister, .mcpCheck, .mcpOpenClient,
+        case .clipboardWrite, .clipboardRead, .mcpStatus, .mcpSetEnabled, .mcpRefresh, .mcpRegister, .mcpCheck, .mcpOpenClient,
              .settingsFull, .settingsUpdate, .dictionaryList, .dictionaryAdd, .dictionaryDelete,
              .vaultInfo, .vaultReveal,
              .micRefresh, .micReorder, .micForget, .micTestStart, .micTestStop,
@@ -484,6 +484,8 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
             _ = appState.meetingCompanionState.title
             _ = appState.meetingCompanionState.detectedURL
             _ = appState.meetingCompanionState.detectedEventID
+            _ = appState.meetingCompanionState.detectedContinuableMeetingID
+            _ = appState.meetingCompanionState.detectedContinuableMeetingTitle
             _ = appState.meetingCompanionState.statusDetail
             _ = appState.meetingCompanionState.audioHealthMessage
             _ = appState.meetingCompanionState.errorMessage
@@ -730,6 +732,7 @@ extension WebUIBridge {
         case itemCopy = "item.copy"
         case itemDelete = "item.delete"
         case clipboardWrite = "clipboard.write"
+        case clipboardRead = "clipboard.read"
         case appExportDiagnostics = "app.exportDiagnostics"
         case appOpenCommunity = "app.openCommunity"
         case appReady = "app.ready"
@@ -741,6 +744,7 @@ extension WebUIBridge {
         case meetingsToday = "meetings.today"
         case meetingsRecord = "meetings.record"
         case meetingsJoinAndRecord = "meetings.joinAndRecord"
+        case meetingsContinue = "meetings.continue"
         case meetingsStop = "meetings.stop"
         case meetingsDismiss = "meetings.dismiss"
         case meetingsJoin = "meetings.join"
@@ -944,6 +948,7 @@ extension WebUIBridge {
         case .meetingsBookmark: ("meetings", "bookmark")
         case .meetingsStartRoom: ("meetings", "start_room")
         case .meetingsJoinAndRecord: ("meetings", "join_and_record")
+        case .meetingsContinue: ("meetings", "continue")
         case .meetingsRecord: ("meetings", "record")
         case .orgCreateFolder: ("organization", "create_folder")
         case .orgAddToFolder: ("organization", "add_to_folder")

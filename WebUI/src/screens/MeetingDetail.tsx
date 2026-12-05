@@ -17,7 +17,9 @@ import {
 import { AIActivityBanner, AIStatusPill, useAIStatus } from "../components/AIStatusPill";
 import { AskTemplatesManager } from "../components/AskTemplatesManager";
 import { Icons } from "../components/Icons";
+import { MicPicker, Notes } from "../components/MeetingPanel";
 import { BrandMark } from "../components/AppLogo";
+import { autoStopLeft, liveElapsed, useOptionalMeetings } from "../meetings";
 import { PersonFace } from "../components/PersonFace";
 import { MenuSpecItems } from "../components/ContextMenu";
 import { CompanyMark, ItemMenu, MeetingOrganizePopover, type Scope } from "../components/Organize";
@@ -241,6 +243,16 @@ export function MeetingDetailScreen({
   const [orgError, setOrgError] = useState<string | null>(null);
   const [askRecipes, setAskRecipes] = useState<AskRecipe[]>(ASK_RECIPES);
   const { status: aiStatus } = useAIStatus();
+  const meetings = useOptionalMeetings();
+  const live = meetings?.data?.live ?? null;
+  const isLiveRecording = Boolean(live && (live.phase === "recording" || live.phase === "starting") && live.meetingId === id);
+  const isLiveProcessing = Boolean(live?.phase === "processing" && (!live.meetingId || live.meetingId === id));
+  const [liveMarked, setLiveMarked] = useState(false);
+  useEffect(() => {
+    if (!liveMarked) return;
+    const t = setTimeout(() => setLiveMarked(false), 1600);
+    return () => clearTimeout(t);
+  }, [liveMarked]);
 
   const loadRecipes = useCallback(() => {
     call("meetings.recipes")
@@ -347,11 +359,13 @@ export function MeetingDetailScreen({
     }
   };
 
-  // A meeting with nothing written up yet opens on what was said (unless explicitly opened to Notes).
+  // A meeting with nothing written up yet opens on what was said (unless explicitly opened to Notes or still recording/processing).
   const hasNotes = !!m && !!(m.summary || m.enhancedNotes || m.userNotes || m.postMeetingNotes || m.actionItems.length || m.bookmarks.length);
   useEffect(() => {
-    if (!initialTab && m && !hasNotes && m.transcript) setTab("transcript");
-  }, [initialTab, m, hasNotes]);
+    if (!initialTab && m && !hasNotes && !m.isEnhancingNotes && !isLiveProcessing && !isLiveRecording && m.transcript) {
+      setTab("transcript");
+    }
+  }, [initialTab, m, hasNotes, isLiveProcessing, isLiveRecording]);
 
   const turns = useMemo(() => (m?.transcript ? parseTranscript(m.transcript) : []), [m?.transcript]);
   const q = query.trim().toLowerCase();
@@ -567,6 +581,29 @@ export function MeetingDetailScreen({
   const itemTags = localTags;
   const suggestedTags = m && item ? suggestMeetingTags(m.title, notesText, itemTags) : [];
 
+  const isRecordingThis = Boolean(meetings?.recording && meetings.data?.live?.meetingId === id);
+  const canContinueHere = !isWindowsPlatform()
+    && Boolean(m?.canContinue ?? true)
+    && !meetings?.recording
+    && meetings?.data?.live?.phase !== "processing";
+  const handleContinue = async () => {
+    if (busyAction || meetings?.busy) return;
+    setBusyAction(true);
+    setError(null);
+    try {
+      if (meetings) {
+        const err = await meetings.continueMeeting(id);
+        if (err) setError(err);
+      } else {
+        await call("meetings.continue", { meetingId: id });
+      }
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   return (
     <section className="md-shell" aria-busy={!m}>
       <div className="md-scroll" ref={scroller}>
@@ -575,6 +612,20 @@ export function MeetingDetailScreen({
             <button className="scr-back" type="button" onClick={onBack}><Icons.back />{backLabel}</button>
             {m && (
               <span className="md-acts">
+                {isRecordingThis && (
+                  <span className="md-rec-pill" role="status"><span className="mc-rec" aria-hidden="true" />Recording</span>
+                )}
+                {!isRecordingThis && canContinueHere && (
+                  <button
+                    type="button"
+                    className="btn s sm md-continue"
+                    disabled={busyAction || Boolean(meetings?.busy)}
+                    onClick={() => void handleContinue()}
+                  >
+                    <span className="mp-dot" aria-hidden="true" />
+                    Continue
+                  </button>
+                )}
                 {m.hasAudio && <IconAction label="Play audio" onClick={() => run(call("meetings.openAudio", { id }))}><Icons.play /></IconAction>}
                 {!isWindowsPlatform() && (
                   <IconAction
@@ -1004,6 +1055,45 @@ export function MeetingDetailScreen({
             {error && m && <p className="md-err" role="alert">{error}</p>}
           </header>
 
+          {isLiveRecording && live && meetings && (() => {
+            const stopIn = autoStopLeft(live, meetings.now);
+            return (
+              <section className="md-live" aria-label="Live meeting recording">
+                <div className="md-live-top">
+                  <span className={"mc-rec" + (live.paused ? " paused" : "")} aria-hidden="true" />
+                  <span className="md-live-status">{live.paused ? "Paused" : "Recording"}</span>
+                  <span className="md-live-time">{liveElapsed(live, meetings.now)}</span>
+                  <MicPicker />
+                  <div className="md-live-acts">
+                    <button type="button" className="btn s sm" onClick={() => void meetings.togglePause()} disabled={meetings.busy}>
+                      {live.paused ? <><Icons.play />Resume</> : <><Icons.pause />Pause</>}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn s sm"
+                      onClick={async () => setLiveMarked(await meetings.bookmark())}
+                      disabled={Boolean(live.paused)}
+                      aria-label="Bookmark this moment"
+                    >
+                      {liveMarked ? <><Icons.check />Marked</> : <><Icons.bookmark />Bookmark</>}
+                    </button>
+                    <button type="button" className="btn p sm" onClick={() => void meetings.stop()} disabled={meetings.busy}>
+                      <span className="mp-sq" aria-hidden="true" />Stop
+                    </button>
+                  </div>
+                </div>
+                {stopIn != null && (
+                  <div className="mp-alert mp-autostop" role="status">
+                    <span>The call ended. Recording stops in <b className="mp-count">{stopIn}s</b>.</span>
+                    <button type="button" className="btn s sm" onClick={() => void meetings.keepRecording()} disabled={meetings.busy}>Keep recording</button>
+                  </div>
+                )}
+                {(live.audioHealth || live.error) && <p className="mp-alert">{live.error ?? live.audioHealth}</p>}
+                <Notes key={live.startedAt ?? "idle"} initial={live.notes ?? ""} disabled={false} session={live.startedAt ?? null} />
+              </section>
+            );
+          })()}
+
           {m && (
             <Tabs.Root className="md-tabs" value={tab} onValueChange={(v) => setTab(v as Tab)}>
               <div className="md-tabbar">
@@ -1064,8 +1154,8 @@ export function MeetingDetailScreen({
 
               <Tabs.Panel value="notes" className="md-panel">
                 {(() => {
-                  const enhancing = Boolean(m.isEnhancingNotes || regenerating);
-                  const noteEngineLabel = m.enhancedNotesEngine ?? aiStatus?.resolvedMeetings.label ?? null;
+                  const enhancing = Boolean(isLiveProcessing || m.isEnhancingNotes || regenerating);
+                  const noteEngineLabel = m.enhancedNotesEngine ?? aiStatus?.resolvedMeetings?.label ?? null;
                   const noteEngineLower = (m.enhancedNotesEngine ?? "").toLowerCase();
                   const isFallbackNotes = !enhancing && Boolean(
                     m.enhancedNotes && (
@@ -1079,9 +1169,14 @@ export function MeetingDetailScreen({
                     <>
                       <AIActivityBanner
                         active={enhancing}
-                        title={regenerating ? "Regenerating meeting notes…" : "Enhancing meeting notes…"}
-                        engineLabel={aiStatus?.resolvedMeetings.label}
-                        engineId={aiStatus?.resolvedMeetings.engineId}
+                        title={isLiveProcessing
+                          ? (live?.status ?? "Finishing transcript & meeting notes…")
+                          : regenerating
+                            ? "Regenerating meeting notes…"
+                            : "Enhancing meeting notes…"}
+                        engineLabel={isLiveProcessing ? (live?.aiEngineLabel ?? aiStatus?.resolvedMeetings?.label) : aiStatus?.resolvedMeetings?.label}
+                        engineId={isLiveProcessing ? (live?.aiEngineId ?? aiStatus?.resolvedMeetings?.engineId) : aiStatus?.resolvedMeetings?.engineId}
+                        phases={isLiveProcessing && live?.processing?.length ? live.processing : undefined}
                         fallbackWarning={isFallbackNotes
                           ? `Generated using ${m.enhancedNotesEngine}. Connect Gemini, Claude Code, Codex, or Local AI for richer notes.`
                           : null}
@@ -1105,10 +1200,12 @@ export function MeetingDetailScreen({
                           )}
                         </div>
                       )}
+                      {!hasNotes && !enhancing && !isLiveRecording && (
+                        <div className="empty">No notes for this meeting yet.{m.transcript ? " The transcript is under Transcript." : ""}</div>
+                      )}
                     </>
                   );
                 })()}
-                {!hasNotes && <div className="empty">No notes for this meeting yet.{m.transcript ? " The transcript is under Transcript." : ""}</div>}
                 {m.summary && (
                   <section className="md-sec">
                     <h2 className="md-h">Summary</h2>

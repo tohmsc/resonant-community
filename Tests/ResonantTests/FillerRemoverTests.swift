@@ -381,12 +381,417 @@ final class FillerRemoverTests: XCTestCase {
         )
     }
 
+    // MARK: - Repeated restart false-positive guards
+
+    func testRepeatedRestartDoesNotCrossSentenceTerminators() {
+        let cases = [
+            "I love the hero right now. I love the section below the hero.",
+            "Make sure it's referenced in the vault. Make sure it's referenced in the blog on my site.",
+            "Where do we look? Where do we go? Where are you like?",
+            "And they're on Big Hill. They're on Big Hill.",
+            "You don't buy if you're neutral. You buy if you're scared.",
+            "It's not just a harness. It's not just an individual workflow.",
+            "First sentence about the model.\n\nFirst sentence about the server.",
+        ]
+        for input in cases {
+            XCTAssertEqual(repair(input), input, "Unexpected mutation for: \(input)")
+        }
+    }
+
+    func testRepeatedRestartDoesNotCollapseParallelCommaOrConjunctionClauses() {
+        let cases = [
+            "You can do number two, you can do number three for what makes sense.",
+            "Get meetings there as well and also be an iPhone keyboard and also be a sync.",
+            "It clicks and then it shimmers and then it goes back.",
+            "Change the border radius in the bottom left and in the bottom right of the preview.",
+            "So the AI models used for dictation and the AI models used for meetings are separate.",
+            "Use either option, or FN and control holding, or FN and control spacebar.",
+            "If I sign in with Google or if I sign in with Apple, both work.",
+            "That could be data, that could be wood shavings, that could be anything.",
+            "Hit the top point of the logo and the lowest point of the logo and align them.",
+        ]
+        for input in cases {
+            XCTAssertEqual(repair(input), input, "Unexpected mutation for: \(input)")
+        }
+    }
+
+    func testRepeatedRestartDoesNotCollapseRelationalOrComparativeClauses() {
+        let cases = [
+            "Make it so that the color of the progression orb matches the color of the default dictation orb.",
+            "The settings you change here should match the settings you change there.",
+            "The value in column A must equal the value in column B.",
+            "The color of A complements the color of B.",
+            "The color of A is below the color of B.",
+            "The manager of Alice called the manager of Bob.",
+            "The primary color of Alice complements the primary color of Bob.",
+            "A public page is just a public page.",
+            "It is better to use their voice than to use their hands to type.",
+            "A design that I based off of a design that I liked.",
+            "I would prefer it if the bottom of the hero was at the bottom of the above the fold.",
+            "They focus on their roadmap while we focus on their AI roadmap.",
+            "She said that he said that she said that he lied.",
+            "I know that you know that I know that you care.",
+            "I know you know I know you care.",
+            "I think you think I think you are wrong.",
+            "You can do number two you can do number three for what makes sense.",
+            "You can click number one you can click number two and then continue.",
+            "You can do number two iterations you can do number three iterations.",
+            "Move it to the left move it to the right at the same time.",
+            "Move it to the left side move it to the right side.",
+        ]
+        for input in cases {
+            XCTAssertEqual(repair(input), input, "Unexpected mutation for: \(input)")
+        }
+    }
+
+    func testRepeatedRestartPreservesExactAdjacentPhraseRepeatsAndSentenceStartCapitalization() {
+        XCTAssertEqual(
+            repair("Done. We get a new recent mem we get a new recent session."),
+            "Done. We get a new recent session."
+        )
+        XCTAssertEqual(
+            repair("I want to eat I want to eat dinner."),
+            "I want to eat dinner."
+        )
+        XCTAssertEqual(
+            repair("We need to build we need to build it differently."),
+            "We need to build it differently."
+        )
+        XCTAssertEqual(
+            repair("I need to put it in the I need to put it away."),
+            "I need to put it away."
+        )
+        XCTAssertEqual(
+            repair("I want to look at the I want to look at it differently."),
+            "I want to look at it differently."
+        )
+    }
+
+    // MARK: - Guarded inline repairs (", I mean" and ", no,")
+
+    func testIMeanPreservesDiscourseStartersAndDefinitions() {
+        let cases = [
+            "No, I mean the SVS.",
+            "Yeah, I mean we can capture both, right?",
+            "Okay, I mean Dad is already here.",
+            "Great, I mean you can test all of it.",
+            "Oh, I mean wow, that's impressive.",
+            "Boy, I mean wow, that's fast.",
+            "Man, I mean wow, that works.",
+            "Think for those kinds of companies, I mean yes, it's similar.",
+            "By the system, I mean the connected devices inside.",
+            "By the connected system, I mean Resonant and the devices.",
+            "By Resonant, I mean Resonant Mac.",
+            "When I say local, I mean private.",
+            "When I say Friday, I mean Saturday.",
+            "When I say morning, I mean evening.",
+            "By evening, I mean night.",
+            "By evening, I mean night, not afternoon.",
+            "By evening, I mean night, not afternoon, in this document.",
+            "By evening, I mean night, in this document, unless otherwise specified.",
+            "By evening, I mean night, in this document, as amended from time to time.",
+            "We use local here and by local, I mean private.",
+            "In this document, by local, I mean private.",
+            "In this document, by local search, I mean private search.",
+            "No kidding, I mean truly impressive.",
+            "Use the red folder, I mean blue folder.",
+            "Open the first window, I mean second window.",
+        ]
+        for input in cases {
+            XCTAssertEqual(repair(input), input, "Unexpected mutation for: \(input)")
+        }
+    }
+
+    func testInlineRepairsKeepMidClauseContentWordAndLocativeSwaps() {
+        XCTAssertEqual(
+            repair("Turn right, I mean left at the light."),
+            "Turn left at the light."
+        )
+        XCTAssertEqual(
+            repair("Turn right, no, left at the light."),
+            "Turn left at the light."
+        )
+        XCTAssertEqual(
+            repair("Click okay, I mean cancel in the dialog."),
+            "Click cancel in the dialog."
+        )
+        XCTAssertEqual(
+            repair("Meet me by the bank, I mean library."),
+            "Meet me by the library."
+        )
+        XCTAssertEqual(
+            repair("At the corner, by the bank, I mean library, wait there."),
+            "At the corner, by the library, wait there."
+        )
+        XCTAssertEqual(
+            repair("Choose yes, I mean no before continuing."),
+            "Choose no before continuing."
+        )
+        XCTAssertEqual(
+            repair("Move it there, I mean here please."),
+            "Move it here please."
+        )
+        XCTAssertEqual(
+            repair("Send it to him, I mean her instead."),
+            "Send it to her instead."
+        )
+        XCTAssertEqual(
+            repair("Send it to him, I mean you instead."),
+            "Send it to you instead."
+        )
+        XCTAssertEqual(
+            repair("Pick mine, I mean his instead."),
+            "Pick his instead."
+        )
+        XCTAssertEqual(
+            repair("I, I mean we should go."),
+            "We should go."
+        )
+        XCTAssertEqual(
+            repair("hello, I, I mean we should go."),
+            "hello, we should go."
+        )
+        XCTAssertEqual(
+            repair("By Friday, I mean Saturday, not Sunday, we need to ship."),
+            "By Saturday, not Sunday, we need to ship."
+        )
+        XCTAssertEqual(
+            repair("By Friday, I mean Saturday, the team ships."),
+            "By Saturday, the team ships."
+        )
+        XCTAssertEqual(
+            repair("By Friday, I mean Saturday, at the latest, we need to ship."),
+            "By Saturday, at the latest, we need to ship."
+        )
+        XCTAssertEqual(
+            repair("By Friday, I mean Saturday, in the worst case, we need to ship."),
+            "By Saturday, in the worst case, we need to ship."
+        )
+        XCTAssertEqual(
+            repair("Use John's, I mean Mary's."),
+            "Use Mary's."
+        )
+        XCTAssertEqual(
+            repair("Choose check-in, I mean check-out."),
+            "Choose check-out."
+        )
+        XCTAssertEqual(
+            repair("By Friday, I mean Saturday, we need to ship."),
+            "By Saturday, we need to ship."
+        )
+        XCTAssertEqual(
+            repair("Use a, I mean the red folder."),
+            "Use the red folder."
+        )
+        XCTAssertEqual(
+            repair("Use the, no, a red folder."),
+            "Use a red folder."
+        )
+    }
+
+    func testCommaNoPreservesListsDiscourseAndRepeats() {
+        let cases = [
+            "Check off yes, no, maybe on the form.",
+            "The options are yes, no, sometimes.",
+            "Actually, no, keep them there.",
+            "As I said, no, do not touch it.",
+            "No, no, no, we are not going.",
+            "Need engineers, no, you can help make every department faster.",
+            "Slack and email forward pack, no, not necessary.",
+            "Use the red folder, no, blue folder.",
+        ]
+        for input in cases {
+            XCTAssertEqual(repair(input), input, "Unexpected mutation for: \(input)")
+        }
+    }
+
+    // MARK: - Filler removal punctuation & capitalization
+
+    func testFillerRemovalPreservesSentenceStartCapitalization() {
+        XCTAssertEqual(
+            clean("Update the login section. Um and yeah that works."),
+            "Update the login section. And yeah that works."
+        )
+        XCTAssertEqual(
+            clean("Update the login section. um and yeah that works."),
+            "Update the login section. And yeah that works."
+        )
+        XCTAssertEqual(
+            clean("Keep it as they like. Uh um but for now wait."),
+            "Keep it as they like. But for now wait."
+        )
+        XCTAssertEqual(
+            clean("How do I use it? Um and then click save."),
+            "How do I use it? And then click save."
+        )
+        XCTAssertEqual(
+            clean("Those heroes we can remove. Uh those uh descriptions in the hero we can remove."),
+            "Those heroes we can remove. Those descriptions in the hero we can remove."
+        )
+        XCTAssertEqual(
+            clean("Um, before emailing people, check the footer."),
+            "Before emailing people, check the footer."
+        )
+        XCTAssertEqual(
+            clean("um, before emailing people, check the footer."),
+            "Before emailing people, check the footer."
+        )
+    }
+
+    func testFillerRemovalPreservesCamelCaseAfterSentenceBoundary() {
+        XCTAssertEqual(
+            clean("Check the docs. Um iPhone sync works now."),
+            "Check the docs. iPhone sync works now."
+        )
+        XCTAssertEqual(
+            clean("Ship it. Uh macOS 15 is ready."),
+            "Ship it. macOS 15 is ready."
+        )
+    }
+
+    func testFillerRemovalEliminatesDoublePeriodsFromStandaloneFillerSentence() {
+        XCTAssertEqual(
+            clean("Check if it's on or off. Hmm. I'm not sure."),
+            "Check if it's on or off. I'm not sure."
+        )
+        XCTAssertEqual(
+            clean("Yeah, got it. Hmm. Hmm. Okay."),
+            "Yeah, got it. Okay."
+        )
+        XCTAssertEqual(
+            clean("Hmm. Let's go."),
+            "Let's go."
+        )
+        XCTAssertEqual(
+            clean("I think we should go, um."),
+            "I think we should go."
+        )
+    }
+
+    func testFillerRemovalCleansOrphanedParentheticalCommaButKeepsGrammaticalComma() {
+        XCTAssertEqual(
+            clean("Bring in all of the, um, PRs from today."),
+            "Bring in all of the PRs from today."
+        )
+        XCTAssertEqual(
+            clean("He said he would, um, which surprised me."),
+            "He said he would, which surprised me."
+        )
+        XCTAssertEqual(
+            clean("He said he would, um, you know?"),
+            "He said he would, you know?"
+        )
+        XCTAssertEqual(
+            clean("He said he would, um, I think."),
+            "He said he would, I think."
+        )
+        XCTAssertEqual(
+            clean("You can, um, can't you?"),
+            "You can, can't you?"
+        )
+        XCTAssertEqual(
+            clean("We should, um, shouldn't we?"),
+            "We should, shouldn't we?"
+        )
+        XCTAssertEqual(
+            clean("For the vault, uh, I don't love the eyebrows."),
+            "For the vault, I don't love the eyebrows."
+        )
+        XCTAssertEqual(
+            clean("If you are looking for that, um, check the manual."),
+            "If you are looking for that, check the manual."
+        )
+        XCTAssertEqual(
+            clean("As for that, uh, we should discuss it later."),
+            "As for that, we should discuss it later."
+        )
+        XCTAssertEqual(
+            clean("When it is red, um, cars should stop."),
+            "When it is red, cars should stop."
+        )
+        XCTAssertEqual(
+            clean("Though small, um, businesses matter here."),
+            "Though small, businesses matter here."
+        )
+        XCTAssertEqual(
+            clean("To finish, um, the team worked late."),
+            "To finish, the team worked late."
+        )
+        XCTAssertEqual(
+            clean("Having finished, um, the team left."),
+            "Having finished, the team left."
+        )
+        XCTAssertEqual(
+            clean("Finished, um, the project that we approved was archived."),
+            "Finished, the project that we approved was archived."
+        )
+        XCTAssertEqual(
+            clean("Please stop, um, John."),
+            "Please stop, John."
+        )
+        XCTAssertEqual(
+            clean("Please stop, um, children."),
+            "Please stop, children."
+        )
+        XCTAssertEqual(
+            clean("Among the young, um, voters are skeptical."),
+            "Among the young, voters are skeptical."
+        )
+        XCTAssertEqual(
+            clean("Among the young, um, men and women are skeptical."),
+            "Among the young, men and women are skeptical."
+        )
+        XCTAssertEqual(
+            clean("Among the young, um, voters who care are skeptical."),
+            "Among the young, voters who care are skeptical."
+        )
+    }
+
+    func testFillerRemovalPreservesParagraphBreaksAndEllipses() {
+        XCTAssertEqual(
+            clean("First line. Um\n\nUm, second line."),
+            "First line.\n\nSecond line."
+        )
+        XCTAssertEqual(
+            clean("First line.\n\nUm\n\nsecond line."),
+            "First line.\n\nSecond line."
+        )
+        XCTAssertEqual(
+            clean("Um\nnext sentence is here."),
+            "Next sentence is here."
+        )
+        XCTAssertEqual(
+            clean("Next sentence is here.\nUm"),
+            "Next sentence is here."
+        )
+        XCTAssertEqual(
+            clean("Wait... um... okay."),
+            "Wait... okay."
+        )
+        XCTAssertEqual(
+            clean("Wait um... okay."),
+            "Wait... okay."
+        )
+        XCTAssertEqual(
+            clean("Um... okay."),
+            "Okay."
+        )
+    }
+
     // MARK: - Helpers
 
     private func repair(_ text: String) -> String {
         FillerRemover().process(
             text,
             removeFillersEnabled: false,
+            removeFalseStartsEnabled: true
+        )
+    }
+
+    private func clean(_ text: String) -> String {
+        FillerRemover().process(
+            text,
+            removeFillersEnabled: true,
             removeFalseStartsEnabled: true
         )
     }

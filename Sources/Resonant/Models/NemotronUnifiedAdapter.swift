@@ -75,6 +75,7 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
             try await manager.loadModels(to: Self.root) { onProgress(ModelDownloadProgress($0)) }
         }
+        try await Self.warmUp(manager, config: Self.defaultConfig)
         lock.withLock {
             engine = NemotronUnifiedEngine(
                 manager: manager,
@@ -92,6 +93,7 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
             encoderPrecision: .int8
         )
         try await manager.loadModels(from: Self.directory)
+        try await Self.warmUp(manager, config: Self.defaultConfig)
         lock.withLock {
             engine = NemotronUnifiedEngine(
                 manager: manager,
@@ -99,6 +101,41 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
                 modelDirectory: Self.directory
             )
         }
+    }
+
+    fileprivate static func warmUp(_ manager: StreamingUnifiedAsrManager, config: UnifiedConfig) async throws {
+        try Task.checkCancellation()
+        let frameCount = max(config.chunkSamples + config.rightSamples, 1)
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let channel = pcm.floatChannelData?[0]
+        else {
+            return
+        }
+        pcm.frameLength = AVAudioFrameCount(frameCount)
+        channel.initialize(repeating: 0, count: frameCount)
+        do {
+            try await manager.appendAudio(pcm)
+            try await manager.processBufferedAudio()
+            try await manager.reset()
+        } catch is CancellationError {
+            try? await manager.reset()
+            throw CancellationError()
+        } catch {
+            try? await manager.reset()
+        }
+        try Task.checkCancellation()
+    }
+
+    func prewarm(language: String?) async {
+        let (engine, boostEngine) = lock.withLock { (self.engine, self.vocabularyBoostEngine) }
+        guard let engine else { return }
+        let resolvedLanguage = Self.mapLanguage(language)
+        let boostAssets = await boostEngine?.streamingAssets(
+            for: language,
+            defaultToEnglishWhenAuto: false
+        )
+        await engine.prewarm(language: resolvedLanguage, boostAssets: boostAssets)
     }
 
     func unload() { lock.withLock { engine = nil } }
@@ -185,6 +222,9 @@ private actor NemotronUnifiedEngine {
     private let modelDirectory: URL
     private var configuredBoostFingerprint: [String]?
     private var owner: UUID?
+    private var generation: UInt64 = 0
+    private var managerID = UUID()
+    private var inFlightBoostConfiguration: Task<Void, Never>?
 
     init(
         manager: StreamingUnifiedAsrManager,
@@ -194,6 +234,88 @@ private actor NemotronUnifiedEngine {
         self.manager = manager
         self.loadedLanguage = loadedLanguage
         self.modelDirectory = modelDirectory
+    }
+
+    private func recordBoostConfiguredIfMatching(managerID targetManagerID: UUID, fingerprint: [String]) {
+        if self.managerID == targetManagerID {
+            configuredBoostFingerprint = fingerprint
+        }
+    }
+
+    func prewarm(
+        language: NemotronUnifiedLanguage,
+        boostAssets: ParakeetVocabularyBoostEngine.StreamingBoostAssets?
+    ) async {
+        guard owner == nil, !Task.isCancelled else { return }
+        generation &+= 1
+        let targetGeneration = generation
+        if let existing = inFlightBoostConfiguration {
+            await existing.value
+            if inFlightBoostConfiguration == existing {
+                inFlightBoostConfiguration = nil
+            }
+        }
+        guard !Task.isCancelled, owner == nil, generation == targetGeneration else { return }
+        let needsFreshManager = language != loadedLanguage
+            || (boostAssets == nil && configuredBoostFingerprint != nil)
+        if needsFreshManager {
+            let nextConfig = UnifiedConfig(family: .nemotronMultilingual(language))
+            let nextManager = StreamingUnifiedAsrManager(
+                config: nextConfig,
+                encoderPrecision: .int8
+            )
+            var nextBoostFingerprint: [String]?
+            do {
+                try Task.checkCancellation()
+                try await nextManager.loadModels(from: modelDirectory)
+                try await NemotronUnifiedAdapter.warmUp(nextManager, config: nextConfig)
+                try Task.checkCancellation()
+                if let boostAssets {
+                    if (try? await nextManager.configureVocabularyBoosting(
+                        vocabulary: boostAssets.vocabulary,
+                        ctcModels: boostAssets.ctcModels
+                    )) != nil {
+                        nextBoostFingerprint = boostAssets.fingerprint
+                    }
+                    try Task.checkCancellation()
+                }
+            } catch {
+                await nextManager.cleanup()
+                return
+            }
+            guard !Task.isCancelled, owner == nil, generation == targetGeneration else {
+                await nextManager.cleanup()
+                return
+            }
+            let previousManager = manager
+            manager = nextManager
+            managerID = UUID()
+            loadedLanguage = language
+            configuredBoostFingerprint = nextBoostFingerprint
+            await previousManager.cleanup()
+            return
+        }
+        guard !Task.isCancelled, owner == nil, generation == targetGeneration else { return }
+        if let boostAssets, configuredBoostFingerprint != boostAssets.fingerprint {
+            let targetManager = manager
+            let targetManagerID = managerID
+            let boostTask = Task {
+                if (try? await targetManager.configureVocabularyBoosting(
+                    vocabulary: boostAssets.vocabulary,
+                    ctcModels: boostAssets.ctcModels
+                )) != nil {
+                    self.recordBoostConfiguredIfMatching(
+                        managerID: targetManagerID,
+                        fingerprint: boostAssets.fingerprint
+                    )
+                }
+            }
+            inFlightBoostConfiguration = boostTask
+            await boostTask.value
+            if inFlightBoostConfiguration == boostTask {
+                inFlightBoostConfiguration = nil
+            }
+        }
     }
 
     func acquire(
@@ -206,7 +328,14 @@ private actor NemotronUnifiedEngine {
         }
         let id = UUID()
         owner = id
+        generation &+= 1
         do {
+            if let pendingBoost = inFlightBoostConfiguration {
+                await pendingBoost.value
+                if inFlightBoostConfiguration == pendingBoost {
+                    inFlightBoostConfiguration = nil
+                }
+            }
             let needsFreshManager = language != loadedLanguage
                 || (boostAssets == nil && configuredBoostFingerprint != nil)
             if needsFreshManager {
@@ -215,10 +344,12 @@ private actor NemotronUnifiedEngine {
                     encoderPrecision: .int8
                 )
                 try await nextManager.loadModels(from: modelDirectory)
-                await manager.cleanup()
+                let previousManager = manager
                 manager = nextManager
+                managerID = UUID()
                 loadedLanguage = language
                 configuredBoostFingerprint = nil
+                await previousManager.cleanup()
             } else {
                 try await manager.reset()
             }

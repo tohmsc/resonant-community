@@ -29,9 +29,15 @@ if [[ "${RESONANT_CLEAN_BUILD:-0}" == "1" ]]; then
 fi
 
 resolve_source_products_dir() {
+    local source_webui_index="$ROOT_DIR/Sources/Resonant/WebUIBundle/index.html"
+    local built_webui_index=""
+
     if [[ -n "${BUILT_PRODUCTS_DIR:-}" && -e "${BUILT_PRODUCTS_DIR}/Resonant" ]]; then
-        print -r -- "$BUILT_PRODUCTS_DIR"
-        return
+        if built_webui_index="$(resonant_find_webui_index_in_bundle "${BUILT_PRODUCTS_DIR}/Resonant_Resonant.bundle")" && \
+           [[ -s "$source_webui_index" && ! "$source_webui_index" -nt "$built_webui_index" ]]; then
+            print -r -- "$BUILT_PRODUCTS_DIR"
+            return
+        fi
     fi
 
     swift build --configuration "$CONFIGURATION_LOWER" --show-bin-path
@@ -62,9 +68,13 @@ resolve_existing_app_dir() {
 needs_repackage() {
     local app_dir="$1"
     local source_executable="$2"
+    local source_products_dir="$3"
     local packaged_executable="$app_dir/Contents/MacOS/Resonant"
     local packaged_info_plist="$app_dir/Contents/Info.plist"
     local source_info_plist="$ROOT_DIR/Sources/Resonant/Info.plist"
+    local source_webui_index="$ROOT_DIR/Sources/Resonant/WebUIBundle/index.html"
+    local packaged_webui_index=""
+    local built_webui_index=""
     local packaged_bundle_id=""
 
     [[ "${RESONANT_FORCE_REPACKAGE:-0}" == "1" ]] && return 0
@@ -74,6 +84,11 @@ needs_repackage() {
     [[ "$packaged_bundle_id" != "$EXPECTED_BUNDLE_ID" ]] && return 0
     [[ -e "$source_executable" && "$source_executable" -nt "$packaged_executable" ]] && return 0
     [[ -f "$source_info_plist" && ( ! -f "$packaged_info_plist" || "$source_info_plist" -nt "$packaged_info_plist" ) ]] && return 0
+    packaged_webui_index="$(resonant_find_webui_index_in_bundle "$app_dir/Contents/Resources/Resonant_Resonant.bundle" || true)"
+    [[ -z "$packaged_webui_index" ]] && return 0
+    [[ -f "$source_webui_index" && "$source_webui_index" -nt "$packaged_webui_index" ]] && return 0
+    built_webui_index="$(resonant_find_webui_index_in_bundle "$source_products_dir/Resonant_Resonant.bundle" || true)"
+    [[ -n "$built_webui_index" && "$built_webui_index" -nt "$packaged_webui_index" ]] && return 0
 
     return 1
 }
@@ -82,7 +97,7 @@ SOURCE_PRODUCTS_DIR="$(resolve_source_products_dir)"
 SOURCE_EXECUTABLE="$SOURCE_PRODUCTS_DIR/Resonant"
 APP_DIR="$(resolve_existing_app_dir "$SOURCE_PRODUCTS_DIR")"
 
-if needs_repackage "$APP_DIR" "$SOURCE_EXECUTABLE"; then
+if needs_repackage "$APP_DIR" "$SOURCE_EXECUTABLE" "$SOURCE_PRODUCTS_DIR"; then
     APP_DIR="$(RESONANT_RELEASE_BUILD="$PACKAGE_RELEASE_BUILD" RESONANT_BUNDLE_IDENTIFIER="$EXPECTED_BUNDLE_ID" RESONANT_APP_ENV="$EXPECTED_APP_ENV" RESONANT_CALLBACK_SCHEME="$EXPECTED_CALLBACK_SCHEME" "$ROOT_DIR/scripts/package_app.sh" "$CONFIGURATION_INPUT" | tail -n 1)"
 fi
 

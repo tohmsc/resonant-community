@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { call, type DictationIndicatorStyle, type FullSettings, type MeetingIndicatorStyle } from "../bridge";
+import { ModelMakerLogo, inferMaker } from "../components/BrandLogos";
 import { Icons } from "../components/Icons";
 import { Keys } from "../components/Keys";
 import { announceSettingsChanged, hotkeyInfo } from "../hotkeys";
@@ -11,6 +12,7 @@ import {
   currentExhibit,
   exhibitAnnouncement,
   exhibitsIn,
+  glassOnlyPlacard,
   goToExhibit,
   initialMuseumState,
   micTipEdge,
@@ -37,6 +39,7 @@ import {
 } from "./DictationIndicatorPicker";
 import { MeetingWireframe, resolvedMeetingIndicatorStyle } from "./MeetingIndicatorPicker";
 import { SettingsHead } from "./Settings";
+import { SettingsSection } from "../components/SettingsLayout";
 import { byPlatform, isWindowsPlatform, localizeCopy } from "../platform";
 import "./indicator-museum.css";
 
@@ -267,8 +270,50 @@ function CallWindow() {
 
 /* ── one exhibit on the stage ───────────────────────────────────────────── */
 
-function DictationScene({ id, s, mic, problem, words }: {
-  id: DictationIndicatorStyle; s: FullSettings | null; mic: MicPreview; problem: boolean; words: string;
+/** The colour loud bars pick up at their tips; same values as `SpeechModelVendor.accent` in Swift. */
+const GLASS_PILL_ACCENT: Record<string, string> = {
+  nvidia: "#8fd400",
+  cohere: "#ff7759",
+  qwen: "#9a96ff",
+  fluid: "#38bdf8",
+};
+/** The same on clear glass by day, deep enough to read on it (`SpeechModelVendor.lightGlassAccentHex`). */
+const GLASS_PILL_ACCENT_LIGHT: Record<string, string> = {
+  nvidia: "#558a00",
+  cohere: "#e05436",
+  qwen: "#6258e0",
+  fluid: "#0284c7",
+};
+
+/** Bar `i` of 15: the middle reaches highest, with a little unevenness so it reads as a voice. */
+const glassBarReach = (i: number) =>
+  (0.25 + 0.75 * Math.exp(-(((i - 7) / 4.4) ** 2))) * (0.62 + 0.38 * Math.abs(Math.sin(i * 2.1)));
+
+/** The Bottom Pill's Glass layout: maker logo, waveform, mic. `clear` is the clear glass beta. */
+function GlassPill({ maker, mic, clear = false }: { maker: string | null; mic: MicPreview; clear?: boolean }) {
+  const style = {
+    "--gp-accent": (maker && GLASS_PILL_ACCENT[maker]) || "#fff",
+    "--gp-accent-dark": (maker && GLASS_PILL_ACCENT[maker]) || "#ee6a3a",
+    "--gp-accent-light": (maker && GLASS_PILL_ACCENT_LIGHT[maker]) || "#d95324",
+  } as CSSProperties;
+  return (
+    <div className={`mu-pill mu-pill-glass${clear ? " clear" : ""}`} style={style}>
+      <span className="mu-gp-disc" data-maker={maker ?? undefined}>
+        {maker ? <ModelMakerLogo maker={maker} size={13} /> : <span className="mu-gp-nomark" />}
+      </span>
+      <span className="mu-gp-bars">
+        {Array.from({ length: 15 }, (_, i) => <i key={i} style={{ "--k": glassBarReach(i).toFixed(3) } as CSSProperties} />)}
+      </span>
+      <span className="mu-gp-slot mu-tip-host" data-fallback={mic.fallback || undefined}>
+        <MicGlyph />
+        <MicTip mic={mic} edge="above" pinned={false} />
+      </span>
+    </div>
+  );
+}
+
+function DictationScene({ id, s, mic, problem, words, maker }: {
+  id: DictationIndicatorStyle; s: FullSettings | null; mic: MicPreview; problem: boolean; words: string; maker: string | null;
 }) {
   const hasNotch = s?.hasHardwareNotch === true;
   const hk = hotkeyInfo(s);
@@ -302,7 +347,7 @@ function DictationScene({ id, s, mic, problem, words }: {
     case "bottomPill": {
       const layout = resolvedPillLayout(s);
       const named = layout === "classic" || (layout === "compact" && problem);
-      indicator = (
+      indicator = layout === "glass" ? <GlassPill maker={maker} mic={mic} clear={s?.glassPillClearGlass === true} /> : (
         <div className={`mu-pill mu-pill-${layout}`}>
           <span className="mu-orb-mini" />
           {layout === "classic" && (
@@ -418,7 +463,7 @@ function DictationScene({ id, s, mic, problem, words }: {
   );
 }
 
-function MeetingScene({ id, s, mic }: { id: MeetingIndicatorStyle; s: FullSettings | null; mic: MicPreview }) {
+function MeetingScene({ id, s, mic, glass }: { id: MeetingIndicatorStyle; s: FullSettings | null; mic: MicPreview; glass?: boolean }) {
   const hasNotch = s?.hasHardwareNotch === true;
   const label = shortMicName(mic.name) ?? "Mic";
   return (
@@ -428,7 +473,18 @@ function MeetingScene({ id, s, mic }: { id: MeetingIndicatorStyle; s: FullSettin
       <CallWindow />
       <Dock />
       <div className="mu-layer" aria-hidden="true">
-        {id === "screenEdge" ? (
+        {glass ? (
+          <span className="mu-pill mu-pill-glass mu-gtab">
+            <span className="mu-gp-disc"><span className="mu-rec" /></span>
+            <span className="mu-gp-bars">
+              {Array.from({ length: 15 }, (_, i) => (
+                <i key={i} data-voice={i % 5 < 3 ? "me" : "them"} style={{ "--k": glassBarReach(i).toFixed(3) } as CSSProperties} />
+              ))}
+            </span>
+            <b className="mu-time">12:04</b>
+            <span className="mu-gp-disc mu-gtab-stop"><i /></span>
+          </span>
+        ) : id === "screenEdge" ? (
           <span className="mu-edge">
             <span className="mu-edge-tab"><span className="mu-rec" /></span>
             <span className="mu-edge-card">
@@ -458,6 +514,18 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
   const [dir, setDir] = useState<1 | -1>(1);
   const [problem, setProblem] = useState(false);
   const [announce, setAnnounce] = useState("");
+  // Who made the speech model in use: the Glass pill shows their logo.
+  const [maker, setMaker] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    call("models.list")
+      .then((m) => {
+        const active = m.dictation.find((d) => d.isActive) ?? m.dictation.find((d) => d.id === m.activeDictationModelId);
+        if (live && active) setMaker(active.maker || inferMaker(active.id, active.displayName));
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
   const moved = useRef(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const updateSeq = useRef(0);
@@ -512,10 +580,13 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
     meetings: resolvedMeetingIndicatorStyle(s),
   };
   const wing = state.wing;
-  const list = exhibitsIn(wing);
-  const index = wrapIndex(state.index[wing], list.length);
-  const id = currentExhibit(state);
-  const placard = placardFor(wing, id, hasNotch);
+  // This version offers one indicator per wing: the Glass pill and its meeting tab.
+  // The others are parked in code, so there is nothing to step through or pick.
+  const glassOnly = !isWindowsPlatform() && s?.glassOnlyIndicators === true;
+  const list = glassOnly ? [wing === "dictation" ? "bottomPill" : "screenEdge"] : exhibitsIn(wing);
+  const index = glassOnly ? 0 : wrapIndex(state.index[wing], list.length);
+  const id = glassOnly ? list[0] : currentExhibit(state);
+  const placard = glassOnly ? glassOnlyPlacard(wing) : placardFor(wing, id, hasNotch);
   const current = id === inUse[wing];
   const nameAt = (i: number) => placardFor(wing, list[wrapIndex(i, list.length)], hasNotch).name;
 
@@ -547,7 +618,7 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
       type: t.getAttribute("type"),
       isContentEditable: t.isContentEditable,
     });
-    if (!action) return;
+    if (!action || glassOnly) return;
     e.preventDefault();
     const next = applyKeyAction(state, action);
     go(next, action.type === "step" ? action.delta : action.index === "first" ? -1 : 1);
@@ -560,7 +631,7 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
     setAnnounce(`${placard.name} is now in use for ${WING_LABEL[wing].toLowerCase()}.`);
   };
 
-  const controls =
+  const controls = glassOnly ? null :
     wing === "dictation" && id === "bottomPill" ? (
       <BottomPillOptions layout={resolvedPillLayout(s)} disabled={!s} onChange={(p: OptionsPatch) => void update(p)} />
     ) : wing === "dictation" && id === "glassOrb" ? (
@@ -575,11 +646,14 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
     <section className="col set-page mu" onKeyDown={onKeyDown}>
       <SettingsHead
         title="Indicators"
-        sub="How Resonant shows it’s listening. Step through each one, see it live, and pick the one you want."
+        sub={glassOnly
+          ? "How Resonant shows it’s listening."
+          : "How Resonant shows it’s listening. Step through each one, see it live, and pick the one you want."}
         onBack={onBack}
       />
       {error && <div className="set-warn" role="alert">{error}</div>}
 
+      <SettingsSection bare id="sec-gallery" className="mu-stage">
       <div className="mu-wings" role="group" aria-label="Wing">
         {WINGS.map((w) => (
           <button
@@ -591,7 +665,7 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
           >
             {w === "dictation" ? <Icons.dictation /> : <Icons.meeting />}
             {WING_LABEL[w]}
-            <span className="mu-wing-n">{exhibitsIn(w).length}</span>
+            {!glassOnly && <span className="mu-wing-n">{exhibitsIn(w).length}</span>}
           </button>
         ))}
       </div>
@@ -599,8 +673,8 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
       <div
         className="mu-case"
         role="group"
-        aria-roledescription="exhibit"
-        aria-label={`${placard.name}, ${index + 1} of ${list.length}`}
+        aria-roledescription={glassOnly ? undefined : "exhibit"}
+        aria-label={glassOnly ? placard.name : `${placard.name}, ${index + 1} of ${list.length}`}
         id={`${wing === "dictation" ? "dictation" : "meeting"}-${id}`}
       >
         <div className="mu-vitrine">
@@ -614,14 +688,14 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
           >
             <div className="mu-desk" key={`${wing}:${id}`}>
               {wing === "dictation" ? (
-                <DictationScene id={id as DictationIndicatorStyle} s={s} mic={mic} problem={problem} words={words} />
+                <DictationScene id={id as DictationIndicatorStyle} s={s} mic={mic} problem={problem} words={words} maker={maker} />
               ) : (
-                <MeetingScene id={id as MeetingIndicatorStyle} s={s} mic={mic} />
+                <MeetingScene id={id as MeetingIndicatorStyle} s={s} mic={mic} glass={glassOnly} />
               )}
             </div>
             <span className="mu-spot" aria-hidden="true" />
           </div>
-          <button
+          {!glassOnly && <button
             type="button"
             className="mu-arrow prev"
             aria-label={`Previous: ${nameAt(index - 1)}`}
@@ -629,8 +703,8 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
             onClick={() => go(stepExhibit(state, -1), -1)}
           >
             <Icons.back />
-          </button>
-          <button
+          </button>}
+          {!glassOnly && <button
             type="button"
             className="mu-arrow next"
             aria-label={`Next: ${nameAt(index + 1)}`}
@@ -638,19 +712,19 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
             onClick={() => go(stepExhibit(state, 1), 1)}
           >
             <Icons.chev />
-          </button>
+          </button>}
         </div>
 
         <div className="mu-placard" key={`p:${wing}:${id}`}>
           <div className="mu-placard-head">
             <div className="mu-placard-title">
-              <span className="eyebrow">
+              {!glassOnly && <span className="eyebrow">
                 No. <span className="mu-num">{String(index + 1).padStart(2, "0")}</span> of {String(list.length).padStart(2, "0")} · {WING_LABEL[wing]} wing
-              </span>
+              </span>}
               <h2>{placard.name}</h2>
               <p className="mu-line">{placardText(placard.line)}</p>
             </div>
-            <button
+            {!glassOnly && <button
               type="button"
               className={`btn sm mu-use ${current ? "s in-use" : "p"}`}
               aria-pressed={current}
@@ -658,7 +732,7 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
               onClick={use}
             >
               {current ? <><Icons.check />In use</> : "Use this"}
-            </button>
+            </button>}
           </div>
 
           <dl className="mu-facts">
@@ -684,7 +758,9 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
           )}
         </div>
       </div>
+      </SettingsSection>
 
+      {!glassOnly && <SettingsSection bare title="All indicators" description="Every indicator in this wing. Pick one to see it on the stage.">
       <div className="mu-rail" role="group" aria-label={`All ${WING_LABEL[wing].toLowerCase()} indicators`}>
         {list.map((x, i) => {
           const name = placardFor(wing, x, hasNotch).name;
@@ -710,6 +786,7 @@ export function IndicatorsScreen({ onBack, initialAnchor }: { onBack?: () => voi
         })}
       </div>
       <p className="mu-hint">Use ← and → to walk the wing.</p>
+      </SettingsSection>}
 
       <p className="sr-only" aria-live="polite" aria-atomic="true">{announce}</p>
     </section>

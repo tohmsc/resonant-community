@@ -2337,6 +2337,140 @@ final class MeetingContextDetectorTests: XCTestCase {
         XCTAssertTrue(repromptedOnNextCall, "A new Telegram call after mic release should prompt again")
     }
 
+    func testYouLeftTheMeetingDoesNotDetectAsActiveMeeting() {
+        var context = ContextExtractor.Context()
+        context.appName = "Google Chrome"
+        context.bundleId = "com.google.Chrome"
+        context.windowTitle = "Meet - abc-defg-hij"
+        context.browserURL = "https://meet.google.com/abc-defg-hij"
+        context.visibleTextSnippets = ["You left the meeting", "Rejoin", "Return to home screen"]
+
+        XCTAssertNil(MeetingContextDetector.detectMeeting(from: context))
+    }
+
+    @MainActor
+    func testRecordedMeetingRejoinClearsSignatureCooldownWhilePreservingExplicitDismissal() async throws {
+        let settings = SettingsManager.shared
+        let previousRecording = settings.meetingRecordingEnabled
+        let previousPrompt = settings.meetingJoinPromptEnabled
+        let previousAutoStart = settings.meetingAutoStartEnabled
+        let previousCalendar = settings.meetingUseCalendarHints
+        defer {
+            settings.meetingRecordingEnabled = previousRecording
+            settings.meetingJoinPromptEnabled = previousPrompt
+            settings.meetingAutoStartEnabled = previousAutoStart
+            settings.meetingUseCalendarHints = previousCalendar
+        }
+        settings.meetingRecordingEnabled = true
+        settings.meetingJoinPromptEnabled = true
+        settings.meetingAutoStartEnabled = false
+        settings.meetingUseCalendarHints = false
+
+        let audioSource = MockMeetingAudioSignalSource(
+            initialActive: false,
+            initialProcesses: ["ru.keepcoder.Telegram"]
+        )
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: settings,
+            audioSignalSource: audioSource,
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        defer { detector.stop() }
+
+        var promptCount = 0
+        detector.onMeetingDetected = { _ in
+            promptCount += 1
+        }
+
+        detector.start()
+        let firstPrompted = await waitUntil(timeoutNanoseconds: 1_000_000_000) {
+            promptCount == 1 && detector.currentMeeting != nil
+        }
+        XCTAssertTrue(firstPrompted)
+
+        // Simulate recording starting for the detected meeting, then leaving & rejoining the call within the 15m window.
+        detector.markMeetingRecorded(for: detector.currentMeeting)
+        audioSource.emitProcesses([])
+        let dropped = await waitUntil(timeoutNanoseconds: 1_000_000_000) {
+            detector.currentMeeting == nil
+        }
+        XCTAssertTrue(dropped)
+
+        audioSource.emitProcesses(["ru.keepcoder.Telegram"])
+        let secondPrompted = await waitUntil(timeoutNanoseconds: 1_000_000_000) {
+            promptCount == 2
+        }
+        XCTAssertTrue(secondPrompted, "Rejoining a previously recorded call must bypass the 15-minute prompt cooldown")
+
+        // Explicit "Not now" dismissal must stay suppressed even if clearPromptCooldown() runs.
+        let rejoinedMeeting = try XCTUnwrap(detector.currentMeeting)
+        detector.recordPromptDismissal(for: rejoinedMeeting)
+        detector.clearPromptCooldown()
+        audioSource.emitProcesses(["ru.keepcoder.Telegram"])
+        await detector.reevaluateDetection()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(promptCount, 2, "Explicit Not now dismissal must remain suppressed after clearPromptCooldown")
+    }
+
+    @MainActor
+    func testOnDetectedMeetingClearedIgnoresSelfFocusAndFiresWhenCallLeaves() async throws {
+        let settings = SettingsManager.shared
+        let previousRecording = settings.meetingRecordingEnabled
+        let previousPrompt = settings.meetingJoinPromptEnabled
+        let previousAutoStart = settings.meetingAutoStartEnabled
+        let previousCalendar = settings.meetingUseCalendarHints
+        defer {
+            settings.meetingRecordingEnabled = previousRecording
+            settings.meetingJoinPromptEnabled = previousPrompt
+            settings.meetingAutoStartEnabled = previousAutoStart
+            settings.meetingUseCalendarHints = previousCalendar
+        }
+        settings.meetingRecordingEnabled = true
+        settings.meetingJoinPromptEnabled = true
+        settings.meetingAutoStartEnabled = false
+        settings.meetingUseCalendarHints = false
+
+        let audioSource = MockMeetingAudioSignalSource(
+            initialActive: false,
+            initialProcesses: ["ru.keepcoder.Telegram"]
+        )
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: settings,
+            audioSignalSource: audioSource,
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        defer { detector.stop() }
+
+        var clearedCount = 0
+        detector.onDetectedMeetingCleared = {
+            clearedCount += 1
+        }
+
+        detector.start()
+        let detected = await waitUntil(timeoutNanoseconds: 1_000_000_000) {
+            detector.currentMeeting != nil
+        }
+        XCTAssertTrue(detected)
+        XCTAssertEqual(clearedCount, 0)
+
+        await detector.evaluate(NSRunningApplication.current)
+        XCTAssertEqual(clearedCount, 0, "Focusing Resonant itself must not fire onDetectedMeetingCleared")
+
+        audioSource.emitProcesses([])
+        let cleared = await waitUntil(timeoutNanoseconds: 1_000_000_000) {
+            detector.currentMeeting == nil && clearedCount == 1
+        }
+        XCTAssertTrue(cleared, "onDetectedMeetingCleared must fire once the detected call leaves")
+    }
+
     @MainActor
     private func waitUntil(
         timeoutNanoseconds: UInt64,

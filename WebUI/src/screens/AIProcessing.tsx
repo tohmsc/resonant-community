@@ -19,6 +19,7 @@ import { SettingsHead } from "./Settings";
 import { byPlatform, isWindowsPlatform, thisDevice } from "../platform";
 import "../screens.css";
 import "./ai-processing.css";
+import { SettingsSection } from "../components/SettingsLayout";
 
 // Settings › AI & Processing: who handles dictation cleanup and who handles
 // Meetings & Ask right now, one mode choice, and setup for each engine behind
@@ -195,8 +196,8 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
   return (
     <section className="col set-page ai-page">
       <SettingsHead
-        title="AI & Processing"
-        sub={"Choose who tidies your dictations and who answers questions about your meetings. Everything stays on " + thisDevice() + " unless you add an API key, a remote server, or a connected subscription CLI."}
+        title="AI & Notes"
+        sub={"Who tidies your dictations, and who writes meeting notes and answers Ask. Everything stays on " + thisDevice() + " unless you add an API key, a remote server, or a connected subscription CLI."}
         onBack={onBack}
       />
 
@@ -209,14 +210,20 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
 
       <div className="set-body">
         {/* ── who handles what, right now ───────────────────────────── */}
-        <div className="aip-who" aria-live="polite" aria-busy={!s}>
-          <WhoCard task="Who handles Dictation Cleanup" r={dictationResolved} s={s} />
-          <WhoCard task="Who handles Meetings & Ask" r={s?.resolvedMeetings ?? null} s={s} />
-        </div>
+        <SettingsSection
+          id="sec-notes-ask-engine"
+          title="Who handles what"
+          description="The engine behind dictation cleanup, and the Notes & Ask engine for meetings, right now."
+          bare
+        >
+          <div className="aip-who" aria-live="polite" aria-busy={!s}>
+            <WhoCard task="Dictation cleanup" r={dictationResolved} s={s} />
+            <WhoCard task="Notes & Ask" r={s?.resolvedMeetings ?? null} s={s} />
+          </div>
+        </SettingsSection>
 
         {/* ── mode ───────────────────────────────────────────────────── */}
-        <div className="set-card">
-          <span className="eyebrow">Processing mode</span>
+        <SettingsSection title="Processing mode" description="Where AI runs. Auto picks the best engine you have set up.">
           <ModePicker value={s?.mode ?? "auto"} disabled={!s} onChange={pickMode} s={s} />
 
           <div className="set">
@@ -251,11 +258,10 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
             {/* A stable live region: rendered empty first so each result is announced. */}
             <div className="ai-test-live" role="status">{test && <TestResult r={test} />}</div>
           </div>
-        </div>
+        </SettingsSection>
 
         {/* ── setup, one section per engine ─────────────────────────── */}
-        <div className="set-card aip-setup">
-          <span className="eyebrow">Set up</span>
+        <SettingsSection title="Set up" description="Connect an engine. Open one to add a key, a server or a CLI." cardClassName="aip-setup">
 
           {!isWindowsPlatform() && <div className="aip-row">
             <span className="aip-logo" aria-hidden="true"><ProviderLogo id="apple-intelligence" size={20} /></span>
@@ -540,7 +546,7 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
               )}
             </details>
           </Disclosure>
-        </div>
+        </SettingsSection>
       </div>
     </section>
   );

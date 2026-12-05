@@ -138,7 +138,7 @@ final class WebUIWebKitContractTests: XCTestCase {
         try await waitFor(webView, "document.querySelectorAll('.row').length === 3")
         let heading: String? = try await js(webView, "document.querySelector('h1').textContent")
         XCTAssertTrue(heading?.contains("Ada") == true, "greeting uses firstName: \(heading ?? "nil")")
-        XCTAssertTrue(heading?.contains("42 words today") == true)
+        XCTAssertFalse(heading?.contains("words today") == true, "Home heading is the greeting only")
 
         // Opens a row's ⋯ menu the way a pointer does (Base UI listens for pointer and mouse events).
         func openRowMenu(_ title: String) async throws {

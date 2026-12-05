@@ -110,16 +110,30 @@ final class AudioWarmUpRecoveryCoordinatorTests: XCTestCase {
             )
         )
 
-        for state in 0..<7 {
+        for meetingState in 1...3 {
+            XCTAssertTrue(
+                LocalAudioCaptureAdmissionPolicy.allowsCapture(
+                    hasMeetingStartupSuppression: false,
+                    isMeetingStarting: meetingState == 1,
+                    isMeetingRecording: meetingState == 2,
+                    isMeetingFinalizing: meetingState == 3,
+                    isSystemSleeping: false,
+                    isShuttingDown: false,
+                    isClearingWorkspace: false
+                )
+            )
+        }
+
+        for blockingState in [0, 4, 5, 6] {
             XCTAssertFalse(
                 LocalAudioCaptureAdmissionPolicy.allowsCapture(
-                    hasMeetingStartupSuppression: state == 0,
-                    isMeetingStarting: state == 1,
-                    isMeetingRecording: state == 2,
-                    isMeetingFinalizing: state == 3,
-                    isSystemSleeping: state == 4,
-                    isShuttingDown: state == 5,
-                    isClearingWorkspace: state == 6
+                    hasMeetingStartupSuppression: blockingState == 0,
+                    isMeetingStarting: false,
+                    isMeetingRecording: false,
+                    isMeetingFinalizing: false,
+                    isSystemSleeping: blockingState == 4,
+                    isShuttingDown: blockingState == 5,
+                    isClearingWorkspace: blockingState == 6
                 )
             )
         }

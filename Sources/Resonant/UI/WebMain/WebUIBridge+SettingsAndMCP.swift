@@ -126,6 +126,7 @@ extension WebUIBridge {
         var overlayMode: String = "notch"
         var dictationIndicatorStyle: String = DictationIndicatorStyle.defaultStyle.rawValue
         var bottomPillLayout: String = BottomPillLayout.classic.rawValue
+        var glassPillClearGlass: Bool = false
         var glassOrbSize: String = GlassOrbSize.medium.rawValue
         var glassOrbTint: String = GlassOrbTint.clear.rawValue
         var glassOrbOpacity: Double = 1
@@ -133,6 +134,9 @@ extension WebUIBridge {
         var glassOrbPositionY: Double = Double(GlassOrbGeometry.defaultPosition.y)
         /// Where a recording meeting shows itself (`MeetingIndicatorStyle`).
         var meetingIndicatorStyle: String = MeetingIndicatorStyle.defaultStyle.rawValue
+        /// True when this version offers only the glass indicators, so the
+        /// Indicators screen shows them without a choice.
+        var glassOnlyIndicators: Bool = IndicatorOffering.glassOnly
         var recoverableDictationIssueNoticesEnabled: Bool = true
         var dictationOrbHue: Double = 0.60
         var defaultOrbHue: Double = 0.60
@@ -211,6 +215,8 @@ extension WebUIBridge {
         var aiCommandReplyMode: String = CommandReplyMode.adaptive.rawValue
         /// Welcome cards the user closed (ids chosen by the web UI, e.g. "home", "vault").
         var welcomeCardsDismissed: [String] = []
+        /// Up to 2 preferred languages primed for fast switching & model hints.
+        var primedLanguages: [String] = []
     }
 
     struct ClientLaunchResultDTO: Encodable, Equatable {
@@ -258,6 +264,10 @@ extension WebUIBridge {
 
     struct FolderPickResultDTO: Encodable, Equatable {
         let path: String?
+    }
+
+    struct ClipboardReadResultDTO: Encodable, Equatable {
+        let text: String?
     }
 
     struct DictionaryEntryDTO: Encodable, Equatable {
@@ -390,6 +400,9 @@ extension WebUIBridge {
             let wrote = NSPasteboard.general.setString(text, forType: .string)
             return OK(ok: wrote)
 
+        case "clipboard.read":
+            return ClipboardReadResultDTO(text: NSPasteboard.general.string(forType: .string))
+
         case "mcp.status":
             return mcpStatus(appState: appState)
 
@@ -421,7 +434,16 @@ extension WebUIBridge {
 
         case "settings.update":
             let patch = (params["patch"] as? [String: Any]) ?? params
-            Self.applySettingsPatch(patch, to: appState.settingsManager)
+            var remainingPatch = patch
+            let requestedAnalyticsEnabled = remainingPatch.removeValue(forKey: "analyticsEnabled") as? Bool
+            let requestedBetaUpdates = remainingPatch.removeValue(forKey: "betaUpdates") as? Bool
+            Self.applySettingsPatch(remainingPatch, to: appState.settingsManager)
+            if let enabled = requestedAnalyticsEnabled {
+                appState.setAnalyticsEnabled(enabled)
+            }
+            if let enabled = requestedBetaUpdates {
+                appState.setBetaTesterEnabled(enabled)
+            }
             let detected = await appState.calendarHintSource.currentUserEmails()
             if let rawSelfEmails = patch["selfEmails"] as? [String] {
                 try OrganizationStore.shared.replaceSelfEmails(
@@ -466,6 +488,9 @@ extension WebUIBridge {
             if (patch["meetingVoiceprintLearningEnabled"] as? Bool == true)
                 || (patch["meetingRecordingEnabled"] as? Bool == true) {
                 SpeakerModelDownloadTracker.shared.ensureAllDownloaded()
+            }
+            if patch.keys.contains("transcriptionLanguage") || patch.keys.contains("primedLanguages") {
+                appState.handleLanguageSettingsChanged()
             }
             return fullSettings(appState: appState, detectedSelfEmails: detected)
 
@@ -788,6 +813,10 @@ extension WebUIBridge {
                     secret = nil
                 } else if !draftSecretTrimmed.isEmpty {
                     secret = draft.secret
+                } else if let sid = draft.pairingSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !sid.isEmpty,
+                          let pairedSecret = appState.commandPairingCoordinator.peekPairingSecret(sessionId: sid, forWebhookURL: draft.url) {
+                    secret = pairedSecret
                 } else if !originChanged, let existing {
                     secret = CommandWebhookSecretStore.read(for: existing.id)
                 } else {
@@ -851,17 +880,20 @@ extension WebUIBridge {
             let p = try BridgeParams.decode(CommandPairingStartParams.self, from: params, errorDescription: "commands.pairing.start needs preset")
             let preset = CommandWebhookPreset(rawValue: p.preset) ?? .custom
             let sessionInfo = try await appState.commandPairingCoordinator.startPairing(preset: preset)
+            let preferCallbackLink = !CommandPairingCoordinator.deepLinkTargetsCurrentBundle()
             let fullInstructions = CommandPairingCoordinator.buildAgentSetupInstructions(
                 preset: preset,
                 callbackURL: sessionInfo.callbackUrl,
                 deepLinkURL: sessionInfo.deepLinkUrl,
-                compact: false
+                compact: false,
+                preferCallbackLink: preferCallbackLink
             )
             let compactInstructions = CommandPairingCoordinator.buildAgentSetupInstructions(
                 preset: preset,
                 callbackURL: sessionInfo.callbackUrl,
                 deepLinkURL: sessionInfo.deepLinkUrl,
-                compact: true
+                compact: true,
+                preferCallbackLink: preferCallbackLink
             )
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -905,7 +937,7 @@ extension WebUIBridge {
             )
 
         case "commands.pairing.pending":
-            return CommandPairingPendingResponse(pending: appState.commandPairingCoordinator.pendingPairing())
+            return appState.commandPairingCoordinator.pendingPairingState()
 
         case "commands.pairing.cancel":
             let p = (try? BridgeParams.decode(CommandPairingCancelParams.self, from: params)) ?? CommandPairingCancelParams(sessionId: nil)
@@ -1141,6 +1173,7 @@ extension WebUIBridge {
             overlayMode: settings.overlayMode.rawValue,
             dictationIndicatorStyle: settings.dictationIndicatorStyle.rawValue,
             bottomPillLayout: settings.bottomPillLayout.rawValue,
+            glassPillClearGlass: settings.glassPillClearGlass,
             glassOrbSize: settings.glassOrbSize.rawValue,
             glassOrbTint: settings.glassOrbTint.rawValue,
             glassOrbOpacity: settings.glassOrbOpacity,
@@ -1218,7 +1251,8 @@ extension WebUIBridge {
             aiCommandDefaultFolder: settings.aiCommandDefaultFolder,
             aiCommandFolderBindings: settings.aiCommandFolderBindings,
             aiCommandReplyMode: settings.aiCommandReplyMode.rawValue,
-            welcomeCardsDismissed: settings.welcomeCardsDismissed
+            welcomeCardsDismissed: settings.welcomeCardsDismissed,
+            primedLanguages: settings.primedLanguages
         )
     }
 
@@ -1265,6 +1299,7 @@ extension WebUIBridge {
         if let raw = patch["bottomPillLayout"] as? String, let layout = BottomPillLayout(rawValue: raw) {
             settings.bottomPillLayout = layout
         }
+        if let v = patch["glassPillClearGlass"] as? Bool { settings.glassPillClearGlass = v }
         if let raw = patch["glassOrbSize"] as? String, let size = GlassOrbSize(rawValue: raw) {
             settings.glassOrbSize = size
         }
@@ -1314,8 +1349,11 @@ extension WebUIBridge {
         if let v = patch["liveTranscriptPreviewEnabled"] as? Bool { settings.liveTranscriptPreviewEnabled = v }
         if let v = patch["liveFieldStreamingEnabled"] as? Bool { settings.liveFieldStreamingEnabled = v }
         if let raw = patch["transcriptionLanguage"] as? String {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !trimmed.isEmpty { settings.transcriptionLanguage = trimmed }
+        }
+        if let rawList = patch["primedLanguages"] as? [String] {
+            settings.primedLanguages = SettingsManager.normalizePrimedLanguages(rawList)
         }
         if let selectionRaw = patch["microphoneSelection"] as? String {
             let trimmed = selectionRaw.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -34,27 +34,84 @@ struct StatusItemAppearance {
     }
 }
 
-/// The menu bar icon: the app icon's rounded diamond, drawn as a vector so it
-/// is crisp at every scale and sits in the menu bar like the system's icons.
+/// The menu bar icon: Resonant's dot burst, drawn as a vector template so it
+/// adapts cleanly to dark, light, and translucent menu bars at every scale.
 ///
-/// - It fills its whole 15pt box (no transparent margin), so the gap to the
-///   neighbouring icons is the system's own status item padding.
-/// - It is centred as drawn. A diamond is symmetric, so no optical nudge.
-/// - 15pt with a 1.6pt stroke matches the size and weight of the system
-///   icons beside it (Wi-Fi, Spotlight) and the app icon's proportions.
-/// - Recording fills the same outline, so the icon never changes size.
+/// Design-engineer geometry & positioning:
+/// - Canvas is `16 × 18 pt` so `midX = 8 pt` aligns on exact integer pixels at
+///   both 1× and 2×, leaving a subtle `0.5 pt` horizontal margin around the
+///   `15 pt` glyph while letting `NSStatusBar`'s variable-length padding govern
+///   the rhythm beside Wi-Fi and Control Center.
+/// - Idle (`filled: false`) uses the minimal 7-dot 2-ring small burst (`1 + 6`)
+///   at `15 pt` diameter across every backing scale, matching `AppIcon.icns` at
+///   16/32 px, the Windows tray icons, and the recording cutout.
+/// - Recording (`filled: true`) flips to a `15 × 15 pt` rounded squircle badge
+///   (`cornerRadius: 3.6 pt`) with the 7-dot small burst knocked out via
+///   `.evenOdd` winding, matching solid glyphs without changing status-item width.
+/// - Both states center on `(midX, midY)` (`opticalVerticalOffset = 0`) so the
+///   glyph shares the vertical center axis of neighboring macOS menu bar icons.
 enum StatusItemGlyph {
-    static let size = NSSize(width: 15, height: 15)
-    static let lineWidth: CGFloat = 1.6
-    /// Corner radius on the stroke's centre line; matches the app icon's soft tips.
-    static let cornerRadius: CGFloat = 1.6
+    struct Ring: Equatable {
+        let distance: CGFloat
+        let count: Int
+        let radius: CGFloat
+        let alpha: CGFloat
+    }
+
+    static let size = NSSize(width: 16, height: 18)
+    static let burstDiameter: CGFloat = 15
+    static let tileSide: CGFloat = 15
+    static let tileCornerRadius: CGFloat = 3.6
+    static let opticalVerticalOffset: CGFloat = 0
+
+    static let idleRings: [Ring] = [
+        Ring(distance: 0, count: 1, radius: 0.45, alpha: 1.00),
+        Ring(distance: 1.0, count: 6, radius: 0.295, alpha: 0.85),
+    ]
+
+    static let tileCutoutRings: [Ring] = [
+        Ring(distance: 0, count: 1, radius: 0.46, alpha: 1.00),
+        Ring(distance: 1.0, count: 6, radius: 0.30, alpha: 1.00),
+    ]
 
     static func image(filled: Bool) -> NSImage {
         let image = NSImage(size: size, flipped: false) { rect in
-            let path = diamond(in: rect)
-            NSColor.black.set()
-            if filled { path.fill() }
-            path.stroke()
+            let fit = min(rect.width / size.width, rect.height / size.height)
+            let center = NSPoint(x: rect.midX, y: rect.midY - opticalVerticalOffset * fit)
+
+            if filled {
+                let side = tileSide * fit
+                let tileRect = NSRect(
+                    x: center.x - side / 2,
+                    y: center.y - side / 2,
+                    width: side,
+                    height: side
+                )
+                let path = NSBezierPath(
+                    roundedRect: tileRect,
+                    xRadius: tileCornerRadius * fit,
+                    yRadius: tileCornerRadius * fit
+                )
+                let maxExtent = tileCutoutRings.map { $0.distance + $0.radius }.max() ?? 1
+                let unit = (side * 0.37) / maxExtent
+                for ring in tileCutoutRings {
+                    for dotRect in dotRects(around: center, unit: unit, ring: ring) {
+                        path.appendOval(in: dotRect)
+                    }
+                }
+                path.windingRule = .evenOdd
+                NSColor.black.setFill()
+                path.fill()
+            } else {
+                let maxExtent = idleRings.map { $0.distance + $0.radius }.max() ?? 1
+                let unit = (burstDiameter * fit / 2) / maxExtent
+                for ring in idleRings {
+                    NSColor.black.withAlphaComponent(ring.alpha).setFill()
+                    for dotRect in dotRects(around: center, unit: unit, ring: ring) {
+                        NSBezierPath(ovalIn: dotRect).fill()
+                    }
+                }
+            }
             return true
         }
         image.isTemplate = true
@@ -62,19 +119,13 @@ enum StatusItemGlyph {
         return image
     }
 
-    /// A rounded square turned 45°, sized so its outer edge (stroke included)
-    /// touches all four sides of `rect`.
-    static func diamond(in rect: NSRect) -> NSBezierPath {
-        let half = min(rect.width, rect.height) / 2
-        // Outer tip distance from centre = (side/2 − r)·√2 + r + lineWidth/2.
-        let sideHalf = (half - cornerRadius - lineWidth / 2) / 2.squareRoot() + cornerRadius
-        let square = NSRect(x: -sideHalf, y: -sideHalf, width: sideHalf * 2, height: sideHalf * 2)
-        let path = NSBezierPath(roundedRect: square, xRadius: cornerRadius, yRadius: cornerRadius)
-        var transform = AffineTransform(rotationByDegrees: 45)
-        transform.append(AffineTransform(translationByX: rect.midX, byY: rect.midY))
-        path.transform(using: transform)
-        path.lineWidth = lineWidth
-        path.lineJoinStyle = .round
-        return path
+    private static func dotRects(around center: NSPoint, unit: CGFloat, ring: Ring) -> [NSRect] {
+        let radius = ring.radius * unit
+        return (0..<ring.count).map { index in
+            let angle = (CGFloat(index) / CGFloat(ring.count)) * .pi * 2 + .pi / 2
+            let x = center.x + cos(angle) * ring.distance * unit
+            let y = center.y + sin(angle) * ring.distance * unit
+            return NSRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
+        }
     }
 }

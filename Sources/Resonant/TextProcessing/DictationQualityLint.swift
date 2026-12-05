@@ -297,6 +297,7 @@ enum DictationQualityLint {
     /// the pipeline's repairs and the same word-boundary check as a stage.
     static func applyLocalRepairs(
         to text: String,
+        original: String? = nil,
         policy: DictationQualityPolicy,
         language: String? = nil,
         knownTerms: [String] = []
@@ -307,7 +308,7 @@ enum DictationQualityLint {
         repaired = CollapsedRunRepair.repair(repaired, language: language, knownTerms: knownTerms)
         repaired = FragmentedWordRepair.repair(repaired, language: language)
         repaired = repairNumericIdioms(repaired)
-        repaired = stripAssistantArtifactLabels(repaired)
+        repaired = stripAssistantArtifactLabels(repaired, original: original)
         return WordBoundaryGuard.restore(
             before: text,
             after: repaired,
@@ -374,13 +375,27 @@ enum DictationQualityLint {
         return repaired
     }
 
-    private static func stripAssistantArtifactLabels(_ text: String) -> String {
-        let stripped = text.replacingOccurrences(
-            of: #"(?is)^\s*(?:here(?:'s| is)\s+(?:the|a|your)\s+(?:cleaned|corrected|edited|revised|final)\s+(?:message|text|email|version)|cleaned text|cleaned message|final version)\s*[:\n]\s*"#,
-            with: "",
-            options: [.regularExpression]
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        return stripped.isEmpty ? text : stripped
+    private static let assistantArtifactLabelPattern =
+        #"(?is)^\s*(?:here(?:['’]s| is)\s+(?:the|a|your)\s+(?:cleaned|corrected|edited|revised|final)\s+(?:message|text|email|version)|cleaned text|cleaned message|final version)\s*[:\n]\s*"#
+
+    private static func stripAssistantArtifactLabels(_ text: String, original: String? = nil) -> String {
+        guard let regex = try? NSRegularExpression(pattern: assistantArtifactLabelPattern) else {
+            return text
+        }
+        let nsText = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)) else {
+            return text
+        }
+        let matchedPrefix = nsText.substring(with: match.range)
+        let stripped = nsText.substring(from: NSMaxRange(match.range))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return text }
+        if let original,
+           CloudProcessingSupport.speakerOwnsLeadingEditorialPrefix(matchedPrefix, original: original),
+           !CloudProcessingSupport.isDuplicatedEditorialPrefix(matchedPrefix, tail: stripped, original: original) {
+            return text
+        }
+        return stripped
     }
 
     private static func containsMalformedEmailClosing(_ text: String) -> Bool {
@@ -407,8 +422,17 @@ enum DictationQualityLint {
     }
 
     private static func containsAssistantArtifact(_ text: String, original: String) -> Bool {
-        let artifactPattern = #"(?is)^\s*(?:here(?:'s| is)\s+(?:the|a|your)\s+(?:cleaned|corrected|edited|revised|final)\s+(?:message|text|email|version)|cleaned text:|cleaned message:|final version:)"#
-        return text.matches(artifactPattern) && !original.matches(artifactPattern)
+        let artifactPattern = #"(?is)^\s*(?:here(?:['’]s| is)\s+(?:the|a|your)\s+(?:cleaned|corrected|edited|revised|final)\s+(?:message|text|email|version)|cleaned text:|cleaned message:|final version:)"#
+        guard let regex = try? NSRegularExpression(pattern: artifactPattern) else {
+            return false
+        }
+        let nsText = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)) else {
+            return false
+        }
+        let matchedPrefix = nsText.substring(with: match.range)
+        return !original.matches(artifactPattern)
+            && !CloudProcessingSupport.speakerOwnsLeadingEditorialPrefix(matchedPrefix, original: original)
     }
 
     private static func shouldStructureLongText(

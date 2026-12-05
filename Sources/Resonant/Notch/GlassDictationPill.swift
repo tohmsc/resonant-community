@@ -1,0 +1,2869 @@
+import AppKit
+import os
+import SwiftUI
+
+// The Bottom Pill's "Glass" layout: who made the speech model on the left,
+// a waveform that follows your voice in the middle, the state on the right.
+//
+// One geometry: every size is the one before it divided by the golden ratio
+// (34 · 21 · 13 · 8), and the disc sits 6.5 from the edge so its curve shares
+// a centre with the pill's (17 = 10.5 + 6.5).
+
+enum GlassPillMetrics {
+    static let height: CGFloat = 34
+    static let disc: CGFloat = 21
+    static let glyph: CGFloat = 13
+    static let gap: CGFloat = 8
+    static let inset: CGFloat = 6.5
+    static let cornerRadius: CGFloat = 17
+
+    static let barCount = 15
+    static let barWidth: CGFloat = 2
+    static let barGap: CGFloat = 3
+    static let barRest: CGFloat = 2
+    static let barMax: CGFloat = 20
+
+    /// 15 bars, 2 wide, 3 apart: 72, with half a point of air either side,
+    /// which brings the listening pill to 144 (34 × φ³).
+    static let barsWidth = CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * barGap
+    static let barsInset: CGFloat = 0.5
+    static let waveformWidth = barsWidth + 2 * barsInset
+    static let listeningWidth = 2 * inset + 2 * disc + 2 * gap + waveformWidth
+    /// While the model works the bars run out under a fade, so the pill is
+    /// 89 wide (the listening pill's 144 divided by the golden ratio).
+    static let workingWaveformWidth: CGFloat = 41.5
+    static let workingTrailingPadding: CGFloat = 5.5
+}
+
+/// Who made the active speech model. Drives the logo in the pill's disc and
+/// the colour the waveform picks up at its tips.
+enum SpeechModelVendor: String, CaseIterable, Sendable {
+    case nvidia
+    case cohere
+    case apple
+    case qwen
+    /// FluidAudio's own models (Bark).
+    case fluid
+    /// No model, or a maker with no mark here: a neutral glyph.
+    case unknown
+
+    /// Same mapping as the Models screen (`WebUIBridge.modelMaker`), so the
+    /// pill and Settings always show the same maker for a model.
+    @MainActor
+    static func resolve(modelID: String?) -> SpeechModelVendor {
+        guard let modelID, !modelID.isEmpty else { return .unknown }
+        return SpeechModelVendor(rawValue: WebUIBridge.modelMaker(forModelID: modelID)) ?? .unknown
+    }
+
+    var displayName: String? {
+        switch self {
+        case .nvidia: "NVIDIA"
+        case .cohere: "Cohere"
+        case .apple: "Apple"
+        case .qwen: "Qwen"
+        case .fluid: "FluidAudio"
+        case .unknown: nil
+        }
+    }
+
+    /// The maker's colour as 0x RRGGBB: the tint the tips of tall bars pick
+    /// up. Taken from each mark (NVIDIA's green a step lighter so it reads on
+    /// the dark glass, Cohere's coral dot, Qwen's violet, FluidAudio's sky).
+    /// Apple has no colour of its own, and no model none: Resonant's orange.
+    var accentHex: UInt32 {
+        switch self {
+        case .nvidia: 0x8FD400
+        case .cohere: 0xFF7759
+        case .qwen: 0x9A96FF
+        case .fluid: 0x38BDF8
+        case .apple, .unknown: Self.resonantOrangeHex
+        }
+    }
+
+    static let resonantOrangeHex: UInt32 = 0xEE6A3A
+    static let resonantOrange = color(resonantOrangeHex)
+
+    /// The colour loud bars show at their tips.
+    var accent: Color { Self.color(accentHex) }
+
+    static func color(_ hex: UInt32) -> Color {
+        Color(
+            red: Double((hex >> 16) & 0xFF) / 255,
+            green: Double((hex >> 8) & 0xFF) / 255,
+            blue: Double(hex & 0xFF) / 255
+        )
+    }
+
+    /// One-colour marks are drawn in this colour; nil keeps the mark's own colours.
+    var logoFill: Color? {
+        switch self {
+        case .nvidia: Color(red: 0x76 / 255, green: 0xB9 / 255, blue: 0x00 / 255)
+        case .qwen: Color(red: 0x8F / 255, green: 0x8B / 255, blue: 0xFF / 255)
+        case .apple, .unknown: .white
+        case .cohere, .fluid: nil
+        }
+    }
+
+    /// How wide the mark's ink runs inside the 21 disc, at its widest.
+    /// Wide, airy marks run larger and compact, solid ones smaller, so they
+    /// carry the same weight.
+    var logoSize: CGFloat {
+        switch self {
+        case .nvidia: 15
+        case .qwen: 13
+        case .fluid: 13
+        case .unknown: 11
+        case .cohere, .apple: 12
+        }
+    }
+
+    /// The maker's mark as SVG in a 24 × 24 box, the same drawings as
+    /// `WebUI/src/components/BrandLogos.tsx`. Apple's comes from SF Symbols.
+    fileprivate var svgBody: String? {
+        switch self {
+        case .nvidia:
+            #"<path d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z"/>"#
+        case .cohere:
+            ##"<path d="M8.1 14.3c.7 0 2.1 0 4-.8 2.2-.9 6.6-2.6 9.8-4.3C24.1 8 25 5 22.8 2.5 21.6 1.1 19.8.8 17.5.8H8.4C4.6.8 1.6 3.9 1.6 7.6s2.9 6.7 6.5 6.7Z" fill="#39594D"/><path d="M9.6 18.9c0-1.8 1.1-3.4 2.8-4.1l3.4-1.4c3.5-1.4 7.3 1.1 7.3 4.9 0 2.9-2.4 5.3-5.3 5.3h-3.7c-2.5 0-4.5-2.1-4.5-4.7Z" fill="#D18EE2"/><circle cx="4.9" cy="19.2" r="3.9" fill="#FF7759"/>"##
+        case .fluid:
+            ##"<path d="M12 2.5c3.4 4 5.6 7.1 5.6 10a5.6 5.6 0 0 1-11.2 0c0-2.9 2.2-6 5.6-10Z" fill="#0EA5E9"/><path d="M2.5 15.5c1.6 0 1.6-2 3.2-2s1.6 2 3.2 2 1.6-2 3.1-2 1.6 2 3.2 2 1.6-2 3.2-2 1.6 2 3.1 2" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>"##
+        case .qwen:
+            #"<path d="M23.919 14.545 20.817 9.17l1.47-2.544a.56.56 0 0 0 0-.566l-1.633-2.83a.57.57 0 0 0-.49-.283h-6.207L12.487.402a.57.57 0 0 0-.49-.284H8.732a.56.56 0 0 0-.49.284L5.139 5.775h-2.94a.56.56 0 0 0-.49.284L.077 8.887a.56.56 0 0 0 0 .567L3.18 14.83l-1.47 2.545a.56.56 0 0 0 0 .566l1.634 2.83a.57.57 0 0 0 .49.283h6.205l1.47 2.545a.57.57 0 0 0 .49.284h3.266a.57.57 0 0 0 .49-.284l3.104-5.375h2.94a.57.57 0 0 0 .49-.283l1.634-2.828a.55.55 0 0 0-.004-.568M8.733.686l1.634 2.828-1.634 2.828H21.8L20.164 9.17H7.425L5.63 6.06Zm1.306 19.801-6.205-.002 1.634-2.83h3.265L2.201 6.344h3.267q3.182 5.517 6.367 11.032zm10.124-5.66L18.53 12l-6.532 11.315-1.634-2.83c2.129-3.673 4.25-7.351 6.373-11.028h3.592l3.102 5.374z"/>"#
+        case .apple, .unknown:
+            nil
+        }
+    }
+
+    /// FluidAudio's wave is white and runs past its drop, so on light glass
+    /// its ends would be lost: there the wave is dark sky outside the drop
+    /// and white inside it. Same geometry, so it sits in the same place.
+    fileprivate var lightGlassSVGBody: String? {
+        guard self == .fluid else { return nil }
+        let drop = "M12 2.5c3.4 4 5.6 7.1 5.6 10a5.6 5.6 0 0 1-11.2 0c0-2.9 2.2-6 5.6-10Z"
+        let wave = "M2.5 15.5c1.6 0 1.6-2 3.2-2s1.6 2 3.2 2 1.6-2 3.1-2 1.6 2 3.2 2 1.6-2 3.2-2 1.6 2 3.1 2"
+        return ##"<defs><clipPath id="drop"><path d="\##(drop)"/></clipPath></defs><path d="\##(drop)" fill="#0EA5E9"/><path d="\##(wave)" fill="none" stroke="#075985" stroke-width="1.6" stroke-linecap="round"/><path d="\##(wave)" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" clip-path="url(#drop)"/>"##
+    }
+
+    /// The mark with its ink measured, so the disc can centre it on what
+    /// the eye reads as its middle. Every maker goes through the same path.
+    /// `onLightGlass` asks for the drawing that reads on light glass, for
+    /// the marks that have one.
+    @MainActor
+    func artwork(onLightGlass: Bool = false) -> GlassPillMarkArtwork? {
+        let lightBody = onLightGlass ? lightGlassSVGBody : nil
+        if lightBody != nil, let cached = Self.lightGlassArtworkCache[self] { return cached }
+        if lightBody == nil, let cached = Self.artworkCache[self] { return cached }
+        let image: NSImage?
+        var isTemplate = logoFill != nil
+        if let svgBody = lightBody ?? svgBody {
+            let svg = #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">\#(svgBody)</svg>"#
+            image = NSImage(data: Data(svg.utf8))
+        } else {
+            let symbol = self == .apple ? "apple.logo" : "waveform"
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 48, weight: .medium))
+            isTemplate = true
+        }
+        guard let image, let artwork = GlassPillMarkArtwork(image: image, isTemplate: isTemplate) else { return nil }
+        if lightBody != nil {
+            Self.lightGlassArtworkCache[self] = artwork
+        } else {
+            Self.artworkCache[self] = artwork
+        }
+        return artwork
+    }
+
+    @MainActor private static var artworkCache: [SpeechModelVendor: GlassPillMarkArtwork] = [:]
+    @MainActor private static var lightGlassArtworkCache: [SpeechModelVendor: GlassPillMarkArtwork] = [:]
+}
+
+// MARK: - Clear glass (beta)
+
+/// What the pill's glass is made of.
+enum GlassPillSurfaceStyle: String, CaseIterable, Sendable {
+    /// Clear glass over our own warm ink: white marks, whatever is behind.
+    case dark
+    /// Clear glass with almost nothing over it. The ink follows the
+    /// system's appearance: dark by day, white by night.
+    case clear
+}
+
+/// Whether the pill is drawn on clear glass. Off unless one of these says
+/// otherwise, nearest first: the `RESONANT_GLASS_CLEAR` environment
+/// variable, the Settings toggle, a PostHog flag.
+enum GlassPillFeatureFlag {
+    static let defaultsKey = "glassPillClearGlass"
+    static let envKey = "RESONANT_GLASS_CLEAR"
+    static let postHogFlagKey = "glass_pill_clear_glass"
+
+    /// - Parameters:
+    ///   - localValue: The Settings toggle.
+    ///   - hasExplicitLocalValue: The toggle has been used on this Mac, so
+    ///     it decides both ways. Before that only a `true` counts.
+    ///   - remoteFlag: The PostHog flag's value: a Bool, or a variant name.
+    static func resolveSurfaceStyle(
+        localValue: Bool,
+        hasExplicitLocalValue: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        remoteFlag: Any? = nil
+    ) -> GlassPillSurfaceStyle {
+        if let forced = environmentOverride(in: environment) { return forced }
+        if hasExplicitLocalValue { return localValue ? .clear : .dark }
+        if localValue { return .clear }
+        return remoteAsksForClear(remoteFlag) ? .clear : .dark
+    }
+
+    static func environmentOverride(in environment: [String: String]) -> GlassPillSurfaceStyle? {
+        guard let raw = environment[envKey] else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes": return .clear
+        case "0", "false", "no": return .dark
+        default: return nil
+        }
+    }
+
+    static func remoteAsksForClear(_ flag: Any?) -> Bool {
+        if let variant = flag as? String {
+            return ["clear", "true"].contains(variant.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+        return flag as? Bool == true
+    }
+
+    /// The one variable this reads, kept from launch: the environment does
+    /// not change while the app runs, and the pill asks on every redraw.
+    private static let processEnvironment: [String: String] =
+        ProcessInfo.processInfo.environment[envKey].map { [envKey: $0] } ?? [:]
+
+    @MainActor
+    static func surfaceStyle(settings: SettingsManager) -> GlassPillSurfaceStyle {
+        let localValue = settings.glassPillClearGlass
+        let hasExplicitLocalValue = settings.hasExplicitGlassPillClearGlassPreference
+        // The remote flag is only asked when nothing nearer has decided.
+        let decidedHere = environmentOverride(in: processEnvironment) != nil || hasExplicitLocalValue || localValue
+        return resolveSurfaceStyle(
+            localValue: localValue,
+            hasExplicitLocalValue: hasExplicitLocalValue,
+            environment: processEnvironment,
+            remoteFlag: decidedHere ? nil : AnalyticsManager.shared.getFeatureFlag(postHogFlagKey)
+        )
+    }
+}
+
+/// Every colour the pill and its menus are drawn in, in one place. The
+/// surface decides which: white ink on dark glass (the default, and exactly
+/// what the pill has always used), or on clear glass ink that follows the
+/// system's appearance.
+struct GlassPillPalette: Equatable, Sendable {
+    enum Kind: String, Sendable {
+        case darkHud
+        case clearLight
+        case clearDark
+    }
+
+    let kind: Kind
+
+    /// The ink at full strength. States dim it (`ink.opacity(…)`).
+    let ink: Color
+    /// A message, your words, a status.
+    let primary: Color
+    let rowTitle: Color
+    let rowTitleSelected: Color
+    /// A row's detail, a note under the rows.
+    let detail: Color
+    /// How to stop, shown where your words will be.
+    let hint: Color
+    let timer: Color
+    let check: Color
+    let micSelected: Color
+    let micUnselected: Color
+    /// A mode's symbol in the left disc.
+    let symbol: Color
+    let rowHover: Color
+
+    /// The disc's well: its floor, the shadow under its top lip, and the
+    /// light caught by its bottom rim.
+    let wellFill: Color
+    let wellShadow: Color
+    let wellRim: Color
+
+    /// A waveform bar, before the maker's colour at its tips.
+    let bar: Color
+    /// The waveform at rest is the ink at the view's own opacity times this.
+    let restingBarStrength: Double
+
+    /// A fallback mic, a hint in place of the waveform.
+    let warning: Color
+    /// The triangle of a problem.
+    let hazard: Color
+
+    let fixText: Color
+    let fixFill: Color
+    let fixFillHover: Color
+    let fixBorder: Color
+
+    let progressLabel: Color
+    let progressTrack: Color
+    let progressFill: Color
+
+    func restingBar(opacity: Double) -> Color {
+        ink.opacity(opacity * restingBarStrength)
+    }
+
+    /// The warm near-black the pill's dark glass is made of, as ink.
+    static let warmInk = SpeechModelVendor.color(0x141312)
+
+    static func resolve(surfaceStyle: GlassPillSurfaceStyle, colorScheme: ColorScheme) -> GlassPillPalette {
+        switch surfaceStyle {
+        case .dark: .darkHud
+        case .clear: colorScheme == .light ? .clearLight : .clearDark
+        }
+    }
+
+    /// White on warm ink: the values the pill shipped with.
+    static let darkHud = GlassPillPalette(
+        kind: .darkHud,
+        ink: .white,
+        primary: .white.opacity(0.92),
+        rowTitle: .white.opacity(0.8),
+        rowTitleSelected: .white.opacity(0.96),
+        detail: .white.opacity(0.5),
+        hint: .white.opacity(0.62),
+        timer: .white.opacity(0.60),
+        check: .white.opacity(0.9),
+        micSelected: .white.opacity(0.9),
+        micUnselected: .white.opacity(0.55),
+        symbol: .white.opacity(0.86),
+        rowHover: .white.opacity(0.12),
+        wellFill: .black.opacity(0.34),
+        wellShadow: .black.opacity(0.6),
+        wellRim: .white.opacity(0.2),
+        bar: .white.opacity(0.94),
+        restingBarStrength: 1,
+        warning: Color(red: 1, green: 0xB2 / 255, blue: 0x3E / 255),
+        hazard: SpeechModelVendor.resonantOrange,
+        fixText: .white,
+        fixFill: .white.opacity(0.13),
+        fixFillHover: .white.opacity(0.2),
+        fixBorder: .white.opacity(0.18),
+        progressLabel: .white.opacity(0.6),
+        progressTrack: .white.opacity(0.14),
+        progressFill: .white.opacity(0.9)
+    )
+
+    /// Clear glass by day: warm ink, and colours deep enough to read on it.
+    static let clearLight = GlassPillPalette(
+        kind: .clearLight,
+        ink: warmInk,
+        primary: warmInk.opacity(0.92),
+        rowTitle: warmInk.opacity(0.74),
+        rowTitleSelected: warmInk.opacity(0.94),
+        detail: warmInk.opacity(0.52),
+        hint: warmInk.opacity(0.52),
+        timer: warmInk.opacity(0.52),
+        check: warmInk.opacity(0.88),
+        micSelected: warmInk.opacity(0.88),
+        micUnselected: warmInk.opacity(0.52),
+        symbol: warmInk.opacity(0.86),
+        rowHover: warmInk.opacity(0.075),
+        wellFill: .black.opacity(0.055),
+        wellShadow: .black.opacity(0.16),
+        wellRim: .white.opacity(0.85),
+        bar: warmInk.opacity(0.84),
+        restingBarStrength: 0.28 / 0.34,
+        warning: SpeechModelVendor.color(0xD97A00),
+        hazard: SpeechModelVendor.color(0xD97A00),
+        fixText: warmInk,
+        fixFill: warmInk.opacity(0.09),
+        fixFillHover: warmInk.opacity(0.15),
+        fixBorder: warmInk.opacity(0.14),
+        progressLabel: warmInk.opacity(0.62),
+        progressTrack: warmInk.opacity(0.12),
+        progressFill: warmInk.opacity(0.86)
+    )
+
+    /// Clear glass by night: white ink, a shallower well.
+    static let clearDark = GlassPillPalette(
+        kind: .clearDark,
+        ink: .white,
+        primary: .white.opacity(0.96),
+        rowTitle: .white.opacity(0.8),
+        rowTitleSelected: .white.opacity(0.96),
+        detail: .white.opacity(0.55),
+        hint: .white.opacity(0.55),
+        timer: .white.opacity(0.55),
+        check: .white.opacity(0.9),
+        micSelected: .white.opacity(0.9),
+        micUnselected: .white.opacity(0.55),
+        symbol: .white.opacity(0.86),
+        rowHover: .white.opacity(0.14),
+        wellFill: .black.opacity(0.24),
+        wellShadow: .black.opacity(0.45),
+        wellRim: .white.opacity(0.28),
+        bar: .white.opacity(0.94),
+        restingBarStrength: 1,
+        warning: Color(red: 1, green: 0xB2 / 255, blue: 0x3E / 255),
+        hazard: SpeechModelVendor.resonantOrange,
+        fixText: .white,
+        fixFill: .white.opacity(0.16),
+        fixFillHover: .white.opacity(0.24),
+        fixBorder: .white.opacity(0.2),
+        progressLabel: .white.opacity(0.6),
+        progressTrack: .white.opacity(0.14),
+        progressFill: .white.opacity(0.9)
+    )
+}
+
+private struct GlassPillPaletteKey: EnvironmentKey {
+    static let defaultValue = GlassPillPalette.darkHud
+}
+
+extension EnvironmentValues {
+    /// The colours the Glass pill's parts draw in. Dark glass unless the
+    /// pill says otherwise.
+    var glassPillPalette: GlassPillPalette {
+        get { self[GlassPillPaletteKey.self] }
+        set { self[GlassPillPaletteKey.self] = newValue }
+    }
+}
+
+extension SpeechModelVendor {
+    /// The maker's colour deep enough to read on light glass.
+    var lightGlassAccentHex: UInt32 {
+        switch self {
+        case .nvidia: 0x558A00
+        case .cohere: 0xE05436
+        case .qwen: 0x6258E0
+        case .fluid: 0x0284C7
+        case .apple, .unknown: 0xD95324
+        }
+    }
+
+    /// The colour loud bars show at their tips, on this palette's glass.
+    func accent(for palette: GlassPillPalette) -> Color {
+        palette.kind == .clearLight ? Self.color(lightGlassAccentHex) : accent
+    }
+
+    /// What a one-colour mark is drawn in on this palette's glass; nil
+    /// keeps the mark's own colours.
+    func logoFill(for palette: GlassPillPalette) -> Color? {
+        guard palette.kind == .clearLight else { return logoFill }
+        switch self {
+        case .nvidia, .qwen: return Self.color(lightGlassAccentHex)
+        case .apple, .unknown: return palette.ink
+        case .cohere, .fluid: return nil
+        }
+    }
+}
+
+/// A mark and where its ink is. A logo's box is rarely centred on its ink
+/// (Apple's leaf, the FluidAudio wave, NVIDIA's eye to one side), so the
+/// disc centres the ink itself: halfway between the middle of its bounds and
+/// its centre of mass, which is where a mark looks centred in a circle.
+struct GlassPillMarkArtwork {
+    let image: NSImage
+    let isTemplate: Bool
+    /// The ink's bounds in the image, 0…1, origin top left.
+    let inkBounds: CGRect
+    /// The ink's centre of mass, 0…1, origin top left.
+    let inkCentroid: CGPoint
+
+    var opticalCentre: CGPoint {
+        CGPoint(x: (inkBounds.midX + inkCentroid.x) / 2, y: (inkBounds.midY + inkCentroid.y) / 2)
+    }
+
+    init?(image: NSImage, isTemplate: Bool) {
+        guard image.size.width > 0, image.size.height > 0 else { return nil }
+        let height = 96
+        let width = max(1, Int((CGFloat(height) * image.size.width / image.size.height).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32
+        ), let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        image.draw(in: NSRect(x: 0, y: 0, width: width, height: height), from: .zero, operation: .sourceOver, fraction: 1)
+        context.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+        guard let data = rep.bitmapData else { return nil }
+
+        var minX = width, minY = height, maxX = -1, maxY = -1
+        var mass = 0.0, sumX = 0.0, sumY = 0.0
+        for y in 0..<height {
+            for x in 0..<width {
+                let alpha = Double(data[(y * width + x) * 4 + 3])
+                guard alpha > 12 else { continue }
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+                mass += alpha
+                sumX += alpha * (Double(x) + 0.5)
+                sumY += alpha * (Double(y) + 0.5)
+            }
+        }
+        guard maxX >= minX, maxY >= minY, mass > 0 else { return nil }
+        image.isTemplate = isTemplate
+        self.image = image
+        self.isTemplate = isTemplate
+        inkBounds = CGRect(
+            x: CGFloat(minX) / CGFloat(width),
+            y: CGFloat(minY) / CGFloat(height),
+            width: CGFloat(maxX - minX + 1) / CGFloat(width),
+            height: CGFloat(maxY - minY + 1) / CGFloat(height)
+        )
+        inkCentroid = CGPoint(x: sumX / mass / Double(width), y: sumY / mass / Double(height))
+    }
+
+    /// How to draw the mark so its ink is `inkSize` across at its widest and
+    /// its optical centre lands on the centre of the frame it is placed in.
+    func placement(inkSize: CGFloat) -> (size: CGSize, offset: CGSize) {
+        let aspect = image.size.width / image.size.height
+        // Ink extents in units of the image's height.
+        let inkWidth = inkBounds.width * aspect
+        let inkHeight = inkBounds.height
+        let imageHeight = inkSize / max(inkWidth, inkHeight)
+        let size = CGSize(width: imageHeight * aspect, height: imageHeight)
+        let centre = opticalCentre
+        return (size, CGSize(width: (0.5 - centre.x) * size.width, height: (0.5 - centre.y) * size.height))
+    }
+}
+
+// MARK: - Surface
+
+/// The glass under the pill, and under the menu a hover grows out of it.
+/// Liquid Glass on macOS 26; before that a dark HUD material with a lit rim.
+struct GlassPillSurface: View {
+    var cornerRadius: CGFloat = GlassPillMetrics.cornerRadius
+    /// The menu on its way out of (or back into) the pill, if any.
+    var blob: GlassPillBlob? = nil
+    /// Dark glass unless the clear glass beta is on (`GlassPillFeatureFlag`).
+    var style: GlassPillSurfaceStyle = .dark
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    static var usesSystemGlass: Bool {
+        if #available(macOS 26.0, *) { return true }
+        return false
+    }
+
+    private static let ink = Color(red: 0.094, green: 0.086, blue: 0.078)
+
+    var body: some View {
+        let shape = GlassPillGooShape(cornerRadius: cornerRadius, blob: blob)
+        Group {
+            if style == .clear {
+                clearGlass(shape)
+            } else if #available(macOS 26.0, *) {
+                // Clear glass over our own dimming layer. Regular glass flips to
+                // a light surface over bright windows and a glass tint is too
+                // weak to stop it, which loses the white ink.
+                ZStack {
+                    Color.clear.glassEffect(.clear, in: shape)
+                    shape.fill(Self.ink.opacity(0.58))
+                }
+            } else {
+                ZStack {
+                    DarkHudMaterialBackground()
+                    Self.ink.opacity(0.46)
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white.opacity(0.15), location: 0),
+                            .init(color: .white.opacity(0), location: 0.48),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .clipShape(shape)
+                .overlay {
+                    shape.stroke(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white.opacity(0.8), location: 0),
+                                .init(color: .white.opacity(0.14), location: 0.28),
+                                .init(color: .white.opacity(0.03), location: 0.56),
+                                .init(color: .white.opacity(0.36), location: 1),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.75
+                    )
+                }
+            }
+        }
+        // Room for the menu, which grows out above and past the pill's sides.
+        .padding(.top, -GlassPillGooShape.topMargin)
+        .padding(.horizontal, -GlassPillGooShape.sideMargin)
+        .allowsHitTesting(false)
+    }
+
+    /// The glass with almost nothing over it: a veil thin enough to keep
+    /// what is behind, and a lit rim so the pill, its neck and its drop
+    /// keep one edge over any window.
+    @ViewBuilder
+    private func clearGlass(_ shape: GlassPillGooShape) -> some View {
+        let light = colorScheme == .light
+        if #available(macOS 26.0, *) {
+            let recipe: GlassPillClearGlass = light ? .light : .dark
+            ZStack {
+                // Clear, not regular: regular glass is milkier, and picks
+                // its own tone from what is behind it.
+                Color.clear.glassEffect(.clear, in: shape)
+                shape.fill(recipe.veil)
+                rim(shape, recipe)
+            }
+        } else {
+            let recipe: GlassPillClearGlass = light ? .legacyLight : .legacyDark
+            ZStack {
+                if light {
+                    LightHudMaterialBackground()
+                } else {
+                    DarkHudMaterialBackground()
+                }
+                recipe.veil
+            }
+            .clipShape(shape)
+            .overlay { rim(shape, recipe) }
+        }
+    }
+
+    /// The rim's light runs corner to corner across the pill and its drop
+    /// together, so the two are lit as one piece of glass at every frame.
+    private func rim(_ shape: GlassPillGooShape, _ recipe: GlassPillClearGlass) -> some View {
+        GeometryReader { proxy in
+            let lit = Self.litBounds(in: proxy.size, blob: blob)
+            let width = max(proxy.size.width, 1)
+            let height = max(proxy.size.height, 1)
+            ZStack {
+                if let edge = recipe.edge {
+                    shape.stroke(edge, lineWidth: recipe.rimWidth + 0.5)
+                }
+                shape.stroke(
+                    LinearGradient(
+                        stops: recipe.rim,
+                        startPoint: UnitPoint(x: lit.minX / width, y: lit.minY / height),
+                        endPoint: UnitPoint(x: lit.maxX / width, y: lit.maxY / height)
+                    ),
+                    lineWidth: recipe.rimWidth
+                )
+            }
+        }
+    }
+
+    /// The pill and its drop in the surface's own frame, which is larger
+    /// than the pill by the shape's margins.
+    static func litBounds(in size: CGSize, blob: GlassPillBlob?) -> CGRect {
+        let pill = CGRect(
+            x: GlassPillGooShape.sideMargin,
+            y: GlassPillGooShape.topMargin,
+            width: max(0, size.width - 2 * GlassPillGooShape.sideMargin),
+            height: max(0, size.height - GlassPillGooShape.topMargin)
+        )
+        guard let blob, blob.rise > 0.001 || blob.spread > 0.001 else { return pill }
+        return pill.union(blob.rect.offsetBy(dx: pill.minX, dy: pill.minY))
+    }
+}
+
+/// What lies over the system's glass when the pill is clear, per appearance.
+///
+/// The veils are the thinnest that keep the ink readable over the window
+/// that suits it least, measured on filmed frames (macOS 26.3): by day,
+/// dark ink over a near-black window is 5.3:1; by night, white ink over a
+/// white page is 3.6:1 (dark glass manages 5.0:1 there). Over a window of
+/// its own tone either is past 8:1. Thinner looks clearer and loses the
+/// words over the wrong window.
+struct GlassPillClearGlass: Equatable, Sendable {
+    /// Our own layer over the glass: a white veil by day, some of the
+    /// pill's ink by night.
+    var veil: Color
+    /// The lit rim, from the top leading corner round to the bottom
+    /// trailing one: bright where the light lands, and again, softer,
+    /// where it leaves.
+    var rim: [Gradient.Stop]
+    var rimWidth: CGFloat
+    /// A hairline under the rim that keeps an edge over a white window.
+    var edge: Color?
+
+    private static let ink = Color(red: 0.094, green: 0.086, blue: 0.078)
+
+    private static func rim(_ a: Double, _ b: Double, _ c: Double, _ d: Double) -> [Gradient.Stop] {
+        [
+            .init(color: .white.opacity(a), location: 0),
+            .init(color: .white.opacity(b), location: 0.28),
+            .init(color: .white.opacity(c), location: 0.56),
+            .init(color: .white.opacity(d), location: 1),
+        ]
+    }
+
+    static let light = GlassPillClearGlass(
+        veil: .white.opacity(0.38),
+        rim: rim(0.88, 0.18, 0.04, 0.52),
+        rimWidth: 0.75,
+        edge: .black.opacity(0.07)
+    )
+
+    static let dark = GlassPillClearGlass(
+        veil: ink.opacity(0.40),
+        rim: rim(0.46, 0.10, 0.02, 0.26),
+        rimWidth: 0.65,
+        edge: nil
+    )
+
+    /// macOS 14 and 15: a HUD material stands in for the glass.
+    static let legacyLight = GlassPillClearGlass(
+        veil: .white.opacity(0.42),
+        rim: rim(0.88, 0.18, 0.04, 0.52),
+        rimWidth: 0.75,
+        edge: .black.opacity(0.08)
+    )
+
+    static let legacyDark = GlassPillClearGlass(
+        veil: ink.opacity(0.22),
+        rim: rim(0.8, 0.14, 0.03, 0.36),
+        rimWidth: 0.75,
+        edge: nil
+    )
+}
+
+/// The light counterpart of `DarkHudMaterialBackground`, under the clear
+/// pill on macOS 14 and 15 when the system is in its light appearance.
+struct LightHudMaterialBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.appearance = NSAppearance(named: .aqua)
+        view.wantsLayer = true
+        view.layer?.masksToBounds = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// Where a hover menu sits relative to the pill, in the pill's own
+/// coordinates (origin at its top left, so the menu has a negative y).
+struct GlassPillMenuGeometry: Equatable, Sendable {
+    /// From the pill's series: 34 · 21 · 13 · 8 · 5. The menu floats 13
+    /// above the pill and the two are fused along the width they share,
+    /// with a waist at each end that eases out of both (see
+    /// `GlassPillGooShape.neck`).
+    static let gap: CGFloat = 13
+    static let cornerRadius: CGFloat = 13
+    static let padding: CGFloat = 5
+    static let rowHeight: CGFloat = 26
+    /// The listening pill's 144 times the golden ratio.
+    static let width: CGFloat = 233
+    static let maxRows = 5
+    /// The menu reaches past the pill's ends, far enough for the neck's
+    /// shoulder to clear the menu's own corner. Rows are inset to match, so
+    /// a row's icon lands exactly above the disc (or the mic) it grew from.
+    static let overhang = GlassPillMetrics.glyph
+    static let rowInset = GlassPillMetrics.inset + overhang - padding
+
+    let zone: GlassPillZone
+    let pillSize: CGSize
+    let menuSize: CGSize
+    /// A problem's drop sits centred over the pill, balanced, whichever
+    /// disc it grows from. Menus stay over their own disc.
+    var centred = false
+
+    /// The part of the pill the menu grows from.
+    var anchor: CGRect {
+        let disc = GlassPillMetrics.disc
+        let inset = GlassPillMetrics.inset
+        let y = (pillSize.height - disc) / 2
+        // A centred drop rises out of the pill's middle, so it is balanced
+        // at every frame and not only at rest.
+        if centred {
+            let x = inset + disc + GlassPillMetrics.gap
+            let width = max(disc, min(GlassPillMetrics.waveformWidth, pillSize.width - 2 * x))
+            return CGRect(x: (pillSize.width - width) / 2, y: y, width: width, height: disc)
+        }
+        switch zone {
+        case .model:
+            return CGRect(x: inset, y: y, width: disc, height: disc)
+        case .mic:
+            return CGRect(x: pillSize.width - inset - disc, y: y, width: disc, height: disc)
+        case .waveform:
+            let x = inset + disc + GlassPillMetrics.gap
+            let width = max(disc, min(GlassPillMetrics.waveformWidth, pillSize.width - 2 * x))
+            return CGRect(x: x, y: y, width: width, height: disc)
+        }
+    }
+
+    var menuRect: CGRect {
+        let x: CGFloat = if centred {
+            (pillSize.width - menuSize.width) / 2
+        } else {
+            switch zone {
+            case .model: -Self.overhang
+        case .mic: pillSize.width + Self.overhang - menuSize.width
+            case .waveform: anchor.midX - menuSize.width / 2
+            }
+        }
+        return CGRect(x: x, y: -(Self.gap + menuSize.height), width: menuSize.width, height: menuSize.height)
+    }
+
+    static func menuHeight(rows: Int, extra: CGFloat = 0) -> CGFloat {
+        CGFloat(max(1, min(rows, maxRows))) * rowHeight + 2 * padding + extra
+    }
+}
+
+/// Where a menu grows from and where it comes to rest, in the pill's own
+/// coordinates.
+struct GlassPillMenuPlacement: Equatable, Sendable {
+    var anchor: CGRect
+    var target: CGRect
+
+    init(anchor: CGRect, target: CGRect) {
+        self.anchor = anchor
+        self.target = target
+    }
+
+    init(_ geometry: GlassPillMenuGeometry) {
+        self.init(anchor: geometry.anchor, target: geometry.menuRect)
+    }
+
+    func mixed(with other: GlassPillMenuPlacement, _ t: CGFloat) -> GlassPillMenuPlacement {
+        func mix(_ a: CGRect, _ b: CGRect) -> CGRect {
+            CGRect(
+                x: a.minX + (b.minX - a.minX) * t,
+                y: a.minY + (b.minY - a.minY) * t,
+                width: a.width + (b.width - a.width) * t,
+                height: a.height + (b.height - a.height) * t
+            )
+        }
+        return GlassPillMenuPlacement(anchor: mix(anchor, other.anchor), target: mix(target, other.target))
+    }
+}
+
+/// One frame of the menu as a drop of the pill's glass: where it is, how
+/// far it has spread, and how hard it is being pulled.
+struct GlassPillBlob: Equatable, Sendable {
+    var placement: GlassPillMenuPlacement
+    /// 0 inside the pill, 1 at rest above it. Overshoots, then settles.
+    var rise: CGFloat
+    /// 0 the size of the part it grew from, 1 the size of the menu.
+    var spread: CGFloat
+    /// How fast it is travelling, -1…1 (up is positive). A fast drop runs
+    /// long and thin and its neck stretches.
+    var stretch: CGFloat = 0
+
+    static func settled(_ placement: GlassPillMenuPlacement, progress: CGFloat = 1) -> GlassPillBlob {
+        GlassPillBlob(placement: placement, rise: progress, spread: min(max(progress, 0), 1))
+    }
+
+    fileprivate static func mix(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat { a + (b - a) * t }
+    fileprivate static func smooth(_ t: CGFloat) -> CGFloat {
+        let t = min(max(t, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    private var spreadClamped: CGFloat { min(max(spread, 0), 1) }
+
+    /// The drop gains its height ahead of its width (it rises, then
+    /// spreads), so the row furthest from the pill is not left waiting for
+    /// the last of the spread.
+    static let heightLead: CGFloat = 1.6
+    private var tall: CGFloat { 1 - pow(1 - spreadClamped, Self.heightLead) }
+
+    /// The drop's body in pill coordinates. It hangs from its bottom edge:
+    /// speed pulls it long and thin, and landing past its rest squashes it.
+    var rect: CGRect {
+        let anchor = placement.anchor
+        let target = placement.target
+        let pull = abs(stretch)
+        let over = min(max(rise - 1, -0.2), 0.2)
+        let width = Self.mix(anchor.width, target.width, spread) * (1 - 0.12 * pull) * (1 + 0.18 * over)
+        let height = Self.mix(anchor.height, target.height, tall) * (1 + 0.14 * pull) * (1 - 0.45 * over)
+        let midX = Self.mix(anchor.midX, target.midX, spreadClamped)
+        let bottom = Self.mix(anchor.maxY, target.maxY, rise)
+        return CGRect(x: midX - width / 2, y: bottom - height, width: max(width, 1), height: max(height, 1))
+    }
+
+    /// The roundest the drop's corners get on the way: the disc's own size,
+    /// one step up the series from the menu's 13.
+    static let domeRadius = GlassPillMetrics.disc
+    /// The spread over which the corners tighten from the dome's to the menu's.
+    static let cornerEase: ClosedRange<CGFloat> = 0.15...0.8
+
+    var cornerRadius: CGFloat {
+        // A ball while it is the size of the disc it left, like a drop held
+        // by its own surface. As it grows its corners stay close to the
+        // radius it will rest at, so it reads as one object getting larger
+        // and never balloons.
+        let rect = rect
+        let ball = min(rect.height, rect.width) / 2
+        let t = Self.smooth((spreadClamped - Self.cornerEase.lowerBound) / (Self.cornerEase.upperBound - Self.cornerEase.lowerBound))
+        return min(ball, Self.mix(Self.domeRadius, GlassPillMenuGeometry.cornerRadius, t))
+    }
+
+    /// True once the drop has come to rest as the menu (to within a hair).
+    var isAtRest: Bool {
+        spread >= 0.997 && abs(rise - 1) < 0.003 && abs(stretch) < 0.003
+    }
+
+    /// How the menu's contents ride this frame of the drop.
+    var reveal: GlassPillMenuReveal {
+        let target = placement.target
+        let rect = rect
+        return GlassPillMenuReveal(
+            spread: spreadClamped,
+            carrying: !isAtRest,
+            rise: rise,
+            scale: GlassPillMenuHost<EmptyView>.contentScale(rect: rect, target: target),
+            drop: GlassPillMenuHost<EmptyView>.window(rect: rect, target: target),
+            size: target.size,
+            source: CGPoint(x: placement.anchor.midX - target.minX, y: placement.anchor.height / 2),
+            corner: min(cornerRadius, rect.width / 2, rect.height / 2)
+        )
+    }
+}
+
+/// The menu's contents arrive with the drop, not after it, and nothing is
+/// ever cut by its edge. The icon of the row in use (the model's logo, the
+/// mic) is the part you touched: it leaves the pill inside the drop and
+/// travels straight up to its row, the only copy of itself on screen while
+/// it is in flight. Each row comes into focus once the drop is tall enough
+/// to hold it, nearest the pill first, and its name is uncovered from the
+/// icon outward by a soft edge that runs ahead of the drop's own.
+struct GlassPillMenuReveal: Equatable, Sendable {
+    /// 0 the size of the part it grew from, 1 the menu.
+    var spread: CGFloat
+    /// The active row's icon is drawn on its own, unscaled, travelling from
+    /// the pill to its row. Off at rest, where the row draws its own icon.
+    var carrying: Bool
+    /// 0 inside the pill, 1 at rest above it.
+    var rise: CGFloat = 1
+    /// The one uniform scale the rows are drawn at this frame.
+    var scale: CGFloat = 1
+    /// The drop's body in the menu's own coordinates.
+    var drop: CGRect = .zero
+    /// The menu at rest.
+    var size: CGSize = .zero
+    /// The middle of the part of the pill the drop grew from: across in the
+    /// menu's own coordinates, and how far below the drop's top edge it
+    /// sits while the drop is still that part.
+    var source: CGPoint = .zero
+    /// The drop's corner radius this frame.
+    var corner: CGFloat = 0
+    /// The carried icon is the very glyph the pill shows (the maker's mark,
+    /// the mic). Off when the pill shows something else there (the lock):
+    /// then the pill keeps its glyph and the icon appears above it.
+    var carriesSource = true
+
+    static let rest = GlassPillMenuReveal(spread: 1, carrying: false)
+
+    // MARK: Rows
+
+    /// A row starts to show once the drop's top edge is this far above the
+    /// row's middle (its glyphs are just inside), and is fully there
+    /// `rowFade` further on, with air above them.
+    static let rowClearance: CGFloat = 3
+    static let rowFade: CGFloat = GlassPillMetrics.gap
+    /// How far (in the menu's own points) a row rises into place.
+    static let rowLift: CGFloat = 4
+    /// How soft a row is before it is fully there (pt of blur).
+    static let rowBlur: CGFloat = 3
+
+    /// How much of a line whose middle is `centreY` down the menu is there.
+    func opacity(centreY: CGFloat) -> CGFloat {
+        let clear = centreY - drop.minY
+        let t = min(max((clear - Self.rowClearance) / Self.rowFade, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    /// `index` counts from the top of `count` rows. Rows ride the drop's
+    /// bottom edge, so the one nearest the pill is inside it first.
+    func rowOpacity(_ index: Int, of count: Int) -> CGFloat {
+        let fromBottom = CGFloat(max(0, count - 1 - index))
+        let centre = size.height - GlassPillMenuGeometry.padding - (fromBottom + 0.5) * GlassPillMenuGeometry.rowHeight
+        return opacity(centreY: centre)
+    }
+
+    func rowOffset(_ index: Int, of count: Int) -> CGFloat {
+        (1 - rowOpacity(index, of: count)) * Self.rowLift
+    }
+
+    func rowBlur(_ index: Int, of count: Int) -> CGFloat {
+        let blur = (1 - rowOpacity(index, of: count)) * Self.rowBlur
+        return blur < 0.01 ? 0 : blur
+    }
+
+    // MARK: Soft edge
+
+    /// The widest the soft edge gets, and how far inside the drop's own
+    /// edge it ends. Both shrink to nothing as that edge reaches its rest,
+    /// so a menu at rest is not dimmed anywhere.
+    static let feather: CGFloat = GlassPillMetrics.height
+    static let featherInset: CGFloat = GlassPillMetrics.gap
+
+    /// Where names are uncovered, across the menu: nothing outside
+    /// `clear`, everything inside `full`. An edge that still has far to go
+    /// (the one spreading away from the icons) wipes softly; the edge by
+    /// the icons hardly moves, so they are sharp from the start.
+    var wipe: (clear: ClosedRange<CGFloat>, full: ClosedRange<CGFloat>) {
+        func edge(_ remaining: CGFloat) -> (inset: CGFloat, feather: CGFloat) {
+            let remaining = max(0, remaining)
+            return (min(Self.featherInset, remaining / 4), min(Self.feather, remaining / 2))
+        }
+        let left = edge(drop.minX)
+        let right = edge(size.width - drop.maxX)
+        let lo = drop.minX + left.inset
+        let hi = max(lo, drop.maxX - right.inset)
+        let mid = (lo + hi) / 2
+        return (lo...hi, min(lo + left.feather, mid)...max(hi - right.feather, mid))
+    }
+
+    /// How much of a point `x` across the menu the soft edge lets through.
+    func wipeOpacity(at x: CGFloat) -> CGFloat {
+        let wipe = wipe
+        if x < wipe.full.lowerBound {
+            let span = wipe.full.lowerBound - wipe.clear.lowerBound
+            return span > 0.001 ? min(max((x - wipe.clear.lowerBound) / span, 0), 1) : (x >= wipe.clear.lowerBound ? 1 : 0)
+        }
+        if x > wipe.full.upperBound {
+            let span = wipe.clear.upperBound - wipe.full.upperBound
+            return span > 0.001 ? min(max((wipe.clear.upperBound - x) / span, 0), 1) : (x <= wipe.clear.upperBound ? 1 : 0)
+        }
+        return 1
+    }
+
+    /// True while the soft edge is doing anything.
+    var isWiping: Bool {
+        drop.minX > 0.05 || size.width - drop.maxX > 0.05
+    }
+
+    // MARK: The carried icon
+
+    /// The icon lands a moment before the drop finishes spreading, so it is
+    /// already exactly in its row when the row takes it over.
+    static let landing: CGFloat = 0.96
+    var carriedProgress: CGFloat { min(max(spread / Self.landing, 0), 1) }
+
+    /// Where the carried icon is seen, in the menu's own coordinates.
+    /// Like the rows it rides the drop's bottom edge: it starts as far
+    /// above that edge as the middle of the part it left, and climbs to
+    /// its row as the drop spreads. Across, it goes from above that part
+    /// to its row's slot, which is the same place, so it travels straight
+    /// up. It never comes nearer the drop's top than the corner there is
+    /// round, so it is inside the drop, clear of its edge, at every frame.
+    func carriedPoint(row: CGPoint) -> CGPoint {
+        let t = carriedProgress
+        let start = drop.maxY - source.y
+        let y = start + (row.y - start) * t
+        let top = drop.minY + max(source.y, min(corner, drop.height / 2))
+        return CGPoint(x: source.x + (row.x - source.x) * t, y: min(max(y, top), max(start, top)))
+    }
+
+    /// Where to draw it so it is seen there: the rows' uniform scale is
+    /// anchored on the drop's bottom centre, and the icon is drawn inside
+    /// them.
+    func carriedCentre(row: CGPoint) -> CGPoint {
+        let seen = carriedPoint(row: row)
+        let k = max(scale, 0.01)
+        return CGPoint(
+            x: drop.midX + (seen.x - drop.midX) / k,
+            y: drop.maxY + (seen.y - drop.maxY) / k
+        )
+    }
+
+    /// A row between the pill and the carried icon's own row has that icon
+    /// pass through its icon slot. Its own icon waits until the carried
+    /// one is a slot's height clear of it, so two never overlap.
+    func iconOpacity(row index: Int, active: Int?) -> CGFloat {
+        guard carrying, let active else { return 1 }
+        if index == active { return 0 }
+        guard index > active else { return 1 }
+        func centre(_ row: Int) -> CGFloat {
+            GlassPillMenuGeometry.padding + (CGFloat(row) + 0.5) * GlassPillMenuGeometry.rowHeight
+        }
+        let carried = carriedPoint(row: CGPoint(x: source.x, y: centre(active))).y
+        return Self.smooth((centre(index) - carried - GlassPillMetrics.glyph) / GlassPillMetrics.gap)
+    }
+
+    /// The carried icon grows from the pill's glyph size to the row's.
+    func carriedScale(from start: CGFloat) -> CGFloat {
+        start + (1 - start) * carriedProgress
+    }
+
+    /// The rise over which the pill's own glyph hands over to the carried
+    /// one (and takes it back): they are the same drawing in the same
+    /// place, so one dissolves into the other without a second image.
+    static let handover: CGFloat = 0.06
+    /// The part of the flight over which the pill's glyph is back.
+    static let refill: ClosedRange<CGFloat> = 0.7...1
+
+    private static func smooth(_ t: CGFloat) -> CGFloat {
+        let t = min(max(t, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    var carriedOpacity: CGFloat {
+        guard carrying else { return 0 }
+        // A glyph the pill does not show appears once it is clear of the
+        // one the pill does.
+        return carriesSource ? Self.smooth(rise / Self.handover) : Self.smooth((rise - 0.12) / 0.2)
+    }
+
+    /// How much of the pill's own glyph shows: all of it at rest, none
+    /// while its copy is in flight.
+    var sourceOpacity: CGFloat {
+        guard carrying, carriesSource else { return 1 }
+        let home = 1 - Self.smooth(rise / Self.handover)
+        let back = Self.smooth((carriedProgress - Self.refill.lowerBound) / (Self.refill.upperBound - Self.refill.lowerBound))
+        return max(home, back)
+    }
+}
+
+private struct GlassPillMenuRevealKey: EnvironmentKey {
+    static let defaultValue = GlassPillMenuReveal.rest
+}
+
+extension EnvironmentValues {
+    var glassPillMenuReveal: GlassPillMenuReveal {
+        get { self[GlassPillMenuRevealKey.self] }
+        set { self[GlassPillMenuRevealKey.self] = newValue }
+    }
+}
+
+/// The pill and its menu as one outline. The menu starts as the hovered
+/// part of the pill, swells out of its top, stretches a neck as it rises,
+/// then settles fused to the pill with a waist, like two drops that have
+/// run together. See `GlassPillLiquid` for how the surface is found.
+struct GlassPillGooShape: Shape {
+    static let topMargin: CGFloat = 164
+    static let sideMargin: CGFloat = 228
+
+    var cornerRadius: CGFloat
+    var blob: GlassPillBlob?
+
+    func path(in rect: CGRect) -> Path {
+        let pill = CGRect(
+            x: rect.minX + Self.sideMargin,
+            y: rect.minY + Self.topMargin,
+            width: max(0, rect.width - 2 * Self.sideMargin),
+            height: max(0, rect.height - Self.topMargin)
+        )
+        return Self.outline(pill: pill, cornerRadius: cornerRadius, blob: blob)
+    }
+
+    /// The outline with the menu `progress` of the way out and at rest.
+    static func outline(pill: CGRect, cornerRadius: CGFloat, menu: GlassPillMenuGeometry?, progress: CGFloat) -> Path {
+        outline(
+            pill: pill,
+            cornerRadius: cornerRadius,
+            blob: menu.map { GlassPillBlob.settled(GlassPillMenuPlacement($0), progress: progress) }
+        )
+    }
+
+    static func outline(pill: CGRect, cornerRadius: CGFloat, blob: GlassPillBlob?) -> Path {
+        let pillRadius = max(0, min(cornerRadius, pill.height / 2, pill.width / 2))
+        guard let blob, pill.width > 0, blob.rise > 0.001 || blob.spread > 0.001 else {
+            return Path(CGPath(roundedRect: pill, cornerWidth: pillRadius, cornerHeight: pillRadius, transform: nil))
+        }
+        // The surface and the glass's own fill ask for the same frame.
+        let key = Frame(size: pill.size, radius: pillRadius, blob: blob)
+        let local = lastFrame.withLock { cached -> CGPath in
+            if let cached, cached.frame == key { return cached.path }
+            let path = GlassPillLiquid(pillSize: pill.size, pillRadius: pillRadius, blob: blob).outline()
+            cached = (key, path)
+            return path
+        }
+        var shift = CGAffineTransform(translationX: pill.minX, y: pill.minY)
+        return Path(local.copy(using: &shift) ?? local)
+    }
+
+    private struct Frame: Equatable {
+        var size: CGSize
+        var radius: CGFloat
+        var blob: GlassPillBlob
+    }
+
+    private static let lastFrame = OSAllocatedUnfairLock<(frame: Frame, path: CGPath)?>(uncheckedState: nil)
+}
+
+/// The pill, the drop and the glass between them as one liquid surface.
+///
+/// Each part is a distance field (how far a point is from its edge), and
+/// the three are joined with a smooth union: where two surfaces come
+/// within `blend` of each other the glass between them fills in, by an
+/// amount that grows as the cube of how close they are. So the meniscus
+/// leaves each surface with no jump in direction or in curvature, the way
+/// the menu's continuous corners leave its edges, at every frame: while
+/// the drop swells out of the pill, while its neck stretches and spreads,
+/// while it slides, and at rest. The outline is where the joined field is
+/// zero, so there is one edge, and one surface for the glass to light.
+///
+/// Everything is in the pill's own coordinates (origin at its top left).
+struct GlassPillLiquid {
+    /// How near two surfaces have to be to pull together: the gap the menu
+    /// rests at, so at rest the menu and the pill only meet through the neck.
+    static let blend = GlassPillMenuGeometry.gap
+    /// How far the neck's walls stand in from the ends of what the menu and
+    /// the pill share, at rest. The meniscus eases out over this.
+    static let lip = GlassPillMetrics.gap
+    /// How much harder the glass pulls while the drop is still against
+    /// the pill, as a share of `blend`.
+    static let closePull: CGFloat = 0.5
+    /// The outline is traced on a grid this fine (pt).
+    static let grid: CGFloat = 1
+
+    let pillSize: CGSize
+    let pillRadius: CGFloat
+    let body: CGRect
+    let corner: GlassPillCorner
+    /// The glass between the drop and the pill: its walls matter, its ends
+    /// are buried in the two.
+    let neck: CGRect?
+    /// How hard the neck's left and right walls pull on the drop above them.
+    let neckPull: (left: CGFloat, right: CGFloat)
+    let blend: CGFloat
+
+    init(pillSize: CGSize, pillRadius: CGFloat, blob: GlassPillBlob) {
+        self.pillSize = pillSize
+        self.pillRadius = pillRadius
+        body = blob.rect
+        let radius = blob.cornerRadius
+        corner = GlassPillCorner(radius: radius, in: body.size)
+        // How far the drop's underside is above the pill's top.
+        let gap = -body.maxY
+        let apart = GlassPillBlob.smooth(gap / Self.blend)
+        // The part the drop starts as sits `inset` inside the pill. With
+        // no more pull than that, a drop that has not moved leaves the pill
+        // exactly a pill; the pull comes up as the drop does. While the two
+        // are close the glass pulls harder (wider, rounder joins), and it
+        // eases to `blend` as the drop reaches its rest.
+        let flight = Self.blend * (1 + Self.closePull * (1 - apart))
+        let k = GlassPillBlob.mix(GlassPillMetrics.inset, flight, GlassPillBlob.smooth(blob.rise / 0.3))
+        blend = k
+
+        // The neck runs from inside the drop to inside the pill, deep
+        // enough at both ends that it changes nothing when it first forms.
+        let up = min(k, body.height / 2)
+        let top = body.maxY - up
+        let bottom = pillSize.height / 2
+        guard bottom - top > 0.01 else {
+            neck = nil
+            neckPull = (0, 0)
+            return
+        }
+        // Two wet surfaces this close are joined everywhere they face each
+        // other: the neck's walls stand where the space between the drop
+        // and the pill opens to the gap they rest at (out on the pill's
+        // cap, or under the drop's corner, while the two are nearer than
+        // that), so the opening beside the neck is never a thin slit. As the drop
+        // lifts away the walls come in to the ends of the flats, then a
+        // further `lip`, which is where they rest.
+        let near = max(Self.blend - max(gap, 0), 0)
+        // How far in from where a round corner of radius `r` starts its
+        // surface has lifted `near` away.
+        func lifted(_ r: CGFloat) -> CGFloat {
+            let n = min(near, r)
+            return (r * r - (r - n) * (r - n)).squareRoot()
+        }
+        let r = min(radius, body.width / 2, body.height / 2)
+        let flatLeft = max(body.minX + corner.reach - lifted(r), body.minX)
+        let flatRight = min(body.maxX - corner.reach + lifted(r), body.maxX)
+        let capLeft = pillRadius - lifted(pillRadius)
+        let capRight = pillSize.width - pillRadius + lifted(pillRadius)
+        var left = max(flatLeft, capLeft) + Self.lip * apart
+        var right = min(flatRight, capRight) - Self.lip * apart
+        let least = min(GlassPillMetrics.inset, body.width / 2)
+        if right - left < 2 * least {
+            let mid = min(max((left + right) / 2, body.minX + least), body.maxX - least)
+            left = mid - least
+            right = mid + least
+        }
+        neck = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+        // A wall standing right under the drop's own side is that side
+        // carried on down; the meniscus under the drop grows as the wall
+        // comes in from it.
+        neckPull = (min(k, max(left - body.minX, 0)), min(k, max(body.maxX - right, 0)))
+    }
+
+    /// Two surfaces as one: the nearer of the two, pulled out where they
+    /// are within `k` of each other. Cubic, so the pull starts with no
+    /// curvature.
+    static func union(_ a: CGFloat, _ b: CGFloat, _ k: CGFloat) -> CGFloat {
+        let h = max(k - abs(a - b), 0) / k
+        return min(a, b) - h * h * h * k / 6
+    }
+
+    /// How far below the pill's top edge the pull reaches (pt): to its
+    /// middle. The drop comes out of the top, so the pill's tips and its
+    /// underside stay exactly a pill, however near the drop is to them.
+    static let reachDown = GlassPillMetrics.height / 2
+
+    /// How far a point is from the joined surface: negative inside.
+    func distance(x: CGFloat, y: CGFloat) -> CGFloat {
+        // The pill: a rounded rectangle with circular corners (a capsule).
+        let px = abs(x - pillSize.width / 2) - (pillSize.width / 2 - pillRadius)
+        let py = abs(y - pillSize.height / 2) - (pillSize.height / 2 - pillRadius)
+        let pill = hypot(max(px, 0), max(py, 0)) + min(max(px, py), 0) - pillRadius
+        let drop = corner.distance(from: CGPoint(x: x, y: y), to: body)
+        // The pull fades out, smoothly, below the pill's top.
+        let k = y <= 0 ? blend : blend * (1 - GlassPillBlob.smooth(y / Self.reachDown))
+        guard k > 0.05 else {
+            return min(pill, drop)
+        }
+
+        guard let neck else { return Self.union(pill, drop, k) }
+        let nx = abs(x - neck.midX) - neck.width / 2
+        let ny = abs(y - neck.midY) - neck.height / 2
+        let wall = hypot(max(nx, 0), max(ny, 0)) + min(max(nx, ny), 0)
+        let pull = x < neck.midX ? neckPull.left : neckPull.right
+        let hung = pull > 0.05 ? Self.union(drop, wall, pull) : min(drop, wall)
+        return Self.union(pill, hung, k)
+    }
+
+    /// Where the field is zero, traced clockwise on screen.
+    func outline() -> CGPath {
+        let h = Self.grid
+        // The field is only worked out near the surface: first on a grid
+        // `coarse` times wider, then finely in the cells of that grid the
+        // surface can pass through (the field changes by at most about a
+        // point per point, so a cell whose corners are all far from zero
+        // holds none of it).
+        let coarse = 4
+        let bounds = CGRect(origin: .zero, size: pillSize).union(body).insetBy(dx: -3, dy: -3)
+        // Off the whole points the pill's edges lie on, so no grid point
+        // sits exactly on the surface.
+        let x0 = bounds.minX.rounded(.down) - 0.37
+        let y0 = bounds.minY.rounded(.down) - 0.37
+        let cellsX = Int(((bounds.maxX - x0) / (h * CGFloat(coarse))).rounded(.up))
+        let cellsY = Int(((bounds.maxY - y0) / (h * CGFloat(coarse))).rounded(.up))
+        let nx = cellsX * coarse, ny = cellsY * coarse
+        let stride = nx + 1
+        let far = h * CGFloat(coarse) * 2
+        var field = [CGFloat](repeating: .nan, count: stride * (ny + 1))
+        // Every grid edge the surface crosses gets a point; each cell joins
+        // its points so that the glass is on the right of the way round.
+        // Edge ids: 2n for the edge running right from grid point n, 2n + 1
+        // for the one running down.
+        var next = [Int32](repeating: -1, count: 2 * field.count)
+        field.withUnsafeMutableBufferPointer { field in
+            next.withUnsafeMutableBufferPointer { next in
+                func value(_ i: Int, _ j: Int) -> CGFloat {
+                    let n = j * stride + i
+                    if field[n].isNaN { field[n] = distance(x: x0 + CGFloat(i) * h, y: y0 + CGFloat(j) * h) }
+                    return field[n]
+                }
+                for cj in 0..<cellsY {
+                    for ci in 0..<cellsX {
+                        let i0 = ci * coarse, j0 = cj * coarse
+                        let nearest = min(
+                            abs(value(i0, j0)), abs(value(i0 + coarse, j0)),
+                            abs(value(i0, j0 + coarse)), abs(value(i0 + coarse, j0 + coarse))
+                        )
+                        guard nearest <= far else { continue }
+                        for j in j0..<j0 + coarse {
+                            for i in i0..<i0 + coarse {
+                                let n = j * stride + i
+                                let v0 = value(i, j), v1 = value(i + 1, j), v2 = value(i + 1, j + 1), v3 = value(i, j + 1)
+                                let mask = (v0 < 0 ? 1 : 0) | (v1 < 0 ? 2 : 0) | (v2 < 0 ? 4 : 0) | (v3 < 0 ? 8 : 0)
+                                guard mask != 0, mask != 15 else { continue }
+                                let top = 2 * n, left = 2 * n + 1
+                                let right = 2 * (n + 1) + 1, bottom = 2 * (n + stride)
+                                func join(_ from: Int, _ to: Int) { next[from] = Int32(to) }
+                                switch mask {
+                                case 1: join(top, left)
+                                case 2: join(right, top)
+                                case 4: join(bottom, right)
+                                case 8: join(left, bottom)
+                                case 3: join(right, left)
+                                case 6: join(bottom, top)
+                                case 12: join(left, right)
+                                case 9: join(top, bottom)
+                                case 14: join(left, top)
+                                case 13: join(top, right)
+                                case 11: join(right, bottom)
+                                case 7: join(bottom, left)
+                                case 5:
+                                    if v0 + v1 + v2 + v3 < 0 {
+                                        join(top, right)
+                                        join(bottom, left)
+                                    } else {
+                                        join(top, left)
+                                        join(bottom, right)
+                                    }
+                                default: // 10
+                                    if v0 + v1 + v2 + v3 < 0 {
+                                        join(left, top)
+                                        join(right, bottom)
+                                    } else {
+                                        join(right, top)
+                                        join(left, bottom)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        func crossing(_ edge: Int) -> CGPoint {
+            let n = edge / 2
+            let i = n % stride, j = n / stride
+            let a = field[n]
+            if edge % 2 == 0 {
+                let b = field[n + 1]
+                return CGPoint(x: x0 + (CGFloat(i) + a / (a - b)) * h, y: y0 + CGFloat(j) * h)
+            }
+            let b = field[n + stride]
+            return CGPoint(x: x0 + CGFloat(i) * h, y: y0 + (CGFloat(j) + a / (a - b)) * h)
+        }
+
+        let path = CGMutablePath()
+        var loop: [CGPoint] = []
+        for start in 0..<next.count where next[start] >= 0 {
+            loop.removeAll(keepingCapacity: true)
+            var edge = start
+            while next[edge] >= 0 {
+                loop.append(crossing(edge))
+                let following = Int(next[edge])
+                next[edge] = -1
+                edge = following
+            }
+            Self.add(loop, to: path)
+        }
+        return path
+    }
+
+    /// Adds a closed run of points as one smooth curve: straight where the
+    /// points are in line, and through the middle of each short chord
+    /// elsewhere, so there is no corner at any of them.
+    private static func add(_ loop: [CGPoint], to path: CGMutablePath) {
+        guard loop.count >= 3 else { return }
+        // Points in line with their neighbours say nothing.
+        var points: [CGPoint] = []
+        points.reserveCapacity(loop.count)
+        for (index, point) in loop.enumerated() {
+            let before = points.last ?? loop[loop.count - 1]
+            let after = loop[(index + 1) % loop.count]
+            let ax = after.x - before.x, ay = after.y - before.y
+            let length = hypot(ax, ay)
+            let off = length > 1e-9 ? abs((point.x - before.x) * ay - (point.y - before.y) * ax) / length : 0
+            if off > 0.002 { points.append(point) }
+        }
+        guard points.count >= 3 else { return }
+        func middle(_ a: CGPoint, _ b: CGPoint) -> CGPoint { CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
+        path.move(to: middle(points[points.count - 1], points[0]))
+        for index in points.indices {
+            path.addQuadCurve(to: middle(points[index], points[(index + 1) % points.count]), control: points[index])
+        }
+        path.closeSubpath()
+    }
+}
+
+/// Apple's continuous corner, drawn the way Figma's corner smoothing does:
+/// each straight edge eases into a circular arc through a cubic, so the
+/// curvature grows from zero instead of jumping. When the rect is too small
+/// to fit the ease it shrinks to a plain circular corner, so a drop as
+/// round as it can be is still a true capsule.
+struct GlassPillCorner {
+    /// iOS's own corners sit at about 0.6.
+    static let smoothing: CGFloat = 0.6
+
+    /// How far along each edge the corner starts (the radius plus its ease).
+    let reach: CGFloat
+    /// Three cubics in corner space, `u` along the edge toward the corner and
+    /// `v` along the next edge away from it, from (0, 0) to (reach, reach).
+    private let segments: [[CGPoint]]
+    /// The corner as a run of short chords, for measuring distance to it.
+    private let curve: [CGPoint]
+
+    init(radius: CGFloat, in size: CGSize, smoothing: CGFloat = Self.smoothing) {
+        let budget = max(0, min(size.width, size.height) / 2)
+        let r = max(0, min(radius, budget))
+        let p = min((1 + smoothing) * r, budget)
+        let xi = r > 0 ? max(0, min(smoothing, p / r - 1)) : 0
+        let arc = CGFloat.pi / 2 * (1 - xi)
+        let arcSide = sin(arc / 2) * r * 2.squareRoot()
+        let alpha = (CGFloat.pi / 2 - arc) / 2
+        let beta = CGFloat.pi / 4 * xi
+        let c = r * tan(alpha / 2) * cos(beta)
+        let d = c * tan(beta)
+        let b = max(0, (p - arcSide - c - d) / 3)
+        let a = 2 * b
+        let e1 = CGPoint(x: a + b + c, y: d)
+        let e2 = CGPoint(x: e1.x + arcSide, y: e1.y + arcSide)
+        let n = hypot(c, d)
+        let t1 = n > 1e-6 ? CGVector(dx: c / n, dy: d / n) : CGVector(dx: 1, dy: 0)
+        let t2 = n > 1e-6 ? CGVector(dx: d / n, dy: c / n) : CGVector(dx: 0, dy: 1)
+        let k = 4 / 3 * tan(arc / 4) * r
+        reach = p
+        segments = [
+            [.zero, CGPoint(x: a, y: 0), CGPoint(x: a + b, y: 0), e1],
+            [e1, CGPoint(x: e1.x + t1.dx * k, y: e1.y + t1.dy * k), CGPoint(x: e2.x - t2.dx * k, y: e2.y - t2.dy * k), e2],
+            [e2, CGPoint(x: e2.x + d, y: e2.y + c), CGPoint(x: e2.x + d, y: e2.y + b + c), CGPoint(x: p, y: p)],
+        ]
+        var curve: [CGPoint] = [.zero]
+        for s in segments {
+            for step in 1...12 {
+                let t = CGFloat(step) / 12, m = 1 - t
+                curve.append(CGPoint(
+                    x: m * m * m * s[0].x + 3 * m * m * t * s[1].x + 3 * m * t * t * s[2].x + t * t * t * s[3].x,
+                    y: m * m * m * s[0].y + 3 * m * m * t * s[1].y + 3 * m * t * t * s[2].y + t * t * t * s[3].y
+                ))
+            }
+        }
+        self.curve = curve
+    }
+
+    func roundedRect(_ rect: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        guard reach > 0.01 else {
+            path.addRect(rect)
+            return path
+        }
+        // Each corner: where it is, the edge running into it, the edge leaving it.
+        let corners: [(CGPoint, CGVector, CGVector)] = [
+            (CGPoint(x: rect.maxX, y: rect.minY), CGVector(dx: 1, dy: 0), CGVector(dx: 0, dy: 1)),
+            (CGPoint(x: rect.maxX, y: rect.maxY), CGVector(dx: 0, dy: 1), CGVector(dx: -1, dy: 0)),
+            (CGPoint(x: rect.minX, y: rect.maxY), CGVector(dx: -1, dy: 0), CGVector(dx: 0, dy: -1)),
+            (CGPoint(x: rect.minX, y: rect.minY), CGVector(dx: 0, dy: -1), CGVector(dx: 1, dy: 0)),
+        ]
+        path.move(to: CGPoint(x: rect.minX + reach, y: rect.minY))
+        for (k, e1, e2) in corners {
+            func at(_ q: CGPoint) -> CGPoint {
+                CGPoint(x: k.x - e1.dx * (reach - q.x) + e2.dx * q.y, y: k.y - e1.dy * (reach - q.x) + e2.dy * q.y)
+            }
+            path.addLine(to: at(.zero))
+            for s in segments {
+                path.addCurve(to: at(s[3]), control1: at(s[1]), control2: at(s[2]))
+            }
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    /// The point `u` along the edge into the corner (0 where the corner
+    /// starts; less is still on the flat), with the direction of travel.
+    func point(at u: CGFloat) -> (point: CGPoint, tangent: CGVector) {
+        guard u > 0, reach > 0.01 else { return (CGPoint(x: u, y: 0), CGVector(dx: 1, dy: 0)) }
+        let u = min(u, 0.9 * reach)
+        let s = segments.first { $0[3].x >= u } ?? segments[2]
+        func x(_ t: CGFloat) -> CGFloat {
+            let m = 1 - t
+            return m * m * m * s[0].x + 3 * m * m * t * s[1].x + 3 * m * t * t * s[2].x + t * t * t * s[3].x
+        }
+        var lo: CGFloat = 0, hi: CGFloat = 1
+        for _ in 0..<22 {
+            let mid = (lo + hi) / 2
+            if x(mid) < u { lo = mid } else { hi = mid }
+        }
+        let t = (lo + hi) / 2, m = 1 - t
+        let y = m * m * m * s[0].y + 3 * m * m * t * s[1].y + 3 * m * t * t * s[2].y + t * t * t * s[3].y
+        var dx = 3 * (m * m * (s[1].x - s[0].x) + 2 * m * t * (s[2].x - s[1].x) + t * t * (s[3].x - s[2].x))
+        var dy = 3 * (m * m * (s[1].y - s[0].y) + 2 * m * t * (s[2].y - s[1].y) + t * t * (s[3].y - s[2].y))
+        let n = hypot(dx, dy)
+        if n > 1e-9 { dx /= n; dy /= n } else { dx = 1; dy = 0 }
+        return (CGPoint(x: u, y: y), CGVector(dx: dx, dy: dy))
+    }
+
+    /// How far `p` is from the edge of `rect` drawn with this corner:
+    /// negative inside. Exact beside the straight edges; at a corner, the
+    /// distance to the corner's own curve.
+    func distance(from p: CGPoint, to rect: CGRect) -> CGFloat {
+        let qx = abs(p.x - rect.midX), qy = abs(p.y - rect.midY)
+        let dx = qx - rect.width / 2, dy = qy - rect.height / 2
+        guard reach > 0.01 else {
+            return dx > 0 && dy > 0 ? hypot(dx, dy) : max(dx, dy)
+        }
+        // Along the edge toward the corner, and in from that edge.
+        let u = dx + reach, v = -dy
+        guard u > 0, v < reach else { return max(dx, dy) }
+        var best = CGFloat.greatestFiniteMagnitude
+        for index in 1..<curve.count {
+            let a = curve[index - 1], b = curve[index]
+            let ex = b.x - a.x, ey = b.y - a.y
+            let along = min(max(((u - a.x) * ex + (v - a.y) * ey) / max(ex * ex + ey * ey, 1e-12), 0), 1)
+            let fx = u - (a.x + ex * along), fy = v - (a.y + ey * along)
+            best = min(best, fx * fx + fy * fy)
+        }
+        // Inside is below the curve (further in from the edge than it is).
+        var inside = false
+        if u < reach {
+            var lo = 0, hi = curve.count - 1
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if curve[mid].x <= u { lo = mid } else { hi = mid }
+            }
+            let a = curve[lo], b = curve[hi]
+            let t = b.x - a.x > 1e-9 ? (u - a.x) / (b.x - a.x) : 1
+            inside = v > a.y + (b.y - a.y) * t
+        }
+        return inside ? -best.squareRoot() : best.squareRoot()
+    }
+}
+
+// MARK: - Model disc
+
+/// The well on the left: the model maker's mark. While the model works it
+/// gives way to the Resonant mark, whose rings turn (`GlassPillDiscMark`); a
+/// command agent's symbol gets a turning ring instead. Hovering it grows the
+/// model menu out of the pill.
+struct GlassPillModelDisc: View {
+    enum Mark: Equatable {
+        case vendor(SpeechModelVendor)
+        /// Something other than the speech model is working (a command agent).
+        case symbol(String)
+    }
+
+    let mark: Mark
+    var accent: Color = .white
+    var isWorking = false
+    /// What VoiceOver reads, e.g. "Parakeet v3 · NVIDIA".
+    var label: String? = nil
+    /// 0 while the model menu is carrying this mark to or from its row
+    /// (`GlassPillMenuReveal.sourceOpacity`), so there is only ever one.
+    var markOpacity: CGFloat = 1
+    /// A fixed frame of the processing mark (snapshots).
+    var processingFrame: GlassPillProcessingMark.Frame? = nil
+    var onHover: ((Bool) -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.glassPillPalette) private var palette
+
+    private var showsRing: Bool {
+        if case .symbol = mark { return isWorking }
+        return false
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(palette.wellFill.shadow(.inner(color: palette.wellShadow, radius: 0.75, x: 0, y: 1)))
+            Circle()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0), palette.wellRim],
+                        startPoint: .center,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
+            markView
+                .opacity(markOpacity)
+            if showsRing {
+                workingRing
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+        .animation(.easeOut(duration: 0.2), value: showsRing)
+        .overlay {
+            if let onHover {
+                AlwaysActiveHoverOverlay { hovering, _ in onHover(hovering) }
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel(label ?? "Speech model")
+    }
+
+    @ViewBuilder
+    private var markView: some View {
+        switch mark {
+        case .vendor(let vendor):
+            GlassPillDiscMark(vendor: vendor, isWorking: isWorking, fixedFrame: processingFrame)
+        case .symbol(let name):
+            Image(systemName: name)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.symbol)
+        }
+    }
+
+    @ViewBuilder
+    private var workingRing: some View {
+        if reduceMotion {
+            Circle()
+                .strokeBorder(accent.opacity(0.55), lineWidth: 1.25)
+        } else {
+            TimelineView(.animation) { context in
+                let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.8) / 0.8
+                Circle()
+                    .trim(from: 0, to: 0.17)
+                    .stroke(accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .padding(0.9)
+                    .rotationEffect(.degrees(turn * 360))
+            }
+        }
+    }
+}
+
+/// A maker's mark, drawn so its ink sits dead centre of whatever frame it
+/// is given (the disc, or a menu row's icon slot).
+struct GlassPillVendorMark: View {
+    let vendor: SpeechModelVendor
+    /// Scales the mark's optical size, e.g. for a smaller slot.
+    var scale: CGFloat = 1
+
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        if let artwork = vendor.artwork(onLightGlass: palette.kind == .clearLight) {
+            let placement = artwork.placement(inkSize: vendor.logoSize * scale)
+            Group {
+                if artwork.isTemplate {
+                    Image(nsImage: artwork.image)
+                        .renderingMode(.template)
+                        .resizable()
+                        .interpolation(.high)
+                        .foregroundStyle(vendor.logoFill(for: palette) ?? palette.ink)
+                } else {
+                    Image(nsImage: artwork.image)
+                        .resizable()
+                        .interpolation(.high)
+                }
+            }
+            .frame(width: placement.size.width, height: placement.size.height)
+            .offset(placement.offset)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+// MARK: - Waveform
+
+/// Bar heights for one frame. Kept apart from the view so the motion can be
+/// tested without a display.
+///
+/// Speech is not one block going up and down: each bar answers the voice in
+/// its own way (a fixed weight and a pace of its own, from its index, so the
+/// same voice always draws the same shape), and loudness reaches the middle
+/// first and travels out to the ends a frame per bar. Silence is a row of dots.
+struct GlassPillWaveformModel {
+    enum Mode: Equatable { case live, working }
+
+    private(set) var heights = [CGFloat](repeating: GlassPillMetrics.barRest, count: GlassPillMetrics.barCount)
+    private(set) var opacities = [Double](repeating: 1, count: GlassPillMetrics.barCount)
+    private var lastTime: TimeInterval?
+    /// Recent loudness, oldest first, so it can travel out from the middle.
+    private var history: [(time: TimeInterval, level: Double)] = []
+
+    /// How long loudness takes to travel one bar out from the middle: the
+    /// outermost bars hear it about a tenth of a second later.
+    static let travel: TimeInterval = 1.0 / 60
+
+    /// 0…1, fixed per bar (a hash of its index), so neighbours differ.
+    static func character(_ index: Int, salt: UInt32 = 0) -> Double {
+        var h = UInt32(truncatingIfNeeded: index &+ 1) &* 2_654_435_761 ^ (salt &* 40_503)
+        h ^= h >> 15
+        h = h &* 2_246_822_519
+        h ^= h >> 13
+        return Double(h % 10_000) / 10_000
+    }
+
+    /// Where bar `index` wants to be for a voice level of 0…1 at `time`.
+    /// The middle bars reach highest; each bar answers at its own strength
+    /// and pace, so a steady voice still looks like speech. With `steady`
+    /// (Reduce Motion) only loudness moves the bars, in one symmetric shape.
+    static func liveTarget(index: Int, level: Double, time: TimeInterval, steady: Bool) -> CGFloat {
+        let centre = Double(GlassPillMetrics.barCount - 1) / 2
+        let i = Double(index)
+        let bell = exp(-pow((i - centre) / 4.4, 2))
+        let reach: Double
+        if steady {
+            reach = level * (0.25 + 0.75 * bell) * 0.875
+        } else {
+            let weight = character(index)
+            let pace = 6 + 7 * character(index, salt: 1)
+            let phase = 2 * .pi * character(index, salt: 2)
+            let syllable = 0.5 + 0.5 * sin(time * pace + phase) * sin(time * (1.7 + 1.3 * weight) + i * 0.9)
+            let texture = 0.12 + 0.88 * (0.45 * weight + 0.55 * syllable)
+            reach = level * (0.3 + 0.7 * bell) * texture * 1.35
+        }
+        return GlassPillMetrics.barRest + (GlassPillMetrics.barMax - GlassPillMetrics.barRest) * CGFloat(min(max(reach, 0), 1))
+    }
+
+    /// The level bar `index` hears at `time`: the voice as it was a moment
+    /// ago, further out from the middle.
+    private func heard(index: Int, at time: TimeInterval) -> Double {
+        let centre = (GlassPillMetrics.barCount - 1) / 2
+        let when = time - Double(abs(index - centre)) * Self.travel
+        return history.last(where: { $0.time <= when + 1e-9 })?.level ?? history.first?.level ?? 0
+    }
+
+    mutating func step(mode: Mode, level: Double, time: TimeInterval, steady: Bool) {
+        let dt = min(max(time - (lastTime ?? time), 0), 0.05)
+        lastTime = time
+        history.append((time, level))
+        let horizon = Double(GlassPillMetrics.barCount) * Self.travel
+        if let drop = history.firstIndex(where: { $0.time >= time - horizon }), drop > 1 {
+            history.removeFirst(drop - 1)
+        }
+        // Bars jump up with the voice and settle back slowly.
+        let attack = CGFloat(1 - pow(1 - 0.5, dt * 60))
+        let release = CGFloat(1 - pow(1 - 0.16, dt * 60))
+        for index in 0..<GlassPillMetrics.barCount {
+            var target = GlassPillMetrics.barRest
+            var opacity = 1.0
+            switch mode {
+            case .live:
+                let voice = steady ? level : heard(index: index, at: time)
+                target = Self.liveTarget(index: index, level: voice, time: time, steady: steady)
+            case .working:
+                if steady {
+                    opacity = 0.5
+                } else {
+                    let phase = (time * 1.5 + Double(index) * 0.13).truncatingRemainder(dividingBy: 1)
+                    opacity = 0.22 + 0.78 * pow(1 - phase, 3)
+                }
+            }
+            let current = heights[index]
+            heights[index] = current + (target - current) * (target > current ? attack : release)
+            opacities[index] = opacity
+        }
+    }
+
+    /// How much of the maker's colour a bar of `height` shows at its tips:
+    /// none until it is well past half height, a little at the very top.
+    static let tintStart: CGFloat = 0.55
+    static let tintMax: Double = 0.75
+    /// The tint fades in over the last few points of each end.
+    static let tintLength: CGFloat = GlassPillMenuGeometry.padding
+
+    static func tint(height: CGFloat) -> Double {
+        let reach = (height - GlassPillMetrics.barRest) / (GlassPillMetrics.barMax - GlassPillMetrics.barRest)
+        let t = Double(min(max((reach - tintStart) / (1 - tintStart), 0), 1))
+        return tintMax * t * t * (3 - 2 * t)
+    }
+}
+
+/// Fifteen bars in the palette's ink. Only a tall bar picks up the model maker's colour,
+/// and only in its last few points at each end.
+struct GlassPillWaveform: View {
+    let mode: GlassPillWaveformModel.Mode
+    let accent: Color
+    /// Voice level 0…1, read once per frame.
+    var level: @MainActor () -> Double = { 0 }
+    /// Fixed bar heights (snapshots); nil follows the voice.
+    var fixedHeights: [CGFloat]? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.glassPillPalette) private var palette
+    @State private var box = ModelBox()
+
+    private final class ModelBox {
+        var model = GlassPillWaveformModel()
+    }
+
+    var body: some View {
+        Group {
+            if let fixedHeights {
+                Self.bars(heights: fixedHeights, opacities: nil, accent: accent, ink: palette.bar)
+            } else {
+                TimelineView(.animation) { context in
+                    let frame = advance(to: context.date.timeIntervalSinceReferenceDate)
+                    Self.bars(heights: frame.heights, opacities: frame.opacities, accent: accent, ink: palette.bar)
+                }
+            }
+        }
+        .frame(height: GlassPillMetrics.disc)
+        .accessibilityHidden(true)
+    }
+
+    static func bars(
+        heights: [CGFloat],
+        opacities: [Double]?,
+        accent: Color,
+        ink: Color = GlassPillPalette.darkHud.bar
+    ) -> some View {
+        Canvas { graphics, size in
+            let midY = size.height / 2
+            for index in 0..<min(heights.count, GlassPillMetrics.barCount) {
+                let height = heights[index]
+                let x = GlassPillMetrics.barsInset
+                    + CGFloat(index) * (GlassPillMetrics.barWidth + GlassPillMetrics.barGap)
+                let rect = CGRect(x: x, y: midY - height / 2, width: GlassPillMetrics.barWidth, height: height)
+                let bar = Path(roundedRect: rect, cornerRadius: GlassPillMetrics.barWidth / 2)
+                var layer = graphics
+                layer.opacity = opacities?[index] ?? 1
+                layer.fill(bar, with: .color(ink))
+                let tint = GlassPillWaveformModel.tint(height: height)
+                guard tint > 0.005 else { continue }
+                let tip = min(GlassPillWaveformModel.tintLength, height / 2) / height
+                layer.fill(bar, with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: accent.opacity(tint), location: 0),
+                        .init(color: accent.opacity(0), location: tip),
+                        .init(color: accent.opacity(0), location: 1 - tip),
+                        .init(color: accent.opacity(tint), location: 1),
+                    ]),
+                    startPoint: CGPoint(x: x, y: rect.minY),
+                    endPoint: CGPoint(x: x, y: rect.maxY)
+                ))
+            }
+        }
+    }
+
+    @MainActor
+    private func advance(to time: TimeInterval) -> GlassPillWaveformModel {
+        let voice = mode == .live ? min(max(level(), 0), 1) : 0
+        box.model.step(mode: mode, level: voice, time: time, steady: reduceMotion)
+        return box.model
+    }
+}
+
+// MARK: - State slot
+
+/// The icon on the right: what the pill is doing, or what went wrong.
+struct GlassPillStateSlot: View {
+    enum Glyph: Equatable {
+        case mic
+        case lock
+        case memo
+        case command
+        case check
+        case warning
+
+        var symbolName: String {
+            switch self {
+            case .mic: "mic"
+            case .lock: "lock"
+            case .memo: "note.text"
+            case .command: originalModeTheme(for: "command")?.iconName ?? "command"
+            case .check: "checkmark"
+            case .warning: "exclamationmark.triangle.fill"
+            }
+        }
+    }
+
+    /// The warning colour on dark glass. On screen, use the palette's.
+    static let amber = GlassPillPalette.darkHud.warning
+
+    let glyph: Glyph
+    var isWarning = false
+    var opacity: Double = 0.8
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        Image(systemName: glyph.symbolName)
+            .font(.system(size: glyph == .command ? 10 : 12, weight: .medium))
+            .foregroundStyle(isWarning || glyph == .warning ? palette.warning : palette.ink.opacity(opacity))
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.3, dampingFraction: 0.7), value: glyph)
+    }
+}
+
+/// The state slot while recording. It brightens with your voice and turns
+/// amber for a fallback mic. Hovering it grows the mic menu out of the pill.
+struct GlassPillRecordingSlot: View {
+    let coordinator: NotchCoordinator
+    let glyph: GlassPillStateSlot.Glyph
+    var hasProblem = false
+    /// 0 while the mic menu is carrying this glyph to or from its row.
+    var glyphOpacity: CGFloat = 1
+    var onHover: (Bool) -> Void = { _ in }
+    var onOpenMenu: () -> Void = {}
+
+    var body: some View {
+        let info = coordinator.recordingMicInfo
+        let level = Double(min(max(coordinator.audioLevel, 0), 1))
+        let isSilent = coordinator.isAudioInputSilent
+        let isWarning = hasProblem || (info.map(MicSwitcherPolicy.glyphIsWarning) ?? false)
+
+        GlassPillStateSlot(
+            glyph: glyph,
+            isWarning: isWarning,
+            opacity: isSilent ? 0.4 : 0.6 + 0.4 * level
+        )
+        .opacity(glyphOpacity)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in onHover(hovering) }
+        }
+        .accessibilityElement()
+        .accessibilityLabel(info.map(MicSwitcherPolicy.accessibilityLabel) ?? "Recording")
+        .accessibilityAction(named: "Change microphone", onOpenMenu)
+    }
+}
+
+// MARK: - Hover menus
+
+/// The three parts of the pill you can hover: who is transcribing, what
+/// you've said, and which mic is listening.
+enum GlassPillZone: String, Hashable, Sendable {
+    case model
+    case waveform
+    case mic
+}
+
+/// Where the pointer is, in terms of the pill.
+enum GlassPillPointerTarget: Equatable, Sendable {
+    /// On a part that has a menu.
+    case zone(GlassPillZone)
+    /// On the pill between its parts, on the neck, or on the menu that is out.
+    case inside
+    case outside
+}
+
+/// The pill's hoverable parts and the menu that is out, all in one
+/// coordinate space (the panel's canvas, origin top left). The pointer is
+/// placed against this, so a menu's fate never depends on enter and exit
+/// events arriving in the right order from separate views.
+struct GlassPillPointerMap: Equatable, Sendable {
+    var pill: CGRect = .zero
+    var zones: [GlassPillZone: CGRect] = [:]
+    /// Where the open menu rests, plus the neck below it. Empty while no
+    /// menu is open. It is the rest rect from the first frame, so the path
+    /// from a disc up to the rows is covered while the drop is still rising.
+    var menu: CGRect = .zero
+
+    var isEmpty: Bool { pill.isEmpty }
+
+    func target(at point: CGPoint) -> GlassPillPointerTarget {
+        if let zone = zones.first(where: { $0.value.contains(point) })?.key {
+            return .zone(zone)
+        }
+        if pill.contains(point) || (!menu.isEmpty && menu.contains(point)) {
+            return .inside
+        }
+        return .outside
+    }
+
+    mutating func merge(_ other: GlassPillPointerMap) {
+        if !other.pill.isEmpty { pill = other.pill }
+        if !other.menu.isEmpty { menu = other.menu }
+        zones.merge(other.zones) { _, new in new }
+    }
+}
+
+struct GlassPillPointerMapKey: PreferenceKey {
+    static let defaultValue = GlassPillPointerMap()
+
+    static func reduce(value: inout GlassPillPointerMap, nextValue: () -> GlassPillPointerMap) {
+        value.merge(nextValue())
+    }
+}
+
+extension View {
+    /// Reports this view's frame as one of the pill's hoverable parts.
+    func glassPillZone(_ zone: GlassPillZone, in space: String) -> some View {
+        background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: GlassPillPointerMapKey.self,
+                    value: GlassPillPointerMap(zones: [zone: proxy.frame(in: .named(space))])
+                )
+            }
+        }
+    }
+}
+
+/// A damped spring, stepped by hand so the outline can react to speed.
+struct GlassPillSpring: Equatable, Sendable {
+    var value: Double = 0
+    var velocity: Double = 0
+
+    mutating func step(toward target: Double, stiffness: Double, damping: Double, dt: Double) {
+        // Small fixed steps keep a stiff spring stable at any frame rate.
+        var remaining = max(0, dt)
+        while remaining > 0 {
+            let h = min(remaining, 1.0 / 240)
+            velocity += (stiffness * (target - value) - damping * velocity) * h
+            value += velocity * h
+            remaining -= h
+        }
+    }
+
+    func isSettled(at target: Double) -> Bool {
+        abs(target - value) < 0.0015 && abs(velocity) < 0.02
+    }
+
+    /// A spring the way Apple describes one: how long it takes (`response`,
+    /// the period it would swing at with no damping, in seconds) and how
+    /// much it is damped (1 arrives without passing its target).
+    struct Tuning: Equatable, Sendable {
+        var response: Double
+        var damping: Double
+
+        var stiffness: Double { pow(2 * .pi / response, 2) }
+        var friction: Double { 4 * .pi * damping / response }
+    }
+
+    mutating func step(toward target: Double, _ tuning: Tuning, dt: Double) {
+        step(toward: target, stiffness: tuning.stiffness, damping: tuning.friction, dt: dt)
+    }
+}
+
+/// The physics of a menu leaving and rejoining the pill. One family of
+/// springs: each keeps its place and its speed when its target changes, so
+/// a drop turned back half way out, or sent to another part of the pill
+/// while it is still rising, carries on from where it is.
+struct GlassPillMotion: Equatable, Sendable {
+    var rise = GlassPillSpring()
+    var spread = GlassPillSpring()
+    /// 1 once the drop has finished sliding over from another part of the pill.
+    var slide = GlassPillSpring(value: 1)
+    /// Where the drop is sliding from, when the pointer moved to another part.
+    var slideFrom: GlassPillMenuPlacement?
+    /// How fast the drop was already sliding (pt a second, across) when it
+    /// was sent somewhere new, until the new slide takes that speed over.
+    var slideCarry: Double?
+    /// Reduce Motion: how far the contents have dissolved in, 0…1.
+    var fade: Double = 0
+
+    /// Out: quick, with a hint of a catch at the top (under a point past
+    /// its rest). The body spreads a beat behind and does not overshoot,
+    /// so the rows never grow past their own size.
+    static let openRise = GlassPillSpring.Tuning(response: 0.28, damping: 0.8)
+    static let openSpread = GlassPillSpring.Tuning(response: 0.34, damping: 1)
+    /// Back: it narrows first, then the pill takes it in. No bounce.
+    static let closeRise = GlassPillSpring.Tuning(response: 0.34, damping: 1)
+    static let closeSpread = GlassPillSpring.Tuning(response: 0.27, damping: 1)
+    /// Across, to another part of the pill.
+    static let slideAcross = GlassPillSpring.Tuning(response: 0.32, damping: 0.9)
+    /// Reduce Motion: how long the contents take to dissolve in or out.
+    static let calmFade = 0.16
+
+    mutating func advance(open: Bool, dt: Double) {
+        rise.step(toward: open ? 1 : 0, open ? Self.openRise : Self.closeRise, dt: dt)
+        spread.step(toward: open ? 1 : 0, open ? Self.openSpread : Self.closeSpread, dt: dt)
+        slide.step(toward: 1, Self.slideAcross, dt: dt)
+        if slide.isSettled(at: 1) {
+            slide = GlassPillSpring(value: 1)
+            slideFrom = nil
+            slideCarry = nil
+        }
+        fade = open ? 1 : 0
+    }
+
+    mutating func snap(open: Bool) {
+        rise = GlassPillSpring(value: open ? 1 : 0)
+        spread = rise
+        slide = GlassPillSpring(value: 1)
+        slideFrom = nil
+        slideCarry = nil
+        fade = open ? 1 : 0
+    }
+
+    /// Reduce Motion: nothing travels. The menu is there at once and its
+    /// contents dissolve in; on the way back they dissolve out, then the
+    /// menu is gone.
+    mutating func calm(open: Bool, dt: Double) {
+        fade = min(max(fade + (open ? dt : -dt) / Self.calmFade, 0), 1)
+        rise = GlassPillSpring(value: open || fade > 0 ? 1 : 0)
+        spread = rise
+        slide = GlassPillSpring(value: 1)
+        slideFrom = nil
+        slideCarry = nil
+    }
+
+    func isSettled(open: Bool) -> Bool {
+        let target: Double = open ? 1 : 0
+        return rise.isSettled(at: target) && spread.isSettled(at: target) && slideFrom == nil
+    }
+
+    func placement(toward placement: GlassPillMenuPlacement) -> GlassPillMenuPlacement {
+        guard let slideFrom else { return placement }
+        return slideFrom.mixed(with: placement, CGFloat(slide.value))
+    }
+
+    /// The pointer went to another part of the pill while the drop was on
+    /// its way to (or resting at) `old`: from here on it slides from where
+    /// it is now, at the speed it already had.
+    mutating func retarget(from old: GlassPillMenuPlacement) {
+        let current = placement(toward: old)
+        slideCarry = slideFrom.map { slide.velocity * Double(old.target.midX - $0.target.midX) } ?? 0
+        slideFrom = current
+        slide = GlassPillSpring(value: 0)
+    }
+
+    /// Hands the speed the drop had to the new slide, once it is known
+    /// where that slide ends.
+    mutating func carrySlide(toward placement: GlassPillMenuPlacement) {
+        guard let carry = slideCarry else { return }
+        slideCarry = nil
+        guard let slideFrom else { return }
+        let span = Double(placement.target.midX - slideFrom.target.midX)
+        slide.velocity = abs(span) > 1 ? min(max(carry / span, -40), 40) : 0
+    }
+
+    func blob(toward placement: GlassPillMenuPlacement) -> GlassPillBlob {
+        GlassPillBlob(
+            placement: self.placement(toward: placement),
+            rise: CGFloat(rise.value),
+            spread: CGFloat(min(max(spread.value, 0), 1)),
+            stretch: CGFloat(min(max(rise.velocity * 0.07, -1), 1))
+        )
+    }
+
+    private static func smooth(_ t: Double) -> CGFloat {
+        let t = min(max(t, 0), 1)
+        return CGFloat(t * t * (3 - 2 * t))
+    }
+
+    /// While the drop slides over, the menu it is leaving dissolves out
+    /// and the one it is going to dissolves in, a little after.
+    var slideOpacity: CGFloat {
+        guard slideFrom != nil else { return 1 }
+        return Self.smooth((slide.value - 0.25) / 0.45)
+    }
+
+    var outgoingOpacity: CGFloat {
+        guard slideFrom != nil else { return 0 }
+        return 1 - Self.smooth(slide.value / 0.4)
+    }
+
+    /// Reduce Motion's dissolve.
+    var fadeOpacity: CGFloat { Self.smooth(fade) }
+}
+
+/// Which menu is out, and its motion. Menus open at once; closing waits a
+/// beat so the pointer can cross from the pill into the menu.
+@MainActor
+@Observable
+final class GlassPillHoverModel {
+    /// The menu being drawn. Stays set while it flows back into the pill.
+    private(set) var zone: GlassPillZone?
+    private(set) var isOpen = false
+
+    @ObservationIgnored private var hovered: Set<String> = []
+    @ObservationIgnored private var closeTask: Task<Void, Never>?
+    @ObservationIgnored private var motion = GlassPillMotion()
+    @ObservationIgnored private var lastFrameTime: TimeInterval?
+    @ObservationIgnored private var lastPlacement: GlassPillMenuPlacement?
+    @ObservationIgnored private var forgetScheduled = false
+    @ObservationIgnored var reduceMotion = false
+    /// What the menu that is out holds, as last drawn (see `showing`).
+    @ObservationIgnored private var lastContent: GlassPillMenuContent?
+    /// What the menu the drop is sliding away from held, while it dissolves.
+    @ObservationIgnored private(set) var outgoing: GlassPillMenuContent?
+    /// Parts whose glyph in the pill is not the icon their menu carries
+    /// (the lock where the mic usually is): the pill keeps that glyph.
+    @ObservationIgnored var keepsOwnGlyph: Set<GlassPillZone> = []
+    /// Where the parts and the open menu are (see `setPointerMap`).
+    @ObservationIgnored private(set) var pointerMap = GlassPillPointerMap()
+    /// The last place the panel's pointer tracking reported, if it has.
+    @ObservationIgnored private var lastPointer: CGPoint?
+    /// The part the pointer is on. A menu opens when the pointer arrives on
+    /// a part, not for as long as it rests there.
+    @ObservationIgnored private var pointerZone: GlassPillZone?
+
+    static let closeGrace: Duration = .milliseconds(140)
+    private static let pointerKey = "pointer"
+
+    func hover(_ zone: GlassPillZone, _ hovering: Bool) {
+        setHovered("zone:\(zone.rawValue)", hovering)
+        if hovering { open(zone) }
+    }
+
+    /// The pointer is over the menu itself.
+    func hoverMenu(_ hovering: Bool) {
+        setHovered("menu", hovering)
+    }
+
+    /// The pointer's place on the panel's canvas, from whoever tracks it
+    /// for the whole panel. `nil` when it is not over the panel at all.
+    /// This is what keeps a menu open on the way from a disc, across the
+    /// pill and the neck, into the rows.
+    func pointerMoved(to point: CGPoint?) {
+        lastPointer = point
+        let target = point.map(pointerMap.target(at:)) ?? .outside
+        let arrivedOn: GlassPillZone? = if case .zone(let zone) = target, zone != pointerZone { zone } else { nil }
+        pointerZone = if case .zone(let zone) = target { zone } else { nil }
+        apply(target, opening: arrivedOn)
+    }
+
+    /// The parts moved or a menu came out or went back: the pointer may now
+    /// be over something else without having moved. Never opens a menu.
+    func setPointerMap(_ map: GlassPillPointerMap) {
+        guard map != pointerMap else { return }
+        pointerMap = map
+        guard let lastPointer, !map.isEmpty else { return }
+        apply(map.target(at: lastPointer), opening: nil)
+    }
+
+    private func apply(_ target: GlassPillPointerTarget, opening: GlassPillZone?) {
+        if let opening {
+            setHovered(Self.pointerKey, true)
+            open(opening)
+            return
+        }
+        switch target {
+        case .zone, .inside:
+            // Only a menu that is out is held; resting on the pill opens nothing.
+            guard isOpen else { return }
+            setHovered(Self.pointerKey, true)
+        case .outside:
+            // The pointer is known to be off the pill and the menu: nothing
+            // a single view said earlier can still be true.
+            guard !hovered.isEmpty else { return }
+            hovered.removeAll()
+            scheduleClose()
+        }
+    }
+
+    func open(_ newZone: GlassPillZone) {
+        closeTask?.cancel()
+        closeTask = nil
+        if zone != newZone {
+            if zone != nil, motion.rise.value > 0.02, let lastPlacement, !reduceMotion {
+                // Another part of the pill while a menu is out, or on its
+                // way out: the same drop slides across from wherever it
+                // is, instead of a second one growing.
+                motion.retarget(from: lastPlacement)
+                outgoing = lastContent
+            } else {
+                motion = GlassPillMotion()
+                outgoing = nil
+            }
+            lastContent = nil
+            lastPlacement = nil
+            zone = newZone
+        }
+        isOpen = true
+    }
+
+    func close(immediately: Bool = false) {
+        closeTask?.cancel()
+        closeTask = nil
+        hovered.removeAll()
+        guard zone != nil else { return }
+        isOpen = false
+        if immediately {
+            motion = GlassPillMotion()
+            lastPlacement = nil
+            lastContent = nil
+            outgoing = nil
+            zone = nil
+        }
+    }
+
+    /// The menu's contents as they are being drawn, so that if the drop is
+    /// sent to another part they can dissolve out while it slides.
+    func showing(_ content: GlassPillMenuContent) {
+        lastContent = content
+    }
+
+    /// True when the icon the menu carries is the glyph the pill shows.
+    func carriesSource(_ zone: GlassPillZone) -> Bool {
+        !keepsOwnGlyph.contains(zone)
+    }
+
+    /// How much of a part's own glyph shows this frame: none while the
+    /// menu that grew from it has that glyph in flight.
+    func sourceOpacity(for part: GlassPillZone) -> CGFloat {
+        guard part == zone, let lastPlacement, carriesSource(part) else { return 1 }
+        return motion.blob(toward: lastPlacement).reveal.sourceOpacity
+    }
+
+    /// This frame of the drop. Called from the views that draw it, once or
+    /// more per display frame; it only moves time forward once.
+    func frame(
+        toward placement: GlassPillMenuPlacement,
+        at time: TimeInterval
+    ) -> (blob: GlassPillBlob, contentOpacity: CGFloat, outgoingOpacity: CGFloat) {
+        lastPlacement = placement
+        motion.carrySlide(toward: placement)
+        let dt = lastFrameTime.map { time > $0 ? min(time - $0, 1.0 / 30) : 0 } ?? 0
+        if reduceMotion {
+            motion.calm(open: isOpen, dt: dt)
+        } else if dt > 0 {
+            motion.advance(open: isOpen, dt: dt)
+        }
+        if lastFrameTime.map({ time > $0 }) ?? true { lastFrameTime = time }
+        if motion.slideFrom == nil { outgoing = nil }
+        if !isOpen, motion.isSettled(open: false) { forgetWhenClosed() }
+        // The rows' own reveal rides on the blob (`GlassPillBlob.reveal`);
+        // these are the dissolves while the drop slides between parts, or
+        // Reduce Motion's in place of all travel.
+        return (
+            motion.blob(toward: placement),
+            reduceMotion ? motion.fadeOpacity : motion.slideOpacity,
+            outgoing == nil ? 0 : motion.outgoingOpacity
+        )
+    }
+
+    /// Once the drop is back in the pill there is nothing left to draw.
+    private func forgetWhenClosed() {
+        guard !forgetScheduled else { return }
+        forgetScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.forgetScheduled = false
+            if !self.isOpen, self.motion.isSettled(open: false) {
+                self.motion = GlassPillMotion()
+                self.lastPlacement = nil
+                self.lastContent = nil
+                self.outgoing = nil
+                self.lastFrameTime = nil
+                self.zone = nil
+            }
+        }
+    }
+
+    private func setHovered(_ key: String, _ hovering: Bool) {
+        if hovering {
+            hovered.insert(key)
+            closeTask?.cancel()
+            closeTask = nil
+        } else {
+            hovered.remove(key)
+            scheduleClose()
+        }
+    }
+
+    private func scheduleClose() {
+        guard hovered.isEmpty, isOpen, closeTask == nil else { return }
+        closeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.closeGrace)
+            guard let self, !Task.isCancelled else { return }
+            self.closeTask = nil
+            if self.hovered.isEmpty { self.isOpen = false }
+        }
+    }
+}
+
+/// A menu's contents riding on the drop. Type and icons are never stretched:
+/// the rows sit where they will rest, rise and bounce with the drop's bottom
+/// edge, and are seen through the drop's own body, so the menu opens like a
+/// window starting at the part of the pill it grew from. While the drop is
+/// still smaller than the menu the rows sit a touch small (one uniform
+/// scale); what is in them arrives with the drop (see `GlassPillMenuReveal`).
+struct GlassPillMenuHost<Content: View>: View {
+    let blob: GlassPillBlob
+    var opacity: CGFloat
+    /// Off when the pill shows another glyph than the icon this menu
+    /// carries (see `GlassPillMenuReveal.carriesSource`).
+    var carriesSource = true
+    @ViewBuilder var content: () -> Content
+
+    /// The smallest the rows ever get, as a uniform scale.
+    static var minScale: CGFloat { 0.94 }
+    /// How soft the rows are while one menu cross-fades into another (pt).
+    static var maxBlur: CGFloat { 2.5 }
+
+    /// One scale for both axes: the drop's size against the menu's (the
+    /// geometric mean of the two ratios), held between `minScale` and 1.
+    /// Exactly 1 once the drop is at rest, so the rows land on whole points.
+    static func contentScale(rect: CGRect, target: CGRect) -> CGFloat {
+        guard target.width > 0, target.height > 0 else { return 1 }
+        let ratio = ((rect.width / target.width) * (rect.height / target.height)).squareRoot()
+        guard ratio < 0.999 else { return 1 }
+        return max(minScale, ratio)
+    }
+
+    static func contentBlur(opacity: CGFloat) -> CGFloat {
+        let t = 1 - min(max(opacity, 0), 1)
+        return t < 0.001 ? 0 : maxBlur * t
+    }
+
+    /// The drop's body in the content's own coordinates: the content is laid
+    /// out at the menu's size, across where the menu rests and down on the
+    /// drop's bottom edge.
+    static func window(rect: CGRect, target: CGRect) -> CGRect {
+        CGRect(
+            x: rect.minX - target.minX,
+            y: target.height - rect.height,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    var body: some View {
+        let target = blob.placement.target
+        let rect = blob.rect
+        let window = Self.window(rect: rect, target: target)
+        var reveal = blob.reveal
+        reveal.carriesSource = carriesSource
+        return content()
+            .environment(\.glassPillMenuReveal, reveal)
+            // Rows ride the drop's bottom edge, also while it changes
+            // height on its way to another menu's size.
+            .frame(width: target.width, height: target.height, alignment: .bottom)
+            .scaleEffect(
+                Self.contentScale(rect: rect, target: target),
+                anchor: UnitPoint(x: target.width > 0 ? window.midX / target.width : 0.5, y: 1)
+            )
+            .blur(radius: Self.contentBlur(opacity: opacity))
+            .mask {
+                // The drop's own body, corners and all.
+                Path(GlassPillCorner(radius: blob.cornerRadius, in: window.size).roundedRect(window))
+            }
+            .opacity(opacity)
+            .offset(x: target.minX, y: rect.maxY - target.height)
+    }
+}
+
+/// One choice in a hover menu: an icon slot that lines up with the disc or
+/// the mic below it, a name, and a check on the one in use.
+struct GlassPillMenuRow<Icon: View>: View {
+    let title: String
+    var detail: String? = nil
+    var isSelected = false
+    /// 0 while this row's icon is being carried up from the pill.
+    var iconOpacity: CGFloat = 1
+    /// The mic's menu is the model's in a mirror: its icons sit on the right,
+    /// directly above the pill's mic, and names read in toward them.
+    var mirrored = false
+    var action: () -> Void
+    @ViewBuilder var icon: () -> Icon
+
+    @State private var isHovered = false
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: GlassPillMetrics.gap) {
+                if mirrored {
+                    check
+                    if let detail { detailLabel(detail) }
+                    Spacer(minLength: 0)
+                    titleLabel
+                    iconSlot
+                } else {
+                    iconSlot
+                    titleLabel
+                    Spacer(minLength: 0)
+                    if let detail { detailLabel(detail) }
+                    check
+                }
+            }
+            .padding(.horizontal, GlassPillMenuGeometry.rowInset)
+            .frame(height: GlassPillMenuGeometry.rowHeight)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: GlassPillMenuGeometry.cornerRadius - GlassPillMenuGeometry.padding,
+                    style: .continuous
+                )
+                .fill(palette.rowHover.opacity(isHovered ? 1 : 0))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(detail.map { "\(title), \($0)" } ?? title)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private var iconSlot: some View {
+        icon()
+            .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+            .opacity(iconOpacity)
+    }
+
+    private var titleLabel: some View {
+        Text(title)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(isSelected ? palette.rowTitleSelected : palette.rowTitle)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    private func detailLabel(_ detail: String) -> some View {
+        Text(detail)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(palette.detail)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    private var check: some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(palette.check)
+            .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+            .opacity(isSelected ? 1 : 0)
+    }
+}
+
+/// A model you could switch to from the pill.
+struct GlassPillModelOption: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let vendor: SpeechModelVendor
+    let isActive: Bool
+
+    /// Models that are on this Mac (so a switch is instant), the one in use
+    /// first in its usual place and always listed.
+    static func listed(
+        _ models: [(id: String, name: String, isDownloaded: Bool)],
+        activeID: String?,
+        vendor: (String) -> SpeechModelVendor,
+        limit: Int = GlassPillMenuGeometry.maxRows
+    ) -> [GlassPillModelOption] {
+        let usable = models.filter { $0.isDownloaded || $0.id == activeID }
+        var listed = Array(usable.prefix(max(1, limit)))
+        if let activeID, !listed.contains(where: { $0.id == activeID }),
+           let active = usable.first(where: { $0.id == activeID }) {
+            listed[listed.count - 1] = active
+        }
+        return listed.map {
+            GlassPillModelOption(id: $0.id, name: $0.name, vendor: vendor($0.id), isActive: $0.id == activeID)
+        }
+    }
+}
+
+/// What a hover menu holds.
+enum GlassPillMenuContent: Equatable {
+    case models([GlassPillModelOption])
+    case mics([MicSwitcherOption], pendingName: String?)
+    /// What you've said so far, or how to stop when there are no words yet.
+    case words(String, isHint: Bool)
+    /// A problem and its fix, out of the hazard in the right disc.
+    case issue(GlassPillIssue)
+
+    static let wordsFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    static let wordsInset: CGFloat = 13
+    static let noteHeight: CGFloat = 21
+
+    var size: CGSize {
+        let width = GlassPillMenuGeometry.width
+        switch self {
+        case .models(let options):
+            return CGSize(width: width, height: GlassPillMenuGeometry.menuHeight(rows: options.count))
+        case .mics(let options, let pendingName):
+            return CGSize(
+                width: width,
+                height: GlassPillMenuGeometry.menuHeight(rows: options.count, extra: pendingName == nil ? 0 : Self.noteHeight)
+            )
+        case .issue(let issue):
+            return issue.size
+        case .words(let text, _):
+            let bounds = (text as NSString).boundingRect(
+                with: CGSize(width: width - 2 * Self.wordsInset, height: 400),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: Self.wordsFont]
+            )
+            let lineHeight = ceil(Self.wordsFont.ascender - Self.wordsFont.descender + Self.wordsFont.leading)
+            let lines = min(2, max(1, Int((bounds.height / lineHeight).rounded())))
+            // One line makes a bubble exactly as tall as the pill.
+            return CGSize(
+                width: lines == 1 ? min(width, ceil(bounds.width) + 2 * Self.wordsInset + 1) : width,
+                height: GlassPillMetrics.height + CGFloat(lines - 1) * (lineHeight + 1)
+            )
+        }
+    }
+}
+
+/// The inside of a hover menu. The glass behind it is `GlassPillSurface`.
+struct GlassPillMenuView: View {
+    let content: GlassPillMenuContent
+    var onPickModel: (GlassPillModelOption) -> Void = { _ in }
+    var onPickMic: (MicSwitcherOption) -> Void = { _ in }
+    var onFix: (GlassPillIssue.Solution) -> Void = { _ in }
+
+    @Environment(\.glassPillMenuReveal) private var reveal
+    @Environment(\.glassPillPalette) private var palette
+
+    /// The mark in the disc is drawn at full size; a row's at 13/15 of it.
+    static let modelIconScale: CGFloat = 13.0 / 15.0
+    /// The pill's mic glyph is 12pt; a row's is 11pt.
+    static let micIconSize: CGFloat = 11
+    static let pillMicIconSize: CGFloat = 12
+
+    var body: some View {
+        switch content {
+        case .models(let options):
+            let active = options.firstIndex(where: \.isActive)
+            VStack(spacing: 0) {
+                ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                    GlassPillMenuRow(
+                        title: option.name,
+                        isSelected: option.isActive,
+                        iconOpacity: reveal.iconOpacity(row: index, active: active),
+                        action: { onPickModel(option) }
+                    ) {
+                        Self.modelIcon(option.vendor)
+                    }
+                    .glassPillMaterialise(reveal, row: index, of: options.count)
+                }
+            }
+            .padding(GlassPillMenuGeometry.padding)
+            .mask { GlassPillWipe(reveal: reveal) }
+            .overlay {
+                if reveal.carrying, let active {
+                    carried(row: active, startScale: 1 / Self.modelIconScale) {
+                        Self.modelIcon(options[active].vendor)
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Speech model")
+
+        case .mics(let options, let pendingName):
+            let active = options.firstIndex(where: \.isSelected)
+            let count = options.count + (pendingName == nil ? 0 : 1)
+            VStack(spacing: 0) {
+                ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                    GlassPillMenuRow(
+                        title: MicLabelFormatter.compactName(option.name, maxCharacters: 26).isEmpty
+                            ? option.name
+                            : MicLabelFormatter.compactName(option.name, maxCharacters: 26),
+                        isSelected: option.isSelected,
+                        iconOpacity: reveal.iconOpacity(row: index, active: active),
+                        mirrored: true,
+                        action: { onPickMic(option) }
+                    ) {
+                        Self.micIcon(selected: option.isSelected, palette: palette)
+                    }
+                    .glassPillMaterialise(reveal, row: index, of: count)
+                }
+                if pendingName != nil {
+                    Text("Switches when you next start talking")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.detail)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.horizontal, GlassPillMenuGeometry.rowInset)
+                        .frame(height: GlassPillMenuContent.noteHeight)
+                        .glassPillMaterialise(reveal, row: count - 1, of: count)
+                }
+            }
+            .padding(GlassPillMenuGeometry.padding)
+            .mask { GlassPillWipe(reveal: reveal) }
+            .overlay {
+                if reveal.carrying, let active {
+                    carried(row: active, startScale: Self.pillMicIconSize / Self.micIconSize, mirrored: true) {
+                        Self.micIcon(selected: true, palette: palette)
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Microphone")
+
+        case .issue(let issue):
+            // Centred and balanced over the pill: what is wrong, and under
+            // it the one way out. The hazard stays in the disc it belongs to.
+            let count = issue.solution == nil && issue.progress == nil ? 1 : 2
+            // Nothing is shown until the drop can hold it whole: no word is
+            // ever cut by the edge, and the fix never shows before its drop.
+            let fit = GlassPillIssue.fit(drop: reveal.drop.size, full: issue.size)
+            VStack(alignment: .center, spacing: 0) {
+                Text(issue.message)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.primary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(issue.lines)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.horizontal, GlassPillMenuGeometry.rowInset)
+                    .frame(height: issue.messageRowHeight, alignment: .center)
+                    .opacity(reveal.rowOpacity(0, of: count))
+                    .offset(y: reveal.rowOffset(0, of: count))
+
+                if count == 2 {
+                    Group {
+                        if let progress = issue.progress {
+                            GlassPillIssueProgress(progress: progress)
+                        } else if let solution = issue.solution {
+                            GlassPillFixButton(label: solution.label) { onFix(solution) }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .frame(height: GlassPillMenuGeometry.rowHeight, alignment: .top)
+                    .opacity(reveal.rowOpacity(1, of: count))
+                    .offset(y: reveal.rowOffset(1, of: count))
+                }
+            }
+            .padding(GlassPillMenuGeometry.padding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .opacity(fit)
+            .blur(radius: 3 * (1 - fit))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(issue.message)
+
+        case .words(let text, let isHint):
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isHint ? palette.hint : palette.primary)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+                .truncationMode(.head)
+                .padding(.horizontal, GlassPillMenuContent.wordsInset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
+                .mask { GlassPillWipe(reveal: reveal) }
+        }
+    }
+
+    static func modelIcon(_ vendor: SpeechModelVendor) -> some View {
+        GlassPillVendorMark(vendor: vendor, scale: modelIconScale)
+    }
+
+    static func micIcon(selected: Bool, palette: GlassPillPalette = .darkHud) -> some View {
+        Image(systemName: "mic")
+            .font(.system(size: micIconSize, weight: .medium))
+            .foregroundStyle(selected ? palette.micSelected : palette.micUnselected)
+    }
+
+    /// The active row's icon on its own, travelling from the middle of the
+    /// part of the pill it grew from, straight up to its row. Drawn over
+    /// the rows' soft edge: it is inside the drop from the first frame.
+    private func carried<Icon: View>(row: Int, startScale: CGFloat, mirrored: Bool = false, @ViewBuilder icon: () -> Icon) -> some View {
+        let icon = icon()
+        return GeometryReader { proxy in
+            let disc = GlassPillMetrics.disc
+            let padding = GlassPillMenuGeometry.padding
+            let slot = padding + GlassPillMenuGeometry.rowInset + disc / 2
+            let rowCentre = CGPoint(
+                x: mirrored ? proxy.size.width - slot : slot,
+                y: padding + CGFloat(row) * GlassPillMenuGeometry.rowHeight + GlassPillMenuGeometry.rowHeight / 2
+            )
+            icon
+                .frame(width: disc, height: disc)
+                .scaleEffect(reveal.carriedScale(from: startScale) / max(reveal.scale, 0.01))
+                .position(reveal.carriedCentre(row: rowCentre))
+                .opacity(reveal.carriedOpacity)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The soft edge names are uncovered by as the drop spreads (see
+/// `GlassPillMenuReveal.wipe`). Nothing at all once the drop is at rest.
+struct GlassPillWipe: View {
+    let reveal: GlassPillMenuReveal
+
+    var body: some View {
+        if reveal.isWiping, reveal.size.width > 0 {
+            let wipe = reveal.wipe
+            let width = reveal.size.width
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: min(max(wipe.clear.lowerBound / width, 0), 1)),
+                    .init(color: .black, location: min(max(wipe.full.lowerBound / width, 0), 1)),
+                    .init(color: .black, location: min(max(wipe.full.upperBound / width, 0), 1)),
+                    .init(color: .clear, location: min(max(wipe.clear.upperBound / width, 0), 1)),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        } else {
+            Color.black
+        }
+    }
+}
+
+extension View {
+    /// A row coming into focus as the drop grows tall enough to hold it:
+    /// opacity, a little blur and a short rise, all from the same number.
+    func glassPillMaterialise(_ reveal: GlassPillMenuReveal, row index: Int, of count: Int) -> some View {
+        self
+            .opacity(reveal.rowOpacity(index, of: count))
+            .blur(radius: reveal.rowBlur(index, of: count))
+            .offset(y: reveal.rowOffset(index, of: count))
+    }
+
+    func glassPillMaterialise(_ reveal: GlassPillMenuReveal, centreY: CGFloat) -> some View {
+        let opacity = reveal.opacity(centreY: centreY)
+        let blur = (1 - opacity) * GlassPillMenuReveal.rowBlur
+        return self
+            .opacity(opacity)
+            .blur(radius: blur < 0.01 ? 0 : blur)
+            .offset(y: (1 - opacity) * GlassPillMenuReveal.rowLift)
+    }
+}

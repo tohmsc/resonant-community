@@ -106,7 +106,7 @@ export const MOCK_SNAPSHOT: HomeSnapshot = {
 
 const minutesFromNow = (m: number) => new Date(Date.now() + m * 60_000).toISOString();
 
-const mockLive = { paused: false, micUid: null as string | null, recordingOverride: false };
+const mockLive = { paused: false, micUid: null as string | null, recordingOverride: false, continuingId: null as string | null };
 const mockMics = [{ uid: "builtin", name: "MacBook Pro Microphone" }, { uid: "airpods", name: "AirPods Pro" }, { uid: "shure", name: "Shure MV7+" }];
 
 function mockMeetings(): MeetingsToday {
@@ -118,13 +118,17 @@ function mockMeetings(): MeetingsToday {
     calendarAccess: true,
     live: (() => {
       const resolvedAI = mockResolve("meetings");
+      const continuingItem = mockLive.continuingId
+        ? MOCK_SNAPSHOT.items.find((i) => i.id === mockLive.continuingId)
+        : undefined;
       const raw = live === "recording"
-        ? { phase: "recording" as const, title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: minutesFromNow(-12.1),
+        ? { phase: "recording" as const, title: continuingItem?.title ?? "Weekly with Nik — onboarding drop-off", appName: continuingItem?.appName ?? "Google Meet", startedAt: minutesFromNow(-12.1),
             status: mockLive.paused ? "Paused" : "Recording locally", micName, systemAudio: true, audioHealth: null,
-            paused: mockLive.paused, activeSeconds: 726, clockStartedAt: minutesFromNow(-12.1), mics: mockMics, micUid: mockLive.micUid, activeMicUid, eventId: "e2",
-            notes: "- Mic step is where people drop\n- Show the live level before the first dictation" }
+            paused: mockLive.paused, activeSeconds: 726, clockStartedAt: minutesFromNow(-12.1), mics: mockMics, micUid: mockLive.micUid, activeMicUid,
+            meetingId: mockLive.continuingId ?? "2", eventId: continuingItem ? null : "e2",
+            notes: continuingItem?.notesPreview ?? "- Mic step is where people drop\n- Show the live level before the first dictation" }
         : live === "processing"
-          ? { phase: "processing" as const, title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, status: "Writing up",
+          ? { phase: "processing" as const, meetingId: "2", title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, status: "Writing up",
               processing: [{ title: "Finishing transcript", state: "complete" as const }, { title: "Naming speakers", state: "active" as const }, { title: "Summary and actions", state: "pending" as const }] }
           : live === "detecting"
             ? { phase: "detecting" as const, title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, canStartRoomMode: true, detectUrl: "https://meet.google.com/abc-defg-hij" }
@@ -1516,6 +1520,7 @@ let mockFullSettings: FullSettings = {
   liveTranscriptPreviewEnabled: true,
   liveFieldStreamingEnabled: false,
   transcriptionLanguage: "en",
+  primedLanguages: [],
   inputDeviceUID: null,
   followSystemMicrophone: false,
   availableMics: mockMics,
@@ -1542,7 +1547,9 @@ let mockFullSettings: FullSettings = {
   notchIdleVisible: false,
   overlayMode: "notch",
   dictationIndicatorStyle: "bottomPill",
-  bottomPillLayout: "classic",
+  bottomPillLayout: "glass",
+  glassPillClearGlass: false,
+  glassOnlyIndicators: true,
   glassOrbSize: "medium",
   glassOrbTint: "clear",
   glassOrbOpacity: 1,
@@ -1646,6 +1653,7 @@ const mockWebhookHeaders = new Map<string, Record<string, string>>();
 let mockCommandWebhooks: CommandWebhookDTO[] = [];
 let mockPairingSession: { sessionId: string; nonce: string; preset: CommandWebhookPreset; callbackUrl: string; deepLinkUrl: string } | null = null;
 let mockPendingPairing: { payload: CommandPairingPayload; secret?: string } | null = null;
+let mockClipboardText = "";
 
 const maskMockSecret = (secret: string | undefined): string | null => {
   const t = (secret ?? "").trim();
@@ -1884,6 +1892,7 @@ const dictationModel = (
 });
 
 const mockModelError = new URLSearchParams(location.search).has("modelError");
+const mockModelDownloading = new URLSearchParams(location.search).get("modelDownloading");
 
 let mockModels: ModelsSnapshot = {
   activeDictationModelId: "parakeet-tdt-0.6b-v3",
@@ -1898,7 +1907,9 @@ let mockModels: ModelsSnapshot = {
     dictationModel("nemotron-3.5-transcribe-lite", "Nemotron 3.5 Lite (Beta)", "Ultra-fast English · 40 ms word timings · ~1.3 GB", 1_300 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/nemotron-3.5-transcribe-lite-coreml", "nvidia"),
     dictationModel("qwen3-asr-0.6b", "Qwen3 ASR", "30 languages · Apple Neural Engine · ~1.7 GB", 1_750 * MB, LANGS_QWEN_30, false, "https://huggingface.co/FluidInference/qwen3-asr-0.6b-coreml", "qwen"),
     dictationModel("cohere-transcribe-q8", "Cohere Transcribe (Beta)", "14 languages · ANE · ~2 GB", 2_000 * MB, LANGS_COHERE_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-coreml", "cohere"),
-  ].map((m) => (m.id === "parakeet-tdt-0.6b-v3" ? { ...m, isActive: true, isLoaded: true } : m)),
+  ].map((m) => (m.id === "parakeet-tdt-0.6b-v3" ? { ...m, isActive: true, isLoaded: true } : m))
+    // ?modelDownloading=<id> shows that model mid-download.
+    .map((m) => (m.id === mockModelDownloading ? { ...m, isDownloading: true, downloadProgress: 0.13, statusText: "Downloading local model…" } : m)),
   activeMeetingBackendId: "parakeet",
   isMeetingRecording: false,
   isMeetingDownloading: false,
@@ -2316,17 +2327,29 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
     }
     case "clipboard.write": {
       const p = params as { text: string };
+      mockClipboardText = p.text;
       navigator.clipboard?.writeText?.(p.text).catch(() => undefined);
       return { ok: true };
+    }
+    case "clipboard.read": {
+      return { text: mockClipboardText || null };
     }
     case "meetings.today":
     case "meetings.record":
     case "meetings.stop":
     case "meetings.dismiss":
-      if (method === "meetings.stop") mockLive.recordingOverride = false;
+      if (method === "meetings.stop") {
+        mockLive.recordingOverride = false;
+        mockLive.continuingId = null;
+      }
       return mockMeetings();
     case "meetings.joinAndRecord":
       mockLive.recordingOverride = true;
+      return mockMeetings();
+    case "meetings.continue":
+      mockLive.recordingOverride = true;
+      mockLive.continuingId = (params as { meetingId?: string })?.meetingId ?? null;
+      queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
       return mockMeetings();
     case "ui.setSidebarPrefs": {
       const p = (params ?? {}) as { collapsedSections?: string[]; hiddenShortcuts?: string[] };
@@ -2596,7 +2619,14 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
         }
         const hasSecret = p.draft.clearSecret
           ? false
-          : Boolean(p.draft.secret?.trim()) || (!originChanged && Boolean(existing && mockWebhookSecrets.get(existing.id)?.trim()));
+          : Boolean(p.draft.secret?.trim())
+            || Boolean(
+              p.draft.pairingSessionId?.trim()
+              && mockPendingPairing?.payload.sessionId === p.draft.pairingSessionId.trim()
+              && webhookEndpointOrigin(mockPendingPairing.payload.url) === webhookEndpointOrigin(p.draft.url ?? "")
+              && mockPendingPairing.secret?.trim(),
+            )
+            || (!originChanged && Boolean(existing && mockWebhookSecrets.get(existing.id)?.trim()));
         if (authMode !== "none" && !hasSecret) {
           return { ok: false, statusCode: null, latencyMs: 14, message: "Missing webhook key or signing secret.", responsePreview: null } satisfies CommandWebhookTestResult;
         }
@@ -2670,7 +2700,7 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
       } satisfies CommandPairingStartResult;
     }
     case "commands.pairing.pending":
-      return { pending: mockPendingPairing?.payload ?? null };
+      return { pending: mockPendingPairing?.payload ?? null, error: null };
     case "commands.pairing.cancel": {
       const p = (params ?? {}) as { sessionId?: string };
       if (!p.sessionId || mockPairingSession?.sessionId === p.sessionId) {
@@ -2875,6 +2905,22 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
           baseLegend.push({ id: "command", action: "Command", prefix: null, keys: [keycap, "⇧ Shift"] });
         }
         next.hotkeyShortcutsLegend = baseLegend;
+      }
+      if (p.patch.transcriptionLanguage !== undefined) {
+        const trimmed = String(p.patch.transcriptionLanguage).trim().toLowerCase();
+        next.transcriptionLanguage = trimmed || "auto";
+      }
+      if (Array.isArray(p.patch.primedLanguages)) {
+        const seen = new Set<string>();
+        const normalized: string[] = [];
+        for (const raw of p.patch.primedLanguages) {
+          const code = String(raw).trim().toLowerCase();
+          if (!code || code === "auto" || seen.has(code)) continue;
+          seen.add(code);
+          normalized.push(code);
+          if (normalized.length === 2) break;
+        }
+        next.primedLanguages = normalized;
       }
       if (Array.isArray(p.patch.selfEmails)) {
         mockOrg.selfEmails = p.patch.selfEmails.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
@@ -3357,5 +3403,6 @@ function mockMeetingDetail(id: string): MeetingDetail {
     appleNotesSynced: mockAppleNotesSyncedIds.has(id) || mockAppleNotes.enabled,
     enhancedNotesEngine: mockEnhancedEngineByMeeting[id] ?? mockResolve("meetings").label,
     isEnhancingNotes: false,
+    canContinue: true,
   };
 }

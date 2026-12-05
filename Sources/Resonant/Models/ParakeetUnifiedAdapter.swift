@@ -70,6 +70,7 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
             try await manager.loadModels(to: Self.root) { onProgress(ModelDownloadProgress($0)) }
         }
+        try await Self.warmUp(manager)
         lock.withLock {
             engine = ParakeetUnifiedEngine(manager: manager, modelDirectory: Self.directory)
         }
@@ -83,9 +84,34 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
             encoderPrecision: .int8
         )
         try await manager.loadModels(from: Self.directory)
+        try await Self.warmUp(manager)
         lock.withLock {
             engine = ParakeetUnifiedEngine(manager: manager, modelDirectory: Self.directory)
         }
+    }
+
+    private static func warmUp(_ manager: StreamingUnifiedAsrManager) async throws {
+        try Task.checkCancellation()
+        let frameCount = max(Self.streamingConfig.chunkSamples + Self.streamingConfig.rightSamples, 1)
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let channel = pcm.floatChannelData?[0]
+        else {
+            return
+        }
+        pcm.frameLength = AVAudioFrameCount(frameCount)
+        channel.initialize(repeating: 0, count: frameCount)
+        do {
+            try await manager.appendAudio(pcm)
+            try await manager.processBufferedAudio()
+            try await manager.reset()
+        } catch is CancellationError {
+            try? await manager.reset()
+            throw CancellationError()
+        } catch {
+            try? await manager.reset()
+        }
+        try Task.checkCancellation()
     }
 
     func unload() { lock.withLock { engine = nil } }

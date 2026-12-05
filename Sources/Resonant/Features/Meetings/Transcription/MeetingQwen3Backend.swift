@@ -18,6 +18,9 @@ final class MeetingQwen3Backend: MeetingTranscriptionBackend, @unchecked Sendabl
     }
 
     func transcribe(_ samples: [Float], locale: Locale) async throws -> String {
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
         guard let manager else {
             throw MeetingTranscriptionBackendError.notPrepared
         }

@@ -20,7 +20,7 @@ const meetingCount = (n: number) => (n === 0 ? "" : `${n} ${plural.select(n) ===
 function Tip({ label, children }: { label: string; children: React.ReactElement }) {
   return (
     <Tooltip.Root>
-      {/* CLAUDE.md: tooltips show instantly, never after a hover delay. */}
+      {/* Enforced by WebUI/src/__tests__/ui-invariants.test.ts and scripts/check_repo_invariants.py: tooltips show instantly with delay={0}. */}
       <Tooltip.Trigger render={children} delay={0} />
       <Tooltip.Portal>
         <Tooltip.Positioner side="bottom" align="center" sideOffset={8}>
@@ -43,7 +43,7 @@ export function MeetingController({
   audioSource?: AudioSource | null;
   audioStartedAt?: string | null;
 }) {
-  const { data, busy, now, recording, focus, focusStatus, record, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
+  const { data, busy, actionError, now, recording, focus, focusStatus, record, continueMeeting, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
   const [open, setOpen] = useState(() => new URLSearchParams(location.search).get("meetings") === "open");
   const [memoBusy, setMemoBusy] = useState(false);
   const [memoError, setMemoError] = useState<string | null>(null);
@@ -78,12 +78,18 @@ export function MeetingController({
   const doBookmark = async () => setMarked(await bookmark());
   const focusNotes = () => { popRef.current?.querySelector<HTMLTextAreaElement>("textarea")?.focus(); };
 
-  /** One click each: record a meeting (the current event when there is one) or a memo. */
-  const recordPair = (eventId?: string) => (
+  /** One click each: record/continue a meeting (the current event when there is one) or a memo. */
+  const recordPair = (eventId?: string, recordedMeetingId?: string | null) => (
     <>
-      <button className="mc-btn rec" onClick={() => record(eventId)} disabled={busy || memoBusy} aria-label={eventId ? `Record ${focus?.title ?? "meeting"}` : "Record a meeting"}>
-        <span className="dot" />Record
-      </button>
+      {recordedMeetingId && !isWindowsPlatform() ? (
+        <button className="mc-btn rec" onClick={() => continueMeeting(recordedMeetingId)} disabled={busy || memoBusy} aria-label={`Continue ${focus?.title ?? "meeting"}`}>
+          <span className="dot" />Continue
+        </button>
+      ) : (
+        <button className="mc-btn rec" onClick={() => record(eventId, !eventId && data?.recentContinuable ? { forceNew: true } : undefined)} disabled={busy || memoBusy} aria-label={eventId ? `Record ${focus?.title ?? "meeting"}` : "Record a meeting"}>
+          <span className="dot" />Record
+        </button>
+      )}
       <Tip label="Record a memo">
         <button className="mc-btn icon" onClick={startMemo} disabled={busy || memoBusy || audioRecording} aria-label="Record a memo">
           <Icons.memo />
@@ -134,8 +140,17 @@ export function MeetingController({
       </>
     );
   } else if (live?.phase === "detecting") {
-    body = <><BrandMark source={{ appName: live.appName }} size={14} fallback={<Icons.meeting />} /><span className="mc-title">{live.title ?? "Meeting detected"}</span><span className="mc-meta">detected</span></>;
-    action = <button className="mc-btn rec" onClick={() => record()} disabled={busy}><span className="dot" />Record</button>;
+    const continuing = Boolean(live.continuingMeetingId && !isWindowsPlatform());
+    body = (
+      <>
+        <BrandMark source={{ appName: live.appName }} size={14} fallback={<Icons.meeting />} />
+        <span className="mc-title">{continuing ? (live.continuingMeetingTitle ?? live.title ?? "Meeting") : (live.title ?? "Meeting detected")}</span>
+        <span className="mc-meta">{continuing ? "rejoined" : "detected"}</span>
+      </>
+    );
+    action = continuing
+      ? <button className="mc-btn rec" onClick={() => continueMeeting(live.continuingMeetingId!)} disabled={busy}><span className="dot" />Continue</button>
+      : <button className="mc-btn rec" onClick={() => record()} disabled={busy}><span className="dot" />Record</button>;
   } else if (focus && (focusStatus === "now" || focusStatus === "soon")) {
     body = (
       <>
@@ -147,7 +162,7 @@ export function MeetingController({
     action = (
       <>
         {focus.url && <button className="mc-btn" onClick={() => join(focus.id)}>Join</button>}
-        {recordPair(focus.id)}
+        {recordPair(focus.id, focus.recordedMeetingId)}
       </>
     );
   } else if (focus) {
@@ -171,6 +186,7 @@ export function MeetingController({
           {action && <span className="mc-actions">{action}</span>}
         </div>
         {memoError && <span className="sr-only" role="alert">{memoError}</span>}
+        {!open && actionError && <span className="sr-only" role="alert">{actionError}</span>}
         <Popover.Portal>
           <Popover.Positioner side="bottom" align="center" sideOffset={8}>
             <Popover.Popup className="mc-pop" ref={popRef} initialFocus={(type) => (type === "keyboard" ? true : popRef.current)}>
@@ -204,9 +220,19 @@ export function MeetingController({
               )}
               {live?.phase === "detecting" && (
                 <section className="mc-live" aria-label="Detected meeting">
-                  <div className="mc-live-h"><span className="mc-live-t">{live.title ?? "Meeting detected"}</span><span className="mc-meta">{live.appName ?? ""}</span></div>
+                  <div className="mc-live-h">
+                    <span className="mc-live-t">{live.continuingMeetingId && !isWindowsPlatform() ? (live.continuingMeetingTitle ?? live.title ?? "Meeting") : (live.title ?? "Meeting detected")}</span>
+                    <span className="mc-meta">{live.continuingMeetingId && !isWindowsPlatform() ? "rejoined" : (live.appName ?? "")}</span>
+                  </div>
                   <div className="mc-live-a">
-                    <button className="btn p sm" onClick={() => record()} disabled={busy}><span className="mp-dot" />Record</button>
+                    {live.continuingMeetingId && !isWindowsPlatform() ? (
+                      <>
+                        <button className="btn p sm" onClick={() => continueMeeting(live.continuingMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
+                        <button className="btn s sm" onClick={() => record(undefined, { forceNew: true })} disabled={busy}>Start new</button>
+                      </>
+                    ) : (
+                      <button className="btn p sm" onClick={() => record()} disabled={busy}><span className="mp-dot" />Record</button>
+                    )}
                     {live.canStartRoomMode && <button className="btn s sm" onClick={startRoom} disabled={busy}>Mic only</button>}
                     <button className="btn g sm" onClick={dismiss} disabled={busy}>Not now</button>
                   </div>
@@ -225,6 +251,26 @@ export function MeetingController({
                   </div>
                 </section>
               )}
+              {!recording && !processing && !winError && live?.phase !== "detecting" && data.recentContinuable && !isWindowsPlatform() && (
+                <div className="mp-alert mp-continue-bar" role="region" aria-label="Continue recent meeting">
+                  <span className="ttl">
+                    {data.recentContinuable.interrupted ? "Interrupted: " : "Recent: "}
+                    <b>{data.recentContinuable.title}</b>
+                  </span>
+                  <button
+                    className="btn s sm"
+                    onClick={() => {
+                      void continueMeeting(data.recentContinuable!.id).then((err) => {
+                        if (!err) setOpen(false);
+                      });
+                    }}
+                    disabled={busy}
+                  >
+                    <span className="mp-dot" aria-hidden="true" />Continue
+                  </button>
+                </div>
+              )}
+              {actionError && <p className="mp-alert" role="alert">{actionError}</p>}
               <div className="mc-pop-h">
                 <span className="eyebrow">Today</span>
                 <span className="eyebrow">{meetingCount(events.length)}</span>
@@ -234,6 +280,7 @@ export function MeetingController({
               <div className="mc-list">
                 {events.map((ev) => {
                   const st = eventStatus(ev, now);
+                  const canContinueEvent = Boolean(ev.recordedMeetingId && !isWindowsPlatform());
                   return (
                     <div key={ev.id} className={"mc-ev " + st}>
                       <span className="mc-ev-t">{clock(ev.start)}<br /><span>{clock(ev.end)}</span></span>
@@ -242,10 +289,29 @@ export function MeetingController({
                         <span className="ttl">{ev.title}</span>
                         <span className="sub">{st === "now" ? "Now" : st === "past" ? "Ended" : relative(ev, now)}{ev.attendees > 1 ? ` · ${ev.attendees} people` : ""}</span>
                       </span>
-                      {st !== "past" && !winError && (
+                      {(st !== "past" || canContinueEvent) && !winError && (
                         <span className={"mc-ev-a" + (st === "now" || st === "soon" ? " show" : "")}>
-                          {ev.url && <button className="mc-btn" onClick={() => join(ev.id)}>Join</button>}
-                          {!recording && <button className="mc-btn rec" onClick={() => record(ev.id)} disabled={busy}><span className="dot" />Record</button>}
+                          {st !== "past" && ev.url && <button className="mc-btn" onClick={() => join(ev.id)}>Join</button>}
+                          {!recording && (canContinueEvent ? (
+                            <>
+                              <button
+                                className="mc-btn rec"
+                                onClick={() => {
+                                  void continueMeeting(ev.recordedMeetingId!).then((err) => {
+                                    if (!err) setOpen(false);
+                                  });
+                                }}
+                                disabled={busy}
+                              >
+                                <span className="dot" />Continue
+                              </button>
+                              <button className="mc-btn" onClick={() => { setOpen(false); void record(ev.id, { forceNew: true }); }} disabled={busy}>New</button>
+                            </>
+                          ) : (
+                            <button className="mc-btn rec" onClick={() => record(ev.id)} disabled={busy}>
+                              <span className="dot" />Record
+                            </button>
+                          ))}
                         </span>
                       )}
                     </div>

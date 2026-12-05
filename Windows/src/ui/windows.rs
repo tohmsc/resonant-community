@@ -24,7 +24,7 @@ use crate::win32::window_chrome::{
     apply_window_chrome, is_windows_11, is_windows_dark_mode, monitor_work_area_for_active_context,
     monitor_work_area_for_hwnd, install_frameless_window_chrome, restore_or_focus_hwnd,
     set_exclude_from_capture, set_topmost_noactivate, set_window_click_through,
-    show_window_system_menu, subclass_webview_children_for_nchittest,
+    show_hwnd_noactivate, show_window_system_menu, subclass_webview_children_for_nchittest,
     supports_system_backdrop, theme_background_rgba, update_maximize_button_rect,
     WindowBackdropStyle, WindowCornerStyle,
 };
@@ -274,7 +274,7 @@ pub fn create_webview_for_surface(
             .with_inner_size(LogicalSize::new(680.0, 660.0))
             .with_resizable(false),
         Surface::Companion => {
-            let (w, h) = CompanionMode::Panel.size_dip();
+            let (w, h) = CompanionMode::Dock.size_dip();
             wb.with_title("Resonant Meeting Companion")
                 .with_inner_size(LogicalSize::new(w as f64, h as f64))
                 .with_resizable(false)
@@ -291,14 +291,12 @@ pub fn create_webview_for_surface(
     let hwnd = window.hwnd();
     let dark_mode = is_windows_dark_mode();
     let corner_style = if surface == Surface::Companion {
-        companion_corner_style(CompanionMode::Panel)
+        companion_corner_style(CompanionMode::Dock)
     } else {
         WindowCornerStyle::Round
     };
     let backdrop = if !transparent && supports_system_backdrop() {
         WindowBackdropStyle::Mica
-    } else if surface == Surface::Companion && supports_system_backdrop() {
-        WindowBackdropStyle::Acrylic
     } else {
         WindowBackdropStyle::None
     };
@@ -800,51 +798,58 @@ pub fn compute_indicator_geometry(
                 (w, h, mx + (sw - w) * 0.5, my + sh - h - 14.0)
             }
         },
-        _ => match vis.style.as_str() {
-            "glassOrb" => {
-                let (w, h) = match vis.glass_orb_size.as_str() {
-                    "small" => (140.0, 170.0),
-                    "large" => (200.0, 230.0),
-                    _ => (160.0, 195.0),
-                };
-                let px = mx + (sw - w) * vis.glass_orb_position_x.clamp(0.02, 0.98);
-                let py = my + (sh - h) * (1.0 - vis.glass_orb_position_y.clamp(0.05, 0.95));
-                (w, h, px, py)
+        _ => {
+            let has_transfer = vis.kind == "dictation"
+                && vis.state == "idle"
+                && vis.model_transfer.is_some();
+            match vis.style.as_str() {
+                "glassOrb" => {
+                    let (mut w, mut h): (f64, f64) = match vis.glass_orb_size.as_str() {
+                        "small" => (140.0, 170.0),
+                        "large" => (200.0, 230.0),
+                        _ => (160.0, 195.0),
+                    };
+                    if has_transfer {
+                        w = w.max(320.0).min(sw);
+                        h = h.max(248.0).min(sh);
+                    }
+                    let px = mx + (sw - w) * vis.glass_orb_position_x.clamp(0.02, 0.98);
+                    let py = my + (sh - h) * (1.0 - vis.glass_orb_position_y.clamp(0.05, 0.95));
+                    (w, h, px, py)
+                }
+                "notch" => {
+                    let w = (sw - 32.0).clamp(360.0, 620.0);
+                    let h = 150.0;
+                    (w, h, mx + (sw - w) * 0.5, my)
+                }
+                "bezelSlit" => {
+                    let w = 340.0;
+                    let h = if has_transfer { 136.0 } else { 76.0 };
+                    (w, h, mx + (sw - w) * 0.5, my + sh - h - 6.0)
+                }
+                "menuBarGlyph" => {
+                    let (w, h) = if has_transfer { (320.0, 136.0) } else { (180.0, 96.0) };
+                    (w, h, mx + sw - w - 12.0, my + sh - h - 12.0)
+                }
+                "leftMarginSliver" | "leftSliver" => {
+                    let w = if has_transfer { 320.0 } else { 200.0 };
+                    let h = (sh * 0.5).max(200.0);
+                    (w, h, mx, my + (sh - h) * 0.5)
+                }
+                "cornerChamfer" => {
+                    let (w, h) = if has_transfer { (320.0, 156.0) } else { (160.0, 140.0) };
+                    (w, h, mx + 10.0, my + sh - h - 10.0)
+                }
+                "caretDot" | "windowCornerPip" => (sw, sh, mx, my),
+                _ => {
+                    // The pill sits 18 DIP inside the window's bottom edge (room for its
+                    // shadow), so the window ends 2 DIP above the taskbar: a 20 DIP gap.
+                    let w = (sw - 32.0).clamp(460.0, 760.0);
+                    let h = 260.0;
+                    (w, h, mx + (sw - w) * 0.5, my + sh - h - 2.0)
+                }
             }
-            "notch" => {
-                let w = (sw - 32.0).clamp(360.0, 620.0);
-                let h = 150.0;
-                (w, h, mx + (sw - w) * 0.5, my)
-            }
-            "bezelSlit" => {
-                let w = 340.0;
-                let h = 76.0;
-                (w, h, mx + (sw - w) * 0.5, my + sh - h - 6.0)
-            }
-            "menuBarGlyph" => {
-                let w = 180.0;
-                let h = 96.0;
-                (w, h, mx + sw - w - 12.0, my + sh - h - 12.0)
-            }
-            "leftMarginSliver" | "leftSliver" => {
-                let w = 200.0;
-                let h = (sh * 0.5).max(200.0);
-                (w, h, mx, my + (sh - h) * 0.5)
-            }
-            "cornerChamfer" => {
-                let w = 160.0;
-                let h = 140.0;
-                (w, h, mx + 10.0, my + sh - h - 10.0)
-            }
-            "caretDot" | "windowCornerPip" => (sw, sh, mx, my),
-            _ => {
-                // The pill sits 18 DIP inside the window's bottom edge (room for its
-                // shadow), so the window ends 2 DIP above the taskbar: a 20 DIP gap.
-                let w = (sw - 32.0).clamp(460.0, 760.0);
-                let h = 260.0;
-                (w, h, mx + (sw - w) * 0.5, my + sh - h - 2.0)
-            }
-        },
+        }
     }
 }
 
@@ -914,18 +919,10 @@ pub fn position_indicator_window(
     window.set_outer_position(LogicalPosition::new(x, y));
 }
 
-/// Resizes, syncs WebView2 child bounds, and anchors the Meeting Companion within the work area.
-/// The companion's DWM corner style. Windows 10 gets `DoNotRound`, which also skips the
-/// 1px DWM frame extension: on a transparent window that drew a white top line and a
-/// shadowed box around the dock. The panel paints its own square edge there.
-fn companion_corner_style(mode: CompanionMode) -> WindowCornerStyle {
-    if !is_windows_11() {
-        WindowCornerStyle::DoNotRound
-    } else if matches!(mode, CompanionMode::Dock | CompanionMode::DockOpen) {
-        WindowCornerStyle::RoundSmall
-    } else {
-        WindowCornerStyle::Round
-    }
+/// Keep the transparent Companion free of DWM rectangular frame/corner clipping so CSS
+/// draws crisp rounded pills and cards over WebView2 per-pixel alpha transparency.
+fn companion_corner_style(_mode: CompanionMode) -> WindowCornerStyle {
+    WindowCornerStyle::DoNotRound
 }
 
 pub fn position_companion_window(window: &Window, webview: &WebView, mode: CompanionMode) {
@@ -939,14 +936,6 @@ pub fn position_companion_window_at(
     dock_fraction: f64,
     dock_is_right: bool,
 ) {
-    let corner = companion_corner_style(mode);
-    let backdrop = if supports_system_backdrop() {
-        WindowBackdropStyle::Acrylic
-    } else {
-        WindowBackdropStyle::None
-    };
-    apply_window_chrome(window.hwnd(), is_windows_dark_mode(), corner, backdrop);
-
     let (w_u, h_u) = mode.size_dip();
     let w = w_u as f64;
     let h = h_u as f64;
@@ -990,19 +979,25 @@ pub fn position_companion_window_at(
             0.62
         };
         let (x, y) = match mode {
-            CompanionMode::Panel => (
-                mx + (sw - w - 16.0).max(0.0),
-                my + (sh - h - 16.0).max(16.0),
-            ),
+            CompanionMode::Panel => {
+                let edge_x = if dock_is_right {
+                    mx + (sw - w - 12.0).max(0.0)
+                } else {
+                    mx + 12.0
+                };
+                let max_y = (my + sh - h - 12.0).max(my + 12.0);
+                let panel_y = (my + ((sh - h).max(0.0) * frac)).clamp(my + 12.0, max_y);
+                (edge_x, panel_y)
+            }
             CompanionMode::Detect => (
                 mx + (sw - w - 12.0).max(0.0),
                 my + (sh - h - 16.0).max(16.0),
             ),
             CompanionMode::Dock | CompanionMode::DockOpen | CompanionMode::Closed => {
                 let edge_x = if dock_is_right {
-                    mx + (sw - w).max(0.0)
+                    mx + (sw - w - 8.0).max(0.0)
                 } else {
-                    mx
+                    mx + 8.0
                 };
                 let dock_y = my + ((sh - h).max(0.0) * frac);
                 (edge_x, dock_y)
@@ -1053,6 +1048,8 @@ fn build_tray_context(state: &AppState, mics: &[(String, String)]) -> TrayMenuCo
         mic_selection: s.microphone_selection,
         mics: mics.to_vec(),
         indicator_style: s.dictation_indicator_style,
+        transcription_language: s.transcription_language,
+        primed_languages: s.primed_languages,
     }
 }
 
@@ -1129,6 +1126,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
     .ok();
 
     state.start_background_monitors();
+    state.begin_gui_analytics_session();
 
     // Fresh onboarding: start the speech model download now so it is ready
     // by the practice step, and re-arm the practice gate when resuming there.
@@ -1138,6 +1136,8 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
         if !resume.is_empty() {
             state.onboarding_enter_step(resume);
         }
+    } else {
+        state.preload_active_model_on_launch();
     }
 
     // Background ticker polling tray actions and overlay hover hit-testing cleanly.
@@ -1156,9 +1156,19 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
     let mut last_tray_poll = Instant::now();
     let mut last_tray_sync = Instant::now();
     let mut last_mic_scan = Instant::now();
+    let mut analytics_session_finished = false;
 
     event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
+
+        if matches!(event, Event::LoopDestroyed) {
+            if !analytics_session_finished {
+                analytics_session_finished = true;
+                state.finish_gui_analytics_session();
+            }
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
 
         if let Some(ref qf) = quit_flag {
             if qf.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1185,6 +1195,27 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                 );
                                 if surface == Surface::Main && tray.is_none() {
                                     *control_flow = ControlFlow::Exit;
+                                }
+                            }
+                        }
+                        WindowEvent::Moved(pos) => {
+                            if surface == Surface::Companion {
+                                if let Some(sw) = windows_map.get(&Surface::Companion) {
+                                    let is_dock = state
+                                        .companion
+                                        .lock()
+                                        .map(|c| matches!(c.mode, CompanionMode::Dock))
+                                        .unwrap_or(false);
+                                    if is_dock {
+                                        if let Some(wa) = monitor_work_area_for_hwnd(sw.window.hwnd()) {
+                                            let (_, h_u) = CompanionMode::Dock.size_dip();
+                                            let frac = (pos.y as f64 / wa.scale - wa.work_y)
+                                                / (wa.work_h - h_u as f64).max(1.0);
+                                            if let Ok(mut c) = state.companion.lock() {
+                                                c.set_dock_fraction(frac);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1301,13 +1332,29 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                     state.refresh_active_indicator();
                                     state.emit_host(HostEvent::RefreshTrayMenu);
                                 }
+                                TrayAction::SelectLanguage(code) => {
+                                    let trimmed = code.trim().to_ascii_lowercase();
+                                    let resolved = if trimmed.is_empty() {
+                                        "auto".to_string()
+                                    } else {
+                                        trimmed
+                                    };
+                                    let _ = state.settings.update(|s| {
+                                        s.transcription_language = resolved;
+                                    });
+                                    if let Ok(dto) = serde_json::to_value(state.full_settings_dto()) {
+                                        state.push("settings.changed", dto);
+                                    }
+                                    state.refresh_active_indicator();
+                                    state.emit_host(HostEvent::RefreshTrayMenu);
+                                }
                                 TrayAction::OpenSettings => {
                                     let _ = proxy.send_event(GuiEvent::Host(HostEvent::ShowMain {
                                         route: Some(json!({ "screen": "settings", "section": "general" })),
                                     }));
                                 }
                                 TrayAction::CheckForUpdates => {
-                                    let _ = open_url("https://www.onresonant.com/download");
+                                    let _ = open_url("https://www.onresonant.com/download?platform=windows&auto=0");
                                 }
                                 TrayAction::Quit => {
                                     *control_flow = ControlFlow::Exit;
@@ -1484,15 +1531,13 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                     .companion
                                     .lock()
                                     .map(|c| c.mode)
-                                    .unwrap_or(CompanionMode::Panel),
+                                    .unwrap_or(CompanionMode::Dock),
                             )
                         } else {
                             WindowCornerStyle::Round
                         };
-                        let backdrop = if !supports_system_backdrop() {
+                        let backdrop = if !supports_system_backdrop() || surf == Surface::Companion {
                             WindowBackdropStyle::None
-                        } else if surf == Surface::Companion {
-                            WindowBackdropStyle::Acrylic
                         } else {
                             WindowBackdropStyle::Mica
                         };
@@ -1501,18 +1546,18 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                 }
                 HostEvent::IndicatorUpdate(mut vis) => {
                     if let Some(ref mut ind) = indicator {
-                        let should_show = match vis.kind.as_str() {
-                            "hidden" => false,
-                            "meeting" | "wordLearn" | "pasteHint" | "commandReply" => true,
-                            _ => {
-                                vis.state != "idle"
-                                    || (vis.style == "glassOrb"
-                                        && !state.settings.snapshot().notch_hidden)
-                                    || (vis.style == "bottomPill"
-                                        && vis.notch_idle_visible.unwrap_or(false)
-                                        && !state.settings.snapshot().notch_hidden)
-                            }
-                        };
+                        let notch_hidden = state.settings.snapshot().notch_hidden;
+                        let overlay_ready = state.is_overlay_ready();
+                        let should_show =
+                            crate::app_state::indicator_policy::should_show_indicator(
+                                &vis.kind,
+                                &vis.state,
+                                &vis.style,
+                                notch_hidden,
+                                vis.notch_idle_visible.unwrap_or(false),
+                                overlay_ready,
+                                vis.model_transfer.is_some(),
+                            );
                         if should_show {
                             position_indicator_window(&ind.window, &ind.webview, &mut vis);
                             if !ind.visible {
@@ -1544,21 +1589,54 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                         if let Some(r) = route {
                             eval_push(&sw.webview, "nav.open", &r);
                         }
-                    } else if let Ok(sw) = create_webview_for_surface(
-                        elwt,
-                        &mut web_ctx,
-                        Arc::clone(&state),
-                        proxy.clone(),
-                        Surface::Main,
-                        "/",
-                        false,
-                    ) {
-                        restore_or_focus_hwnd(sw.window.hwnd());
+                    } else {
+                        if let Some(r) = route {
+                            if let Ok(mut g) = state.pending_main_route.lock() {
+                                *g = Some(r);
+                            }
+                        }
+                        if let Ok(sw) = create_webview_for_surface(
+                            elwt,
+                            &mut web_ctx,
+                            Arc::clone(&state),
+                            proxy.clone(),
+                            Surface::Main,
+                            "/",
+                            false,
+                        ) {
+                            restore_or_focus_hwnd(sw.window.hwnd());
+                            id_to_surface.insert(sw.window.id(), Surface::Main);
+                            windows_map.insert(Surface::Main, sw);
+                        }
+                    }
+                }
+                HostEvent::ShowMainBackground { route } => {
+                    if let Some(sw) = windows_map.get(&Surface::Main) {
+                        if !sw.window.is_visible() {
+                            show_hwnd_noactivate(sw.window.hwnd());
+                        }
                         if let Some(r) = route {
                             eval_push(&sw.webview, "nav.open", &r);
                         }
-                        id_to_surface.insert(sw.window.id(), Surface::Main);
-                        windows_map.insert(Surface::Main, sw);
+                    } else {
+                        if let Some(r) = route {
+                            if let Ok(mut g) = state.pending_main_route.lock() {
+                                *g = Some(r);
+                            }
+                        }
+                        if let Ok(sw) = create_webview_for_surface(
+                            elwt,
+                            &mut web_ctx,
+                            Arc::clone(&state),
+                            proxy.clone(),
+                            Surface::Main,
+                            "/",
+                            false,
+                        ) {
+                            show_hwnd_noactivate(sw.window.hwnd());
+                            id_to_surface.insert(sw.window.id(), Surface::Main);
+                            windows_map.insert(Surface::Main, sw);
+                        }
                     }
                 }
                 HostEvent::OpenSettingsAudio => {
@@ -1802,6 +1880,23 @@ mod tests {
         vis.kind = "wordLearn".into();
         let (w, h, x, y) = compute_indicator_geometry(&vis, 0.0, 0.0, 1920.0, 1080.0);
         assert!(w >= 320.0 && h == 220.0 && x > 0.0 && y + h < 1080.0);
+
+        vis.kind = "dictation".into();
+        vis.state = "idle".into();
+        vis.model_transfer = Some(crate::app_state::IndicatorModelTransferState {
+            model_name: "Parakeet Ultra".into(),
+            status_text: "Downloading Parakeet Ultra…".into(),
+            detail_text: Some("Connecting…".into()),
+            progress: Some(0.35),
+            is_loading: false,
+        });
+        for style in ["bottomPill", "notch", "glassOrb", "bezelSlit", "menuBarGlyph", "leftMarginSliver", "cornerChamfer"] {
+            vis.style = style.into();
+            let (w, h, x, y) = compute_indicator_geometry(&vis, 0.0, 0.0, 1920.0, 1080.0);
+            assert!(w >= 320.0 && h >= 136.0, "insufficient transfer geometry for {style}: {w}x{h}");
+            assert!(x >= 0.0 && x + w <= 1920.0 + 0.01, "x out of bounds for {style}");
+            assert!(y >= 0.0 && y + h <= 1080.0 + 0.01, "y out of bounds for {style}");
+        }
     }
 
     #[test]

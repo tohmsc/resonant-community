@@ -1,4 +1,5 @@
 import CoreML
+import Defaults
 import FluidAudio
 import Foundation
 import os
@@ -118,10 +119,24 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
             vocabDir: dir
         )
         let pipeline = CoherePipeline()
+        try await Self.warmUp(pipeline: pipeline, models: models)
         lock.withLock {
             self.pipeline = pipeline
             self.loadedModels = models
         }
+    }
+
+    private static func warmUp(pipeline: CoherePipeline, models: CoherePipeline.LoadedModels) async throws {
+        try Task.checkCancellation()
+        let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
+        do {
+            _ = try await pipeline.transcribeLong(audio: silence, models: models, language: Self.mapLanguage(nil))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.log.debug("Cohere warm-up pass skipped: \(error.localizedDescription, privacy: .public)")
+        }
+        try Task.checkCancellation()
     }
 
     private func runTranscription(samples: [Float], language: String?) async throws -> String {
@@ -136,10 +151,16 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
     }
 
     private static func mapLanguage(_ language: String?) -> CohereAsrConfig.Language {
-        guard let language, !language.isEmpty else { return fallbackLanguage }
-        let normalized = language.lowercased()
-        if normalized == "auto" { return fallbackLanguage }
-        return CohereAsrConfig.Language(rawValue: normalized) ?? fallbackLanguage
+        let candidate: String? = {
+            if let language, !language.isEmpty, language.lowercased() != "auto" {
+                return language
+            }
+            return Defaults[.primedLanguages].first
+        }()
+        guard let candidate, !candidate.isEmpty else { return fallbackLanguage }
+        let normalized = candidate.lowercased()
+        let baseCode = normalized.split(separator: "-").first.map(String.init) ?? normalized
+        return CohereAsrConfig.Language(rawValue: baseCode) ?? fallbackLanguage
     }
 
     private static func parentDirectory() -> URL {

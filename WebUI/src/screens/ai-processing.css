@@ -9,7 +9,7 @@
 .aip-who { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--s-3, 12px); }
 .aip-who-card {
   display: grid; gap: 8px; align-content: start; min-width: 0;
-  padding: 14px 16px; border-radius: 12px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line);
+  padding: 14px 16px; border-radius: 12px; background: var(--bg); box-shadow: none; border: 1px solid var(--line-2);
 }
 .aip-who-h { font: 500 11px/1 var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
 .aip-who-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -50,7 +50,7 @@
 .aip-setup { padding-bottom: 6px; }
 .aip-row { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 10px 0; width: 100%; }
 .aip-setup > .aip-row, .aip-sec { box-shadow: inset 0 1px 0 var(--line); }
-.aip-setup > .eyebrow + .aip-row { box-shadow: none; }
+.aip-setup > .aip-row:first-child, .aip-setup > :first-child:is(.aip-sec) { box-shadow: none; }
 .aip-logo { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
 .aip-row-w { flex: 1; min-width: 0; display: grid; gap: 2px; text-align: left; }
 .aip-row-w b { font-weight: 500; font-size: 13px; color: var(--ink); }

@@ -8,6 +8,7 @@
 .mdl-cov { color: var(--ink-2); font-weight: 500; }
 .mdl.rec { box-shadow: none; }
 .mdl.rec + .mdl, .mdl + .mdl.rec { box-shadow: inset 0 1px 0 var(--line); }
+.mdl.has-logo .mdl-prog, .mdl.has-logo .mdl-err { grid-column: 2 / -1; }
 
 @container feed (max-width: 520px) {
   .mdl-list.with-logo .mdl.has-logo, .mdl-list.with-logo.with-rm .mdl.has-logo { grid-template-columns: 22px minmax(0, 1fr) auto auto; }
@@ -28,8 +29,9 @@
 .sm-best-w { min-width: 0; display: grid; gap: var(--s-h); }
 .sm-best-w b { font-weight: 500; font-size: 13px; line-height: 20px; color: var(--ink); }
 .sm-best-w small { font-size: 12px; line-height: 16px; color: var(--ink-3); text-wrap: pretty; }
-.sm-slots { display: grid; margin-top: var(--s-3); padding: 0 var(--s-3); border-radius: 9px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
-.sm-slot { display: grid; grid-template-columns: 80px 22px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s-3); padding: var(--s-3) 0; }
+/* The jobs are plain card rows (no box inside the card), like every other Settings row. */
+.sm-slots { display: grid; margin-top: var(--s-1); }
+.sm-slot { display: grid; grid-template-columns: 80px 22px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s-3); min-height: 60px; padding: 14px 0; }
 .sm-slot + .sm-slot { box-shadow: inset 0 1px 0 var(--line); }
 .sm-slot-k { margin: 0; }
 .sm-slot .mdl-logo { align-self: center; margin: 0; }
@@ -56,12 +58,13 @@
 }
 
 /* Catalog: one column grid shared by the header and every row, in both cards,
-   so Languages / Released / Size / action line up down the whole page. */
+   so Languages / Released / Size / action line up down the whole page. The
+   section card is the table's only border; inside it are hairlines alone. */
 .cat-head, .cat-row { --cat-cols: 22px minmax(0, 1fr) 120px 72px 64px 84px 28px; display: grid; grid-template-columns: var(--cat-cols); column-gap: var(--s-3); align-items: center; }
-.cat-head { margin-top: var(--s-4); padding: 0 var(--s-3) var(--s-2); font: 500 10.5px/1 var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
+.cat-head { height: 36px; box-shadow: inset 0 -1px 0 var(--line); font: 500 10.5px/1 var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
 .cat-head .r { text-align: right; }
-.cat-list { list-style: none; margin: 0; padding: 0 var(--s-3); border-radius: 9px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
-.sm-more .cat-list { margin-top: var(--s-1); }
+.cat-list { list-style: none; margin: 0; padding: 0; }
+.sm-more .cat-list { box-shadow: inset 0 1px 0 var(--line); }
 .cat-row { padding: var(--s-3) 0; }
 .cat-row + .cat-row { box-shadow: inset 0 1px 0 var(--line); }
 .cat-row > .mdl-logo { align-self: start; margin-top: -1px; }
@@ -82,7 +85,9 @@
 .cat-langs { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: var(--s-1); margin: var(--s-2) 0 0; }
 .cat-langs span { display: inline-flex; align-items: center; height: 22px; padding: 0 var(--s-2); border-radius: 6px; font-size: 11.5px; color: var(--ink-2); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
 .cat-langs span.on { color: var(--on-fill); background: var(--fill); box-shadow: none; }
-.cat-row .mdl-prog, .cat-row .mdl-err { grid-column: 2 / -1; }
+/* Model + Languages columns: room for the stage text, well short of the row's right edge. */
+.cat-row .mdl-prog { grid-column: 2 / span 2; }
+.cat-row .mdl-err { grid-column: 2 / -1; }
 @media (prefers-reduced-motion: reduce) { .cat-langs-btn { transition: none; } }
 
 @container feed (max-width: 640px) {
@@ -95,6 +100,7 @@
   .cat-meta-narrow { display: block; }
   .cat-row .mdl-act { grid-column: 3; grid-row: 1 / span 2; }
   .cat-row .mdl-rm-cell { grid-column: 4; grid-row: 1 / span 2; }
+  .cat-row .mdl-prog { grid-column: 2 / -1; }
 }
 
 /* Meetings › Transcription model: suggestion callout and disclosure. */
@@ -108,6 +114,10 @@
 .sm-suggest-w b .mdl-logo { width: 18px; height: 18px; margin: 0; border-radius: 5px; }
 .sm-suggest-w small { font-size: 12px; line-height: 16px; color: var(--ink-3); text-wrap: pretty; }
 .sm-more { margin-top: var(--s-2); }
+.cat-list + .sm-more { margin-top: 0; padding-top: var(--s-2); box-shadow: inset 0 1px 0 var(--line); }
+.cat-list + .sm-more:not(:has(.cat-list)) { padding-bottom: var(--s-2); }
+.cat-list + .sm-more .sm-disclose { margin-bottom: var(--s-2); }
+.cat-list + .sm-more:not(:has(.cat-list)) .sm-disclose { margin-bottom: 0; }
 .sm-disclose { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1); height: 28px; padding: 0 var(--s-2); margin-left: calc(var(--s-2) * -1); border-radius: 7px; font: 500 12px var(--sans); color: var(--ink-2); cursor: default; transition: background .12s, color .12s; }
 .sm-disclose:hover { background: var(--line); color: var(--ink); }
 .sm-disclose:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }

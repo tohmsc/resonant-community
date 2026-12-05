@@ -114,4 +114,29 @@ describe("Model state pill tags (Best fit / Beta / mismatch)", () => {
     expect(meetingsHtml).toContain("Pause media while recording");
     expect(meetingsHtml).toContain("meeting starts");
   });
+
+  it("hides the live field streaming toggle on Windows while keeping it on macOS", () => {
+    const macHtml = renderToStaticMarkup(
+      createElement(SettingsScreen, {
+        page: "dictation",
+        onOpenImport: () => {},
+      }),
+    );
+    expect(macHtml).toContain("Type live into the text field (Beta)");
+    expect(macHtml).toContain("Clear glass pill (Beta)");
+
+    document.documentElement.classList.add("platform-win");
+    try {
+      const winHtml = renderToStaticMarkup(
+        createElement(SettingsScreen, {
+          page: "dictation",
+          onOpenImport: () => {},
+        }),
+      );
+      expect(winHtml).not.toContain("Type live into the text field (Beta)");
+      expect(winHtml).not.toContain("Clear glass pill (Beta)");
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+    }
+  });
 });

@@ -73,9 +73,14 @@ export const BOTTOM_PILL_LAYOUTS: readonly BottomPillLayoutOption[] = [
   {
     id: "compact",
     label: "Compact",
-    caption: "One row. Your words replace the hint as you speak; the mic shows its name, then folds to an icon.",
+    caption: "One row. Your words replace the hint as you speak; the mic stays an icon unless there’s a warning.",
   },
   { id: "minimal", label: "Minimal", caption: "Just the orb, the mic icon and the timer. Hover the icon for the mic." },
+  {
+    id: "glass",
+    label: "Glass",
+    caption: "Liquid Glass. The logo of who made your speech model, a waveform that follows your voice, and the mic. Hover the logo to switch model, the waveform for your words, the mic to switch mic.",
+  },
 ];
 
 export function resolvedPillLayout(settings: Partial<Pick<FullSettings, "bottomPillLayout">> | null | undefined): BottomPillLayout {

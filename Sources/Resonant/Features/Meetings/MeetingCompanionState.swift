@@ -86,6 +86,8 @@ final class MeetingCompanionState {
     var detectedAppName: String?
     var detectedURL: String?
     var detectedEventID: String?
+    var detectedContinuableMeetingID: UUID?
+    var detectedContinuableMeetingTitle: String?
     var startedAt: Date?
     var statusDetail: String?
     var audioHealthMessage: String?
@@ -96,20 +98,27 @@ final class MeetingCompanionState {
         phase != .hidden
     }
 
-    func showDetected(_ meeting: MeetingContextDetector.DetectedMeeting) {
+    func showDetected(
+        _ meeting: MeetingContextDetector.DetectedMeeting,
+        continuableMeetingID: UUID? = nil,
+        continuableMeetingTitle: String? = nil
+    ) {
         phase = .detecting
         isExpanded = false
         userOverrideExpanded = nil
         autoCollapsedForFullScreen = false
         origin = .automatic
-        title = meeting.calendarHint?.title ?? meeting.app.name
+        let cleanedContinuingTitle = continuableMeetingTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        detectedContinuableMeetingID = continuableMeetingID
+        detectedContinuableMeetingTitle = cleanedContinuingTitle
+        title = cleanedContinuingTitle ?? meeting.calendarHint?.title ?? meeting.app.name
         subtitle = detectionEvidence(for: meeting)
         detectedAppName = meeting.app.name
         detectedURL = meeting.browserURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? meeting.calendarHint?.conferencingURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         detectedEventID = meeting.calendarHint.map { "\($0.id)#\(Int($0.startDate.timeIntervalSince1970))" }
         startedAt = nil
-        statusDetail = "Possible meeting detected"
+        statusDetail = continuableMeetingID != nil ? "Rejoined meeting detected" : "Possible meeting detected"
         audioHealthMessage = nil
         errorMessage = nil
         lastSavedWordCount = nil
@@ -131,6 +140,8 @@ final class MeetingCompanionState {
         self.detectedAppName = detectedAppName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         detectedURL = nil
         detectedEventID = nil
+        detectedContinuableMeetingID = nil
+        detectedContinuableMeetingTitle = nil
         startedAt = Date()
         statusDetail = "Preparing local transcription"
         audioHealthMessage = nil
@@ -155,6 +166,8 @@ final class MeetingCompanionState {
         detectedAppName = session.detectedApp?.name ?? detectedAppName
         detectedURL = nil
         detectedEventID = nil
+        detectedContinuableMeetingID = nil
+        detectedContinuableMeetingTitle = nil
         startedAt = session.startedAt
         statusDetail = "Recording locally"
         errorMessage = nil
@@ -174,6 +187,8 @@ final class MeetingCompanionState {
         }
         detectedURL = nil
         detectedEventID = nil
+        detectedContinuableMeetingID = nil
+        detectedContinuableMeetingTitle = nil
         statusDetail = "Wrapping up meeting"
         audioHealthMessage = nil
         errorMessage = nil
@@ -186,6 +201,8 @@ final class MeetingCompanionState {
         autoCollapsedForFullScreen = false
         detectedURL = nil
         detectedEventID = nil
+        detectedContinuableMeetingID = nil
+        detectedContinuableMeetingTitle = nil
         statusDetail = "Meeting saved"
         lastSavedWordCount = wordCount
         audioHealthMessage = nil
@@ -203,6 +220,8 @@ final class MeetingCompanionState {
         }
         detectedURL = nil
         detectedEventID = nil
+        detectedContinuableMeetingID = nil
+        detectedContinuableMeetingTitle = nil
         statusDetail = "Meeting could not start"
         errorMessage = message.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? "Something went wrong."
@@ -250,6 +269,8 @@ final class MeetingCompanionState {
         autoCollapsedForFullScreen = false
         detectedURL = nil
         detectedEventID = nil
+        detectedContinuableMeetingID = nil
+        detectedContinuableMeetingTitle = nil
         statusDetail = nil
         audioHealthMessage = nil
         errorMessage = nil

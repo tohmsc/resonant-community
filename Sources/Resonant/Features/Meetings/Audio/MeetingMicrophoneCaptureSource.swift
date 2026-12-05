@@ -8,6 +8,7 @@ struct MeetingMicrophoneCaptureContext: Sendable {
     let pauseGate: MeetingAudioPauseGate?
     let levelRef: OSAllocatedUnfairLock<Float>
     let bufferTimestamp: OSAllocatedUnfairLock<Date>
+    let micMutedForDictation: OSAllocatedUnfairLock<Bool>?
     let log: Logger
 
     init(
@@ -15,12 +16,14 @@ struct MeetingMicrophoneCaptureContext: Sendable {
         pauseGate: MeetingAudioPauseGate? = nil,
         levelRef: OSAllocatedUnfairLock<Float>,
         bufferTimestamp: OSAllocatedUnfairLock<Date>,
+        micMutedForDictation: OSAllocatedUnfairLock<Bool>? = nil,
         log: Logger
     ) {
         self.continuation = continuation
         self.pauseGate = pauseGate
         self.levelRef = levelRef
         self.bufferTimestamp = bufferTimestamp
+        self.micMutedForDictation = micMutedForDictation
         self.log = log
     }
 }
@@ -282,6 +285,13 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
             return
         }
 
+        // Mute only the meeting's mic track while a dictation/memo capture is active:
+        // keep yielding identically sized zeroed buffers so dual-channel WAV/transcript
+        // alignment stays intact while speech is captured cleanly by dictation only.
+        if context.micMutedForDictation?.withLock({ $0 }) == true {
+            Self.zeroOutPCMBuffer(buffer)
+        }
+
         // Meter before yielding. The meter makes the buffer's first channel
         // read, which builds its channel-pointer table without a lock; done
         // after the yield, it raced the transcriber's read of the same buffer,
@@ -340,6 +350,37 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
         )
         guard status == noErr else { return nil }
         return buffer
+    }
+
+    private static func zeroOutPCMBuffer(_ buffer: AVAudioPCMBuffer) {
+        let frameLength = Int(buffer.frameLength)
+        let channelCount = Int(max(buffer.format.channelCount, 1))
+        guard frameLength > 0 else { return }
+        let isInterleaved = buffer.format.isInterleaved
+
+        if let channelData = buffer.floatChannelData {
+            zeroChannelPlanes(channelData, frameLength: frameLength, channelCount: channelCount, isInterleaved: isInterleaved)
+        } else if let channelData = buffer.int16ChannelData {
+            zeroChannelPlanes(channelData, frameLength: frameLength, channelCount: channelCount, isInterleaved: isInterleaved)
+        } else if let channelData = buffer.int32ChannelData {
+            zeroChannelPlanes(channelData, frameLength: frameLength, channelCount: channelCount, isInterleaved: isInterleaved)
+        }
+    }
+
+    private static func zeroChannelPlanes<T>(
+        _ channelData: UnsafePointer<UnsafeMutablePointer<T>>,
+        frameLength: Int,
+        channelCount: Int,
+        isInterleaved: Bool
+    ) {
+        let stride = MemoryLayout<T>.stride
+        if isInterleaved {
+            memset(channelData[0], 0, frameLength * channelCount * stride)
+        } else {
+            for channel in 0..<channelCount {
+                memset(channelData[channel], 0, frameLength * stride)
+            }
+        }
     }
 }
 

@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { call, type DictationModel, type FullSettings, type MeetingModel } from "../bridge";
 import { Icons } from "../components/Icons";
-import { byNewest, formatReleased, releasedOn, sharedWeightsOf } from "../modelCatalog";
+import { byNewest, combinedDownloadMB, formatReleased, releasedOn } from "../modelCatalog";
 import {
+  dictationModelLanguageWarning,
+  effectiveTargetLanguages,
   languageCoverage,
   languageLabel,
+  modelSupportsAllLanguages,
   modelSupportsLanguage,
   normalizeLanguage,
-  recommendDictationModels,
+  normalizePrimedLanguages,
+  recommendDictationModel,
   recommendMeetingModel,
 } from "../modelRecommend";
+import { LanguagePrimingSection, type LanguagePatch } from "../components/LanguagePriming";
 import { SettingsHead } from "./Settings";
 import {
   CardError,
@@ -28,6 +33,8 @@ import {
 import "../screens.css";
 import "./speech-models.css";
 import { thisDevice } from "../platform";
+import { announceSettingsChanged } from "../hotkeys";
+import { SettingsSection } from "../components/SettingsLayout";
 
 // Settings › Speech Models.
 //  1. Your setup: the language you speak, the one recommended setup for it,
@@ -38,24 +45,18 @@ import { thisDevice } from "../platform";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
-const LANGUAGE_CHOICES = [
-  "auto", "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "fi", "pl", "cs", "el", "hu", "ro", "tr", "ru",
-  "ar", "hi", "ja", "ko", "zh", "yue", "th", "vi", "id", "ms", "fil", "fa",
-];
+/** "German", "English and German": the languages a model has to cover. */
+const targetsLabel = (targets: string[]) =>
+  targets.length <= 1 ? languageLabel(targets[0] ?? "auto") : `${targets.slice(0, -1).map(languageLabel).join(", ")} and ${languageLabel(targets.at(-1))}`;
+
+/** Does `m` cover every language you dictate in (always true for Auto-detect alone)? */
+const coversTargets = (m: AnyModel, targets: string[]) => targets.length === 0 || modelSupportsAllLanguages(m, targets);
 
 type AnyModel = DictationModel | MeetingModel;
 
 const modelName = (m: AnyModel) => splitName(m.displayName).name;
 const isBetaName = (m: AnyModel) => splitName(m.displayName).beta;
 const unavailable = (m: AnyModel) => ("unavailableReason" in m ? m.unavailableReason ?? null : null);
-
-/** "~600 MB" → 600 (MB), for the "x to download" total. */
-function sizeInMB(label: string): number {
-  const m = /([\d.,]+)\s*(MB|GB)/i.exec(label);
-  if (!m) return 0;
-  const n = parseFloat(m[1].replace(",", "."));
-  return /gb/i.test(m[2]) ? n * 1000 : n;
-}
 
 function formatMB(mb: number): string {
   return mb >= 1000 ? `${(mb / 1000).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`;
@@ -85,7 +86,7 @@ function Switcher({
   value,
   models,
   recId,
-  lang,
+  targets,
   disabled,
   onPick,
 }: {
@@ -93,7 +94,8 @@ function Switcher({
   value: string;
   models: AnyModel[];
   recId?: string;
-  lang: string;
+  /** Languages the model should cover; empty for Auto-detect. */
+  targets: string[];
   disabled?: boolean;
   onPick: (id: string) => void;
 }) {
@@ -105,8 +107,8 @@ function Switcher({
     return parts.join(" · ");
   };
   const sorted = byNewest(models);
-  const fits = lang === "auto" ? sorted : sorted.filter((m) => modelSupportsLanguage(m, lang));
-  const rest = lang === "auto" ? [] : sorted.filter((m) => !modelSupportsLanguage(m, lang));
+  const fits = sorted.filter((m) => coversTargets(m, targets));
+  const rest = sorted.filter((m) => !coversTargets(m, targets));
   const option = (m: AnyModel) => <option key={m.id} value={m.id} disabled={Boolean(unavailable(m))}>{text(m)}</option>;
 
   return (
@@ -121,7 +123,7 @@ function Switcher({
         {!value && <option value="">Choose a model</option>}
         {rest.length > 0 ? (
           <>
-            <optgroup label={`Supports ${languageLabel(lang)}`}>{fits.map(option)}</optgroup>
+            <optgroup label={`Supports ${targetsLabel(targets)}`}>{fits.map(option)}</optgroup>
             <optgroup label="Other languages">{rest.map(option)}</optgroup>
           </>
         ) : (
@@ -177,7 +179,7 @@ export function SlotRow({
 
 function CatalogHead() {
   return (
-    <div className="cat-head" aria-hidden="true">
+    <div className="cat-head set-flush" aria-hidden="true">
       <span />
       <span>Model</span>
       <span>Languages</span>
@@ -192,6 +194,7 @@ function CatalogHead() {
 export function CatalogRow({
   m,
   lang,
+  primedLanguages,
   best,
   action,
   remove,
@@ -200,6 +203,8 @@ export function CatalogRow({
 }: {
   m: AnyModel;
   lang: string;
+  /** Primed languages; a model missing one of them is tagged too. */
+  primedLanguages?: string[];
   best: boolean;
   action: ReactNode;
   remove?: ReactNode;
@@ -210,6 +215,7 @@ export function CatalogRow({
   const name = modelName(m);
   const names = languageNames(m, lang);
   const fits = lang === "auto" || modelSupportsLanguage(m, lang);
+  const missing = effectiveTargetLanguages(lang, primedLanguages).filter((c) => !modelSupportsLanguage(m, c));
   const off = unavailable(m);
   const released = formatReleased(releasedOn(m.id));
   const detailId = `cat-langs-${m.id}`;
@@ -223,7 +229,7 @@ export function CatalogRow({
           {name}
           {best && <span className={"mdl-tag best" + (m.isActive ? " is-active" : "")}>Best fit</span>}
           {isBetaName(m) && <span className="mdl-tag beta">Beta</span>}
-          {!fits && <span className="mdl-tag mismatch">No {languageLabel(lang)}</span>}
+          {missing.length > 0 && <span className="mdl-tag mismatch">No {targetsLabel(missing)}</span>}
         </b>
         {desc && <small className="mdl-desc">{desc}</small>}
         <small className="cat-meta-narrow">{released} · {m.sizeLabel}</small>
@@ -272,57 +278,57 @@ function Catalog<M extends AnyModel>({
   title,
   desc,
   models,
-  lang,
+  targets,
   recId,
   row,
 }: {
   title: string;
   desc: string;
   models: M[] | null;
-  lang: string;
+  /** Languages a model must cover to stay in the main list; empty for Auto-detect. */
+  targets: string[];
   recId?: string;
   row: (m: M, best: boolean) => ReactNode;
 }) {
   const [showOthers, setShowOthers] = useState(false);
   const sorted = models ? byNewest(models) : [];
   // The model in use always stays visible, even when it doesn't fit.
-  const fits = lang === "auto" ? sorted : sorted.filter((m) => m.isActive || modelSupportsLanguage(m, lang));
-  const others = lang === "auto" ? [] : sorted.filter((m) => !m.isActive && !modelSupportsLanguage(m, lang));
+  const fits = sorted.filter((m) => m.isActive || coversTargets(m, targets));
+  const others = sorted.filter((m) => !m.isActive && !coversTargets(m, targets));
 
   return (
-    <div className="set-card">
-      <span className="eyebrow">{title}</span>
-      <p className="set-card-desc">{desc}</p>
+    <SettingsSection title={title} description={<>{desc}</>}>
       {!models ? (
         <ListSkeleton rows={4} />
       ) : (
         <>
           <CatalogHead />
-          <ul className="cat-list">{fits.map((m) => row(m, m.id === recId))}</ul>
+          <ul className={"cat-list" + (others.length > 0 ? "" : " set-flush")}>{fits.map((m) => row(m, m.id === recId))}</ul>
           {others.length > 0 && (
-            <div className="sm-more">
+            <div className="sm-more set-flush">
               <button type="button" className="sm-disclose" aria-expanded={showOthers} onClick={() => setShowOthers((o) => !o)}>
                 <span className={"sm-chev" + (showOthers ? " open" : "")} aria-hidden="true"><Icons.chev /></span>
                 {showOthers
                   ? "Hide models for other languages"
-                  : `${others.length} more ${others.length === 1 ? "model doesn’t" : "models don’t"} support ${languageLabel(lang)}`}
+                  : `${others.length} more ${others.length === 1 ? "model doesn’t" : "models don’t"} support ${targetsLabel(targets)}`}
               </button>
               {showOthers && <ul className="cat-list">{others.map((m) => row(m, false))}</ul>}
             </div>
           )}
         </>
       )}
-    </div>
+    </SettingsSection>
   );
 }
 
-function dictationRow(m: DictationModel, best: boolean, lang: string, api: ModelsApi) {
+function dictationRow(m: DictationModel, best: boolean, lang: string, primed: string[], api: ModelsApi) {
   const busy = api.models?.isDictationBusy ?? false;
   return (
     <CatalogRow
       key={m.id}
       m={m}
       lang={lang}
+      primedLanguages={primed}
       best={best}
       action={dictationAction(m, api)}
       remove={
@@ -340,12 +346,13 @@ function dictationRow(m: DictationModel, best: boolean, lang: string, api: Model
   );
 }
 
-function meetingRow(m: MeetingModel, best: boolean, lang: string, api: ModelsApi) {
+function meetingRow(m: MeetingModel, best: boolean, lang: string, primed: string[], api: ModelsApi) {
   return (
     <CatalogRow
       key={m.id}
       m={m}
       lang={lang}
+      primedLanguages={primed}
       best={best}
       action={meetingAction(m, api)}
       progress={m.isDownloading ? { value: m.downloadProgress, text: "Downloading…" } : null}
@@ -376,28 +383,32 @@ export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
 
   useEffect(loadSettings, [loadSettings]);
 
-  const setLanguage = useCallback(async (code: string) => {
-    setS((prev) => (prev ? { ...prev, transcriptionLanguage: code } : prev));
+  const updateLanguages = useCallback(async (patch: LanguagePatch) => {
+    setS((prev) => (prev ? { ...prev, ...patch } : prev));
     try {
-      const next = await call("settings.update", { patch: { transcriptionLanguage: code } });
-      setS({ ...next, transcriptionLanguage: code });
+      const next = await call("settings.update", { patch });
+      setS({ ...next, ...patch });
+      announceSettingsChanged();
     } catch (e) {
       setSettingsError(errorText(e));
+      loadSettings();
     }
-  }, []);
+  }, [loadSettings]);
 
   const lang = normalizeLanguage(s?.transcriptionLanguage);
-  const label = languageLabel(lang);
-  const dictRec = models ? recommendDictationModels(models.dictation, lang) : null;
-  const meetRec = models ? recommendMeetingModel(models.meeting, lang) : null;
+  const primed = normalizePrimedLanguages(s?.primedLanguages);
+  const targets = effectiveTargetLanguages(lang, primed);
+  const label = targets.length > 1 ? targetsLabel(targets) : languageLabel(lang);
+  const dictRec = models ? recommendDictationModel(models.dictation, lang, primed) : null;
+  const meetRec = models ? recommendMeetingModel(models.meeting, lang, primed) : null;
   const dictBusy = models?.isDictationBusy ?? false;
   const meetingBusy = Boolean(models?.isMeetingDownloading);
   const locked = Boolean(models?.isMeetingRecording);
-  const choices = LANGUAGE_CHOICES.includes(lang) ? LANGUAGE_CHOICES : [lang, ...LANGUAGE_CHOICES];
 
   const activeDict = models?.dictation.find((m) => m.isActive) ?? null;
   const activeMeet = models?.meeting.find((m) => m.isActive) ?? null;
   const dictIsBest = Boolean(dictRec && activeDict?.id === dictRec.model.id && activeDict.isDownloaded);
+  const dictWarning = dictationModelLanguageWarning(activeDict, lang, dictRec, primed);
   const meetIsBest = Boolean(meetRec && activeMeet?.id === meetRec.model.id && activeMeet.isDownloaded);
   const needsDict = Boolean(dictRec && !dictIsBest);
   const needsMeet = Boolean(meetRec && !meetIsBest);
@@ -454,10 +465,7 @@ export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
   const applying = setup !== null;
   // Nothing can run now: only meetings need changing and a recording is on.
   const blocked = !needsDict && locked;
-  const missingDict = needsDict && dictRec && !dictRec.model.isDownloaded ? dictRec.model : null;
-  const missingMeet = needsMeet && meetRec && !meetRec.model.isDownloaded ? meetRec.model : null;
-  const toDownloadMB = (missingDict ? sizeInMB(missingDict.sizeLabel) : 0)
-    + (missingMeet && !(missingDict && sharedWeightsOf(missingMeet.id) === missingDict.id) ? sizeInMB(missingMeet.sizeLabel) : 0);
+  const toDownloadMB = combinedDownloadMB(dictRec?.model ?? null, meetRec?.model ?? null);
 
   let banner: ReactNode = null;
   if (models) {
@@ -537,26 +545,19 @@ export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
       )}
 
       <div className="set-body">
-        <div className="set-card">
-          <div className="sm-setup-h">
-            <span className="eyebrow">Your setup</span>
-            <label className="sm-lang">
-              <span>I speak</span>
-              <span className="set-select-wrap">
-                <select className="set-select" disabled={!s} value={lang} onChange={(e) => void setLanguage(e.target.value)}>
-                  {choices.map((c) => <option key={c} value={c}>{languageLabel(c)}</option>)}
-                </select>
-                <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-              </span>
-            </label>
-          </div>
+        <LanguagePrimingSection
+          s={s}
+          onUpdate={(patch) => void updateLanguages(patch)}
+          description="The languages you dictate in. Recommendations and warnings below cover all of them."
+        />
 
+        <SettingsSection title="Your setup" description="The model doing each job, and the best fit for your languages.">
           {!models ? (
             <ListSkeleton rows={2} />
           ) : (
             <>
               {banner}
-              <div className="sm-slots">
+              <div className={"sm-slots" + (dictWarning ? "" : " set-flush")}>
                 <SlotRow
                   kind="Dictation"
                   model={activeDict}
@@ -570,7 +571,7 @@ export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
                       value={activeDict?.id ?? ""}
                       models={models.dictation}
                       recId={dictRec?.model.id}
-                      lang={lang}
+                      targets={targets}
                       disabled={applying || dictBusy || pending !== null}
                       onPick={pickDictation}
                     />
@@ -589,33 +590,39 @@ export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
                       value={activeMeet?.id ?? ""}
                       models={models.meeting}
                       recId={meetRec?.model.id}
-                      lang={lang}
+                      targets={targets}
                       disabled={applying || locked || meetingBusy || waitingFor !== null || pending !== null}
                       onPick={pickMeeting}
                     />
                   }
                 />
               </div>
+              {dictWarning && (
+                <div className="set-warn lp-warn" role="status">
+                  <span className="mdl-tag mismatch">Mismatch</span>
+                  <span>{dictWarning}</span>
+                </div>
+              )}
             </>
           )}
-        </div>
+        </SettingsSection>
 
         <Catalog
           title="Dictation models"
           desc="Turn what you say into text while you hold the key. Keep as many as you like and switch any time."
           models={models?.dictation ?? null}
-          lang={lang}
+          targets={targets}
           recId={dictRec?.model.id}
-          row={(m, best) => dictationRow(m, best, lang, api)}
+          row={(m, best) => dictationRow(m, best, lang, primed, api)}
         />
 
         <Catalog
           title="Meeting models"
           desc={locked ? "Stop the current recording to switch models." : "Write live captions and the final transcript for meetings and memos."}
           models={models?.meeting ?? null}
-          lang={lang}
+          targets={targets}
           recId={meetRec?.model.id}
-          row={(m, best) => meetingRow(m, best, lang, api)}
+          row={(m, best) => meetingRow(m, best, lang, primed, api)}
         />
       </div>
     </section>

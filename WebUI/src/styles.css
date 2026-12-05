@@ -328,8 +328,6 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 @container feed (max-width: 520px) {
   .row .faces-sm { display: none; }
   .tabs { gap: var(--s-4); }
-  .home-cmd-meta { display: none; }
-  .home-cmd-name { max-width: 140px; }
 }
 /* page gutters come from --gutter (32 · 24 below 900 · 16 at 560 and below) */
 @media (max-width: 560px) { .content { padding-bottom: var(--s-10); } }
@@ -474,6 +472,9 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 .mp-file-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: var(--s-2) var(--s-3); }
 .mp-file-bar .ico { color: var(--ink-3); flex: none; }
 .mp-file-bar > span { flex: 1; min-width: 110px; }
+.mp-continue-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); padding: var(--s-2) var(--s-3); }
+.mp-continue-bar > .ttl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-pop .mp-continue-bar { margin: var(--s-1) var(--s-1) var(--s-2); }
 .mp-alert.mp-autostop { display: grid; justify-items: start; gap: var(--s-2); padding: var(--s-2) var(--s-3) var(--s-3); line-height: 1.45; }
 .mp-count { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
 .mp-sec { margin-top: var(--s-6); }
@@ -511,78 +512,113 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 }
 @media (max-width: 560px) { .main-body.with-panel .mp { width: 100%; } }
 
-/* floating companion page: transparent window, the card draws itself */
+/* floating companion page: transparent window, compact pill / popover / detect card */
 html.companion, html.companion body { background: transparent; overflow: hidden; }
-.companion-root { height: 100vh; padding: var(--s-2); }
-.companion-root.mode-panel .mp.floating .mp-notes { min-height: 140px; }
-.companion-root.mode-panel .mp.floating { width: 100%; height: 100%; border-radius: 14px; overflow: hidden; box-shadow: 0 0 0 1px var(--line-2), 0 4px 10px -6px rgba(0,0,0,.35); animation: none; }
+.companion-root { width: 100%; height: 100vh; box-sizing: border-box; padding: 0; display: flex; align-items: center; justify-content: flex-end; }
+.companion-root.mode-dock { padding: 0; align-items: center; justify-content: flex-end; }
+.companion-root.mode-detect { padding: 2px; align-items: flex-end; justify-content: flex-end; }
+.companion-root.mode-panel { padding: 4px; align-items: stretch; justify-content: stretch; }
 
+/* compact fixed-size floating pill (264x44 window) */
+.comp-pill { width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 999px; background: var(--bg); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2), 0 4px 12px -4px rgba(0,0,0,.28); touch-action: none; user-select: none; overflow: hidden; }
+.comp-pill.is-paused { box-shadow: inset 0 0 0 1px var(--line-2), 0 2px 8px -3px rgba(0,0,0,.2); }
+.comp-pill .mc-rec { flex: none; }
+.comp-time { flex: none; font: 600 12px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
+.comp-countdown { font: 600 12px/1 var(--sans); font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
+.comp-bars { flex: none; display: inline-flex; align-items: center; gap: 2px; height: 14px; padding: 0 2px; }
+.comp-bars i { display: block; width: 2px; height: 12px; border-radius: 1px; background: var(--ink-2); transform-origin: center; transition: transform .08s linear, opacity .15s ease; }
+.comp-bars.paused i { opacity: .35; }
+.comp-pill-sp { flex: 1; min-width: 0; }
 
-/* floating companion: dock tab on the right edge (Granola-style), detect tooltip above dock */
-/* In the dock modes the wrap fills the window (shadow room included) so every
-   pixel of it is the tab's click target, out to the screen edge. */
-.companion-root.mode-dock, .companion-root.mode-dock-open { padding: 0; display: flex; justify-content: flex-end; align-items: stretch; }
-.dock-stack { display: flex; flex-direction: column; align-items: flex-end; gap: var(--s-2); max-width: 100%; }
-.dock-wrap { display: flex; justify-content: flex-end; }
-.companion-root.mode-dock .dock-wrap, .companion-root.mode-dock-open .dock-wrap { flex: 1; align-items: center; padding: var(--s-2) 0 var(--s-2) var(--s-2); touch-action: none; }
-.dock { display: flex; align-items: center; gap: var(--s-2); height: 48px; max-width: 48px; overflow: hidden; padding: var(--s-2); border-radius: 24px 0 0 24px; background: var(--bg); box-shadow: 0 0 0 1px var(--line-2), 0 4px 12px -6px rgba(0,0,0,.35); transition: max-width .24s cubic-bezier(.2,0,0,1); }
-.dock.open { max-width: 416px; }
-/* content enters after the tab has widened, and leaves before it narrows */
-.dock > :not(.dock-tab) { opacity: 0; transition: opacity .1s ease-out, scale .15s ease-out, background-color .15s ease-out; }
-.dock.open > :not(.dock-tab) { opacity: 1; transition: opacity .16s ease-out .12s; }
-@media (prefers-reduced-motion: no-preference) {
-  .dock > :not(.dock-tab) { translate: 4px 0; transition-property: opacity, translate, scale, background-color; }
-  .dock.open > :not(.dock-tab) { translate: 0 0; }
+/* The glass meeting tab. Same series as the dictation Glass pill: 34 · 21 · 13 · 8, disc inset 6.5.
+   Always dark, in light and dark mode, like the dictation pill. */
+.comp-pill.comp-glass {
+  width: auto; height: 34px; gap: 8px; padding: 6.5px; border-radius: 17px; color: #fff;
+  background: linear-gradient(to bottom, rgb(255 255 255 / .13), rgb(255 255 255 / 0) 48%), rgb(24 22 20 / .88);
+  box-shadow: inset 0 .5px 0 rgb(255 255 255 / .42), inset 0 0 0 .5px rgb(255 255 255 / .13), 0 5px 13px -5px rgb(0 0 0 / .5);
+  overflow: visible;
 }
-.dock-info { all: unset; box-sizing: border-box; flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--s-2); height: 32px; padding: 0 var(--s-2); border-radius: 16px; cursor: default; }
-.dock-info:hover { background: var(--line); }
-.dock-info:focus-visible, .dock-stop:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.dock-info > svg, .dock-info > img, .dock-info .mc-rec { flex: none; }
-.dock-time { font: 500 12px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
-/* which mic the meeting records (plus a speaker when the call's audio is in it), kept short */
-.dock-mic { flex: none; display: inline-flex; align-items: center; gap: 3px; max-width: 132px; color: var(--ink-3); font: 500 11.5px var(--sans); }
-.dock-mic .ico { flex: none; width: 12px; height: 12px; }
-.dock-mic-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dock-t { flex: 1; min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.dock-stop { all: unset; box-sizing: border-box; flex: none; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 11px; border-radius: 16px; background: var(--fill); color: var(--on-fill); font: 500 12px var(--sans); }
-.dock-stop:hover { opacity: .88; }
-.dock-join { all: unset; box-sizing: border-box; flex: none; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 16px; font: 500 12px var(--sans); box-shadow: inset 0 0 0 1px var(--line-2); }
-.dock-join:hover { background: var(--line); }
-.dock-join.primary { background: var(--fill); color: var(--on-fill); box-shadow: none; padding-left: 11px; }
-.dock-join.primary:hover { background: var(--fill); opacity: .88; }
-.dock-join:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.dock-join:disabled, .dock-stop:disabled { opacity: .5; }
-.dock-stop .sq { width: 8px; height: 8px; border-radius: 2px; background: currentColor; }
-.dock-tab { all: unset; position: relative; flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; cursor: default; }
-.dock-tab:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.dock-tab .hole { margin: 0; transition: scale .16s ease-out; }
-.dock:not(.open) .dock-tab:hover .hole { scale: 1.04; }
-.companion-root.mode-detect { padding: var(--s-1) 0 var(--s-2) var(--s-2); display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-end; }
-.dock-tip { position: relative; display: flex; align-items: center; gap: 10px; max-width: min(358px, calc(100vw - 14px)); margin-right: 6px; padding: 8px 8px 8px 11px; border-radius: 12px; background: var(--bg); color: var(--ink); box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px -8px rgba(0,0,0,.35); outline: 1px solid transparent; outline-offset: -1px; }
-.dock-tip:focus { outline: none; }
-.dock-tip::after { content: ""; position: absolute; right: 14px; bottom: -4px; width: 8px; height: 8px; rotate: 45deg; background: var(--bg); box-shadow: 1px 1px 0 0 var(--line-2); }
-.dock-tip-w { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.dock-tip-q { font: 600 12px/1.25 var(--sans); letter-spacing: -.01em; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.dock-tip-sub { display: flex; align-items: center; gap: 5px; min-width: 0; font: 400 11.5px/1.25 var(--sans); color: var(--ink-2); -webkit-user-select: text; user-select: text; }
-.dock-tip-sub .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dock-tip-sub .app { color: var(--ink-3); white-space: nowrap; flex: none; }
-.dock-tip-a { display: flex; align-items: center; gap: 4px; flex: none; }
-.dock-tip-x { all: unset; width: var(--chip); height: var(--chip); border-radius: 6px; display: grid; place-items: center; color: var(--ink-3); flex: none; }
-.dock-tip-x:hover { background: var(--line); color: var(--ink); }
-.dock-tip-x:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
-.detect { height: 100%; padding: var(--s-4) var(--s-4) var(--s-3); border-radius: 14px; background: var(--bg); box-shadow: 0 0 0 1px var(--line-2), 0 4px 12px -6px rgba(0,0,0,.35); display: flex; flex-direction: column; gap: var(--s-3); }
-.detect-h { display: flex; gap: var(--s-2); align-items: flex-start; }
-.detect-logo { padding-top: var(--s-h); }
-.detect-w { flex: 1; display: grid; gap: var(--s-1); min-width: 0; }
-.detect-t { font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.detect-a { display: flex; gap: var(--s-2); padding-left: var(--s-7); }
+.comp-pill.comp-glass.is-paused { box-shadow: inset 0 .5px 0 rgb(255 255 255 / .3), inset 0 0 0 .5px rgb(255 255 255 / .1), 0 3px 8px -4px rgb(0 0 0 / .4); }
+.comp-g-disc { flex: none; display: grid; place-items: center; width: 21px; height: 21px; border-radius: 50%; background: rgb(0 0 0 / .34); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .6), 0 .5px 0 rgb(255 255 255 / .2); }
+.comp-g-disc .mc-rec { width: 8px; height: 8px; }
+.comp-glass .mc-rec.paused { background: rgb(255 255 255 / .45); }
+.comp-g-bars { flex: none; display: inline-flex; align-items: center; gap: 3px; width: 72px; height: 21px; --gp-accent: #fff; }
+.comp-g-bars[data-voice="me"] { --gp-accent: #ee6a3a; }
+.comp-g-bars[data-voice="them"] { --gp-accent: #b9a4f2; }
+.comp-g-bars i {
+  flex: none; display: block; width: 2px; border-radius: 9px;
+  height: calc((2 + 18 * var(--lvl, 0) * var(--k, .5)) * 1px);
+  background: linear-gradient(to bottom, var(--gp-accent), rgb(255 255 255 / .94) 30%, rgb(255 255 255 / .94) 70%, var(--gp-accent)) center / 100% 20px no-repeat;
+  transition: height .09s cubic-bezier(.3, .7, .4, 1), opacity .15s ease;
+}
+.comp-g-bars.paused i { opacity: .4; }
+.comp-g-time { flex: none; font: 600 11px/1 var(--mono); font-variant-numeric: tabular-nums; color: rgb(255 255 255 / .86); white-space: nowrap; }
+.comp-glass.is-paused .comp-g-time { color: rgb(255 255 255 / .5); }
+/* Pause and the notes panel: folded away until the pointer or the keyboard is on the tab. */
+.comp-g-more { flex: none; display: inline-flex; align-items: center; gap: 8px; width: 0; margin-left: -8px; opacity: 0; overflow: hidden; transition: width .22s cubic-bezier(.3, 1.25, .5, 1), margin-left .22s cubic-bezier(.3, 1.25, .5, 1), opacity .12s ease; }
+.comp-glass:hover .comp-g-more, .comp-glass:focus-within .comp-g-more { width: 50px; margin-left: 0; opacity: 1; overflow: visible; }
+.comp-g-btn { all: unset; box-sizing: border-box; position: relative; flex: none; width: 21px; height: 21px; border-radius: 50%; display: grid; place-items: center; color: rgb(255 255 255 / .78); cursor: default; }
+.comp-g-btn::before { content: ""; position: absolute; inset: -6.5px -4px; }
+.comp-g-btn svg { width: 13px; height: 13px; }
+.comp-g-btn:hover { background: rgb(255 255 255 / .14); color: #fff; }
+.comp-g-btn:focus-visible { outline: 1.5px solid rgb(255 255 255 / .9); outline-offset: 1px; }
+.comp-g-btn:disabled { opacity: .45; }
+.comp-g-stop { background: rgb(0 0 0 / .34); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .6), 0 .5px 0 rgb(255 255 255 / .2); }
+.comp-g-stop .sq { width: 7px; height: 7px; border-radius: 2px; background: rgb(255 255 255 / .92); }
+.comp-g-stop:hover { background: var(--live); }
+.comp-g-keep { all: unset; box-sizing: border-box; flex: none; height: 21px; padding: 0 8px; border-radius: 10.5px; font: 500 11px var(--sans); color: #fff; background: rgb(255 255 255 / .14); cursor: default; }
+.comp-g-keep:hover { background: rgb(255 255 255 / .22); }
+.comp-g-keep:focus-visible { outline: 1.5px solid rgb(255 255 255 / .9); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .comp-g-more, .comp-g-bars i { transition: none; } }
+.comp-ico { all: unset; box-sizing: border-box; flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--ink-2); cursor: default; }
+.comp-ico:hover { background: var(--line); color: var(--ink); }
+.comp-ico:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.comp-ico:disabled { opacity: .45; }
+.comp-pill-stop { all: unset; box-sizing: border-box; flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--fill); color: var(--on-fill); cursor: default; }
+.comp-pill-stop:hover { opacity: .88; }
+.comp-pill-stop:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.comp-pill-stop:disabled { opacity: .45; }
+.comp-pill-stop .sq { width: 8px; height: 8px; border-radius: 2px; background: currentColor; }
+.comp-pill-keep { all: unset; box-sizing: border-box; flex: none; height: 26px; padding: 0 10px; border-radius: 999px; font: 500 11.5px var(--sans); color: var(--ink); background: var(--line); cursor: default; }
+.comp-pill-keep:hover { background: var(--line-2); }
+.comp-pill-keep:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 
-/* the hole keeps its rim on dark surfaces */
-.theme-dark .dock .hole, .theme-dark .ds .hole { box-shadow: inset 0 5px 9px rgba(0,0,0,.9), 0 0 0 1px rgba(255,255,255,.14); }
-.theme-dark .dock .hole.hearing, .theme-dark .ds .hole.hearing { box-shadow: inset 0 4px 8px rgba(0,0,0,.82), 0 0 0 1px rgba(255,255,255,.55), 0 0 12px -1px rgba(255,255,255,.45); }
+/* compact floating controls popover (280x220 window) */
+.comp-pop { width: 100%; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 14px; background: var(--bg); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2), 0 8px 22px -6px rgba(0,0,0,.35); overflow: hidden; }
+.comp-pop-h { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.comp-pop-h .mc-rec { flex: none; }
+.comp-pop-t { flex: 1; min-width: 0; font: 600 13px/1.3 var(--sans); color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -webkit-user-select: text; user-select: text; }
+.comp-pop-time { flex: none; font: 500 12px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.comp-pop-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.comp-pop-actions .btn { justify-content: center; width: 100%; min-width: 0; padding-inline: 8px; }
+.comp-pop-alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); font: 500 11.5px/1.3 var(--sans); color: var(--ink); }
+.comp-pop-warn { margin: 0; padding: 5px 8px; border-radius: 8px; background: var(--bg-2); font: 400 11.5px/1.3 var(--sans); color: var(--live-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.comp-pop-mic { display: flex; align-items: center; min-width: 0; }
+.comp-pop-mic .mp-mic { margin: 0; width: 100%; justify-content: flex-start; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); border-radius: 8px; height: 30px; padding: 0 8px; }
+.comp-pop-mic .mp-mic .ico:last-child { margin-left: auto; }
+.comp-pop-f { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; }
+.comp-open-main { all: unset; box-sizing: border-box; width: 100%; height: 30px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 8px; font: 500 12.5px var(--sans); color: var(--ink-2); cursor: default; }
+.comp-open-main:hover { background: var(--line); color: var(--ink); }
+.comp-open-main:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+/* compact non-focus-stealing detect card (340x96 window) */
+.comp-detect { width: 100%; box-sizing: border-box; display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 12px; border-radius: 12px; background: var(--bg); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2), 0 8px 20px -6px rgba(0,0,0,.35); }
+.comp-detect-w { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.comp-detect-q { font: 600 12px/1.25 var(--sans); letter-spacing: -.01em; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.comp-detect-sub { display: flex; align-items: center; gap: 5px; min-width: 0; font: 400 11.5px/1.25 var(--sans); color: var(--ink-2); -webkit-user-select: text; user-select: text; }
+.comp-detect-sub .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comp-detect-sub .app { color: var(--ink-3); white-space: nowrap; flex: none; }
+.comp-detect-a { display: flex; align-items: center; gap: 4px; flex: none; }
+.comp-x { all: unset; width: var(--chip); height: var(--chip); border-radius: 6px; display: grid; place-items: center; color: var(--ink-3); flex: none; }
+.comp-x:hover { background: var(--line); color: var(--ink); }
+.comp-x:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+/* the dictation hole keeps its rim on dark surfaces */
+.theme-dark .ds .hole { box-shadow: inset 0 5px 9px rgba(0,0,0,.9), 0 0 0 1px rgba(255,255,255,.14); }
+.theme-dark .ds .hole.hearing { box-shadow: inset 0 4px 8px rgba(0,0,0,.82), 0 0 0 1px rgba(255,255,255,.55), 0 0 12px -1px rgba(255,255,255,.45); }
 @media (prefers-color-scheme: dark) {
-  :root:not(.theme-light) .dock .hole, :root:not(.theme-light) .ds .hole { box-shadow: inset 0 5px 9px rgba(0,0,0,.9), 0 0 0 1px rgba(255,255,255,.14); }
-  :root:not(.theme-light) .dock .hole.hearing, :root:not(.theme-light) .ds .hole.hearing { box-shadow: inset 0 4px 8px rgba(0,0,0,.82), 0 0 0 1px rgba(255,255,255,.55), 0 0 12px -1px rgba(255,255,255,.45); }
+  :root:not(.theme-light) .ds .hole { box-shadow: inset 0 5px 9px rgba(0,0,0,.9), 0 0 0 1px rgba(255,255,255,.14); }
+  :root:not(.theme-light) .ds .hole.hearing { box-shadow: inset 0 4px 8px rgba(0,0,0,.82), 0 0 0 1px rgba(255,255,255,.55), 0 0 12px -1px rgba(255,255,255,.45); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -590,13 +626,13 @@ html.companion, html.companion body { background: transparent; overflow: hidden;
 }
 
 /* press feedback: 0.96 over 150ms, never when disabled */
-.btn, .mc-btn, .dock-tab, .dock-stop, .dock-join, .dock-info { transition-property: scale, background-color, opacity, box-shadow; transition-duration: .15s; transition-timing-function: ease-out; }
-.btn:not(:disabled):active, .mc-btn:not(:disabled):active, .dock-stop:not(:disabled):active, .dock-join:not(:disabled):active, .dock-tab:active { scale: .96; }
+.btn, .mc-btn, .comp-ico, .comp-pill-stop, .comp-pill-keep, .comp-open-main { transition-property: scale, background-color, opacity, box-shadow; transition-duration: .15s; transition-timing-function: ease-out; }
+.btn:not(:disabled):active, .mc-btn:not(:disabled):active, .comp-ico:not(:disabled):active, .comp-pill-stop:not(:disabled):active, .comp-pill-keep:not(:disabled):active, .comp-open-main:active { scale: .96; }
 /* forced colors drops box-shadow rings: keep an edge on shadow-only surfaces */
-.mc, .mc-pop, .menu, .dock, .detect, .mini, .companion-root.mode-panel .mp.floating { outline: 1px solid transparent; outline-offset: -1px; }
+.mc, .mc-pop, .menu, .comp-pill, .comp-pop, .comp-detect, .mini { outline: 1px solid transparent; outline-offset: -1px; }
 .mp-body, .mc-list { overscroll-behavior: contain; }
 /* selectable where people may want to copy: titles and schedule */
-.mp-title, .mc-ev-w, .detect-t, .mp-ev .ttl { -webkit-user-select: text; user-select: text; }
+.mp-title, .mc-ev-w, .mp-ev .ttl { -webkit-user-select: text; user-select: text; }
 /* dictation status: a plain outline ring, no transition lag */
 .ds:focus-visible { box-shadow: none; outline: 2px solid var(--ink); outline-offset: 2px; }
 
@@ -612,11 +648,6 @@ html.companion, html.companion body { background: transparent; overflow: hidden;
   .mc-ev-a { grid-column: 3; justify-self: start; }
   .mc-ev-a { opacity: 1; } /* no hover-reveal when narrow: every action stays reachable */
 }
-
-/* edge tab geometry: 48px tall, 24px end radius, a 32px hole with 8px clearance
-   on every side, so the hole is concentric with the tab's curved end (24 = 8 + 16) */
-.dock-status { color: var(--ink-2); white-space: nowrap; }
-.dock-countdown { font-weight: 500; font-variant-numeric: tabular-nums; }
 
 /* ── organize: folders, people, tags, suggestions ─────────────────────── */
 .row-right { display: flex; align-items: center; gap: var(--s-3); justify-self: end; }
@@ -1026,44 +1057,6 @@ html[data-win-max-hover] .wc-btn[aria-label="Restore"] { background: var(--line)
 .row-cmd-steps { font-size: 12px; color: var(--ink-2); }
 .row-cmd-steps summary { cursor: pointer; font-weight: 500; user-select: none; }
 .row-cmd-steps ul { margin: var(--s-1) 0 0; padding-left: 18px; display: grid; gap: 3px; color: var(--ink-3); }
-
-/* Home Command Mode connection pill */
-.home-cmd-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2) var(--s-3); margin-top: var(--s-3); }
-.home-cmd-wrap + .tabs-bar { margin-top: var(--s-5); }
-.home-cmd-pill {
-  all: unset;
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  min-height: var(--ctl-sm);
-  padding: 0 var(--s-2) 0 10px;
-  border-radius: 999px;
-  background: var(--bg-2);
-  box-shadow: inset 0 0 0 1px var(--line);
-  color: var(--ink-2);
-  font: 500 12px/1 var(--sans);
-  cursor: default;
-  transition: background .12s, box-shadow .12s, color .12s;
-}
-.home-cmd-pill:hover { background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line-2); color: var(--ink); }
-.home-cmd-pill:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.home-cmd-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--ink-3); }
-.home-cmd-dot.s-ok { background: var(--light-ok); }
-.home-cmd-dot.s-warn { background: var(--light-warn); }
-.home-cmd-k, .home-cmd-sep { color: var(--ink-3); flex: none; }
-.home-cmd-target { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-.home-cmd-target img { border-radius: 3px; flex: none; }
-.home-cmd-name { color: var(--ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
-.home-cmd-meta { color: var(--ink-3); font: 400 11.5px/1 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
-.home-cmd-meta::before { content: "·"; margin-right: 6px; color: var(--ink-3); }
-.home-cmd-meta.warn { font-family: var(--sans); color: var(--tag-beta-fg); }
-.home-cmd-more { flex: none; font: 500 11px/1 var(--mono); color: var(--ink-3); }
-.home-cmd-more::before { content: "·"; margin-right: 6px; }
-.home-cmd-chev { display: grid; place-items: center; color: var(--ink-3); flex: none; margin-left: 1px; }
-.home-cmd-pill:hover .home-cmd-chev { color: var(--ink-2); }
-.home-cmd-hk { display: inline-flex; align-items: center; gap: var(--s-2); font: 400 12px/1 var(--sans); color: var(--ink-3); }
 
 /* Settings › Dictation sub-tabs (General | Writing | Vocabulary) */
 .set-tabs { display: inline-flex; align-self: flex-start; gap: 2px; padding: var(--s-h); margin: 0 0 var(--s-4); border-radius: 9px; background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line); }

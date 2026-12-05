@@ -324,4 +324,137 @@ final class AnalyticsEventSanitizerTests: XCTestCase {
         XCTAssertEqual(properties["surface"] as? String, "main")
         XCTAssertEqual(properties["transcription_ms"] as? Int, 412)
     }
+
+    func testRedactsDictationMeetingAndMemoContentWhilePreservingMetrics() {
+        let properties = AnalyticsEventSanitizer.sanitizedProperties([
+            "dictation_text": "SECRET_DICTATION_TEXT",
+            "final_text": "SECRET_FINAL_TEXT",
+            "cleaned_text": "SECRET_CLEANED_TEXT",
+            "meeting_title": "SECRET_MEETING_TITLE",
+            "meeting_transcript": "SECRET_MEETING_TRANSCRIPT",
+            "enhanced_notes": "SECRET_ENHANCED_NOTES",
+            "user_notes": "SECRET_USER_NOTES",
+            "memo_title": "SECRET_MEMO_TITLE",
+            "memo_body": "SECRET_MEMO_BODY",
+            "error_message": "SECRET_ERROR_MESSAGE",
+            "window_title": "SECRET_WINDOW_TITLE",
+            "conferencing_url": "https://meet.google.com/secret-room",
+            "audio_path": "/Users/example/Documents/secret.wav",
+            "device_name": "Alice AirPods Pro",
+            "mic_name": "Alice Studio Mic",
+            "has_notes": true,
+            "summary_length": 240,
+            "word_count": 48,
+            "duration_seconds": 12.5,
+            "url_host": "onresonant.com",
+            "has_conferencing_url": true,
+            "written_length": 11,
+            "error_kind": "transcription_failed",
+        ])
+
+        for forbidden in [
+            "dictation_text",
+            "final_text",
+            "cleaned_text",
+            "meeting_title",
+            "meeting_transcript",
+            "enhanced_notes",
+            "user_notes",
+            "memo_title",
+            "memo_body",
+            "error_message",
+            "window_title",
+            "conferencing_url",
+            "audio_path",
+            "device_name",
+            "mic_name",
+        ] {
+            XCTAssertEqual(
+                properties[forbidden] as? String,
+                AnalyticsEventSanitizer.redactedPlaceholder,
+                forbidden
+            )
+        }
+
+        XCTAssertEqual(properties["has_notes"] as? Bool, true)
+        XCTAssertEqual(properties["summary_length"] as? Int, 240)
+        XCTAssertEqual(properties["word_count"] as? Int, 48)
+        XCTAssertEqual(properties["duration_seconds"] as? Double, 12.5)
+        XCTAssertEqual(properties["url_host"] as? String, "onresonant.com")
+        XCTAssertEqual(properties["has_conferencing_url"] as? Bool, true)
+        XCTAssertEqual(properties["written_length"] as? Int, 11)
+        XCTAssertEqual(properties["error_kind"] as? String, "transcription_failed")
+        XCTAssertFalse(String(describing: properties).contains("SECRET_"))
+    }
+
+    func testMeetingErrorKindClassifiesWithoutLeakingRawText() {
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "Screen recording permission denied for Zoom meeting 'Secret Roadmap'"),
+            "permission_denied"
+        )
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "Failed to create audio tap for system audio"),
+            "system_audio_failed"
+        )
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "Microphone input device unavailable: Jane's AirPods"),
+            "audio_device_error"
+        )
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "Speech model parakeet-v3 not downloaded"),
+            "model_unavailable"
+        )
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "Transcriber failed while processing utterances"),
+            "transcription_failed"
+        )
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "Could not save SQLite store on disk"),
+            "storage_failed"
+        )
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "User cancelled recording"),
+            "cancelled"
+        )
+        XCTAssertEqual(
+            AnalyticsEventSanitizer.meetingErrorKind(for: "Something unexpected with Jane's private notes"),
+            "unknown"
+        )
+    }
+
+    func testDictationQualityContractPinsV4CapAndExcludesPIIKeys() throws {
+        let allowed = try XCTUnwrap(AnalyticsEventSanitizer.allowedPropertyKeys(for: "dictation_quality_v1"))
+        XCTAssertEqual(AnalyticsEventSanitizer.propertyLimit(for: "dictation_quality_v1"), 128)
+
+        let forbiddenPIIKeys = [
+            "install_id",
+            "dictation_id",
+            "transcript",
+            "raw_transcript",
+            "pasted_text",
+            "edited_text",
+            "window_title",
+            "url",
+            "app_name",
+            "bundle_id",
+        ]
+        for key in forbiddenPIIKeys {
+            XCTAssertFalse(allowed.contains(key), "dictation_quality_v1 must exclude PII/ID key \(key)")
+        }
+
+        var oversized: [String: Any] = Dictionary(
+            uniqueKeysWithValues: allowed.prefix(128).map { ($0, "safe") }
+        )
+        oversized["schema_version"] = NSNumber(value: 4)
+        oversized["extra_overflow_key_1"] = "drop_me"
+        oversized["extra_overflow_key_2"] = "drop_me"
+
+        let sanitized = AnalyticsEventSanitizer.sanitizedProperties(
+            oversized,
+            eventName: "dictation_quality_v1"
+        )
+        XCTAssertEqual(sanitized["schema_version"] as? Int, 4)
+        XCTAssertLessThanOrEqual(sanitized.count, 128)
+        XCTAssertNil(sanitized["extra_overflow_key_1"])
+    }
 }

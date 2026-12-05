@@ -224,6 +224,24 @@ final class ModelRegistry {
         }
     }
 
+    /// Synchronously reserves and starts an active model preparation task if none
+    /// is already running and the active model isn't loaded yet. Returns `true`
+    /// when preparation is now in flight (either already running or freshly started).
+    @discardableResult
+    func ensureActivePreparationStarted(source: ModelPreparationSource = .unknown) -> Bool {
+        if activePreparationRunID != nil, activePreparationTask != nil {
+            return true
+        }
+        guard let model = active else { return false }
+        if model.isLoaded {
+            hasLoadedLocalModel = true
+            preparationState = .ready
+            return false
+        }
+        _ = beginActivePreparation(model: model, source: source)
+        return true
+    }
+
     /// Load the active model. Downloads first if needed.
     /// Heavy work (CoreML compilation) runs on a detached task so the main actor stays responsive.
     /// - Parameters:
@@ -249,6 +267,14 @@ final class ModelRegistry {
             return
         }
 
+        let runID = beginActivePreparation(model: model, source: source)
+        try await awaitPreparationWaiter(runID: runID, onProgress: onProgress)
+    }
+
+    private func beginActivePreparation(
+        model: any Transcriber,
+        source: ModelPreparationSource
+    ) -> UUID {
         let runID = UUID()
         let startedAt = monotonicTime()
         let downloadRequired = !model.isDownloaded
@@ -282,7 +308,7 @@ final class ModelRegistry {
                 downloadRequired: downloadRequired
             )
         }
-        try await awaitPreparationWaiter(runID: runID, onProgress: onProgress)
+        return runID
     }
 
     private func awaitPreparationWaiter(

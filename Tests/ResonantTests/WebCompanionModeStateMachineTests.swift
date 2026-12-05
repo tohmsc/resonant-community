@@ -51,9 +51,9 @@ final class WebCompanionModeStateMachineTests: XCTestCase {
     func testTabWidenAndNarrowJumpWithoutAnimationOrExpandedChoice() {
         var machine = shown(.dock)
         let widen = machine.applyClientMode("dock-open", activeRecording: false)
-        XCTAssertEqual(widen, .init(kind: .changeMode, previousMode: .dock, mode: .dockOpen, shouldAnimate: false, userExpandedChoiceDelta: nil))
+        XCTAssertEqual(widen, .init(kind: .changeMode, previousMode: .dock, mode: .dock, shouldAnimate: false, userExpandedChoiceDelta: nil))
         let narrow = machine.applyClientMode("dock", activeRecording: true)
-        XCTAssertEqual(narrow, .init(kind: .changeMode, previousMode: .dockOpen, mode: .dock, shouldAnimate: false, userExpandedChoiceDelta: nil))
+        XCTAssertEqual(narrow, .init(kind: .changeMode, previousMode: .dock, mode: .dock, shouldAnimate: false, userExpandedChoiceDelta: nil))
         XCTAssertEqual(machine.mode, .dock)
     }
 
@@ -73,7 +73,8 @@ final class WebCompanionModeStateMachineTests: XCTestCase {
         for next in [Mode.dock, .dockOpen, .detect] {
             var machine = shown(.panel)
             let transition = machine.applyClientMode(next.rawValue, activeRecording: false)
-            XCTAssertEqual(transition, .init(kind: .changeMode, previousMode: .panel, mode: next, shouldAnimate: true, userExpandedChoiceDelta: false))
+            let expectedMode: Mode = next == .dockOpen ? .dock : next
+            XCTAssertEqual(transition, .init(kind: .changeMode, previousMode: .panel, mode: expectedMode, shouldAnimate: true, userExpandedChoiceDelta: false))
         }
     }
 
@@ -82,7 +83,7 @@ final class WebCompanionModeStateMachineTests: XCTestCase {
         XCTAssertEqual(machine.applyClientMode("detect", activeRecording: false),
                        .init(kind: .changeMode, previousMode: .dock, mode: .detect, shouldAnimate: true, userExpandedChoiceDelta: nil))
         XCTAssertEqual(machine.applyClientMode("dock-open", activeRecording: false),
-                       .init(kind: .changeMode, previousMode: .detect, mode: .dockOpen, shouldAnimate: true, userExpandedChoiceDelta: nil))
+                       .init(kind: .changeMode, previousMode: .detect, mode: .dock, shouldAnimate: true, userExpandedChoiceDelta: nil))
     }
 
     func testUnknownModesFallBackToTheDock() {
@@ -121,43 +122,43 @@ final class WebCompanionModeStateMachineTests: XCTestCase {
 
     func testDockFramesSitOnTheRightEdgeAtTheSavedHeight() {
         let dock = Machine.frame(for: .dock, visibleFrame: screen, dockFraction: 0.62)
-        XCTAssertEqual(dock, CGRect(x: 1386, y: 558, width: 54, height: 60))
+        XCTAssertEqual(dock, CGRect(x: 1164, y: 558, width: 264, height: 44))
         let open = Machine.frame(for: .dockOpen, visibleFrame: screen, dockFraction: 0.62)
-        XCTAssertEqual(open, CGRect(x: 1018, y: 558, width: 422, height: 60))
+        XCTAssertEqual(open, CGRect(x: 1164, y: 558, width: 264, height: 44))
     }
 
     func testDetectAnchorsAtTheTabAndClampsBelowTheTop() {
         let detect = Machine.frame(for: .detect, visibleFrame: screen, dockFraction: 0.62)
-        XCTAssertEqual(detect, CGRect(x: 1068, y: 558, width: 372, height: 152))
+        XCTAssertEqual(detect, CGRect(x: 1088, y: 558, width: 340, height: 96))
 
         let nearTop = Machine.frame(for: .detect, visibleFrame: screen, dockFraction: 0.98)
-        XCTAssertEqual(nearTop.minY, 900 - 152 - 6)
+        XCTAssertEqual(nearTop.minY, 900 - 96 - 12)
         XCTAssertTrue(screen.contains(nearTop))
     }
 
-    func testPanelFillsTheRightEdgeWithInsets() {
+    func testPanelAnchorsCompactPopoverAtPillHeightWithInsets() {
         let panel = Machine.frame(for: .panel, visibleFrame: screen, dockFraction: 0.62)
-        XCTAssertEqual(panel, CGRect(x: 1042, y: 6, width: 392, height: 888))
+        XCTAssertEqual(panel, CGRect(x: 1148, y: 558, width: 280, height: 220))
     }
 
     func testFramesFollowAnOffsetVisibleFrame() {
         let visible = CGRect(x: 100, y: 50, width: 1000, height: 800)
         let dock = Machine.frame(for: .dock, visibleFrame: visible, dockFraction: 0.5)
-        XCTAssertEqual(dock, CGRect(x: 1046, y: 450, width: 54, height: 60))
+        XCTAssertEqual(dock, CGRect(x: 824, y: 450, width: 264, height: 44))
         for mode in Mode.allCases {
             let frame = Machine.frame(for: mode, visibleFrame: visible, dockFraction: 0.5)
-            XCTAssertEqual(frame.maxX, mode == .panel ? visible.maxX - 6 : visible.maxX, "\(mode)")
+            XCTAssertEqual(frame.maxX, visible.maxX - 12, "\(mode)")
             XCTAssertTrue(visible.contains(frame), "\(mode)")
         }
     }
 
     func testOutOfRangeAndCorruptFractionsStayOnScreen() {
         let top = Machine.frame(for: .dock, visibleFrame: screen, dockFraction: 5)
-        XCTAssertEqual(top.maxY, screen.maxY)
+        XCTAssertEqual(top.maxY, screen.maxY - 12)
         XCTAssertEqual(Machine.frame(for: .dock, visibleFrame: screen, dockFraction: 1), top)
 
         let bottom = Machine.frame(for: .dock, visibleFrame: screen, dockFraction: -3)
-        XCTAssertEqual(bottom.minY, screen.minY)
+        XCTAssertEqual(bottom.minY, screen.minY + 12)
 
         let fallback = Machine.frame(for: .dock, visibleFrame: screen, dockFraction: Machine.defaultDockFraction)
         for corrupt in [Double.nan, Double.infinity, -Double.infinity, Double.signalingNaN] {
@@ -166,22 +167,22 @@ final class WebCompanionModeStateMachineTests: XCTestCase {
     }
 
     func testClampedDockFractionRemembersTheDropHeight() {
-        XCTAssertEqual(Machine.clampedDockFraction(minY: 558, height: 60, visibleFrame: screen), 0.62, accuracy: 1e-9)
-        XCTAssertEqual(Machine.clampedDockFraction(minY: 5_000, height: 60, visibleFrame: screen), 840.0 / 900.0, accuracy: 1e-9, "dragged above the top")
-        XCTAssertEqual(Machine.clampedDockFraction(minY: -400, height: 60, visibleFrame: screen), 0, "dragged below the bottom")
+        XCTAssertEqual(Machine.clampedDockFraction(minY: 558, height: 44, visibleFrame: screen), 0.62, accuracy: 1e-9)
+        XCTAssertEqual(Machine.clampedDockFraction(minY: 5_000, height: 44, visibleFrame: screen), 856.0 / 900.0, accuracy: 1e-9, "dragged above the top")
+        XCTAssertEqual(Machine.clampedDockFraction(minY: -400, height: 44, visibleFrame: screen), 0, "dragged below the bottom")
 
         let offset = CGRect(x: 0, y: 100, width: 800, height: 500)
-        XCTAssertEqual(Machine.clampedDockFraction(minY: 350, height: 60, visibleFrame: offset), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(Machine.clampedDockFraction(minY: 350, height: 44, visibleFrame: offset), 0.5, accuracy: 1e-9)
     }
 
     func testClampedDockFractionNeverDividesByZeroOrReturnsNaN() {
         let flat = CGRect(x: 0, y: 0, width: 800, height: 0)
-        XCTAssertTrue(Machine.clampedDockFraction(minY: 10, height: 60, visibleFrame: flat).isFinite)
-        XCTAssertEqual(Machine.clampedDockFraction(minY: .nan, height: 60, visibleFrame: screen), Machine.defaultDockFraction)
+        XCTAssertTrue(Machine.clampedDockFraction(minY: 10, height: 44, visibleFrame: flat).isFinite)
+        XCTAssertEqual(Machine.clampedDockFraction(minY: .nan, height: 44, visibleFrame: screen), Machine.defaultDockFraction)
     }
 
     func testDropThenRestoreRoundTrips() {
-        for fraction in stride(from: 0.0, through: 840.0 / 900.0, by: 0.05) {
+        for fraction in stride(from: 12.0 / 900.0, through: 844.0 / 900.0, by: 0.05) {
             let frame = Machine.frame(for: .dock, visibleFrame: screen, dockFraction: fraction)
             let restored = Machine.clampedDockFraction(minY: frame.minY, height: frame.height, visibleFrame: screen)
             XCTAssertEqual(restored, fraction, accuracy: 1e-9)

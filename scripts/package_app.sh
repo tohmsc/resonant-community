@@ -50,7 +50,7 @@ if [[ -n "$EXPLICIT_RESONANT_DISTRIBUTION" && "${(L)PRESERVED_RESONANT_DISTRIBUT
       && "${RESONANT_ALLOW_COMMUNITY_REMOTE_CONFIG:-0}" != "1" ]]; then
     unset RESONANT_CONVEX_CLOUD_URL RESONANT_DEV_CONVEX_CLOUD_URL RESONANT_AUTH_BASE_URL
     unset RESONANT_SENTRY_DSN SENTRY_DSN RESONANT_SENTRY_PROJECT SENTRY_PROJECT
-    unset RESONANT_POSTHOG_API_KEY POSTHOG_API_KEY
+    unset RESONANT_POSTHOG_API_KEY POSTHOG_API_KEY RESONANT_POSTHOG_HOST POSTHOG_HOST
     unset RESONANT_SPARKLE_FEED_URL RESONANT_SPARKLE_PUBLIC_ED_KEY
 fi
 CONFIGURATION_INPUT="${1:-${CONFIGURATION:-debug}}"
@@ -236,6 +236,16 @@ else
     swift build --configuration "$CONFIGURATION"
 
     SOURCE_PRODUCTS_DIR="$(swift build --configuration "$CONFIGURATION" --show-bin-path)"
+    if ! resonant_find_webui_index_in_bundle "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle" >/dev/null; then
+        echo "Warning: missing or empty WebUIBundle/index.html in cached resource bundle; rebuilding Resonant_Resonant.bundle..." >&2
+        /bin/rm -rf "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle"
+        swift build --configuration "$CONFIGURATION"
+    fi
+
+    if ! resonant_find_webui_index_in_bundle "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle" >/dev/null; then
+        echo "Error: swift build succeeded without a non-empty WebUIBundle/index.html in $SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle" >&2
+        exit 1
+    fi
 fi
 
 if [[ -z "$APP_PARENT_DIR" ]]; then
@@ -384,10 +394,14 @@ for license_spec in "${license_specs[@]}"; do
     cp "$license_source" "$THIRD_PARTY_LICENSES_DIR/$license_name"
 done
 
-for bundle_path in "$SOURCE_PRODUCTS_DIR"/*.bundle; do
-    [[ -e "$bundle_path" ]] || continue
+for bundle_path in "$SOURCE_PRODUCTS_DIR"/*.bundle(N); do
     ditto "$bundle_path" "$RESOURCES_DIR/$(basename "$bundle_path")"
 done
+
+if ! resonant_find_webui_index_in_bundle "$RESOURCES_DIR/Resonant_Resonant.bundle" >/dev/null; then
+    echo "Error: packaged app is missing Resonant_Resonant.bundle WebUIBundle/index.html" >&2
+    exit 1
+fi
 
 if [[ -d "$RESOURCES_DIR/LaunchAtLogin_LaunchAtLogin.bundle" ]]; then
     LAUNCH_AT_LOGIN_BUNDLE="$RESOURCES_DIR/LaunchAtLogin_LaunchAtLogin.bundle"

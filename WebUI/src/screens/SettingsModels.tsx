@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { call, onPush, type DictationModel, type MeetingModel, type ModelsSnapshot } from "../bridge";
 import { Icons } from "../components/Icons";
 import { ModelMakerLogo, inferMaker, isModelMaker } from "../components/BrandLogos";
-import { languageCoverage, languageLabel, normalizeLanguage, recommendMeetingModel } from "../modelRecommend";
+import { effectiveTargetLanguages, languageCoverage, languageLabel, normalizeLanguage, recommendMeetingModel } from "../modelRecommend";
 import { thisDevice } from "../platform";
 import "./speech-models.css";
+import { SettingsSection } from "../components/SettingsLayout";
 
 // Settings › Speech Models (every dictation and meeting model) and the focused
 // transcription card on Settings › Meetings. Every model runs on this Mac,
@@ -332,9 +333,7 @@ export function DictationModelsCard() {
   const api = useModels();
   const { models, error, reload } = api;
   return (
-    <div className="set-card">
-      <span className="eyebrow">Speech model</span>
-      <p className="set-card-desc">Runs on {thisDevice()}, offline. Download as many as you like and switch any time.</p>
+    <SettingsSection title="Speech model" description={<>Runs on {thisDevice()}, offline. Download as many as you like and switch any time.</>}>
       {error && <CardError text={error} onRetry={reload} />}
       {!models ? (
         <ListSkeleton rows={4} />
@@ -343,7 +342,7 @@ export function DictationModelsCard() {
           {models.dictation.map((m) => <DictationModelRow key={m.id} m={m} api={api} />)}
         </ul>
       )}
-    </div>
+    </SettingsSection>
   );
 }
 
@@ -351,7 +350,7 @@ export function DictationModelsCard() {
 
 /** Settings › Meetings: the model in use, a one-click suggestion for your
  *  language, and every other model behind a disclosure. */
-export function MeetingModelsCards({ language, onOpenSpeechModels }: { language?: string; onOpenSpeechModels?: () => void }) {
+export function MeetingModelsCards({ language, primedLanguages, onOpenSpeechModels }: { language?: string; primedLanguages?: string[]; onOpenSpeechModels?: () => void }) {
   const api = useModels();
   const { models, error, reload, pending } = api;
   const { switchTo, waitingFor } = useMeetingSwitch(api);
@@ -359,29 +358,21 @@ export function MeetingModelsCards({ language, onOpenSpeechModels }: { language?
   const [checked, setChecked] = useState(false);
   const locked = Boolean(models?.isMeetingRecording);
   const lang = normalizeLanguage(language);
-  const label = languageLabel(lang);
+  const targets = effectiveTargetLanguages(lang, primedLanguages);
+  const label = targets.length > 1 ? targets.map((c) => languageLabel(c)).join(" and ") : languageLabel(lang);
 
-  const rec = models ? recommendMeetingModel(models.meeting, lang) : null;
+  const rec = models ? recommendMeetingModel(models.meeting, lang, primedLanguages) : null;
   const active = models?.meeting.find((m) => m.isActive) ?? null;
   const recIsActive = Boolean(rec && rec.model.isActive && rec.model.isDownloaded);
   const recBusy = Boolean(rec && (rec.model.isDownloading || waitingFor === rec.model.id));
   const others = models?.meeting.filter((m) => m.id !== active?.id) ?? [];
 
   return (
-    <div className="set-card">
-      <div className="ins-card-head">
-        <span className="eyebrow">Transcription model</span>
-        {onOpenSpeechModels && (
+    <SettingsSection title="Transcription model" description={<>{locked ? "Stop the current recording to switch models." : `Writes live captions and the final transcript. Runs on ${thisDevice()}, offline.`}</>} action={<>{onOpenSpeechModels && (
           <button type="button" className="btn g sm sm-link" onClick={onOpenSpeechModels}>
             Manage in Speech Models<Icons.chev />
           </button>
-        )}
-      </div>
-      <p className="set-card-desc">
-        {locked
-          ? "Stop the current recording to switch models."
-          : `Writes live captions and the final transcript. Runs on ${thisDevice()}, offline.`}
-      </p>
+        )}</>}>
       {error && <CardError text={error} onRetry={reload} />}
 
       {!models ? (
@@ -454,6 +445,6 @@ export function MeetingModelsCards({ language, onOpenSpeechModels }: { language?
           )}
         </>
       )}
-    </div>
+    </SettingsSection>
   );
 }

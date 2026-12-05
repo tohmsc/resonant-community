@@ -28,6 +28,9 @@ final class MeetingNemotron35LiteBackend: MeetingTranscriptionBackend, @unchecke
     }
 
     func transcribeSegments(_ samples: [Float], locale: Locale) async throws -> [MeetingTranscriptionSegment] {
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
         guard let manager else {
             throw MeetingTranscriptionBackendError.notPrepared
         }

@@ -77,6 +77,9 @@ protocol Transcriber: AnyObject, Sendable {
     func transcribeDetailed(audioSamples: [Float], language: String?) async throws -> DetailedTranscription
     func unload()
     func purgeDownloadedModel()
+    /// Best-effort prewarm for an upcoming capture language (no-op for backends
+    /// that switch languages cheaply per request).
+    func prewarm(language: String?) async
 }
 
 // MARK: - Detailed transcription (token timings)
@@ -120,6 +123,8 @@ extension Transcriber {
     }
 
     func purgeDownloadedModel() {}
+
+    func prewarm(language: String?) async {}
 
     /// Bytes of this model already present in the on-disk cache. Lets the
     /// disk-space precheck demand only the *remaining* download, so a retry

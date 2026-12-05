@@ -5,6 +5,7 @@ import { Icons } from "../components/Icons";
 import { PersonalizationCloudExamplesRow, PersonalizationResetRow } from "../components/PersonalizationControls";
 import { SettingsHead } from "./Settings";
 import "../screens.css";
+import { SettingsSection } from "../components/SettingsLayout";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
@@ -154,30 +155,24 @@ export function WritingScreen({
       )}
 
       <div className="set-body">
-        <div className="set-card">
-          <span className="eyebrow">Text Cleanup</span>
+        <SettingsSection title="Text cleanup" description="Small fixes applied to every dictation.">
           {renderToggle("autoPunctuationEnabled", "Add punctuation", "Insert periods, commas, and question marks automatically.")}
           {renderToggle("removeFillersEnabled", "Remove filler words", "Drop “um”, “uh”, and hesitation noises.")}
           {renderToggle("removeFalseStartsEnabled", "Remove false starts", "Clean up mid-sentence restarts and self-corrections.")}
           {renderToggle("itnEnabled", "Convert spoken numbers", "Turn spoken numbers, dates, and times into digits.")}
           {renderToggle("bulletPointsEnabled", "Bullet points", "Format spoken lists as structured bullet items.")}
           {renderToggle("vocabularyBoostEnabled", "Vocabulary boost", "Bias recognition toward your dictionary and learned names.")}
-        </div>
+        </SettingsSection>
 
-        <div className="set-card">
-          <span className="eyebrow">Polish &amp; Finishing</span>
-          <p className="set-card-desc">
-            Verbatim keeps exactly what you said; Clean fixes mistakes without rephrasing; Polished lightly rewrites so it reads as written.
-          </p>
+        <SettingsSection title="Polish &amp; finishing" description={<>Verbatim keeps exactly what you said; Clean fixes mistakes without rephrasing; Polished lightly rewrites so it reads as written.</>}>
           {renderSegmented("polishLevelChat", "Messages", "Slack, iMessage, and other chat apps.", POLISH_OPTIONS)}
           {renderSegmented("polishLevelEmail", "Email", "Detected email compose windows.", POLISH_OPTIONS)}
           {renderSegmented("polishLevelOther", "Everything else", "Docs, notes, and general writing surfaces.", POLISH_OPTIONS)}
           {renderSegmented("dictationFinishingMode", "Finishing speed", "Maximum time budget for cloud polish before delivering local text.", FINISHING_OPTIONS)}
           {renderToggle("selectionTransformEnabled", "Rewrite highlighted text", "Highlight text, press your hotkey, and speak a command like “make this shorter”.")}
-        </div>
+        </SettingsSection>
 
-        <div className="set-card">
-          <span className="eyebrow">Email Footer</span>
+        <SettingsSection title="Email footer" description="A sign-off added to dictated emails.">
           <div className="set">
             <div>
               <b>Sign-off name</b>
@@ -194,11 +189,9 @@ export function WritingScreen({
             />
           </div>
           {renderToggle("emailSignatureEnabled", "Add Resonant footer", "Appended in detected email compose windows.")}
-        </div>
+        </SettingsSection>
 
-        <div className="set-card" id="smart-links">
-          <span className="eyebrow">Smart Links</span>
-          <p className="set-card-desc">Say a spoken trigger phrase to expand it into a Markdown or plain URL when dictating.</p>
+        <SettingsSection title="Smart links" description={<>Say a spoken trigger phrase to expand it into a Markdown or plain URL when dictating.</>} id="smart-links">
 
           <form className="wr-link-form" onSubmit={addLink}>
             <input
@@ -255,15 +248,10 @@ export function WritingScreen({
               ))}
             </div>
           )}
-        </div>
+        </SettingsSection>
 
         {pers?.debugDiagnosticsAvailable && (
-          <div className="set-card" id="personalization">
-            <div className="ins-card-head">
-              <span className="eyebrow">Personalization Memory</span>
-              <button className="btn g sm" type="button" onClick={loadExtras}>Refresh</button>
-            </div>
-            <p className="set-card-desc">{pers.disclosureLocalMemory}</p>
+          <SettingsSection title="Personalization memory" description={<>{pers.disclosureLocalMemory}</>} action={<><button className="btn g sm" type="button" onClick={loadExtras}>Refresh</button></>} id="personalization">
 
             <div className="wr-stats">
               <div className="wr-stat">
@@ -356,7 +344,7 @@ export function WritingScreen({
                 }
               }}
             />
-          </div>
+          </SettingsSection>
         )}
       </div>
     </section>

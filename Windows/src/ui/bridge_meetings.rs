@@ -28,6 +28,36 @@ pub async fn handle(
     match method {
         "companion.mode" => {
             let mode = req_str(params, "mode")?;
+            if mode == "open-main" {
+                let (is_active, meeting_id) = state
+                    .meeting
+                    .lock()
+                    .map(|m| {
+                        (
+                            m.is_active_or_starting(),
+                            m.session_id.clone().or_else(|| m.saved_meeting_id.clone()),
+                        )
+                    })
+                    .unwrap_or((false, None));
+                let collapsed = if is_active { "dock" } else { "closed" };
+                if let Ok(mut c) = state.companion.lock() {
+                    c.set_mode(collapsed);
+                }
+                state.emit_host(HostEvent::SetCompanionMode(collapsed.to_string()));
+                if collapsed != "closed" {
+                    state.push_to(
+                        Surface::Companion,
+                        "companion.mode",
+                        json!({ "mode": collapsed }),
+                    );
+                }
+                let route = match meeting_id {
+                    Some(id) => json!({ "screen": "meetings", "itemId": id }),
+                    None => json!({ "screen": "meetings" }),
+                };
+                state.emit_host(HostEvent::ShowMain { route: Some(route) });
+                return Ok(json!({ "ok": true }));
+            }
             let is_active_capture = state
                 .meeting
                 .lock()
@@ -40,6 +70,8 @@ pub async fn handle(
                 } else {
                     "closed".to_string()
                 }
+            } else if mode == "dock-open" || mode == "dockOpen" {
+                "dock".to_string()
             } else {
                 mode.clone()
             };
@@ -98,6 +130,9 @@ pub async fn handle(
                 .map_err(|e| BridgeError::new(e.to_string()))?;
             Ok(res)
         }
+        "meetings.continue" => Err(BridgeError::new(
+            "Continuing a meeting recording is not yet supported on Windows.",
+        )),
         "meetings.stop" => {
             let st = Arc::clone(&state);
             let res = tokio::task::spawn_blocking(move || st.stop_meeting())

@@ -31,8 +31,10 @@ enum SingleInstanceGuard {
         Task {
             // A wedged instance (stalled main thread, disabled event tap)
             // never services the polite request; escalate so it can't keep
-            // its tap or a dead mic session alive.
-            try? await Task.sleep(for: .seconds(3))
+            // its tap or a dead mic session alive. Allow 10s (strictly longer
+            // than the 8s termination deadline) so an actively recording or
+            // saving instance can drain and exit cleanly.
+            try? await Task.sleep(for: .seconds(10))
             for app in stale where !app.isTerminated {
                 app.forceTerminate()
             }
