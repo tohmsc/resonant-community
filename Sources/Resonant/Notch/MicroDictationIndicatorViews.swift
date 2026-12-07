@@ -26,7 +26,7 @@ enum MicroIndicatorPhase: Equatable {
         switch state {
         case .recording(let mode, _, _):
             return mode == .command ? .command : .listening(mode: mode)
-        case .command(.listening), .command(.awaitingFollowUp):
+        case .command(.listening):
             return .command
         case .processing, .command(.thinking):
             return .processing

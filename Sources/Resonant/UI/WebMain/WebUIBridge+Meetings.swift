@@ -58,6 +58,7 @@ extension WebUIBridge {
         /// The meeting closed: recording stops at this time unless you go
         /// back in or choose to keep recording.
         var autoStopAt: String? = nil
+        var autoStopReason: String? = nil
         /// Companion saved-state filing summary & triage prompt.
         var savedMeetingId: String? = nil
         var savedFolderId: String? = nil
@@ -550,6 +551,7 @@ extension WebUIBridge {
             live?.activeMicUid = manager?.activeMicrophoneUID
             if manager?.isRecording == true, let deadline = appState.meetingAutoStopDeadline {
                 live?.autoStopAt = Self.iso.string(from: deadline)
+                live?.autoStopReason = appState.meetingAutoStopReason?.rawValue
             }
             if companion.phase == .detecting {
                 live?.detectUrl = Self.resolveDetectedMeetingURL(

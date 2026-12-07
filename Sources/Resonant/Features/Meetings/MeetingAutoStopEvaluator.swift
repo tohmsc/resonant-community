@@ -1,10 +1,11 @@
 import Foundation
 
 struct MeetingAutoStopEvaluator {
-    enum StopReason: String, Equatable {
+    enum StopReason: String, Equatable, Sendable {
         case strongLifecycleEnd = "strong_lifecycle_end"
         case weakLifecycleInactivity = "weak_lifecycle_inactivity"
         case calendarInactivity = "calendar_inactivity"
+        case trackedAppAudioEnded = "tracked_app_audio_ended"
         case continuousSilence = "continuous_silence"
     }
 
@@ -19,38 +20,56 @@ struct MeetingAutoStopEvaluator {
         let cameraActive: Bool
         let systemAudioSilent: Bool
         let secondsSinceLastUtterance: TimeInterval?
+        let secondsSinceLastMicUtterance: TimeInterval?
         let recordingDuration: TimeInterval
         let calendarPastEndGrace: Bool
         let pendingStopStartedAt: Date?
         let now: Date
         let isPaused: Bool
         let trackedAppHoldingMic: Bool
+        let trackedAppProducingOutput: Bool?
         let continuousSilenceSeconds: TimeInterval?
+        let sustainedSilenceSeconds: TimeInterval?
+        let sustainedMicSilenceSeconds: TimeInterval?
+        let isRoomMode: Bool
+        let smartAutoStopEnabled: Bool
 
         init(
             lifecycleSignal: MeetingContextDetector.LifecycleSignal,
             cameraActive: Bool,
             systemAudioSilent: Bool,
             secondsSinceLastUtterance: TimeInterval?,
+            secondsSinceLastMicUtterance: TimeInterval? = nil,
             recordingDuration: TimeInterval,
             calendarPastEndGrace: Bool,
             pendingStopStartedAt: Date?,
             now: Date,
             isPaused: Bool = false,
             trackedAppHoldingMic: Bool = true,
-            continuousSilenceSeconds: TimeInterval? = nil
+            trackedAppProducingOutput: Bool? = nil,
+            continuousSilenceSeconds: TimeInterval? = nil,
+            sustainedSilenceSeconds: TimeInterval? = nil,
+            sustainedMicSilenceSeconds: TimeInterval? = nil,
+            isRoomMode: Bool = false,
+            smartAutoStopEnabled: Bool = false
         ) {
             self.lifecycleSignal = lifecycleSignal
             self.cameraActive = cameraActive
             self.systemAudioSilent = systemAudioSilent
             self.secondsSinceLastUtterance = secondsSinceLastUtterance
+            self.secondsSinceLastMicUtterance = secondsSinceLastMicUtterance
             self.recordingDuration = recordingDuration
             self.calendarPastEndGrace = calendarPastEndGrace
             self.pendingStopStartedAt = pendingStopStartedAt
             self.now = now
             self.isPaused = isPaused
             self.trackedAppHoldingMic = trackedAppHoldingMic
+            self.trackedAppProducingOutput = trackedAppProducingOutput
             self.continuousSilenceSeconds = continuousSilenceSeconds
+            self.sustainedSilenceSeconds = sustainedSilenceSeconds
+            self.sustainedMicSilenceSeconds = sustainedMicSilenceSeconds
+            self.isRoomMode = isRoomMode
+            self.smartAutoStopEnabled = smartAutoStopEnabled
         }
     }
 
@@ -59,21 +78,38 @@ struct MeetingAutoStopEvaluator {
     static let silentCallSpeechGrace: TimeInterval = 20
     /// Short rejoin buffer after explicit close signals (closed tab/app or "call ended").
     static let strongPendingStopGrace: TimeInterval = 15
-    /// Countdown after inactivity, background ambiguity, or silence failsafe.
+    /// Countdown after inactivity, background ambiguity, or tracked app audio drop.
     static let pendingStopGrace: TimeInterval = 30
-    /// Universal silence failsafe when both call audio and mic stay silent.
-    static let continuousSilenceThreshold: TimeInterval = 180
+    /// Longer warning window before a long-silence failsafe auto-stop.
+    static let continuousSilenceGrace: TimeInterval = 60
+    /// Universal 15-minute silence failsafe across all platforms.
+    static let continuousSilenceThreshold: TimeInterval = 900
+    /// Smart v2 quiet-mic windows once the tracked call app releases both mic and audio output.
+    static let smartAudioDropSpeechGrace: TimeInterval = 30
+    static let smartCalendarAudioDropSpeechGrace: TimeInterval = 15
+    static let smartAudioDropNoUtteranceSilence: TimeInterval = 60
 
     static func grace(for reason: StopReason) -> TimeInterval {
         switch reason {
         case .strongLifecycleEnd:
             return strongPendingStopGrace
-        case .weakLifecycleInactivity, .calendarInactivity, .continuousSilence:
+        case .weakLifecycleInactivity, .calendarInactivity, .trackedAppAudioEnded:
             return pendingStopGrace
+        case .continuousSilence:
+            return continuousSilenceGrace
         }
     }
 
     static func evaluate(_ snapshot: Snapshot) -> Decision {
+        // Room / in-person recordings have no call window or remote audio to end on;
+        // rely exclusively on the 15-minute silence failsafe.
+        if snapshot.isRoomMode {
+            if snapshot.isPaused {
+                return .keepRecording
+            }
+            return evaluateSilenceFailsafe(snapshot) ?? .keepRecording
+        }
+
         // The meeting window or app closed: stop after the rejoin buffer, even
         // while paused or with the camera on (closing the call ends it).
         if case .strongEndSignal = snapshot.lifecycleSignal {
@@ -84,19 +120,23 @@ struct MeetingAutoStopEvaluator {
             return .keepRecording
         }
 
-        // Universal 3-minute continuous silence failsafe across all platforms.
-        if !snapshot.cameraActive,
-           snapshot.systemAudioSilent,
-           let continuousSilence = snapshot.continuousSilenceSeconds {
-            let micSilent = snapshot.secondsSinceLastUtterance.map { $0 >= continuousSilenceThreshold }
-                ?? (snapshot.recordingDuration >= continuousSilenceThreshold)
-            if continuousSilence >= continuousSilenceThreshold && micSilent {
-                return bufferedStop(.continuousSilence, snapshot)
-            }
+        if let silenceDecision = evaluateSilenceFailsafe(snapshot) {
+            return silenceDecision
         }
 
         if case .active = snapshot.lifecycleSignal {
             return .keepRecording
+        }
+
+        // Smart v2: if per-process inspection confirms the tracked meeting app dropped
+        // both mic and playback output (even while unrelated apps like Spotify play),
+        // stop once speech has been quiet briefly and camera is off.
+        if snapshot.smartAutoStopEnabled,
+           !snapshot.cameraActive,
+           !snapshot.trackedAppHoldingMic,
+           snapshot.trackedAppProducingOutput == false,
+           hasSmartAudioDropQuietMic(snapshot) {
+            return bufferedStop(.trackedAppAudioEnded, snapshot)
         }
 
         guard hasEndEvidence(snapshot) else {
@@ -139,6 +179,58 @@ struct MeetingAutoStopEvaluator {
         }
     }
 
+    private static func evaluateSilenceFailsafe(_ snapshot: Snapshot) -> Decision? {
+        guard !snapshot.cameraActive else { return nil }
+        let isolatedCallAudioReleased = snapshot.smartAutoStopEnabled
+            && !snapshot.isRoomMode
+            && snapshot.trackedAppProducingOutput == false
+            && !snapshot.trackedAppHoldingMic
+        let effectiveSilence: TimeInterval?
+        if isolatedCallAudioReleased {
+            effectiveSilence = snapshot.sustainedMicSilenceSeconds
+                ?? snapshot.sustainedSilenceSeconds
+                ?? snapshot.continuousSilenceSeconds
+        } else if snapshot.smartAutoStopEnabled {
+            effectiveSilence = snapshot.sustainedSilenceSeconds ?? snapshot.continuousSilenceSeconds
+        } else {
+            effectiveSilence = snapshot.continuousSilenceSeconds
+        }
+        guard let effectiveSilence, effectiveSilence >= continuousSilenceThreshold else {
+            return nil
+        }
+        let callAudioAllowsFailsafe = snapshot.isRoomMode
+            || snapshot.systemAudioSilent
+            || isolatedCallAudioReleased
+        guard callAudioAllowsFailsafe else { return nil }
+        let relevantSpeechAge = isolatedCallAudioReleased
+            ? (snapshot.secondsSinceLastMicUtterance ?? snapshot.secondsSinceLastUtterance)
+            : snapshot.secondsSinceLastUtterance
+        let micSilent = relevantSpeechAge.map { $0 >= continuousSilenceThreshold }
+            ?? (snapshot.recordingDuration >= continuousSilenceThreshold)
+        guard micSilent else { return nil }
+        return bufferedStop(.continuousSilence, snapshot)
+    }
+
+    private static func hasSmartAudioDropQuietMic(_ snapshot: Snapshot) -> Bool {
+        let requiredQuiet = snapshot.calendarPastEndGrace
+            ? smartCalendarAudioDropSpeechGrace
+            : smartAudioDropSpeechGrace
+        if let sinceMic = snapshot.secondsSinceLastMicUtterance {
+            if let micSilence = snapshot.sustainedMicSilenceSeconds {
+                return sinceMic >= requiredQuiet && micSilence >= requiredQuiet
+            }
+            return sinceMic >= requiredQuiet
+        }
+        if let micSilence = snapshot.sustainedMicSilenceSeconds {
+            return micSilence >= smartAudioDropNoUtteranceSilence
+        }
+        if let secondsSinceLastUtterance = snapshot.secondsSinceLastUtterance {
+            return secondsSinceLastUtterance >= requiredQuiet
+        }
+        let silence = snapshot.sustainedSilenceSeconds ?? snapshot.continuousSilenceSeconds ?? 0
+        return silence >= smartAudioDropNoUtteranceSilence
+    }
+
     private static func hasEndEvidence(_ snapshot: Snapshot) -> Bool {
         if snapshot.calendarPastEndGrace {
             return true
@@ -148,7 +240,11 @@ struct MeetingAutoStopEvaluator {
         case .weakEndSignal:
             return true
         case .ambiguous:
-            return !snapshot.trackedAppHoldingMic && snapshot.systemAudioSilent
+            if snapshot.trackedAppHoldingMic { return false }
+            if snapshot.smartAutoStopEnabled, let trackedOutput = snapshot.trackedAppProducingOutput {
+                return !trackedOutput
+            }
+            return snapshot.systemAudioSilent
         case .active, .strongEndSignal:
             return false
         }
@@ -160,9 +256,15 @@ struct MeetingAutoStopEvaluator {
     private static func hasRuntimeInactivity(_ snapshot: Snapshot) -> Bool {
         guard !snapshot.cameraActive else { return false }
         if hasSpeechInactivity(snapshot) { return true }
+        let callSilent: Bool
+        if snapshot.smartAutoStopEnabled, let trackedOutput = snapshot.trackedAppProducingOutput {
+            callSilent = !trackedOutput
+        } else {
+            callSilent = snapshot.systemAudioSilent
+        }
         // Silent call audio alone isn't enough: a presenter on another tab
         // keeps talking while the others listen. Require a quiet mic too.
-        guard snapshot.systemAudioSilent, let since = snapshot.secondsSinceLastUtterance else { return false }
+        guard callSilent, let since = snapshot.secondsSinceLastUtterance else { return false }
         return since >= silentCallSpeechGrace
     }
 

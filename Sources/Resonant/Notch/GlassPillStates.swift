@@ -79,20 +79,58 @@ enum GlassPillProcessingMark {
     /// How far the disc has gone from the maker's logo (0) to the turning
     /// mark (1), `elapsed` seconds after the work started or ended, starting
     /// from `from` (where it was when that happened).
-    static func gather(from: Double, working: Bool, elapsed: Double, reduceMotion: Bool) -> Double {
+    static func gather(
+        from: Double,
+        working: Bool,
+        elapsed: Double,
+        reduceMotion: Bool,
+        duration: Double? = nil
+    ) -> Double {
         let from = clamp(from)
         if reduceMotion {
-            let t = clamp(elapsed / steadyDuration)
+            let span = max(duration ?? steadyDuration, 0.001)
+            let t = clamp(elapsed / span)
             return working ? from + (1 - from) * t : from * (1 - t)
         }
         if working {
-            return from + (1 - from) * smooth(0, 1, elapsed / enterDuration)
+            let span = max(duration ?? enterDuration, 0.001)
+            return from + (1 - from) * smooth(0, 1, elapsed / span)
         }
-        return from * (1 - smooth(0, 1, elapsed / exitDuration))
+        let span = max(duration ?? exitDuration, 0.001)
+        return from * (1 - smooth(0, 1, elapsed / span))
     }
 
-    static func isSettled(working: Bool, elapsed: Double, reduceMotion: Bool) -> Bool {
-        elapsed >= (reduceMotion ? steadyDuration : (working ? enterDuration : exitDuration))
+    static func isSettled(
+        working: Bool,
+        elapsed: Double,
+        reduceMotion: Bool,
+        duration: Double? = nil
+    ) -> Bool {
+        let span = duration ?? (reduceMotion ? steadyDuration : (working ? enterDuration : exitDuration))
+        return elapsed >= span
+    }
+
+    /// Canonical `1 + 6` Resonant dot mark at rest in polar coordinates around `(0, 0)`.
+    static func resonantDots(scale: CGFloat = GlassPillProcessingMark.scale) -> [Dot] {
+        var result: [Dot] = []
+        for (index, ring) in rings.enumerated() {
+            if index == 0 {
+                result.append(Dot(centre: .zero, radius: ring.dot * scale, opacity: ring.opacity))
+                continue
+            }
+            for k in 0..<ring.count {
+                let angle = Double(k) / Double(ring.count) * 2 * .pi - .pi / 2
+                result.append(Dot(
+                    centre: CGPoint(
+                        x: CGFloat(cos(angle)) * ring.radius * scale,
+                        y: CGFloat(sin(angle)) * ring.radius * scale
+                    ),
+                    radius: ring.dot * scale,
+                    opacity: ring.opacity
+                ))
+            }
+        }
+        return result
     }
 
     /// How far the rings have turned at `time`, in radians, clockwise on screen.
@@ -258,24 +296,70 @@ struct GlassPillIssue: Equatable, Sendable {
         case retry
         /// Retry starting a failed meeting recording.
         case retryMeeting
+        /// Accept a detected meeting prompt from the indicator.
+        case startDetectedMeeting
         /// The error card's own fix (`AppState.performNotchIssueFix`).
         case standard
         /// Switch to another microphone, as the mic menu does.
         case useMic(id: String)
+        /// Copy the saved unconfirmed/failed dictation to the clipboard.
+        case copyDictation
+        /// Switch to an already-available fallback model (and optionally retry audio).
+        case switchModel(id: String, retryPendingAudio: Bool)
+        /// Confirm downloading a missing model.
+        case downloadModel(id: String)
+        /// Dismiss a model-switch status prompt.
+        case cancelModelSwitch
     }
 
     struct Solution: Equatable, Sendable {
         let label: String
         let fix: Fix
+        var icon: String? = nil
     }
 
     /// What went wrong, in one short line (two at most for a long one).
     let message: String
+    /// Optional reassurance / contextual line (e.g., quoted snippet or download size).
+    var detail: String? = nil
     let solution: Solution?
+    var secondarySolution: Solution? = nil
     /// A model download under way, 0…1: shown in place of a button.
     var progress: Double? = nil
-    /// Meeting issues/warnings include an inline dismiss (`×`) alongside the fix button.
+    /// An indeterminate model warm-up / loading bar.
+    var isIndeterminateProgress: Bool = false
+    /// Meeting issues/warnings and recoverable prompts include an inline dismiss (`×`).
     var showsDismiss: Bool = false
+    /// Keeps the drop open by default without needing pointer hover.
+    var staysOpen: Bool = false
+
+    static func makeDetectedMeeting(
+        title: String?,
+        appName: String?,
+        continuableTitle: String?
+    ) -> GlassPillIssue {
+        let cleanContinuing = continuableTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanContinuing, !cleanContinuing.isEmpty {
+            return GlassPillIssue(
+                message: "Continue “\(cleanContinuing)”?",
+                solution: Solution(label: "Continue", fix: .startDetectedMeeting),
+                showsDismiss: true
+            )
+        }
+        let cleanApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message: String = if let cleanApp, !cleanApp.isEmpty {
+            "Record \(cleanApp) meeting?"
+        } else if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTitle.isEmpty {
+            "Record \(cleanTitle)?"
+        } else {
+            "Record meeting?"
+        }
+        return GlassPillIssue(
+            message: message,
+            solution: Solution(label: "Record", fix: .startDetectedMeeting),
+            showsDismiss: true
+        )
+    }
 
     static func make(
         message: String,
@@ -284,29 +368,100 @@ struct GlassPillIssue: Equatable, Sendable {
         offersMeetingRetry: Bool = false,
         showsDismiss: Bool = false,
         download: IndicatorModelTransferState? = nil,
-        mics: [MicSwitcherOption] = []
+        mics: [MicSwitcherOption] = [],
+        pasteRecovery: PasteRecoveryContext? = nil,
+        fallbackModel: ModelSwitchFallbackOption? = nil,
+        activeModelDownloadTarget: (id: String, name: String, isDownloaded: Bool, sizeLabel: String)? = nil
     ) -> GlassPillIssue {
+        if subtype == .paste, let pasteRecovery {
+            let copyLabel = pasteRecovery.didUserExplicitlyCopy ? "Copied" : "Copy"
+            let copyIcon = pasteRecovery.didUserExplicitlyCopy ? "checkmark" : "doc.on.clipboard"
+            let secondary: Solution? = pasteRecovery.needsAccessibilitySettings
+                ? Solution(label: "Open Settings", fix: .standard)
+                : nil
+            return GlassPillIssue(
+                message: pasteRecovery.headline,
+                detail: pasteRecovery.detailLine,
+                solution: Solution(label: copyLabel, fix: .copyDictation, icon: copyIcon),
+                secondarySolution: secondary,
+                showsDismiss: true,
+                staysOpen: true
+            )
+        }
+
         // The model is still on its way: what it is doing, and how far along.
         if subtype == .model, let download {
+            let fallbackSolution = fallbackModel.map {
+                Solution(label: "Use \($0.name)", fix: .switchModel(id: $0.id, retryPendingAudio: offersRetry))
+            }
             return GlassPillIssue(
                 message: download.statusText,
-                solution: nil,
+                detail: download.detailText,
+                solution: fallbackSolution,
                 progress: download.isLoading ? nil : download.progress,
-                showsDismiss: showsDismiss
+                isIndeterminateProgress: download.isLoading,
+                showsDismiss: showsDismiss || fallbackSolution != nil,
+                staysOpen: fallbackSolution != nil
             )
         }
         if subtype == .model || message.lowercased().contains("model"),
            let downloading = DictationModelDownloadGuidance.parseDownloading(message) {
             let name = downloading.modelName.map { "Downloading \($0)" } ?? "Downloading the model"
+            let fallbackSolution = fallbackModel.map {
+                Solution(label: "Use \($0.name)", fix: .switchModel(id: $0.id, retryPendingAudio: offersRetry))
+            }
             return GlassPillIssue(
                 message: name,
-                solution: nil,
+                solution: fallbackSolution,
                 progress: downloading.percent.map { Double($0) / 100 } ?? 0,
-                showsDismiss: showsDismiss
+                showsDismiss: showsDismiss || fallbackSolution != nil,
+                staysOpen: fallbackSolution != nil
             )
         }
 
         let card = notchIssuePresentation(message: message, subtype: subtype, offersRetry: offersRetry)
+        if subtype == .model {
+            if offersRetry, let fallbackModel {
+                return GlassPillIssue(
+                    message: shortMessage(card.title, subtype: subtype),
+                    detail: "Saved audio ready to transcribe",
+                    solution: Solution(label: "Use \(fallbackModel.name)", fix: .switchModel(id: fallbackModel.id, retryPendingAudio: true)),
+                    secondarySolution: Solution(label: "Try again", fix: .retry),
+                    showsDismiss: true,
+                    staysOpen: true
+                )
+            }
+            if let target = activeModelDownloadTarget, !target.isDownloaded {
+                let secondary = fallbackModel.map {
+                    Solution(label: "Use \($0.name)", fix: .switchModel(id: $0.id, retryPendingAudio: false))
+                }
+                let dlLabel = (secondary == nil && !target.sizeLabel.isEmpty)
+                    ? "Download (\(target.sizeLabel))"
+                    : "Download"
+                let detailText = target.sizeLabel.isEmpty
+                    ? "Download required before dictating"
+                    : "\(target.sizeLabel) required before dictating"
+                return GlassPillIssue(
+                    message: "\(target.name) isn’t downloaded",
+                    detail: detailText,
+                    solution: Solution(label: dlLabel, fix: .downloadModel(id: target.id), icon: "arrow.down.circle"),
+                    secondarySolution: secondary,
+                    showsDismiss: true,
+                    staysOpen: true
+                )
+            }
+            if let fallbackModel {
+                return GlassPillIssue(
+                    message: shortMessage(card.title, subtype: subtype),
+                    detail: card.detail,
+                    solution: Solution(label: "Use \(fallbackModel.name)", fix: .switchModel(id: fallbackModel.id, retryPendingAudio: false)),
+                    secondarySolution: Solution(label: "Open Models", fix: .standard),
+                    showsDismiss: true,
+                    staysOpen: true
+                )
+            }
+        }
+
         return GlassPillIssue(
             message: shortMessage(card.title, subtype: subtype),
             solution: solution(
@@ -318,6 +473,84 @@ struct GlassPillIssue: Equatable, Sendable {
             ),
             showsDismiss: showsDismiss
         )
+    }
+
+    static func makeModelStatus(_ status: PillModelStatus) -> GlassPillIssue {
+        switch status.kind {
+        case .warmingWhileListening(_, let modelName):
+            return GlassPillIssue(
+                message: "Warming up \(modelName)…",
+                detail: "Keep talking — keeps recording seamlessly",
+                solution: nil,
+                showsDismiss: false,
+                staysOpen: false
+            )
+
+        case .bufferingAtStop(_, let modelName, let isDownloading, let progress, let fallback):
+            let title = isDownloading ? "Downloading \(modelName)…" : "Warming up \(modelName)…"
+            let detail = fallback != nil
+                ? "Audio saved · switch anytime"
+                : "Audio saved · transcribing next"
+            let fallbackSolution = fallback.map {
+                Solution(label: "Use \($0.name)", fix: .switchModel(id: $0.id, retryPendingAudio: false))
+            }
+            return GlassPillIssue(
+                message: title,
+                detail: detail,
+                solution: fallbackSolution,
+                progress: isDownloading ? progress : nil,
+                isIndeterminateProgress: !isDownloading || progress == nil,
+                showsDismiss: false,
+                staysOpen: true
+            )
+
+        case .needsDownload(let modelID, let modelName, let sizeLabel, let duringRecording, let fallback):
+            let secondary = duringRecording
+                ? nil
+                : fallback.map { Solution(label: "Use \($0.name)", fix: .switchModel(id: $0.id, retryPendingAudio: false)) }
+            let dlLabel = (secondary == nil && !sizeLabel.isEmpty)
+                ? "Download (\(sizeLabel))"
+                : "Download"
+            let detailText: String = if duringRecording, let fallback {
+                sizeLabel.isEmpty
+                    ? "Keeps recording with \(fallback.name)"
+                    : "\(sizeLabel) · keeps recording with \(fallback.name)"
+            } else if !sizeLabel.isEmpty {
+                "\(sizeLabel) required before use"
+            } else {
+                "Download required before use"
+            }
+            return GlassPillIssue(
+                message: "\(modelName) isn’t downloaded",
+                detail: detailText,
+                solution: Solution(label: dlLabel, fix: .downloadModel(id: modelID), icon: "arrow.down.circle"),
+                secondarySolution: secondary,
+                showsDismiss: true,
+                staysOpen: true
+            )
+
+        case .unavailable(let modelName, let detail, let fallback):
+            return GlassPillIssue(
+                message: "\(modelName) unavailable",
+                detail: detail,
+                solution: fallback.map {
+                    Solution(label: "Use \($0.name)", fix: .switchModel(id: $0.id, retryPendingAudio: false))
+                },
+                showsDismiss: true,
+                staysOpen: true
+            )
+
+        case .downloadingForNext(_, let modelName, let progress, let currentModelName):
+            return GlassPillIssue(
+                message: "Downloading \(modelName) for next",
+                detail: currentModelName.map { "Continuing with \($0)" },
+                solution: nil,
+                progress: progress,
+                isIndeterminateProgress: progress == nil,
+                showsDismiss: true,
+                staysOpen: false
+            )
+        }
     }
 
     private static func shortMessage(_ title: String, subtype: NotchOverlayState.ErrorSubtype?) -> String {
@@ -391,9 +624,12 @@ struct GlassPillIssue: Equatable, Sendable {
         return mics.first { !$0.isSelected && !lowered.contains($0.name.lowercased()) }
     }
 
-    /// The drop's size: one line of message (two for a long one) over its fix.
+    /// The drop's size: one line of message (two for a long one) over optional detail, progress, and fixes.
     static let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    static let detailFont = NSFont.systemFont(ofSize: 11, weight: .regular)
     static let lineHeight: CGFloat = 15
+    static let detailHeight: CGFloat = 16
+    static let progressRowHeight: CGFloat = 18
     /// The widest the message may run: the menu less its padding, the rows'
     /// insets, and the hazard's slot.
     static var messageWidth: CGFloat {
@@ -415,33 +651,74 @@ struct GlassPillIssue: Equatable, Sendable {
         GlassPillMenuGeometry.rowHeight + CGFloat(lines - 1) * Self.lineHeight
     }
 
-    /// The drop hugs what it says, up to the menu's 233: a short problem
-    /// gets a small drop.
+    var hasProgressRow: Bool {
+        progress != nil || isIndeterminateProgress
+    }
+
+    var hasButtonRow: Bool {
+        solution != nil || secondarySolution != nil || showsDismiss
+    }
+
+    private static func buttonWidth(for solution: Solution) -> CGFloat {
+        let labelWidth = ceil((solution.label as NSString).size(withAttributes: [.font: Self.buttonFont]).width)
+        let iconWidth: CGFloat = solution.icon == nil ? 0 : 14
+        return labelWidth + iconWidth + 2 * GlassPillMetrics.gap
+    }
+
+    /// The drop hugs what it says, up to the menu's 233 (or slightly wider when
+    /// pairing two actions + dismiss): a short problem gets a small drop.
     var size: CGSize {
-        let hasActionRow = solution != nil || progress != nil || showsDismiss
-        let rows: CGFloat = hasActionRow ? GlassPillMenuGeometry.rowHeight : 0
+        let chrome = 2 * GlassPillMenuGeometry.padding + 2 * GlassPillMenuGeometry.rowInset
+        let hasSeparateProgressAndButtons = hasProgressRow && hasButtonRow
+        let detailRowHeight: CGFloat = (detail?.isEmpty == false) ? Self.detailHeight : 0
+        let progressHeight: CGFloat = hasSeparateProgressAndButtons ? Self.progressRowHeight : 0
+        let actionRowHeight: CGFloat = (hasProgressRow || hasButtonRow) ? GlassPillMenuGeometry.rowHeight : 0
+
         let text = (message as NSString).boundingRect(
             with: CGSize(width: Self.messageWidth, height: 200),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: Self.font]
         ).width
-        let fix: CGFloat = if let solution {
-            ceil((solution.label as NSString).size(withAttributes: [.font: Self.buttonFont]).width) + 2 * GlassPillMetrics.gap
-        } else if progress != nil {
-            GlassPillIssueProgress.width
+        let detailTextWidth: CGFloat = if let detail, !detail.isEmpty {
+            ceil((detail as NSString).size(withAttributes: [.font: Self.detailFont]).width)
         } else {
             0
         }
-        let dismissWidth: CGFloat = showsDismiss
-            ? (GlassPillMetrics.disc + (fix > 0 ? GlassPillMetrics.gap : 0))
+
+        let primaryFixWidth: CGFloat = solution.map(Self.buttonWidth) ?? 0
+        let secondaryFixWidth: CGFloat = secondarySolution.map(Self.buttonWidth) ?? 0
+        let buttonsWidth: CGFloat = {
+            var total = primaryFixWidth
+            if secondaryFixWidth > 0 {
+                total += (total > 0 ? GlassPillMetrics.gap : 0) + secondaryFixWidth
+            }
+            if showsDismiss {
+                total += (total > 0 ? GlassPillMetrics.gap : 0) + GlassPillMetrics.disc
+            }
+            return total
+        }()
+        let progressWidth: CGFloat = hasProgressRow
+            ? GlassPillIssueProgress.width + (!hasButtonRow && showsDismiss ? (GlassPillMetrics.gap + GlassPillMetrics.disc) : 0)
             : 0
-        // A few points of slack: SwiftUI sets a line a touch wider than
-        // AppKit measures it, and a one-line message must never wrap.
-        let content = min(Self.messageWidth, ceil(max(text, fix + dismissWidth)) + Self.measureSlack)
-        let chrome = 2 * GlassPillMenuGeometry.padding + 2 * GlassPillMenuGeometry.rowInset
+        let controlsWidth = max(buttonsWidth, progressWidth)
+
+        let maxAllowedMenuWidth: CGFloat = secondarySolution != nil
+            ? min(300, max(GlassPillMenuGeometry.width, ceil(controlsWidth) + Self.measureSlack + chrome))
+            : GlassPillMenuGeometry.width
+        let maxContentWidth = (detail != nil || secondarySolution != nil || hasSeparateProgressAndButtons)
+            ? (maxAllowedMenuWidth - chrome)
+            : Self.messageWidth
+
+        let content = min(
+            maxContentWidth,
+            ceil(max(text, detailTextWidth, controlsWidth)) + Self.measureSlack
+        )
+        let computedWidth = lines > 1
+            ? maxAllowedMenuWidth
+            : min(maxAllowedMenuWidth, chrome + content)
         return CGSize(
-            width: lines > 1 ? GlassPillMenuGeometry.width : min(GlassPillMenuGeometry.width, chrome + content),
-            height: messageRowHeight + rows + 2 * GlassPillMenuGeometry.padding
+            width: computedWidth,
+            height: messageRowHeight + detailRowHeight + progressHeight + actionRowHeight + 2 * GlassPillMenuGeometry.padding
         )
     }
 
@@ -547,22 +824,31 @@ struct GlassPillRestingBars: View {
 /// The fix's button: one word or two, on a capsule as tall as a disc.
 struct GlassPillFixButton: View {
     let label: String
+    var icon: String? = nil
     let action: () -> Void
 
     @State private var isHovered = false
     @Environment(\.glassPillPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.fixText)
-                .lineLimit(1)
-                .padding(.horizontal, GlassPillMetrics.gap)
-                .frame(height: GlassPillMetrics.disc)
-                .background(Capsule(style: .continuous).fill(isHovered ? palette.fixFillHover : palette.fixFill))
-                .overlay(Capsule(style: .continuous).strokeBorder(palette.fixBorder, lineWidth: 0.5))
-                .contentShape(Capsule(style: .continuous))
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                }
+                Text(label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(palette.fixText)
+            .padding(.horizontal, GlassPillMetrics.gap)
+            .frame(height: GlassPillMetrics.disc)
+            .background(Capsule(style: .continuous).fill(isHovered ? palette.fixFillHover : palette.fixFill))
+            .overlay(Capsule(style: .continuous).strokeBorder(palette.fixBorder, lineWidth: 0.5))
+            .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -571,6 +857,35 @@ struct GlassPillFixButton: View {
         }
         .clickableCursor()
         .accessibilityLabel(label)
+    }
+}
+
+/// Circular inline Copy button inside the pill capsule for persistent paste errors.
+struct GlassPillCopyButton: View {
+    let copied: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.glassPillPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: copied ? "checkmark" : "doc.on.clipboard")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(copied ? palette.check : palette.fixText)
+                .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+                .background(Circle().fill(isHovered ? palette.fixFillHover : palette.fixFill))
+                .overlay(Circle().strokeBorder(palette.fixBorder, lineWidth: 0.5))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .clickableCursor()
+        .accessibilityLabel(copied ? "Copied to clipboard" : "Copy dictation to clipboard")
     }
 }
 
@@ -634,5 +949,47 @@ struct GlassPillIssueProgress: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Download progress")
         .accessibilityValue("\(Int((p * 100).rounded())) percent")
+    }
+}
+
+/// Indeterminate monochrome progress track while a newly switched model warms up.
+struct GlassPillIndeterminateProgress: View {
+    static let trackWidth: CGFloat = GlassPillIssueProgress.trackWidth
+    static let trackHeight: CGFloat = GlassPillIssueProgress.trackHeight
+
+    @Environment(\.glassPillPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous).fill(palette.progressTrack)
+                    Capsule(style: .continuous)
+                        .fill(palette.progressFill.opacity(0.65))
+                        .frame(width: Self.trackWidth * 0.45)
+                }
+            } else {
+                TimelineView(.animation) { context in
+                    let period = 1.25
+                    let t = context.date.timeIntervalSinceReferenceDate
+                        .truncatingRemainder(dividingBy: period) / period
+                    let barWidth = Self.trackWidth * 0.36
+                    let travel = Self.trackWidth + barWidth
+                    let x = -barWidth + travel * t
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .continuous).fill(palette.progressTrack)
+                        Capsule(style: .continuous)
+                            .fill(palette.progressFill)
+                            .frame(width: barWidth, height: Self.trackHeight)
+                            .offset(x: x)
+                    }
+                    .clipShape(Capsule(style: .continuous))
+                }
+            }
+        }
+        .frame(width: Self.trackWidth, height: Self.trackHeight)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading speech model")
     }
 }

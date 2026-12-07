@@ -171,7 +171,7 @@ final class MeetingScratchpadWindowController {
         )
 
         guard let appState else { return }
-        if appState.hostsMeetingIndicatorInBottomPill && state.phase != .detecting {
+        if appState.hostsMeetingIndicatorInBottomPill && (state.phase != .detecting || appState.hostsDetectedMeetingInGlassCircle) {
             hideFloatingWindowOnly()
             return
         }
@@ -213,7 +213,7 @@ final class MeetingScratchpadWindowController {
         } else {
             companionState?.isExpanded = expanded
         }
-        if appState?.hostsMeetingIndicatorInBottomPill == true && companionState?.phase != .detecting {
+        if appState?.hostsMeetingIndicatorInBottomPill == true && (companionState?.phase != .detecting || appState?.hostsDetectedMeetingInGlassCircle == true) {
             return
         }
         let showsDetectCard = companionState?.phase == .detecting || companionState?.phase == .error

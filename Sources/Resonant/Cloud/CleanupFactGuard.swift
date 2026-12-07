@@ -5,7 +5,22 @@ import Foundation
 /// in any sentence longer than a few words. A rejection only costs the polish:
 /// the caller falls back to the local text.
 enum CleanupFactGuard {
-    static func rejectionReason(original: String, result: String) -> String? {
+    static func rejectionReason(
+        original: String,
+        result: String,
+        forbiddenContextTerms: [String] = []
+    ) -> String? {
+        if introducesURLOrDomain(original: original, result: result) {
+            return "url-inserted"
+        }
+        if !forbiddenContextTerms.isEmpty,
+           introducesUnspokenContextEntity(
+               original: original,
+               result: result,
+               forbiddenContextTerms: forbiddenContextTerms
+           ) {
+            return "context-entity-inserted"
+        }
         if introducesNumber(original: original, result: result) {
             return "number-changed"
         }
@@ -259,6 +274,142 @@ enum CleanupFactGuard {
         return tokens.contains { token in
             strictNegations.contains(token) || token.hasSuffix("n't")
         }
+    }
+
+    // MARK: - URLs and Unspoken Context Entities
+
+    private struct NormalizedURLToken {
+        let host: String
+        let path: String
+    }
+
+    private static let urlOrDomainPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:https?://|www\.)[^\s<>"')\]\}]+|(?<![@A-Za-z0-9._%+\-])\b(?:[A-Za-z0-9-]*[A-Za-z][A-Za-z0-9-]*\.)+(?:com|org|net|io|ai|app|dev|co|gov|edu|info|biz|me|us|so|be|ee|xyz|tv|fm|gg|uk|de|fr|nl|ch|eu|ca|au|nz|jp|br|es|it|se|no|fi|dk|pl|pt|cz|sg|hk|kr|tw|ly|sh|cc|to|tech|pro|shop|blog|site|store|online|cloud|page|design|news|live|link|wiki)\b(?:/[^\s<>"')\]\}]*)?"#
+    )
+
+    static func containsURLOrDomain(_ text: String) -> Bool {
+        !extractedURLTokens(in: text).isEmpty
+    }
+
+    static func introducesURLOrDomain(original: String, result: String) -> Bool {
+        let outputURLs = extractedURLTokens(in: result)
+        guard !outputURLs.isEmpty else { return false }
+
+        let inputURLs = extractedURLTokens(in: original)
+        let loweredOriginal = original.lowercased()
+
+        for output in outputURLs {
+            let matchedInOriginal = inputURLs.contains { input in
+                guard input.host == output.host else { return false }
+                if output.path.isEmpty { return true }
+                return input.path == output.path
+            }
+            if matchedInOriginal { continue }
+
+            // Allow converting explicit spoken domain phrasing ("example dot com"
+            // or "example com") into a bare host, never expanding a host into a path.
+            if output.path.isEmpty {
+                let spaced = NSRegularExpression.escapedPattern(for: output.host.replacingOccurrences(of: ".", with: " "))
+                let dotted = NSRegularExpression.escapedPattern(for: output.host.replacingOccurrences(of: ".", with: " dot "))
+                let spokenPattern = #"(?i)(?<![\p{L}\p{M}\p{N}])(?:"# + dotted + "|" + spaced + #")(?![\p{L}\p{M}\p{N}])"#
+                if loweredOriginal.range(of: spokenPattern, options: .regularExpression) != nil {
+                    continue
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func extractedURLTokens(in text: String) -> [NormalizedURLToken] {
+        let nsText = text as NSString
+        let matches = urlOrDomainPattern.matches(
+            in: text,
+            range: NSRange(location: 0, length: nsText.length)
+        )
+        let trailingPunct = CharacterSet(charactersIn: ".,;:!?)']}\"")
+        var tokens: [NormalizedURLToken] = []
+        for match in matches {
+            let raw = nsText.substring(with: match.range)
+                .trimmingCharacters(in: trailingPunct)
+            let loweredRaw = raw.lowercased()
+            let hasExplicitSchemeOrWww = loweredRaw.hasPrefix("http://")
+                || loweredRaw.hasPrefix("https://")
+                || loweredRaw.hasPrefix("www.")
+            var normalized = loweredRaw
+                .replacingOccurrences(of: #"^https?://"#, with: "", options: .regularExpression)
+            if normalized.hasPrefix("www.") {
+                normalized = String(normalized.dropFirst(4))
+            }
+            guard !normalized.isEmpty else { continue }
+            let parts = normalized.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            let host = String(parts[0])
+            guard host.contains("."), host.contains(where: { $0.isLetter }) else { continue }
+            var path = parts.count > 1 ? "/" + String(parts[1]) : ""
+            while path.hasSuffix("/") { path.removeLast() }
+            // Avoid false positives on missing-space sentence joins like "home.In"
+            // where the trailing TLD label starts uppercase without scheme/www/path.
+            if !hasExplicitSchemeOrWww && path.isEmpty,
+               let rawHost = raw.split(separator: "/", maxSplits: 1).first,
+               let lastLabel = rawHost.split(separator: ".").last,
+               lastLabel.first?.isUppercase == true {
+                continue
+            }
+            tokens.append(NormalizedURLToken(host: host, path: path))
+        }
+        return tokens
+    }
+
+    static func introducesUnspokenContextEntity(
+        original: String,
+        result: String,
+        forbiddenContextTerms: [String]
+    ) -> Bool {
+        guard !forbiddenContextTerms.isEmpty else { return false }
+        let originalTokens = Set(
+            original.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .lowercased()
+                .split { !($0.isLetter || $0.isNumber) }
+                .map(String.init)
+                .filter { $0.count >= 2 }
+        )
+
+        for rawTerm in forbiddenContextTerms {
+            let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard term.count >= 3 else { continue }
+            let escaped = NSRegularExpression.escapedPattern(for: term)
+            let boundaryPattern = #"(?i)(?<![\p{L}\p{M}\p{N}_])"# + escaped + #"(?![\p{L}\p{M}\p{N}_])"#
+            guard result.range(of: boundaryPattern, options: .regularExpression) != nil else {
+                continue
+            }
+            if original.range(of: boundaryPattern, options: .regularExpression) != nil {
+                continue
+            }
+
+            let termWords = term
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .lowercased()
+                .split { !($0.isLetter || $0.isNumber) }
+                .map(String.init)
+                .filter { $0.count >= 2 }
+            guard !termWords.isEmpty else { continue }
+
+            // Allow legitimate spelling corrections of a word the speaker
+            // actually said (e.g. "Nick" -> "Nik").
+            let allWordsSpokenOrNearSpoken = termWords.allSatisfy { termWord in
+                originalTokens.contains { orig in
+                    orig == termWord
+                        || (termWord.count >= 3 && orig.count >= 3
+                            && CorrectionDiffEngine.levenshtein(orig, termWord) <= 2
+                            && (CorrectionDiffEngine.phoneticallySimilar(orig, termWord)
+                                || CorrectionDiffEngine.levenshtein(orig, termWord) <= 1))
+                }
+            }
+            if !allWordsSpokenOrNearSpoken {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Tokenizing

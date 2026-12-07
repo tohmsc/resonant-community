@@ -399,8 +399,6 @@ struct NotchContentView: View {
                 hotkey: hotkeyName,
                 hotkeyMode: appState.settingsManager.hotkeyMode
             )
-        case .command(.awaitingFollowUp):
-            return "Command · listening"
         default:
             return nil
         }
@@ -443,8 +441,6 @@ struct NotchContentView: View {
             switch stage {
             case .listening:
                 return "Listening for command..."
-            case .awaitingFollowUp(_, _, let status):
-                return status
             case .thinking(let status):
                 return status
             case .result(let text, _):
@@ -496,9 +492,14 @@ private struct MeetingRecordingDot: View {
     var body: some View {
         ZStack {
             if isPaused {
-                Image(systemName: "pause.fill")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.6))
+                GlassPillPauseGlyph(
+                    barWidth: 1.5,
+                    barHeight: 7.0,
+                    gap: 2.0,
+                    cornerRadius: 0.5,
+                    color: .white.opacity(0.6)
+                )
+                .frame(width: 9, height: 9)
             } else {
                 Circle()
                     .fill(Color(red: 1, green: 0.27, blue: 0.23))

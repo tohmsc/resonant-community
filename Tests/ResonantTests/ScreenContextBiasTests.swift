@@ -21,6 +21,11 @@ final class ScreenContextBiasTests: XCTestCase {
             ScreenContextBiasTerms.decodeBiasTerms(from: entities),
             ["Priya Nadkarni", "Resonant"]
         )
+        XCTAssertNil(
+            ScreenContextBiasTerms.decodeSafeValue(
+                screenEntity(value: "Notes", type: .personName, confidence: 0.95)
+            )
+        )
     }
 
     func testDecodeBiasTermsCapAndDeterministicOrderOnTiedScores() {
@@ -352,6 +357,27 @@ final class ScreenContextBiasTests: XCTestCase {
         XCTAssertTrue(PersonalizationMemoryStore.containsWholeTerm("C3PO", in: "ask C3PO."))
         XCTAssertFalse(PersonalizationMemoryStore.containsWholeTerm("Priya", in: "thanks Priyanka"))
         XCTAssertFalse(PersonalizationMemoryStore.containsWholeTerm("priya", in: "thanks Priya"))
+    }
+
+    func testPipelineInjectedScreenTermAbsentFromRawDoesNotSelfPromote() async {
+        let store = PersonalizationMemoryStore()
+        let controls: PersonalizationControlDataSource = store
+        let context = correctionContext(
+            entities: [screenEntity(value: "XyzqName", type: .personName, confidence: 0.9)]
+        )
+
+        await store.recordScreenEntityUsage(
+            pastedText: "Check with XyzqName today",
+            editedText: "Check with XyzqName today",
+            rawTranscript: "Check with someone today",
+            context: context,
+            capabilities: .correctionDerivedMutations,
+            now: Date()
+        )
+
+        let snapshot = await controls.controlsSnapshot()
+        XCTAssertTrue(snapshot.entities.isEmpty)
+        XCTAssertTrue(store.recognitionBiasTerms().isEmpty)
     }
 
     // MARK: - Fixtures

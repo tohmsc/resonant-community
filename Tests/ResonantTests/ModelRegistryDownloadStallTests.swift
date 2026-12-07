@@ -410,6 +410,88 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
         XCTAssertTrue(registry.activeIsReady)
         XCTAssertEqual(events.map(\.0), ["model_prepare_started", "model_prepare_succeeded"])
     }
+
+    @MainActor
+    func testSwitchingAwayDuringModelLoadingCancelsSlowLoadAndDoesNotClobberNewSelection() async throws {
+        let slowBark = BlockingDownloadedLoadTranscriber(id: "bark-3.0-clean", displayName: "Bark 3.0 Clean (Beta)")
+        let fastParakeet = InstantDownloadedLoadTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")
+        let registry = ModelRegistry(
+            adapters: [fastParakeet, slowBark],
+            downloadStallPolicy: ModelDownloadStallPolicy(
+                downloadTimeoutSeconds: 5,
+                preparingTimeoutSeconds: 5,
+                pollIntervalNanoseconds: 5_000_000,
+                loadTimeoutSeconds: 10
+            ),
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+
+        registry.select(id: slowBark.id, persistSelection: false)
+        let barkLoadTask = Task {
+            try await registry.prepareActive(source: .settings)
+        }
+        while registry.preparationState != .loading || !slowBark.didStartLoad {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(registry.isDownloading)
+        XCTAssertFalse(registry.isActivelyDownloadingFiles)
+
+        registry.select(id: fastParakeet.id, persistSelection: false)
+        XCTAssertEqual(registry.active?.id, fastParakeet.id)
+        XCTAssertFalse(registry.isDownloading)
+        XCTAssertEqual(registry.preparationState, .idle)
+
+        do {
+            try await barkLoadTask.value
+            XCTFail("Expected superseded slow model load to throw CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        try await registry.prepareActive(source: .settings)
+        XCTAssertEqual(registry.active?.id, fastParakeet.id)
+        XCTAssertEqual(registry.preparationState, .ready)
+        XCTAssertNil(registry.downloadError)
+        XCTAssertEqual(slowBark.purgeCallCount, 0)
+
+        while !slowBark.didFinishLoad {
+            await Task.yield()
+        }
+        await Task.yield()
+        XCTAssertEqual(registry.active?.id, fastParakeet.id)
+        XCTAssertEqual(registry.preparationState, .ready)
+        XCTAssertNil(registry.downloadError)
+    }
+
+    @MainActor
+    func testLateDownloadProgressCallbackDoesNotOverwriteLoadingState() async throws {
+        let observedLoadingDuringLoad = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let model = LateProgressTranscriber()
+        let registry = ModelRegistry(
+            adapters: [model],
+            downloadStallPolicy: ModelDownloadStallPolicy(
+                downloadTimeoutSeconds: 5,
+                preparingTimeoutSeconds: 5,
+                pollIntervalNanoseconds: 5_000_000,
+                loadTimeoutSeconds: 5
+            ),
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        model.onLateProgressTicked = { [weak registry] in
+            let isLoading = await MainActor.run {
+                registry?.preparationState == .loading
+            }
+            observedLoadingDuringLoad.withLock { $0 = isLoading }
+        }
+
+        try await registry.prepareActive(source: .settings)
+
+        XCTAssertEqual(observedLoadingDuringLoad.withLock { $0 }, true)
+        XCTAssertEqual(registry.preparationState, .ready)
+    }
 }
 
 private final class ReadyTranscriber: Transcriber, @unchecked Sendable {
@@ -776,5 +858,133 @@ private final class RecoveringLoadTranscriber: Transcriber, @unchecked Sendable 
             downloaded = false
             loaded = false
         }
+    }
+}
+
+private final class BlockingDownloadedLoadTranscriber: Transcriber, @unchecked Sendable {
+    let id: String
+    let displayName: String
+    let description = "Test model that is already downloaded and blocks until load is cancelled"
+    var isLoaded: Bool { lock.withLock { loaded } }
+    let isDownloaded = true
+    let requiresDownload = true
+    let downloadSizeBytes: Int64 = 1
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = []
+    let supportsAutoLanguageDetection = true
+
+    private let lock = NSLock()
+    private var loaded = false
+    private var startedLoadStorage = false
+    private var finishedLoadStorage = false
+    private var purgeCallCountStorage = 0
+
+    var didStartLoad: Bool { lock.withLock { startedLoadStorage } }
+    var didFinishLoad: Bool { lock.withLock { finishedLoadStorage } }
+    var purgeCallCount: Int { lock.withLock { purgeCallCountStorage } }
+
+    init(id: String, displayName: String) {
+        self.id = id
+        self.displayName = displayName
+    }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+
+    func load() async throws {
+        lock.withLock { startedLoadStorage = true }
+        defer { lock.withLock { finishedLoadStorage = true } }
+        while true {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "" }
+
+    func unload() {
+        lock.withLock { loaded = false }
+    }
+
+    func purgeDownloadedModel() {
+        lock.withLock {
+            purgeCallCountStorage += 1
+            loaded = false
+        }
+    }
+}
+
+private final class InstantDownloadedLoadTranscriber: Transcriber, @unchecked Sendable {
+    let id: String
+    let displayName: String
+    let description = "Test model that is already downloaded and loads immediately"
+    var isLoaded: Bool { lock.withLock { loaded } }
+    let isDownloaded = true
+    let requiresDownload = true
+    let downloadSizeBytes: Int64 = 1
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = []
+    let supportsAutoLanguageDetection = true
+
+    private let lock = NSLock()
+    private var loaded = false
+
+    init(id: String, displayName: String) {
+        self.id = id
+        self.displayName = displayName
+    }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+
+    func load() async throws {
+        lock.withLock { loaded = true }
+    }
+
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "" }
+
+    func unload() {
+        lock.withLock { loaded = false }
+    }
+}
+
+private final class LateProgressTranscriber: Transcriber, @unchecked Sendable {
+    let id = "late-progress"
+    let displayName = "Late Progress"
+    let description = "Emits a late download progress update after load begins"
+    var isLoaded: Bool { lock.withLock { loaded } }
+    var isDownloaded: Bool { lock.withLock { downloaded } }
+    let requiresDownload = true
+    let downloadSizeBytes: Int64 = 1
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = []
+    let supportsAutoLanguageDetection = true
+
+    private let lock = NSLock()
+    private var downloaded = false
+    private var loaded = false
+    private var progressCallback: (@Sendable (ModelDownloadProgress) -> Void)?
+    var onLateProgressTicked: (@Sendable () async -> Void)?
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
+        lock.withLock {
+            downloaded = true
+            progressCallback = onProgress
+        }
+        onProgress(ModelDownloadProgress(fraction: 0.5, phase: .downloading))
+    }
+
+    func load() async throws {
+        let callback = lock.withLock { progressCallback }
+        callback?(ModelDownloadProgress(fraction: 1.0, phase: .downloading))
+        try await Task.sleep(nanoseconds: 25_000_000)
+        await onLateProgressTicked?()
+        lock.withLock { loaded = true }
+    }
+
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "" }
+
+    func unload() {
+        lock.withLock { loaded = false }
     }
 }

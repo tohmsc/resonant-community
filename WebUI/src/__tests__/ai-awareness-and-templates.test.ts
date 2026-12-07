@@ -286,7 +286,7 @@ describe("AI awareness, Gemini/multi-CLI config, and customizable Ask templates"
     expect(latest.some((r) => r.title === "Executive Brief")).toBe(false);
   });
 
-  it("displays Notes engine attribution and live AIActivityBanner on MeetingDetailScreen", async () => {
+  it("hides summary provenance and renders live AIActivityBanner + minified floating pill dock on MeetingDetailScreen", async () => {
     detailState = { ...detailState, isEnhancingNotes: true };
     await act(async () => {
       root.render(createElement(MeetingDetailScreen, {
@@ -303,9 +303,10 @@ describe("AI awareness, Gemini/multi-CLI config, and customizable Ask templates"
     });
     await flush();
 
-    expect(host.textContent).toContain("Generated with Claude Code (Subscription)");
+    expect(host.textContent).not.toContain("Generated with");
     expect(host.textContent).toContain("Enhancing meeting notes");
-    expect(host.querySelector(".md-ask-head")).not.toBeNull();
+    expect(host.querySelector(".md-ask-head")).toBeNull();
+    expect(host.querySelector(".md-float-pill")).not.toBeNull();
 
     // Render live activity banner standalone with phases and fallback warning
     await act(async () => {

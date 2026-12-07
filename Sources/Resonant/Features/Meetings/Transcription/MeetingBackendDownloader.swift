@@ -39,6 +39,8 @@ final class MeetingBackendDownloader {
         case .nemotron35Lite: return "~1.3 GB"
         case .qwen3: return "~1.7 GB"
         case .cohere: return "~2 GB"
+        case .cohere2Nano: return CohereTranscribe2Adapter.Variant.nano.downloadSizeText
+        case .cohere2: return CohereTranscribe2Adapter.Variant.large.downloadSizeText
         case .deepgram: return "Cloud API"
         }
     }
@@ -95,6 +97,14 @@ final class MeetingBackendDownloader {
                 try await CohereTranscribeAdapter.downloadFilesOnly { [weak self] update in
                     Task { @MainActor [weak self] in self?.progress = update.fraction }
                 }
+            case .cohere2Nano:
+                try await CohereTranscribe2Adapter.downloadFilesOnly(variant: .nano) { [weak self] update in
+                    Task { @MainActor [weak self] in self?.progress = update.fraction }
+                }
+            case .cohere2:
+                try await CohereTranscribe2Adapter.downloadFilesOnly(variant: .large) { [weak self] update in
+                    Task { @MainActor [weak self] in self?.progress = update.fraction }
+                }
             case .deepgram:
                 progress = 1
                 return
@@ -124,6 +134,10 @@ final class MeetingBackendDownloader {
         case .cohere:
             if #available(macOS 15, *) { return CohereTranscribeAdapter() }
             return nil
+        case .cohere2Nano:
+            return CohereTranscribe2Adapter(variant: .nano)
+        case .cohere2:
+            return CohereTranscribe2Adapter(variant: .large)
         case .deepgram:
             return nil
         }

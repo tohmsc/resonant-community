@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import Observation
 import ResonantSync
+import UIKit
 
 #if canImport(ActivityKit) && RESONANT_LIVE_ACTIVITY_EXTENSION
 import ActivityKit
@@ -48,9 +49,14 @@ final class WarmDictationSessionManager {
 
     var idleTimeoutSeconds: TimeInterval = SharedDictationConstants.defaultWarmIdleTimeoutSeconds
 
+    private static let enginePreferenceKey = "resonant.mobile.dictationEngine"
+
+    let nanoModelStore: CohereTranscribe2NanoModelStore
+    private(set) var selectedEnginePreference: MobileDictationEnginePreference
+
     @ObservationIgnored private let ipc: SharedDictationIPC
     @ObservationIgnored private let dictionaryCache: SharedDictionaryCache
-    @ObservationIgnored private let engine: any MobileDictationEngine
+    @ObservationIgnored private var engine: any MobileDictationEngine
     @ObservationIgnored private let darwinObserver = DarwinNotificationObserver()
     @ObservationIgnored private var heartbeatTimer: Timer?
     @ObservationIgnored private var activeCaptureID: UUID?
@@ -66,17 +72,33 @@ final class WarmDictationSessionManager {
     init(
         ipc: SharedDictationIPC = .shared,
         dictionaryCache: SharedDictionaryCache = .shared,
-        engine: (any MobileDictationEngine)? = nil
+        engine: (any MobileDictationEngine)? = nil,
+        nanoModelStore: CohereTranscribe2NanoModelStore? = nil
     ) {
         self.ipc = ipc
         self.dictionaryCache = dictionaryCache
-        self.engine = engine ?? MobileDictationEngineFactory.makeDefault()
+        let store = nanoModelStore ?? CohereTranscribe2NanoModelStore()
+        self.nanoModelStore = store
+        let savedRaw = UserDefaults.standard.string(forKey: Self.enginePreferenceKey)
+        let savedPref = savedRaw.flatMap(MobileDictationEnginePreference.init(rawValue:))
+            ?? (store.isDownloaded ? .cohere2Nano : .appleSpeech)
+        let resolvedPref: MobileDictationEnginePreference =
+            (savedPref == .cohere2Nano && !store.isDownloaded) ? .appleSpeech : savedPref
+        self.selectedEnginePreference = resolvedPref
+        self.engine = engine ?? MobileDictationEngineFactory.make(
+            preference: resolvedPref,
+            modelStore: store
+        )
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.historyURL = appSupport
             .appendingPathComponent("ResonantMobile", isDirectory: true)
             .appendingPathComponent("dictation-history.json")
+
+        store.onDownloadCompleted = { [weak self] in
+            self?.selectEnginePreference(.cohere2Nano)
+        }
 
         loadHistory()
         if let latest = recentDictations.first?.text, !latest.isEmpty {
@@ -95,6 +117,43 @@ final class WarmDictationSessionManager {
 
     var activeEngineName: String {
         engine.engineName
+    }
+
+    func selectEnginePreference(_ preference: MobileDictationEnginePreference) {
+        guard !isListening, !isTranscribing else { return }
+        if preference == .cohere2Nano {
+            nanoModelStore.refreshState()
+            guard nanoModelStore.isDownloaded else { return }
+        }
+        selectedEnginePreference = preference
+        UserDefaults.standard.set(preference.rawValue, forKey: Self.enginePreferenceKey)
+        if let cohereEngine = engine as? CohereTranscribe2NanoMobileEngine {
+            cohereEngine.unloadModel()
+        }
+        engine = MobileDictationEngineFactory.make(
+            preference: preference,
+            modelStore: nanoModelStore
+        )
+        _ = ipc.updateState { state in
+            state.activeEngineName = self.engine.engineName
+        }
+        ipc.post(.stateChanged)
+    }
+
+    func downloadNanoModel() {
+        nanoModelStore.startDownload()
+    }
+
+    func cancelNanoDownload() {
+        nanoModelStore.cancelDownload()
+    }
+
+    func removeNanoModel() {
+        guard !isListening, !isTranscribing else { return }
+        if selectedEnginePreference == .cohere2Nano {
+            selectEnginePreference(.appleSpeech)
+        }
+        nanoModelStore.removeModel()
     }
 
     // MARK: - User-Initiated Live Dictation Lifecycle
@@ -184,6 +243,7 @@ final class WarmDictationSessionManager {
         if isListening || isTranscribing {
             await engine.cancel()
         }
+        (engine as? CohereTranscribe2NanoMobileEngine)?.unloadWhenIdle()
         releaseAudioSession()
 
         isWarmSessionActive = false
@@ -354,6 +414,15 @@ final class WarmDictationSessionManager {
         }
         startOrUpdateLiveActivity(phase: .transcribing, wordCount: 0, expiresAt: warmExpiresAt)
         ipc.post(.stateChanged)
+
+        let bgTask = BackgroundTaskGuard()
+        bgTask.begin { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.engine.cancel()
+                bgTask.end()
+            }
+        }
+        defer { bgTask.end() }
 
         do {
             let rawText = try await engine.stopAndFinalize()
@@ -604,6 +673,32 @@ final class WarmDictationSessionManager {
         )
         if let data = try? SyncJSONCodec.encode(recentDictations) {
             try? data.write(to: historyURL, options: .atomic)
+        }
+    }
+}
+
+private final class BackgroundTaskGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    func begin(onExpire: @escaping @Sendable () -> Void) {
+        let id = UIApplication.shared.beginBackgroundTask(
+            withName: "ResonantMobileDictationFinalize",
+            expirationHandler: onExpire
+        )
+        lock.withLock {
+            self.taskID = id
+        }
+    }
+
+    func end() {
+        let id = lock.withLock { () -> UIBackgroundTaskIdentifier in
+            let current = taskID
+            taskID = .invalid
+            return current
+        }
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
         }
     }
 }

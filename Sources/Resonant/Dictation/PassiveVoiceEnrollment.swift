@@ -13,7 +13,7 @@ import os
 /// alone unless the user explicitly clears it.
 @MainActor
 enum PassiveVoiceEnrollment {
-    private static let log = Logger.resonant("PassiveVoiceEnrollment")
+    static let log = Logger.resonant("PassiveVoiceEnrollment")
     private static let store = MeetingVoiceProfileStore()
     private static var activeIngestion: (id: UUID, task: Task<Void, Never>)?
 
@@ -90,7 +90,7 @@ enum PassiveVoiceEnrollment {
         do {
             try Task.checkCancellation()
             if try store.saveEnrollmentIfAbsent(from: snapshotURL) != nil {
-                log.info("Passively enrolled local voice profile (duration=\(duration, privacy: .public)s)")
+                noteFirstEnrollment(duration: duration)
             }
         } catch is CancellationError {
             return

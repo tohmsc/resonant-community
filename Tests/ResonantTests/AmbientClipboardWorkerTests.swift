@@ -99,6 +99,6 @@ final class AmbientClipboardWorkerTests: XCTestCase {
             .deletingLastPathComponent()
             .appendingPathComponent("Resonant")
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: executable.path), "swift test must build the Resonant worker executable")
-        return AmbientClipboardWorker(executableURL: executable, pasteboardName: pasteboard.name.rawValue)
+        return AmbientClipboardWorker(executableURL: executable, pasteboardName: pasteboard.name.rawValue, timeout: 10)
     }
 }

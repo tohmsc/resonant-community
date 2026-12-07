@@ -84,8 +84,8 @@
 
 /* Indicators: the stage keeps its own rhythm; the rail is a titled section under it. */
 .mu .sl-sec + .sl-sec { margin-top: var(--s-8); }
-.mu-stage { gap: 0; }
-.mu-stage > .mu-wings { justify-self: start; }
+.mu-gallery { gap: 0; }
+.mu-gallery > .mu-wings { justify-self: start; }
 
 /* ── icon badge ────────────────────────────────────────────────────────── */
 .sl-ic {

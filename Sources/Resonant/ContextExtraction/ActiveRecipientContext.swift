@@ -75,7 +75,7 @@ enum ActiveRecipientEvidenceFactory {
         func append(_ rawText: String?, kind: ActiveRecipientEvidenceKind?) {
             guard let kind, let rawText else { return }
             let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard (3...160).contains(text.count) else { return }
+            guard (2...160).contains(text.count) else { return }
             let key = "\(kind.rawValue):\(text)"
             guard seen.insert(key).inserted else { return }
             evidence.append(ActiveRecipientEvidence(text: text, kind: kind, frame: frame))
@@ -106,33 +106,65 @@ enum ActiveRecipientEvidenceFactory {
     }
 }
 
+enum ActiveRecipientResolutionMode: Sendable, Equatable {
+    case browserSocial
+    case conversationPane
+}
+
 /// Cheap gates that run before any focused-ancestor traversal.
 enum ActiveRecipientEligibility {
     private static let textInputRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXComboBox",
     ]
 
-    static func allows(hot: ContextExtractor.HotContext) -> Bool {
-        guard BrowserCatalog.isBrowser(hot.bundleId) else { return false }
-        guard SurfaceClassifier.hostName(from: hot.browserURL) != nil else { return false }
+    static func resolutionMode(for hot: ContextExtractor.HotContext) -> ActiveRecipientResolutionMode? {
         guard let fingerprint = hot.targetFingerprint,
               fingerprint.isSensitiveInput != true,
               let role = fingerprint.role,
               textInputRoles.contains(role) else {
-            return false
+            return nil
         }
 
         let surface = SurfaceClassifier.classify(hot: hot)
-        guard [.email, .chat, .social].contains(surface.kind) else { return false }
-        return [.compose, .reply, .comment].contains(surface.fieldKind)
+        if BrowserCatalog.isBrowser(hot.bundleId) {
+            guard SurfaceClassifier.hostName(from: hot.browserURL) != nil,
+                  [.email, .chat, .social].contains(surface.kind),
+                  [.compose, .reply, .comment].contains(surface.fieldKind) else {
+                return nil
+            }
+            return surface.kind == .social ? .browserSocial : .conversationPane
+        }
+
+        guard [.chat, .email].contains(surface.kind),
+              [.compose, .reply].contains(surface.fieldKind) else {
+            return nil
+        }
+        return .conversationPane
+    }
+
+    static func allows(hot: ContextExtractor.HotContext) -> Bool {
+        resolutionMode(for: hot) != nil
     }
 
     /// Accessibility labels are the second gate. LinkedIn classifies every
     /// focused field on `/feed/` as social/comment, so the focused element must
     /// positively look like a conversation composer and must not look like the
-    /// global search box, a post comment, or a profile form.
+    /// global search box, a post comment, or a profile form. Native chat/email
+    /// composers (e.g. Mac Catalyst WhatsApp or Messages) often expose only
+    /// generic AXTextArea/AXTextField roles without English placeholder text,
+    /// so `.conversationPane` accepts them unless they carry a search/form label.
     static func focusedElementLooksLikeConversationComposer(
         attributes: [String]
+    ) -> Bool {
+        focusedElementLooksLikeConversationComposer(
+            attributes: attributes,
+            mode: .browserSocial
+        )
+    }
+
+    static func focusedElementLooksLikeConversationComposer(
+        attributes: [String],
+        mode: ActiveRecipientResolutionMode
     ) -> Bool {
         let normalized = attributes
             .joined(separator: " ")
@@ -144,12 +176,19 @@ enum ActiveRecipientEligibility {
                 options: .regularExpression
             )
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return false }
 
-        if rejectedComposerPhrases.contains(where: { containsPhrase($0, in: normalized) }) {
+        if !normalized.isEmpty,
+           rejectedComposerPhrases.contains(where: { containsPhrase($0, in: normalized) }) {
             return false
         }
-        return acceptedComposerPhrases.contains(where: { containsPhrase($0, in: normalized) })
+
+        switch mode {
+        case .browserSocial:
+            guard !normalized.isEmpty else { return false }
+            return acceptedComposerPhrases.contains(where: { containsPhrase($0, in: normalized) })
+        case .conversationPane:
+            return true
+        }
     }
 
     private static func containsPhrase(_ phrase: String, in value: String) -> Bool {
@@ -159,11 +198,15 @@ enum ActiveRecipientEligibility {
     private static let acceptedComposerPhrases = [
         "message", "write a message", "send a message", "message body",
         "compose", "compose message", "reply message", "email body",
-        "mail body", "chat message",
+        "mail body", "chat message", "type a message", "nachricht",
+        "nachricht schreiben", "ecrire un message", "escribir un mensaje",
+        "imessage", "text message", "whatsapp",
     ]
 
     private static let rejectedComposerPhrases = [
-        "search", "search messages", "global search", "query", "filter",
+        "axsearchfield", "search", "search messages", "search chats",
+        "search or start new chat", "global search", "suchen", "rechercher", "buscar",
+        "query", "filter",
         "comment", "add a comment", "write a comment", "reply to comment",
         "create a post", "post an update", "share a post", "post your reply",
         "write a reply", "reply to post", "reply to this post",
@@ -178,11 +221,15 @@ enum ActiveRecipientResolver {
     private static let minimumScopeWidth: CGFloat = 220
     private static let minimumScopeHeight: CGFloat = 180
     private static let headerBandFraction: CGFloat = 0.32
+    private static let nativeTopHeaderFraction: CGFloat = 0.20
+    private static let maxNativeHeaderHeight: CGFloat = 64
 
     static func resolve(
         scopeFrame: CGRect,
         composerFrame: CGRect,
-        evidence: [ActiveRecipientEvidence]
+        evidence: [ActiveRecipientEvidence],
+        mode: ActiveRecipientResolutionMode = .browserSocial,
+        knownFirstNames: Set<String> = []
     ) -> ActiveRecipientContext? {
         guard scopeFrame.width >= minimumScopeWidth,
               scopeFrame.height >= minimumScopeHeight,
@@ -197,7 +244,8 @@ enum ActiveRecipientResolver {
         let nearestEdgeDistance = min(distanceToMinY, distanceToMaxY)
         guard nearestEdgeDistance <= scopeFrame.height * 0.42 else { return nil }
 
-        let primaryNames = evidence
+        let allowSingleWord = mode == .conversationPane
+        let rawPrimaryNames = evidence
             .filter { item in
                 let clippedFrame = item.frame.intersection(scopeFrame)
                 return item.kind.isPrimaryHeaderEvidence
@@ -207,34 +255,89 @@ enum ActiveRecipientResolver {
                     && isInHeaderBand(
                         clippedFrame,
                         scopeFrame: scopeFrame,
-                        composerIsNearMinY: composerIsNearMinY
+                        composerIsNearMinY: composerIsNearMinY,
+                        fraction: headerBandFraction
                     )
             }
-            .flatMap { personNameCandidates(from: $0.text) }
+            .flatMap { personNameCandidates(from: $0.text, allowSingleWord: allowSingleWord) }
 
         var canonicalToDisplay: [String: String] = [:]
-        for name in primaryNames {
+        var usedTopStripFallback = false
+        let multiPrimaryNames = rawPrimaryNames.filter { $0.contains(where: \.isWhitespace) }
+        let singlePrimaryNames = rawPrimaryNames.filter {
+            !$0.contains(where: \.isWhitespace)
+                && (knownFirstNames.contains(canonicalName($0))
+                    || ContextEntityExtractor.isFramedPersonalName($0))
+        }
+        for name in (multiPrimaryNames.isEmpty ? singlePrimaryNames : multiPrimaryNames) {
             canonicalToDisplay[canonicalName(name)] = name
         }
+
+        if canonicalToDisplay.isEmpty, mode == .conversationPane {
+            let rawStripNames = evidence
+                .filter { item in
+                    guard item.kind == .button || item.kind == .staticText else { return false }
+                    let clippedFrame = item.frame.intersection(scopeFrame)
+                    return !clippedFrame.isNull
+                        && !clippedFrame.isEmpty
+                        && clippedFrame.height <= maxNativeHeaderHeight
+                        && isInComposerColumn(clippedFrame, composerFrame: composerFrame)
+                        && isInHeaderBand(
+                            clippedFrame,
+                            scopeFrame: scopeFrame,
+                            composerIsNearMinY: composerIsNearMinY,
+                            fraction: nativeTopHeaderFraction
+                        )
+                }
+                .flatMap { personNameCandidates(from: $0.text, allowSingleWord: true) }
+
+            let multiStripNames = rawStripNames.filter { $0.contains(where: \.isWhitespace) }
+            let singleStripNames = rawStripNames.filter {
+                !$0.contains(where: \.isWhitespace)
+                    && (knownFirstNames.contains(canonicalName($0))
+                        || ContextEntityExtractor.isFramedPersonalName($0))
+            }
+            for name in (multiStripNames.isEmpty ? singleStripNames : multiStripNames) {
+                canonicalToDisplay[canonicalName(name)] = name
+            }
+            usedTopStripFallback = !canonicalToDisplay.isEmpty
+        }
+
         guard canonicalToDisplay.count == 1,
               let fullName = canonicalToDisplay.values.first else {
             return nil
         }
 
         let parts = fullName.split(whereSeparator: \.isWhitespace)
-        guard (2...4).contains(parts.count), let first = parts.first else { return nil }
+        let minParts = allowSingleWord ? 1 : 2
+        guard (minParts...4).contains(parts.count), let first = parts.first else { return nil }
         let firstName = String(first)
-        let corroborated = evidence.contains { item in
-            guard !item.kind.isPrimaryHeaderEvidence else { return false }
-            let normalized = canonicalName(item.text)
-            return normalized.contains(canonicalName(fullName))
-                || containsWholeWord(canonicalName(firstName), in: normalized)
+        guard firstName.count >= 2 else { return nil }
+
+        let corroborated = knownFirstNames.contains(canonicalName(firstName))
+            || evidence.contains { item in
+                guard !item.kind.isPrimaryHeaderEvidence else { return false }
+                let normalized = canonicalName(item.text)
+                if normalized == canonicalName(fullName) {
+                    return false
+                }
+                return normalized.contains(canonicalName(fullName))
+                    || containsWholeWord(canonicalName(firstName), in: normalized)
+            }
+
+        let confidence: Double
+        if corroborated {
+            confidence = 0.96
+        } else if parts.count == 1 {
+            confidence = 0.85
+        } else {
+            confidence = usedTopStripFallback ? 0.91 : 0.92
         }
 
         return ActiveRecipientContext(
             fullName: fullName,
             firstName: firstName,
-            confidence: corroborated ? 0.96 : 0.92
+            confidence: confidence
         )
     }
 
@@ -250,26 +353,58 @@ enum ActiveRecipientResolver {
     private static func isInHeaderBand(
         _ frame: CGRect,
         scopeFrame: CGRect,
-        composerIsNearMinY: Bool
+        composerIsNearMinY: Bool,
+        fraction: CGFloat
     ) -> Bool {
         if composerIsNearMinY {
-            return frame.midY >= scopeFrame.maxY - (scopeFrame.height * headerBandFraction)
+            return frame.midY >= scopeFrame.maxY - (scopeFrame.height * fraction)
         }
-        return frame.midY <= scopeFrame.minY + (scopeFrame.height * headerBandFraction)
+        return frame.midY <= scopeFrame.minY + (scopeFrame.height * fraction)
     }
 
-    private static func personNameCandidates(from text: String) -> [String] {
-        guard !text.isEmpty else { return [] }
-        let pattern = #"\p{Lu}[\p{L}\p{M}'’\-]{1,39}(?:\s+(?:\p{Lu}[\p{L}\p{M}'’\-]{1,39}|del|den|der|van|von|de|da|la|le)){1,3}(?![\p{L}\p{M}'’\-])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.matches(in: text, range: range).compactMap { match in
-            guard let matchRange = Range(match.range, in: text) else { return nil }
-            return normalizedCandidate(String(text[matchRange]))
+    private static func personNameCandidates(
+        from text: String,
+        allowSingleWord: Bool
+    ) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("@"),
+              trimmed.first != "+",
+              trimmed.range(of: #"^\d{1,2}:\d{2}"#, options: .regularExpression) == nil else {
+            return []
         }
+
+        let multiPattern = #"\p{Lu}[\p{L}\p{M}'’\-]{1,39}(?:\s+(?:\p{Lu}[\p{L}\p{M}'’\-]{1,39}|del|den|der|van|von|de|da|la|le)){1,3}(?![\p{L}\p{M}'’\-])"#
+        var results: [String] = []
+        if let regex = try? NSRegularExpression(pattern: multiPattern) {
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            results = regex.matches(in: trimmed, range: range).compactMap { match in
+                guard let matchRange = Range(match.range, in: trimmed) else { return nil }
+                return normalizedCandidate(String(trimmed[matchRange]), allowSingleWord: false)
+            }
+        }
+        if !results.isEmpty || !allowSingleWord {
+            return results
+        }
+
+        // Only treat a header element as a single-word person name when the
+        // entire segment (outside simple badges/possessives) is that single name,
+        // so status sentences like "Last seen today" never leak "Last".
+        let wholeWords = trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?()[]\"“”'‘’"))
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard wholeWords.count == 1,
+              let single = normalizedCandidate(wholeWords[0], allowSingleWord: true) else {
+            return []
+        }
+        return [single]
     }
 
-    private static func normalizedCandidate(_ candidate: String) -> String? {
+    private static func normalizedCandidate(
+        _ candidate: String,
+        allowSingleWord: Bool
+    ) -> String? {
         var parts = candidate
             .split(whereSeparator: \.isWhitespace)
             .map { part in
@@ -288,11 +423,21 @@ enum ActiveRecipientResolver {
               ignoredEdgeWords.contains(canonicalName(last)) {
             parts.removeLast()
         }
-        guard (2...4).contains(parts.count) else { return nil }
+        let minParts = allowSingleWord ? 1 : 2
+        guard (minParts...4).contains(parts.count) else { return nil }
         let result = parts.joined(separator: " ")
         let canonical = canonicalName(result)
         guard !rejectedNames.contains(canonical) else { return nil }
         guard parts.allSatisfy(isNamePart) else { return nil }
+        if parts.count == 1 {
+            let token = parts[0]
+            guard token.count >= 2,
+                  !nameParticles.contains(canonical),
+                  !singleWordHeaderStopWords.contains(canonical),
+                  token.contains(where: \.isLowercase) else {
+                return nil
+            }
+        }
         return result
     }
 
@@ -332,5 +477,29 @@ enum ActiveRecipientResolver {
     private static let rejectedNames: Set<String> = [
         "new message", "send message", "reply message", "search messages",
         "linkedin messaging", "show more", "view profile", "active now",
+        "contact info", "last seen", "typing message", "apple messages",
+    ]
+
+    static let singleWordHeaderStopWords: Set<String> = [
+        "active", "all", "april", "archive", "archived", "attachments", "audio",
+        "august", "available", "away", "back", "bcc", "block", "broadcast", "busy",
+        "calendar", "call", "calls", "cancel", "cc", "channel", "chat", "chats",
+        "close", "compose", "contacts", "copy", "december", "delete", "details",
+        "discord", "dms", "done", "draft", "drafts", "edit", "email", "encrypt",
+        "encrypted", "facetime", "favorites", "february", "file", "files", "filter",
+        "finder", "forums", "forward", "friday", "from", "general", "gmail", "group",
+        "groups", "help", "hide", "home", "imessage", "inbox", "info", "january",
+        "july", "june", "junk", "last", "linkedin", "links", "mail", "march", "may",
+        "media", "members", "menu", "message", "messages", "messaging", "monday",
+        "more", "mute", "muted", "new", "next", "none", "notes", "notifications",
+        "november", "october", "offline", "online", "open", "options", "outlook",
+        "people", "phone", "photos", "pin", "pinned", "primary", "profile",
+        "promotions", "read", "recording", "reminders", "reply", "report",
+        "saturday", "search", "seen", "send", "sent", "september", "settings",
+        "share", "show", "signal", "slack", "social", "spam", "starred", "start",
+        "status", "subject", "sunday", "support", "teams", "telegram", "thread",
+        "threads", "thursday", "to", "today", "trash", "tuesday", "typing",
+        "unread", "unreads", "updates", "video", "view", "voice", "wednesday",
+        "whatsapp", "yesterday",
     ]
 }

@@ -75,7 +75,7 @@ final class DictationLatencyLogger {
             PerformanceExperiments.shared.recordDictationLatency(telemetryEvent)
         }
 
-        guard Self.shouldLog else { return telemetryEvent }
+        guard Self.isLoggingEnabled else { return telemetryEvent }
 
         let line = formatSummary()
         os_log("%{public}@", log: Self.log, type: .info, line)
@@ -167,7 +167,7 @@ final class DictationLatencyLogger {
 
     /// Whether to actually emit log lines. Always on in DEBUG; release builds gate
     /// behind `defaults write com.resonance.resonant dictationLatencyLogging -bool YES`.
-    private static var shouldLog: Bool {
+    static var isLoggingEnabled: Bool {
         #if DEBUG
         return true
         #else

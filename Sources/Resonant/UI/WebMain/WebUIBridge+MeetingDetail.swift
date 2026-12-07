@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import SwiftData
 
 /// The meeting page in the web UI: notes, transcript, people, when and where,
@@ -44,10 +45,23 @@ extension WebUIBridge {
         var pinned: Bool = false
         var templateId: String? = nil
         var speakerAliases: [String: String] = [:]
+        var speakerStatuses: [SpeakerVoiceStatus] = []
+        var voiceIdEnabled: Bool = true
+        var meetingTagsEnabled: Bool = false
         var appleNotesSynced: Bool = false
         var enhancedNotesEngine: String? = nil
         var isEnhancingNotes: Bool = false
         var canContinue: Bool = false
+    }
+
+    struct SpeakerVoiceStatus: Encodable, Equatable, Sendable {
+        let speakerKey: String
+        let state: String
+        let displayName: String?
+        let email: String?
+        let confidence: Double?
+        let voiceKnown: Bool
+        let reason: String?
     }
 
     struct ActionItem: Encodable, Equatable {
@@ -148,6 +162,8 @@ extension WebUIBridge {
         var id: String?
         var speakerKey: String
         var label: String
+        var confirmVoice: Bool?
+        var rememberVoice: Bool?
     }
 
     private struct MeetingRegenerateParams: Decodable {
@@ -208,8 +224,25 @@ extension WebUIBridge {
         }
         let transcriptPath = row.refinedTranscriptPath ?? row.markdownPath
         let markdownPath = row.markdownPath
-        let (transcript, markdown) = await Task.detached(priority: .userInitiated) { () -> (String?, String?) in
-            (WorkspaceQueryEngine.loadMeetingTranscript(markdownPath: transcriptPath), Self.readMeetingFile(markdownPath))
+        let userDisplayName = appState.settingsManager.userDisplayName ?? appState.settingsManager.resolvedEmailSignoffName
+        let userEmail = appState.settingsManager.userEmail
+        let voiceIdEnabled = appState.settingsManager.meetingVoiceprintLearningEnabled
+        let (transcript, markdown, speakerStatuses) = await Task.detached(priority: .userInitiated) { () -> (String?, String?, [SpeakerVoiceStatus]) in
+            let loadedTranscript = WorkspaceQueryEngine.loadMeetingTranscript(markdownPath: transcriptPath)
+            let loadedMarkdown = Self.readMeetingFile(markdownPath)
+            let statuses = Self.buildSpeakerStatuses(
+                meetingID: row.id,
+                speakerAliases: row.speakerAliases,
+                attendeeNames: row.attendeeNames,
+                attendeeEmails: row.attendeeEmails,
+                organizerName: row.organizerName,
+                userDisplayName: userDisplayName,
+                userEmail: userEmail,
+                transcript: loadedTranscript,
+                vault: MeetingVoiceprintVault(),
+                voiceIdEnabled: voiceIdEnabled
+            )
+            return (loadedTranscript, loadedMarkdown, statuses)
         }.value
         // Imported meetings (Fireflies) keep their action items only in the
         // file's "Action Items" section.
@@ -248,6 +281,9 @@ extension WebUIBridge {
             pinned: row.pinned,
             templateId: Self.nonEmpty(row.templateID),
             speakerAliases: row.speakerAliases,
+            speakerStatuses: speakerStatuses,
+            voiceIdEnabled: voiceIdEnabled,
+            meetingTagsEnabled: appState.settingsManager.labsMeetingTagsEnabled,
             appleNotesSynced: await appState.appleNotesSyncManager.isMeetingSyncedAsync(row.id),
             enhancedNotesEngine: Self.nonEmpty(row.enhancedNotesEngine),
             isEnhancingNotes: appState.isGeneratingMeetingSummary(for: row.id)
@@ -270,6 +306,205 @@ extension WebUIBridge {
         guard let path = nonEmpty(path) else { return nil }
         let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : AppSupportPaths.resonantRoot().appendingPathComponent(path)
         return try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    nonisolated static func buildSpeakerStatuses(
+        meetingID: UUID,
+        speakerAliases: [String: String],
+        attendeeNames: [String],
+        attendeeEmails: [String],
+        organizerName: String?,
+        userDisplayName: String?,
+        userEmail: String?,
+        transcript: String?,
+        vault: MeetingVoiceprintVault,
+        voiceIdEnabled: Bool = true
+    ) -> [SpeakerVoiceStatus] {
+        var speakerKeySet = Set(speakerAliases.keys.filter { $0.hasPrefix("participant:") })
+        if let transcript {
+            let ns = transcript as NSString
+            if let regex = try? NSRegularExpression(pattern: #"<!--\s*speaker:([^\s>]+)"#) {
+                let matches = regex.matches(in: transcript, range: NSRange(location: 0, length: ns.length))
+                for match in matches where match.numberOfRanges >= 2 {
+                    let key = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if key.hasPrefix("participant:") {
+                        speakerKeySet.insert(key)
+                    }
+                }
+            }
+        }
+        let clusters = vault.loadMeetingClusterEmbeddings(meetingID: meetingID) ?? []
+        for cluster in clusters where cluster.storageKey.hasPrefix("participant:") {
+            speakerKeySet.insert(cluster.storageKey)
+        }
+        let orderedKeys = speakerKeySet.sorted()
+        guard !orderedKeys.isEmpty else { return [] }
+
+        let clusterByKey = Dictionary(uniqueKeysWithValues: clusters.map { ($0.storageKey, $0) })
+        let storedVoiceprints = vault.loadAllVoiceprints()
+
+        let captureContext = MeetingCaptureContext(
+            calendarEventID: nil,
+            scheduledStartAt: nil,
+            scheduledEndAt: nil,
+            organizerName: organizerName,
+            attendeeNames: attendeeNames,
+            attendeeEmails: attendeeEmails,
+            conferencingURL: nil,
+            calendarName: nil,
+            title: nil,
+            recordingOrigin: .manual
+        )
+        let calendarCandidates = MeetingSpeakerIdentityFusion.calendarCandidates(
+            from: captureContext,
+            userDisplayName: userDisplayName,
+            userEmail: userEmail
+        )
+
+        func resolvedCandidate(for alias: String) -> (candidate: MeetingVoiceprintVault.CandidatePerson, fromCalendar: Bool) {
+            let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let exact = calendarCandidates.first(where: {
+                $0.displayName.caseInsensitiveCompare(trimmed) == .orderedSame
+                    || $0.email?.caseInsensitiveCompare(trimmed) == .orderedSame
+            }) {
+                return (exact, true)
+            }
+            let firstToken = trimmed.split(separator: " ").first.map(String.init)
+            if let firstToken, firstToken.count >= 2 {
+                let firstMatches = calendarCandidates.filter {
+                    $0.displayName.split(separator: " ").first.map(String.init)?.caseInsensitiveCompare(firstToken) == .orderedSame
+                }
+                if firstMatches.count == 1, let only = firstMatches.first {
+                    return (only, true)
+                }
+            }
+            if trimmed.contains("@") {
+                return (MeetingVoiceprintVault.CandidatePerson(displayName: trimmed, email: trimmed), false)
+            }
+            return (MeetingVoiceprintVault.CandidatePerson(displayName: trimmed, email: nil), false)
+        }
+
+        func matchingVoiceprint(for candidate: MeetingVoiceprintVault.CandidatePerson) -> MeetingVoiceprintVault.SpeakerVoiceprint? {
+            if let direct = vault.voiceprint(for: candidate) {
+                return direct
+            }
+            return storedVoiceprints.first { vp in
+                vp.personKey == candidate.personKey
+                    || (candidate.email != nil && vp.email?.caseInsensitiveCompare(candidate.email!) == .orderedSame)
+                    || vp.displayName.caseInsensitiveCompare(candidate.displayName) == .orderedSame
+            }
+        }
+
+        var unaliasedClusterEmbeddings: [String: [Float]] = [:]
+        var claimedNames = Set<String>()
+        var claimedEmails = Set<String>()
+
+        for key in orderedKeys {
+            if let alias = nonEmpty(speakerAliases[key]) {
+                let cand = resolvedCandidate(for: alias).candidate
+                claimedNames.insert(alias.lowercased())
+                claimedNames.insert(cand.displayName.lowercased())
+                if let email = cand.email?.lowercased() {
+                    claimedEmails.insert(email)
+                }
+            } else if let cluster = clusterByKey[key] {
+                unaliasedClusterEmbeddings[key] = cluster.embedding
+            }
+        }
+
+        let unclaimedCalendarCandidates = calendarCandidates.filter { cand in
+            if let email = cand.email?.lowercased(), claimedEmails.contains(email) {
+                return false
+            }
+            return !claimedNames.contains(cand.displayName.lowercased())
+        }
+
+        let clusterMatches = vault.matchClusters(
+            clusterEmbeddings: unaliasedClusterEmbeddings,
+            calendarCandidates: unclaimedCalendarCandidates,
+            allowGlobalFallback: true
+        )
+
+        let unaliasedKeys = orderedKeys.filter { nonEmpty(speakerAliases[$0]) == nil }
+
+        return orderedKeys.map { key in
+            if let alias = nonEmpty(speakerAliases[key]) {
+                let (candidate, fromCalendar) = resolvedCandidate(for: alias)
+                let vp = matchingVoiceprint(for: candidate)
+                let cluster = clusterByKey[key]
+                let similarity = vp.flatMap { stored -> Float? in
+                    guard let emb = cluster?.embedding else { return nil }
+                    return MeetingVoiceprintVault.similarity(embedding: emb, to: stored)
+                }
+                let hasMeetingContribution = vp?.contributions?.contains(where: { $0.meetingID == meetingID }) == true
+                let hasAcousticBacking = similarity.map { $0 >= MeetingVoiceprintVault.minimumUpdateCentroidSimilarity } == true
+                let voiceprintBacked = hasMeetingContribution || hasAcousticBacking
+                let canEnrollFromCluster = (cluster?.cleanSpeechSeconds ?? 0) >= MeetingVoiceprintVault.defaultMinimumEnrollmentSpeechSeconds
+
+                if voiceIdEnabled && fromCalendar && !voiceprintBacked && canEnrollFromCluster {
+                    return SpeakerVoiceStatus(
+                        speakerKey: key,
+                        state: "suggested",
+                        displayName: alias,
+                        email: candidate.email ?? vp?.email,
+                        confidence: nil,
+                        voiceKnown: vp != nil,
+                        reason: "Calendar invite"
+                    )
+                }
+                return SpeakerVoiceStatus(
+                    speakerKey: key,
+                    state: "confirmed",
+                    displayName: alias,
+                    email: candidate.email ?? vp?.email,
+                    confidence: similarity.map { Double($0) },
+                    voiceKnown: vp != nil,
+                    reason: vp != nil ? "Voice remembered" : nil
+                )
+            }
+
+            if let match = clusterMatches[key] {
+                return SpeakerVoiceStatus(
+                    speakerKey: key,
+                    state: "suggested",
+                    displayName: match.candidate.displayName,
+                    email: match.candidate.email,
+                    confidence: Double(match.similarity),
+                    voiceKnown: true,
+                    reason: "Voice match"
+                )
+            }
+
+            if unaliasedKeys.count == 1,
+               unclaimedCalendarCandidates.count == 1,
+               let onlyCandidate = unclaimedCalendarCandidates.first {
+                let contradictsStored = matchingVoiceprint(for: onlyCandidate).flatMap { vp -> Bool? in
+                    guard let emb = clusterByKey[key]?.embedding else { return nil }
+                    return MeetingVoiceprintVault.similarity(embedding: emb, to: vp) < MeetingVoiceprintVault.minimumUpdateCentroidSimilarity
+                } ?? false
+                if !contradictsStored {
+                    return SpeakerVoiceStatus(
+                        speakerKey: key,
+                        state: "suggested",
+                        displayName: onlyCandidate.displayName,
+                        email: onlyCandidate.email,
+                        confidence: nil,
+                        voiceKnown: false,
+                        reason: "Calendar invite"
+                    )
+                }
+            }
+
+            return SpeakerVoiceStatus(
+                speakerKey: key,
+                state: "unknown",
+                displayName: nil,
+                email: nil,
+                confidence: nil,
+                voiceKnown: false,
+                reason: nil
+            )
+        }
     }
 
     /// Items under a markdown "Action Items" heading. A line that is only
@@ -609,18 +844,45 @@ extension WebUIBridge {
                 )
             }
             let meetingID = entry.id
-            let enrollmentTask = MeetingVoiceprintEnrollmentHelper.enrollVoiceprintsFromRenamedAliases(
-                meetingID: meetingID,
-                previousAliases: previousAliases,
-                newAliases: nextAliases,
-                attendeeNames: entry.attendeeNames,
-                attendeeEmails: entry.attendeeEmails,
-                onVaultMutationFinished: { [weak appState] _ in
-                    guard let appState else { return }
-                    await appState.handleMeetingSpeakerAliasesMutated(meetingID: meetingID)
+            let confirmKeys: Set<String> = if !trimmedLabel.isEmpty,
+                (p.confirmVoice == true || previousAliases[p.speakerKey]?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedLabel) {
+                [p.speakerKey]
+            } else {
+                []
+            }
+            let didStartEnrollmentTask: Bool = await withCheckedContinuation { continuation in
+                let resumedLock = OSAllocatedUnfairLock(initialState: false)
+                let resumeOnce: @Sendable (Bool) -> Void = { value in
+                    let shouldResume = resumedLock.withLock { resumed -> Bool in
+                        guard !resumed else { return false }
+                        resumed = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: value)
+                    }
                 }
-            )
-            if enrollmentTask == nil {
+                let task = MeetingVoiceprintEnrollmentHelper.enrollVoiceprintsFromRenamedAliases(
+                    meetingID: meetingID,
+                    previousAliases: previousAliases,
+                    newAliases: nextAliases,
+                    attendeeNames: entry.attendeeNames,
+                    attendeeEmails: entry.attendeeEmails,
+                    learningEnabled: p.rememberVoice,
+                    confirmSpeakerKeys: confirmKeys,
+                    onVaultWriteFinished: { _ in
+                        resumeOnce(true)
+                    },
+                    onVaultMutationFinished: { [weak appState] _ in
+                        guard let appState else { return }
+                        await appState.handleMeetingSpeakerAliasesMutated(meetingID: meetingID)
+                    }
+                )
+                if task == nil {
+                    resumeOnce(false)
+                }
+            }
+            if !didStartEnrollmentTask {
                 appState.notifyMemorySourceUpdated(type: .meeting, id: meetingID)
             }
             appState.appleNotesSyncManager.scheduleAutoSync(for: entry.id)

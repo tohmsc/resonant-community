@@ -19,6 +19,14 @@ final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecke
             }
         }
 
+        var repo: Repo {
+            switch self {
+            case .parakeetV3: return .parakeetV3
+            case .parakeetUltra: return .parakeetUltra
+            case .bark3Clean: return .bark3Clean
+            }
+        }
+
         var id: String {
             switch self {
             case .parakeetV3: return "parakeet-tdt-0.6b-v3"
@@ -237,8 +245,19 @@ final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecke
                     }
             }
         case .parakeetUltra, .bark3Clean:
+            if variant == .bark3Clean {
+                guard #available(macOS 15, *) else {
+                    throw AsrModelsError.loadingFailed(
+                        "Bark 3.0 Clean requires macOS 15 (its compressed encoder uses macOS 15 Core ML ops)."
+                    )
+                }
+            }
             try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
-                _ = try await AsrModels.download(version: variant.modelVersion) { progress in
+                try await ModelHub.download(
+                    variant.repo,
+                    to: MLModelConfigurationUtils.defaultModelsDirectory(),
+                    additionalModelNames: [ModelNames.ASR.vocabularyFile]
+                ) { progress in
                     onProgress(ModelDownloadProgress(progress))
                 }
             }
@@ -252,15 +271,26 @@ final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecke
 
     func load() async throws {
         guard !isLoaded else { return }
-        // FluidAudio's loadFromCache silently re-downloads any missing file —
-        // a full 500 MB fetch with zero progress inside the registry's 240 s
-        // load watchdog, which then times out, purges, and downloads again.
-        // Fail fast instead so the registry's download path (progress UI,
-        // stall watchdog, retries) owns the network work.
+        // Use AsrModels.loadLocal instead of loadFromCache: loadFromCache delegates to
+        // ModelHub.loadModels, which silently deletes bundles and re-downloads hundreds
+        // of MB with zero progress inside the registry's load watchdog.
+        // Fail fast if files are missing so the registry's download path (progress UI,
+        // stall watchdog, retries) owns all network work.
         guard isDownloaded else {
             throw TranscriberError.notDownloaded
         }
-        let models = try await AsrModels.loadFromCache(version: variant.modelVersion)
+        let version = variant.modelVersion
+        let cacheDirectory = AsrModels.defaultCacheDirectory(for: version)
+        let loadTask = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try AsrModels.loadLocal(from: cacheDirectory, version: version)
+        }
+        let models = try await withTaskCancellationHandler {
+            try await loadTask.value
+        } onCancel: {
+            loadTask.cancel()
+        }
+        try Task.checkCancellation()
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
         try await warmUp(manager)

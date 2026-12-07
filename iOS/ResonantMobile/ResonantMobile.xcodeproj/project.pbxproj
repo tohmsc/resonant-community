@@ -22,6 +22,8 @@
 		AA10000C000000000000000C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA20000C000000000000000C /* Assets.xcassets */; };
 		AA10000D000000000000000D /* ResonantSync in Frameworks */ = {isa = PBXBuildFile; productRef = AA8000020000000000000002 /* ResonantSync */; };
 		AA10000E000000000000000E /* OnDeviceDictationEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA20000E000000000000000E /* OnDeviceDictationEngine.swift */; };
+		AA1000150000000000000015 /* CohereTranscribe2NanoMobileEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000150000000000000015 /* CohereTranscribe2NanoMobileEngine.swift */; };
+		AA1000160000000000000016 /* CTranscribeKit in Frameworks */ = {isa = PBXBuildFile; productRef = AA8000040000000000000004 /* CTranscribeKit */; };
 		AA10000F000000000000000F /* WarmDictationSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA20000F000000000000000F /* WarmDictationSessionManager.swift */; };
 		AA1000100000000000000010 /* SharedDictationIPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000010000000000000001 /* SharedDictationIPC.swift */; };
 		AA1000110000000000000011 /* DictationActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2000020000000000000002 /* DictationActivityAttributes.swift */; };
@@ -78,6 +80,7 @@
 		AA20000C000000000000000C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA20000D000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA20000E000000000000000E /* OnDeviceDictationEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceDictationEngine.swift; sourceTree = "<group>"; };
+		AA2000150000000000000015 /* CohereTranscribe2NanoMobileEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CohereTranscribe2NanoMobileEngine.swift; sourceTree = "<group>"; };
 		AA20000F000000000000000F /* WarmDictationSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarmDictationSessionManager.swift; sourceTree = "<group>"; };
 		AA2000100000000000000010 /* ResonantMobile.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ResonantMobile.entitlements; sourceTree = "<group>"; };
 		AA2000110000000000000011 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -98,6 +101,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA10000D000000000000000D /* ResonantSync in Frameworks */,
+				AA1000160000000000000016 /* CTranscribeKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -184,6 +188,7 @@
 				AA2000120000000000000012 /* MobileLocationService.swift */,
 				AA2000050000000000000005 /* MobileSyncController.swift */,
 				AA20000E000000000000000E /* OnDeviceDictationEngine.swift */,
+				AA2000150000000000000015 /* CohereTranscribe2NanoMobileEngine.swift */,
 				AA20000F000000000000000F /* WarmDictationSessionManager.swift */,
 			);
 			path = Services;
@@ -222,6 +227,7 @@
 			name = ResonantMobile;
 			packageProductDependencies = (
 				AA8000020000000000000002 /* ResonantSync */,
+				AA8000040000000000000004 /* CTranscribeKit */,
 			);
 			productName = ResonantMobile;
 			productReference = AA2000000000000000000000 /* ResonantMobile.app */;
@@ -276,6 +282,7 @@
 			mainGroup = AA4000000000000000000000;
 			packageReferences = (
 				AA8000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/ResonantSync" */,
+				AA8000030000000000000003 /* XCLocalSwiftPackageReference "../../Packages/CTranscribeKit" */,
 			);
 			productRefGroup = AA4000020000000000000002 /* Products */;
 			projectDirPath = "";
@@ -319,6 +326,7 @@
 				AA1000140000000000000014 /* MobileLocationService.swift in Sources */,
 				AA1000050000000000000005 /* MobileSyncController.swift in Sources */,
 				AA10000E000000000000000E /* OnDeviceDictationEngine.swift in Sources */,
+				AA1000150000000000000015 /* CohereTranscribe2NanoMobileEngine.swift in Sources */,
 				AA10000F000000000000000F /* WarmDictationSessionManager.swift in Sources */,
 				AA1000100000000000000010 /* SharedDictationIPC.swift in Sources */,
 				AA1000110000000000000011 /* DictationActivityAttributes.swift in Sources */,
@@ -546,6 +554,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ../../Packages/ResonantSync;
 		};
+		AA8000030000000000000003 /* XCLocalSwiftPackageReference "../../Packages/CTranscribeKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Packages/CTranscribeKit;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -553,6 +565,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA8000010000000000000001 /* XCLocalSwiftPackageReference "../../Packages/ResonantSync" */;
 			productName = ResonantSync;
+		};
+		AA8000040000000000000004 /* CTranscribeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA8000030000000000000003 /* XCLocalSwiftPackageReference "../../Packages/CTranscribeKit" */;
+			productName = CTranscribeKit;
 		};
 		BB8000020000000000000002 /* ResonantSync */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -248,6 +248,7 @@ pub struct FullSettings {
     pub crash_diagnostics_enabled: bool,
     pub analytics_enabled: bool,
     pub extended_telemetry_enabled: bool,
+    pub labs_smart_auto_stop_enabled: bool,
     #[serde(rename = "localAPIEnabled")]
     pub local_api_enabled: bool,
     #[serde(rename = "localAPIPort")]
@@ -388,6 +389,7 @@ pub struct PersistedSettings {
     pub crash_diagnostics_enabled: bool,
     pub analytics_enabled: bool,
     pub extended_telemetry_enabled: bool,
+    pub labs_smart_auto_stop_enabled: bool,
     pub mcp_server_enabled: bool,
     #[serde(rename = "localAPIEnabled")]
     pub local_api_enabled: bool,
@@ -550,6 +552,7 @@ impl Default for PersistedSettings {
             crash_diagnostics_enabled: true,
             analytics_enabled: true,
             extended_telemetry_enabled: false,
+            labs_smart_auto_stop_enabled: false,
             mcp_server_enabled: false,
             local_api_enabled: false,
             auto_learn_vocabulary_enabled: true,
@@ -907,6 +910,7 @@ impl SettingsManager {
             crash_diagnostics_enabled: s.crash_diagnostics_enabled,
             analytics_enabled: s.analytics_enabled,
             extended_telemetry_enabled: s.effective_extended_telemetry_enabled(),
+            labs_smart_auto_stop_enabled: s.labs_smart_auto_stop_enabled,
             local_api_enabled: s.local_api_enabled,
             local_api_port: local_port,
             local_api_running: ctx.local_api_running,
@@ -1396,9 +1400,20 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
             settings.extended_telemetry_enabled = false;
         }
     }
+    let prev_smart_auto_stop = settings.labs_smart_auto_stop_enabled;
+    if let Some(v) = bool_field(obj, "labsSmartAutoStopEnabled") {
+        settings.labs_smart_auto_stop_enabled = v;
+    }
     if let Some(v) = bool_field(obj, "extendedTelemetryEnabled") {
         settings.extended_telemetry_enabled =
             v && settings.analytics_enabled && !settings.hipaa_mode;
+    } else if !prev_smart_auto_stop
+        && settings.labs_smart_auto_stop_enabled
+        && settings.analytics_enabled
+        && !settings.hipaa_mode
+        && !settings.extended_telemetry_enabled
+    {
+        settings.extended_telemetry_enabled = true;
     }
     if let Some(v) = bool_field(obj, "localAPIEnabled") {
         settings.local_api_enabled = v;

@@ -1,0 +1,1806 @@
+import AppKit
+import Observation
+import SwiftUI
+
+/// Window controller for the experimental floating Glass Circle form of the Glass Pill.
+/// Owns a non-activating `490 × 362` Liquid Glass panel centered on the `34 × 34` circle,
+/// magnetic drag/throw/snap across displays, 0 ms hover mark swap, fly-through guard,
+/// VoiceOver actions, and anchored command reply cards.
+@MainActor
+final class GlassCircleController {
+    let coordinator: NotchCoordinator
+    private unowned let appState: AppState
+    let presentation = GlassCirclePresentationModel()
+
+    private var panel: GlassCirclePanel?
+    private var containerView: GlassCircleContainerView?
+    private var hostingView: FirstMouseHostingView<GlassCircleRootView>?
+    private var discEventView: GlassCircleDiscEventView?
+    private var replyPanel: NonActivatingPillPanel?
+    private var replyHostingView: FirstMouseHostingView<GlassCircleCommandReplyContainerView>?
+
+    private var isActive = false
+    private var isExternallyDriven = false
+    private var externallyActiveForSelection = true
+    private var externallyProvidedOverlayReady: Bool?
+    private var externallyProvidedModelTransfer: IndicatorModelTransferState?
+
+    private var globalMoveMonitor: Any?
+    private var localMoveMonitor: Any?
+    private var globalOutsideClickMonitor: Any?
+    private var localOutsideClickMonitor: Any?
+    private var fullscreenObserverTokens: [NSObjectProtocol] = []
+    private var appObserverTokens: [NSObjectProtocol] = []
+
+    private var flyThroughGuard = GlassCircleFlyThroughGuard()
+    private var flyThroughTask: Task<Void, Never>?
+    private var detentTask: Task<Void, Never>?
+    private var idleDimTask: Task<Void, Never>?
+    private var springTask: Task<Void, Never>?
+    private var bannerOpenTask: Task<Void, Never>?
+    private var bannerCloseTask: Task<Void, Never>?
+    private var modelReadyTask: Task<Void, Never>?
+    var whisperSync = GlassCircleWhisperSync()
+
+    private let spaceObserver = IndicatorSpaceTransitionObserver()
+    private let screenTopologyCache: NotchScreenCache<Bool, [BottomDictationPillController.ScreenTopologyEntry]>
+
+    private var dragSession: DragSession?
+    private var lastAnnouncedVoiceOverKey: String?
+    private var lastObservedDictationState: NotchOverlayState = .idle
+    private var lastObservedMeetingPhase: MeetingCompanionState.Phase = .hidden
+    private var lastObservedMeetingState: GlassPillMeetingState? = nil
+    private var lastObservedDownloadName: String? = nil
+    private var lastObservedModelStatusID: UUID? = nil
+    private var lastWasDownloading = false
+    private var currentScreenDisplayID: CGDirectDisplayID?
+
+    var pointerLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
+    var currentTimeProvider: () -> TimeInterval = { Date.timeIntervalSinceReferenceDate }
+    var hapticPerformer: () -> Void = {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    private struct DragSession {
+        let startMouseScreen: CGPoint
+        let startCircleCenter: CGPoint
+        var moved = false
+        var lastMouseScreen: CGPoint
+        var lastTimestamp: TimeInterval
+        var velocity: CGPoint = .zero
+        var lastSnapTarget: GlassCircleGeometry.SnapTarget = .free
+    }
+
+    init(
+        coordinator: NotchCoordinator,
+        appState: AppState,
+        screenTopologyProvider: @escaping () -> [BottomDictationPillController.ScreenTopologyEntry] = BottomDictationPillController.currentScreenTopology
+    ) {
+        self.coordinator = coordinator
+        self.appState = appState
+        self.screenTopologyCache = NotchScreenCache(
+            invalidatingOn: [
+                (NotificationCenter.default, NSApplication.didChangeScreenParametersNotification),
+                (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+            ]
+        ) { _ in
+            screenTopologyProvider()
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    func setup() {
+        guard !isActive else { return }
+        isActive = true
+        installNotificationObservers()
+        observe()
+        syncPresentation()
+    }
+
+    func teardown() {
+        guard isActive || panel != nil else { return }
+        isActive = false
+        cancelAllTasks()
+        setPointerMonitorsInstalled(false)
+        setOutsideClickMonitorInstalled(false)
+        removeNotificationObservers()
+        spaceObserver.stop()
+        hideCommandReplyPanel()
+        presentation.hoverModel.close(immediately: true)
+        presentation.isPresented = false
+        panel?.ignoresMouseEvents = true
+        panel?.orderOut(nil)
+        panel?.close()
+        panel = nil
+        containerView = nil
+        hostingView = nil
+        discEventView = nil
+    }
+
+    func setExternallyDriven(_ externallyDriven: Bool) {
+        isExternallyDriven = externallyDriven
+    }
+
+    func render(snapshot: IndicatorVisualizationSnapshot, isActiveForSelection: Bool) {
+        isExternallyDriven = true
+        externallyActiveForSelection = isActiveForSelection
+        externallyProvidedOverlayReady = snapshot.isOverlayReadyForPresentation
+        externallyProvidedModelTransfer = snapshot.modelTransfer
+        if !isActive && isActiveForSelection {
+            setup()
+            return
+        }
+        syncPresentation()
+    }
+
+    func repositionForDisplayChange() {
+        screenTopologyCache.invalidate()
+        guard isActive else { return }
+        if dragSession == nil && springTask == nil {
+            placePanelAtStoredPosition()
+        }
+        if let panel, panel.isVisible {
+            panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
+            panel.level = BottomDictationPillController.panelWindowLevel
+            panel.orderFrontRegardless()
+        }
+        syncCommandReplyPanel()
+        refreshFullscreenVisibility()
+    }
+
+    @discardableResult
+    func presentModelReady(
+        title: String,
+        detail: String? = nil,
+        source: ModelPreparationSource = .unknown,
+        duration: Duration = .seconds(1.8),
+        isQuietSettingsCompletion: Bool = false
+    ) -> Bool {
+        guard isActive else { return false }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return false }
+        presentation.modelReadyBannerName = cleanTitle
+        presentation.downloadFinishedAt = currentTimeProvider()
+        syncPresentation()
+
+        modelReadyTask?.cancel()
+        modelReadyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard let self, !Task.isCancelled else { return }
+            self.presentation.modelReadyBannerName = nil
+            self.modelReadyTask = nil
+            self.syncPresentation()
+        }
+        return true
+    }
+
+    func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
+        let circleRect = currentCircleScreenRect()
+        let edge: FloatingTooltipEdge = activeDropEdge() == .below ? .below : .above
+        return (circleRect, edge)
+    }
+
+    var isVisible: Bool {
+        panel?.isVisible ?? false
+    }
+
+    // MARK: - Testing Hooks
+
+    var isPanelVisibleForTesting: Bool { panel?.isVisible ?? false }
+    var panelFrameForTesting: CGRect? { panel?.frame }
+    var circleScreenRectForTesting: CGRect { currentCircleScreenRect() }
+    var presentationModelForTesting: GlassCirclePresentationModel { presentation }
+
+    func handlePointerMoveForTesting(
+        screenPoint: CGPoint,
+        timestamp: TimeInterval? = nil,
+        anyMouseButtonDown: Bool = false
+    ) {
+        let originalProvider = pointerLocationProvider
+        pointerLocationProvider = { screenPoint }
+        handlePointerMoved(atTimestamp: timestamp ?? currentTimeProvider(), anyMouseButtonDown: anyMouseButtonDown)
+        pointerLocationProvider = originalProvider
+    }
+
+    func simulateClickForTesting() {
+        performCircleClick()
+    }
+
+    func simulateRightClickForTesting() {
+        openPinnedFullMenu()
+    }
+
+    func simulateDragForTesting(
+        from start: CGPoint,
+        to end: CGPoint,
+        velocity: CGPoint = .zero,
+        immediateSettle: Bool = true
+    ) {
+        guard let panel else { return }
+        let startOrigin = GlassCircleGeometry.panelOrigin(forCircleCenter: start)
+        panel.setFrameOrigin(startOrigin)
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        if hypot(dx, dy) < GlassCircleGeometry.dragSlop {
+            performCircleClick()
+            return
+        }
+        guard !appState.settingsManager.glassCirclePositionPinned else { return }
+        presentation.dropMode = .none
+        presentation.isHoverDropRequested = false
+        presentation.hoverModel.close(immediately: true)
+        let targetScreen = activeDragScreen(forScreenPoint: end)
+        let visible = targetScreen?.visibleFrame ?? presentation.visibleFrame
+        let clampedEnd = GlassCircleGeometry.clampedCenter(end, visibleFrame: visible)
+        completeDragRelease(finalCenter: clampedEnd, velocity: velocity, visibleFrame: visible, screen: targetScreen, immediate: immediateSettle)
+    }
+
+    // MARK: - Presentation Observation & Sync
+
+    private func observe() {
+        guard isActive else { return }
+        withObservationTracking {
+            let settings = appState.settingsManager
+            _ = appState.isOverlayReadyForPresentation
+            _ = settings.dictationIndicatorStyle
+            _ = settings.bottomPillLayout
+            _ = settings.glassCircleEnabled
+            _ = settings.glassCirclePosition
+            _ = settings.glassCircleDisplayID
+            _ = settings.glassCircleHideWhenIdle
+            _ = settings.glassCirclePositionPinned
+            _ = settings.glassPillClearGlass
+            _ = settings.pinnedDisplayId
+            _ = settings.meetingIndicatorStyle
+            _ = settings.notchHidden
+            _ = settings.hotkeyMode
+            _ = settings.hotkeyTrigger
+            _ = settings.liveTranscriptPreviewEnabled
+            _ = settings.onboardingCompleted
+
+            _ = coordinator.state
+            _ = coordinator.recordingLocked
+            _ = coordinator.recordingLiveText
+            _ = coordinator.recordingMicInfo
+            _ = coordinator.isAudioInputSilent
+            _ = coordinator.commandAgentActivity
+            _ = coordinator.activePasteRecovery
+            _ = coordinator.activeModelStatus
+            coordinator.trackLearningWhisperState()
+            _ = appState.modelRegistry.active?.id
+            _ = appState.modelRegistry.active?.displayName
+            _ = appState.modelRegistry.isDownloading
+            _ = appState.modelRegistry.downloadProgress
+            _ = appState.modelRegistry.downloadPhase
+            _ = appState.modelRegistry.preparationState
+            _ = appState.modelRegistry.activePreparationSource
+            _ = appState.meetingBackendDownloader.activeKind
+            _ = appState.meetingBackendDownloader.progress
+
+            _ = appState.meetingCompanionState.phase
+            _ = appState.meetingCompanionState.origin
+            _ = appState.meetingCompanionState.title
+            _ = appState.meetingCompanionState.detectedAppName
+            _ = appState.meetingCompanionState.detectedContinuableMeetingTitle
+            _ = appState.meetingCompanionState.audioHealthMessage
+            _ = appState.meetingCompanionState.audioHealthSubtype
+            _ = appState.meetingCompanionState.errorMessage
+            _ = appState.meetingCompanionState.errorSubtype
+            _ = appState.meetingCompanionState.lastSavedWordCount
+            _ = appState.meetingFloatingNotesController.isVisible
+            _ = appState.canRetryLastFailedMeeting
+            _ = appState.canRetryLastFailedDictation
+
+            if let manager = appState.meetingRecorderManager {
+                _ = manager.isRecording
+                _ = manager.isStartingSession
+                _ = manager.isPaused
+                _ = manager.activeMicrophoneName
+                _ = manager.activeSystemAudioDeviceName
+                _ = manager.captureMode
+                if appState.meetingCompanionState.phase == .processing {
+                    _ = manager.notepad.processingHeadline
+                    _ = manager.notepad.processingStages
+                }
+            }
+            _ = appState.resolvedInputDevice?.id
+            _ = appState.resolvedInputDevice?.name
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                self.syncPresentation()
+                self.observe()
+            }
+        }
+    }
+
+    func syncPresentation() {
+        let settings = appState.settingsManager
+        let now = currentTimeProvider()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        presentation.hoverModel.reduceMotion = reduceMotion
+
+        let style = settings.dictationIndicatorStyle
+        let isStyleAllowed = !isExternallyDriven || externallyActiveForSelection
+        let circleSelected = isStyleAllowed
+            && style == .bottomPill
+            && settings.bottomPillLayout == .glass
+            && settings.glassCircleEnabled
+
+        guard isActive && circleSelected else {
+            presentation.isPresented = false
+            setPointerMonitorsInstalled(false)
+            setOutsideClickMonitorInstalled(false)
+            panel?.ignoresMouseEvents = true
+            panel?.orderOut(nil)
+            hideCommandReplyPanel()
+            return
+        }
+
+        let newState = BottomDictationPill.renderedState(for: coordinator.state)
+        let activeModel = appState.modelRegistry.active
+        let newVendor = SpeechModelVendor.resolve(modelID: activeModel?.id)
+        let newDownload: BottomPillModelDownloadState? = appState.isOverlayReadyForPresentation
+            ? (isExternallyDriven
+                ? externallyProvidedModelTransfer
+                : IndicatorModelTransferResolver.resolve(appState: appState))
+            : nil
+
+        let hostsMeeting = BottomDictationPillController.hostsMeetingIndicator(
+            dictationStyle: style,
+            bottomPillLayout: settings.bottomPillLayout,
+            meetingStyle: settings.meetingIndicatorStyle,
+            notchHidden: settings.notchHidden
+        )
+        let companion = appState.meetingCompanionState
+        let manager = appState.meetingRecorderManager
+        let newMeetingState = BottomDictationPillController.resolveMeetingState(
+            hostsMeetingIndicator: hostsMeeting,
+            phase: companion.phase,
+            title: companion.title,
+            errorMessage: companion.errorMessage,
+            errorSubtype: companion.errorSubtype,
+            audioHealthMessage: companion.audioHealthMessage,
+            audioHealthSubtype: companion.audioHealthSubtype,
+            isRecorderStarting: manager?.isStartingSession == true,
+            isRecorderRecording: manager?.isRecording == true,
+            isRecorderPaused: manager?.isPaused == true,
+            canRetryFailedMeeting: appState.canRetryLastFailedMeeting,
+            lastSavedWordCount: companion.lastSavedWordCount,
+            alreadyOpened: appState.lastSavedMeetingAutoOpened
+        )
+
+        // Track phase transitions before overwriting state
+        let wasDictatingOverMeeting = presentation.isDictatingDuringMeeting
+        let wasLocked = presentation.isLocked
+        let wasProcessing = isProcessingState(lastObservedDictationState)
+        let nowProcessing = isProcessingState(newState)
+        let wasDone = isDoneState(lastObservedDictationState)
+        let nowDone = isDoneState(newState)
+
+        presentation.surfaceStyle = GlassPillFeatureFlag.resolveSurfaceStyle(
+            localValue: settings.glassPillClearGlass,
+            hasExplicitLocalValue: settings.hasExplicitGlassPillClearGlassPreference
+        )
+        presentation.renderedState = newState
+        presentation.activeModelID = activeModel?.id
+        presentation.activeModelName = activeModel?.displayName ?? "No model"
+        presentation.vendor = newVendor
+        presentation.micName = coordinator.recordingMicInfo?.name ?? appState.resolvedInputDevice?.name ?? "Default Mic"
+        presentation.micFallback = coordinator.recordingMicInfo?.isFallback ?? false
+        presentation.isLocked = coordinator.recordingLocked || settings.hotkeyMode == .toggle
+        presentation.isPositionPinned = settings.glassCirclePositionPinned
+        presentation.liveTranscriptEnabled = settings.liveTranscriptPreviewEnabled
+        presentation.liveWords = coordinator.recordingLiveText
+        presentation.isNotesOpen = appState.meetingFloatingNotesController.isVisible
+        presentation.meetingPhase = hostsMeeting ? companion.phase : .hidden
+        presentation.meetingOrigin = companion.origin
+        presentation.meetingTitle = companion.title
+        presentation.detectedAppName = companion.detectedAppName ?? appState.notchCoordinator.meetingDetectedApp
+        presentation.detectedContinuableTitle = companion.detectedContinuableMeetingTitle
+        presentation.meetingState = newMeetingState
+        presentation.modelDownloadState = newDownload
+        presentation.activeModelStatus = coordinator.activeModelStatus
+        if coordinator.activeModelStatus?.id != lastObservedModelStatusID {
+            lastObservedModelStatusID = coordinator.activeModelStatus?.id
+            if coordinator.activeModelStatus != nil {
+                presentation.isFixDropSuppressed = false
+            }
+        }
+
+        let hotkey = settings.hotkeyTrigger == .fn ? "fn" : settings.hotkeyTrigger.shortName
+        let mode: DictationMode = if case .recording(let m, _, _) = newState { m } else { .command }
+        presentation.holdHint = BottomDictationPill.recordingHoldLabel(
+            mode: mode,
+            locked: coordinator.recordingLocked,
+            hotkey: hotkey,
+            hotkeyMode: settings.hotkeyMode,
+            layout: .glass
+        )
+
+        if let newMeetingState {
+            presentation.listeningFrom = GlassPillMenuProvider.listeningFrom(appState: appState, meetingState: newMeetingState)
+        }
+
+        // Transition timestamps
+        if wasProcessing != nowProcessing {
+            presentation.processingFromGather = presentation.isHovered ? 0 : 1
+            presentation.processingChangedAt = nowProcessing ? now : nil
+        }
+        if wasDone != nowDone {
+            presentation.dictationDoneAt = nowDone ? now : nil
+        }
+        if wasLocked != presentation.isLocked {
+            presentation.latchChangedAt = now
+            presentation.latchTargetLocked = presentation.isLocked
+        }
+        if wasDictatingOverMeeting && !presentation.isDictatingDuringMeeting && newMeetingState?.isCapturing == true {
+            presentation.dictationPulseIntoMeetingAt = now
+        }
+
+        if let dl = newDownload {
+            lastObservedDownloadName = dl.modelName
+            lastWasDownloading = true
+        } else if lastWasDownloading {
+            lastWasDownloading = false
+            if appState.modelRegistry.activeIsReady, let modelName = lastObservedDownloadName {
+                lastObservedDownloadName = nil
+                presentModelReady(title: modelName)
+            }
+        }
+
+        handleMeetingTransition(from: lastObservedMeetingState, to: newMeetingState, now: now)
+        if lastObservedMeetingPhase != companion.phase, companion.phase == .detecting || companion.phase == .error {
+            presentation.isFixDropSuppressed = false
+        }
+        if isErrorState(newState) && !isErrorState(lastObservedDictationState) {
+            presentation.isFixDropSuppressed = false
+        }
+
+        lastObservedDictationState = newState
+        lastObservedMeetingPhase = companion.phase
+        lastObservedMeetingState = newMeetingState
+
+        syncMemoryWhisper(now: now, reduceMotion: reduceMotion)
+        presentation.syncHoverLifecycle(appState: appState, reduceMotion: reduceMotion)
+
+        let shouldShow = !settings.glassCircleHideWhenIdle || presentation.hasActiveWorkOrOverlay
+        let overlayReady = isExternallyDriven
+            ? (externallyProvidedOverlayReady ?? appState.isOverlayReadyForPresentation)
+            : appState.isOverlayReadyForPresentation
+        let ready = overlayReady || presentation.meetingPhase == .detecting || presentation.meetingState != nil
+        guard shouldShow && ready else {
+            presentation.isPresented = false
+            setPointerMonitorsInstalled(false)
+            setOutsideClickMonitorInstalled(false)
+            panel?.ignoresMouseEvents = true
+            panel?.orderOut(nil)
+            hideCommandReplyPanel()
+            return
+        }
+
+        let panel = ensurePanel()
+        presentation.isPresented = true
+        if dragSession == nil && springTask == nil && !panel.isVisible {
+            placePanelAtStoredPosition()
+        } else if dragSession == nil && springTask == nil {
+            // Re-sync geometry in case normalized settings changed directly
+            placePanelAtStoredPosition()
+        }
+
+        if !panel.isVisible {
+            panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
+            panel.level = BottomDictationPillController.panelWindowLevel
+            panel.orderFrontRegardless()
+        }
+        spaceObserver.start(
+            onTransition: { [weak self] in self?.repositionForDisplayChange() },
+            onScreenChange: { [weak self] in self?.repositionForDisplayChange() }
+        )
+
+        setPointerMonitorsInstalled(true)
+        setOutsideClickMonitorInstalled(presentation.hoverModel.isPinned)
+        syncPanelMouseAcceptance()
+        syncIdleDimTimer()
+        refreshFullscreenVisibility()
+        syncCommandReplyPanel()
+        updateAccessibilityMetadata()
+        announceStateChangeIfNeeded()
+    }
+
+    private func handleMeetingTransition(
+        from previous: GlassPillMeetingState?,
+        to next: GlassPillMeetingState?,
+        now: TimeInterval
+    ) {
+        switch (previous, next) {
+        case (_, .starting):
+            if case .starting = previous { return }
+            presentation.meetingStartingAt = now
+            presentation.meetingIgnitionAt = nil
+            presentation.meetingWrapUpAt = nil
+            presentation.meetingSavedAt = nil
+            presentation.meetingBannerDismissed = false
+            presentation.meetingBannerActiveUntil = nil
+            presentation.isMeetingMenuPinned = false
+
+        case (.starting, .recording), (nil, .recording), (.error, .recording), (.saved, .recording):
+            let elapsed = presentation.meetingStartingAt.map { max(0, now - $0) } ?? 0
+            if presentation.meetingStartingAt != nil && elapsed >= GlassCircleSwirlEngine.startingSkipThreshold {
+                let orbit = GlassCircleSwirlEngine.startingOrbit(elapsed: elapsed)
+                presentation.meetingIgnitedFromStarting = true
+                presentation.meetingIgnitedTheta0 = orbit.angle
+                presentation.meetingIgnitedOmega0 = orbit.angularVelocity
+            } else {
+                presentation.meetingIgnitedFromStarting = false
+                presentation.meetingIgnitedTheta0 = 0
+                presentation.meetingIgnitedOmega0 = 0
+            }
+            presentation.meetingIgnitionAt = now
+            presentation.meetingWrapUpAt = nil
+            presentation.meetingSavedAt = nil
+            presentation.meetingBannerDismissed = false
+            scheduleMeetingBanner()
+
+        case (_, .saving):
+            if case .saving = previous { return }
+            cancelBannerTasks()
+            presentation.meetingWrapUpAt = now
+            presentation.meetingIgnitionAt = nil
+            presentation.isMeetingMenuPinned = false
+            presentation.meetingBannerActiveUntil = nil
+
+        case (_, .saved):
+            if case .saved = previous { return }
+            cancelBannerTasks()
+            presentation.meetingSavedAt = now
+            presentation.isMeetingMenuPinned = false
+
+        case (_, nil):
+            cancelBannerTasks()
+            presentation.meetingStartingAt = nil
+            presentation.meetingIgnitionAt = nil
+            presentation.meetingWrapUpAt = nil
+            presentation.meetingSavedAt = nil
+            presentation.meetingBannerActiveUntil = nil
+            presentation.meetingBannerDismissed = false
+            presentation.isMeetingMenuPinned = false
+
+        default:
+            break
+        }
+    }
+
+    private func scheduleMeetingBanner() {
+        cancelBannerTasks()
+        bannerOpenTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(560))
+            guard let self, !Task.isCancelled else { return }
+            let now = self.currentTimeProvider()
+            self.presentation.meetingBannerActiveUntil = now + 2.8
+            self.presentation.syncHoverLifecycle(
+                appState: self.appState,
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            )
+            self.syncPanelMouseAcceptance()
+
+            self.bannerCloseTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(2800))
+                guard let self, !Task.isCancelled else { return }
+                self.presentation.meetingBannerActiveUntil = nil
+                self.presentation.syncHoverLifecycle(
+                    appState: self.appState,
+                    reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                )
+                self.syncPanelMouseAcceptance()
+            }
+        }
+    }
+
+    private func cancelBannerTasks() {
+        bannerOpenTask?.cancel()
+        bannerOpenTask = nil
+        bannerCloseTask?.cancel()
+        bannerCloseTask = nil
+    }
+
+    // MARK: - Panel & Views
+
+    private func ensurePanel() -> GlassCirclePanel {
+        if let panel { return panel }
+        let frame = NSRect(origin: .zero, size: GlassCircleMetrics.panelSize)
+        let panel = GlassCirclePanel(
+            contentRect: frame,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = BottomDictationPillController.panelWindowLevel
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.sharingType = .none
+        panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
+        panel.animationBehavior = .none
+        panel.ignoresMouseEvents = true
+
+        let container = GlassCircleContainerView(frame: NSRect(origin: .zero, size: GlassCircleMetrics.panelSize))
+        container.wantsLayer = true
+
+        let root = GlassCircleRootView(
+            coordinator: coordinator,
+            appState: appState,
+            presentation: presentation
+        )
+        let hosting = FirstMouseHostingView(rootView: root)
+        hosting.frame = container.bounds
+        hosting.autoresizingMask = [.width, .height]
+        container.addSubview(hosting)
+
+        // Centered 40 x 40 circular hit target over the circle only; drop menus
+        // lie >= 10 pt outside r=20 so they deliver straight to SwiftUI buttons.
+        let discFrame = NSRect(
+            x: GlassCircleMetrics.circleCenterInPanel.x - GlassCircleMetrics.hitRadius,
+            y: GlassCircleMetrics.circleCenterInPanel.y - GlassCircleMetrics.hitRadius,
+            width: GlassCircleMetrics.hitRadius * 2,
+            height: GlassCircleMetrics.hitRadius * 2
+        )
+        let discView = GlassCircleDiscEventView(frame: discFrame)
+        discView.onLeftDown = { [weak self] event in self?.handleDiscMouseDown(event) }
+        discView.onLeftDragged = { [weak self] event in self?.handleDiscMouseDragged(event) }
+        discView.onLeftUp = { [weak self] event in self?.handleDiscMouseUp(event) }
+        discView.onRightDown = { [weak self] _ in self?.openPinnedFullMenu() }
+        discView.onAccessibilityPress = { [weak self] in
+            self?.performCircleClick()
+            return true
+        }
+        container.addSubview(discView)
+
+        panel.contentView = container
+        self.panel = panel
+        self.containerView = container
+        self.hostingView = hosting
+        self.discEventView = discView
+        updateAccessibilityMetadata()
+        return panel
+    }
+
+    // MARK: - Pointer Tracking & Fly-Through
+
+    private func setPointerMonitorsInstalled(_ installed: Bool) {
+        if installed {
+            if globalMoveMonitor == nil {
+                globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                    MainActor.assumeIsolated {
+                        self?.handlePointerMoved(
+                            atTimestamp: event.timestamp,
+                            anyMouseButtonDown: NSEvent.pressedMouseButtons != 0
+                        )
+                    }
+                }
+            }
+            if localMoveMonitor == nil {
+                localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                    MainActor.assumeIsolated {
+                        self?.handlePointerMoved(
+                            atTimestamp: event.timestamp,
+                            anyMouseButtonDown: NSEvent.pressedMouseButtons != 0
+                        )
+                    }
+                    return event
+                }
+            }
+        } else {
+            if let m = globalMoveMonitor {
+                NSEvent.removeMonitor(m)
+                globalMoveMonitor = nil
+            }
+            if let m = localMoveMonitor {
+                NSEvent.removeMonitor(m)
+                localMoveMonitor = nil
+            }
+            flyThroughTask?.cancel()
+            flyThroughTask = nil
+            flyThroughGuard.reset()
+        }
+    }
+
+    private func setOutsideClickMonitorInstalled(_ installed: Bool) {
+        if installed {
+            if globalOutsideClickMonitor == nil {
+                globalOutsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.handleAnyMouseDownForUnpin() }
+                }
+            }
+            if localOutsideClickMonitor == nil {
+                localOutsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                    MainActor.assumeIsolated { self?.handleAnyMouseDownForUnpin() }
+                    return event
+                }
+            }
+        } else {
+            if let m = globalOutsideClickMonitor {
+                NSEvent.removeMonitor(m)
+                globalOutsideClickMonitor = nil
+            }
+            if let m = localOutsideClickMonitor {
+                NSEvent.removeMonitor(m)
+                localOutsideClickMonitor = nil
+            }
+        }
+    }
+
+    private func handleAnyMouseDownForUnpin() {
+        guard presentation.hoverModel.isPinned, let panel else { return }
+        let mouseScreen = pointerLocationProvider()
+        let topLeft = topLeftPointInPanel(fromScreen: mouseScreen, panelFrame: panel.frame)
+        let activeDropRect = activeDropRectInPanelTopLeft()
+        if !GlassCirclePointerRegions.interactiveContains(
+            pointInPanelTopLeft: topLeft,
+            dropRectInPanelTopLeft: activeDropRect,
+            edge: activeDropEdge()
+        ) {
+            unpinMenu()
+        }
+    }
+
+    private func unpinMenu() {
+        presentation.dropMode = .none
+        presentation.isHoverDropRequested = false
+        presentation.isMeetingMenuPinned = false
+        presentation.hoverModel.unpinAndClose()
+        setOutsideClickMonitorInstalled(false)
+        syncPanelMouseAcceptance()
+    }
+
+    func handlePointerMoved(
+        atTimestamp timestamp: TimeInterval = Date.timeIntervalSinceReferenceDate,
+        anyMouseButtonDown: Bool = false
+    ) {
+        guard let panel, panel.isVisible, presentation.isPresented, dragSession == nil else { return }
+        let mouseScreen = pointerLocationProvider()
+        let topLeft = topLeftPointInPanel(fromScreen: mouseScreen, panelFrame: panel.frame)
+        let dx = topLeft.x - GlassCircleMetrics.circleCenterInPanel.x
+        let dy = topLeft.y - GlassCircleMetrics.circleCenterInPanel.y
+        let dist = hypot(dx, dy)
+
+        // Update sheen & rim angle only within 89 pt proximity
+        if dist <= GlassCircleMetrics.pointerProximity {
+            presentation.pointerOffsetFromCenterInPanel = CGPoint(x: dx, y: dy)
+            presentation.pointerDistanceFromCenter = dist
+        } else {
+            presentation.pointerOffsetFromCenterInPanel = nil
+            presentation.pointerDistanceFromCenter = .infinity
+        }
+
+        let inDisc = GlassCirclePointerRegions.discContains(topLeft)
+        // Hover reveal / wake at 0 ms
+        presentation.syncHoverMark(to: inDisc)
+        if inDisc {
+            wakeInkImmediately()
+        }
+
+        // Fly-through guard governs whether entering opens the hover drop
+        let action = flyThroughGuard.evaluate(
+            inDisc: inDisc,
+            screenPoint: mouseScreen,
+            timestamp: timestamp,
+            anyMouseButtonDown: anyMouseButtonDown
+        )
+        switch action {
+        case .none:
+            break
+        case .openNow:
+            flyThroughTask?.cancel()
+            flyThroughTask = nil
+            openHoverDropIfAllowed()
+        case .scheduleOpen(let delay):
+            flyThroughTask?.cancel()
+            flyThroughTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, !Task.isCancelled else { return }
+                self.flyThroughTask = nil
+                guard NSEvent.pressedMouseButtons == 0,
+                      self.dragSession == nil,
+                      let panel = self.panel else { return }
+                let nowScreen = self.pointerLocationProvider()
+                let nowTopLeft = self.topLeftPointInPanel(fromScreen: nowScreen, panelFrame: panel.frame)
+                if GlassCirclePointerRegions.discContains(nowTopLeft) {
+                    self.openHoverDropIfAllowed()
+                }
+            }
+        case .cancelPending:
+            flyThroughTask?.cancel()
+            flyThroughTask = nil
+        }
+
+        let activeDropRect = activeDropRectInPanelTopLeft()
+        let dropEdge = activeDropEdge()
+        let inKeepOpen = GlassCirclePointerRegions.keepOpenContains(
+            pointInPanelTopLeft: topLeft,
+            dropRectInPanelTopLeft: activeDropRect,
+            edge: dropEdge
+        )
+        let inInteractive = GlassCirclePointerRegions.interactiveContains(
+            pointInPanelTopLeft: topLeft,
+            dropRectInPanelTopLeft: activeDropRect,
+            edge: dropEdge
+        )
+
+        syncWhisperHover(dropRect: activeDropRect, pointer: topLeft)
+        presentation.hoverModel.pointerUpdated(insideKeepOpenRegion: inKeepOpen)
+        if !inKeepOpen && !presentation.hoverModel.isPinned {
+            presentation.isHoverDropRequested = false
+            presentation.dropMode = .none
+            presentation.syncHoverLifecycle(
+                appState: appState,
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            )
+        }
+        panel.ignoresMouseEvents = !inInteractive
+    }
+
+    private func openHoverDropIfAllowed() {
+        guard !presentation.hoverModel.isPinned else { return }
+        if case .recording = presentation.meetingState,
+           !NotchCoordinator.isDictationFlowState(presentation.renderedState) {
+            presentation.meetingBannerDismissed = true
+        }
+        presentation.isHoverDropRequested = true
+        presentation.syncHoverLifecycle(
+            appState: appState,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
+        syncPanelMouseAcceptance()
+    }
+
+    private func activeDropContent() -> GlassCircleMenuContent? {
+        presentation.hoverModel.activeContent ?? presentation.desiredDropContent(appState: appState)
+    }
+
+    private func activeDropEdge() -> GlassPillGooShape.DropEdge {
+        presentation.effectiveEdge(for: activeDropContent())
+    }
+
+    private func activeDropRectInPanelTopLeft() -> CGRect? {
+        guard presentation.hoverModel.isOpen,
+              let content = activeDropContent() else {
+            return nil
+        }
+        return presentation.activeTargetRectInPanelTopLeft(for: content)
+    }
+
+    private func syncPanelMouseAcceptance() {
+        guard let panel, panel.isVisible else { return }
+        if dragSession != nil {
+            panel.ignoresMouseEvents = false
+            return
+        }
+        let mouseScreen = pointerLocationProvider()
+        let topLeft = topLeftPointInPanel(fromScreen: mouseScreen, panelFrame: panel.frame)
+        let inInteractive = GlassCirclePointerRegions.interactiveContains(
+            pointInPanelTopLeft: topLeft,
+            dropRectInPanelTopLeft: activeDropRectInPanelTopLeft(),
+            edge: activeDropEdge()
+        )
+        panel.ignoresMouseEvents = !inInteractive
+    }
+
+    // MARK: - Click, Right-Click & Drag Handling
+
+    private func handleDiscMouseDown(_ event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            openPinnedFullMenu()
+            return
+        }
+        springTask?.cancel()
+        springTask = nil
+        flyThroughTask?.cancel()
+        flyThroughTask = nil
+
+        let mouseScreen = NSEvent.mouseLocation
+        let center = currentCircleScreenRect()
+        dragSession = DragSession(
+            startMouseScreen: mouseScreen,
+            startCircleCenter: CGPoint(x: center.midX, y: center.midY),
+            moved: false,
+            lastMouseScreen: mouseScreen,
+            lastTimestamp: event.timestamp
+        )
+        presentation.isPressing = true
+        wakeInkImmediately()
+    }
+
+    private func handleDiscMouseDragged(_ event: NSEvent) {
+        guard var session = dragSession, let panel else { return }
+        let mouseScreen = NSEvent.mouseLocation
+        let totalDx = mouseScreen.x - session.startMouseScreen.x
+        let totalDy = mouseScreen.y - session.startMouseScreen.y
+
+        if appState.settingsManager.glassCirclePositionPinned {
+            let stillPressed = hypot(totalDx, totalDy) < GlassCircleGeometry.dragSlop
+            if presentation.isPressing != stillPressed {
+                presentation.isPressing = stillPressed
+            }
+            return
+        }
+
+        if !session.moved {
+            guard hypot(totalDx, totalDy) >= GlassCircleGeometry.dragSlop else { return }
+            session.moved = true
+            presentation.isPressing = false
+            presentation.isDragging = true
+            presentation.dropMode = .none
+            presentation.isHoverDropRequested = false
+            presentation.isMeetingMenuPinned = false
+            presentation.hoverModel.unpinAndClose(immediately: true)
+            setOutsideClickMonitorInstalled(false)
+        }
+
+        let dt = event.timestamp - session.lastTimestamp
+        if dt > 0.001 && dt < 0.25 {
+            let instVx = (mouseScreen.x - session.lastMouseScreen.x) / CGFloat(dt)
+            let instVy = (mouseScreen.y - session.lastMouseScreen.y) / CGFloat(dt)
+            // Exponential smoothing so release throw isn't noisy
+            session.velocity = CGPoint(
+                x: session.velocity.x * 0.45 + instVx * 0.55,
+                y: session.velocity.y * 0.45 + instVy * 0.55
+            )
+        }
+        session.lastMouseScreen = mouseScreen
+        session.lastTimestamp = event.timestamp
+        presentation.dragVelocity = session.velocity
+
+        let rawCenter = CGPoint(
+            x: session.startCircleCenter.x + totalDx,
+            y: session.startCircleCenter.y + totalDy
+        )
+        let pointerScreen = activeDragScreen(forScreenPoint: mouseScreen)
+        let visible = pointerScreen?.visibleFrame ?? presentation.visibleFrame
+        let clampedCenter = GlassCircleGeometry.clampedCenter(rawCenter, visibleFrame: visible)
+
+        let rawNorm = GlassCircleGeometry.normalized(center: clampedCenter, visibleFrame: visible)
+        let snappedNow = GlassCircleGeometry.snappedNormalized(rawNorm, visibleFrame: visible)
+        if snappedNow.target != .free && snappedNow.target != session.lastSnapTarget {
+            triggerDetentFeedback()
+        }
+        session.lastSnapTarget = snappedNow.target
+        dragSession = session
+
+        applyCircleCenter(clampedCenter, visibleFrame: visible, panel: panel)
+    }
+
+    private func handleDiscMouseUp(_ event: NSEvent) {
+        presentation.isPressing = false
+        guard let session = dragSession else { return }
+        dragSession = nil
+
+        guard session.moved, let panel else {
+            let mouseScreen = NSEvent.mouseLocation
+            if !appState.settingsManager.glassCirclePositionPinned
+                || hypot(mouseScreen.x - session.startMouseScreen.x, mouseScreen.y - session.startMouseScreen.y) < GlassCircleGeometry.dragSlop {
+                performCircleClick()
+            }
+            return
+        }
+
+        let currentRect = GlassCircleGeometry.circleFrameOnScreen(panelOrigin: panel.frame.origin)
+        let currentCenter = CGPoint(x: currentRect.midX, y: currentRect.midY)
+        let releaseScreen = activeDragScreen(forScreenPoint: currentCenter)
+        let visible = releaseScreen?.visibleFrame ?? presentation.visibleFrame
+        completeDragRelease(
+            finalCenter: currentCenter,
+            velocity: session.velocity,
+            visibleFrame: visible,
+            screen: releaseScreen,
+            immediate: false
+        )
+    }
+
+    private func completeDragRelease(
+        finalCenter: CGPoint,
+        velocity: CGPoint,
+        visibleFrame: CGRect,
+        screen: NSScreen?,
+        immediate: Bool
+    ) {
+        let projection = GlassCircleGeometry.projectedReleaseTarget(
+            center: finalCenter,
+            velocity: velocity,
+            visibleFrame: visibleFrame
+        )
+        let previousDisplayID = appState.settingsManager.glassCircleDisplayID
+        let newDisplayID = screen.map { Int($0.displayID) }
+        currentScreenDisplayID = screen?.displayID
+
+        appState.settingsManager.glassCirclePosition = projection.normalized
+        let pinnedConnected = appState.settingsManager.pinnedDisplayId.map { id in
+            NSScreen.screens.contains { Int($0.displayID) == id }
+        } ?? false
+        if !pinnedConnected {
+            appState.settingsManager.glassCircleDisplayID = newDisplayID
+        }
+        AnalyticsManager.shared.recordGlassCircleMoved(
+            snapTarget: projection.target.rawValue,
+            displayChanged: previousDisplayID != nil && previousDisplayID != newDisplayID
+        )
+
+        presentation.isDragging = false
+        presentation.dragVelocity = .zero
+
+        if immediate || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            if let panel {
+                applyCircleCenter(projection.center, visibleFrame: visibleFrame, panel: panel)
+            }
+            if projection.target != .free {
+                triggerDetentFeedback()
+            }
+            presentation.syncHoverLifecycle(appState: appState, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            syncIdleDimTimer()
+            return
+        }
+
+        animateSpring(
+            from: finalCenter,
+            initialVelocity: velocity,
+            to: projection.center,
+            visibleFrame: visibleFrame,
+            tuning: GlassPillSpring.Tuning(response: 0.36, damping: 0.80),
+            midWayRiseScale: nil
+        ) { [weak self] in
+            guard let self else { return }
+            if projection.target != .free {
+                self.triggerDetentFeedback()
+            }
+            self.presentation.syncHoverLifecycle(
+                appState: self.appState,
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            )
+            self.syncIdleDimTimer()
+        }
+    }
+
+    private func triggerDetentFeedback() {
+        hapticPerformer()
+        presentation.isRimDetentLit = true
+        detentTask?.cancel()
+        detentTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled else { return }
+            self.presentation.isRimDetentLit = false
+            self.detentTask = nil
+        }
+    }
+
+    private func performCircleClick() {
+        wakeInkImmediately()
+        // If Full Menu was pinned, clicking outside or clicking closes? Keep click intuitive:
+        if presentation.hoverModel.isPinned && presentation.dropMode != .none {
+            unpinMenu()
+            return
+        }
+
+        let state = presentation.renderedState
+        if case .error = state {
+            presentation.isFixDropSuppressed.toggle()
+            presentation.syncHoverLifecycle(appState: appState, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            return
+        }
+
+        if !NotchCoordinator.isDictationFlowState(state) {
+            if presentation.activeModelStatus != nil {
+                presentation.isFixDropSuppressed.toggle()
+                presentation.syncHoverLifecycle(appState: appState, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                return
+            }
+            if presentation.meetingPhase == .detecting {
+                appState.acceptDetectedMeetingFromIndicator()
+                return
+            }
+            if let meetingState = presentation.meetingState {
+                switch meetingState {
+                case .error:
+                    presentation.isFixDropSuppressed.toggle()
+                    presentation.syncHoverLifecycle(appState: appState, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                    return
+                case .recording(_, _, let warning, _) where warning != nil:
+                    presentation.isFixDropSuppressed.toggle()
+                    presentation.syncHoverLifecycle(appState: appState, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                    return
+                case .recording:
+                    presentation.isMeetingMenuPinned.toggle()
+                    presentation.dropMode = presentation.isMeetingMenuPinned ? .meetingMenu : .none
+                    presentation.isHoverDropRequested = presentation.isMeetingMenuPinned
+                    presentation.syncHoverLifecycle(appState: appState, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                    setOutsideClickMonitorInstalled(presentation.isMeetingMenuPinned)
+                    syncPanelMouseAcceptance()
+                    return
+                case .saving, .saved:
+                    appState.openActiveMeetingInMainWindow()
+                    return
+                case .starting:
+                    return
+                }
+            }
+        }
+
+        // Dictation states
+        switch state {
+        case .idle, .done, .notice, .hotMic, .error:
+            AnalyticsManager.shared.recordGlassCircleClickDictate(action: "start")
+            Task { @MainActor [weak self] in
+                await self?.appState.startHandsFreeDictationFromIndicator()
+            }
+        case .recording, .command(.listening):
+            if presentation.isLocked {
+                AnalyticsManager.shared.recordGlassCircleClickDictate(action: "stop")
+                Task { @MainActor [weak self] in
+                    await self?.stopActiveDictationOrCommand()
+                }
+            } else {
+                AnalyticsManager.shared.recordGlassCircleClickDictate(action: "lock")
+                Task { @MainActor [weak self] in
+                    await self?.appState.lockCurrentRecording()
+                }
+            }
+        case .processing, .command(.thinking), .command(.result):
+            break
+        }
+    }
+
+    private func stopActiveDictationOrCommand() async {
+        switch coordinator.state {
+        case .command:
+            await appState.endCommandMode()
+        case .recording(let mode, _, _) where mode == .memo:
+            await appState.endMemo()
+        default:
+            await appState.endDictation()
+        }
+    }
+
+    private func openPinnedFullMenu() {
+        guard isActive else { return }
+        wakeInkImmediately()
+        presentation.dropMode = .fullMenu
+        presentation.isHoverDropRequested = true
+        presentation.isMeetingMenuPinned = false
+        let content = presentation.rootMenuContent(isFullMenu: true)
+        presentation.hoverModel.open(content, pinned: true)
+        setOutsideClickMonitorInstalled(true)
+        syncPanelMouseAcceptance()
+    }
+
+    // MARK: - Reset & Position Placement
+
+    private func handleResetNotification(source: String) {
+        let wasVisible = panel?.isVisible == true && presentation.isPresented
+        let startRect = currentCircleScreenRect()
+        let startCenter = CGPoint(x: startRect.midX, y: startRect.midY)
+        let startDisplayID = currentScreenDisplayID
+
+        appState.settingsManager.resetGlassCirclePosition(postNotification: false)
+        unpinMenu()
+
+        guard isActive else { return }
+        let targetScreen = resolvedTargetScreen()
+        let visible = targetScreen?.visibleFrame ?? presentation.visibleFrame
+        let targetDisplayID = targetScreen?.displayID
+        currentScreenDisplayID = targetDisplayID
+        let homeCenter = GlassCircleGeometry.center(
+            normalized: GlassCircleGeometry.defaultNormalizedPosition,
+            visibleFrame: visible
+        )
+
+        guard wasVisible, let panel else {
+            placePanelAtStoredPosition()
+            return
+        }
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let sameDisplay = (startDisplayID == nil || targetDisplayID == nil || startDisplayID == targetDisplayID)
+        springTask?.cancel()
+        springTask = nil
+
+        if reduceMotion {
+            springTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                withAnimation(.linear(duration: 0.11)) {
+                    self.presentation.resetOpacityOverride = 0
+                }
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled else { return }
+                self.applyCircleCenter(homeCenter, visibleFrame: visible, panel: panel)
+                withAnimation(.linear(duration: 0.11)) {
+                    self.presentation.resetOpacityOverride = 1
+                }
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled else { return }
+                self.presentation.resetOpacityOverride = nil
+                self.springTask = nil
+            }
+            return
+        }
+
+        if sameDisplay {
+            animateSpring(
+                from: startCenter,
+                initialVelocity: .zero,
+                to: homeCenter,
+                visibleFrame: visible,
+                tuning: GlassPillSpring.Tuning(response: 0.50, damping: 0.86),
+                midWayRiseScale: 1.04
+            ) { [weak self] in
+                self?.presentation.resetScaleOverride = nil
+            }
+        } else {
+            springTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                withAnimation(.easeOut(duration: 0.12)) {
+                    self.presentation.resetOpacityOverride = 0
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                self.presentation.resetScaleOverride = 0.84
+                self.applyCircleCenter(homeCenter, visibleFrame: visible, panel: panel)
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.72)) {
+                    self.presentation.resetOpacityOverride = 1
+                    self.presentation.resetScaleOverride = 1.0
+                }
+                try? await Task.sleep(for: .milliseconds(240))
+                guard !Task.isCancelled else { return }
+                self.presentation.resetOpacityOverride = nil
+                self.presentation.resetScaleOverride = nil
+                self.springTask = nil
+            }
+        }
+    }
+
+    private func animateSpring(
+        from start: CGPoint,
+        initialVelocity: CGPoint,
+        to target: CGPoint,
+        visibleFrame: CGRect,
+        tuning: GlassPillSpring.Tuning,
+        midWayRiseScale: CGFloat?,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        springTask?.cancel()
+        springTask = Task { @MainActor [weak self] in
+            guard let self, let panel = self.panel else { return }
+            var sx = GlassPillSpring(value: Double(start.x), velocity: Double(initialVelocity.x))
+            var sy = GlassPillSpring(value: Double(start.y), velocity: Double(initialVelocity.y))
+            let totalDist = max(1, hypot(target.x - start.x, target.y - start.y))
+            let stepDt = 1.0 / 60.0
+            let maxFrames = 180
+
+            for _ in 0..<maxFrames {
+                guard !Task.isCancelled else { return }
+                sx.step(toward: Double(target.x), tuning, dt: stepDt)
+                sy.step(toward: Double(target.y), tuning, dt: stepDt)
+                let nowPoint = CGPoint(x: sx.value, y: sy.value)
+                self.applyCircleCenter(nowPoint, visibleFrame: visibleFrame, panel: panel)
+                if let peak = midWayRiseScale {
+                    let covered = hypot(nowPoint.x - start.x, nowPoint.y - start.y) / totalDist
+                    let t = min(max(covered, 0), 1)
+                    self.presentation.resetScaleOverride = 1 + (peak - 1) * CGFloat(sin(t * .pi))
+                }
+                let settledX = abs(Double(target.x) - sx.value) < 0.25 && abs(sx.velocity) < 2.0
+                let settledY = abs(Double(target.y) - sy.value) < 0.25 && abs(sy.velocity) < 2.0
+                if settledX && settledY { break }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            guard !Task.isCancelled else { return }
+            self.applyCircleCenter(target, visibleFrame: visibleFrame, panel: panel)
+            self.presentation.resetScaleOverride = nil
+            self.springTask = nil
+            onComplete()
+        }
+    }
+
+    private func resolvedTargetScreen() -> NSScreen? {
+        let screens = NSScreen.screens
+        let fallback = IndicatorOverlayWindowSupport.resolveTargetScreen(
+            pinnedDisplayId: appState.settingsManager.pinnedDisplayId
+        )
+        guard let targetID = GlassCircleDisplayTarget.resolve(
+            availableDisplayIDs: screens.map { Int($0.displayID) },
+            pinnedDisplayId: appState.settingsManager.pinnedDisplayId,
+            storedDisplayId: appState.settingsManager.glassCircleDisplayID,
+            fallbackDisplayID: fallback.map { Int($0.displayID) }
+        ) else {
+            return fallback
+        }
+        return screens.first(where: { Int($0.displayID) == targetID }) ?? fallback
+    }
+
+    private func screenContaining(point: CGPoint) -> NSScreen? {
+        NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) })
+    }
+
+    private func activeDragScreen(forScreenPoint point: CGPoint) -> NSScreen? {
+        if let pinnedID = appState.settingsManager.pinnedDisplayId,
+           let pinnedScreen = NSScreen.screens.first(where: { Int($0.displayID) == pinnedID }) {
+            return pinnedScreen
+        }
+        return screenContaining(point: point) ?? resolvedTargetScreen()
+    }
+
+    private func placePanelAtStoredPosition() {
+        guard let screen = resolvedTargetScreen() else { return }
+        currentScreenDisplayID = screen.displayID
+        let visible = screen.visibleFrame
+        let norm = appState.settingsManager.glassCirclePosition
+        let center = GlassCircleGeometry.center(normalized: norm, visibleFrame: visible)
+        if let panel {
+            applyCircleCenter(center, visibleFrame: visible, panel: panel)
+        } else {
+            let origin = GlassCircleGeometry.panelOrigin(forCircleCenter: center)
+            let circleRect = GlassCircleGeometry.circleFrameOnScreen(panelOrigin: origin)
+            updateDropPlacement(circleCenter: CGPoint(x: circleRect.midX, y: circleRect.midY), visibleFrame: visible, origin: origin, circleRect: circleRect)
+        }
+    }
+
+    private func applyCircleCenter(_ center: CGPoint, visibleFrame: CGRect, panel: GlassCirclePanel) {
+        let origin = GlassCircleGeometry.panelOrigin(forCircleCenter: center)
+        if abs(panel.frame.origin.x - origin.x) > 0.25 || abs(panel.frame.origin.y - origin.y) > 0.25 {
+            panel.setFrameOrigin(origin)
+        }
+        let actualOrigin = panel.frame.origin
+        let circleRect = GlassCircleGeometry.circleFrameOnScreen(panelOrigin: actualOrigin)
+        updateDropPlacement(circleCenter: CGPoint(x: circleRect.midX, y: circleRect.midY), visibleFrame: visibleFrame, origin: actualOrigin, circleRect: circleRect)
+        syncCommandReplyPanel()
+    }
+
+    private func updateDropPlacement(
+        circleCenter: CGPoint,
+        visibleFrame: CGRect,
+        origin: CGPoint,
+        circleRect: CGRect
+    ) {
+        presentation.visibleFrame = visibleFrame
+        presentation.panelOrigin = origin
+        presentation.circleFrameOnScreen = circleRect
+        presentation.edge = GlassCircleDropLayout.edge(circleCenter: circleCenter, visibleFrame: visibleFrame)
+        presentation.lean = GlassCircleDropLayout.lean(circleCenter: circleCenter, visibleFrame: visibleFrame)
+    }
+
+    private func currentCircleScreenRect() -> CGRect {
+        if let panel, panel.isVisible {
+            return GlassCircleGeometry.circleFrameOnScreen(panelOrigin: panel.frame.origin)
+        }
+        let visible = resolvedTargetScreen()?.visibleFrame ?? presentation.visibleFrame
+        let center = GlassCircleGeometry.center(normalized: appState.settingsManager.glassCirclePosition, visibleFrame: visible)
+        let origin = GlassCircleGeometry.panelOrigin(forCircleCenter: center)
+        return GlassCircleGeometry.circleFrameOnScreen(panelOrigin: origin)
+    }
+
+    private func topLeftPointInPanel(fromScreen screenPoint: CGPoint, panelFrame: CGRect) -> CGPoint {
+        CGPoint(
+            x: screenPoint.x - panelFrame.minX,
+            y: GlassCircleMetrics.panelSize.height - (screenPoint.y - panelFrame.minY)
+        )
+    }
+
+    // MARK: - Idle Dim, Fullscreen & Command Reply Popover
+
+    private func wakeInkImmediately() {
+        idleDimTask?.cancel()
+        idleDimTask = nil
+        if presentation.isInkDimmed {
+            presentation.isInkDimmed = false
+        }
+        syncIdleDimTimer()
+    }
+
+    private func syncIdleDimTimer() {
+        if presentation.hasActiveWorkOrOverlay {
+            idleDimTask?.cancel()
+            idleDimTask = nil
+            if presentation.isInkDimmed {
+                presentation.isInkDimmed = false
+            }
+            return
+        }
+        guard !presentation.isInkDimmed, idleDimTask == nil else { return }
+        idleDimTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled else { return }
+            self.idleDimTask = nil
+            if !self.presentation.hasActiveWorkOrOverlay {
+                self.presentation.isInkDimmed = true
+            }
+        }
+    }
+
+    private func refreshFullscreenVisibility() {
+        let onTop = FullScreenFrontmostDetector.isFullScreenAppOnTop() == true
+        let hidden = onTop && !presentation.hasActiveWorkOrOverlay
+        if presentation.fullscreenIdleHidden != hidden {
+            withAnimation(.easeOut(duration: 0.20)) {
+                presentation.fullscreenIdleHidden = hidden
+            }
+        }
+    }
+
+    private func syncCommandReplyPanel() {
+        guard isActive,
+              presentation.isPresented,
+              case .command(.result) = presentation.renderedState,
+              case .reply(let agentName, _, let replyText, let itemId, let success, let isLong) = coordinator.commandAgentActivity,
+              let anchor = indicatorAnchor() else {
+            hideCommandReplyPanel()
+            return
+        }
+
+        let card = GlassCircleCommandReplyContainerView(
+            agentName: agentName,
+            replyText: replyText,
+            success: success,
+            isLong: isLong,
+            onCopy: { [coordinator] in coordinator.onCopyCommandReply?() },
+            onPaste: { [coordinator] in coordinator.onPasteCommandReply?() },
+            onOpen: { [coordinator] in coordinator.onOpenCommandReply?(itemId) },
+            onDismiss: { [coordinator] in coordinator.onDismissCommandReply?() },
+            onHoverChange: { [coordinator] hovered in coordinator.setCommandReplyHovered(hovered) }
+        )
+        let panel: NonActivatingPillPanel
+        if let existing = replyPanel {
+            panel = existing
+            replyHostingView?.rootView = card
+        } else {
+            let p = NonActivatingPillPanel(
+                contentRect: .zero,
+                styleMask: [.nonactivatingPanel, .borderless],
+                backing: .buffered,
+                defer: false
+            )
+            p.isFloatingPanel = true
+            p.level = IndicatorOverlayWindowSupport.calloutWindowLevel
+            p.hidesOnDeactivate = false
+            p.isReleasedWhenClosed = false
+            p.backgroundColor = .clear
+            p.isOpaque = false
+            p.hasShadow = false
+            p.sharingType = .none
+            p.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
+            let h = FirstMouseHostingView(rootView: card)
+            p.contentView = h
+            replyPanel = p
+            replyHostingView = h
+            panel = p
+        }
+
+        let fitted = replyHostingView?.fittingSize ?? CGSize(width: 340, height: 140)
+        let bleed: CGFloat = 10
+        let cardSize = CGSize(width: max(180, ceil(fitted.width) - bleed * 2), height: max(60, ceil(fitted.height) - bleed * 2))
+        let screen = screenContaining(point: CGPoint(x: anchor.rect.midX, y: anchor.rect.midY)) ?? resolvedTargetScreen()
+        let clampRect = (screen?.visibleFrame ?? presentation.visibleFrame).insetBy(dx: 8, dy: 8)
+        let origin = FloatingTooltipPlacement.cardOrigin(
+            cardSize: cardSize,
+            anchor: anchor.rect,
+            edge: anchor.edge,
+            clampRect: clampRect,
+            gap: 8
+        )
+        let frame = CGRect(
+            x: origin.x - bleed,
+            y: origin.y - bleed,
+            width: ceil(fitted.width),
+            height: ceil(fitted.height)
+        )
+        panel.setFrame(frame, display: true)
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func hideCommandReplyPanel() {
+        replyPanel?.orderOut(nil)
+        replyPanel?.close()
+        replyPanel = nil
+        replyHostingView = nil
+    }
+
+    // MARK: - Accessibility
+
+    private func updateAccessibilityMetadata() {
+        guard let discEventView else { return }
+        let stateDescription: String = {
+            if let meeting = presentation.meetingState, !NotchCoordinator.isDictationFlowState(presentation.renderedState) {
+                switch meeting {
+                case .starting: return "Starting meeting"
+                case .recording(_, let isPaused, _, _): return isPaused ? "Meeting paused" : "Recording meeting"
+                case .saving: return "Saving meeting"
+                case .saved: return "Meeting saved"
+                case .error(let msg, _, _): return "Meeting problem: \(msg)"
+                }
+            }
+            switch presentation.renderedState {
+            case .idle: return "Ready"
+            case .recording(let m, _, _):
+                return m == .memo ? "Listening for memo" : "Listening for dictation"
+            case .processing: return "Transcribing"
+            case .done: return "Done"
+            case .error(let msg, _): return "Problem: \(msg)"
+            case .command(.listening): return "Listening for command"
+            case .command(.thinking): return "Thinking"
+            case .command(.result): return "Command ready"
+            case .notice(let n): return n.title
+            case .hotMic: return "Hot mic active"
+            }
+        }()
+        let modelClause = presentation.vendor.displayName.map { "\(presentation.activeModelName) by \($0)" } ?? presentation.activeModelName
+        let pinClause = appState.settingsManager.glassCirclePositionPinned ? " Position pinned." : ""
+        discEventView.setAccessibilityLabel("Resonant. \(stateDescription). \(modelClause), \(presentation.micName).\(pinClause)")
+
+        var actions: [NSAccessibilityCustomAction] = []
+        let isRecordingDictation = NotchCoordinator.isDictationFlowState(presentation.renderedState)
+        actions.append(NSAccessibilityCustomAction(name: isRecordingDictation ? "Stop dictation" : "Start dictation") { [weak self] in
+            self?.performCircleClick()
+            return true
+        })
+        actions.append(NSAccessibilityCustomAction(name: "Show menu") { [weak self] in
+            self?.openPinnedFullMenu()
+            return true
+        })
+        let isCapturingMeeting = presentation.meetingState?.isCapturing == true
+        actions.append(NSAccessibilityCustomAction(name: isCapturingMeeting ? "Stop meeting" : "Record meeting") { [weak self] in
+            guard let self else { return false }
+            Task { @MainActor in
+                if isCapturingMeeting {
+                    await self.appState.stopMeetingRecording()
+                } else {
+                    await self.appState.startMeetingRecording(startOrigin: .quickStart)
+                }
+            }
+            return true
+        })
+
+        if !appState.settingsManager.glassCirclePositionPinned {
+            let placements: [(String, GlassCircleGeometry.SnapTarget)] = [
+                ("Move to Top Left", .topLeft),
+                ("Move to Top Right", .topRight),
+                ("Move to Bottom Left", .bottomLeft),
+                ("Move to Bottom Right", .bottomRight),
+                ("Move to Bottom Center", .bottomCenter),
+            ]
+            for (title, snap) in placements {
+                actions.append(NSAccessibilityCustomAction(name: title) { [weak self] in
+                    guard let self,
+                          let panel = self.panel,
+                          !self.appState.settingsManager.glassCirclePositionPinned else {
+                        return false
+                    }
+                    let screen = self.resolvedTargetScreen()
+                    let visible = screen?.visibleFrame ?? self.presentation.visibleFrame
+                    let norm = GlassCircleGeometry.normalized(for: snap)
+                    let center = GlassCircleGeometry.center(normalized: norm, visibleFrame: visible)
+                    self.appState.settingsManager.glassCirclePosition = norm
+                    let pinnedConnected = self.appState.settingsManager.pinnedDisplayId.map { id in
+                        NSScreen.screens.contains { Int($0.displayID) == id }
+                    } ?? false
+                    if let screen, !pinnedConnected {
+                        self.appState.settingsManager.glassCircleDisplayID = Int(screen.displayID)
+                    }
+                    self.applyCircleCenter(center, visibleFrame: visible, panel: panel)
+                    return true
+                })
+            }
+        }
+        discEventView.setAccessibilityCustomActions(actions)
+    }
+
+    private func announceStateChangeIfNeeded() {
+        let message: String? = {
+            if let meeting = presentation.meetingState, !NotchCoordinator.isDictationFlowState(presentation.renderedState) {
+                switch meeting {
+                case .starting: return "Starting meeting recording"
+                case .recording(_, let isPaused, _, _): return isPaused ? "Meeting paused" : "Recording meeting"
+                case .saving: return "Saving meeting"
+                case .saved(_, let words, _): return words > 0 ? "Meeting saved" : "Meeting ended, no speech captured"
+                case .error(let msg, _, _): return "Meeting problem: \(msg)"
+                }
+            }
+            switch presentation.renderedState {
+            case .recording(let mode, _, _):
+                return mode == .memo ? "Recording memo" : "Dictation started"
+            case .processing:
+                return "Transcribing"
+            case .done(let text):
+                return !text.isEmpty ? "Dictation inserted" : "Done"
+            case .error(let msg, _):
+                return "Dictation error: \(msg)"
+            case .command(.listening):
+                return "Listening for command"
+            case .command(.thinking):
+                return "Running command"
+            default:
+                return nil
+            }
+        }()
+        let key = message ?? ""
+        guard key != lastAnnouncedVoiceOverKey else { return }
+        lastAnnouncedVoiceOverKey = key
+        if let message {
+            VoiceOverAnnouncer.shared.announce(message)
+        }
+    }
+
+    // MARK: - Observers & Cleanup
+
+    private func installNotificationObservers() {
+        let resetObs = NotificationCenter.default.addObserver(
+            forName: .glassCirclePositionResetRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let source = (notification.object as? String) ?? "notification"
+            Task { @MainActor [weak self] in
+                if source != "menu_bar" && source != "settings" {
+                    AnalyticsManager.shared.recordGlassCircleReset(source: source)
+                }
+                self?.handleResetNotification(source: source)
+            }
+        }
+        appObserverTokens.append(resetObs)
+
+        let activeAppObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshFullscreenVisibility() }
+        }
+        let activeSpaceObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshFullscreenVisibility() }
+        }
+        fullscreenObserverTokens = [activeAppObs, activeSpaceObs]
+    }
+
+    private func removeNotificationObservers() {
+        for token in appObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        appObserverTokens.removeAll()
+        for token in fullscreenObserverTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        fullscreenObserverTokens.removeAll()
+    }
+
+    private func cancelAllTasks() {
+        flyThroughTask?.cancel()
+        flyThroughTask = nil
+        detentTask?.cancel()
+        detentTask = nil
+        idleDimTask?.cancel()
+        idleDimTask = nil
+        springTask?.cancel()
+        springTask = nil
+        cancelBannerTasks()
+        modelReadyTask?.cancel()
+        modelReadyTask = nil
+        cancelWhisperMorph()
+    }
+
+    private func isProcessingState(_ state: NotchOverlayState) -> Bool {
+        if case .processing = state { return true }
+        return false
+    }
+
+    private func isDoneState(_ state: NotchOverlayState) -> Bool {
+        switch state {
+        case .done, .command(.result): return true
+        default: return false
+        }
+    }
+
+    private func isErrorState(_ state: NotchOverlayState) -> Bool {
+        if case .error = state { return true }
+        return false
+    }
+}
+
+// MARK: - AppKit Hit-Testing & Event Views
+
+private final class GlassCircleDiscEventView: NSView {
+    var onLeftDown: ((NSEvent) -> Void)?
+    var onLeftDragged: ((NSEvent) -> Void)?
+    var onLeftUp: ((NSEvent) -> Void)?
+    var onRightDown: ((NSEvent) -> Void)?
+    var onAccessibilityPress: (() -> Bool)?
+
+    private var customAccessibilityActions: [NSAccessibilityCustomAction] = []
+    private var accessibilityTitle: String = "Resonant"
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        return hypot(local.x - center.x, local.y - center.y) <= GlassCircleMetrics.hitRadius ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onLeftDown?(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        onLeftDragged?(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onLeftUp?(event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onRightDown?(event)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    func setAccessibilityLabel(_ label: String) {
+        accessibilityTitle = label
+    }
+
+    func setAccessibilityCustomActions(_ actions: [NSAccessibilityCustomAction]) {
+        customAccessibilityActions = actions
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { accessibilityTitle }
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? { customAccessibilityActions }
+
+    override func accessibilityPerformPress() -> Bool {
+        onAccessibilityPress?() ?? false
+    }
+}
+
+private struct GlassCircleCommandReplyContainerView: View {
+    let agentName: String
+    let replyText: String
+    let success: Bool
+    let isLong: Bool
+    let onCopy: () -> Void
+    let onPaste: () -> Void
+    let onOpen: () -> Void
+    let onDismiss: () -> Void
+    let onHoverChange: (Bool) -> Void
+
+    var body: some View {
+        CommandReplyPillCard(
+            agentName: agentName,
+            replyText: replyText,
+            success: success,
+            isLong: isLong,
+            onCopy: onCopy,
+            onPaste: onPaste,
+            onOpen: onOpen,
+            onDismiss: onDismiss,
+            onHoverChange: onHoverChange
+        )
+        .frame(width: 320)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 0.094, green: 0.086, blue: 0.078).opacity(0.92))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 8, y: 3)
+        .padding(10)
+    }
+}

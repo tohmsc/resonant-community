@@ -7,6 +7,9 @@ protocol MeetingAudioSignalSource: Sendable {
     func currentValue() -> Bool
     var activeProcessBundleIDSignals: AsyncStream<[String]> { get }
     func currentActiveProcessBundleIDs() -> [String]
+    var activeOutputProcessBundleIDSignals: AsyncStream<[String]> { get }
+    func currentActiveOutputProcessBundleIDs() -> [String]
+    var supportsPerProcessAudioInspection: Bool { get }
 }
 
 extension MeetingAudioSignalSource {
@@ -16,6 +19,18 @@ extension MeetingAudioSignalSource {
 
     func currentActiveProcessBundleIDs() -> [String] {
         []
+    }
+
+    var activeOutputProcessBundleIDSignals: AsyncStream<[String]> {
+        AsyncStream { $0.finish() }
+    }
+
+    func currentActiveOutputProcessBundleIDs() -> [String] {
+        []
+    }
+
+    var supportsPerProcessAudioInspection: Bool {
+        false
     }
 }
 
@@ -40,17 +55,25 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     private var continuation: AsyncStream<Bool>.Continuation?
     private var runningUIDsContinuation: AsyncStream<[String]>.Continuation?
     private var activeProcessBundleIDsContinuation: AsyncStream<[String]>.Continuation?
+    private var activeOutputProcessBundleIDsContinuation: AsyncStream<[String]>.Continuation?
     private var lastEmittedValue = false
     private var systemDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var runningListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
     private var lastEmittedRunningUIDs: [String] = []
     private var lastEmittedActiveProcessBundleIDs: [String] = []
+    private var lastEmittedActiveOutputProcessBundleIDs: [String] = []
     private var isObservingProcessList = false
     private var pollTimer: DispatchSourceTimer?
 
     let signals: AsyncStream<Bool>
     let runningInputDeviceUIDSignals: AsyncStream<[String]>
     let activeProcessBundleIDSignals: AsyncStream<[String]>
+    let activeOutputProcessBundleIDSignals: AsyncStream<[String]>
+
+    var supportsPerProcessAudioInspection: Bool {
+        if #available(macOS 14.2, *) { return true }
+        return false
+    }
 
     init() {
         var stream: AsyncStream<Bool>!
@@ -74,9 +97,17 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             capturedProcessContinuation = continuation
         }
 
+        var outputProcessStream: AsyncStream<[String]>!
+        var capturedOutputProcessContinuation: AsyncStream<[String]>.Continuation!
+
+        outputProcessStream = AsyncStream<[String]>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            capturedOutputProcessContinuation = continuation
+        }
+
         signals = stream
         runningInputDeviceUIDSignals = uidsStream
         activeProcessBundleIDSignals = processStream
+        activeOutputProcessBundleIDSignals = outputProcessStream
 
         listenerQueue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
 
@@ -84,6 +115,7 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             continuation = capturedContinuation
             runningUIDsContinuation = capturedUIDsContinuation
             activeProcessBundleIDsContinuation = capturedProcessContinuation
+            activeOutputProcessBundleIDsContinuation = capturedOutputProcessContinuation
             installSystemDeviceListener()
             installProcessListListener()
             refreshObservedDevices(emitIfChanged: false)
@@ -116,6 +148,8 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         runningUIDsContinuation = nil
         activeProcessBundleIDsContinuation?.finish()
         activeProcessBundleIDsContinuation = nil
+        activeOutputProcessBundleIDsContinuation?.finish()
+        activeOutputProcessBundleIDsContinuation = nil
     }
 
     func currentValue() -> Bool {
@@ -134,6 +168,12 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     func currentActiveProcessBundleIDs() -> [String] {
         listenerQueue.sync {
             lastEmittedActiveProcessBundleIDs
+        }
+    }
+
+    func currentActiveOutputProcessBundleIDs() -> [String] {
+        listenerQueue.sync {
+            lastEmittedActiveOutputProcessBundleIDs
         }
     }
 
@@ -177,14 +217,19 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     }
 
     private func refreshActiveProcessBundleIDs(emitIfChanged: Bool) {
-        let activeProcesses = Self.activeInputProcessBundleIDs()
+        let active = Self.activeProcessBundleIDs()
         if emitIfChanged {
-            if activeProcesses != lastEmittedActiveProcessBundleIDs {
-                lastEmittedActiveProcessBundleIDs = activeProcesses
-                activeProcessBundleIDsContinuation?.yield(activeProcesses)
+            if active.input != lastEmittedActiveProcessBundleIDs {
+                lastEmittedActiveProcessBundleIDs = active.input
+                activeProcessBundleIDsContinuation?.yield(active.input)
+            }
+            if active.output != lastEmittedActiveOutputProcessBundleIDs {
+                lastEmittedActiveOutputProcessBundleIDs = active.output
+                activeOutputProcessBundleIDsContinuation?.yield(active.output)
             }
         } else {
-            lastEmittedActiveProcessBundleIDs = activeProcesses
+            lastEmittedActiveProcessBundleIDs = active.input
+            lastEmittedActiveOutputProcessBundleIDs = active.output
         }
     }
 
@@ -505,7 +550,29 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         excludingOwnPID: pid_t = ProcessInfo.processInfo.processIdentifier,
         excludingOwnBundleID: String? = Bundle.main.bundleIdentifier
     ) -> [String] {
-        guard #available(macOS 14.2, *) else { return [] }
+        activeProcessBundleIDs(
+            excludingOwnPID: excludingOwnPID,
+            excludingOwnBundleID: excludingOwnBundleID
+        ).input
+    }
+
+    /// Reads CoreAudio's per-process output status (macOS 14.2+, zero permissions, no audio capture)
+    /// and returns sorted bundle identifiers of other processes currently playing audio.
+    nonisolated static func activeOutputProcessBundleIDs(
+        excludingOwnPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        excludingOwnBundleID: String? = Bundle.main.bundleIdentifier
+    ) -> [String] {
+        activeProcessBundleIDs(
+            excludingOwnPID: excludingOwnPID,
+            excludingOwnBundleID: excludingOwnBundleID
+        ).output
+    }
+
+    nonisolated static func activeProcessBundleIDs(
+        excludingOwnPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        excludingOwnBundleID: String? = Bundle.main.bundleIdentifier
+    ) -> (input: [String], output: [String]) {
+        guard #available(macOS 14.2, *) else { return ([], []) }
         var listAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -519,7 +586,7 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             nil,
             &dataSize
         ) == noErr, dataSize > 0 else {
-            return []
+            return ([], [])
         }
 
         let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
@@ -532,16 +599,19 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             &dataSize,
             &processIDs
         ) == noErr else {
-            return []
+            return ([], [])
         }
 
         let excludedBundle = excludingOwnBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var results: Set<String> = []
+        var inputResults: Set<String> = []
+        var outputResults: Set<String> = []
         let actualCount = min(count, Int(dataSize) / MemoryLayout<AudioObjectID>.size)
 
         for index in 0..<actualCount {
             let objectID = processIDs[index]
-            guard processIsRunningInput(objectID) else { continue }
+            let isInput = processIsRunningInput(objectID)
+            let isOutput = processIsRunningOutput(objectID)
+            guard isInput || isOutput else { continue }
             if let pid = processPID(objectID), pid == excludingOwnPID {
                 continue
             }
@@ -558,16 +628,30 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
             if lowered == "com.resonance.resonant" || lowered.hasPrefix("com.resonance.") {
                 continue
             }
-            results.insert(bundleID)
+            if isInput { inputResults.insert(bundleID) }
+            if isOutput { outputResults.insert(bundleID) }
         }
 
-        return results.sorted()
+        return (inputResults.sorted(), outputResults.sorted())
     }
 
     @available(macOS 14.2, *)
     private nonisolated static func processIsRunningInput(_ objectID: AudioObjectID) -> Bool {
+        processIsRunning(objectID, selector: kAudioProcessPropertyIsRunningInput)
+    }
+
+    @available(macOS 14.2, *)
+    private nonisolated static func processIsRunningOutput(_ objectID: AudioObjectID) -> Bool {
+        processIsRunning(objectID, selector: kAudioProcessPropertyIsRunningOutput)
+    }
+
+    @available(macOS 14.2, *)
+    private nonisolated static func processIsRunning(
+        _ objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector
+    ) -> Bool {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningInput,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )

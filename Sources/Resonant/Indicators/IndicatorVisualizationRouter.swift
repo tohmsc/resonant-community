@@ -106,7 +106,11 @@ final class IndicatorVisualizationRouter {
         let activeStyle = settings.dictationIndicatorStyle
         let transfer = IndicatorModelTransferResolver.resolve(appState: appState)
         let learningSurface: LearningPromptSurface? = if coordinator.activeLearningPrompt != nil {
-            LearningPromptSurfaceRouter.resolve(style: activeStyle, notchHidden: settings.notchHidden)
+            LearningPromptSurfaceRouter.resolve(
+                style: activeStyle,
+                notchHidden: settings.notchHidden,
+                glassCircleEnabled: settings.glassCircleEnabled && settings.bottomPillLayout == .glass
+            )
         } else {
             nil
         }
@@ -215,6 +219,13 @@ final class IndicatorVisualizationRouter {
             _ = settings.overlayMode
             _ = settings.pinnedDisplayId
             _ = settings.bottomPillLayout
+            _ = settings.bottomPillPosition
+            _ = settings.glassPillClearGlass
+            _ = settings.glassCircleEnabled
+            _ = settings.glassCirclePosition
+            _ = settings.glassCircleDisplayID
+            _ = settings.glassCircleHideWhenIdle
+            _ = settings.glassCirclePositionPinned
             _ = settings.glassOrbSize
             _ = settings.glassOrbTint
             _ = settings.glassOrbOpacity
@@ -241,6 +252,8 @@ final class IndicatorVisualizationRouter {
             _ = coordinator.learningPromptSurface
             _ = coordinator.learningPromptCountdown
             _ = coordinator.isLearningPromptHovered
+            _ = coordinator.activePasteRecovery
+            _ = coordinator.activeModelStatus
             _ = coordinator.isMeetingRecording
             _ = coordinator.isHotMicActive
             _ = appState.meetingCompanionState.phase

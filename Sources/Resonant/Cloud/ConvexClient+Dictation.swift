@@ -118,6 +118,7 @@ extension ConvexClient {
         pauseAnnotatedTranscript: String? = nil,
         editExemplars: [DictationEditExemplar] = [],
         polishLevel: DictationPolishLevel = .clean,
+        forbiddenContextTerms: [String] = [],
         allowFreeUsage: Bool = false,
         expectedSessionID: UUID? = nil,
         attemptRunner: ((DictationCleanupRequest, CloudTextAttempt) async throws -> CloudTextResponse)? = nil
@@ -232,7 +233,8 @@ extension ConvexClient {
                     original: normalizedTranscript,
                     result: response.text,
                     profile: cleanupProfile,
-                    polishLevel: polishLevel
+                    polishLevel: polishLevel,
+                    forbiddenContextTerms: forbiddenContextTerms
                 )
                 guard sanitized.accepted, let sanitizedText = sanitized.text else {
                     let reason = sanitized.reason ?? "unknown"
@@ -373,6 +375,7 @@ extension ConvexClient {
         browserURL: String?,
         dictionaryTerms: [String],
         styleHint: String? = nil,
+        forbiddenContextTerms: [String] = [],
         expectedSessionID: UUID? = nil
     ) async -> DictationQualityRepairResult {
         // Both endpoints belong to one account: the one expected, or the one
@@ -489,7 +492,8 @@ extension ConvexClient {
             let sanitized = Self.sanitizeDictationCleanupResponse(
                 original: normalizedCandidate,
                 result: response.text,
-                profile: profile
+                profile: profile,
+                forbiddenContextTerms: forbiddenContextTerms
             )
             guard sanitized.accepted, let repairedText = sanitized.text else {
                 let reason = sanitized.reason ?? "unknown"
@@ -549,13 +553,15 @@ extension ConvexClient {
         original: String,
         result: String?,
         profile: CloudProcessingSupport.CleanupPromptProfile,
-        polishLevel: DictationPolishLevel = .clean
+        polishLevel: DictationPolishLevel = .clean,
+        forbiddenContextTerms: [String] = []
     ) -> CleanupSanitizationResult {
         let sanitized = CloudProcessingSupport.sanitizePostProcessingOutput(
             original: original,
             result: result,
             profile: profile,
-            polishLevel: polishLevel
+            polishLevel: polishLevel,
+            forbiddenContextTerms: forbiddenContextTerms
         )
         guard sanitized.accepted else {
             return CleanupSanitizationResult(

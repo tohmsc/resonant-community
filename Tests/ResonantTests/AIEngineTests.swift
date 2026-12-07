@@ -742,7 +742,6 @@ final class AIEngineTests: XCTestCase {
         let prevHotkeyTrigger = Defaults[.hotkeyTrigger]
         let prevHotkeyAlternateTriggers = Defaults[.hotkeyAlternateTriggers]
         let prevPrimedLanguages = Defaults[.primedLanguages]
-        let prevWorkspaceCloudUploadEnabled = Defaults[.workspaceCloudUploadEnabled]
         let store = InMemorySecretStore()
         let settings = SettingsManager(keychainAccess: store.keychainAccess)
         defer {
@@ -762,7 +761,6 @@ final class AIEngineTests: XCTestCase {
             Defaults[.hotkeyTrigger] = prevHotkeyTrigger
             Defaults[.hotkeyAlternateTriggers] = prevHotkeyAlternateTriggers
             Defaults[.primedLanguages] = prevPrimedLanguages
-            Defaults[.workspaceCloudUploadEnabled] = prevWorkspaceCloudUploadEnabled
         }
         await body(settings)
     }
@@ -962,6 +960,25 @@ final class AIEngineTests: XCTestCase {
             XCTAssertFalse(capabilities.localAIReachable)
             XCTAssertEqual(recordedPaths.withLock { $0 }, ["/v1/models"])
             XCTAssertFalse(AIEngineService.hasCachedProbeForTesting)
+        }
+    }
+
+    func testCleanupDictationStripsLeadingThinkBlocks() async {
+        XCTAssertEqual(
+            AIEngineService.strippingLeadingThinkBlocks("<think>reasoning here</think>\n\nHello Nik."),
+            "Hello Nik."
+        )
+        await withIsolatedSettings { settings in
+            settings.aiDictationCleanupEnabled = true
+            settings.aiProcessingMode = AIProcessingMode.apple.rawValue
+            let res = await AIEngineService.cleanupDictation(
+                transcript: "hello nik",
+                contextHint: nil,
+                dictionaryTerms: [],
+                settings: settings,
+                appleCleanupOverride: { _, _, _ in "<think>internal note</think>\nHello Nik." }
+            )
+            XCTAssertEqual(res?.text, "Hello Nik.")
         }
     }
 }

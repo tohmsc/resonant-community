@@ -1,0 +1,1325 @@
+import CTranscribe
+import Defaults
+import FluidAudio
+import Foundation
+import os
+
+enum CohereTranscribe2TranscriptStyle: Sendable, Equatable {
+    case clean
+    case verbatim
+
+    fileprivate var cValue: transcribe_transcript_style {
+        switch self {
+        case .clean: TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN
+        case .verbatim: TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM
+        }
+    }
+}
+
+enum CohereTranscribe2LoadError: LocalizedError, Equatable {
+    case corruptOrMissingFile(String)
+    case resourceUnavailable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .corruptOrMissingFile(let message), .resourceUnavailable(let message):
+            message
+        }
+    }
+}
+
+/// Wraps Cohere Transcribe 2 (`cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`)
+/// via `CTranscribe.framework` (transcribe.cpp Q8_0 GGUF on Metal GPU with CPU fallback).
+///
+/// Supports 14 languages with native language auto-detection, 10 ms word-level timestamps,
+/// verbatim/clean style controls, and energy-aware chunking for long audio.
+/// Isolated behind the standard `Transcriber` protocol so it can later be swapped to
+/// CoreML/ANE when upstream FluidAudio adds Cohere Transcribe 2 support.
+final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
+
+    enum Variant: String, CaseIterable, Sendable {
+        case nano
+        case large
+
+        var modelID: String {
+            switch self {
+            case .nano: "cohere-transcribe-2-nano-q8"
+            case .large: "cohere-transcribe-2-q8"
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .nano: "Cohere Transcribe 2 Nano"
+            case .large: "Cohere Transcribe 2"
+            }
+        }
+
+        var description: String {
+            switch self {
+            case .nano: "14 languages · auto-detect · 10 ms timings · Metal GPU · ~530 MB"
+            case .large: "14 languages · auto-detect · 10 ms timings · Metal GPU · ~2.4 GB"
+            }
+        }
+
+        var meetingDisplayName: String {
+            switch self {
+            case .nano: "Cohere Transcribe 2 Nano"
+            case .large: "Cohere Transcribe 2"
+            }
+        }
+
+        var meetingDescription: String {
+            switch self {
+            case .nano: "Fast 450M multilingual model with auto-detect and word timings across 14 languages."
+            case .large: "Highest-accuracy 2B Cohere model with auto-detect and word timings across 14 languages."
+            }
+        }
+
+        var downloadSizeText: String {
+            switch self {
+            case .nano: "~530 MB"
+            case .large: "~2.4 GB"
+            }
+        }
+
+        var modelURL: URL? {
+            switch self {
+            case .nano: URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano")
+            case .large: URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0")
+            }
+        }
+
+        var cacheFolderName: String {
+            switch self {
+            case .nano: "cohere-transcribe-2.0-nano-gguf"
+            case .large: "cohere-transcribe-2.0-gguf"
+            }
+        }
+
+        // Kept inline rather than in a `*Manifest.swift` file because these public
+        // GGUFs come directly from HuggingFace rather than the R2 mirror.
+        var manifest: ModelFileManifest {
+            switch self {
+            case .nano:
+                ModelFileManifest(
+                    repo: "handy-computer/cohere-transcribe-2.0-nano-gguf",
+                    revision: "e964315c3683c5c767418452ccce0819f455ac11",
+                    files: [
+                        .init(
+                            path: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+                            size: 527_797_280,
+                            sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+                        )
+                    ]
+                )
+            case .large:
+                ModelFileManifest(
+                    repo: "handy-computer/cohere-transcribe-2.0-gguf",
+                    revision: "c5ee570b152bafdede71a08da15a10526d889209",
+                    files: [
+                        .init(
+                            path: "cohere-transcribe-2.0-Q8_0.gguf",
+                            size: 2_352_361_856,
+                            sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
+                        )
+                    ]
+                )
+            }
+        }
+
+        var fileSpec: ModelFileManifest.File {
+            manifest.files[0]
+        }
+    }
+
+    static let supportedLanguages: Set<String> = [
+        "ar", "de", "el", "en", "es", "fr", "it",
+        "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    ]
+
+    static let shortClipAutoDetectThresholdSeconds: Double = 4.0
+    private static let leadingAttachedPunctuation: Set<Character> = [
+        ",", ".", "!", "?", ";", ":", ")", "]", "}", "%", "\u{2019}", "'",
+    ]
+    private static let log = Logger.resonant("CohereTranscribe2Adapter")
+
+    let variant: Variant
+    var id: String { variant.modelID }
+    var displayName: String { variant.displayName }
+    var description: String { variant.description }
+    var downloadSizeBytes: Int64 { variant.manifest.totalBytes }
+    var modelURL: URL? { variant.modelURL }
+    var supportedLanguageCodes: Set<String> { Self.supportedLanguages }
+    let supportsAutoLanguageDetection = true
+    let requiresDownload = true
+
+    private let lock = NSLock()
+    private var handle: CohereTranscribe2Handle?
+    private var loadTask: Task<CohereTranscribe2Handle, Error>?
+    private var loadGeneration: UInt64 = 0
+
+    init(variant: Variant) {
+        self.variant = variant
+    }
+
+    var isLoaded: Bool {
+        lock.withLock { handle?.isUsable == true }
+    }
+
+    var isDownloaded: Bool {
+        Self.isDownloaded(variant: variant)
+    }
+
+    var onDiskCacheBytes: Int64 {
+        let url = Self.modelFileURL(for: variant)
+        let partialURL = URL(fileURLWithPath: url.path + ".partial")
+        let present = ResumableModelDownloader.fileSize(url) + ResumableModelDownloader.fileSize(partialURL)
+        return min(present, downloadSizeBytes)
+    }
+
+    static func modelDirectory(for variant: Variant) -> URL {
+        MLModelConfigurationUtils.defaultModelsDirectory()
+            .appendingPathComponent(variant.cacheFolderName, isDirectory: true)
+    }
+
+    static func modelFileURL(for variant: Variant) -> URL {
+        modelDirectory(for: variant).appendingPathComponent(variant.fileSpec.path)
+    }
+
+    static func isDownloaded(variant: Variant) -> Bool {
+        let url = modelFileURL(for: variant)
+        return FileManager.default.fileExists(atPath: url.path)
+            && ResumableModelDownloader.fileSize(url) == variant.fileSpec.size
+    }
+
+    /// Downloads only the verified GGUF file without instantiating the runtime,
+    /// matching `CohereTranscribeAdapter` and `Qwen3AudioAdapter` so the
+    /// meeting tab downloader can prepare weights without double-loading them.
+    static func downloadFilesOnly(
+        variant: Variant,
+        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
+    ) async throws {
+        try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
+            onProgress(ModelDownloadProgress(fraction: 0, phase: .preparing))
+            let parentDir = MLModelConfigurationUtils.defaultModelsDirectory()
+            let dir = modelDirectory(for: variant)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            ModelCacheBackupExclusion.excludeDirectory(parentDir)
+            ModelCacheBackupExclusion.excludeDirectory(dir)
+
+            var downloader = ResumableModelDownloader(manifest: variant.manifest)
+            downloader.baseURLs = [ResumableModelDownloader.huggingFaceBaseURL]
+            try await downloader.download(to: dir) { completedBytes, totalBytes in
+                let fraction = totalBytes > 0 ? Double(completedBytes) / Double(totalBytes) : 0
+                onProgress(ModelDownloadProgress(fraction: min(fraction, 1), phase: .downloading))
+            }
+        }
+    }
+
+    static func loadHandle(variant: Variant, warmUp: Bool = true) async throws -> CohereTranscribe2Handle {
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
+        guard isDownloaded(variant: variant) else {
+            throw TranscriberError.notDownloaded
+        }
+        let modelURL = modelFileURL(for: variant)
+        let loadedHandle = try await CohereTranscribe2Handle.open(modelURL: modelURL)
+        do {
+            if warmUp {
+                try await Self.warmUp(handle: loadedHandle)
+            }
+            return loadedHandle
+        } catch {
+            loadedHandle.closeAsync()
+            throw error
+        }
+    }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
+        try await Self.downloadFilesOnly(variant: variant, onProgress: onProgress)
+        onProgress(ModelDownloadProgress(fraction: 1.0, phase: .downloading))
+    }
+
+    func load() async throws {
+        if isLoaded { return }
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
+        guard isDownloaded else { throw TranscriberError.notDownloaded }
+
+        let (task, generation): (Task<CohereTranscribe2Handle, Error>, UInt64) = lock.withLock {
+            if let existing = loadTask {
+                return (existing, loadGeneration)
+            }
+            loadGeneration &+= 1
+            let targetGeneration = loadGeneration
+            let variant = self.variant
+            let task = Task<CohereTranscribe2Handle, Error> {
+                try await Self.loadHandle(variant: variant, warmUp: true)
+            }
+            loadTask = task
+            return (task, targetGeneration)
+        }
+
+        do {
+            let loaded = try await task.value
+            var discard = false
+            lock.withLock {
+                if self.loadTask == task {
+                    self.loadTask = nil
+                }
+                if self.loadGeneration == generation && !AppTerminationGate.isTerminating && loaded.isUsable {
+                    self.handle = loaded
+                } else {
+                    discard = true
+                }
+            }
+            if discard {
+                loaded.closeAsync()
+                if !loaded.isUsable && !AppTerminationGate.isTerminating {
+                    throw CohereTranscribe2LoadError.resourceUnavailable("Cohere Transcribe 2 handle became unavailable during load.")
+                }
+                throw CancellationError()
+            }
+        } catch {
+            lock.withLock {
+                if self.loadTask == task {
+                    self.loadTask = nil
+                }
+            }
+            throw error
+        }
+    }
+
+    func transcribe(audioURL: URL, language: String? = nil) async throws -> String {
+        try await transcribeDetailed(audioURL: audioURL, language: language).text
+    }
+
+    func transcribe(audioSamples: [Float], language: String? = nil) async throws -> String {
+        try await transcribeDetailed(audioSamples: audioSamples, language: language).text
+    }
+
+    func transcribeDetailed(audioURL: URL, language: String? = nil) async throws -> DetailedTranscription {
+        if !isLoaded { try await load() }
+        let prepared = try TranscriberAudioSupport.preparedInput(from: audioURL)
+        return try await runTranscription(prepared: prepared, language: language)
+    }
+
+    func transcribeDetailed(audioSamples: [Float], language: String? = nil) async throws -> DetailedTranscription {
+        if !isLoaded { try await load() }
+        let prepared = try TranscriberAudioSupport.preparedInput(audioSamples)
+        return try await runTranscription(prepared: prepared, language: language)
+    }
+
+    func unload() {
+        let (taskToCancel, oldHandle): (Task<CohereTranscribe2Handle, Error>?, CohereTranscribe2Handle?) = lock.withLock {
+            loadGeneration &+= 1
+            let t = loadTask
+            let h = handle
+            loadTask = nil
+            handle = nil
+            return (t, h)
+        }
+        taskToCancel?.cancel()
+        oldHandle?.closeAsync()
+    }
+
+    func purgeDownloadedModel() {
+        unload()
+        Self.log.info("Purging Cohere Transcribe 2 (\(self.variant.rawValue, privacy: .public)) cache")
+        try? FileManager.default.removeItem(at: Self.modelDirectory(for: variant))
+    }
+
+    // MARK: - Transcription
+
+    private static func warmUp(handle: CohereTranscribe2Handle) async throws {
+        try Task.checkCancellation()
+        let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
+        do {
+            _ = try await handle.transcribe(
+                samples: silence,
+                languageHint: "en",
+                style: .clean
+            )
+        } catch is CancellationError {
+            if !handle.isUsable && !AppTerminationGate.isTerminating {
+                throw CohereTranscribe2LoadError.resourceUnavailable("Cohere Transcribe 2 failed backend warm-up.")
+            }
+            throw CancellationError()
+        } catch {
+            if !handle.isUsable {
+                throw CohereTranscribe2LoadError.resourceUnavailable(
+                    "Cohere Transcribe 2 failed backend warm-up: \(error.localizedDescription)"
+                )
+            }
+            log.debug("Cohere Transcribe 2 warm-up pass skipped: \(error.localizedDescription, privacy: .private)")
+        }
+        try Task.checkCancellation()
+    }
+
+    private func runTranscription(
+        prepared: TranscriberAudioSupport.PreparedInput,
+        language: String?
+    ) async throws -> DetailedTranscription {
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
+        guard let handle = lock.withLock({ handle }), handle.isUsable else {
+            unload()
+            throw TranscriberError.notLoaded
+        }
+
+        let rawDurationSeconds = Double(prepared.originalSampleCount) / Double(DictationAudioAnalyzer.sampleRate)
+        let hint = Self.resolvedLanguageHint(
+            language,
+            durationSeconds: rawDurationSeconds,
+            primedLanguages: Defaults[.primedLanguages]
+        )
+
+        let result: CohereTranscribe2Handle.Result
+        do {
+            result = try await handle.transcribe(
+                samples: prepared.preparedSamples,
+                languageHint: hint,
+                style: .clean
+            )
+        } catch {
+            if !handle.isUsable {
+                unload()
+            }
+            throw error
+        }
+
+        let effectiveLanguage = hint ?? result.detectedLanguage
+        let timings = Self.tokenTimings(from: result.words, language: effectiveLanguage)
+        return DetailedTranscription(
+            text: result.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(timings, for: prepared)
+        )
+    }
+
+    // MARK: - Pure Helpers
+
+    static func normalizedBaseLanguageCode(_ code: String?) -> String? {
+        guard let raw = code?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower == "auto" { return nil }
+        let base = lower.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? lower
+        return base.isEmpty ? nil : base
+    }
+
+    /// Resolves the language hint to pass to Cohere Transcribe 2.
+    /// Per CohereLabs/cohere-transcribe-2.0, auto-detect matches explicit prompting
+    /// on audio >= 4 s, while clips under 4 s benefit from an unambiguous primed hint.
+    static func resolvedLanguageHint(
+        _ language: String?,
+        durationSeconds: Double,
+        primedLanguages: [String]
+    ) -> String? {
+        if let explicit = normalizedBaseLanguageCode(language) {
+            return supportedLanguages.contains(explicit) ? explicit : nil
+        }
+        guard durationSeconds < shortClipAutoDetectThresholdSeconds else {
+            return nil
+        }
+        var uniqueSupported: [String] = []
+        for candidate in primedLanguages {
+            guard let normalized = normalizedBaseLanguageCode(candidate),
+                  supportedLanguages.contains(normalized),
+                  !uniqueSupported.contains(normalized)
+            else {
+                continue
+            }
+            uniqueSupported.append(normalized)
+        }
+        return uniqueSupported.count == 1 ? uniqueSupported[0] : nil
+    }
+
+    static func isCJKCharacter(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first else { return false }
+        switch scalar.value {
+        case 0x3000...0x303F,
+             0x3040...0x309F,
+             0x30A0...0x30FF,
+             0x3400...0x4DBF,
+             0x4E00...0x9FFF,
+             0xFF00...0xFFEF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func shouldInsertSpace(between previous: String, and next: String) -> Bool {
+        guard let prevLast = previous.last, let nextFirst = next.first else { return false }
+        if leadingAttachedPunctuation.contains(nextFirst) { return false }
+        if isCJKCharacter(prevLast) || isCJKCharacter(nextFirst) { return false }
+        return true
+    }
+
+    static func joinChunkTexts(_ parts: [String]) -> String {
+        var combined = ""
+        for raw in parts {
+            let part = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !part.isEmpty else { continue }
+            if shouldInsertSpace(between: combined, and: part) {
+                combined += " "
+            }
+            combined += part
+        }
+        return combined
+    }
+
+    static func tokenTimings(
+        from words: [CohereTranscribe2Handle.RawWord],
+        language _: String?
+    ) -> [TranscriptTokenTiming] {
+        guard !words.isEmpty else { return [] }
+        var result: [TranscriptTokenTiming] = []
+        result.reserveCapacity(words.count)
+        var lastTokenText = ""
+
+        for word in words {
+            let trimmed = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            let tokenText = shouldInsertSpace(between: lastTokenText, and: trimmed)
+                ? " \(trimmed)"
+                : trimmed
+            lastTokenText = trimmed
+
+            let start = max(0, word.startTime)
+            let end = max(start, word.endTime)
+            result.append(TranscriptTokenTiming(token: tokenText, startTime: start, endTime: end))
+        }
+        return result
+    }
+
+    static func rmsEnergy(of samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var sumSquares: Float = 0
+        for sample in samples {
+            sumSquares += sample * sample
+        }
+        return (sumSquares / Float(samples.count)).squareRoot()
+    }
+
+    /// Computes a safe restart offset when `transcribe_run` truncates or hits repetition.
+    /// Returns `nil` when no progress can safely advance past the decoded prefix.
+    static func truncationContinuationStartSample(
+        sliceCount: Int,
+        words: [CohereTranscribe2Handle.RawWord],
+        sampleRate: Int = 16_000
+    ) -> Int? {
+        guard !words.isEmpty, sliceCount > 0 else { return nil }
+        let maxEndSeconds = words.map(\.endTime).max() ?? 0
+        let nextSample = Int((max(0, maxEndSeconds) * Double(sampleRate)).rounded())
+        let minAdvance = sampleRate / 5      // 200 ms forward progress
+        let minRemaining = (sampleRate * 2) / 5 // 400 ms remaining tail worth decoding
+        guard nextSample >= minAdvance, sliceCount - nextSample >= minRemaining else {
+            return nil
+        }
+        return nextSample
+    }
+
+    /// Determines whether a truncated chunk that cannot continue from a usable timestamp
+    /// should fall back to midpoint bisection (>= 4 s ensures each half stays >= 2 s).
+    static func shouldBisectTruncatedChunk(
+        sliceCount: Int,
+        continuationStartSample: Int?,
+        sampleRate: Int = 16_000
+    ) -> Bool {
+        continuationStartSample == nil && sliceCount >= 4 * sampleRate
+    }
+
+    /// Splits audio exceeding `maxChunkSamples` at low-energy boundaries, balancing the
+    /// final split near the midpoint so no short unpadded tail chunk is produced.
+    static func splitAudioRanges(
+        samples: [Float],
+        maxChunkSamples: Int,
+        sampleRate: Int = 16_000
+    ) -> [Range<Int>] {
+        guard !samples.isEmpty else { return [] }
+        guard maxChunkSamples > 0, samples.count > maxChunkSamples else {
+            return [0..<samples.count]
+        }
+
+        let hopSamples = max(1, sampleRate / 20) // 50 ms RMS windows
+        let minChunkSamples = min(maxChunkSamples / 2, 2 * sampleRate)
+        let searchSpan = min(5 * sampleRate, max(hopSamples, maxChunkSamples / 4))
+        var ranges: [Range<Int>] = []
+        var start = 0
+
+        while start < samples.count {
+            let remaining = samples.count - start
+            if remaining <= maxChunkSamples {
+                ranges.append(start..<samples.count)
+                break
+            }
+
+            let windowLow: Int
+            let windowHigh: Int
+            if remaining <= 2 * maxChunkSamples {
+                let mid = start + remaining / 2
+                let halfSpan = max(hopSamples, searchSpan / 2)
+                windowLow = max(start + minChunkSamples, mid - halfSpan)
+                windowHigh = min(start + maxChunkSamples, samples.count - minChunkSamples, mid + halfSpan)
+            } else {
+                let hardEnd = min(samples.count - minChunkSamples, start + maxChunkSamples)
+                windowLow = max(start + minChunkSamples, hardEnd - searchSpan)
+                windowHigh = hardEnd
+            }
+
+            var bestSplit = min(windowHigh, start + maxChunkSamples)
+            if windowHigh - windowLow >= hopSamples {
+                var bestRMS = Float.greatestFiniteMagnitude
+                var windowStart = windowLow
+                while windowStart + hopSamples <= windowHigh {
+                    var sumSquares: Float = 0
+                    for idx in windowStart..<(windowStart + hopSamples) {
+                        let sample = samples[idx]
+                        sumSquares += sample * sample
+                    }
+                    let rms = (sumSquares / Float(hopSamples)).squareRoot()
+                    if rms < bestRMS {
+                        bestRMS = rms
+                        bestSplit = windowStart + hopSamples / 2
+                    }
+                    windowStart += hopSamples
+                }
+            }
+
+            let upperLimit = max(start + 1, samples.count - minChunkSamples)
+            let split = min(upperLimit, max(start + max(1, minChunkSamples), bestSplit))
+            ranges.append(start..<split)
+            start = split
+        }
+
+        return ranges
+    }
+}
+
+// MARK: - CTranscribe Runtime Handle
+
+/// Owns a loaded `transcribe_model` and `transcribe_session`, serializing all
+/// native load/compute/teardown onto a dedicated serial queue (required by transcribe.cpp 0.x).
+final class CohereTranscribe2Handle: @unchecked Sendable {
+
+    enum LifecycleState: Sendable, Equatable {
+        case initializing
+        case ready
+        case recovering
+        case failed
+        case closed
+    }
+
+    struct RawWord: Sendable, Equatable {
+        let text: String
+        let startTime: Double
+        let endTime: Double
+    }
+
+    struct Result: Sendable, Equatable {
+        let text: String
+        let detectedLanguage: String?
+        let words: [RawWord]
+        let wasTruncated: Bool
+    }
+
+    private final class AbortFlag: @unchecked Sendable {
+        private let aborted = OSAllocatedUnfairLock(initialState: false)
+        var isAborted: Bool { aborted.withLock { $0 } }
+        func abort() { aborted.withLock { $0 = true } }
+    }
+
+    private enum BackendFailure: Error {
+        case runtimeBackendError(String)
+    }
+
+    #if arch(arm64)
+    private static let defaultPreferGPU = true
+    #else
+    private static let defaultPreferGPU = false
+    #endif
+
+    private static let cLog = Logger.resonant("CTranscribe")
+    private static let log = Logger.resonant("CohereTranscribe2Handle")
+    private static let lastLogLevel = OSAllocatedUnfairLock<transcribe_log_level>(initialState: TRANSCRIBE_LOG_LEVEL_INFO)
+
+    private static let installLogSinkOnce: Void = {
+        let callback: transcribe_log_callback = { level, msg, _ in
+            guard let msg else { return }
+            let text = String(cString: msg).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            let effectiveLevel: transcribe_log_level
+            if level == TRANSCRIBE_LOG_LEVEL_CONT {
+                effectiveLevel = CohereTranscribe2Handle.lastLogLevel.withLock { $0 }
+            } else {
+                CohereTranscribe2Handle.lastLogLevel.withLock { $0 = level }
+                effectiveLevel = level
+            }
+            switch effectiveLevel {
+            case TRANSCRIBE_LOG_LEVEL_ERROR:
+                CohereTranscribe2Handle.cLog.error("\(text, privacy: .private)")
+            case TRANSCRIBE_LOG_LEVEL_WARN:
+                CohereTranscribe2Handle.cLog.warning("\(text, privacy: .private)")
+            default:
+                break
+            }
+        }
+        transcribe_log_set(callback, nil)
+    }()
+
+    private let modelURL: URL
+    private let computeQueue = DispatchQueue(label: "com.resonant.cohere2.compute", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
+    private let lifecycleState = OSAllocatedUnfairLock<LifecycleState>(initialState: .initializing)
+    private let activeAbortFlag = OSAllocatedUnfairLock<AbortFlag?>(initialState: nil)
+    private let terminationObserverLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    private var model: OpaquePointer?
+    private var session: OpaquePointer?
+    private var activeBackendRequest: transcribe_backend_request = TRANSCRIBE_BACKEND_AUTO
+    private var effectiveMaxAudioMs: Int64 = 0
+
+    var isUsable: Bool {
+        guard !AppTerminationGate.isTerminating else { return false }
+        return lifecycleState.withLock { $0 == .ready || $0 == .recovering }
+    }
+
+    static func open(modelURL: URL) async throws -> CohereTranscribe2Handle {
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
+        _ = Self.installLogSinkOnce
+        let handle = CohereTranscribe2Handle(deferredInitModelURL: modelURL)
+        try await handle.initializeOnComputeQueue()
+        return handle
+    }
+
+    private init(deferredInitModelURL modelURL: URL) {
+        self.modelURL = modelURL
+        self.computeQueue.setSpecific(key: queueKey, value: ())
+    }
+
+    deinit {
+        if let observerID = terminationObserverLock.withLock({ id -> UUID? in
+            let current = id
+            id = nil
+            return current
+        }) {
+            AppTerminationGate.unregisterTeardownObserver(observerID)
+        }
+        lifecycleState.withLock { $0 = .closed }
+        freeNativeHandles()
+    }
+
+    func closeAsync() {
+        let observerID: UUID? = terminationObserverLock.withLock { id in
+            let current = id
+            id = nil
+            return current
+        }
+        if let observerID {
+            AppTerminationGate.unregisterTeardownObserver(observerID)
+        }
+        lifecycleState.withLock { $0 = .closed }
+        activeAbortFlag.withLock { $0 }?.abort()
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            freeNativeHandles()
+        } else {
+            computeQueue.async { [self] in
+                self.freeNativeHandles()
+            }
+        }
+    }
+
+    /// Synchronously aborts any active compute and frees native ggml/Metal resources on
+    /// `computeQueue` before process `exit()` tears down C++ static destructors.
+    func closeSynchronously(timeout: DispatchTimeInterval = .seconds(3)) -> Bool {
+        let observerID: UUID? = terminationObserverLock.withLock { id in
+            let current = id
+            id = nil
+            return current
+        }
+        if let observerID {
+            AppTerminationGate.unregisterTeardownObserver(observerID)
+        }
+        lifecycleState.withLock { $0 = .closed }
+        activeAbortFlag.withLock { $0 }?.abort()
+
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            freeNativeHandles()
+            return true
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        computeQueue.async { [self] in
+            self.freeNativeHandles()
+            semaphore.signal()
+        }
+        return semaphore.wait(timeout: .now() + timeout) == .success
+    }
+
+    func transcribe(
+        samples: [Float],
+        languageHint: String?,
+        style: CohereTranscribe2TranscriptStyle
+    ) async throws -> Result {
+        guard !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
+        guard !samples.isEmpty else {
+            return Result(text: "", detectedLanguage: nil, words: [], wasTruncated: false)
+        }
+
+        let abortFlag = AbortFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                computeQueue.async {
+                    do {
+                        let output = try self.runOnComputeQueue(
+                            samples: samples,
+                            languageHint: languageHint,
+                            transcriptStyle: style.cValue,
+                            abortFlag: abortFlag
+                        )
+                        continuation.resume(returning: output)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            abortFlag.abort()
+        }
+    }
+
+    // MARK: - Queue-Confined Native Access
+
+    private func initializeOnComputeQueue() async throws {
+        // Register before dispatching so a quit during load still drains computeQueue cleanly.
+        let observerID = AppTerminationGate.registerTeardownObserver { [weak self] in
+            self?.closeSynchronously(timeout: .seconds(3)) ?? true
+        }
+        let installed = terminationObserverLock.withLock { current -> Bool in
+            guard lifecycleState.withLock({ $0 != .closed }) && !AppTerminationGate.isTerminating else {
+                return false
+            }
+            current = observerID
+            return true
+        }
+        if !installed {
+            AppTerminationGate.unregisterTeardownObserver(observerID)
+            throw CancellationError()
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            computeQueue.async {
+                do {
+                    guard !AppTerminationGate.isTerminating,
+                          self.lifecycleState.withLock({ $0 != .closed })
+                    else {
+                        self.freeNativeHandles()
+                        throw CancellationError()
+                    }
+                    try self.loadModelAndSession(preferringGPU: Self.defaultPreferGPU)
+                    if AppTerminationGate.isTerminating || self.lifecycleState.withLock({ $0 == .closed }) {
+                        self.freeNativeHandles()
+                        throw CancellationError()
+                    }
+                    continuation.resume(returning: ())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func freeNativeHandles() {
+        if let existingSession = session {
+            transcribe_set_abort_callback(existingSession, nil, nil)
+            transcribe_session_free(existingSession)
+            session = nil
+        }
+        if let existingModel = model {
+            transcribe_model_free(existingModel)
+            model = nil
+        }
+    }
+
+    private func loadModelAndSession(preferringGPU: Bool) throws {
+        freeNativeHandles()
+
+        let candidates: [transcribe_backend_request] = preferringGPU
+            ? [TRANSCRIBE_BACKEND_AUTO, TRANSCRIBE_BACKEND_CPU_ACCEL, TRANSCRIBE_BACKEND_CPU]
+            : [TRANSCRIBE_BACKEND_CPU_ACCEL, TRANSCRIBE_BACKEND_CPU]
+
+        var loadedModel: OpaquePointer?
+        var resolvedBackend = TRANSCRIBE_BACKEND_CPU
+        var lastError: Error?
+
+        for backend in candidates {
+            if AppTerminationGate.isTerminating || lifecycleState.withLock({ $0 == .closed }) {
+                throw CancellationError()
+            }
+            var loadParams = transcribe_model_load_params()
+            transcribe_model_load_params_init(&loadParams)
+            loadParams.backend = backend
+
+            var candidateModel: OpaquePointer?
+            let status = modelURL.path.withCString { cPath in
+                transcribe_model_load_file(cPath, &loadParams, &candidateModel)
+            }
+            if status == TRANSCRIBE_OK, let candidateModel {
+                loadedModel = candidateModel
+                resolvedBackend = backend
+                break
+            }
+            if let candidateModel {
+                transcribe_model_free(candidateModel)
+            }
+            let message = Self.statusDescription(status)
+            switch status {
+            case TRANSCRIBE_ERR_GGUF,
+                 TRANSCRIBE_ERR_FILE_NOT_FOUND,
+                 TRANSCRIBE_ERR_UNSUPPORTED_ARCH,
+                 TRANSCRIBE_ERR_UNSUPPORTED_VARIANT:
+                throw CohereTranscribe2LoadError.corruptOrMissingFile(
+                    "Cohere Transcribe 2 model file is invalid or missing (\(message))."
+                )
+            case TRANSCRIBE_ERR_BACKEND:
+                lastError = CohereTranscribe2LoadError.resourceUnavailable(
+                    "Cohere Transcribe 2 compute backend unavailable (\(message))."
+                )
+                Self.log.warning("Backend \(backend.rawValue) unavailable during load; falling back")
+            default:
+                throw CohereTranscribe2LoadError.resourceUnavailable(
+                    "Unable to load Cohere Transcribe 2 model (\(message))."
+                )
+            }
+        }
+
+        guard let loadedModel else {
+            throw lastError ?? CohereTranscribe2LoadError.resourceUnavailable("Unable to load Cohere Transcribe 2 model.")
+        }
+
+        if AppTerminationGate.isTerminating || lifecycleState.withLock({ $0 == .closed }) {
+            transcribe_model_free(loadedModel)
+            throw CancellationError()
+        }
+
+        var sessionParams = transcribe_session_params()
+        transcribe_session_params_init(&sessionParams)
+        var createdSession: OpaquePointer?
+        let sessionStatus = transcribe_session_init(loadedModel, &sessionParams, &createdSession)
+        guard sessionStatus == TRANSCRIBE_OK, let createdSession else {
+            if let createdSession {
+                transcribe_session_free(createdSession)
+            }
+            transcribe_model_free(loadedModel)
+            throw CohereTranscribe2LoadError.resourceUnavailable(
+                "Unable to initialize Cohere Transcribe 2 session (\(Self.statusDescription(sessionStatus)))."
+            )
+        }
+
+        self.model = loadedModel
+        self.session = createdSession
+        self.activeBackendRequest = resolvedBackend
+        self.effectiveMaxAudioMs = Self.queryMaxAudioMs(model: loadedModel, session: createdSession)
+        lifecycleState.withLock { current in
+            if current != .closed {
+                current = .ready
+            }
+        }
+
+        let actualBackend = transcribe_model_backend(loadedModel).map { String(cString: $0) } ?? "unknown"
+        Self.log.info(
+            "Loaded Cohere Transcribe 2 on backend=\(actualBackend, privacy: .public) maxAudioMs=\(self.effectiveMaxAudioMs, privacy: .public)"
+        )
+    }
+
+    private func runOnComputeQueue(
+        samples: [Float],
+        languageHint: String?,
+        transcriptStyle: transcribe_transcript_style,
+        abortFlag: AbortFlag
+    ) throws -> Result {
+        if abortFlag.isAborted || AppTerminationGate.isTerminating {
+            throw CancellationError()
+        }
+        guard isUsable else {
+            throw TranscriberError.notLoaded
+        }
+
+        activeAbortFlag.withLock { $0 = abortFlag }
+        defer {
+            activeAbortFlag.withLock { $0 = nil }
+        }
+
+        let maxChunkSamples: Int
+        if effectiveMaxAudioMs > 0 {
+            let headroomSamples = 16_000
+            let budgetSamples = Int(Double(effectiveMaxAudioMs) * 16.0)
+            maxChunkSamples = max(32_000, budgetSamples - headroomSamples)
+        } else {
+            maxChunkSamples = samples.count
+        }
+
+        let ranges = CohereTranscribe2Adapter.splitAudioRanges(
+            samples: samples,
+            maxChunkSamples: maxChunkSamples,
+            sampleRate: 16_000
+        )
+
+        var chunkTexts: [String] = []
+        chunkTexts.reserveCapacity(ranges.count)
+        var allWords: [RawWord] = []
+        var detectedLanguage: String?
+
+        for range in ranges {
+            if abortFlag.isAborted || AppTerminationGate.isTerminating {
+                throw CancellationError()
+            }
+            let slice = Array(samples[range])
+            if ranges.count > 1 && CohereTranscribe2Adapter.rmsEnergy(of: slice) < 1e-5 {
+                continue
+            }
+
+            let chunkDuration = Double(slice.count) / 16_000.0
+            let effectiveChunkHint: String? = {
+                if let explicit = languageHint, !explicit.isEmpty {
+                    return explicit
+                }
+                if chunkDuration < CohereTranscribe2Adapter.shortClipAutoDetectThresholdSeconds,
+                   let prior = detectedLanguage,
+                   CohereTranscribe2Adapter.supportedLanguages.contains(prior)
+                {
+                    return prior
+                }
+                return nil
+            }()
+
+            let chunkOffsetSeconds = Double(range.lowerBound) / 16_000.0
+            let chunkResult = try executeChunkRecoveringTruncation(
+                slice: slice,
+                languageHint: effectiveChunkHint,
+                transcriptStyle: transcriptStyle,
+                abortFlag: abortFlag,
+                remainingRecoveryDepth: 3
+            )
+            if detectedLanguage == nil {
+                detectedLanguage = chunkResult.detectedLanguage
+            }
+            let trimmed = chunkResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                chunkTexts.append(trimmed)
+            }
+            for word in chunkResult.words {
+                allWords.append(RawWord(
+                    text: word.text,
+                    startTime: word.startTime + chunkOffsetSeconds,
+                    endTime: word.endTime + chunkOffsetSeconds
+                ))
+            }
+        }
+
+        let combinedText = CohereTranscribe2Adapter.joinChunkTexts(chunkTexts)
+        return Result(
+            text: combinedText,
+            detectedLanguage: detectedLanguage,
+            words: allWords,
+            wasTruncated: false
+        )
+    }
+
+    private func executeChunkRecoveringTruncation(
+        slice: [Float],
+        languageHint: String?,
+        transcriptStyle: transcribe_transcript_style,
+        abortFlag: AbortFlag,
+        remainingRecoveryDepth: Int
+    ) throws -> Result {
+        let initial = try executeChunkWithFallback(
+            slice: slice,
+            languageHint: languageHint,
+            transcriptStyle: transcriptStyle,
+            abortFlag: abortFlag
+        )
+        guard initial.wasTruncated else {
+            return initial
+        }
+
+        let continuationStart = CohereTranscribe2Adapter.truncationContinuationStartSample(
+            sliceCount: slice.count,
+            words: initial.words,
+            sampleRate: 16_000
+        )
+
+        if remainingRecoveryDepth > 0 {
+            if let nextSample = continuationStart {
+                let tailSlice = Array(slice[nextSample...])
+                let tailHint = languageHint ?? initial.detectedLanguage
+                let tail = try executeChunkRecoveringTruncation(
+                    slice: tailSlice,
+                    languageHint: tailHint,
+                    transcriptStyle: transcriptStyle,
+                    abortFlag: abortFlag,
+                    remainingRecoveryDepth: remainingRecoveryDepth - 1
+                )
+                let offsetSeconds = Double(nextSample) / 16_000.0
+                var stitchedWords = initial.words
+                for w in tail.words {
+                    stitchedWords.append(RawWord(
+                        text: w.text,
+                        startTime: w.startTime + offsetSeconds,
+                        endTime: w.endTime + offsetSeconds
+                    ))
+                }
+                let mergedText = CohereTranscribe2Adapter.joinChunkTexts([initial.text, tail.text])
+                return Result(
+                    text: mergedText,
+                    detectedLanguage: initial.detectedLanguage ?? tail.detectedLanguage,
+                    words: stitchedWords,
+                    wasTruncated: false
+                )
+            }
+
+            if CohereTranscribe2Adapter.shouldBisectTruncatedChunk(
+                sliceCount: slice.count,
+                continuationStartSample: continuationStart,
+                sampleRate: 16_000
+            ) {
+                let splitCap = max(2 * 16_000, slice.count / 2 + 8_000)
+                let subRanges = CohereTranscribe2Adapter.splitAudioRanges(
+                    samples: slice,
+                    maxChunkSamples: splitCap,
+                    sampleRate: 16_000
+                )
+                if subRanges.count > 1 {
+                    var subTexts: [String] = []
+                    var subWords: [RawWord] = []
+                    var detected: String?
+                    for subRange in subRanges {
+                        if abortFlag.isAborted || AppTerminationGate.isTerminating {
+                            throw CancellationError()
+                        }
+                        let subResult = try executeChunkRecoveringTruncation(
+                            slice: Array(slice[subRange]),
+                            languageHint: languageHint ?? detected,
+                            transcriptStyle: transcriptStyle,
+                            abortFlag: abortFlag,
+                            remainingRecoveryDepth: remainingRecoveryDepth - 1
+                        )
+                        if detected == nil { detected = subResult.detectedLanguage }
+                        let trimmed = subResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { subTexts.append(trimmed) }
+                        let offsetSec = Double(subRange.lowerBound) / 16_000.0
+                        for w in subResult.words {
+                            subWords.append(RawWord(
+                                text: w.text,
+                                startTime: w.startTime + offsetSec,
+                                endTime: w.endTime + offsetSec
+                            ))
+                        }
+                    }
+                    return Result(
+                        text: CohereTranscribe2Adapter.joinChunkTexts(subTexts),
+                        detectedLanguage: detected,
+                        words: subWords,
+                        wasTruncated: false
+                    )
+                }
+            }
+        }
+
+        throw TranscriberError.transcriptionFailed(
+            "Cohere Transcribe 2 transcript was incomplete (truncated or stopped by repetition)."
+        )
+    }
+
+    private func executeChunkWithFallback(
+        slice: [Float],
+        languageHint: String?,
+        transcriptStyle: transcribe_transcript_style,
+        abortFlag: AbortFlag
+    ) throws -> Result {
+        do {
+            return try executeSingleChunk(
+                slice: slice,
+                languageHint: languageHint,
+                transcriptStyle: transcriptStyle,
+                abortFlag: abortFlag
+            )
+        } catch BackendFailure.runtimeBackendError(let detail)
+            where activeBackendRequest != TRANSCRIBE_BACKEND_CPU && activeBackendRequest != TRANSCRIBE_BACKEND_CPU_ACCEL
+        {
+            Self.log.warning("Metal runtime failure (\(detail, privacy: .public)); reloading Cohere Transcribe 2 on CPU")
+            lifecycleState.withLock { current in
+                if current != .closed {
+                    current = .recovering
+                }
+            }
+            freeNativeHandles()
+            do {
+                try loadModelAndSession(preferringGPU: false)
+            } catch {
+                lifecycleState.withLock { current in
+                    if current != .closed {
+                        current = .failed
+                    }
+                }
+                if error is CancellationError { throw error }
+                throw TranscriberError.transcriptionFailed(
+                    "Cohere Transcribe 2 CPU fallback reload failed: \(error.localizedDescription)"
+                )
+            }
+            do {
+                return try executeSingleChunk(
+                    slice: slice,
+                    languageHint: languageHint,
+                    transcriptStyle: transcriptStyle,
+                    abortFlag: abortFlag
+                )
+            } catch BackendFailure.runtimeBackendError(let cpuDetail) {
+                freeNativeHandles()
+                lifecycleState.withLock { current in
+                    if current != .closed {
+                        current = .failed
+                    }
+                }
+                throw TranscriberError.transcriptionFailed(
+                    "Cohere Transcribe 2 failed after CPU fallback (\(cpuDetail))."
+                )
+            }
+        } catch BackendFailure.runtimeBackendError(let detail) {
+            freeNativeHandles()
+            lifecycleState.withLock { current in
+                if current != .closed {
+                    current = .failed
+                }
+            }
+            throw TranscriberError.transcriptionFailed(
+                "Cohere Transcribe 2 backend error (\(detail))."
+            )
+        }
+    }
+
+    private func executeSingleChunk(
+        slice: [Float],
+        languageHint: String?,
+        transcriptStyle: transcribe_transcript_style,
+        abortFlag: AbortFlag
+    ) throws -> Result {
+        guard let session, isUsable else {
+            throw TranscriberError.notLoaded
+        }
+
+        let abortCallback: transcribe_abort_callback = { userData in
+            guard let userData else { return false }
+            let flag = Unmanaged<AbortFlag>.fromOpaque(userData).takeUnretainedValue()
+            return flag.isAborted
+        }
+
+        let abortPtr = Unmanaged.passUnretained(abortFlag).toOpaque()
+        transcribe_set_abort_callback(session, abortCallback, abortPtr)
+        defer {
+            transcribe_set_abort_callback(session, nil, nil)
+        }
+
+        var params = transcribe_run_params()
+        transcribe_run_params_init(&params)
+        params.task = TRANSCRIBE_TASK_TRANSCRIBE
+        params.timestamps = TRANSCRIBE_TIMESTAMPS_WORD
+        params.transcript_style = transcriptStyle
+
+        let status: transcribe_status = slice.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else {
+                return TRANSCRIBE_ERR_INVALID_ARG
+            }
+            if let languageHint, !languageHint.isEmpty {
+                return languageHint.withCString { cLang in
+                    params.language = cLang
+                    return transcribe_run(session, baseAddress, Int32(slice.count), &params)
+                }
+            } else {
+                params.language = nil
+                return transcribe_run(session, baseAddress, Int32(slice.count), &params)
+            }
+        }
+
+        if status == TRANSCRIBE_ERR_ABORTED || transcribe_was_aborted(session) || abortFlag.isAborted || AppTerminationGate.isTerminating {
+            throw CancellationError()
+        }
+
+        if status == TRANSCRIBE_ERR_BACKEND {
+            throw BackendFailure.runtimeBackendError(Self.statusDescription(status))
+        }
+
+        let truncated = (status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
+        if status != TRANSCRIBE_OK && !truncated {
+            throw TranscriberError.transcriptionFailed(
+                "Cohere Transcribe 2 failed (\(Self.statusDescription(status)))."
+            )
+        }
+
+        let text = transcribe_full_text(session).map { String(cString: $0) } ?? ""
+        if truncated {
+            Self.log.warning("Cohere Transcribe 2 decode truncated (\(Self.statusDescription(status), privacy: .public))")
+        }
+
+        let detectedRaw = transcribe_detected_language(session).map { String(cString: $0) } ?? ""
+        let detected = CohereTranscribe2Adapter.normalizedBaseLanguageCode(detectedRaw)
+
+        let wordCount = Int(transcribe_n_words(session))
+        var words: [RawWord] = []
+        words.reserveCapacity(max(0, wordCount))
+        for idx in 0..<max(0, wordCount) {
+            var wordRow = transcribe_word()
+            transcribe_word_init(&wordRow)
+            if transcribe_get_word(session, Int32(idx), &wordRow) == TRANSCRIBE_OK,
+               let textPtr = wordRow.text
+            {
+                let wordText = String(cString: textPtr)
+                let startSec = Double(wordRow.t0_ms) / 1_000.0
+                let endSec = Double(max(wordRow.t0_ms, wordRow.t1_ms)) / 1_000.0
+                words.append(RawWord(text: wordText, startTime: startSec, endTime: endSec))
+            }
+        }
+
+        return Result(
+            text: text,
+            detectedLanguage: detected,
+            words: words,
+            wasTruncated: truncated
+        )
+    }
+
+    private static func queryMaxAudioMs(model: OpaquePointer, session: OpaquePointer) -> Int64 {
+        var limits = transcribe_session_limits()
+        transcribe_session_limits_init(&limits)
+        if transcribe_session_get_limits(session, &limits) == TRANSCRIBE_OK,
+           limits.effective_max_audio_ms > 0
+        {
+            return limits.effective_max_audio_ms
+        }
+        var caps = transcribe_capabilities()
+        transcribe_capabilities_init(&caps)
+        if transcribe_model_get_capabilities(model, &caps) == TRANSCRIBE_OK,
+           caps.max_audio_ms > 0
+        {
+            return caps.max_audio_ms
+        }
+        return 0
+    }
+
+    private static func statusDescription(_ status: transcribe_status) -> String {
+        if let ptr = transcribe_status_string(Int32(status.rawValue)) {
+            return String(cString: ptr)
+        }
+        return "status \(status.rawValue)"
+    }
+}

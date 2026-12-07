@@ -168,6 +168,8 @@ pub struct LiveMeetingSnapshot {
     pub detect_url: Option<String>,
     pub auto_stop_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_meeting_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_folder_id: Option<String>,
@@ -219,6 +221,8 @@ pub struct MeetingRecorderState {
     pub session_id: Option<String>,
     pub title: Option<String>,
     pub app_name: Option<String>,
+    pub tracked_process_hint: Option<String>,
+    pub observed_tracked_app_audio: bool,
     pub started_at_iso: Option<String>,
     pub event_id: Option<String>,
     pub detect_url: Option<String>,
@@ -236,6 +240,8 @@ pub struct MeetingRecorderState {
     pub pending_retry: Option<PendingMeetingRetry>,
     pub cancel_requested: bool,
     pub auto_stop_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub auto_stop_reason: Option<String>,
+    pub last_auto_stopped: Option<(std::time::Instant, String, String)>,
     pub auto_started: bool,
     pub suppress_auto_stop: bool,
     pub processing_stages: Vec<ProcessingStage>,
@@ -255,6 +261,8 @@ impl Default for MeetingRecorderState {
             session_id: None,
             title: None,
             app_name: None,
+            tracked_process_hint: None,
+            observed_tracked_app_audio: false,
             started_at_iso: None,
             event_id: None,
             detect_url: None,
@@ -272,6 +280,8 @@ impl Default for MeetingRecorderState {
             pending_retry: None,
             cancel_requested: false,
             auto_stop_at: None,
+            auto_stop_reason: None,
+            last_auto_stopped: None,
             auto_started: false,
             suppress_auto_stop: false,
             processing_stages: Vec::new(),
@@ -303,11 +313,24 @@ impl MeetingRecorderState {
         self.error_message = None;
         self.phase = None;
         self.session_id = None;
+        self.tracked_process_hint = None;
+        self.observed_tracked_app_audio = false;
         self.cancel_requested = false;
         self.auto_stop_at = None;
+        self.auto_stop_reason = None;
         self.auto_started = false;
         self.suppress_auto_stop = false;
         self.last_audio_health_alert = None;
+    }
+
+    /// Resets session state back to idle while keeping `last_auto_stopped` so a quick resume can
+    /// emit `meeting_resumed_after_auto_stop`.
+    pub fn reset_to_idle(&mut self) {
+        let last_auto_stopped = self.last_auto_stopped.take();
+        *self = Self {
+            last_auto_stopped,
+            ..Self::default()
+        };
     }
 
     pub fn start_session(
@@ -323,6 +346,8 @@ impl MeetingRecorderState {
         self.session_id = Some(id.clone());
         self.title = Some(title);
         self.app_name = app_name;
+        self.tracked_process_hint = None;
+        self.observed_tracked_app_audio = false;
         self.started_at_iso = Some(chrono::Utc::now().to_rfc3339());
         self.event_id = event_id;
         self.detect_url = detect_url;
@@ -337,6 +362,7 @@ impl MeetingRecorderState {
         self.pending_retry = None;
         self.cancel_requested = false;
         self.auto_stop_at = None;
+        self.auto_stop_reason = None;
         self.auto_started = false;
         self.suppress_auto_stop = false;
         self.processing_stages.clear();
@@ -454,6 +480,7 @@ impl MeetingRecorderState {
             active_mic_uid: self.mic_uid.clone(),
             detect_url: self.detect_url.clone(),
             auto_stop_at: self.auto_stop_at.map(|t| t.to_rfc3339()),
+            auto_stop_reason: self.auto_stop_reason.clone(),
             saved_meeting_id: self.saved_meeting_id.clone(),
             saved_folder_id: self.saved_folder_id.clone(),
             saved_folder_name: self.saved_folder_name.clone(),

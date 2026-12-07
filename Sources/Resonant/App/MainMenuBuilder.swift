@@ -14,6 +14,9 @@ enum MainMenuBuilder {
         /// ⌘Q: close the windows and keep running in the menu bar.
         let closeToMenuBar: Selector
         let target: AnyObject
+        var togglePinCirclePosition: Selector? = nil
+        var resetCirclePosition: Selector? = nil
+        var resetPillPosition: Selector? = nil
     }
 
     struct BuiltMenus {
@@ -148,6 +151,36 @@ enum MainMenuBuilder {
             action: #selector(NSWindow.performZoom(_:)),
             keyEquivalent: ""
         )
+        if actions.togglePinCirclePosition != nil || actions.resetCirclePosition != nil || actions.resetPillPosition != nil {
+            windowMenu.addItem(.separator())
+            if let togglePinSelector = actions.togglePinCirclePosition {
+                let pinItem = NSMenuItem(
+                    title: "Pin Circle Position",
+                    action: togglePinSelector,
+                    keyEquivalent: ""
+                )
+                pinItem.target = actions.target
+                windowMenu.addItem(pinItem)
+            }
+            if let resetSelector = actions.resetCirclePosition {
+                let resetItem = NSMenuItem(
+                    title: "Reset Circle Position",
+                    action: resetSelector,
+                    keyEquivalent: ""
+                )
+                resetItem.target = actions.target
+                windowMenu.addItem(resetItem)
+            }
+            if let resetPillPosition = actions.resetPillPosition {
+                let resetPillItem = NSMenuItem(
+                    title: "Reset Pill Position",
+                    action: resetPillPosition,
+                    keyEquivalent: ""
+                )
+                resetPillItem.target = actions.target
+                windowMenu.addItem(resetPillItem)
+            }
+        }
         windowMenu.addItem(.separator())
         let bringAllItem = NSMenuItem(
             title: "Bring All to Front",

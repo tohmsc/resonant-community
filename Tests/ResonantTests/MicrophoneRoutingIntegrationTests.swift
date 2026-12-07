@@ -15,6 +15,7 @@ final class MicrophoneRoutingIntegrationTests: XCTestCase {
                 lidStateProvider: { hardware.withLock { $0.closed } }, observeHardware: false
             )
             let state = AppState(audioInputDeviceManager: manager)
+            defer { state.shutdown() }
             settings.microphoneSelection = .device(desk.id)
             settings.microphonePriorityUIDs = [mac.id, desk.id]
             await manager.refresh()
@@ -56,6 +57,7 @@ final class MicrophoneRoutingIntegrationTests: XCTestCase {
             let webcam = AudioInputDevice(id: "test-webcam", name: "Webcam", isSystemDefault: false, isBuiltIn: false)
             let manager = AudioInputDeviceManager(deviceProvider: { [desk, webcam] }, lidStateProvider: { false }, observeHardware: false)
             let state = AppState(audioInputDeviceManager: manager)
+            defer { state.shutdown() }
             settings.microphoneSelection = .device(desk.id)
             await manager.refresh()
             state.refreshAudioInputStatus(rescanHardware: false)
@@ -84,6 +86,7 @@ final class MicrophoneRoutingIntegrationTests: XCTestCase {
                 observeHardware: false
             )
             let state = AppState(audioInputDeviceManager: manager)
+            defer { state.shutdown() }
             settings.microphoneSelection = .device(yeti.id)
             await manager.refresh()
             state.refreshAudioInputStatus(rescanHardware: false)

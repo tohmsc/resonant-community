@@ -133,7 +133,12 @@ extension WebUIBridge {
         var dictationIndicatorStyle: String = DictationIndicatorStyle.defaultStyle.rawValue
         var bottomPillLayout: String = BottomPillLayout.classic.rawValue
         var glassPillClearGlass: Bool = false
+        var glassCircleEnabled: Bool = false
+        var glassCircleHideWhenIdle: Bool = false
+        var isGlassCircleAtHome: Bool = true
         var labsAllIndicatorsEnabled: Bool = false
+        var labsMeetingTagsEnabled: Bool = false
+        var labsSmartAutoStopEnabled: Bool = false
         var glassOrbSize: String = GlassOrbSize.medium.rawValue
         var glassOrbTint: String = GlassOrbTint.clear.rawValue
         var glassOrbOpacity: Double = 1
@@ -198,7 +203,7 @@ extension WebUIBridge {
         var meetingEnhancementMode: String = "automatic"
         var meetingAutoOpenEnhancedNotes: Bool = false
         var meetingAutoOpenFloatingNotes: Bool = false
-        var meetingVoiceprintLearningEnabled: Bool = false
+        var meetingVoiceprintLearningEnabled: Bool = true
         var meetingWebhookEnabled: Bool = false
         var meetingWebhookURL: String = ""
         var meetingWebhookSecret: String = ""
@@ -502,12 +507,36 @@ extension WebUIBridge {
                     autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.clearGlassPill && nextLabs.clearGlassPill
                 )
             }
+            if nextLabs.glassCircle != prevLabs.glassCircle {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordLabsFeatureFlagChanged(
+                    flag: "glass_circle",
+                    enabled: nextLabs.glassCircle,
+                    autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.glassCircle && nextLabs.glassCircle
+                )
+            }
             if nextLabs.liveFieldStreaming != prevLabs.liveFieldStreaming {
                 anyLabsOrIndicatorChanged = true
                 appState.analyticsManager.recordLabsFeatureFlagChanged(
                     flag: "live_field_streaming",
                     enabled: nextLabs.liveFieldStreaming,
                     autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.liveFieldStreaming && nextLabs.liveFieldStreaming
+                )
+            }
+            if nextLabs.meetingTags != prevLabs.meetingTags {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordLabsFeatureFlagChanged(
+                    flag: "meeting_tags",
+                    enabled: nextLabs.meetingTags,
+                    autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.meetingTags && nextLabs.meetingTags
+                )
+            }
+            if nextLabs.smartAutoStop != prevLabs.smartAutoStop {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordLabsFeatureFlagChanged(
+                    flag: "smart_auto_stop",
+                    enabled: nextLabs.smartAutoStop,
+                    autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.smartAutoStop && nextLabs.smartAutoStop
                 )
             }
             let nextDictationStyle = settings.dictationIndicatorStyle
@@ -1232,14 +1261,13 @@ extension WebUIBridge {
         detectedSelfEmails: [String] = [],
         availableDisplays: [DisplayOption] = []
     ) -> FullSettings {
-        let resolvedCommand = commandShortcutEnabled ?? settings.isCommandShortcutAvailable
-        let legendCommand = commandShortcutEnabled ?? settings.isVoiceCommandShortcutAvailable
+        let resolvedCommand = commandShortcutEnabled ?? settings.aiCommandsEnabled
         let legend = HotkeyShortcutsLegend.shortcutRows(
             mode: settings.hotkeyMode,
             triggerKeycap: settings.hotkeyTrigger.keycapName,
             holdLockEnabled: settings.hotkeyHoldLockEnabled,
             doubleTapLockEnabled: settings.hotkeyDoubleTapLockEnabled,
-            commandShortcutEnabled: legendCommand
+            commandShortcutEnabled: resolvedCommand
         )
         let fnReason = settings.hotkeyTrigger == .fn ? HotkeyDiagnostics.current().fnFallbackReason : nil
         let levelIndex = LevelSystem.levels.firstIndex(where: { $0.name == currentLevel.name }) ?? 0
@@ -1301,7 +1329,12 @@ extension WebUIBridge {
             dictationIndicatorStyle: settings.dictationIndicatorStyle.rawValue,
             bottomPillLayout: settings.bottomPillLayout.rawValue,
             glassPillClearGlass: settings.glassPillClearGlass,
+            glassCircleEnabled: settings.glassCircleEnabled,
+            glassCircleHideWhenIdle: settings.glassCircleHideWhenIdle,
+            isGlassCircleAtHome: settings.isGlassCircleAtHome,
             labsAllIndicatorsEnabled: settings.labsAllIndicatorsEnabled,
+            labsMeetingTagsEnabled: settings.labsMeetingTagsEnabled,
+            labsSmartAutoStopEnabled: settings.labsSmartAutoStopEnabled,
             glassOrbSize: settings.glassOrbSize.rawValue,
             glassOrbTint: settings.glassOrbTint.rawValue,
             glassOrbOpacity: settings.glassOrbOpacity,
@@ -1449,6 +1482,13 @@ extension WebUIBridge {
             settings.bottomPillLayout = layout
         }
         if let v = patch["glassPillClearGlass"] as? Bool { settings.glassPillClearGlass = v }
+        if let v = patch["glassCircleEnabled"] as? Bool { settings.glassCircleEnabled = v }
+        if let v = patch["glassCircleHideWhenIdle"] as? Bool { settings.glassCircleHideWhenIdle = v }
+        if patch["resetGlassCirclePosition"] as? Bool == true {
+            settings.resetGlassCirclePosition(postNotification: false)
+            AnalyticsManager.shared.recordGlassCircleReset(source: "settings")
+            NotificationCenter.default.post(name: .glassCirclePositionResetRequested, object: "settings")
+        }
         if let raw = patch["glassOrbSize"] as? String, let size = GlassOrbSize(rawValue: raw) {
             settings.glassOrbSize = size
         }
@@ -1480,6 +1520,12 @@ extension WebUIBridge {
         }
         if let v = patch["labsAllIndicatorsEnabled"] as? Bool {
             settings.labsAllIndicatorsEnabled = v
+        }
+        if let v = patch["labsMeetingTagsEnabled"] as? Bool {
+            settings.labsMeetingTagsEnabled = v
+        }
+        if let v = patch["labsSmartAutoStopEnabled"] as? Bool {
+            settings.labsSmartAutoStopEnabled = v
         }
         if let v = patch["showInDock"] as? Bool { settings.showInDock = v }
         if let v = patch["launchAtLogin"] as? Bool { settings.launchAtLogin = v }

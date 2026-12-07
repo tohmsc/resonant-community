@@ -66,6 +66,17 @@ final class ModelRegistry {
     var downloadError: String?
     var preparationState: ModelPreparationState = .idle
 
+    /// True while network files are actively downloading, false when merely loading
+    /// an already-downloaded model into memory. Keeps `isDownloading` semantics intact
+    /// for progress overlays while allowing users to switch away from a slow local load.
+    var isActivelyDownloadingFiles: Bool {
+        guard isDownloading else { return false }
+        if case .loading = preparationState {
+            return false
+        }
+        return true
+    }
+
     /// User-facing status for the active preparation, or nil when not preparing.
     /// Surfaces the otherwise-silent "connecting / listing files" window so the
     /// UI isn't stuck on a frozen "0%" while the model is actually being fetched.
@@ -152,31 +163,144 @@ final class ModelRegistry {
             // Cohere ships INT8-on-ANE; the q8 weights need the macOS 15 ANE runtime.
             adapters.append(CohereTranscribeAdapter())
         }
+        // Cohere Transcribe 2 (GGUF via CTranscribe) runs on Metal GPU / CPU on macOS 13+.
+        adapters.append(CohereTranscribe2Adapter(variant: .nano))
+        adapters.append(CohereTranscribe2Adapter(variant: .large))
         return adapters
     }
 
-    func select(id: String, persistSelection: Bool = true) {
-        guard !isDownloading else { return }
-        if let match = all.first(where: { $0.id == id }) {
-            active = match
-            unloadUnusedModels()
-            if match.isLoaded {
-                hasLoadedLocalModel = true
-            }
-            preparationState = match.isLoaded ? .ready : .idle
-            downloadProgress = match.isDownloaded ? 1 : 0
-            downloadError = nil
-            lastFailurePhase = nil
-            if persistSelection {
-                lastUserSelectedModelID = match.id
-                SettingsManager.shared.selectedModelId = match.id
-                if match.isDownloaded, !match.isLoaded {
-                    Task { [weak self] in
-                        guard let self, self.active?.id == match.id else { return }
-                        try? await self.prepareActive(source: .settings)
-                    }
+    func select(id: String, persistSelection: Bool = true, cancellingDownload: Bool = false) {
+        guard !isActivelyDownloadingFiles || cancellingDownload else { return }
+        guard let match = all.first(where: { $0.id == id }) else { return }
+        if active?.id == match.id, isDownloading {
+            // Already loading or downloading this exact model; avoid cancelling and restarting it.
+            return
+        }
+        if isDownloading {
+            cancelActivePreparationForSwitch()
+        }
+        active = match
+        unloadUnusedModels()
+        if match.isLoaded {
+            hasLoadedLocalModel = true
+        }
+        preparationState = match.isLoaded ? .ready : .idle
+        downloadProgress = match.isDownloaded ? 1 : 0
+        downloadError = nil
+        lastFailurePhase = nil
+        if persistSelection {
+            lastUserSelectedModelID = match.id
+            SettingsManager.shared.selectedModelId = match.id
+            if match.isDownloaded, !match.isLoaded {
+                Task { [weak self] in
+                    guard let self, self.active?.id == match.id else { return }
+                    try? await self.prepareActive(source: .settings)
                 }
             }
+        }
+    }
+
+    func availabilityStatus(for model: any Transcriber) -> ModelAvailabilityStatus {
+        if active?.id == model.id {
+            switch preparationState {
+            case .downloading(let progress):
+                return .downloading(progress: min(max(max(progress, downloadProgress), 0), 1))
+            case .loading:
+                return .loading
+            case .failed(let message):
+                return .failed(phase: lastFailurePhase, message: message)
+            case .idle, .ready:
+                break
+            }
+        }
+        if model.isLoaded {
+            return .ready
+        }
+        if model.isDownloaded || !model.requiresDownload {
+            return .downloaded
+        }
+        return .needsDownload(sizeBytes: model.downloadSizeBytes)
+    }
+
+    func bestFallbackModel(
+        excluding targetID: String,
+        preferredID: String? = nil
+    ) -> ModelSwitchFallbackOption? {
+        ModelSwitchPolicy.bestFallback(
+            from: all.map {
+                (
+                    id: $0.id,
+                    name: $0.displayName,
+                    isDownloaded: $0.isDownloaded || !$0.requiresDownload,
+                    isLoaded: $0.isLoaded
+                )
+            },
+            excluding: targetID,
+            preferredID: preferredID
+        )
+    }
+
+    func assessSwitch(
+        to id: String,
+        preferredFallbackID: String? = nil
+    ) -> ModelSwitchAssessment {
+        guard let match = all.first(where: { $0.id == id }) else {
+            return .unknown
+        }
+        let cleanName = ModelSwitchPolicy.cleanName(match.displayName)
+        let fallback = bestFallbackModel(excluding: id, preferredID: preferredFallbackID ?? active?.id)
+
+        if active?.id == id {
+            if match.isLoaded {
+                return .alreadyActiveReady
+            }
+            if preparationState.isPreparing {
+                return .alreadyPreparing(
+                    id: id,
+                    name: cleanName,
+                    isDownloading: isActivelyDownloadingFiles,
+                    progress: isActivelyDownloadingFiles ? downloadProgress : nil
+                )
+            }
+        }
+
+        if match.isLoaded {
+            return .instantReady(id: id, name: cleanName)
+        }
+        if match.isDownloaded || !match.requiresDownload {
+            return .needsWarmLoad(id: id, name: cleanName, fallback: fallback)
+        }
+        do {
+            try diskSpaceCheck(match)
+        } catch {
+            return .insufficientDiskSpace(
+                id: id,
+                name: cleanName,
+                message: error.localizedDescription,
+                fallback: fallback
+            )
+        }
+        return .needsDownload(
+            id: id,
+            name: cleanName,
+            sizeBytes: match.downloadSizeBytes,
+            sizeLabel: ModelSwitchPolicy.formattedSize(bytes: match.downloadSizeBytes),
+            fallback: fallback
+        )
+    }
+
+    private func cancelActivePreparationForSwitch() {
+        let oldTask = activePreparationTask
+        let continuations = activePreparationContinuations
+        activePreparationRunID = nil
+        activePreparationSource = nil
+        activePreparationTask = nil
+        activePreparationProgressHandlers.removeAll()
+        activePreparationContinuations.removeAll()
+        isDownloading = false
+        oldTask?.cancel()
+        for continuation in continuations.values {
+            continuation.resume(throwing: CancellationError())
         }
     }
 
@@ -381,12 +505,12 @@ final class ModelRegistry {
             activePreparationRunID = nil
             activePreparationSource = nil
             activePreparationTask = nil
-        }
-        activePreparationProgressHandlers.removeAll()
-        let continuations = activePreparationContinuations
-        activePreparationContinuations.removeAll()
-        for continuation in continuations.values {
-            continuation.resume(with: result)
+            activePreparationProgressHandlers.removeAll()
+            let continuations = activePreparationContinuations
+            activePreparationContinuations.removeAll()
+            for continuation in continuations.values {
+                continuation.resume(with: result)
+            }
         }
         if let completion {
             onPreparationFinished?(completion)
@@ -408,8 +532,12 @@ final class ModelRegistry {
 
         do {
             while true {
+                guard activePreparationRunID == runID else {
+                    throw CancellationError()
+                }
                 if !model.isDownloaded {
                     phase = "download"
+                    preparationState = .downloading(progress: downloadProgress)
                     try diskSpaceCheck(model)
                     SentryManager.shared.downloadStart(modelId: model.id)
                     do {
@@ -422,7 +550,9 @@ final class ModelRegistry {
                             try await model.download { update in
                                 markProgress(update.phase)
                                 Task { @MainActor [weak self = self] in
-                                    guard self?.activePreparationRunID == runID else { return }
+                                    guard self?.activePreparationRunID == runID,
+                                          case .downloading = self?.preparationState
+                                    else { return }
                                     self?.downloadPhase = update.phase
                                     self?.downloadProgress = update.fraction
                                     self?.preparationState = .downloading(progress: update.fraction)
@@ -462,6 +592,9 @@ final class ModelRegistry {
                         throw ModelIncompleteDownloadError(modelDisplayName: model.displayName)
                     }
                 }
+                guard activePreparationRunID == runID else {
+                    throw CancellationError()
+                }
                 phase = "load"
                 SentryManager.shared.modelLoad(modelId: model.id)
                 preparationState = .loading
@@ -480,13 +613,42 @@ final class ModelRegistry {
                             try await model.load()
                         }
                     }
+                    guard activePreparationRunID == runID else {
+                        throw CancellationError()
+                    }
                     hasLoadedLocalModel = true
                     preparationState = .ready
                     SentryManager.shared.modelReady(modelId: model.id)
                     break
                 } catch let error as CancellationError {
                     throw error
+                } catch let error as CohereTranscribe2LoadError {
+                    if case .resourceUnavailable = error {
+                        throw error
+                    }
+                    guard activePreparationRunID == runID else {
+                        throw CancellationError()
+                    }
+                    guard !didAttemptRecovery else {
+                        throw error
+                    }
+                    didAttemptRecovery = true
+                    phase = "download"
+                    model.purgeDownloadedModel()
+                    downloadProgress = 0
+                    downloadPhase = .preparing
+                    downloadError = nil
+                    preparationState = .downloading(progress: 0)
+                    broadcastPreparationProgress(
+                        runID: runID,
+                        stage: "Downloading local model…",
+                        progress: 0
+                    )
+                    continue
                 } catch {
+                    guard activePreparationRunID == runID else {
+                        throw CancellationError()
+                    }
                     guard !didAttemptRecovery else {
                         throw error
                     }
@@ -562,9 +724,11 @@ final class ModelRegistry {
             let failedPhase: ModelPreparationFailurePhase? = wasCancelled
                 ? nil
                 : (phase == "load" ? .load : .download)
-            lastFailurePhase = failedPhase
-            downloadError = error.localizedDescription
-            preparationState = .failed(message: error.localizedDescription)
+            if activePreparationRunID == runID {
+                lastFailurePhase = failedPhase
+                downloadError = error.localizedDescription
+                preparationState = .failed(message: error.localizedDescription)
+            }
             let completion = ModelPreparationCompletion(
                 modelID: model.id,
                 modelDisplayName: model.displayName,

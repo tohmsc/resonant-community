@@ -313,6 +313,8 @@ struct SyncSettingsView: View {
                 .rWell(padding: RSpace.s3)
             }
 
+            speechModelPicker
+
             dictionaryPreview
 
             HStack {
@@ -370,6 +372,138 @@ struct SyncSettingsView: View {
             return "\(warmDictationManager.activeEngineName) · live audio handoff"
         }
         return "\(warmDictationManager.activeEngineName) · 100% offline"
+    }
+
+    private var speechModelPicker: some View {
+        let store = warmDictationManager.nanoModelStore
+        let usingNano = warmDictationManager.selectedEnginePreference == .cohere2Nano && store.isDownloaded
+        let busyCapture = warmDictationManager.isListening || warmDictationManager.isTranscribing
+
+        return VStack(alignment: .leading, spacing: RSpace.s2) {
+            HStack {
+                Text("On-device speech model")
+                    .font(.rCallout)
+                    .foregroundStyle(RColor.ink2)
+                Spacer()
+                Text(usingNano ? "Cohere 2 Nano" : "Apple Speech")
+                    .font(.rMono)
+                    .foregroundStyle(RColor.ink)
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: RSpace.s3) {
+                    VStack(alignment: .leading, spacing: RSpace.half) {
+                        HStack(spacing: RSpace.s1 + RSpace.half) {
+                            Text(MobileDictationEnginePreference.cohere2Nano.title)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(RColor.ink)
+                            if CohereMobileAudioPrep.supportsLocale(.current) {
+                                Text("Best fit")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(usingNano ? RColor.onFill : RColor.ink2)
+                                    .padding(.horizontal, RSpace.s1 + RSpace.half)
+                                    .padding(.vertical, 2)
+                                    .background(usingNano ? RColor.fill : RColor.bg3, in: Capsule())
+                            }
+                        }
+                        Text(MobileDictationEnginePreference.cohere2Nano.subtitle)
+                            .font(.rCaption)
+                            .foregroundStyle(RColor.ink3)
+                    }
+                    Spacer(minLength: RSpace.s2)
+
+                    if store.isDownloading {
+                        Button("Cancel") {
+                            RHaptics.tap()
+                            warmDictationManager.cancelNanoDownload()
+                        }
+                        .buttonStyle(.resonant(.secondary, height: RSize.controlSmall))
+                    } else if store.isDownloaded {
+                        if usingNano {
+                            Button("Remove") {
+                                RHaptics.tap()
+                                warmDictationManager.removeNanoModel()
+                            }
+                            .buttonStyle(.resonant(.secondary, height: RSize.controlSmall))
+                            .disabled(busyCapture)
+                        } else {
+                            HStack(spacing: RSpace.s2) {
+                                Button("Remove") {
+                                    RHaptics.tap()
+                                    warmDictationManager.removeNanoModel()
+                                }
+                                .buttonStyle(.resonant(.secondary, height: RSize.controlSmall))
+                                .disabled(busyCapture)
+
+                                Button("Use") {
+                                    RHaptics.tap()
+                                    warmDictationManager.selectEnginePreference(.cohere2Nano)
+                                }
+                                .buttonStyle(.resonant(.primary, height: RSize.controlSmall))
+                                .disabled(busyCapture)
+                            }
+                        }
+                    } else {
+                        Button("Download") {
+                            RHaptics.tap()
+                            warmDictationManager.downloadNanoModel()
+                        }
+                        .buttonStyle(.resonant(.primary, height: RSize.controlSmall))
+                    }
+                }
+                .padding(.horizontal, RSpace.s3)
+                .padding(.vertical, RSpace.s2 + RSpace.half)
+
+                if store.isDownloading {
+                    VStack(alignment: .leading, spacing: RSpace.s1) {
+                        ProgressView(value: store.progress)
+                            .tint(RColor.ink)
+                        if let status = store.statusText {
+                            Text("\(status) \(Int((store.progress * 100).rounded()))%")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(RColor.ink3)
+                        }
+                    }
+                    .padding(.horizontal, RSpace.s3)
+                    .padding(.bottom, RSpace.s2 + RSpace.half)
+                }
+
+                HStack(spacing: RSpace.s3) {
+                    VStack(alignment: .leading, spacing: RSpace.half) {
+                        Text(MobileDictationEnginePreference.appleSpeech.title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(RColor.ink)
+                        Text(MobileDictationEnginePreference.appleSpeech.subtitle)
+                            .font(.rCaption)
+                            .foregroundStyle(RColor.ink3)
+                    }
+                    Spacer(minLength: RSpace.s2)
+                    if !usingNano {
+                        RStatusChip(label: "Active", tone: .on)
+                    } else {
+                        Button("Use") {
+                            RHaptics.tap()
+                            warmDictationManager.selectEnginePreference(.appleSpeech)
+                        }
+                        .buttonStyle(.resonant(.secondary, height: RSize.controlSmall))
+                        .disabled(busyCapture)
+                    }
+                }
+                .padding(.horizontal, RSpace.s3)
+                .padding(.vertical, RSpace.s2 + RSpace.half)
+                .rHairlineTop()
+            }
+            .rWell(padding: 0)
+
+            if let modelErr = store.errorMessage {
+                Label(modelErr, systemImage: "exclamationmark.triangle")
+                    .font(.rCaption)
+                    .foregroundStyle(RColor.liveText)
+            }
+        }
+        .padding(.top, RSpace.s1)
+        .rHairlineTop()
+        .padding(.top, RSpace.s1)
     }
 
     private var dictionaryPreview: some View {

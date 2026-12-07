@@ -7,6 +7,7 @@ locally and in CI.
 
 from __future__ import annotations
 
+import argparse
 import ast
 import io
 import json
@@ -17,6 +18,9 @@ import sys
 import tokenize
 from pathlib import Path
 from typing import Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import complexity_ratchet  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1038,17 +1042,71 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
     violations.extend(check_no_broken_doc_references(root))
     violations.extend(check_posthog_queries_no_raw_text_fields(root))
     violations.extend(check_indicator_clips(root))
+    violations.extend(check_complexity_ratchet(root))
     return violations
 
 
-def main() -> int:
-    violations = check_repo(REPO_ROOT)
+def check_complexity_ratchet(root: Path) -> list[str]:
+    """Per-file Swift/WebUI anti-slop counts may only go down (scripts/complexity_ratchet.py)."""
+    return complexity_ratchet.check(root)
+
+
+def main(argv: list[str] | None = None, root: Path = REPO_ROOT) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--update-baseline",
+        action="store_true",
+        help=f"rewrite {complexity_ratchet.BASELINE_REL_PATH} from the current tree (lower only)",
+    )
+    parser.add_argument(
+        "--allow-increase",
+        action="store_true",
+        help="with --update-baseline, also accept higher counts and new files over the limits",
+    )
+    args = parser.parse_args(argv)
+
+    if args.update_baseline:
+        written, messages = complexity_ratchet.update_baseline(
+            root, allow_increase=args.allow_increase
+        )
+        print("Complexity baseline diff:")
+        for line in messages:
+            print(line)
+        if not written:
+            return 1
+        print(f"Wrote {complexity_ratchet.BASELINE_REL_PATH}.")
+        for line in complexity_ratchet.summary_lines(complexity_ratchet.measure_repo(root)):
+            print(line)
+        return 0
+    if args.allow_increase:
+        parser.error("--allow-increase requires --update-baseline")
+
+    violations = check_repo(root)
     if violations:
         print(f"Repository invariant check FAILED ({len(violations)} violation(s)):", file=sys.stderr)
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
+        if any(v.startswith("complexity ratchet:") for v in violations):
+            print(
+                "  Lower the counts, or if the increase is deliberate run\n"
+                "  `python3 scripts/check_repo_invariants.py --update-baseline --allow-increase`"
+                " and commit the baseline diff.",
+                file=sys.stderr,
+            )
         return 1
-    print("Repository invariant check passed (13 rule groups, 0 violations).")
+    print("Repository invariant check passed (14 rule groups, 0 violations).")
+    measured = complexity_ratchet.measure_repo(root)
+    print("Complexity totals:")
+    for line in complexity_ratchet.summary_lines(measured):
+        print(line)
+    baseline = complexity_ratchet.load_baseline(root)
+    if baseline is not None:
+        improved = complexity_ratchet.improvements(measured, baseline)
+        if improved:
+            print(
+                f"  {improved} count(s) dropped below the baseline; lock them in with "
+                "`python3 scripts/check_repo_invariants.py --update-baseline`."
+            )
     return 0
 
 

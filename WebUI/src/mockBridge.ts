@@ -1554,7 +1554,12 @@ let mockFullSettings: FullSettings = {
   dictationIndicatorStyle: "bottomPill",
   bottomPillLayout: "glass",
   glassPillClearGlass: false,
+  glassCircleEnabled: false,
+  glassCircleHideWhenIdle: false,
+  isGlassCircleAtHome: true,
   labsAllIndicatorsEnabled: false,
+  labsMeetingTagsEnabled: false,
+  labsSmartAutoStopEnabled: false,
   glassOnlyIndicators: true,
   pinnedDisplayId: null,
   availableDisplays: mockDisplays,
@@ -1623,7 +1628,7 @@ let mockFullSettings: FullSettings = {
   meetingEnhancementMode: "automatic",
   meetingAutoOpenEnhancedNotes: false,
   meetingAutoOpenFloatingNotes: false,
-  meetingVoiceprintLearningEnabled: false,
+  meetingVoiceprintLearningEnabled: true,
   meetingWebhookEnabled: false,
   meetingWebhookURL: "",
   meetingWebhookSecret: "",
@@ -1883,6 +1888,7 @@ const LANGS_EU_18 = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "uk",
 const LANGS_EU_25 = [...LANGS_EU_18, "bg", "hr", "et", "lt", "lv", "sk", "sl"];
 const LANGS_QWEN_30 = [...LANGS_EU_18, "zh", "ja", "ko", "ar", "hi", "vi", "th", "id", "tr", "ms", "yue", "fa"];
 const LANGS_COHERE_14 = ["en", "es", "fr", "de", "it", "pt", "ja", "zh", "ko", "ar", "nl", "pl", "ru", "tr"];
+const LANGS_COHERE_2_14 = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
 
 const dictationModel = (
   id: string,
@@ -1917,6 +1923,8 @@ let mockModels: ModelsSnapshot = {
     dictationModel("nemotron-3.5-transcribe-lite", "Nemotron 3.5 Lite (Beta)", "Ultra-fast English · 40 ms word timings · ~1.3 GB", 1_300 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/nemotron-3.5-transcribe-lite-coreml", "nvidia"),
     dictationModel("qwen3-asr-0.6b", "Qwen3 ASR", "30 languages · Apple Neural Engine · ~1.7 GB", 1_750 * MB, LANGS_QWEN_30, false, "https://huggingface.co/FluidInference/qwen3-asr-0.6b-coreml", "qwen"),
     dictationModel("cohere-transcribe-q8", "Cohere Transcribe (Beta)", "14 languages · ANE · ~2 GB", 2_000 * MB, LANGS_COHERE_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-coreml", "cohere"),
+    dictationModel("cohere-transcribe-2-nano-q8", "Cohere Transcribe 2 Nano", "14 languages · auto-detect · 10 ms timings · Metal GPU · ~530 MB", 528 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano", "cohere"),
+    dictationModel("cohere-transcribe-2-q8", "Cohere Transcribe 2", "14 languages · auto-detect · 10 ms timings · Metal GPU · ~2.4 GB", 2_352 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/CohereLabs/cohere-transcribe-2.0", "cohere"),
   ].map((m) => (m.id === "parakeet-tdt-0.6b-v3" ? { ...m, isActive: true, isLoaded: true } : m))
     // ?modelDownloading=<id> shows that model mid-download.
     .map((m) => (m.id === mockModelDownloading ? { ...m, isDownloading: true, downloadProgress: 0.13, statusText: "Downloading local model…" } : m)),
@@ -1929,6 +1937,8 @@ let mockModels: ModelsSnapshot = {
     { id: "nemotron35Lite", displayName: "Nemotron 3.5 Transcribe Lite", description: "Ultra-fast English with 40 ms word timings on Apple Silicon.", sizeLabel: "~1.3 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EN },
     { id: "qwen3", displayName: "Qwen3 ASR", description: "30 languages with strong multilingual accuracy (~7 s caption lag).", sizeLabel: "~1.7 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "qwen", supportedLanguages: LANGS_QWEN_30 },
     { id: "cohere", displayName: "Cohere Transcribe", description: "14 languages with highest local accuracy on supported languages.", sizeLabel: "~2 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: "Uses your macOS system locale (falls back to English when unsupported).", error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_14 },
+    { id: "cohere2Nano", displayName: "Cohere Transcribe 2 Nano", description: "Fast 450M multilingual model with auto-detect and word timings across 14 languages.", sizeLabel: "~530 MB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_2_14 },
+    { id: "cohere2", displayName: "Cohere Transcribe 2", description: "Highest-accuracy 2B Cohere model with auto-detect and word timings across 14 languages.", sizeLabel: "~2.4 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_2_14 },
   ],
   speakers: [
     { id: "room", displayName: "Room speaker model", description: "Separates speakers live during in-person Room Mode meetings.", sizeLabel: "~40 MB", isDownloaded: true, isDownloading: false, downloadProgress: 1, error: null },
@@ -2882,7 +2892,10 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
       const prevLabs = {
         allIndicators: Boolean(mockFullSettings.labsAllIndicatorsEnabled),
         clearGlassPill: Boolean(mockFullSettings.glassPillClearGlass),
+        glassCircle: Boolean(mockFullSettings.glassCircleEnabled),
         liveFieldStreaming: Boolean(mockFullSettings.liveFieldStreamingEnabled),
+        meetingTags: Boolean(mockFullSettings.labsMeetingTagsEnabled),
+        smartAutoStop: Boolean(mockFullSettings.labsSmartAutoStopEnabled),
       };
       const next = { ...mockFullSettings, ...p.patch } as FullSettings & Record<string, unknown>;
       if (typeof p.patch.labsAllIndicatorsEnabled === "boolean") {
@@ -2911,8 +2924,14 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
         const turnedOnLabs =
           (!prevLabs.allIndicators && Boolean(next.labsAllIndicatorsEnabled))
           || (!prevLabs.clearGlassPill && Boolean(next.glassPillClearGlass))
-          || (!prevLabs.liveFieldStreaming && Boolean(next.liveFieldStreamingEnabled));
+          || (!prevLabs.glassCircle && Boolean(next.glassCircleEnabled))
+          || (!prevLabs.liveFieldStreaming && Boolean(next.liveFieldStreamingEnabled))
+          || (!prevLabs.meetingTags && Boolean(next.labsMeetingTagsEnabled))
+          || (!prevLabs.smartAutoStop && Boolean(next.labsSmartAutoStopEnabled));
         if (turnedOnLabs) next.extendedTelemetryEnabled = true;
+      }
+      if (p.patch.resetGlassCirclePosition === true) {
+        next.isGlassCircleAtHome = true;
       }
       // Same clamps as WebUIBridge.applyIndicatorCustomizationPatch.
       const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -3449,6 +3468,12 @@ function mockMeetingDetail(id: string): MeetingDetail {
     bookmarks: [{ label: "Drop-off numbers", seconds: 140 }],
     transcript: "**Sara** (0:00) <!-- speaker:remote-1 -->\nOkay, let's start with the onboarding numbers.\n\n**You** (0:12) <!-- speaker:me -->\nWe lose about a third of people at the microphone step.\n\n**Nik** (0:30) <!-- speaker:remote-2 -->\nShip the level meter before the first dictation. People don't trust a silent mic.\n\n**You** (1:35) <!-- speaker:me -->\nI will send the onboarding draft to Sara by Friday.\n\n**Sara** (2:20) <!-- speaker:remote-1 -->\nThe risk is people quitting at the microphone step.",
     hasRefinedTranscript: false, hasAudio: true, folderId: null, pinned: false, templateId: "default", speakerAliases: {},
+    speakerStatuses: [
+      { speakerKey: "remote-1", state: "confirmed", displayName: "Sara", email: "sara@linear.app", confidence: 0.91, voiceKnown: true, reason: "Voice remembered" },
+      { speakerKey: "remote-2", state: "suggested", displayName: "Nik", email: "nik@vercel.com", confidence: 0.68, voiceKnown: true, reason: "Voice match" },
+    ],
+    voiceIdEnabled: mockFullSettings.meetingVoiceprintLearningEnabled !== false,
+    meetingTagsEnabled: Boolean(mockFullSettings.labsMeetingTagsEnabled),
     appleNotesSynced: mockAppleNotesSyncedIds.has(id) || mockAppleNotes.enabled,
     enhancedNotesEngine: mockEnhancedEngineByMeeting[id] ?? mockResolve("meetings").label,
     isEnhancingNotes: false,

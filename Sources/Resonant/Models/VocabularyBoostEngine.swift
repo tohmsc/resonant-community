@@ -237,6 +237,7 @@ actor ParakeetVocabularyBoostEngine {
                 let vetoed = Self.replacementVetoed(
                     original: replacement.originalWord,
                     replacement: term,
+                    source: source,
                     isRealWord: isRealWord
                 )
                 if vetoed { vetoCount += 1 }
@@ -640,9 +641,36 @@ actor ParakeetVocabularyBoostEngine {
         replacement: String?,
         isRealWord: (String) -> Bool
     ) -> Bool {
+        replacementVetoed(
+            original: original,
+            replacement: replacement,
+            source: .manual,
+            isRealWord: isRealWord
+        )
+    }
+
+    nonisolated static func replacementVetoed(
+        original: String,
+        replacement: String?,
+        source: VocabularyBoostTermSource,
+        isRealWord: (String) -> Bool
+    ) -> Bool {
         guard let replacement else { return false }
-        guard spanIsRealWords(original, isRealWord: isRealWord) else { return false }
-        return orthographicSimilarity(original, replacement) < realWordOverwriteMinSimilarity
+        let similarity = orthographicSimilarity(original, replacement)
+        if spanIsRealWords(original, isRealWord: isRealWord) {
+            return similarity < realWordOverwriteMinSimilarity
+        }
+        // Inferred/external sources (screen, contacts, auto-learned) must not
+        // overwrite an unrelated proper noun or OOV span with a distant term.
+        if source.isGuarded || source == .contact {
+            let phonetic = CorrectionDiffEngine.phoneticallySimilar(original, replacement)
+                || ScreenNameSpellingRepair.phoneticallyMatches(original, replacement)
+            if phonetic {
+                return false
+            }
+            return similarity < 0.55
+        }
+        return false
     }
 
     /// Minimum letters-only Levenshtein similarity a curated term needs

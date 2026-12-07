@@ -75,7 +75,6 @@ final class ConvexClient {
     /// Tests answer requests here instead of the network.
     @ObservationIgnored var performRequestOverride: (@MainActor (URLRequest) async throws -> (Data, HTTPURLResponse))?
     /// Tests switch workspace cloud sync on here; `nil` follows the build.
-    @ObservationIgnored var workspaceCloudSyncEnabledOverride: Bool?
 
     init(authManager: AuthManager) {
         self.authManager = authManager
@@ -942,16 +941,11 @@ enum ConvexError: LocalizedError {
     case httpError(String)
     case serverError(String)
     case sessionExpired(String)
-    /// The signed-in account changed while the work ran; it stopped without
-    /// sending anything for the new account. Not a failure of the new account.
-    case accountChanged
 
     var errorDescription: String? {
         switch self {
         case .httpError(let message), .serverError(let message), .sessionExpired(let message):
             return message
-        case .accountChanged:
-            return "Stopped because the signed-in account changed."
         }
     }
 }

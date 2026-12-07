@@ -457,4 +457,29 @@ final class AnalyticsEventSanitizerTests: XCTestCase {
         XCTAssertLessThanOrEqual(sanitized.count, 128)
         XCTAssertNil(sanitized["extra_overflow_key_1"])
     }
+
+    func testClosedSchemasPreserveAppEnvironmentWithinPropertyLimit() throws {
+        let closedEvents = [
+            "dictation_quality_v1",
+            OnboardingAnalytics.Event.started.rawValue,
+            ModelPreparationTelemetry.Event.succeeded.rawValue,
+            VocabularyBoostAttemptTelemetry.eventName,
+            "vocabulary_boost_decision",
+        ]
+
+        for eventName in closedEvents {
+            let input: [String: Any] = [
+                "analytics_source": "resonant_swift",
+                "app_environment": "development",
+                "schema_version": 4,
+                "readback_status": "accepted",
+            ]
+            let sanitized = AnalyticsEventSanitizer.sanitizedProperties(input, eventName: eventName)
+            XCTAssertEqual(sanitized["app_environment"] as? String, "development", eventName)
+        }
+
+        let allowed = try XCTUnwrap(AnalyticsEventSanitizer.allowedPropertyKeys(for: "dictation_quality_v1"))
+        XCTAssertTrue(allowed.contains("app_environment"))
+        XCTAssertLessThanOrEqual(allowed.count, 128)
+    }
 }

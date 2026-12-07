@@ -423,7 +423,7 @@ enum WorkspaceTools {
             ])
         ),
 
-        // MARK: - Write tools (Dispatch)
+        // MARK: - Write tools (`WorkspaceWriteTool`)
 
         WorkspaceTool(
             name: "type_text",
@@ -473,17 +473,13 @@ enum WorkspaceTools {
         ),
         WorkspaceTool(
             name: "notify_user",
-            description: "Show a notification to the user via Resonant's notch overlay and optionally speak it aloud via TTS.",
+            description: "Show a notification to the user via Resonant's notch overlay.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "message": .object([
                         "type": .string("string"),
                         "description": .string("The notification message to show.")
-                    ]),
-                    "speak": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Whether to also speak the message via TTS. Defaults to false.")
                     ])
                 ]),
                 "required": .array([.string("message")])
@@ -491,7 +487,7 @@ enum WorkspaceTools {
         ),
         WorkspaceTool(
             name: "record_notification_hint",
-            description: "Record a recent app notification hint so the next Dispatch command can resolve vague replies like 'reply to that'. Intended for local browser/app integrations.",
+            description: "Record a recent app notification hint on Resonant's ambient timeline. Intended for local browser/app integrations.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -525,7 +521,7 @@ enum WorkspaceTools {
         ),
         WorkspaceTool(
             name: "run_command",
-            description: "Execute a voice command through Resonant's Dispatch system. The command will be processed by the LLM and the appropriate action will be taken.",
+            description: "Run a plain-language command (open an app or URL, search the web or workspace, draft a ticket) with Resonant's local command rules.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -536,196 +532,11 @@ enum WorkspaceTools {
                 ]),
                 "required": .array([.string("command")])
             ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_capabilities",
-            description: "Describe what Dispatch can do locally per app/operation, including whether a command is available, degraded to a local fallback, blocked pending target context, or requires an API integration.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "app": .object([
-                        "type": .string("string"),
-                        "enum": .array(["slack", "discord", "linear", "github", "devin", "browser"].map { .string($0) }),
-                        "description": .string("Optional app filter.")
-                    ])
-                ])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_test_run",
-            description: "Run a Dispatch E2E debug scenario with optional injected context/snapshots. Defaults to dry-run routing; set execute=true to run the resolved command through the real Dispatch executor.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "command": .object([
-                        "type": .string("string"),
-                        "description": .string("The command text to route or execute.")
-                    ]),
-                    "execute": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Whether to execute the command. Defaults to false for route-only dry runs.")
-                    ]),
-                    "cloud_fallback": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Override Dispatch cloud fallback for this test run. Defaults to current setting.")
-                    ]),
-                    "context": .object([
-                        "type": .string("object"),
-                        "description": .string("Optional injected current context: app_name, bundle_id, surface_kind, field_kind, browser_url, window_title, selected_text, focused_text, visible_snippets, target.")
-                    ]),
-                    "snapshots": .object([
-                        "type": .string("array"),
-                        "description": .string("Optional injected ambient snapshots. Each item may include app_name, bundle_id, window_title, browser_url, slack_recipient, visible_text_snippets, browser_tabs, notification.")
-                    ]),
-                    "expect": .object([
-                        "type": .string("object"),
-                        "description": .string("Optional assertions: route_id, intent, source, action/action_type, text, app_hint, url_contains, capability_status, execution_strategy, surface_app, fallback, requires_api, success.")
-                    ])
-                ]),
-                "required": .array([.string("command")])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_trial_next",
-            description: "Start the next guided Dispatch trial and return the exact phrase the user should say. The spoken command trace will be appended to dispatch_trials.jsonl.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "scenario_id": .object([
-                        "type": .string("string"),
-                        "description": .string("Optional scenario id to start instead of the next scenario in the queue.")
-                    ]),
-                    "include_sensitive": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include raw trial diagnostics and log path. The spoken phrase is always returned. Defaults to false.")
-                    ])
-                ])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_trial_outcome",
-            description: "Mark the active or most recent guided Dispatch trial with the user's observed outcome.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "trial_id": .object([
-                        "type": .string("string"),
-                        "description": .string("Optional UUID of the trial to mark. Defaults to active or latest trial.")
-                    ]),
-                    "outcome": .object([
-                        "type": .string("string"),
-                        "enum": .array(DispatchTrialOutcome.allCases.map { .string($0.rawValue) }),
-                        "description": .string("Observed outcome: worked, wrong_app, wrong_target, nothing_happened, too_slow, bad_transcript, silent_failure, mic_failed, other.")
-                    ]),
-                    "notes": .object([
-                        "type": .string("string"),
-                        "description": .string("Optional short note about what happened.")
-                    ]),
-                    "include_sensitive": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include raw trial prompt, transcript, diagnostic messages, and log path in the returned trial. Defaults to false.")
-                    ])
-                ]),
-                "required": .array([.string("outcome")])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_trials",
-            description: "Inspect guided Dispatch trial state, recent trial traces, scenario queue, and the JSONL log path.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "limit": .object([
-                        "type": .string("integer"),
-                        "description": .string("Maximum recent trials to return. Defaults to 20.")
-                    ]),
-                    "include_scenarios": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include the guided scenario queue. Defaults to true.")
-                    ]),
-                    "include_sensitive": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include raw trial prompt, transcript, diagnostic messages, and log path. Defaults to false.")
-                    ])
-                ])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_traces",
-            description: "Inspect recent stage-by-stage Dispatch command traces: transcript received, route selected, action started, execution result, verification, learning, and finish status.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "limit": .object([
-                        "type": .string("integer"),
-                        "description": .string("Maximum trace events to return. Defaults to 50.")
-                    ]),
-                    "include_sensitive": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include raw command text, URLs, window titles, and diagnostic evidence. Defaults to false.")
-                    ])
-                ])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_log",
-            description: "Inspect recent Dispatch route decisions, outcomes, corrections, and whether learned bindings were used.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "limit": .object([
-                        "type": .string("integer"),
-                        "description": .string("Maximum log entries to return. Defaults to 20.")
-                    ]),
-                    "include_sensitive": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include raw command text and diagnostic strings. Defaults to false.")
-                    ])
-                ])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_bindings",
-            description: "Inspect learned Dispatch command-to-surface bindings and their reward scores.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "limit": .object([
-                        "type": .string("integer"),
-                        "description": .string("Maximum learned bindings to return. Defaults to 20.")
-                    ]),
-                    "include_sensitive": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include raw learned command patterns and target labels. Defaults to false.")
-                    ])
-                ])
-            ])
-        ),
-        WorkspaceTool(
-            name: "dispatch_replay_fixtures",
-            description: "Export recent Dispatch logs as replay/eval scenarios. Redacted by default; set include_sensitive=true for runnable local fixtures.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "limit": .object([
-                        "type": .string("integer"),
-                        "description": .string("Maximum recent Dispatch logs to consider. Defaults to 20.")
-                    ]),
-                    "failures_only": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Only export failed Dispatch attempts. Defaults to true.")
-                    ]),
-                    "include_sensitive": .object([
-                        "type": .string("boolean"),
-                        "description": .string("Include raw command text and action details so scenarios are runnable. Defaults to false.")
-                    ])
-                ])
-            ])
         )
     ]
 
-    /// Callback for write tool execution. Set by AppState when Dispatch is configured.
-    static var onWriteToolCall: ((_ tool: String, _ args: [String: JSONValue]) async -> WorkspaceToolCallResult)?
+    /// Runs write tools inside the app. Set by AppState at launch.
+    static var onWriteToolCall: ((_ tool: WorkspaceWriteTool, _ args: [String: JSONValue]) async -> WorkspaceToolCallResult)?
 
     /// Reads whether HIPAA Mode is active from AppDefaults.suite so headless
     /// `--mcp` processes honor it without GUI SettingsManager state.
@@ -746,24 +557,6 @@ enum WorkspaceTools {
         dataStore.container.map { MemoryCitationResolver(container: $0) }
     }
 
-    /// Write tool names that require execution context (Dispatch).
-    static let writeToolNames: Set<String> = [
-        "type_text",
-        "open_url",
-        "open_app",
-        "notify_user",
-        "record_notification_hint",
-        "run_command",
-        "dispatch_test_run",
-        "dispatch_trial_next",
-        "dispatch_trial_outcome",
-        "dispatch_trials",
-        "dispatch_traces",
-        "dispatch_log",
-        "dispatch_bindings",
-        "dispatch_replay_fixtures"
-    ]
-
     static func handle(
         tool: String,
         arguments: [String: JSONValue]?,
@@ -771,12 +564,11 @@ enum WorkspaceTools {
     ) async -> WorkspaceToolCallResult {
         let args = arguments ?? [:]
 
-        // Route write tools to the Dispatch handler
-        if writeToolNames.contains(tool) {
+        if let writeTool = WorkspaceWriteTool(rawValue: tool) {
             guard let handler = onWriteToolCall else {
-                return error(toolName: tool, "Dispatch not configured. Open the Resonant app and enable Dispatch in Settings -> Dictation.")
+                return error(toolName: tool, "Write tools run inside the Resonant app. Open Resonant and try again.")
             }
-            return await handler(tool, args)
+            return await handler(writeTool, args)
         }
 
         let engine = WorkspaceQueryEngine(dataStore: dataStore)
@@ -803,7 +595,6 @@ enum WorkspaceTools {
         case "memory_status": return await handleMemoryStatus(dataStore: dataStore)
         case "get_person_brief": return await handleGetPersonBrief(args: args, dataStore: dataStore)
         case "get_topic_context": return await handleGetTopicContext(args: args, dataStore: dataStore)
-        case "dispatch_capabilities": return handleDispatchCapabilities(args: args)
         default:
             return error(toolName: tool, "Unknown tool: \(tool)")
         }
@@ -1749,15 +1540,6 @@ enum WorkspaceTools {
             return .null
         }
         return .string(trimmed)
-    }
-
-    private static func handleDispatchCapabilities(args: [String: JSONValue]) -> WorkspaceToolCallResult {
-        let app = args["app"]?.stringValue.flatMap(DispatchAppSurfaceKind.init(rawValue:))
-        return WorkspaceToolCallResult(
-            toolName: "dispatch_capabilities",
-            payload: DispatchAppCapabilityCatalog.matrixPayload(app: app),
-            isError: false
-        )
     }
 
     private static func parseFrom(_ args: [String: JSONValue]) -> Date? {

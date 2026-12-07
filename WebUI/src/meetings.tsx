@@ -203,3 +203,22 @@ export function autoStopLeft(live: LiveMeeting | null | undefined, now: number):
   if (!live?.autoStopAt) return null;
   return Math.max(0, Math.ceil((new Date(live.autoStopAt).getTime() - now) / 1000));
 }
+
+/** Human-readable headline describing why a meeting auto-stop countdown started. */
+export function autoStopHeadline(live: LiveMeeting | null | undefined): string {
+  const app = live?.appName?.trim();
+  switch (live?.autoStopReason) {
+    case "tracked_app_audio_ended":
+      return app ? `${app} audio ended` : "Call audio ended";
+    case "continuous_silence":
+    case "extended_silence":
+      return "No speech for 15m";
+    case "calendar_inactivity":
+      return "Meeting time ended";
+    case "strong_lifecycle_end":
+    case "window_gone":
+      return app ? `${app} ended` : "Call ended";
+    default:
+      return "Call ended";
+  }
+}

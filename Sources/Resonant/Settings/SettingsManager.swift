@@ -89,8 +89,18 @@ extension Defaults.Keys {
     static let recoverableDictationIssueNoticesEnabled = Key<Bool>("recoverableDictationIssueNoticesEnabled", default: false, suite: AppDefaults.suite)
     static let dictationOrbHue           = Key<Double>("dictationOrbHue",         default: 0.60, suite: AppDefaults.suite)
     static let bottomPillLayout          = Key<String>("bottomPillLayout",        default: BottomPillLayout.classic.rawValue, suite: AppDefaults.suite)
+    static let bottomPillPositionX       = Key<Double>("bottomPillPositionX",       default: 0.5, suite: AppDefaults.suite)
+    static let bottomPillPositionY       = Key<Double>("bottomPillPositionY",       default: 0.0, suite: AppDefaults.suite)
     static let glassPillClearGlass       = Key<Bool>("glassPillClearGlass",       default: false, suite: AppDefaults.suite)
+    static let glassCircleEnabled        = Key<Bool>("glassCircleEnabled",        default: false, suite: AppDefaults.suite)
+    static let glassCirclePositionX      = Key<Double>("glassCirclePositionX",    default: 0.5, suite: AppDefaults.suite)
+    static let glassCirclePositionY      = Key<Double>("glassCirclePositionY",    default: 0.0, suite: AppDefaults.suite)
+    static let glassCircleDisplayID      = Key<Int?>("glassCircleDisplayID",      default: nil, suite: AppDefaults.suite)
+    static let glassCircleHideWhenIdle   = Key<Bool>("glassCircleHideWhenIdle",   default: false, suite: AppDefaults.suite)
+    static let glassCirclePositionPinned = Key<Bool>("glassCirclePositionPinned", default: false, suite: AppDefaults.suite)
     static let labsAllIndicatorsEnabled  = Key<Bool>("labsAllIndicatorsEnabled",  default: false, suite: AppDefaults.suite)
+    static let labsMeetingTagsEnabled    = Key<Bool>("labsMeetingTagsEnabled",    default: false, suite: AppDefaults.suite)
+    static let labsSmartAutoStopEnabled  = Key<Bool>("labsSmartAutoStopEnabled",  default: false, suite: AppDefaults.suite)
     static let glassOrbSize              = Key<String>("glassOrbSize",            default: GlassOrbSize.medium.rawValue, suite: AppDefaults.suite)
     static let glassOrbTint              = Key<String>("glassOrbTint",            default: GlassOrbTint.clear.rawValue, suite: AppDefaults.suite)
     static let glassOrbOpacity           = Key<Double>("glassOrbOpacity",         default: 1.0, suite: AppDefaults.suite)
@@ -107,10 +117,6 @@ extension Defaults.Keys {
     static let pauseMediaWhileRecording  = Key<Bool>("pauseMediaWhileRecording",  default: false, suite: AppDefaults.suite)
     static let duckSystemAudioWhileRecording = Key<Bool>("duckSystemAudioWhileRecording", default: true, suite: AppDefaults.suite)
     static let hotWord                   = Key<String>("hotWord",                default: SettingsManager.defaultHotWord, suite: AppDefaults.suite)
-    // Dispatch (voice command mode)
-    static let dispatchEnabled           = Key<Bool>("dispatchEnabled",           default: false, suite: AppDefaults.suite)
-    static let dispatchTTSEnabled        = Key<Bool>("dispatchTTSEnabled",        default: false, suite: AppDefaults.suite)
-    static let dispatchCloudFallbackEnabled = Key<Bool>("dispatchCloudFallbackEnabled", default: false, suite: AppDefaults.suite)
     static let lowLatencyMode            = Key<Bool>("lowLatencyMode",            default: false, suite: AppDefaults.suite)
     static let clamshellMicPreSwitchUID  = Key<String?>("clamshellMicPreSwitchUID", default: nil, suite: AppDefaults.suite)
     static let clamshellMicSwitchedToUID = Key<String?>("clamshellMicSwitchedToUID", default: nil, suite: AppDefaults.suite)
@@ -149,7 +155,7 @@ extension Defaults.Keys {
     static let appleNotesFolderName      = Key<String>("appleNotesFolderName",    default: "Resonant Meetings", suite: AppDefaults.suite)
     static let appleNotesAccountName     = Key<String>("appleNotesAccountName",   default: "", suite: AppDefaults.suite)
     static let appleNotesIncludeTranscript = Key<Bool>("appleNotesIncludeTranscript", default: true, suite: AppDefaults.suite)
-    static let meetingVoiceprintLearningEnabled = Key<Bool>("meetingVoiceprintLearningEnabled", default: false, suite: AppDefaults.suite)
+    static let meetingVoiceprintLearningEnabled = Key<Bool>("meetingVoiceprintLearningEnabled", default: true, suite: AppDefaults.suite)
 
     // MCP
     static let mcpServerEnabled          = Key<Bool>("mcpServerEnabled",          default: false, suite: AppDefaults.suite)
@@ -170,8 +176,6 @@ extension Defaults.Keys {
 
     // Privacy
     static let saveAudioEnabled          = Key<Bool>("saveAudioEnabled",          default: true, suite: AppDefaults.suite)
-    static let workspaceCloudUploadEnabled = Key<Bool>("workspaceCloudUploadEnabled", default: false, suite: AppDefaults.suite)
-    static let workspaceCloudTextLastSyncedAt = Key<Date?>("workspaceCloudTextLastSyncedAt", default: nil, suite: AppDefaults.suite)
     static let historyRetentionDays      = Key<Int>("historyRetentionDays",       default: 90, suite: AppDefaults.suite)
     static let contextMetadataEnabled    = Key<Bool>("contextMetadataEnabled",    default: true, suite: AppDefaults.suite)
     static let hipaaMode                 = Key<Bool>("hipaaMode",                 default: false, suite: AppDefaults.suite)
@@ -386,8 +390,18 @@ final class SettingsManager {
         "recoverableDictationIssueNoticesEnabled",
         "dictationOrbHue",
         "bottomPillLayout",
+        "bottomPillPositionX",
+        "bottomPillPositionY",
         "glassPillClearGlass",
+        "glassCircleEnabled",
+        "glassCirclePositionX",
+        "glassCirclePositionY",
+        "glassCircleDisplayID",
+        "glassCircleHideWhenIdle",
+        "glassCirclePositionPinned",
         "labsAllIndicatorsEnabled",
+        "labsMeetingTagsEnabled",
+        "labsSmartAutoStopEnabled",
         "glassOrbSize",
         "glassOrbTint",
         "glassOrbOpacity",
@@ -398,7 +412,6 @@ final class SettingsManager {
         "pauseMediaWhileRecording",
         "duckSystemAudioWhileRecording",
         "hotWord",
-        "dispatchEnabled",
         "aiCommandsEnabled",
         "aiCommandDefaultBotId",
         "aiCommandDefaultFolder",
@@ -406,15 +419,11 @@ final class SettingsManager {
         "aiCommandWebhooksJSON",
         "aiCommandReplyMode",
         "autoLearnVocabularyEnabled",
-        "dispatchTTSEnabled",
-        "dispatchCloudFallbackEnabled",
         "lowLatencyMode",
         "followSystemMicrophone",
         "microphonePriorityUIDs",
         "microphoneDeviceNames",
         "saveAudioEnabled",
-        "workspaceCloudUploadEnabled",
-        "workspaceCloudTextLastSyncedAt",
         "historyRetentionDays",
         "contextMetadataEnabled",
         "hipaaMode",
@@ -844,6 +853,65 @@ final class SettingsManager {
         }
     }
 
+    /// Labs beta flag: shrinks the Glass Pill to a floating draggable circle.
+    /// Off by default; device-local.
+    var glassCircleEnabled: Bool {
+        didSet {
+            Defaults[.glassCircleEnabled] = glassCircleEnabled
+            NotificationCenter.default.post(name: .labsFeatureFlagsChanged, object: nil)
+            NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
+        }
+    }
+
+    /// Where the Glass Circle sits on its display, normalized 0–1 inside travel.
+    /// (0.5, 0.0) is bottom centre, above the Dock.
+    var glassCirclePosition: CGPoint {
+        didSet {
+            let clamped = GlassOrbGeometry.clampedNormalized(glassCirclePosition)
+            if clamped != glassCirclePosition {
+                glassCirclePosition = clamped
+                return
+            }
+            Defaults[.glassCirclePositionX] = Double(clamped.x)
+            Defaults[.glassCirclePositionY] = Double(clamped.y)
+        }
+    }
+
+    /// The display ID the Glass Circle was last dropped on, or `nil` to follow the active screen.
+    var glassCircleDisplayID: Int? {
+        didSet { Defaults[.glassCircleDisplayID] = glassCircleDisplayID }
+    }
+
+    /// Optional quiet mode: hides the Glass Circle when idle.
+    var glassCircleHideWhenIdle: Bool {
+        didSet { Defaults[.glassCircleHideWhenIdle] = glassCircleHideWhenIdle }
+    }
+
+    /// Locks the Glass Circle at its current spot on screen so accidental drags do not move it.
+    var glassCirclePositionPinned: Bool {
+        didSet { Defaults[.glassCirclePositionPinned] = glassCirclePositionPinned }
+    }
+
+    var glassPillForm: GlassPillForm {
+        (glassCircleEnabled && dictationIndicatorStyle == .bottomPill && bottomPillLayout == .glass)
+            ? .circle
+            : .capsule
+    }
+
+    var isGlassCircleAtHome: Bool {
+        abs(glassCirclePosition.x - 0.5) < 0.002
+            && abs(glassCirclePosition.y - 0.0) < 0.002
+            && (glassCircleDisplayID == nil || glassCircleDisplayID == pinnedDisplayId)
+    }
+
+    func resetGlassCirclePosition(postNotification: Bool = true) {
+        glassCirclePosition = GlassOrbGeometry.defaultPosition
+        glassCircleDisplayID = nil
+        if postNotification {
+            NotificationCenter.default.post(name: .glassCirclePositionResetRequested, object: nil)
+        }
+    }
+
     /// Labs beta flag: unlocks all dictation/meeting indicators and pill layouts.
     /// Off by default; device-local.
     var labsAllIndicatorsEnabled: Bool {
@@ -865,21 +933,60 @@ final class SettingsManager {
         }
     }
 
+    /// Labs beta flag: unlocks #tags and tag controls on meetings.
+    /// Off by default; device-local.
+    var labsMeetingTagsEnabled: Bool {
+        didSet {
+            Defaults[.labsMeetingTagsEnabled] = labsMeetingTagsEnabled
+            NotificationCenter.default.post(name: .labsFeatureFlagsChanged, object: nil)
+            NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
+        }
+    }
+
+    /// Labs beta flag: uses per-app audio ownership and speech-gated silence tracking for meeting auto-stop.
+    /// Off by default; device-local.
+    var labsSmartAutoStopEnabled: Bool {
+        didSet {
+            Defaults[.labsSmartAutoStopEnabled] = labsSmartAutoStopEnabled
+            NotificationCenter.default.post(name: .labsFeatureFlagsChanged, object: nil)
+            NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
+        }
+    }
+
     var isGlassOnlyIndicators: Bool {
         IndicatorOffering.isGlassOnly(labsAllIndicatorsEnabled: labsAllIndicatorsEnabled)
     }
 
     var hasAnyLabsFeatureEnabled: Bool {
-        labsAllIndicatorsEnabled || glassPillClearGlass || liveFieldStreamingEnabled
+        labsAllIndicatorsEnabled || glassPillClearGlass || glassCircleEnabled || liveFieldStreamingEnabled || labsMeetingTagsEnabled || labsSmartAutoStopEnabled
     }
 
     struct LabsFlagsSnapshot: Equatable, Sendable {
         let allIndicators: Bool
         let clearGlassPill: Bool
+        let glassCircle: Bool
         let liveFieldStreaming: Bool
+        let meetingTags: Bool
+        let smartAutoStop: Bool
+
+        init(
+            allIndicators: Bool,
+            clearGlassPill: Bool,
+            glassCircle: Bool = false,
+            liveFieldStreaming: Bool,
+            meetingTags: Bool = false,
+            smartAutoStop: Bool = false
+        ) {
+            self.allIndicators = allIndicators
+            self.clearGlassPill = clearGlassPill
+            self.glassCircle = glassCircle
+            self.liveFieldStreaming = liveFieldStreaming
+            self.meetingTags = meetingTags
+            self.smartAutoStop = smartAutoStop
+        }
 
         var anyEnabled: Bool {
-            allIndicators || clearGlassPill || liveFieldStreaming
+            allIndicators || clearGlassPill || glassCircle || liveFieldStreaming || meetingTags || smartAutoStop
         }
     }
 
@@ -887,7 +994,10 @@ final class SettingsManager {
         LabsFlagsSnapshot(
             allIndicators: labsAllIndicatorsEnabled,
             clearGlassPill: glassPillClearGlass,
-            liveFieldStreaming: liveFieldStreamingEnabled
+            glassCircle: glassCircleEnabled,
+            liveFieldStreaming: liveFieldStreamingEnabled,
+            meetingTags: labsMeetingTagsEnabled,
+            smartAutoStop: labsSmartAutoStopEnabled
         )
     }
 
@@ -908,7 +1018,10 @@ final class SettingsManager {
         }
         return (!previous.allIndicators && next.allIndicators)
             || (!previous.clearGlassPill && next.clearGlassPill)
+            || (!previous.glassCircle && next.glassCircle)
             || (!previous.liveFieldStreaming && next.liveFieldStreaming)
+            || (!previous.meetingTags && next.meetingTags)
+            || (!previous.smartAutoStop && next.smartAutoStop)
     }
 
     /// True once the toggle has been used on this Mac. Until then the key
@@ -925,6 +1038,20 @@ final class SettingsManager {
         domain: String = AppRuntime.defaultsSuiteName
     ) -> Bool {
         suite.persistentDomain(forName: domain)?["glassPillClearGlass"] != nil
+    }
+
+    /// Where the bottom pill sits on its screen, as a fraction (0–1) of the
+    /// travel inside the visible frame: (0.5, 0) is bottom-centre, (0, 1) top-left.
+    var bottomPillPosition: CGPoint {
+        didSet {
+            let clamped = BottomPillGeometry.clampedNormalized(bottomPillPosition)
+            if clamped != bottomPillPosition {
+                bottomPillPosition = clamped
+                return
+            }
+            Defaults[.bottomPillPositionX] = Double(clamped.x)
+            Defaults[.bottomPillPositionY] = Double(clamped.y)
+        }
     }
 
     // Glass Orb customization (only read while the Glass Orb style is active).
@@ -999,20 +1126,6 @@ final class SettingsManager {
         }
     }
     var hotWord: String                  { didSet { Defaults[.hotWord]                 = hotWord } }
-    var dispatchEnabled: Bool {
-        didSet {
-            Defaults[.dispatchEnabled] = dispatchEnabled
-            NotificationCenter.default.post(name: .dispatchEnabledChanged, object: nil)
-        }
-    }
-    var isCommandShortcutAvailable: Bool {
-        AppFeatureVisibility.dispatch && dispatchEnabled
-    }
-
-    var isVoiceCommandShortcutAvailable: Bool {
-        aiCommandsEnabled || (AppFeatureVisibility.dispatch && dispatchEnabled)
-    }
-
     var autoLearnVocabularyEnabled: Bool {
         didSet {
             Defaults[.autoLearnVocabularyEnabled] = autoLearnVocabularyEnabled
@@ -1184,8 +1297,6 @@ final class SettingsManager {
             matchedWebhook: webhooks.first(where: { $0.id == resolvedId })
         )
     }
-    var dispatchTTSEnabled: Bool         { didSet { Defaults[.dispatchTTSEnabled]      = dispatchTTSEnabled } }
-    var dispatchCloudFallbackEnabled: Bool { didSet { Defaults[.dispatchCloudFallbackEnabled] = dispatchCloudFallbackEnabled } }
     var lowLatencyMode: Bool {
         didSet {
             Defaults[.lowLatencyMode] = lowLatencyMode
@@ -1194,14 +1305,6 @@ final class SettingsManager {
     }
     // Privacy
     var saveAudioEnabled: Bool           { didSet { Defaults[.saveAudioEnabled]         = saveAudioEnabled } }
-    var workspaceCloudUploadEnabled: Bool {
-        get { AppFeatureVisibility.cloudSync && workspaceCloudUploadEnabledStorage }
-        set {
-            workspaceCloudUploadEnabledStorage = AppFeatureVisibility.cloudSync && newValue
-            Defaults[.workspaceCloudUploadEnabled] = workspaceCloudUploadEnabledStorage
-        }
-    }
-    private var workspaceCloudUploadEnabledStorage = false
     var historyRetentionDays: Int        { didSet { Defaults[.historyRetentionDays]     = historyRetentionDays } }
     var contextMetadataEnabled: Bool {
         didSet {
@@ -1900,6 +2003,8 @@ final class SettingsManager {
         notchIdleVisible         = Defaults[.notchIdleVisible]
         notchHidden              = Defaults[.notchHidden]
         labsAllIndicatorsEnabled = initialLabsAllIndicatorsEnabled
+        labsMeetingTagsEnabled   = Defaults[.labsMeetingTagsEnabled]
+        labsSmartAutoStopEnabled = Defaults[.labsSmartAutoStopEnabled]
         let storedLegacyAtBottom = AppDefaults.suite.object(forKey: "dictationIndicatorAtBottom") as? Bool
         let storedIndicatorStyleRaw = Defaults[.dictationIndicatorStyle]
         let resolvedIndicatorStyle = Self.resolvedInitialDictationIndicatorStyle(
@@ -1924,7 +2029,17 @@ final class SettingsManager {
             BottomPillLayout(rawValue: Defaults[.bottomPillLayout]) ?? .classic,
             labsAllIndicatorsEnabled: initialLabsAllIndicatorsEnabled
         )
+        bottomPillPosition       = BottomPillGeometry.clampedNormalized(
+            CGPoint(x: Defaults[.bottomPillPositionX], y: Defaults[.bottomPillPositionY])
+        )
         glassPillClearGlass      = Defaults[.glassPillClearGlass]
+        glassCircleEnabled       = Defaults[.glassCircleEnabled]
+        glassCirclePosition      = GlassOrbGeometry.clampedNormalized(
+            CGPoint(x: Defaults[.glassCirclePositionX], y: Defaults[.glassCirclePositionY])
+        )
+        glassCircleDisplayID     = Defaults[.glassCircleDisplayID]
+        glassCircleHideWhenIdle  = Defaults[.glassCircleHideWhenIdle]
+        glassCirclePositionPinned = Defaults[.glassCirclePositionPinned]
         glassOrbSize             = GlassOrbSize(rawValue: Defaults[.glassOrbSize]) ?? .medium
         glassOrbTint             = GlassOrbTint(rawValue: Defaults[.glassOrbTint]) ?? .clear
         glassOrbOpacity          = GlassOrbGeometry.clampedOpacity(Defaults[.glassOrbOpacity])
@@ -1947,7 +2062,6 @@ final class SettingsManager {
         pauseMediaWhileRecording = Defaults[.pauseMediaWhileRecording]
         duckSystemAudioWhileRecording = Defaults[.duckSystemAudioWhileRecording]
         hotWord                  = Defaults[.hotWord]
-        dispatchEnabled          = Defaults[.dispatchEnabled]
         autoLearnVocabularyEnabled = Defaults[.autoLearnVocabularyEnabled]
         aiCommandsEnabled          = Defaults[.aiCommandsEnabled]
         aiCommandDefaultBotId      = Defaults[.aiCommandDefaultBotId]
@@ -1955,14 +2069,8 @@ final class SettingsManager {
         aiCommandFolderBindingsJSON = Defaults[.aiCommandFolderBindingsJSON]
         aiCommandWebhooksJSON      = Defaults[.aiCommandWebhooksJSON]
         aiCommandReplyMode         = CommandReplyMode(rawValue: Defaults[.aiCommandReplyMode]) ?? .adaptive
-        dispatchTTSEnabled       = Defaults[.dispatchTTSEnabled]
-        dispatchCloudFallbackEnabled = Defaults[.dispatchCloudFallbackEnabled]
         lowLatencyMode           = Defaults[.lowLatencyMode]
         saveAudioEnabled         = Defaults[.saveAudioEnabled]
-        workspaceCloudUploadEnabledStorage = AppFeatureVisibility.cloudSync && Defaults[.workspaceCloudUploadEnabled]
-        if !AppFeatureVisibility.cloudSync {
-            Defaults[.workspaceCloudUploadEnabled] = false
-        }
         historyRetentionDays     = Defaults[.historyRetentionDays]
         contextMetadataEnabled   = Defaults[.contextMetadataEnabled]
         hipaaMode                = initialHIPAAMode
@@ -2111,12 +2219,22 @@ final class SettingsManager {
         Defaults[.recoverableDictationIssueNoticesEnabled] = recoverableDictationIssueNoticesEnabled
         Defaults[.dictationOrbHue] = dictationOrbHue
         Defaults[.bottomPillLayout] = bottomPillLayout.rawValue
+        Defaults[.bottomPillPositionX] = Double(bottomPillPosition.x)
+        Defaults[.bottomPillPositionY] = Double(bottomPillPosition.y)
         // Written only once chosen: while the key is absent a remote flag
         // may still decide (`GlassPillFeatureFlag`).
         if glassPillClearGlass || hasExplicitGlassPillClearGlassPreference {
             Defaults[.glassPillClearGlass] = glassPillClearGlass
         }
+        Defaults[.glassCircleEnabled] = glassCircleEnabled
+        Defaults[.glassCirclePositionX] = Double(glassCirclePosition.x)
+        Defaults[.glassCirclePositionY] = Double(glassCirclePosition.y)
+        Defaults[.glassCircleDisplayID] = glassCircleDisplayID
+        Defaults[.glassCircleHideWhenIdle] = glassCircleHideWhenIdle
+        Defaults[.glassCirclePositionPinned] = glassCirclePositionPinned
         Defaults[.labsAllIndicatorsEnabled] = labsAllIndicatorsEnabled
+        Defaults[.labsMeetingTagsEnabled] = labsMeetingTagsEnabled
+        Defaults[.labsSmartAutoStopEnabled] = labsSmartAutoStopEnabled
         Defaults[.glassOrbSize] = glassOrbSize.rawValue
         Defaults[.glassOrbTint] = glassOrbTint.rawValue
         Defaults[.glassOrbOpacity] = glassOrbOpacity
@@ -2127,7 +2245,6 @@ final class SettingsManager {
         Defaults[.pauseMediaWhileRecording] = pauseMediaWhileRecording
         Defaults[.duckSystemAudioWhileRecording] = duckSystemAudioWhileRecording
         Defaults[.hotWord] = hotWord
-        Defaults[.dispatchEnabled] = dispatchEnabled
         Defaults[.autoLearnVocabularyEnabled] = autoLearnVocabularyEnabled
         Defaults[.aiCommandsEnabled] = aiCommandsEnabled
         Defaults[.aiCommandDefaultBotId] = aiCommandDefaultBotId
@@ -2135,14 +2252,11 @@ final class SettingsManager {
         Defaults[.aiCommandFolderBindingsJSON] = aiCommandFolderBindingsJSON
         Defaults[.aiCommandWebhooksJSON] = aiCommandWebhooksJSON
         Defaults[.aiCommandReplyMode] = aiCommandReplyMode.rawValue
-        Defaults[.dispatchTTSEnabled] = dispatchTTSEnabled
-        Defaults[.dispatchCloudFallbackEnabled] = dispatchCloudFallbackEnabled
         Defaults[.lowLatencyMode] = lowLatencyMode
         Defaults[.followSystemMicrophone] = followSystemMicrophone
         Defaults[.microphonePriorityUIDs] = microphonePriorityUIDs
         Defaults[.microphoneDeviceNames] = microphoneDeviceNames
         Defaults[.saveAudioEnabled] = saveAudioEnabled
-        Defaults[.workspaceCloudUploadEnabled] = workspaceCloudUploadEnabled
         Defaults[.historyRetentionDays] = historyRetentionDays
         Defaults[.contextMetadataEnabled] = contextMetadataEnabled
         Defaults[.hipaaMode] = hipaaMode
@@ -2849,7 +2963,6 @@ extension Notification.Name {
     static let labsFeatureFlagsChanged = Notification.Name("labsFeatureFlagsChanged")
     static let showInDockChanged = Notification.Name("showInDockChanged")
     static let hotMicEnabledChanged = Notification.Name("hotMicEnabledChanged")
-    static let dispatchEnabledChanged = Notification.Name("dispatchEnabledChanged")
     static let aiCommandsChanged = Notification.Name("aiCommandsChanged")
     static let autoLearnVocabularyChanged = Notification.Name("autoLearnVocabularyChanged")
     static let lowLatencyModeChanged = Notification.Name("lowLatencyModeChanged")
@@ -2873,6 +2986,7 @@ extension Notification.Name {
     static let notchIdleVisibleChanged = Notification.Name("notchIdleVisibleChanged")
     static let notchHiddenChanged = Notification.Name("notchHiddenChanged")
     static let dictationIndicatorStyleChanged = Notification.Name("dictationIndicatorStyleChanged")
+    static let glassCirclePositionResetRequested = Notification.Name("glassCirclePositionResetRequested")
     static let ambientContextEnabledChanged = Notification.Name("ambientContextEnabledChanged")
     static let contextMetadataEnabledChanged = Notification.Name("contextMetadataEnabledChanged")
     static let cloudProcessingEnabledChanged = Notification.Name("cloudProcessingEnabledChanged")

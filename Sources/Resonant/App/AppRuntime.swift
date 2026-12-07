@@ -2,52 +2,17 @@ import Defaults
 import Foundation
 
 enum AppRuntime {
-    static var distributionFlavor: AppDistribution { AppDistribution.current }
     static var appEnvironment: AppEnvironment { AppEnvironment.current }
-    static var bundleIdentifier: String {
-        Bundle.main.bundleIdentifier
-            ?? distributionFlavor.defaultBundleIdentifier(for: appEnvironment)
-    }
-    static var defaultsSuiteName: String {
-        distributionFlavor.defaultsSuiteName(
-            environment: appEnvironment,
-            bundleIdentifier: bundleIdentifier
-        )
-    }
-    static var keychainServiceName: String {
-        distributionFlavor.keychainServiceName(
-            environment: appEnvironment,
-            bundleIdentifier: bundleIdentifier
-        )
-    }
-    static var localIdentitySlug: String {
-        distributionFlavor.localIdentitySlug(
-            environment: appEnvironment,
-            bundleIdentifier: bundleIdentifier
-        )
-    }
-    static var applicationSupportDirectoryName: String {
-        distributionFlavor.applicationSupportDirectoryName(
-            environment: appEnvironment,
-            bundleIdentifier: bundleIdentifier
-        )
-    }
-    static var hostedServicesConfiguration: HostedServicesConfiguration? {
-        try? appEnvironment.hostedServicesConfiguration()
-    }
-    static var hasHostedServices: Bool {
-        hostedServicesConfiguration != nil
-    }
+    static var bundleIdentifier: String { Bundle.main.bundleIdentifier ?? "com.resonance.resonant" }
+    static var defaultsSuiteName: String { appEnvironment.defaultsSuiteName }
+    static var keychainServiceName: String { appEnvironment.keychainServiceName }
     /// The Resonant community on Discord, opened from the sidebar and Support.
     static let communityURL = URL(string: "https://discord.gg/fC7KkyzsZw")!
     static let applicationsDirectoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
     static var userApplicationsDirectoryURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
     }
-    static var installedApplicationURL: URL {
-        let name = distributionFlavor == .community ? "Resonant Community.app" : "Resonant.app"
-        return applicationsDirectoryURL.appendingPathComponent(name, isDirectory: true)
-    }
+    static let installedApplicationURL = applicationsDirectoryURL.appendingPathComponent("Resonant.app", isDirectory: true)
 
     /// Chooses `/Applications` when writable, falling back to `~/Applications`
     /// for non-admin / corporate-managed Macs and user-scoped Homebrew installs.
@@ -60,8 +25,7 @@ enum AppRuntime {
     }
 
     static func installedApplicationURL(in applicationsDirectory: URL) -> URL {
-        let name = distributionFlavor == .community ? "Resonant Community.app" : "Resonant.app"
-        return applicationsDirectory.appendingPathComponent(name, isDirectory: true)
+        applicationsDirectory.appendingPathComponent("Resonant.app", isDirectory: true)
     }
 
     /// Isolate local schema experiments from an installed app's open database.

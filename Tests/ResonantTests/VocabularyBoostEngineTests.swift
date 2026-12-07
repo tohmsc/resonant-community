@@ -994,6 +994,33 @@ final class VocabularyBoostEngineTests: XCTestCase {
             terms: ["PostHog"]
         ))
     }
+
+    func testGuardedSourcesVetoDistantOOVReplacementsWhileAllowingNearNeighbors() {
+        XCTAssertTrue(ParakeetVocabularyBoostEngine.replacementVetoed(
+            original: "blargx",
+            replacement: "Zuckerman",
+            source: .screen,
+            isRealWord: { _ in false }
+        ))
+        XCTAssertTrue(ParakeetVocabularyBoostEngine.replacementVetoed(
+            original: "frobno",
+            replacement: "Marguerite",
+            source: .contact,
+            isRealWord: { _ in false }
+        ))
+        XCTAssertFalse(ParakeetVocabularyBoostEngine.replacementVetoed(
+            original: "dvin",
+            replacement: "Devin",
+            source: .screen,
+            isRealWord: { _ in false }
+        ))
+        XCTAssertFalse(ParakeetVocabularyBoostEngine.replacementVetoed(
+            original: "Shivon",
+            replacement: "Siobhan",
+            source: .screen,
+            isRealWord: { _ in false }
+        ))
+    }
 }
 
 private func vocabularyBoostFirstPassResult(text: String) -> ASRResult {

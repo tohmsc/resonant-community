@@ -112,171 +112,9 @@ final class ConvexClientTests: XCTestCase {
         ))
     }
 
-    func testWorkspaceCloudUploadUsesSingleFixedScope() {
-        XCTAssertFalse(WorkspaceCloudUploadOptions.current.includeContextMetadata)
-        XCTAssertTrue(WorkspaceCloudUploadOptions.current.includeMeetingTranscripts)
-        XCTAssertFalse(WorkspaceCloudUploadOptions.current.includeMeetingParticipants)
-        XCTAssertTrue(WorkspaceCloudUploadOptions.current.includeSmartLinks)
-        XCTAssertTrue(WorkspaceCloudUploadOptions.current.includeDictionary)
-    }
-
-    @MainActor
-    func testWorkspaceDictationPayloadOmitsContextMetadataWhenDisabled() throws {
-        let payload = try XCTUnwrap(ConvexClient.workspaceDictationPayload(
-            from: [
-                "id": "dictation-1",
-                "timestamp": "2026-05-11T08:30:00Z",
-                "text": "raw words",
-                "sentText": "Delivered words",
-                "app": "Safari",
-                "windowTitle": "Private CRM",
-                "url": "https://example.com/customer",
-            ],
-            options: WorkspaceCloudUploadOptions(
-                includeContextMetadata: false,
-                includeMeetingTranscripts: true,
-                includeMeetingParticipants: false,
-                includeSmartLinks: true,
-                includeDictionary: true
-            )
-        ))
-
-        XCTAssertEqual(payload["text"] as? String, "Delivered words")
-        XCTAssertNil(payload["appName"])
-        XCTAssertNil(payload["bundleId"])
-        XCTAssertNil(payload["windowTitle"])
-        XCTAssertNil(payload["browserUrl"])
-    }
-
-    @MainActor
-    func testWorkspaceDictationPayloadIncludesContextWhenEnabled() throws {
-        let payload = try XCTUnwrap(ConvexClient.workspaceDictationPayload(
-            from: [
-                "id": "dictation-1",
-                "timestamp": "2026-05-11T08:30:00Z",
-                "text": "raw words",
-                "sentText": "Delivered words",
-                "app": "Safari",
-                "windowTitle": "Private CRM",
-                "url": "https://example.com/customer",
-            ],
-            options: WorkspaceCloudUploadOptions(
-                includeContextMetadata: true,
-                includeMeetingTranscripts: true,
-                includeMeetingParticipants: false,
-                includeSmartLinks: true,
-                includeDictionary: true
-            )
-        ))
-
-        XCTAssertEqual(payload["appName"] as? String, "Safari")
-        XCTAssertEqual(payload["windowTitle"] as? String, "Private CRM")
-        XCTAssertEqual(payload["browserUrl"] as? String, "https://example.com/customer")
-    }
-
-    @MainActor
-    func testWorkspaceMeetingPayloadRespectsTranscriptAndParticipantControls() throws {
-        let base: [String: Any] = [
-            "id": "meeting-1",
-            "timestamp": "2026-05-11T09:00:00Z",
-            "title": "Board sync",
-            "markdown": "Full transcript",
-            "summary": "Summary",
-            "app": "Zoom",
-            "calendarEventID": "event-secret",
-            "organizerName": "Ada",
-            "attendeeNames": ["Ada", "Grace"],
-            "attendeeEmails": ["ada@example.com"],
-            "speakerAliases": ["you": "Ada"],
-            "conferencingURL": "https://zoom.us/j/123",
-        ]
-
-        let restricted = try XCTUnwrap(ConvexClient.workspaceMeetingPayload(
-            from: base,
-            options: WorkspaceCloudUploadOptions(
-                includeContextMetadata: false,
-                includeMeetingTranscripts: false,
-                includeMeetingParticipants: false,
-                includeSmartLinks: true,
-                includeDictionary: true
-            )
-        ))
-        XCTAssertNil(restricted["transcriptMarkdown"])
-        XCTAssertNil(restricted["appName"])
-        XCTAssertNil(restricted["calendarEventId"])
-        XCTAssertNil(restricted["attendeeNames"])
-        XCTAssertNil(restricted["attendeeEmails"])
-        XCTAssertNil(restricted["speakerAliases"])
-
-        let full = try XCTUnwrap(ConvexClient.workspaceMeetingPayload(
-            from: base,
-            options: WorkspaceCloudUploadOptions(
-                includeContextMetadata: true,
-                includeMeetingTranscripts: true,
-                includeMeetingParticipants: true,
-                includeSmartLinks: true,
-                includeDictionary: true
-            )
-        ))
-        XCTAssertEqual(full["transcriptMarkdown"] as? String, "Full transcript")
-        XCTAssertEqual(full["appName"] as? String, "Zoom")
-        XCTAssertEqual(full["calendarEventId"] as? String, "event-secret")
-        XCTAssertEqual(full["attendeeNames"] as? [String], ["Ada", "Grace"])
-        XCTAssertEqual(full["attendeeEmails"] as? [String], ["ada@example.com"])
-        XCTAssertEqual(full["speakerAliases"] as? String, #"{"you":"Ada"}"#)
-    }
-
-    @MainActor
-    func testWorkspaceSmartLinkPayloadsTrimAndFilterInvalidLinks() {
-        let linkID = UUID(uuidString: "D9E92EC2-4D13-4F49-A43E-9CB7367A291B")!
-        let payloads = ConvexClient.workspaceSmartLinkPayloads(from: [
-            SmartLink(id: linkID, trigger: " docs ", url: " https://example.com/docs ", label: " Docs ", isEnabled: true),
-            SmartLink(trigger: "empty", url: " "),
-        ])
-
-        XCTAssertEqual(payloads.count, 1)
-        XCTAssertEqual(payloads[0]["externalId"] as? String, "d9e92ec2-4d13-4f49-a43e-9cb7367a291b")
-        XCTAssertEqual(payloads[0]["trigger"] as? String, "docs")
-        XCTAssertEqual(payloads[0]["url"] as? String, "https://example.com/docs")
-        XCTAssertEqual(payloads[0]["label"] as? String, "Docs")
-        XCTAssertEqual(payloads[0]["isEnabled"] as? Bool, true)
-    }
-
-    @MainActor
-    func testWorkspaceDictionaryPayloadsIncludeCorrectionMetadata() {
-        let word = DictionaryWord(
-            id: UUID(uuidString: "B7A474DA-3DD1-4672-9996-5C9D3741B113")!,
-            spoken: " rezzonant ",
-            written: " Resonant ",
-            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
-            correctedCount: 3,
-            seenUncorrectedCount: 1,
-            isAutoLearned: true,
-            isSuppressed: false,
-            spokenIsRealWord: false,
-            lastSeenAt: Date(timeIntervalSince1970: 1_700_000_060)
-        )
-
-        let payloads = ConvexClient.workspaceDictionaryPayloads(from: [
-            DictionaryStore.WorkspaceWord(word: word)
-        ])
-
-        XCTAssertEqual(payloads.count, 1)
-        XCTAssertEqual(payloads[0]["externalId"] as? String, "b7a474da-3dd1-4672-9996-5c9d3741b113")
-        XCTAssertEqual(payloads[0]["spoken"] as? String, "rezzonant")
-        XCTAssertEqual(payloads[0]["written"] as? String, "Resonant")
-        XCTAssertEqual(payloads[0]["createdAt"] as? Double, 1_700_000_000_000)
-        XCTAssertEqual(payloads[0]["correctedCount"] as? Int, 3)
-        XCTAssertEqual(payloads[0]["isAutoLearned"] as? Bool, true)
-        XCTAssertEqual(payloads[0]["lastSeenAt"] as? Double, 1_700_000_060_000)
-    }
-
     @MainActor
     func testMeetingRecapShareURLUsesPublicRecapToken() throws {
-        let url = try XCTUnwrap(ConvexClient.meetingRecapShareURL(
-            forToken: "abc123",
-            baseURL: URL(string: "https://www.onresonant.com")!
-        ))
+        let url = try XCTUnwrap(ConvexClient.meetingRecapShareURL(forToken: "abc123"))
 
         XCTAssertEqual(url.scheme, "https")
         XCTAssertEqual(url.host, "www.onresonant.com")
@@ -604,36 +442,6 @@ final class ConvexClientSessionTests: XCTestCase {
         XCTAssertEqual(SettingsManager.shared.refreshToken, "refresh-a")
         XCTAssertNil(authManager.sessionExpiredMessage)
         XCTAssertEqual(client.lastStatusSyncError, ConvexClient.transientRefreshErrorMessage)
-    }
-
-    func testWorkspaceSyncPreflightTransientRefreshFailureDoesNotReportSessionExpired() async throws {
-        let snapshot = takeSnapshot()
-        defer { restore(snapshot) }
-
-        let authManager = AuthManager()
-        let client = ConvexClient(authManager: authManager)
-        client.workspaceCloudSyncEnabledOverride = true
-        client.hasCloudAccess = true
-        let userA = user("a")
-        try await authManager.applyAuthenticatedSession(
-            ConvexAuthTokens(token: "opaque-a", refreshToken: "refresh-a")
-        ) { _ in userA }
-        XCTAssertNil(client.resolvedCloudBearerToken)
-
-        authManager.refreshSessionOverride = { _ in throw URLError(.timedOut) }
-
-        let result = await client.syncWorkspaceTextBatch(
-            dictations: [Self.dictation(0)],
-            voiceNotes: [],
-            meetings: []
-        )
-        guard case .failure(.serverError(let message)) = result else {
-            return XCTFail("Expected transient .serverError, got \(result)")
-        }
-        XCTAssertEqual(message, ConvexClient.transientRefreshErrorMessage)
-        XCTAssertTrue(authManager.isLoggedIn)
-        XCTAssertEqual(authManager.refreshToken, "refresh-a")
-        XCTAssertNil(authManager.sessionExpiredMessage)
     }
 
     func testSyncStatusDoesNotLogOutWhenPostRefreshRetryGetsTransient401() async throws {
@@ -3823,36 +3631,6 @@ final class ConvexClientSessionTests: XCTestCase {
         XCTAssertTrue(appState.canRetryLastFailedDictation, "Retry is available again")
     }
 
-    /// A command follow-up window arriving while a hold start is in its
-    /// check does not take over: no command mode, no mic, and the hold's
-    /// start goes on to stop normally when released.
-    func testCommandFollowUpDoesNotPreemptReservedHoldStartPreflight() async throws {
-        let root = try makeTempDirectory("ResonantFollowUpPreflight")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (appState, _, _) = await makeIsolatedAppState(root: root)
-        let micOpens = Counter()
-        stubMicrophone(of: appState, countingOpensIn: micOpens)
-        appState.commandModelReadyOverrideForTesting = true
-
-        let checks = Counter()
-        appState.beforeRejectNewCapturePreflightForTesting = {
-            checks.count += 1
-            await appState.startCommandFollowUpWindowForTesting(parentCommand: "open notes")
-            XCTAssertFalse(appState.isInCommandModeForTesting, "the follow-up did not take over")
-            XCTAssertEqual(micOpens.count, 0)
-            XCTAssertTrue(appState.hasActiveStartPreflightForTesting, "the hold keeps its reservation")
-            await appState.endMemo()
-        }
-        await appState.startMemo()
-
-        XCTAssertEqual(checks.count, 1)
-        XCTAssertFalse(appState.isInCommandModeForTesting)
-        XCTAssertEqual(micOpens.count, 0)
-        XCTAssertFalse(appState.isRecording)
-        XCTAssertFalse(appState.isStartingRecordingForTesting)
-        XCTAssertFalse(appState.hasActiveStartPreflightForTesting)
-    }
-
     /// Relaunch with only a queued discard (no active marker): the first
     /// key-down skips the speculative mic warm, its start drains the queue,
     /// and the next key-down warms as usual.
@@ -4054,75 +3832,34 @@ final class ConvexClientSessionTests: XCTestCase {
         }
     }
 
-    /// A paused hot mic comes back when a hold start stops in its check:
-    /// - a follow-up scheduled (through the real scheduler) during the check
-    ///   runs, is turned away without resuming, and clears its handle; the
-    ///   aborted start then resumes the hot mic;
-    /// - a follow-up scheduled before the start is cancelled by it;
-    /// - a follow-up replaced while it slept never clears its replacement's
-    ///   handle, and while the replacement is still pending the aborted start
-    ///   leaves the hot mic to it (it resumes it when it declines).
-    func testAbortedHoldAfterCancellingCommandFollowUpResumesPausedHotMic() async throws {
+    /// A paused hot mic comes back when a hold start stops in its check.
+    func testAbortedHoldStartResumesPausedHotMic() async throws {
         let settings = SettingsManager.shared
         let hotMic = settings.hotMicEnabled
         defer { settings.hotMicEnabled = hotMic }
         settings.hotMicEnabled = true
 
-        enum FollowUp: CaseIterable { case scheduledDuringCheck, scheduledBeforeStart, replacedAndPendingAtAbort }
-        for followUp in FollowUp.allCases {
-            let root = try makeTempDirectory("ResonantHotMicResume")
-            defer { try? FileManager.default.removeItem(at: root) }
-            let (appState, _, _) = await makeIsolatedAppState(root: root)
-            let micOpens = Counter()
-            stubMicrophone(of: appState, countingOpensIn: micOpens)
-            appState.commandModelReadyOverrideForTesting = followUp != .replacedAndPendingAtAbort
-            appState.hotMicPausedForTesting = true
-            let resumes = Counter()
-            appState.resumeHotMicAfterDictationOverrideForTesting = {
-                resumes.count += 1
-                appState.hotMicPausedForTesting = false
-            }
-
-            if followUp == .scheduledBeforeStart {
-                appState.scheduleCommandFollowUpForTesting(parentCommand: "open notes")
-                XCTAssertTrue(appState.hasCommandFollowUpTaskForTesting)
-            }
-            appState.beforeRejectNewCapturePreflightForTesting = {
-                switch followUp {
-                case .scheduledBeforeStart:
-                    XCTAssertFalse(appState.hasCommandFollowUpTaskForTesting, "the reserved start cancelled the follow-up")
-                case .scheduledDuringCheck:
-                    appState.commandFollowUpDelayForTesting = .milliseconds(10)
-                    appState.scheduleCommandFollowUpForTesting(parentCommand: "open notes")
-                    XCTAssertTrue(appState.hasCommandFollowUpTaskForTesting)
-                    await self.waitFor { !appState.hasCommandFollowUpTaskForTesting }
-                    XCTAssertEqual(resumes.count, 0, "no hot mic while a start is being checked")
-                    XCTAssertEqual(appState.hotMicPausedForTesting, true)
-                    XCTAssertEqual(micOpens.count, 0)
-                case .replacedAndPendingAtAbort:
-                    appState.commandFollowUpDelayForTesting = .milliseconds(300)
-                    appState.scheduleCommandFollowUpForTesting(parentCommand: "first")
-                    appState.scheduleCommandFollowUpForTesting(parentCommand: "second")
-                    // Let the replaced task observe its cancellation.
-                    try? await Task.sleep(for: .milliseconds(50))
-                    XCTAssertTrue(appState.hasCommandFollowUpTaskForTesting, "the replaced task kept its hands off the new handle")
-                }
-                await appState.endMemo()
-            }
-            await appState.startMemo()
-
-            if followUp == .replacedAndPendingAtAbort {
-                XCTAssertEqual(resumes.count, 0, "the pending follow-up owns the hot mic for now")
-                XCTAssertEqual(appState.hotMicPausedForTesting, true)
-                await waitFor { resumes.count == 1 }
-                await waitFor { !appState.hasCommandFollowUpTaskForTesting }
-            }
-            XCTAssertEqual(resumes.count, 1, "the hot mic resumed (\(followUp))")
-            XCTAssertEqual(appState.hotMicPausedForTesting, false)
-            XCTAssertEqual(micOpens.count, 0)
-            XCTAssertFalse(appState.isInCommandModeForTesting)
-            XCTAssertFalse(appState.hasActiveStartPreflightForTesting)
+        let root = try makeTempDirectory("ResonantHotMicResume")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (appState, _, _) = await makeIsolatedAppState(root: root)
+        let micOpens = Counter()
+        stubMicrophone(of: appState, countingOpensIn: micOpens)
+        appState.hotMicPausedForTesting = true
+        let resumes = Counter()
+        appState.resumeHotMicAfterDictationOverrideForTesting = {
+            resumes.count += 1
+            appState.hotMicPausedForTesting = false
         }
+        appState.beforeRejectNewCapturePreflightForTesting = {
+            await appState.endMemo()
+        }
+        await appState.startMemo()
+
+        XCTAssertEqual(resumes.count, 1, "the hot mic resumed")
+        XCTAssertEqual(appState.hotMicPausedForTesting, false)
+        XCTAssertEqual(micOpens.count, 0)
+        XCTAssertFalse(appState.isInCommandModeForTesting)
+        XCTAssertFalse(appState.hasActiveStartPreflightForTesting)
     }
 
     private func isRecoveredSuccessNotice(_ state: NotchOverlayState) -> Bool {
@@ -4886,137 +4623,5 @@ final class ConvexClientSessionTests: XCTestCase {
         XCTAssertEqual(outcome.requests, 0)
         XCTAssertNil(outcome.client.lastStatusSyncError)
         assertSignedInAsB(outcome.authManager)
-    }
-
-    func testCloudWorkspaceDeleteIsNotSentToTheNewAccount() async throws {
-        let snapshot = takeSnapshot()
-        defer { restore(snapshot) }
-
-        let outcome = try await requestsSentAfterSwitchDuringRefresh { client in
-            let result = await client.deleteWorkspaceCloudData()
-            guard case .failure(.accountChanged) = result else {
-                return XCTFail("expected accountChanged, got \(result)")
-            }
-        }
-        XCTAssertEqual(outcome.requests, 0, "workspaceSync:deleteAll never sent")
-        XCTAssertNil(outcome.client.lastStatusSyncError)
-        assertSignedInAsB(outcome.authManager)
-    }
-
-    /// Cloud sync switched off in the build: it returns before any refresh
-    /// or request.
-    func testWorkspaceSyncSendsNothingWhileCloudSyncIsOff() async {
-        let client = ConvexClient(authManager: AuthManager())
-        client.workspaceCloudSyncEnabledOverride = false
-        let requests = Counter()
-        client.performRequestOverride = { request in
-            requests.count += 1
-            return self.ok(request, #"{"status":"success","value":null}"#)
-        }
-        let result = await client.syncWorkspaceTextBatch(dictations: [Self.dictation(0)], voiceNotes: [], meetings: [])
-        guard case .failure(.serverError) = result else { return XCTFail("synced while cloud sync is off: \(result)") }
-        XCTAssertEqual(requests.count, 0)
-    }
-
-    /// The account changes during the sync's preflight token refresh: the
-    /// sync stops with `.accountChanged`, the same outcome as a switch
-    /// mid-batch, and sends nothing.
-    func testWorkspaceSyncIsNotSentToTheNewAccount() async throws {
-        let snapshot = takeSnapshot()
-        defer { restore(snapshot) }
-
-        let outcome = try await requestsSentAfterSwitchDuringRefresh { client in
-            client.workspaceCloudSyncEnabledOverride = true
-            let result = await client.syncWorkspaceTextBatch(dictations: [Self.dictation(0)], voiceNotes: [], meetings: [])
-            guard case .failure(.accountChanged) = result else {
-                return XCTFail("expected accountChanged, got \(result)")
-            }
-        }
-        XCTAssertEqual(outcome.requests, 0, "workspaceSync:syncBatch never sent")
-        XCTAssertNil(outcome.client.lastStatusSyncError)
-        assertSignedInAsB(outcome.authManager)
-    }
-
-    private static func dictation(_ index: Int) -> [String: Any] {
-        ["id": "d\(index)", "timestamp": 1_700_000_000 + Double(index), "text": "Dictation \(index)"]
-    }
-
-    /// Signs in A with a bearer token (no refresh needed), holds the first
-    /// workspace request until B has signed in, then lets it answer.
-    private func workspaceRequestAnsweredAfterSwitch(
-        _ operation: @escaping @MainActor (ConvexClient) async -> Void
-    ) async throws -> (requests: Int, client: ConvexClient, authManager: AuthManager) {
-        let authManager = AuthManager()
-        let client = ConvexClient(authManager: authManager)
-        client.workspaceCloudSyncEnabledOverride = true
-        client.hasCloudAccess = true
-        let requests = Counter()
-        let gate = Gate()
-        client.performRequestOverride = { request in
-            requests.count += 1
-            await gate.wait()
-            switch self.path(of: request) {
-            case "workspaceSync:deleteAll":
-                return self.ok(request, #"{"status":"success","value":{"dictations":1,"memos":0,"meetings":0}}"#)
-            default:
-                return self.ok(request, #"{"status":"success","value":{"dictations":50,"memos":0,"meetings":0,"inserted":50,"updated":0}}"#)
-            }
-        }
-        try await signIn("a", on: authManager)
-
-        let run = Task { @MainActor in await operation(client) }
-        await waitUntil { gate.isWaiting }
-        try await signIn("b", on: authManager)
-        gate.open()
-        await run.value
-        return (requests.count, client, authManager)
-    }
-
-    /// B signs in while A's first batch is out (two batches queued): the sync
-    /// stops with `.accountChanged` and sends no further batch.
-    func testWorkspaceSyncStopsMidBatchWhenTheAccountChanges() async throws {
-        let snapshot = takeSnapshot()
-        defer { restore(snapshot) }
-
-        let progressReports = Counter()
-        let outcome = try await workspaceRequestAnsweredAfterSwitch { client in
-            let dictations = (0..<60).map(Self.dictation)
-            let result = await client.syncWorkspaceTextBatch(
-                dictations: dictations,
-                voiceNotes: [],
-                meetings: [],
-                progress: { completed, _ in if completed > 0 { progressReports.count += 1 } }
-            )
-            guard case .failure(.accountChanged) = result else {
-                return XCTFail("expected accountChanged, got \(result)")
-            }
-        }
-        XCTAssertEqual(outcome.requests, 1, "the second batch was never sent")
-        XCTAssertEqual(progressReports.count, 0, "no progress reported for A's batch under B")
-        XCTAssertNil(outcome.client.lastStatusSyncError)
-        assertSignedInAsB(outcome.authManager)
-    }
-
-    /// B signs in while A's delete is out: `.accountChanged`, not an error for B.
-    func testCloudWorkspaceDeleteAnsweredAfterTheAccountChangedIsAccountChanged() async throws {
-        let snapshot = takeSnapshot()
-        defer { restore(snapshot) }
-
-        let outcome = try await workspaceRequestAnsweredAfterSwitch { client in
-            let result = await client.deleteWorkspaceCloudData()
-            guard case .failure(.accountChanged) = result else {
-                return XCTFail("expected accountChanged, got \(result)")
-            }
-        }
-        XCTAssertEqual(outcome.requests, 1)
-        XCTAssertNil(outcome.client.lastStatusSyncError)
-        assertSignedInAsB(outcome.authManager)
-    }
-
-    func testAccountChangedErrorDescribesTheSwitch() {
-        XCTAssertEqual(ConvexClient.accountChangedError.localizedDescription, "Stopped because the signed-in account changed.")
-        guard case .accountChanged = ConvexClient.accountChangedError else {
-            return XCTFail("accountChangedError is \(ConvexClient.accountChangedError)")
-        }
     }
 }

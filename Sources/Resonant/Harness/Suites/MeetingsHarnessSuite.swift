@@ -176,10 +176,6 @@ struct MeetingsHarnessSuite: HarnessSuite {
             enhancedNotes: synthesized.markdown
         )
         let saved = await store.save(entry)
-        let matches = MeetingSearchIndex.search(
-            documents: [MeetingSearchIndex.Document(entry: entry, transcriptText: exportedMD)],
-            filter: MeetingSearchIndex.Filter(query: "Parakeet RTF", folderID: "engineering")
-        )
 
         let upcomingEvent = MeetingCalendarEvent(
             id: "cal-upcoming",
@@ -203,13 +199,13 @@ struct MeetingsHarnessSuite: HarnessSuite {
         )
 
         return HarnessCaseOutcome(
-            summary: "Synthesized \(synthesized.actionItems.count) action item(s), QA cited \(qa.citations.count) timestamp(s), search hits=\(matches.count), timeline items=\(timeline.count)",
+            summary: "Synthesized \(synthesized.actionItems.count) action item(s), QA cited \(qa.citations.count) timestamp(s), timeline items=\(timeline.count)",
             assertions: [
                 HarnessAssertionResult(name: "synthesis_non_empty", passed: !synthesized.markdown.isEmpty, expected: "non-empty markdown", actual: "\(synthesized.markdown.count) chars"),
                 HarnessAssertionResult(name: "qa_grounded_answer", passed: !qa.answer.isEmpty, expected: "non-empty answer", actual: "\(qa.answer.count) chars"),
                 HarnessAssertionResult(name: "markdown_roundtrip_transcript", passed: MeetingMarkdownExporter.extractTranscript(from: exportedMD) != nil, expected: "non-nil", actual: "present"),
                 HarnessAssertionResult(name: "rich_export_has_title", passed: richClean.contains("# Harness Planning"), expected: "contains heading", actual: String(richClean.prefix(40))),
-                HarnessAssertionResult(name: "search_index_finds_meeting", passed: saved && matches.count == 1 && matches[0].id == entry.id, expected: "1 match", actual: "\(matches.count)"),
+                HarnessAssertionResult(name: "meeting_saved", passed: saved, expected: "true", actual: "\(saved)"),
                 HarnessAssertionResult(name: "timeline_includes_upcoming_and_recorded", passed: timeline.count == 2, expected: "2", actual: "\(timeline.count)"),
             ]
         )

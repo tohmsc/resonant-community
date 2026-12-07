@@ -453,3 +453,723 @@ final class WordLearningPromptTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Memory whispers: the six signals, routing, novelty, undo / keep / skip
+
+extension WordLearningPromptTests {
+    private func makeScratchDefaults() -> (defaults: UserDefaults, suite: String) {
+        let suite = "MemoryWhisperTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    private func waitUntil(
+        _ description: String,
+        timeout: TimeInterval = 3,
+        _ condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), description)
+    }
+
+    private func prompt(_ note: MemoryNote) -> WordLearningPrompt {
+        WordLearningPrompt(kind: .memory(note))
+    }
+
+    func testSurfaceRouterGivesTheGlassCircleItsOwnWhispers() {
+        XCTAssertEqual(
+            LearningPromptSurfaceRouter.resolve(style: .bottomPill, notchHidden: false, glassCircleEnabled: true),
+            .glassCircle
+        )
+        XCTAssertEqual(
+            LearningPromptSurfaceRouter.resolve(style: .bottomPill, notchHidden: true, glassCircleEnabled: true),
+            .glassCircle
+        )
+        XCTAssertEqual(
+            LearningPromptSurfaceRouter.resolve(style: .bottomPill, notchHidden: false, glassCircleEnabled: false),
+            .bottomPill
+        )
+        // The circle belongs to the bottom pill: no other indicator borrows it.
+        XCTAssertEqual(
+            LearningPromptSurfaceRouter.resolve(style: .notch, notchHidden: false, glassCircleEnabled: true),
+            .notch
+        )
+        XCTAssertEqual(
+            LearningPromptSurfaceRouter.resolve(style: .glassOrb, notchHidden: false, glassCircleEnabled: true),
+            .floating(anchorStyle: .glassOrb)
+        )
+        XCTAssertEqual(LearningPromptSurface.glassCircle.analyticsName, "glassCircle")
+        XCTAssertEqual(LearningPromptSurface.caret.analyticsName, "caret")
+    }
+
+    func testEachOfTheSixSignalsIsOneMonochromeRow() {
+        // 1. A word auto-learned: spoken → written, Undo only under the pointer.
+        let learned = WordLearningPrompt(
+            kind: .autoLearned(pairs: [WordLearningPair(spoken: "grafanna", written: "Grafana")])
+        ).whisper
+        XCTAssertEqual(learned.signal, .wordLearned)
+        XCTAssertEqual(learned.lead, "grafanna")
+        XCTAssertEqual(learned.text, "Grafana")
+        XCTAssertNil(learned.symbol)
+        XCTAssertEqual(learned.actions(hovered: false), [])
+        XCTAssertEqual(learned.actions(hovered: true), [.undo])
+        XCTAssertTrue(learned.morphs)
+        XCTAssertEqual(learned.plainText, "grafanna → Grafana")
+
+        let batch = WordLearningPrompt(kind: .autoLearned(pairs: [
+            WordLearningPair(spoken: "grafanna", written: "Grafana"),
+            WordLearningPair(spoken: "kube cuddle", written: "kubectl"),
+        ])).whisper
+        XCTAssertNil(batch.lead)
+        XCTAssertEqual(batch.text, "Learned 2 words")
+        XCTAssertFalse(batch.morphs)
+        XCTAssertEqual(batch.actions(hovered: true), [.undo])
+
+        // 2. An uncertain proper noun: a question, so its answers stand.
+        let question = WordLearningPrompt(
+            kind: .confirmSuggestion(pair: WordLearningPair(spoken: "savior", written: "Xavier"))
+        ).whisper
+        XCTAssertEqual(question.signal, .wordSuggestion)
+        XCTAssertEqual(question.lead, "savior")
+        XCTAssertEqual(question.text, "Xavier?")
+        XCTAssertEqual(question.actions(hovered: false), [.keep, .skip])
+        XCTAssertEqual(question.actions(hovered: true), [.keep, .skip])
+        XCTAssertEqual(MemoryWhisper.Action.keep.promptAction, .confirm)
+        XCTAssertEqual(MemoryWhisper.Action.skip.promptAction, .deny)
+        XCTAssertEqual(MemoryWhisper.Action.undo.promptAction, .undo)
+        XCTAssertEqual([MemoryWhisper.Action.undo, .keep, .skip].map(\.label), ["Undo", "Keep", "Skip"])
+
+        // 3. A formatting habit: a pair where there is one, else a short line.
+        let casing = prompt(.formatHabit(spoken: "iphone", written: "iPhone", preferenceID: "p1")).whisper
+        XCTAssertEqual(casing.signal, .formatHabit)
+        XCTAssertEqual(casing.lead, "iphone")
+        XCTAssertEqual(casing.text, "iPhone")
+        XCTAssertNil(casing.symbol)
+        XCTAssertEqual(casing.actions(hovered: true), [.undo])
+        let policy = prompt(.formatHabit(written: "No periods in Slack", preferenceID: nil)).whisper
+        XCTAssertNil(policy.lead)
+        XCTAssertEqual(policy.text, "No periods in Slack")
+        XCTAssertEqual(policy.actions(hovered: true), [], "a style policy cannot be undone from the whisper")
+
+        // 4. A matched recipient.
+        let matched = prompt(.recipientMatch(name: " Anna ")).whisper
+        XCTAssertEqual(matched.signal, .recipientMatch)
+        XCTAssertEqual(matched.text, "Matched Anna")
+        XCTAssertEqual(matched.symbol, "bubble.left")
+        XCTAssertEqual(matched.actions(hovered: true), [])
+
+        // 5. The voiceprint.
+        let voice = prompt(.voiceprint).whisper
+        XCTAssertEqual(voice.signal, .voiceprint)
+        XCTAssertEqual(voice.text, "Learned your voice")
+        XCTAssertEqual(voice.symbol, "waveform")
+        XCTAssertEqual(voice.actions(hovered: true), [])
+
+        // Never a sparkle or a star, anywhere a whisper can put a glyph.
+        for whisper in [learned, batch, question, casing, policy, matched, voice] {
+            let symbol = whisper.symbol ?? ""
+            XCTAssertFalse(symbol.contains("sparkle"))
+            XCTAssertFalse(symbol.contains("star"))
+        }
+    }
+
+    func testAnsweredWhisperShowsOnlyItsStatus() {
+        var answered = WordLearningPrompt(
+            kind: .confirmSuggestion(pair: WordLearningPair(spoken: "savior", written: "Xavier"))
+        )
+        answered.feedback = .confirmed(label: "Saved")
+        XCTAssertEqual(answered.whisper.status, "Saved")
+        XCTAssertEqual(answered.whisper.actions(hovered: true), [])
+        XCTAssertFalse(answered.whisper.morphs)
+        XCTAssertEqual(answered.whisper.plainText, "Saved")
+    }
+
+    func testPassivePromptsAndWhatUndoCanTakeBack() {
+        let question = WordLearningPrompt(
+            kind: .confirmSuggestion(pair: WordLearningPair(spoken: "savior", written: "Xavier"))
+        )
+        XCTAssertFalse(question.isPassive)
+        XCTAssertFalse(question.isUndoable)
+
+        let learned = WordLearningPrompt(
+            kind: .autoLearned(pairs: [WordLearningPair(spoken: "grafanna", written: "Grafana")])
+        )
+        XCTAssertTrue(learned.isPassive)
+        XCTAssertTrue(learned.isUndoable)
+
+        XCTAssertTrue(prompt(.voiceprint).isPassive)
+        XCTAssertFalse(prompt(.voiceprint).isUndoable)
+        XCTAssertFalse(prompt(.recipientMatch(name: "Anna")).isUndoable)
+        XCTAssertTrue(prompt(.formatHabit(spoken: "iphone", written: "iPhone", preferenceID: "p1")).isUndoable)
+
+        let held = learned.withDuration(WordLearningPrompt.passiveWhisperDuration)
+        XCTAssertEqual(held.id, learned.id)
+        XCTAssertEqual(held.duration, 2.8, accuracy: 0.0001)
+        XCTAssertEqual(MemoryWhisperTimeline.morphAt, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(MemoryWhisperTimeline.absorbAt, 2.8, accuracy: 0.0001)
+        XCTAssertEqual(MemoryWhisperTimeline.pulseDelay, 0.12, accuracy: 0.0001)
+        XCTAssertEqual(MemoryWhisperTimeline.pulseDuration, 0.25, accuracy: 0.0001)
+        // The indicator stays for the whole pulse.
+        XCTAssertGreaterThanOrEqual(
+            MemoryWhisperTimeline.absorbTail,
+            MemoryWhisperTimeline.caretPulseDelay + MemoryWhisperTimeline.pulseDuration
+        )
+    }
+
+    // MARK: Novelty caps
+
+    func testVoiceprintIsWhisperedOnceEverPerDevice() {
+        let scratch = makeScratchDefaults()
+        defer { scratch.defaults.removePersistentDomain(forName: scratch.suite) }
+        let ledger = MemoryWhisperNoveltyLedger(defaults: scratch.defaults)
+        let start = Date(timeIntervalSince1970: 1_000_000)
+
+        XCTAssertTrue(ledger.canShow(.voiceprint, now: start))
+        ledger.markShown(.voiceprint, now: start)
+        XCTAssertFalse(ledger.canShow(.voiceprint, now: start.addingTimeInterval(1)))
+        // Not next year either, and not after a relaunch (a fresh ledger on
+        // the same defaults).
+        let muchLater = start.addingTimeInterval(60 * 60 * 24 * 400)
+        XCTAssertFalse(ledger.canShow(.voiceprint, now: muchLater))
+        XCTAssertFalse(MemoryWhisperNoveltyLedger(defaults: scratch.defaults).canShow(.voiceprint, now: muchLater))
+
+        // Filling the ledger never drops the voiceprint.
+        for index in 0..<(MemoryWhisperNoveltyLedger.maximumEntries + 20) {
+            ledger.markShown(
+                .formatHabit(written: "Habit \(index)", preferenceID: "preference-\(index)"),
+                now: muchLater.addingTimeInterval(Double(index))
+            )
+        }
+        XCTAssertFalse(ledger.canShow(.voiceprint, now: muchLater.addingTimeInterval(10_000)))
+
+        ledger.reset()
+        XCTAssertTrue(ledger.canShow(.voiceprint, now: muchLater))
+    }
+
+    func testRecipientMatchesAreRateLimitedAndNeverRepeatAName() {
+        let scratch = makeScratchDefaults()
+        defer { scratch.defaults.removePersistentDomain(forName: scratch.suite) }
+        let ledger = MemoryWhisperNoveltyLedger(defaults: scratch.defaults)
+        let start = Date(timeIntervalSince1970: 2_000_000)
+
+        XCTAssertTrue(ledger.canShow(.recipientMatch(name: "Anna"), now: start))
+        ledger.markShown(.recipientMatch(name: "Anna"), now: start)
+
+        // Another name inside the window waits.
+        let soon = start.addingTimeInterval(MemoryWhisperNoveltyLedger.recipientSpacing - 60)
+        XCTAssertFalse(ledger.canShow(.recipientMatch(name: "Björn"), now: soon))
+        let later = start.addingTimeInterval(MemoryWhisperNoveltyLedger.recipientSpacing + 1)
+        XCTAssertTrue(ledger.canShow(.recipientMatch(name: "Björn"), now: later))
+        // The same name never comes back, however it is cased.
+        XCTAssertFalse(ledger.canShow(.recipientMatch(name: "anna"), now: later.addingTimeInterval(1_000_000)))
+
+        // The recipient window does not hold the other signals back.
+        XCTAssertTrue(ledger.canShow(.voiceprint, now: soon))
+        XCTAssertTrue(
+            ledger.canShow(.formatHabit(spoken: "iphone", written: "iPhone", preferenceID: "p1"), now: soon)
+        )
+    }
+
+    func testHabitsAreSpacedOutAndEachIsNewOnce() {
+        let scratch = makeScratchDefaults()
+        defer { scratch.defaults.removePersistentDomain(forName: scratch.suite) }
+        let ledger = MemoryWhisperNoveltyLedger(defaults: scratch.defaults)
+        let start = Date(timeIntervalSince1970: 3_000_000)
+        let iphone = MemoryNote.formatHabit(spoken: "iphone", written: "iPhone", preferenceID: "p1")
+        let github = MemoryNote.formatHabit(spoken: "github", written: "GitHub", preferenceID: "p2")
+
+        XCTAssertTrue(ledger.canShow(iphone, now: start))
+        ledger.markShown(iphone, now: start)
+        XCTAssertFalse(ledger.canShow(iphone, now: start.addingTimeInterval(60 * 60 * 24)))
+        XCTAssertFalse(ledger.canShow(github, now: start.addingTimeInterval(MemoryWhisperNoveltyLedger.habitSpacing - 1)))
+        XCTAssertTrue(ledger.canShow(github, now: start.addingTimeInterval(MemoryWhisperNoveltyLedger.habitSpacing + 1)))
+        // The habit window does not hold the other signals back.
+        XCTAssertTrue(ledger.canShow(.recipientMatch(name: "Anna"), now: start.addingTimeInterval(1)))
+    }
+
+    // MARK: Queue
+
+    func testQueueHoldsOneMemoryOfEachKindAndNeverTheSameTwice() {
+        var queue = WordLearningPromptQueue()
+        let now = Date(timeIntervalSince1970: 4_000_000)
+        XCTAssertTrue(queue.enqueueMemory(.recipientMatch(name: "Anna"), now: now))
+        XCTAssertFalse(queue.enqueueMemory(.recipientMatch(name: "Anna"), now: now), "already waiting")
+        XCTAssertFalse(queue.enqueueMemory(.recipientMatch(name: "Björn"), now: now), "one of a kind at a time")
+        XCTAssertTrue(queue.enqueueMemory(.voiceprint, now: now))
+        XCTAssertTrue(
+            queue.enqueueMemory(.formatHabit(spoken: "iphone", written: "iPhone", preferenceID: "p1"), now: now)
+        )
+        XCTAssertEqual(queue.pending.count, 3)
+
+        let first = queue.dequeueNext(now: now)
+        XCTAssertEqual(first?.memoryNote, .recipientMatch(name: "Anna"))
+        XCTAssertFalse(
+            queue.enqueueMemory(.recipientMatch(name: "Anna"), activePrompt: first, now: now),
+            "it is on screen right now"
+        )
+        XCTAssertFalse(queue.enqueueMemory(MemoryNote(signal: .formatHabit, text: "  "), now: now))
+    }
+
+    // MARK: Coordinator
+
+    func testCoordinatorWhispersAMemoryOnTheGlassCircleAndUndoTakesItBack() async throws {
+        let scratch = makeScratchDefaults()
+        defer { scratch.defaults.removePersistentDomain(forName: scratch.suite) }
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        notch.learningWhisperAbsorbTail = 0.5
+
+        var presented: [(MemoryNote, LearningPromptSurface)] = []
+        var undone: [(MemoryNote, LearningPromptSurface)] = []
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: {
+                LearningPromptSurfaceRouter.resolve(style: .bottomPill, notchHidden: false, glassCircleEnabled: true)
+            },
+            promptDuration: 5,
+            feedbackDuration: 0.03
+        )
+        coordinator.whispers.noveltyLedger = MemoryWhisperNoveltyLedger(defaults: scratch.defaults)
+        coordinator.whispers.passiveDurationProvider = { surface in
+            surface == .glassCircle ? WordLearningPrompt.passiveWhisperDuration : nil
+        }
+        coordinator.whispers.onMemoryPresented = { note, surface in presented.append((note, surface)) }
+        coordinator.whispers.onUndoMemory = { note, surface in undone.append((note, surface)) }
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        let habit = MemoryNote.formatHabit(written: "No periods in Slack", preferenceID: "preference-1")
+        XCTAssertTrue(coordinator.enqueueMemory(habit))
+        let active = try XCTUnwrap(coordinator.activePrompt)
+        XCTAssertEqual(active.memoryNote, habit)
+        // Natively on the circle: not the floating popover.
+        XCTAssertEqual(notch.learningPromptSurface, .glassCircle)
+        XCTAssertTrue(notch.showsLearningPromptInGlassCircle)
+        XCTAssertFalse(notch.showsLearningPromptInFloatingPopover)
+        XCTAssertFalse(notch.showsLearningPromptInBottomPill)
+        XCTAssertEqual(active.duration, WordLearningPrompt.passiveWhisperDuration, accuracy: 0.0001)
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertEqual(presented.first?.0, habit)
+        XCTAssertEqual(presented.first?.1, .glassCircle)
+
+        // Seen once: the same habit is never whispered again.
+        XCTAssertFalse(coordinator.enqueueMemory(habit))
+
+        notch.triggerLearningPromptAction(.undo, for: active.id)
+        notch.triggerLearningPromptAction(.undo, for: active.id)
+        XCTAssertEqual(undone.count, 1)
+        XCTAssertEqual(undone.first?.0, habit)
+        XCTAssertEqual(coordinator.activePrompt?.feedback, .undone(label: "Undone"))
+
+        await waitForPromptToClear(in: notch)
+        // Taken back: the drop only recedes, the circle does not pulse.
+        let absorption = try XCTUnwrap(notch.learningWhisperAbsorptionForGlassCircle)
+        XCTAssertEqual(absorption.prompt.id, active.id)
+        XCTAssertEqual(absorption.surface, .glassCircle)
+        XCTAssertFalse(absorption.pulses)
+        XCTAssertNil(absorption.pulseStartsAt)
+        XCTAssertNil(notch.learningWhisperAbsorptionForBottomPill)
+        await waitUntil("the circle lets go once the drop is back in") {
+            notch.learningWhisperAbsorption == nil
+        }
+    }
+
+    func testUndoIsIgnoredForAMemoryThatCannotBeTakenBack() throws {
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        var undone = 0
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .glassCircle },
+            promptDuration: 5,
+            feedbackDuration: 0.03,
+            whispers: MemoryWhisperHooks(onUndoMemory: { _, _ in undone += 1 })
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        XCTAssertTrue(coordinator.enqueueMemory(.voiceprint))
+        let active = try XCTUnwrap(coordinator.activePrompt)
+        notch.triggerLearningPromptAction(.undo, for: active.id)
+        XCTAssertEqual(undone, 0)
+        XCTAssertEqual(coordinator.activePrompt?.feedback, .active)
+    }
+
+    func testVoiceprintIsNeverQueuedASecondTime() async throws {
+        let scratch = makeScratchDefaults()
+        defer { scratch.defaults.removePersistentDomain(forName: scratch.suite) }
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        notch.learningWhisperAbsorbTail = 0.02
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .bottomPill },
+            promptDuration: 0.03,
+            feedbackDuration: 0.02,
+            whispers: MemoryWhisperHooks(noveltyLedger: MemoryWhisperNoveltyLedger(defaults: scratch.defaults))
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        XCTAssertTrue(coordinator.enqueueMemory(.voiceprint))
+        XCTAssertNotNil(coordinator.activePrompt)
+        await waitForPromptToClear(in: notch)
+        XCTAssertFalse(coordinator.enqueueMemory(.voiceprint), "once ever")
+        XCTAssertNil(coordinator.activePrompt)
+
+        // A second coordinator on the same device (a relaunch) knows too.
+        let relaunched = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .bottomPill },
+            whispers: MemoryWhisperHooks(noveltyLedger: MemoryWhisperNoveltyLedger(defaults: scratch.defaults))
+        )
+        XCTAssertFalse(relaunched.enqueueMemory(.voiceprint))
+    }
+
+    func testAPassiveWhisperThatRunsOutIsAbsorbedWithAPulse() async throws {
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        notch.learningWhisperAbsorbTail = 0.5
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .bottomPill },
+            promptDuration: 0.04,
+            feedbackDuration: 0.02
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        XCTAssertTrue(coordinator.enqueueAutoLearned(spoken: "grafanna", written: "Grafana"))
+        let active = try XCTUnwrap(coordinator.activePrompt)
+        XCTAssertTrue(notch.showsLearningPromptInBottomPill)
+        await waitForPromptToClear(in: notch)
+
+        // What was learned stays learned: back into the pill, then a pulse.
+        let absorption = try XCTUnwrap(notch.learningWhisperAbsorptionForBottomPill)
+        XCTAssertEqual(absorption.prompt.id, active.id)
+        XCTAssertTrue(absorption.pulses)
+        XCTAssertEqual(absorption.pulseDelay, MemoryWhisperTimeline.pulseDelay, accuracy: 0.0001)
+        let pulseStartsAt = try XCTUnwrap(absorption.pulseStartsAt)
+        XCTAssertEqual(
+            pulseStartsAt.timeIntervalSince(absorption.startedAt),
+            MemoryWhisperTimeline.pulseDelay,
+            accuracy: 0.0001
+        )
+        XCTAssertNil(notch.learningWhisperAbsorptionForGlassCircle)
+        await waitUntil("the pill lets go after the tail") { notch.learningWhisperAbsorption == nil }
+    }
+
+    func testKeepIsAbsorbedWithAPulseAndSkipOnlyRecedes() async throws {
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        notch.learningWhisperAbsorbTail = 1.5
+        var now = Date(timeIntervalSince1970: 60_000)
+        var kept: [WordLearningPair] = []
+        var skipped: [WordLearningPair] = []
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .glassCircle },
+            promptDuration: 5,
+            feedbackDuration: 0.03,
+            now: { now },
+            onConfirm: { pair, _ in kept.append(pair) },
+            onDeny: { pair, _ in skipped.append(pair) }
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        // Keep.
+        XCTAssertTrue(coordinator.enqueueSuggestion(spoken: "savior", written: "Xavier"))
+        let keepID = try XCTUnwrap(coordinator.activePrompt?.id)
+        XCTAssertEqual(coordinator.activePrompt?.whisper.actions(hovered: false), [.keep, .skip])
+        notch.triggerLearningPromptAction(MemoryWhisper.Action.keep.promptAction, for: keepID)
+        XCTAssertEqual(kept, [WordLearningPair(spoken: "savior", written: "Xavier")])
+        XCTAssertEqual(coordinator.activePrompt?.whisper.status, "Saved")
+        await waitForPromptToClear(in: notch)
+        XCTAssertEqual(notch.learningWhisperAbsorptionForGlassCircle?.pulses, true)
+
+        // Skip: asked and declined, so nothing was learned and nothing pulses.
+        now.addTimeInterval(WordLearningPromptQueue.suggestionBurstSpacing + 1)
+        XCTAssertTrue(coordinator.enqueueSuggestion(spoken: "teece", written: "Thijs"))
+        // A new whisper ends the last one's absorb at once.
+        XCTAssertNil(notch.learningWhisperAbsorption)
+        let skipID = try XCTUnwrap(coordinator.activePrompt?.id)
+        notch.triggerLearningPromptAction(MemoryWhisper.Action.skip.promptAction, for: skipID)
+        XCTAssertEqual(skipped, [WordLearningPair(spoken: "teece", written: "Thijs")])
+        XCTAssertNil(coordinator.activePrompt)
+        let receding = try XCTUnwrap(notch.learningWhisperAbsorptionForGlassCircle)
+        XCTAssertEqual(receding.prompt.id, skipID)
+        XCTAssertFalse(receding.pulses)
+    }
+
+    func testADictationCutsAWhisperOffWithoutAnAbsorb() throws {
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .bottomPill },
+            promptDuration: 5
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        XCTAssertTrue(coordinator.enqueueAutoLearned(spoken: "grafanna", written: "Grafana"))
+        let active = try XCTUnwrap(coordinator.activePrompt)
+        notch.triggerLearningPromptAction(.dismiss(reason: .preempted), for: active.id)
+        XCTAssertNil(notch.activeLearningPrompt)
+        XCTAssertNil(notch.learningWhisperAbsorption)
+
+        // The legacy surfaces never hold an absorb.
+        notch.presentLearningPrompt(active, on: .notch, countdown: WordLearningCountdown(duration: 1))
+        notch.clearLearningPrompt(exit: .absorb)
+        XCTAssertNil(notch.learningWhisperAbsorption)
+        notch.presentLearningPrompt(active, on: .floating(anchorStyle: .glassOrb), countdown: WordLearningCountdown(duration: 1))
+        notch.clearLearningPrompt(exit: .absorb)
+        XCTAssertNil(notch.learningWhisperAbsorption)
+        // The caret capsule hands its absorb to whichever glass indicator is up.
+        notch.presentLearningPrompt(active, on: .caret, countdown: WordLearningCountdown(duration: 1))
+        XCTAssertTrue(notch.showsLearningPromptAtCaret)
+        notch.clearLearningPrompt(exit: .absorb)
+        XCTAssertEqual(notch.learningWhisperAbsorptionForBottomPill?.pulses, true)
+        XCTAssertEqual(notch.learningWhisperAbsorptionForGlassCircle?.pulses, true)
+        XCTAssertEqual(
+            notch.learningWhisperAbsorption?.pulseDelay ?? 0,
+            MemoryWhisperTimeline.caretPulseDelay,
+            accuracy: 0.0001
+        )
+    }
+
+    func testHoverPausesAPassiveWhisperOnTheGlassCircle() async throws {
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        notch.learningWhisperAbsorbTail = 0.02
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .glassCircle },
+            promptDuration: 5,
+            feedbackDuration: 0.02,
+            whispers: MemoryWhisperHooks(passiveDurationProvider: { _ in 0.08 })
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        XCTAssertTrue(coordinator.enqueueMemory(.formatHabit(written: "No periods in Slack", preferenceID: "p-hover")))
+        let active = try XCTUnwrap(coordinator.activePrompt)
+        notch.setLearningPromptHovered(true)
+        XCTAssertTrue(notch.isLearningPromptHovered)
+        XCTAssertEqual(notch.learningPromptCountdown?.isPaused, true)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(coordinator.activePrompt?.id, active.id, "held for as long as the pointer is on it")
+        XCTAssertEqual(coordinator.activePrompt?.whisper.actions(hovered: true), [.undo])
+
+        notch.setLearningPromptHovered(false)
+        XCTAssertEqual(notch.learningPromptCountdown?.isPaused, false)
+    }
+
+    func testSurfaceOverrideSendsAPassiveWordToTheCaret() throws {
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        let screens = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        let caret = CGRect(x: 600, y: 400, width: 2, height: 18)
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .bottomPill },
+            promptDuration: 5,
+            whispers: MemoryWhisperHooks(surfaceOverride: { prompt, base in
+                MemoryWhisperCaretRouting.resolve(
+                    prompt: prompt,
+                    base: base,
+                    isGlassLayout: true,
+                    caretRect: caret,
+                    caretAge: 0.5,
+                    screenFrames: screens
+                )
+            })
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        XCTAssertTrue(coordinator.enqueueAutoLearned(spoken: "grafanna", written: "Grafana"))
+        XCTAssertEqual(notch.learningPromptSurface, .caret)
+        XCTAssertTrue(notch.showsLearningPromptAtCaret)
+        XCTAssertFalse(notch.showsLearningPromptInBottomPill)
+        XCTAssertFalse(notch.showsLearningPromptInFloatingPopover)
+    }
+
+    // MARK: Caret routing
+
+    private static let whisperScreens = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+    // Read from `resolve`'s default argument, which is evaluated outside the
+    // main actor.
+    nonisolated private static let whisperCaret = CGRect(x: 600, y: 400, width: 2, height: 18)
+
+    private func resolve(
+        _ prompt: WordLearningPrompt,
+        base: LearningPromptSurface = .bottomPill,
+        isGlass: Bool = true,
+        caret: CGRect? = WordLearningPromptTests.whisperCaret,
+        age: TimeInterval? = 0.5
+    ) -> LearningPromptSurface {
+        MemoryWhisperCaretRouting.resolve(
+            prompt: prompt,
+            base: base,
+            isGlassLayout: isGlass,
+            caretRect: caret,
+            caretAge: age,
+            screenFrames: Self.whisperScreens
+        )
+    }
+
+    func testCaretRoutingOnlyTakesPassiveEditsWithAFreshCaretOnLiquidGlass() {
+        let learned = WordLearningPrompt(
+            kind: .autoLearned(pairs: [WordLearningPair(spoken: "grafanna", written: "Grafana")])
+        )
+        let habit = prompt(.formatHabit(spoken: "iphone", written: "iPhone", preferenceID: "p1"))
+        let question = WordLearningPrompt(
+            kind: .confirmSuggestion(pair: WordLearningPair(spoken: "savior", written: "Xavier"))
+        )
+
+        XCTAssertEqual(resolve(learned), .caret)
+        XCTAssertEqual(resolve(habit), .caret)
+        XCTAssertEqual(resolve(learned, base: .glassCircle, isGlass: true), .caret)
+
+        // A question needs its buttons: the indicator's own drop keeps it.
+        XCTAssertEqual(resolve(question), .bottomPill)
+        XCTAssertEqual(resolve(question, base: .glassCircle), .glassCircle)
+        // Signals that did not come from an edit at the caret.
+        XCTAssertEqual(resolve(prompt(.voiceprint)), .bottomPill)
+        XCTAssertEqual(resolve(prompt(.recipientMatch(name: "Anna"))), .bottomPill)
+        XCTAssertEqual(resolve(prompt(.voiceprint), base: .glassCircle), .glassCircle)
+
+        // No caret, a stale one, or one that is not believable: the drop.
+        XCTAssertEqual(resolve(learned, caret: nil), .bottomPill)
+        XCTAssertEqual(resolve(learned, age: nil), .bottomPill)
+        XCTAssertEqual(resolve(learned, age: MemoryWhisperCaretRouting.caretFreshness + 0.1), .bottomPill)
+        XCTAssertEqual(resolve(learned, age: -1), .bottomPill)
+        XCTAssertEqual(resolve(learned, caret: .zero), .bottomPill)
+        XCTAssertEqual(resolve(learned, caret: CGRect(x: 600, y: 400, width: 2, height: 400)), .bottomPill)
+
+        // Only the liquid-glass indicators have a caret whisper.
+        XCTAssertEqual(resolve(learned, isGlass: false), .bottomPill)
+        XCTAssertEqual(resolve(learned, base: .notch), .notch)
+        XCTAssertEqual(
+            resolve(learned, base: .floating(anchorStyle: .glassOrb)),
+            .floating(anchorStyle: .glassOrb)
+        )
+    }
+
+    // MARK: Signal sources
+
+    func testRecipientMatchNeedsAConfidentNameThatWasNotHeard() {
+        let anna = ActiveRecipientContext(fullName: "Anna Lindqvist", firstName: "Anna", confidence: 0.95)
+        XCTAssertEqual(
+            RecipientMatchDetector.repairedName(
+                rawTranscript: "hi anne can you send the deck",
+                finalText: "Hi Anna, can you send the deck?",
+                recipient: anna
+            ),
+            "Anna"
+        )
+        // Heard right the first time: nothing was matched.
+        XCTAssertNil(RecipientMatchDetector.repairedName(
+            rawTranscript: "hi anna can you send the deck",
+            finalText: "Hi Anna, can you send the deck?",
+            recipient: anna
+        ))
+        // Not in what was delivered.
+        XCTAssertNil(RecipientMatchDetector.repairedName(
+            rawTranscript: "send the deck",
+            finalText: "Send the deck.",
+            recipient: anna
+        ))
+        // A guess is not worth a whisper.
+        XCTAssertNil(RecipientMatchDetector.repairedName(
+            rawTranscript: "hi anne",
+            finalText: "Hi Anna",
+            recipient: ActiveRecipientContext(fullName: "Anna Lindqvist", firstName: "Anna", confidence: 0.6)
+        ))
+        XCTAssertNil(RecipientMatchDetector.repairedName(rawTranscript: "hi anne", finalText: "Hi Anna", recipient: nil))
+        // Whole words only, and never a one-letter name.
+        XCTAssertNil(RecipientMatchDetector.repairedName(
+            rawTranscript: "one banana",
+            finalText: "One banana.",
+            recipient: ActiveRecipientContext(fullName: "Ana Ruiz", firstName: "Ana", confidence: 0.99)
+        ))
+        XCTAssertNil(RecipientMatchDetector.repairedName(
+            rawTranscript: "hello there",
+            finalText: "Hello J there",
+            recipient: ActiveRecipientContext(fullName: "J", firstName: "J", confidence: 0.99)
+        ))
+        XCTAssertTrue(RecipientMatchDetector.containsWord("Björn", in: "thanks, bjorn!"))
+        XCTAssertFalse(RecipientMatchDetector.containsWord("Ana", in: "banana"))
+    }
+
+    func testFormatHabitWhispersSayWhatChangedInOneLine() {
+        let id = UUID()
+        let casing = MemoryNote.formatHabit(FormatHabitActivation(kind: .preference(
+            id: id, category: .wordCasing, scopeKey: "global", preferredValue: "iPhone"
+        )))
+        XCTAssertEqual(casing.signal, .formatHabit)
+        XCTAssertEqual(casing.pair, WordLearningPair(spoken: "iphone", written: "iPhone"))
+        XCTAssertEqual(casing.undoToken, id.uuidString)
+        XCTAssertTrue(casing.isReversible)
+
+        // Already lowercase: no before and after to show.
+        let lower = MemoryNote.formatHabit(FormatHabitActivation(kind: .preference(
+            id: id, category: .wordCasing, scopeKey: "global", preferredValue: "npm"
+        )))
+        XCTAssertNil(lower.pair)
+        XCTAssertEqual(lower.text, "Writes npm")
+
+        let periods = MemoryNote.formatHabit(FormatHabitActivation(kind: .stylePolicy(
+            rule: .noTrailingPeriod, surfaceName: "Slack", styleKey: "app:slack"
+        )))
+        XCTAssertEqual(periods.text, "No periods in Slack")
+        XCTAssertNil(periods.pair)
+        XCTAssertFalse(periods.isReversible)
+        let nowhere = MemoryNote.formatHabit(FormatHabitActivation(kind: .stylePolicy(
+            rule: .lowercaseOpening, surfaceName: nil, styleKey: "app:unknown"
+        )))
+        XCTAssertEqual(nowhere.text, "Lowercase openings")
+
+        // Each rule is its own memory; the same rule on the same surface is one.
+        XCTAssertNotEqual(periods.noveltyKey, nowhere.noveltyKey)
+        XCTAssertEqual(
+            periods.noveltyKey,
+            MemoryNote.formatHabit(FormatHabitActivation(kind: .stylePolicy(
+                rule: .noTrailingPeriod, surfaceName: "Slack", styleKey: "APP:Slack"
+            ))).noveltyKey
+        )
+        for rule in FormatHabitActivation.StyleRule.allCases {
+            let note = MemoryNote.formatHabit(FormatHabitActivation(kind: .stylePolicy(
+                rule: rule, surfaceName: "Mail", styleKey: "app:mail"
+            )))
+            XCTAssertTrue(note.text.hasSuffix(" in Mail"), note.text)
+            XCTAssertLessThanOrEqual(note.text.count, 32, "one short line")
+        }
+    }
+
+    func testStylePolicyActivationReportsOnlyTheRulesThatJustTurned() {
+        var before = StylePolicy()
+        var after = StylePolicy()
+        XCTAssertEqual(FormatHabitActivation.activatedStyleRules(from: before, to: after), [])
+        after.trailingPeriod = .omit
+        XCTAssertEqual(FormatHabitActivation.activatedStyleRules(from: before, to: after), [.noTrailingPeriod])
+        before = after
+        after.openingCase = .lowercase
+        XCTAssertEqual(FormatHabitActivation.activatedStyleRules(from: before, to: after), [.lowercaseOpening])
+        // Falling back to "inherit" is not a habit taking effect.
+        before = after
+        after.trailingPeriod = .inherit
+        XCTAssertEqual(FormatHabitActivation.activatedStyleRules(from: before, to: after), [])
+    }
+
+    func testVoiceprintNotificationNameIsStable() {
+        XCTAssertEqual(PassiveVoiceEnrollment.didEnrollNotification.rawValue, "PassiveVoiceEnrollment.didEnroll")
+        XCTAssertEqual(MemoryNote.voiceprint.noveltyKey, "voiceprint:device")
+    }
+}

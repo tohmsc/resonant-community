@@ -83,38 +83,34 @@ final class WorkspaceToolsTests: XCTestCase {
                 "open_app",
                 "notify_user",
                 "record_notification_hint",
-                "run_command",
-                "dispatch_capabilities",
-                "dispatch_test_run",
-                "dispatch_trial_next",
-                "dispatch_trial_outcome",
-                "dispatch_trials",
-                "dispatch_traces",
-                "dispatch_log",
-                "dispatch_bindings",
-                "dispatch_replay_fixtures"
+                "run_command"
             ]
         )
-        XCTAssertFalse(WorkspaceTools.writeToolNames.contains("get_personalization_memory"))
+        XCTAssertNil(WorkspaceWriteTool(rawValue: "get_personalization_memory"))
+        let toolNames = Set(WorkspaceTools.allTools.map(\.name))
+        XCTAssertTrue(WorkspaceWriteTool.allCases.allSatisfy { toolNames.contains($0.rawValue) })
     }
 
-    @MainActor
-    func testDispatchCapabilitiesToolExposesLocalCapabilityMatrix() async {
-        let result = await WorkspaceTools.handle(
-            tool: "dispatch_capabilities",
-            arguments: ["app": .string("linear")],
-            dataStore: DataStore()
+    func testDesktopCommandParserMapsPlainCommandsToLocalActions() {
+        XCTAssertEqual(DesktopCommandParser.action(for: "open Slack"), .openApp(name: "Slack"))
+        XCTAssertEqual(DesktopCommandParser.action(for: "go to github.com"), .openURL("https://github.com"))
+        XCTAssertEqual(
+            DesktopCommandParser.action(for: "google swift actors"),
+            .openURL("https://www.google.com/search?q=swift%20actors")
         )
-
-        XCTAssertFalse(result.isError)
-        let object = result.payload.objectValue ?? [:]
-        XCTAssertEqual(object["count"], JSONValue.int(1))
-        let entry = object["entries"]?.arrayValue?.first?.objectValue ?? [:]
-        XCTAssertEqual(entry["app"], JSONValue.string("linear"))
-        XCTAssertEqual(entry["operation"], JSONValue.string("create_ticket"))
-        XCTAssertEqual(entry["local_capability"], JSONValue.string("degraded"))
-        XCTAssertEqual(entry["requires_api"], JSONValue.bool(true))
-        XCTAssertEqual(entry["fallback"], JSONValue.string("clipboard ticket draft"))
+        XCTAssertEqual(
+            DesktopCommandParser.action(for: "search my meetings for pricing"),
+            .searchWorkspace(query: "pricing")
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.action(for: "create a github issue to fix login"),
+            .draftTicket(
+                title: "fix login",
+                body: "Created from Resonant command: create a github issue to fix login",
+                service: .github
+            )
+        )
+        XCTAssertNil(DesktopCommandParser.action(for: "make me a sandwich"))
     }
 
     @MainActor

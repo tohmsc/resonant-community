@@ -174,6 +174,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         }
 
+        NotificationCenter.default.addObserver(
+            forName: .glassCirclePositionResetRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.rebuildMenu()
+            }
+        }
+
         setupStatusItem()
         devHarnessSupervisor.onStateChange = { [weak self] in
             self?.rebuildMenu()
@@ -184,7 +194,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard appState.needsDeferredTermination else {
-            AppTerminationGate.markTerminating()
+            let quiesced = AppTerminationGate.markTerminating()
+            if !quiesced {
+                Self.log.error("Native inference teardown did not finish before exit timeout; bypassing C++ static destructors via _exit(0)")
+                MainThreadStallMonitor.shared.stop()
+                devHarnessSupervisor.stop()
+                appState.shutdown()
+                Darwin._exit(0)
+            }
             return .terminateNow
         }
         if !isDeferringTermination {
@@ -195,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     return
                 }
                 let readiness = await self.appState.prepareForApplicationTermination(timeout: .seconds(8))
-                if readiness.allInferenceQuiesced {
+                if readiness.allInferenceQuiesced && !AppTerminationGate.didTeardownTimeOut {
                     sender.reply(toApplicationShouldTerminate: true)
                 } else {
                     Self.log.error("Background CoreML inference did not quiesce before exit timeout; bypassing C++ static destructors via _exit(0)")
@@ -457,11 +474,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         indicatorItem.image?.size = NSSize(width: 14, height: 14)
         indicatorItem.badge = NSMenuItemBadge(
             string: appState.settingsManager.isGlassOnlyIndicators
-                ? "Glass Pill"
+                ? (appState.settingsManager.glassCircleEnabled ? "Glass Circle" : "Glass Pill")
                 : appState.settingsManager.dictationIndicatorStyle.shortName
         )
         indicatorItem.submenu = buildDictationIndicatorMenu()
         menu.addItem(indicatorItem)
+
+        if appState.settingsManager.glassPillForm == .circle {
+            let isPinned = appState.settingsManager.glassCirclePositionPinned
+            let pinItem = NSMenuItem(
+                title: "Pin Circle Position",
+                action: #selector(toggleGlassCirclePositionPinnedFromMenu),
+                keyEquivalent: ""
+            )
+            pinItem.target = self
+            pinItem.state = isPinned ? .on : .off
+            pinItem.image = NSImage(
+                systemSymbolName: isPinned ? "pin.fill" : "pin",
+                accessibilityDescription: "Pin Circle Position"
+            )
+            pinItem.image?.size = NSSize(width: 14, height: 14)
+            menu.addItem(pinItem)
+
+            let resetItem = NSMenuItem(
+                title: "Reset Circle Position",
+                action: #selector(resetGlassCirclePositionFromMenu),
+                keyEquivalent: ""
+            )
+            resetItem.target = self
+            resetItem.isEnabled = !appState.settingsManager.isGlassCircleAtHome
+            resetItem.image = NSImage(
+                systemSymbolName: "arrow.counterclockwise",
+                accessibilityDescription: "Reset Circle Position"
+            )
+            resetItem.image?.size = NSSize(width: 14, height: 14)
+            menu.addItem(resetItem)
+        } else if let resetPillItem = Self.makeResetPillPositionMenuItem(
+            style: appState.settingsManager.dictationIndicatorStyle,
+            glassPillForm: appState.settingsManager.glassPillForm,
+            position: appState.settingsManager.bottomPillPosition,
+            target: self,
+            action: #selector(resetPillPosition)
+        ) {
+            menu.addItem(resetPillItem)
+        }
 
         let languageItem = NSMenuItem(title: "Language", action: nil, keyEquivalent: "")
         languageItem.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Language")
@@ -482,6 +538,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             harnessItem.image?.size = NSSize(width: 14, height: 14)
             harnessItem.badge = NSMenuItemBadge(string: devHarnessSupervisor.menuBadge)
             menu.addItem(harnessItem)
+
+            let diagnosticsItem = NSMenuItem(title: "Dev Diagnostics", action: nil, keyEquivalent: "")
+            diagnosticsItem.image = NSImage(systemSymbolName: "stethoscope", accessibilityDescription: "Dev Diagnostics")
+            diagnosticsItem.image?.size = NSSize(width: 14, height: 14)
+            diagnosticsItem.submenu = buildDevDiagnosticsMenu()
+            menu.addItem(diagnosticsItem)
         }
 
         let contactSupportItem = NSMenuItem(title: "Contact support", action: #selector(openSupport), keyEquivalent: "")
@@ -683,18 +745,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         rebuildMenu()
     }
 
+    static func makeResetPillPositionMenuItem(
+        style: DictationIndicatorStyle,
+        glassPillForm: GlassPillForm = .capsule,
+        position: CGPoint,
+        target: AnyObject?,
+        action: Selector
+    ) -> NSMenuItem? {
+        guard style == .bottomPill, glassPillForm != .circle else { return nil }
+        let item = NSMenuItem(
+            title: "Reset Pill Position",
+            action: action,
+            keyEquivalent: ""
+        )
+        item.target = target
+        item.image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: "Reset Pill Position")
+        item.image?.size = NSSize(width: 14, height: 14)
+        item.isEnabled = !BottomPillGeometry.isDefaultPosition(position)
+        return item
+    }
+
+    @objc func resetPillPosition() {
+        appState.resetBottomPillPosition()
+        rebuildMenu()
+    }
+
     @objc private func openLabsSettings() {
         appState.openLabsSettings()
+    }
+
+    @objc private func selectGlassPillForm() {
+        guard appState.settingsManager.glassCircleEnabled else { return }
+        appState.settingsManager.glassCircleEnabled = false
+        appState.analyticsManager.recordLabsFeatureFlagChanged(
+            flag: "glass_circle",
+            enabled: false,
+            autoEnabledExtendedTelemetry: false
+        )
+        appState.analyticsManager.syncLabsTelemetryProperties()
+        rebuildMenu()
+    }
+
+    @objc private func selectGlassCircleForm() {
+        guard !appState.settingsManager.glassCircleEnabled else { return }
+        let prevLabs = appState.settingsManager.currentLabsFlags
+        appState.settingsManager.glassCircleEnabled = true
+        let nextLabs = appState.settingsManager.currentLabsFlags
+        let didAutoEnable = SettingsManager.shouldAutoEnableExtendedTelemetry(
+            previous: prevLabs,
+            next: nextLabs,
+            explicitExtendedTelemetryInPatch: false,
+            analyticsEnabled: appState.settingsManager.analyticsEnabled,
+            hipaaMode: appState.settingsManager.hipaaMode,
+            currentExtendedTelemetry: appState.settingsManager.extendedTelemetryEnabled
+        )
+        if didAutoEnable {
+            appState.setExtendedTelemetryEnabled(true, source: "labs_auto_enable")
+        }
+        appState.analyticsManager.recordLabsFeatureFlagChanged(
+            flag: "glass_circle",
+            enabled: true,
+            autoEnabledExtendedTelemetry: didAutoEnable
+        )
+        appState.analyticsManager.syncLabsTelemetryProperties()
+        rebuildMenu()
+    }
+
+    @objc private func toggleGlassCirclePositionPinnedFromMenu() {
+        appState.settingsManager.glassCirclePositionPinned.toggle()
+        rebuildMenu()
+    }
+
+    @objc private func resetGlassCirclePositionFromMenu() {
+        AnalyticsManager.shared.recordGlassCircleReset(source: "menu_bar")
+        NotificationCenter.default.post(name: .glassCirclePositionResetRequested, object: "menu_bar")
     }
 
     private func buildDictationIndicatorMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let isCircle = appState.settingsManager.glassCircleEnabled
         if appState.settingsManager.isGlassOnlyIndicators {
-            let glassItem = NSMenuItem(title: "Glass Pill", action: nil, keyEquivalent: "")
-            glassItem.state = .on
-            glassItem.isEnabled = false
-            menu.addItem(glassItem)
+            let pillItem = NSMenuItem(
+                title: "Glass Pill",
+                action: #selector(selectGlassPillForm),
+                keyEquivalent: ""
+            )
+            pillItem.target = self
+            pillItem.state = isCircle ? .off : .on
+            menu.addItem(pillItem)
+
+            let circleItem = NSMenuItem(
+                title: "Glass Circle",
+                action: #selector(selectGlassCircleForm),
+                keyEquivalent: ""
+            )
+            circleItem.target = self
+            circleItem.state = isCircle ? .on : .off
+            circleItem.badge = NSMenuItemBadge(string: "Beta")
+            menu.addItem(circleItem)
+
             menu.addItem(.separator())
             let labsItem = NSMenuItem(
                 title: "More indicators in Labs…",
@@ -1313,11 +1463,136 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return "\(name) (\(base.uppercased()))"
     }
 
+    private func buildDevDiagnosticsMenu() -> NSMenu {
+        let submenu = NSMenu(title: "Dev Diagnostics")
+
+        let verifyItem = NSMenuItem(
+            title: "Verify Telemetry Pipeline",
+            action: #selector(verifyDevTelemetryPipeline),
+            keyEquivalent: ""
+        )
+        verifyItem.target = self
+        submenu.addItem(verifyItem)
+
+        let sentryExceptionItem = NSMenuItem(
+            title: "Send Test Sentry Exception",
+            action: #selector(sendDevTestSentryException),
+            keyEquivalent: ""
+        )
+        sentryExceptionItem.target = self
+        submenu.addItem(sentryExceptionItem)
+
+        #if DEBUG
+        let stallItem = NSMenuItem(
+            title: "Simulate Main-Thread Stall (1.5s)",
+            action: #selector(simulateDevMainThreadStall),
+            keyEquivalent: ""
+        )
+        stallItem.target = self
+        submenu.addItem(stallItem)
+
+        let crashItem = NSMenuItem(
+            title: "Trigger Test Crash (Fatal)…",
+            action: #selector(triggerDevTestCrash),
+            keyEquivalent: ""
+        )
+        crashItem.target = self
+        submenu.addItem(crashItem)
+        #endif
+
+        submenu.addItem(.separator())
+
+        let revealItem = NSMenuItem(
+            title: "Reveal Local Telemetry Logs",
+            action: #selector(revealLocalTelemetryLogs),
+            keyEquivalent: ""
+        )
+        revealItem.target = self
+        submenu.addItem(revealItem)
+
+        return submenu
+    }
+
     @objc private func openDevTestHarness() {
         devHarnessSupervisor.openDashboard()
     }
 
+    @objc private func verifyDevTelemetryPipeline() {
+        guard AppRuntime.appEnvironment == .development else { return }
+        let settings = appState.settingsManager
+        AnalyticsManager.shared.capture("dev_telemetry_self_test", properties: [
+            "self_test": true,
+            "source": "DevDiagnosticsMenu",
+        ])
+        AnalyticsManager.shared.flush()
+        let sentrySent = SentryManager.shared.captureDevSelfTestEvent()
+        LocalTelemetryMirror.shared.flush()
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Dev Telemetry Self-Test"
+        alert.informativeText = """
+        Environment: \(AppRuntime.appEnvironment.rawValue) (\(AppRuntime.bundleIdentifier))
+        PostHog: \(AnalyticsManager.shared.isPostHogConfigured ? "configured" : "NOT configured") · host: \(AnalyticsManager.effectiveHost)
+        PostHog ID: \(AnalyticsManager.shared.distinctId ?? "none")
+        Sentry: \(SentryManager.shared.isSentryConfigured ? "configured" : "NOT configured") · self-test sent: \(sentrySent ? "yes" : "no")
+        Sentry User: \(SentryManager.shared.diagnosticsUserID ?? "off")
+        Extended Telemetry: \(settings.effectiveExtendedTelemetryEnabled ? "on" : "off")
+        Local Mirror: \(LocalTelemetryMirror.shared.isEnabledForCurrentRuntime(hipaaMode: settings.hipaaMode) ? "on" : "off")
+        Mirror Path: \(LocalTelemetryMirror.shared.directoryURL.path)
+        """
+        alert.addButton(withTitle: "OK")
+        NSApp.activate()
+        alert.runModal()
+    }
+
+    @objc private func sendDevTestSentryException() {
+        guard AppRuntime.appEnvironment == .development else { return }
+        let sent = SentryManager.shared.captureDevSelfTestException()
+        LocalTelemetryMirror.shared.flush()
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = sent ? "Test Sentry Exception Sent" : "Sentry Not Active"
+        alert.informativeText = sent
+            ? "Sent DevTelemetrySelfTestError to Sentry (\(AppRuntime.appEnvironment.sentryEnvironmentName)) and mirrored locally."
+            : "Sentry is disabled or missing ResonantSentryDSN; mirrored locally if enabled."
+        alert.addButton(withTitle: "OK")
+        NSApp.activate()
+        alert.runModal()
+    }
+
+    @objc private func revealLocalTelemetryLogs() {
+        guard AppRuntime.appEnvironment == .development else { return }
+        let dir = LocalTelemetryMirror.shared.directoryURL
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        NSWorkspace.shared.open(dir)
+    }
+
     #if DEBUG
+    @objc private func simulateDevMainThreadStall() {
+        guard AppRuntime.appEnvironment == .development else { return }
+        Thread.sleep(forTimeInterval: 1.5)
+    }
+
+    @objc private func triggerDevTestCrash() {
+        guard AppRuntime.appEnvironment == .development else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Trigger Fatal Test Crash?"
+        alert.informativeText = "This will immediately crash Resonant Dev to test Sentry crash capture and macOS .ips reporting."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Crash Now")
+        NSApp.activate()
+        if alert.runModal() == .alertSecondButtonReturn {
+            SentryManager.shared.triggerDevTestCrash()
+        }
+    }
+
     @objc private func showTestNotch() {
         appState.showTestNotch()
     }
@@ -1403,7 +1678,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 openSupport: #selector(openSupport),
                 exportDiagnosticReport: #selector(exportDiagnosticReport),
                 closeToMenuBar: #selector(closeToMenuBar(_:)),
-                target: self
+                target: self,
+                togglePinCirclePosition: #selector(toggleGlassCirclePositionPinnedFromMenu),
+                resetCirclePosition: #selector(resetGlassCirclePositionFromMenu),
+                resetPillPosition: #selector(resetPillPosition)
             )
         )
         NSApp.mainMenu = built.mainMenu
@@ -1414,6 +1692,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(checkForUpdates) {
             return updaterController?.updater.canCheckForUpdates ?? false
+        }
+        if menuItem.action == #selector(toggleGlassCirclePositionPinnedFromMenu) {
+            let isCircle = appState.settingsManager.glassPillForm == .circle
+            menuItem.isHidden = !isCircle
+            menuItem.state = appState.settingsManager.glassCirclePositionPinned ? .on : .off
+            return isCircle
+        }
+        if menuItem.action == #selector(resetGlassCirclePositionFromMenu) {
+            let isCircle = appState.settingsManager.glassPillForm == .circle
+            menuItem.isHidden = !isCircle
+            return isCircle && !appState.settingsManager.isGlassCircleAtHome
+        }
+        if menuItem.action == #selector(resetPillPosition) {
+            let isPill = appState.settingsManager.dictationIndicatorStyle == .bottomPill
+                && appState.settingsManager.glassPillForm != .circle
+            menuItem.isHidden = !isPill
+            return isPill && !BottomPillGeometry.isDefaultPosition(appState.settingsManager.bottomPillPosition)
         }
         return true
     }

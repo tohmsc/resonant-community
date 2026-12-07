@@ -95,11 +95,12 @@
 
 * { box-sizing: border-box; }
 html, body, #root { margin: 0; height: 100%; }
+html, body { overflow: clip; }
 body {
   background: var(--bg); color: var(--ink);
   font: 13px/1.45 var(--sans); letter-spacing: -.005em;
   -webkit-font-smoothing: antialiased; -webkit-user-select: none; user-select: none;
-  cursor: default; overflow: hidden;
+  cursor: default;
 }
 button, input { font: inherit; color: inherit; }
 .mono { font-family: var(--mono); }
@@ -111,7 +112,7 @@ h1 span { color: var(--ink-3); }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 
 /* ── window ─────────────────────────────────────────────────────────── */
-.win { isolation: isolate; position: relative; height: 100%; display: grid; grid-template-columns: var(--side-w) minmax(0, 1fr); background: var(--bg); }
+.win { isolation: isolate; position: relative; height: 100%; display: grid; grid-template-columns: var(--side-w) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); overflow: clip; background: var(--bg); }
 .ctx-host { height: 100%; }
 [data-ctx-open] { outline: 1.5px solid var(--ink-3); outline-offset: -1.5px; border-radius: 8px; }
 .row[data-ctx-open] { background: var(--bg-2); border-radius: 8px; }
@@ -159,7 +160,7 @@ h1 span { color: var(--ink-3); }
 .av { width: var(--ctl-sm); height: var(--ctl-sm); border-radius: 50%; display: grid; place-items: center; flex: none; background: var(--fill); color: var(--on-fill); font: 500 11.5px var(--sans); }
 
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.content { flex: 1; min-height: 0; overflow: auto; display: grid; grid-template-columns: minmax(0, var(--col-max)); justify-content: center; padding: var(--s-2) var(--gutter) var(--s-12); align-items: start; }
+.content { position: relative; flex: 1; min-height: 0; overflow: auto; display: grid; grid-template-columns: minmax(0, var(--col-max)); justify-content: center; padding: var(--s-2) var(--gutter) var(--s-12); align-items: start; }
 /* A Mac set to always show scroll bars takes ~15px off the right; reserve the same on the
    left so the column stays centred in the window whether or not the page scrolls. */
 .content { scrollbar-gutter: stable both-edges; }
@@ -267,6 +268,8 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 .menu { min-width: 220px; max-height: var(--available-height, 80vh); overflow-y: auto; padding: var(--s-1); border-radius: 10px; background: var(--bg); box-shadow: var(--pop); outline: 0; transform-origin: var(--transform-origin); transition: opacity .12s, transform .12s; }
 .menu[data-starting-style], .menu[data-ending-style] { opacity: 0; transform: scale(.98); }
 .mi { display: flex; align-items: center; gap: var(--s-2); height: var(--ctl); padding: 0 var(--s-2); border-radius: 6px; outline: 0; }
+.mi .ico { color: var(--ink-3); flex: none; }
+.mi.danger .ico { color: inherit; }
 .mi[data-highlighted] { background: var(--line); }
 .mi[data-disabled] { opacity: .45; pointer-events: none; }
 .mi small { margin-left: auto; color: var(--ink-3); font: 11px var(--mono); }
@@ -448,7 +451,7 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 @media (max-width: 560px) { .main > .titlebar { grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; } .mcp-pill { display: none; } }
 
 /* ── meeting side panel (in window) and floating companion ────────────── */
-.main-body { flex: 1; min-height: 0; display: flex; position: relative; }
+.main-body { flex: 1; min-height: 0; display: flex; position: relative; overflow: clip; }
 .main-body > .content { flex: 1; min-width: 0; }
 .mc-btn.icon { width: var(--chip); padding: 0; justify-content: center; color: var(--ink-2); }
 .mc-btn.icon.on { background: var(--fill); color: var(--on-fill); box-shadow: none; }

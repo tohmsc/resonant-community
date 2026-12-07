@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { Tooltip } from "@base-ui/react/tooltip";
 import { call, type AudioSource } from "../bridge";
-import { autoStopLeft, clock, elapsed, eventStatus, liveElapsed, relative, useMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, clock, elapsed, eventStatus, liveElapsed, relative, useMeetings } from "../meetings";
 import { isWindowsPlatform } from "../platform";
 import { BrandMark } from "./AppLogo";
 import { Icons } from "./Icons";
@@ -207,7 +207,7 @@ export function MeetingController({
                   <span className="sr-only" role="status">{marked ? "Bookmarked" : ""}</span>
                   {stopIn != null && (
                     <div className="mp-alert mp-autostop" role="status">
-                      <span>The call window closed. Recording stops in <b className="mp-count">{stopIn}s</b> unless you rejoin.</span>
+                      <span>{autoStopHeadline(live)}. Recording stops in <b className="mp-count">{stopIn}s</b>.</span>
                       <button className="btn s sm" onClick={keepRecording} disabled={busy}>Keep recording</button>
                     </div>
                   )}

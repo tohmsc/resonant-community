@@ -302,6 +302,120 @@ final class ContextualEntityRepairTests: XCTestCase {
         XCTAssertEqual(repaired.personalization, .none)
     }
 
+    func testStructuredEntitiesNeverHijackOrdinaryBareWordsInProse() {
+        var context = ContextExtractor.Context()
+        context.appName = "Notes"
+        context.bundleId = "com.apple.Notes"
+        context.windowTitle = "Notes — r/news #general @support"
+        context.visibleTextSnippets = ["r/news", "#general", "@support", "Cursor", "saveChanges"]
+        context.codeFiles = ["src/app/page.tsx"]
+
+        let packet = ContextPacketBuilder.build(
+            transcript: "check my notes in general and read the news on the page to contact support and save changes",
+            context: context
+        )
+        let bareProse = "check my notes in general and read the news on the page to contact support and move the cursor to save changes"
+        XCTAssertEqual(
+            ContextualEntityRepair.repair(bareProse, using: packet).text,
+            bareProse
+        )
+
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("check r slash news", using: packet).text,
+            "check r/news"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("post in channel general", using: packet).text,
+            "post in #general"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("ping at support", using: packet).text,
+            "ping @support"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("open page dot tsx", using: packet).text,
+            "open src/app/page.tsx"
+        )
+    }
+
+    func testNativeWhatsAppSingleWordRecipientAndCasualVocatives() {
+        let nikPacket = ContextPacketBuilder.build(
+            transcript: "Hey Nick, are you free?",
+            hot: ContextExtractor.HotContext(
+                appName: "WhatsApp",
+                bundleId: "net.whatsapp.whatsapp",
+                windowTitle: "WhatsApp",
+                targetFingerprint: ContextTargetFingerprint(role: "AXTextArea", isSensitiveInput: false),
+                activeRecipient: ActiveRecipientContext(
+                    fullName: "Nik",
+                    firstName: "Nik",
+                    confidence: 0.96
+                )
+            )
+        )
+
+        let cases = [
+            ("Hey Nick, are you free?", "Hey Nik, are you free?"),
+            ("Nick can you send it?", "Nik can you send it?"),
+            ("What do you think Nick?", "What do you think Nik?"),
+            ("hey nick", "hey Nik"),
+            ("Thanks Nick", "Thanks Nik"),
+        ]
+        for (input, expected) in cases {
+            XCTAssertEqual(ContextualEntityRepair.repair(input, using: nikPacket).text, expected, input)
+        }
+
+        let seanPacket = ContextPacketBuilder.build(
+            transcript: "Hey Shawn",
+            hot: ContextExtractor.HotContext(
+                appName: "WhatsApp",
+                bundleId: "net.whatsapp.whatsapp",
+                windowTitle: "WhatsApp",
+                targetFingerprint: ContextTargetFingerprint(role: "AXTextArea", isSensitiveInput: false),
+                activeRecipient: ActiveRecipientContext(
+                    fullName: "Sean",
+                    firstName: "Sean",
+                    confidence: 0.96
+                )
+            )
+        )
+        XCTAssertEqual(ContextualEntityRepair.repair("Hey Shawn", using: seanPacket).text, "Hey Sean")
+
+        XCTAssertEqual(
+            ContextualEntityRepair.repairScreenNamesOnly("Hey Nick, how are you?", using: nikPacket),
+            "Hey Nik, how are you?"
+        )
+
+        let commaFreeFalsePositives: [(name: String, input: String)] = [
+            ("Ann", "And can you send it?"),
+            ("Wes", "Yes please"),
+            ("Wen", "When can you send it?"),
+            ("Sol", "So can you send it?"),
+            ("Mel", "can you call me"),
+            ("Jack", "can you call me back"),
+            ("Thad", "did you see that"),
+            ("Jo", "So, can you send it?"),
+            ("Bo", "No, can you send it?"),
+        ]
+        for item in commaFreeFalsePositives {
+            let p = ContextPacketBuilder.build(
+                transcript: item.input,
+                hot: ContextExtractor.HotContext(
+                    appName: "WhatsApp",
+                    bundleId: "net.whatsapp.whatsapp",
+                    windowTitle: "WhatsApp",
+                    targetFingerprint: ContextTargetFingerprint(role: "AXTextArea", isSensitiveInput: false),
+                    activeRecipient: ActiveRecipientContext(
+                        fullName: item.name,
+                        firstName: item.name,
+                        confidence: 0.96
+                    )
+                )
+            )
+            XCTAssertEqual(ContextualEntityRepair.repair(item.input, using: p).text, item.input, item.input)
+        }
+    }
+
     private func learnedPacket(spokenForm: String, value: String) -> ContextPacket {
         let surface = SurfaceClassifier.classify(
             appName: "Notes",

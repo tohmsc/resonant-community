@@ -1073,3 +1073,217 @@ final class MicroDictationIndicatorTests: XCTestCase {
         XCTAssertNil(settings.pinnedDisplayId)
     }
 }
+
+// MARK: - Memory whisper beside the caret
+
+extension MicroDictationIndicatorTests {
+    private func caretWhisper(isMorphed: Bool = true, isHovered: Bool = false) -> GlassPillWhisper {
+        GlassPillWhisper(
+            WordLearningPrompt(
+                kind: .autoLearned(pairs: [WordLearningPair(spoken: "grafanna", written: "Grafana")])
+            ).whisper,
+            isMorphed: isMorphed,
+            isHovered: isHovered
+        )
+    }
+
+    func testCaretWhisperIsA24PointCapsuleThatHugsItsRow() {
+        XCTAssertEqual(MemoryWhisperCaretGeometry.height, 24)
+        XCTAssertEqual(MemoryWhisperCaretGeometry.gap, 8)
+        XCTAssertEqual(MemoryWhisperCaretGeometry.driftDistance, 10)
+        XCTAssertEqual(MemoryWhisperCaretGeometry.font.pointSize, 11)
+
+        let spoken = MemoryWhisperCaretGeometry.capsuleSize(for: caretWhisper(isMorphed: false))
+        let resolved = MemoryWhisperCaretGeometry.capsuleSize(for: caretWhisper())
+        let hovered = MemoryWhisperCaretGeometry.capsuleSize(for: caretWhisper(isHovered: true))
+        for size in [spoken, resolved, hovered] {
+            XCTAssertEqual(size.height, 24)
+            XCTAssertEqual(size.width, size.width.rounded(.up))
+        }
+        XCTAssertLessThan(spoken.width, resolved.width)
+        XCTAssertLessThan(resolved.width, hovered.width)
+        XCTAssertGreaterThanOrEqual(
+            hovered.width - resolved.width,
+            MemoryWhisperCaretGeometry.buttonWidth("Undo") - MemoryWhisperCaretGeometry.horizontalPadding
+        )
+        // The panel is sized once, for the widest the row gets.
+        XCTAssertEqual(MemoryWhisperCaretGeometry.widestCapsuleSize(for: caretWhisper().whisper), hovered)
+        XCTAssertEqual(
+            MemoryWhisperCaretGeometry.widestCapsuleSize(for: caretWhisper(isMorphed: false).whisper),
+            hovered
+        )
+
+        // Answered: only "Undone", narrower than the pair.
+        var prompt = WordLearningPrompt(
+            kind: .autoLearned(pairs: [WordLearningPair(spoken: "grafanna", written: "Grafana")])
+        )
+        prompt.feedback = .undone(label: "Undone")
+        let status = MemoryWhisperCaretGeometry.capsuleSize(for: GlassPillWhisper(prompt.whisper, isHovered: true))
+        XCTAssertEqual(status.height, 24)
+        XCTAssertLessThan(status.width, resolved.width)
+
+        // However long the words, each side is capped.
+        let long = GlassPillWhisper(WordLearningPrompt(kind: .autoLearned(pairs: [WordLearningPair(
+            spoken: String(repeating: "supercalifragilistic", count: 4),
+            written: String(repeating: "Expialidocious", count: 6)
+        )])).whisper, isHovered: true)
+        XCTAssertLessThanOrEqual(
+            MemoryWhisperCaretGeometry.capsuleSize(for: long).width,
+            MemoryWhisperCaretGeometry.maxLeadWidth + MemoryWhisperCaretGeometry.maxTextWidth + 120
+        )
+    }
+
+    func testCaretWhisperSitsEightPointsAboveTheCaretAndStaysOnScreen() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 860)
+        let size = CGSize(width: 150, height: MemoryWhisperCaretGeometry.height)
+
+        // Centred on the caret, 8 pt above it (AppKit: up is +y).
+        let caret = CGRect(x: 600, y: 400, width: 2, height: 18)
+        let frame = MemoryWhisperCaretGeometry.capsuleFrame(caretRect: caret, capsuleSize: size, visibleFrame: visible)
+        XCTAssertEqual(frame.size, size)
+        XCTAssertEqual(frame.minY, caret.maxY + 8, accuracy: 0.001)
+        XCTAssertEqual(frame.midX, caret.midX, accuracy: 0.001)
+
+        // No room above: 8 pt below instead.
+        let high = CGRect(x: 600, y: 836, width: 2, height: 18)
+        let below = MemoryWhisperCaretGeometry.capsuleFrame(caretRect: high, capsuleSize: size, visibleFrame: visible)
+        XCTAssertEqual(below.maxY, high.minY - 8, accuracy: 0.001)
+        XCTAssertEqual(below.midX, high.midX, accuracy: 0.001)
+
+        // At either edge it slides in, never off screen.
+        let safe = visible.insetBy(dx: MemoryWhisperCaretGeometry.screenMargin, dy: MemoryWhisperCaretGeometry.screenMargin)
+        for x in [CGFloat(0), 4, 1436, 1440] {
+            for y in [CGFloat(0), 2, 400, 840, 858] {
+                let edge = MemoryWhisperCaretGeometry.capsuleFrame(
+                    caretRect: CGRect(x: x, y: y, width: 2, height: 18),
+                    capsuleSize: size,
+                    visibleFrame: visible
+                )
+                XCTAssertTrue(safe.contains(edge), "caret (\(x), \(y)) put the capsule at \(edge)")
+            }
+        }
+        // A second display to the right keeps it on that display.
+        let second = CGRect(x: 1440, y: 0, width: 2560, height: 1410)
+        let onSecond = MemoryWhisperCaretGeometry.capsuleFrame(
+            caretRect: CGRect(x: 1442, y: 700, width: 2, height: 20),
+            capsuleSize: size,
+            visibleFrame: second
+        )
+        XCTAssertGreaterThanOrEqual(onSecond.minX, second.minX + MemoryWhisperCaretGeometry.screenMargin)
+
+        // The panel leaves room for the shadow and the drift on every side.
+        let panel = MemoryWhisperCaretGeometry.panelFrame(forCapsule: frame)
+        XCTAssertEqual(panel.midX, frame.midX, accuracy: 0.001)
+        XCTAssertEqual(panel.midY, frame.midY, accuracy: 0.001)
+        XCTAssertEqual(panel.width, frame.width + 2 * MemoryWhisperCaretGeometry.bleed, accuracy: 0.001)
+        XCTAssertEqual(panel.height, frame.height + 2 * MemoryWhisperCaretGeometry.bleed, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(MemoryWhisperCaretGeometry.bleed, MemoryWhisperCaretGeometry.driftDistance)
+    }
+
+    func testCaretWhisperDriftsTenPointsTowardTheIndicator() {
+        // The pill is straight below: AppKit y falls, so SwiftUI's offset goes down (+).
+        let down = MemoryWhisperCaretGeometry.driftOffset(
+            from: CGPoint(x: 600, y: 430),
+            toward: CGPoint(x: 600, y: 30)
+        )
+        XCTAssertEqual(down.width, 0, accuracy: 0.001)
+        XCTAssertEqual(down.height, 10, accuracy: 0.001)
+
+        // A circle up and to the right: a 3-4-5 triangle, ten points long.
+        let diagonal = MemoryWhisperCaretGeometry.driftOffset(
+            from: CGPoint(x: 100, y: 100),
+            toward: CGPoint(x: 400, y: 500)
+        )
+        XCTAssertEqual(diagonal.width, 6, accuracy: 0.001)
+        XCTAssertEqual(diagonal.height, -8, accuracy: 0.001)
+        XCTAssertEqual(hypot(diagonal.width, diagonal.height), 10, accuracy: 0.001)
+
+        // However far the indicator is, the drift is the same ten points.
+        let far = MemoryWhisperCaretGeometry.driftOffset(
+            from: CGPoint(x: 0, y: 0),
+            toward: CGPoint(x: -3000, y: 0)
+        )
+        XCTAssertEqual(far.width, -10, accuracy: 0.001)
+        XCTAssertEqual(far.height, 0, accuracy: 0.001)
+
+        // Nowhere to go: it fades where it is.
+        XCTAssertEqual(MemoryWhisperCaretGeometry.driftOffset(from: CGPoint(x: 5, y: 5), toward: nil), .zero)
+        XCTAssertEqual(
+            MemoryWhisperCaretGeometry.driftOffset(from: CGPoint(x: 5, y: 5), toward: CGPoint(x: 5.2, y: 5.1)),
+            .zero
+        )
+        let custom = MemoryWhisperCaretGeometry.driftOffset(
+            from: .zero, toward: CGPoint(x: 0, y: 50), distance: 4
+        )
+        XCTAssertEqual(custom.height, -4, accuracy: 0.001)
+
+        XCTAssertLessThan(MemoryWhisperCaretGeometry.exitDuration(reduceMotion: true), MemoryWhisperCaretGeometry.exitDuration(reduceMotion: false))
+        // The indicator's pulse waits for the drift to arrive.
+        XCTAssertGreaterThanOrEqual(
+            MemoryWhisperTimeline.caretPulseDelay,
+            MemoryWhisperCaretGeometry.exitDuration(reduceMotion: false)
+        )
+    }
+
+    func testCaretWhisperPanelFollowsThePromptOnTheCaretSurface() async throws {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            throw XCTSkip("needs a display")
+        }
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        notch.learningWhisperAbsorbTail = 0.05
+        let controller = CursorMemoryWhisperPresenter()
+        defer { controller.unbind() }
+        let caret = CGRect(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY, width: 2, height: 18)
+        controller.caretRect = caret
+        controller.bind(to: notch)
+        XCTAssertFalse(controller.isShowing)
+
+        let prompt = WordLearningPrompt(
+            kind: .autoLearned(pairs: [WordLearningPair(spoken: "grafanna", written: "Grafana")]),
+            duration: WordLearningPrompt.passiveWhisperDuration
+        )
+        // On the indicator's own surface the caret stays quiet.
+        notch.presentLearningPrompt(prompt, on: .bottomPill, countdown: WordLearningCountdown(duration: 2.8))
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertFalse(controller.isShowing)
+        notch.clearLearningPrompt()
+
+        notch.presentLearningPrompt(prompt, on: .caret, countdown: WordLearningCountdown(duration: 2.8))
+        let shown = Date().addingTimeInterval(3)
+        while !controller.isShowing, Date() < shown {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controller.isShowing)
+        XCTAssertEqual(controller.row?.whisper.promptID, prompt.id)
+
+        let widest = MemoryWhisperCaretGeometry.widestCapsuleSize(for: prompt.whisper)
+        let expected = MemoryWhisperCaretGeometry.panelFrame(forCapsule: MemoryWhisperCaretGeometry.capsuleFrame(
+            caretRect: caret,
+            capsuleSize: widest,
+            visibleFrame: screen.visibleFrame
+        ))
+        let panelFrame = try XCTUnwrap(controller.panelFrame)
+        XCTAssertEqual(panelFrame.width, expected.width, accuracy: 1)
+        XCTAssertEqual(panelFrame.height, expected.height, accuracy: 1)
+        XCTAssertEqual(panelFrame.midX, expected.midX, accuracy: 1)
+        XCTAssertEqual(panelFrame.midY, expected.midY, accuracy: 1)
+
+        // Hover: Undo comes out inline.
+        notch.setLearningPromptHovered(true)
+        let hovered = Date().addingTimeInterval(3)
+        while controller.row?.isHovered != true, Date() < hovered {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(controller.row?.isHovered, true)
+
+        // Absorbed: the capsule leaves, the indicator takes the pulse.
+        notch.clearLearningPrompt(exit: .absorb)
+        XCTAssertEqual(notch.learningWhisperAbsorption?.surface, .caret)
+        let gone = Date().addingTimeInterval(3)
+        while controller.isShowing, Date() < gone {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(controller.isShowing)
+    }
+}

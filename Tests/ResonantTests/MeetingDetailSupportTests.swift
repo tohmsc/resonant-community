@@ -1,3 +1,4 @@
+import Defaults
 import XCTest
 @testable import Resonant
 
@@ -123,5 +124,178 @@ final class MeetingDetailSupportTests: XCTestCase {
         XCTAssertTrue(DomainIconFetcher.isPrivateIPv6(loopback6))
         XCTAssertTrue(DomainIconFetcher.isPrivateIPv6([0xFD] + [UInt8](repeating: 0, count: 15)))
         XCTAssertFalse(DomainIconFetcher.isPrivateIPv6([0x26, 0x06, 0x47, 0x00] + [UInt8](repeating: 1, count: 12)))
+    }
+
+    // MARK: Redesign support
+
+    func testSanitizeOutOfRangeTimestampsDirectAndViaValidatedRefinedNotes() {
+        let transcriptLines = [
+            MeetingTranscriptLine(speakerLabel: "You", text: "Budget approved.", offsetSeconds: 75),
+            MeetingTranscriptLine(speakerLabel: "Sarah", text: "Launch next Tuesday.", offsetSeconds: 180),
+        ]
+
+        let rawNotes = """
+        ## Overview
+
+        Aligned on budget [01:15] and target launch window [03:05].
+
+        ## Decisions
+
+        - **Budget:** Approved at $50k [45:00]
+        - **Bad seconds:** Ignore invalid timestamp [01:75]
+        - **Range check:** Confirmed launch timeline [03:00] and phantom quote [99:00]
+        """
+
+        let cleanedDirect = MeetingIntelligenceService.sanitizeOutOfRangeTimestamps(
+            in: rawNotes,
+            transcriptLines: transcriptLines
+        )
+        XCTAssertTrue(cleanedDirect.contains("[01:15]"))
+        XCTAssertTrue(cleanedDirect.contains("[03:05]"), "within +15s tolerance")
+        XCTAssertTrue(cleanedDirect.contains("[03:00]"))
+        XCTAssertFalse(cleanedDirect.contains("[45:00]"))
+        XCTAssertFalse(cleanedDirect.contains("[01:75]"))
+        XCTAssertFalse(cleanedDirect.contains("[99:00]"))
+
+        let validated = MeetingIntelligenceService.validatedRefinedNotes(
+            rawNotes,
+            humanNotes: "",
+            transcriptLines: transcriptLines
+        )
+        XCTAssertNotNil(validated)
+        XCTAssertTrue(validated?.contains("[01:15]") == true)
+        XCTAssertFalse(validated?.contains("[45:00]") == true)
+        XCTAssertFalse(validated?.contains("[01:75]") == true)
+    }
+
+    func testBuildSpeakerStatusesCoversConfirmedSuggestedAndUnknown() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("detail-speaker-status-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let vault = MeetingVoiceprintVault(rootURL: tempRoot)
+        let meetingID = UUID()
+        let now = Date(timeIntervalSince1970: 1_760_300_000)
+
+        var alexEmb = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        alexEmb[0] = 1.0
+        var sarahEmb = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        sarahEmb[1] = 1.0
+        var calEmb = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        calEmb[2] = 1.0
+        var customEmb = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        customEmb[3] = 1.0
+        var unknownEmb = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        unknownEmb[4] = 1.0
+
+        try vault.saveMeetingClusterEmbeddings(
+            [
+                MeetingVoiceprintVault.MeetingClusterEmbedding(storageKey: "participant:1", embedding: alexEmb, cleanSpeechSeconds: 20),
+                MeetingVoiceprintVault.MeetingClusterEmbedding(storageKey: "participant:2", embedding: sarahEmb, cleanSpeechSeconds: 20),
+                MeetingVoiceprintVault.MeetingClusterEmbedding(storageKey: "participant:3", embedding: calEmb, cleanSpeechSeconds: 20),
+                MeetingVoiceprintVault.MeetingClusterEmbedding(storageKey: "participant:4", embedding: customEmb, cleanSpeechSeconds: 20),
+                MeetingVoiceprintVault.MeetingClusterEmbedding(storageKey: "participant:5", embedding: unknownEmb, cleanSpeechSeconds: 20),
+            ],
+            meetingID: meetingID,
+            now: now
+        )
+        _ = try vault.enrollOrUpdate(
+            displayName: "Alex Rivera",
+            email: "alex@acme.com",
+            embedding: alexEmb,
+            speechSeconds: 20,
+            sourceMeetingID: meetingID,
+            now: now
+        )
+        _ = try vault.enrollOrUpdate(
+            displayName: "Sarah Chen",
+            email: "sarah@acme.com",
+            embedding: sarahEmb,
+            speechSeconds: 20,
+            sourceMeetingID: UUID(),
+            now: now.addingTimeInterval(-3600)
+        )
+
+        let statuses = WebUIBridge.buildSpeakerStatuses(
+            meetingID: meetingID,
+            speakerAliases: [
+                "participant:1": "Alex Rivera",
+                "participant:3": "Jordan Lee",
+                "participant:4": "Guest PM",
+            ],
+            attendeeNames: ["Alex Rivera", "Sarah Chen", "Jordan Lee", "Morgan"],
+            attendeeEmails: ["alex@acme.com", "sarah@acme.com", "jordan@acme.com", "morgan@acme.com"],
+            organizerName: nil,
+            userDisplayName: nil,
+            userEmail: nil,
+            transcript: nil,
+            vault: vault,
+            voiceIdEnabled: true
+        )
+
+        let byKey = Dictionary(uniqueKeysWithValues: statuses.map { ($0.speakerKey, $0) })
+
+        XCTAssertEqual(byKey["participant:1"]?.state, "confirmed")
+        XCTAssertEqual(byKey["participant:1"]?.voiceKnown, true)
+        XCTAssertEqual(byKey["participant:1"]?.email, "alex@acme.com")
+
+        XCTAssertEqual(byKey["participant:2"]?.state, "suggested")
+        XCTAssertEqual(byKey["participant:2"]?.displayName, "Sarah Chen")
+        XCTAssertEqual(byKey["participant:2"]?.email, "sarah@acme.com")
+        XCTAssertEqual(byKey["participant:2"]?.reason, "Voice match")
+        XCTAssertNotNil(byKey["participant:2"]?.confidence)
+
+        XCTAssertEqual(byKey["participant:3"]?.state, "suggested")
+        XCTAssertEqual(byKey["participant:3"]?.displayName, "Jordan Lee")
+        XCTAssertEqual(byKey["participant:3"]?.reason, "Calendar invite")
+
+        XCTAssertEqual(byKey["participant:4"]?.state, "confirmed", "Non-calendar custom names are never flagged as calendar suggestions")
+        XCTAssertEqual(byKey["participant:5"]?.state, "unknown")
+
+        // Turning Voice ID off stops calendar-aliased speakers from being surfaced as suggested
+        let voiceOffStatuses = WebUIBridge.buildSpeakerStatuses(
+            meetingID: meetingID,
+            speakerAliases: ["participant:3": "Jordan Lee"],
+            attendeeNames: ["Jordan Lee"],
+            attendeeEmails: ["jordan@acme.com"],
+            organizerName: nil,
+            userDisplayName: nil,
+            userEmail: nil,
+            transcript: nil,
+            vault: vault,
+            voiceIdEnabled: false
+        )
+        let byKeyOff = Dictionary(uniqueKeysWithValues: voiceOffStatuses.map { ($0.speakerKey, $0) })
+        XCTAssertEqual(byKeyOff["participant:3"]?.state, "confirmed")
+    }
+
+    func testVoiceIdDefaultsOnAndMeetingTagsDefaultsOff() {
+        let suite = AppDefaults.suite
+        let voiceKey = "meetingVoiceprintLearningEnabled"
+        let tagsKey = "labsMeetingTagsEnabled"
+        let domain = suite.persistentDomain(forName: AppRuntime.defaultsSuiteName) ?? [:]
+        defer {
+            if let v = domain[voiceKey] { suite.set(v, forKey: voiceKey) } else { suite.removeObject(forKey: voiceKey) }
+            if let t = domain[tagsKey] { suite.set(t, forKey: tagsKey) } else { suite.removeObject(forKey: tagsKey) }
+        }
+        suite.removeObject(forKey: voiceKey)
+        suite.removeObject(forKey: tagsKey)
+
+        XCTAssertTrue(Defaults[.meetingVoiceprintLearningEnabled])
+        XCTAssertFalse(Defaults[.labsMeetingTagsEnabled])
+
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        XCTAssertTrue(settings.meetingVoiceprintLearningEnabled)
+        XCTAssertFalse(settings.labsMeetingTagsEnabled)
     }
 }

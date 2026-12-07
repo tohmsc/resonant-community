@@ -6,10 +6,16 @@ import type { SettingsPage, SettingsView } from "../settingsNav";
 import { isWindowsPlatform } from "../platform";
 import "../screens.css";
 
-export type LabsFlag = "labsAllIndicatorsEnabled" | "glassPillClearGlass" | "liveFieldStreamingEnabled";
+export type LabsFlag =
+  | "labsAllIndicatorsEnabled"
+  | "glassPillClearGlass"
+  | "glassCircleEnabled"
+  | "liveFieldStreamingEnabled"
+  | "labsMeetingTagsEnabled"
+  | "labsSmartAutoStopEnabled";
 
-/** The three beta flags, in the order Labs lists them. */
-export const LABS_FLAGS: readonly { key: LabsFlag; title: string; description: string }[] = [
+/** The beta flags, in the order Labs lists them. */
+export const LABS_FLAGS: readonly { key: LabsFlag; title: string; description: string; windows?: boolean }[] = [
   {
     key: "labsAllIndicatorsEnabled",
     title: "Additional indicators",
@@ -21,9 +27,25 @@ export const LABS_FLAGS: readonly { key: LabsFlag; title: string; description: s
     description: "Uses clear refractive glass with adaptive ink for the dictation pill and hover menus instead of dark glass.",
   },
   {
+    key: "glassCircleEnabled",
+    title: "Glass Circle",
+    description: "Shrinks the Glass Pill to a single circle you can drag anywhere on screen. Live words, models, microphones and meetings come out of it. Reset its position from the menu bar.",
+  },
+  {
     key: "liveFieldStreamingEnabled",
     title: "Type live into the text field",
     description: "Types words into the focused text field as you speak and cleans them up when you finish. In apps that don’t allow this, words appear next to the cursor.",
+  },
+  {
+    key: "labsMeetingTagsEnabled",
+    title: "Meeting tags",
+    description: "Show #tags and tag controls on meetings and in the organize menu.",
+  },
+  {
+    key: "labsSmartAutoStopEnabled",
+    title: "Smart meeting auto-stop",
+    description: "Uses per-app microphone and audio-output detection, speech-gated silence tracking, and reason-aware countdowns to stop recordings cleanly without being tripped by other computer audio.",
+    windows: true,
   },
 ];
 
@@ -50,6 +72,7 @@ export function LabsSection({
 }) {
   const onWindows = isWindowsPlatform();
   const tel = labsTelemetryLine(s);
+  const visibleFlags = onWindows ? LABS_FLAGS.filter((f) => f.windows) : LABS_FLAGS;
 
   return (
     <SettingsSection
@@ -63,7 +86,7 @@ export function LabsSection({
         </span>
       }
     >
-      {onWindows ? (
+      {visibleFlags.length === 0 ? (
         <SettingsRow title="No beta flags on Windows right now" description="Every indicator style is already available in Indicator.">
           <button type="button" className="btn s sm" onClick={() => onNavigate?.("indicators")}>
             Open Indicator
@@ -71,7 +94,7 @@ export function LabsSection({
           </button>
         </SettingsRow>
       ) : (
-        LABS_FLAGS.map((f) => (
+        visibleFlags.map((f) => (
           <SettingsRow
             key={f.key}
             title={

@@ -769,7 +769,7 @@
 .onb-step[data-state="done"] .onb-step-mark { background: var(--fill); color: var(--on-fill); box-shadow: none; }
 
 /* Body */
-.onb-main { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-gutter: auto; display: flex; flex-direction: column; }
+.onb-main { position: relative; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-gutter: auto; display: flex; flex-direction: column; }
 .onb-body { width: 100%; max-width: 520px; margin: auto; padding: var(--s-2) var(--s-8) var(--s-6); box-sizing: border-box; display: grid; gap: var(--s-4); }
 .onb-err { margin: 0; }
 .onb-stage { display: grid; gap: var(--s-4); justify-items: center; text-align: center; }

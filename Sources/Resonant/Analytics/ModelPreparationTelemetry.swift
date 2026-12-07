@@ -23,6 +23,7 @@ enum ModelPreparationTelemetry {
 
     static let allowedPropertyKeys: Set<String> = [
         "analytics_source",
+        "app_environment",
         "platform",
         "platform_family",
         "$lib",

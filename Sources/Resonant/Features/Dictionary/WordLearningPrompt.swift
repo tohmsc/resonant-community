@@ -26,6 +26,8 @@ struct WordLearningPrompt: Equatable, Identifiable, Sendable {
     enum Kind: Equatable, Sendable {
         case confirmSuggestion(pair: WordLearningPair)
         case autoLearned(pairs: [WordLearningPair])
+        /// A passive memory beyond single words (see `MemoryNote`).
+        case memory(MemoryNote)
     }
 
     enum DismissReason: String, Equatable, Sendable {
@@ -89,6 +91,8 @@ struct WordLearningPrompt: Equatable, Identifiable, Sendable {
             return pairs.count == 1
                 ? "Learned “\(first.written)”"
                 : "Learned \(pairs.count) words"
+        case .memory(let note):
+            return note.title
         }
     }
 
@@ -100,6 +104,8 @@ struct WordLearningPrompt: Equatable, Identifiable, Sendable {
             guard pairs.count == 1 else { return nil }
             let first = pairs[0]
             return first.normalizedSpokenKey.isEmpty ? nil : first
+        case .memory(let note):
+            return note.pair
         }
     }
 
@@ -110,6 +116,7 @@ struct WordLearningPrompt: Equatable, Identifiable, Sendable {
         if case .autoLearned(let pairs) = kind, pairs.count > 1 {
             return pairs.map { "“\($0.written)”" }.joined(separator: ", ")
         }
+        if let note = memoryNote { return note.detailText }
         return "Applied automatically"
     }
 
@@ -120,6 +127,8 @@ struct WordLearningPrompt: Equatable, Identifiable, Sendable {
             return key.isEmpty ? [] : [key]
         case .autoLearned(let pairs):
             return pairs.map(\.normalizedSpokenKey).filter { !$0.isEmpty }
+        case .memory:
+            return []
         }
     }
 
@@ -133,83 +142,8 @@ struct WordLearningPrompt: Equatable, Identifiable, Sendable {
             }
             let list = pairs.map(\.written).joined(separator: ", ")
             return "Learned \(pairs.count) words: \(list)."
-        }
-    }
-}
-
-/// Hover-pausable countdown supporting the 5-second auto-dismiss progress bar.
-struct WordLearningCountdown: Equatable, Sendable {
-    static let resumeGraceFloor: TimeInterval = 1.2
-
-    let totalDuration: TimeInterval
-    private(set) var remainingAtAnchor: TimeInterval
-    private(set) var anchorDate: Date
-    private(set) var isPaused: Bool
-
-    init(duration: TimeInterval, now: Date = Date()) {
-        let clamped = max(0, duration)
-        self.totalDuration = clamped
-        self.remainingAtAnchor = clamped
-        self.anchorDate = now
-        self.isPaused = false
-    }
-
-    func remaining(at now: Date) -> TimeInterval {
-        if isPaused {
-            return max(0, remainingAtAnchor)
-        }
-        let elapsed = max(0, now.timeIntervalSince(anchorDate))
-        return max(0, remainingAtAnchor - elapsed)
-    }
-
-    func progress(at now: Date) -> Double {
-        guard totalDuration > 0 else { return 0 }
-        return min(max(remaining(at: now) / totalDuration, 0), 1)
-    }
-
-    mutating func pause(at now: Date) {
-        guard !isPaused else { return }
-        remainingAtAnchor = remaining(at: now)
-        anchorDate = now
-        isPaused = true
-    }
-
-    mutating func resume(at now: Date) {
-        guard isPaused else { return }
-        remainingAtAnchor = min(totalDuration, max(remainingAtAnchor, Self.resumeGraceFloor))
-        anchorDate = now
-        isPaused = false
-    }
-}
-
-/// Which surface renders an active learning prompt based on the user's chosen
-/// dictation indicator.
-enum LearningPromptSurface: Equatable, Sendable {
-    case notch
-    case bottomPill
-    case floating(anchorStyle: DictationIndicatorStyle)
-
-    var analyticsName: String {
-        switch self {
-        case .notch:
-            return "notch"
-        case .bottomPill:
-            return "bottomPill"
-        case .floating(let anchorStyle):
-            return "floating:\(anchorStyle.rawValue)"
-        }
-    }
-}
-
-enum LearningPromptSurfaceRouter {
-    static func resolve(style: DictationIndicatorStyle, notchHidden: Bool) -> LearningPromptSurface {
-        switch style {
-        case .notch:
-            return notchHidden ? .floating(anchorStyle: .notch) : .notch
-        case .bottomPill:
-            return .bottomPill
-        case .glassOrb, .caretDot, .bezelSlit, .menuBarGlyph, .leftMarginSliver, .cornerChamfer, .windowCornerPip:
-            return .floating(anchorStyle: style)
+        case .memory(let note):
+            return note.accessibilityAnnouncement
         }
     }
 }
@@ -325,6 +259,35 @@ struct WordLearningPromptQueue: Equatable, Sendable {
         return true
     }
 
+    /// Queues a memory that is not a dictionary word. The same memory is
+    /// never queued twice; how often its kind may show at all is the
+    /// novelty ledger's call (`MemoryWhisperNoveltyLedger`).
+    @discardableResult
+    mutating func enqueueMemory(
+        _ note: MemoryNote,
+        activePrompt: WordLearningPrompt? = nil,
+        duration: TimeInterval = WordLearningPrompt.defaultDuration,
+        now: Date = Date()
+    ) -> Bool {
+        pruneExpired(now: now)
+
+        guard !note.text.isEmpty else { return false }
+        guard activePrompt?.memoryNote?.noveltyKey != note.noveltyKey,
+              !pending.contains(where: { $0.memoryNote?.noveltyKey == note.noveltyKey }) else {
+            return false
+        }
+        // One of each kind waits at a time: memories are whispers, not a feed.
+        guard !pending.contains(where: { $0.memoryNote?.signal == note.signal }) else { return false }
+        guard pending.count < Self.maximumPendingItems else { return false }
+
+        pending.append(WordLearningPrompt(
+            kind: .memory(note),
+            duration: duration,
+            createdAt: now
+        ))
+        return true
+    }
+
     mutating func dequeueNext(now: Date = Date()) -> WordLearningPrompt? {
         pruneExpired(now: now)
 
@@ -332,7 +295,7 @@ struct WordLearningPromptQueue: Equatable, Sendable {
         while index < pending.count {
             let candidate = pending[index]
             switch candidate.kind {
-            case .autoLearned:
+            case .autoLearned, .memory:
                 pending.remove(at: index)
                 return candidate
             case .confirmSuggestion(let pair):
@@ -391,6 +354,8 @@ struct WordLearningPromptQueue: Equatable, Sendable {
             return pair.normalizedWrittenKey == writtenKey
         case .autoLearned(let pairs):
             return pairs.contains { $0.normalizedWrittenKey == writtenKey }
+        case .memory:
+            return false
         }
     }
 }

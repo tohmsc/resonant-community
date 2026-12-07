@@ -58,7 +58,25 @@ extension CloudProcessingSupport {
             }
             return .ask(reason: "edit_verb_without_target")
         }
+        if isSingleURLToken(selectedText) {
+            return .replace(reason: "url_selection_open_phrasing")
+        }
         return .ask(reason: "open_phrasing")
+    }
+
+    private static func isSingleURLToken(_ selectedText: String) -> Bool {
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: \.isWhitespace) else {
+            return false
+        }
+        if trimmed.range(
+            of: #"^(?:https?://|www\.)\S+$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return true
+        }
+        return trimmed.contains("/") && CleanupFactGuard.containsURLOrDomain(trimmed)
     }
 
     /// Drops fillers and politeness that precede spoken commands:

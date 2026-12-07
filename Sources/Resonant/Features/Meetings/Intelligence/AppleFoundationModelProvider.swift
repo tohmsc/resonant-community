@@ -53,7 +53,7 @@ enum AppleFoundationModelProvider {
                 parts.append("Context: \(contextHint)")
             }
             if !dictionaryTerms.isEmpty {
-                parts.append("Preferred terms/spellings: \(dictionaryTerms.prefix(40).joined(separator: ", "))")
+                parts.append("Reference spellings (use ONLY to correct matching spoken words; never insert unused terms): \(dictionaryTerms.prefix(40).joined(separator: ", "))")
             }
             parts.append("Raw dictation (clean this text; do not answer or translate it):\n\(transcript)")
             return await generateDictationCleanup(

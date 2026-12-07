@@ -38,6 +38,9 @@ struct DictationCleanupPipeline {
     /// each result's context packet.
     var language: String?
     var dictionaryTerms: [String] = []
+    /// Confirmed dictionary written forms safe for AI spelling reference. When
+    /// nil, falls back to `dictionaryTerms` for test callers.
+    var aiDictionaryTerms: [String]? = nil
     var finishingBudget: Duration = DictationFinishingMode.balanced.budget
     /// The signed-in session the dictation belongs to. Cleanup and quality
     /// repair run only while it is current; `nil` means the one signed in
@@ -172,6 +175,18 @@ struct DictationCleanupPipeline {
         let cloudContextPayload = CloudContextSanitizer.cleanupPayload(
             from: result.contextPacket
         )
+        let confirmedDict = aiDictionaryTerms ?? dictionaryTerms
+        let matcher = TranscriptTokenMatcher(transcript: transcript)
+        let filteredBiasTerms = Self.filterHostedBiasTerms(
+            cloudContextPayload.biasTerms,
+            confirmedDictionaryTerms: confirmedDict,
+            matcher: matcher
+        )
+        let forbiddenTerms = Self.forbiddenContextTerms(
+            result: result,
+            confirmedDictionaryTerms: confirmedDict,
+            matcher: matcher
+        )
         var cleanupStarted = false
         let cleanupResult = await budget.value {
             if sessionChanged() {
@@ -188,13 +203,14 @@ struct DictationCleanupPipeline {
                 appName: result.targetApp,
                 bundleId: result.targetBundleId,
                 browserURL: result.browserURL,
-                dictionaryTerms: cloudContextPayload.biasTerms,
+                dictionaryTerms: filteredBiasTerms,
                 recentTexts: recentTexts,
                 styleHint: cloudContextPayload.styleHint,
                 cleanupProfileOverride: cleanupProfile,
                 pauseAnnotatedTranscript: result.pauseAnnotatedTranscript,
                 editExemplars: result.contextPacket?.editExemplars ?? [],
                 polishLevel: polishLevel,
+                forbiddenContextTerms: forbiddenTerms,
                 allowFreeUsage: false,
                 expectedSessionID: pipelineSessionID
             )
@@ -281,8 +297,13 @@ struct DictationCleanupPipeline {
             return Outcome(text: fallback.text, cleanup: trace)
         }
 
-        let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
+        let protectedCleaned = ContextualEntityRepair.repairScreenNamesOnly(
             cleaned,
+            using: result.contextPacket,
+            dictionaryWrittenForms: dictionaryTerms
+        )
+        let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
+            protectedCleaned,
             mode: emailMode,
             fallbackSenderName: fallbackSenderName,
             existingFieldContent: result.focusedFieldContent
@@ -310,13 +331,13 @@ struct DictationCleanupPipeline {
     ) async -> Outcome? {
         guard let directAICleanupProvider else { return nil }
         onStage?(0.5, "Cleaning up…")
-        let contextHint = [result.targetApp, result.windowTitle]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " — ")
-        let terms = knownTerms(for: result)
+        let inputs = Self.directAICleanupInputs(
+            transcript: transcript,
+            result: result,
+            confirmedDictionaryTerms: aiDictionaryTerms ?? dictionaryTerms
+        )
         let aiResult = await budget.value {
-            await directAICleanupProvider(transcript, contextHint.isEmpty ? nil : contextHint, terms)
+            await directAICleanupProvider(transcript, inputs.contextHint, inputs.preferredTerms)
         }
         guard case let .some(.some(resolved)) = aiResult else { return nil }
         let closedPath = Self.closedDirectAICleanupPath(for: resolved.engineLabel)
@@ -342,7 +363,8 @@ struct DictationCleanupPipeline {
             original: transcript,
             result: rawCandidate,
             profile: cleanupProfile,
-            polishLevel: .clean
+            polishLevel: .clean,
+            forbiddenContextTerms: inputs.forbiddenContextTerms
         )
         guard sanitized.accepted else {
             let rejectReason = sanitized.reason ?? "sanitizer_rejected"
@@ -368,8 +390,8 @@ struct DictationCleanupPipeline {
             return fallback
         }
 
-        let candidate = sanitized.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else {
+        let sanitizedCandidate = sanitized.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sanitizedCandidate.isEmpty else {
             return directAIFallbackOutcome(
                 transcript: transcript,
                 result: result,
@@ -381,6 +403,14 @@ struct DictationCleanupPipeline {
                 sanitizerRejectReason: "empty-output"
             )
         }
+
+        // Re-align screen names after LLM cleanup so a model can never revert
+        // an aligned name (e.g. "Nik" -> "Nick") or lose freshly capitalized casing.
+        let candidate = ContextualEntityRepair.repairScreenNamesOnly(
+            sanitizedCandidate,
+            using: result.contextPacket,
+            dictionaryWrittenForms: dictionaryTerms
+        )
 
         let gateDecision = DictationCleanupCandidateGate.resolve(
             original: transcript,
@@ -533,6 +563,18 @@ struct DictationCleanupPipeline {
         let cloudContextPayload = CloudContextSanitizer.cleanupPayload(
             from: result.contextPacket
         )
+        let confirmedDict = aiDictionaryTerms ?? dictionaryTerms
+        let matcher = TranscriptTokenMatcher(transcript: transcript)
+        let filteredBiasTerms = Self.filterHostedBiasTerms(
+            cloudContextPayload.biasTerms,
+            confirmedDictionaryTerms: confirmedDict,
+            matcher: matcher
+        )
+        let forbiddenTerms = Self.forbiddenContextTerms(
+            result: result,
+            confirmedDictionaryTerms: confirmedDict,
+            matcher: matcher
+        )
         var repairStarted = false
         let repairResult = await budget.value {
             if let expectedSessionID, convexClient.authManager.activeSessionID != expectedSessionID {
@@ -550,8 +592,9 @@ struct DictationCleanupPipeline {
                 appName: result.targetApp,
                 bundleId: result.targetBundleId,
                 browserURL: result.browserURL,
-                dictionaryTerms: cloudContextPayload.biasTerms,
+                dictionaryTerms: filteredBiasTerms,
                 styleHint: cloudContextPayload.styleHint,
+                forbiddenContextTerms: forbiddenTerms,
                 expectedSessionID: expectedSessionID
             )
         }
@@ -668,6 +711,373 @@ struct DictationCleanupPipeline {
         trace.qualityLocalRepairApplied = locallyRepaired != normalizedText
         trace.qualityIssuesAfterLocalRepair = postLocalLint.issueCodes
         return Outcome(text: locallyRepaired, cleanup: trace)
+    }
+
+    final class TranscriptTokenMatcher {
+        private let exactTokens: Set<String>
+        private let exactBigrams: Set<String>
+        private let tokensByFirstAndLength: [String: [String]]
+        private let tokensByLength: [Int: [String]]
+        private let bigramsByLength: [Int: [String]]
+        private let tokensBySoundKey: [String: [String]]
+        private let bigramsBySoundKey: [String: [String]]
+        private let tokensByExtendedKey: [String: [String]]
+        private let bigramsByExtendedKey: [String: [String]]
+        private var cache: [String: Bool] = [:]
+
+        init(transcript: String) {
+            let rawTokens: [String] = transcript
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .lowercased()
+                .split { !($0.isLetter || $0.isNumber) }
+                .map(String.init)
+                .filter { $0.count >= 2 }
+            let rawBigrams: [String] = rawTokens.count >= 2
+                ? zip(rawTokens, rawTokens.dropFirst()).map { $0 + $1 }
+                : []
+
+            var seenTok = Set<String>()
+            let uniqueTokens = rawTokens.filter { seenTok.insert($0).inserted }
+            var seenBg = Set<String>()
+            let uniqueBigrams = rawBigrams.filter { seenBg.insert($0).inserted }
+
+            self.exactTokens = seenTok
+            self.exactBigrams = seenBg
+
+            var byFirstLen: [String: [String]] = [:]
+            var byLen: [Int: [String]] = [:]
+            var bySound: [String: [String]] = [:]
+            var byExt: [String: [String]] = [:]
+            for tok in uniqueTokens {
+                byLen[tok.count, default: []].append(tok)
+                if let first = tok.first {
+                    byFirstLen["\(first):\(tok.count)", default: []].append(tok)
+                }
+                let letters = String(tok.filter(\.isLetter))
+                if letters.count >= 2 {
+                    bySound[ScreenNameSpellingRepair.soundKey(letters), default: []].append(tok)
+                    if letters.count >= 4 {
+                        let cls = ScreenNameSpellingRepair.initialSoundClass(letters)
+                        let ext = ScreenNameSpellingRepair.extendedPhoneticKey(letters)
+                        byExt["\(cls):\(ext)", default: []].append(tok)
+                    }
+                }
+            }
+            self.tokensByFirstAndLength = byFirstLen
+            self.tokensByLength = byLen
+            self.tokensBySoundKey = bySound
+            self.tokensByExtendedKey = byExt
+
+            var bgByLen: [Int: [String]] = [:]
+            var bgBySound: [String: [String]] = [:]
+            var bgByExt: [String: [String]] = [:]
+            for bg in uniqueBigrams {
+                bgByLen[bg.count, default: []].append(bg)
+                let letters = String(bg.filter(\.isLetter))
+                if letters.count >= 2 {
+                    bgBySound[ScreenNameSpellingRepair.soundKey(letters), default: []].append(bg)
+                    if letters.count >= 4 {
+                        let cls = ScreenNameSpellingRepair.initialSoundClass(letters)
+                        let ext = ScreenNameSpellingRepair.extendedPhoneticKey(letters)
+                        bgByExt["\(cls):\(ext)", default: []].append(bg)
+                    }
+                }
+            }
+            self.bigramsByLength = bgByLen
+            self.bigramsBySoundKey = bgBySound
+            self.bigramsByExtendedKey = bgByExt
+        }
+
+        func matches(_ rawWord: String) -> Bool {
+            let w = rawWord
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .lowercased()
+                .filter { $0.isLetter || $0.isNumber }
+            guard w.count >= 2 else { return false }
+            if let cached = cache[w] { return cached }
+            let matched = computeMatch(w)
+            cache[w] = matched
+            return matched
+        }
+
+        private func computeMatch(_ w: String) -> Bool {
+            if exactTokens.contains(w) || exactBigrams.contains(w) { return true }
+
+            let wLetters = String(w.filter(\.isLetter))
+            if wLetters.count >= 2 {
+                let sKey = ScreenNameSpellingRepair.soundKey(wLetters)
+                if let bucket = tokensBySoundKey[sKey],
+                   bucket.contains(where: { tok in
+                       let tLetters = String(tok.filter(\.isLetter))
+                       return tLetters.count >= 2
+                           && CorrectionDiffEngine.levenshtein(tLetters, wLetters) <= 2
+                   }) {
+                    return true
+                }
+                if let bgBucket = bigramsBySoundKey[sKey],
+                   bgBucket.contains(where: { bg in
+                       let bLetters = String(bg.filter(\.isLetter))
+                       return bLetters.count >= 2
+                           && CorrectionDiffEngine.levenshtein(bLetters, wLetters) <= 2
+                   }) {
+                    return true
+                }
+                if wLetters.count >= 4 {
+                    let eKey = "\(ScreenNameSpellingRepair.initialSoundClass(wLetters)):\(ScreenNameSpellingRepair.extendedPhoneticKey(wLetters))"
+                    if let bucket = tokensByExtendedKey[eKey],
+                       bucket.contains(where: { tok in
+                           let tLetters = String(tok.filter(\.isLetter))
+                           return tLetters.count >= 4 && ScreenNameSpellingRepair.phoneticallyMatches(tLetters, wLetters)
+                       }) {
+                        return true
+                    }
+                    if let bgBucket = bigramsByExtendedKey[eKey],
+                       bgBucket.contains(where: { bg in
+                           let bLetters = String(bg.filter(\.isLetter))
+                           return bLetters.count >= 4 && ScreenNameSpellingRepair.phoneticallyMatches(bLetters, wLetters)
+                       }) {
+                        return true
+                    }
+                }
+            }
+
+            if w.count >= 3 {
+                for len in max(3, w.count - 1)...(w.count + 1) {
+                    if let bucket = tokensByLength[len],
+                       bucket.contains(where: { CorrectionDiffEngine.levenshtein($0, w) <= 1 }) {
+                        return true
+                    }
+                }
+            }
+
+            if w.count >= 5 {
+                if let first = w.first {
+                    for len in max(5, w.count - 2)...(w.count + 2) {
+                        if let bucket = tokensByFirstAndLength["\(first):\(len)"],
+                           bucket.contains(where: { CorrectionDiffEngine.levenshtein($0, w) <= 2 }) {
+                            return true
+                        }
+                    }
+                }
+                for len in max(2, w.count - 1)...(w.count + 1) {
+                    if let bucket = bigramsByLength[len],
+                       bucket.contains(where: { CorrectionDiffEngine.levenshtein($0, w) <= 1 }) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+    }
+
+    static func filterHostedBiasTerms(
+        _ biasTerms: [String],
+        confirmedDictionaryTerms: [String],
+        matcher: TranscriptTokenMatcher
+    ) -> [String] {
+        let confirmedLower = Set(
+            confirmedDictionaryTerms.map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+        )
+        var seen = Set<String>()
+        var filtered: [String] = []
+        for term in biasTerms {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            if confirmedLower.contains(key) {
+                filtered.append(trimmed)
+                continue
+            }
+            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            if matcher.matches(trimmed) || parts.contains(where: { matcher.matches($0) }) {
+                filtered.append(trimmed)
+            }
+        }
+        return filtered
+    }
+
+    static func forbiddenContextTerms(
+        result: TranscriptionResult,
+        confirmedDictionaryTerms: [String],
+        matcher: TranscriptTokenMatcher
+    ) -> [String] {
+        let confirmedDictLower = Set(
+            confirmedDictionaryTerms.map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+        )
+        var seenForbidden = Set<String>()
+        var forbidden: [String] = []
+
+        func appendForbidden(_ term: String) {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 3 else { return }
+            let key = trimmed.lowercased()
+            guard !confirmedDictLower.contains(key) else { return }
+            guard seenForbidden.insert(key).inserted else { return }
+            forbidden.append(trimmed)
+        }
+
+        if let packet = result.contextPacket {
+            let rankedEntities = packet.entities.sorted { lhs, rhs in
+                if lhs.rankingScore == rhs.rankingScore { return lhs.value < rhs.value }
+                return lhs.rankingScore > rhs.rankingScore
+            }
+            let forbiddenEntityTypes: Set<ContextEntityType> = [
+                .siteDomain, .url, .personName, .personHandle, .chatChannel,
+                .filePath, .fileName, .emailAddress, .organization, .customTerm,
+            ]
+            for entity in rankedEntities where forbiddenEntityTypes.contains(entity.type) {
+                guard entity.source != .dictionary && entity.source != .correctionMemory else {
+                    continue
+                }
+                guard !confirmedDictLower.contains(entity.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+                    continue
+                }
+                let parts = entity.value.split(whereSeparator: \.isWhitespace).map(String.init)
+                let anyPartMatched = parts.contains { matcher.matches($0) }
+                if !anyPartMatched && !matcher.matches(entity.value) {
+                    appendForbidden(entity.value)
+                    if entity.type == .personName, parts.count > 1 {
+                        for part in parts where part.count >= 3 && !ContextEntityExtractor.isCommonDictionaryWord(part) {
+                            appendForbidden(part)
+                        }
+                    }
+                }
+            }
+
+            if let siteHost = packet.surface.siteHost, !matcher.matches(siteHost) {
+                appendForbidden(siteHost)
+            }
+            if let siteName = packet.surface.siteName,
+               siteName.count >= 3,
+               !ContextEntityExtractor.isCommonDictionaryWord(siteName),
+               !matcher.matches(siteName) {
+                appendForbidden(siteName)
+            }
+        }
+
+        if let browserURL = result.browserURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !browserURL.isEmpty {
+            let normalized = browserURL
+                .replacingOccurrences(of: #"^[a-zA-Z]+://"#, with: "", options: .regularExpression)
+            if !normalized.isEmpty, !matcher.matches(normalized) {
+                appendForbidden(normalized)
+            }
+        }
+
+        return forbidden
+    }
+
+    /// Builds sanitized, transcript-relevant inputs for direct AI cleanup so
+    /// unrelated URLs, file paths, handles, window titles, and screen names
+    /// never poison the prompt or get inserted by small models.
+    static func directAICleanupInputs(
+        transcript: String,
+        result: TranscriptionResult,
+        confirmedDictionaryTerms: [String]
+    ) -> (contextHint: String?, preferredTerms: [String], forbiddenContextTerms: [String]) {
+        let surfaceKindLabel = result.contextPacket?.surface.kind
+        let safeApp = result.targetApp?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let contextHint: String? = {
+            if let safeApp,
+               !safeApp.isEmpty,
+               safeApp.count <= 60,
+               !safeApp.contains("://"),
+               !safeApp.contains("@"),
+               !CleanupFactGuard.containsURLOrDomain(safeApp) {
+                if let surfaceKindLabel,
+                   surfaceKindLabel != .other,
+                   surfaceKindLabel != .browser {
+                    return "\(safeApp) (\(surfaceKindLabel.rawValue))"
+                }
+                return safeApp
+            }
+            if let surfaceKindLabel,
+               surfaceKindLabel != .other,
+               surfaceKindLabel != .browser {
+                return surfaceKindLabel.rawValue
+            }
+            return nil
+        }()
+
+        let matcher = TranscriptTokenMatcher(transcript: transcript)
+
+        var matchedScreenTerms: [String] = []
+        var seenPreferred = Set<String>()
+        var preferredTerms: [String] = []
+
+        func appendPreferred(_ term: String) {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, preferredTerms.count < 40 else { return }
+            let key = trimmed.lowercased()
+            guard seenPreferred.insert(key).inserted else { return }
+            preferredTerms.append(trimmed)
+        }
+
+        if let packet = result.contextPacket {
+            var candidateScreenValues: [(value: String, type: ContextEntityType)] = []
+            if let recipient = packet.activeRecipient {
+                candidateScreenValues.append((recipient.firstName, .personName))
+                if recipient.fullName.caseInsensitiveCompare(recipient.firstName) != .orderedSame {
+                    candidateScreenValues.append((recipient.fullName, .personName))
+                }
+            }
+            let allowedScreenTypes: Set<ContextEntityType> = [.personName, .customTerm]
+            let rankedEntities = packet.entities.sorted { lhs, rhs in
+                if lhs.rankingScore == rhs.rankingScore { return lhs.value < rhs.value }
+                return lhs.rankingScore > rhs.rankingScore
+            }
+            for entity in rankedEntities {
+                guard !entity.isSensitive else { continue }
+                guard entity.trustTier == .biasTerm || entity.trustTier == .grounding else { continue }
+                if allowedScreenTypes.contains(entity.type) {
+                    candidateScreenValues.append((entity.value, entity.type))
+                }
+            }
+
+            for item in candidateScreenValues {
+                let parts = item.value.split(whereSeparator: \.isWhitespace).map(String.init)
+                let matchingParts = parts.filter { matcher.matches($0) }
+                if matchingParts.count == parts.count, !parts.isEmpty {
+                    matchedScreenTerms.append(item.value)
+                } else if !matchingParts.isEmpty {
+                    for part in matchingParts {
+                        matchedScreenTerms.append(part)
+                    }
+                }
+            }
+        }
+
+        let forbidden = forbiddenContextTerms(
+            result: result,
+            confirmedDictionaryTerms: confirmedDictionaryTerms,
+            matcher: matcher
+        )
+
+        var matchedDictTerms: [String] = []
+        var remainingDictTerms: [String] = []
+        for term in confirmedDictionaryTerms {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            if matcher.matches(trimmed) || parts.contains(where: { matcher.matches($0) }) {
+                matchedDictTerms.append(trimmed)
+            } else {
+                remainingDictTerms.append(trimmed)
+            }
+        }
+
+        for term in matchedScreenTerms { appendPreferred(term) }
+        for term in matchedDictTerms { appendPreferred(term) }
+        for term in remainingDictTerms { appendPreferred(term) }
+
+        return (contextHint, preferredTerms, forbidden)
     }
 
     /// Words the local repairs treat as words: the user's dictionary terms

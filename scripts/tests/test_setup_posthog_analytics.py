@@ -47,6 +47,12 @@ class SetupPostHogAnalyticsTests(unittest.TestCase):
             self.assertIn("resonant_windows", sql, spec["name"])
             self.assertNotIn("electron", sql.lower(), spec["name"])
 
+    def test_app_queries_exclude_development_app_environment(self) -> None:
+        for spec in spa.app_fixed_insights() + spa.app_product_health_insights():
+            sql = spec["query"]["source"]["query"]
+            self.assertIn("properties.app_environment", sql, spec["name"])
+            self.assertIn("!= 'development'", sql, spec["name"])
+
     def test_no_insight_references_forbidden_content_properties(self) -> None:
         all_specs = (
             spa.app_fixed_insights()

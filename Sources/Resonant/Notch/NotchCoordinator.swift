@@ -232,6 +232,10 @@ final class NotchCoordinator {
     /// Active local model download or loading state surfaced at the notch when
     /// no external visualization owns dictation.
     var activeModelTransfer: IndicatorModelTransferState? = nil
+    /// Persistent unconfirmed or failed paste recovery state for inline Copy + Dismiss UI.
+    var activePasteRecovery: PasteRecoveryContext? = nil
+    /// Live model-switch warm-up, buffering, or download prompt inside the pill.
+    var activeModelStatus: PillModelStatus? = nil
 
     func applyVisualizationCapabilities(
         style: DictationIndicatorStyle,
@@ -271,6 +275,8 @@ final class NotchCoordinator {
     @ObservationIgnored private var autoDismissTask: Task<Void, Never>?
     @ObservationIgnored private var deferredPresentationTask: Task<Void, Never>?
     @ObservationIgnored private var expressionDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var pasteClipboardExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private var modelStatusAutoDismissTask: Task<Void, Never>?
     @ObservationIgnored private var presentationStateMachine = NotchPresentationStateMachine()
     /// Speaks state transitions to VoiceOver users. Injectable for tests.
     @ObservationIgnored var voiceOverAnnouncer: VoiceOverAnnouncer = .shared
@@ -299,6 +305,9 @@ final class NotchCoordinator {
     private(set) var isLearningPromptHovered = false
     @ObservationIgnored var onLearningPromptAction: ((UUID, WordLearningPrompt.Action) -> Void)?
     @ObservationIgnored var onLearningPromptHoverChange: ((Bool) -> Void)?
+    var learningWhisperAbsorption: LearningWhisperAbsorption?
+    @ObservationIgnored var learningWhisperAbsorptionTask: Task<Void, Never>?
+    @ObservationIgnored var learningWhisperAbsorbTail: TimeInterval = MemoryWhisperTimeline.absorbTail
 
     // MARK: - Command Agent Streaming / Reply sidecar state
 
@@ -311,34 +320,12 @@ final class NotchCoordinator {
     @ObservationIgnored var onPasteCommandReply: (() -> Void)?
     @ObservationIgnored var onOpenCommandReply: ((String?) -> Void)?
 
-    var showsLearningPromptInNotch: Bool {
-        activeLearningPrompt != nil
-            && learningPromptSurface == .notch
-            && state == .idle
-            && !expressionVisible
-            && !showsHome
-    }
-
-    var showsLearningPromptInBottomPill: Bool {
-        activeLearningPrompt != nil
-            && learningPromptSurface == .bottomPill
-            && state == .idle
-    }
-
-    var showsLearningPromptInFloatingPopover: Bool {
-        guard activeLearningPrompt != nil,
-              state == .idle,
-              case .floating = learningPromptSurface else {
-            return false
-        }
-        return true
-    }
-
     func presentLearningPrompt(
         _ prompt: WordLearningPrompt,
         on surface: LearningPromptSurface,
         countdown: WordLearningCountdown
     ) {
+        endLearningWhisperAbsorption()
         activeLearningPrompt = prompt
         learningPromptSurface = surface
         learningPromptCountdown = countdown
@@ -355,7 +342,10 @@ final class NotchCoordinator {
         learningPromptCountdown = countdown
     }
 
-    func clearLearningPrompt() {
+    /// `exit` says how the prompt leaves a liquid-glass surface (see
+    /// `settleLearningWhisper`). The other surfaces just drop it.
+    func clearLearningPrompt(exit: LearningPromptExit = .cut) {
+        settleLearningWhisper(exit: exit)
         activeLearningPrompt = nil
         learningPromptSurface = nil
         learningPromptCountdown = nil
@@ -471,11 +461,63 @@ final class NotchCoordinator {
 
     func clearLastIssue() { lastIssue = nil }
 
+    func setPasteRecovery(_ context: PasteRecoveryContext?) {
+        pasteClipboardExpiryTask?.cancel()
+        pasteClipboardExpiryTask = nil
+        activePasteRecovery = context
+        guard let context, let deadline = context.clipboardHoldDeadline else { return }
+        let recoveryID = context.id
+        let delay = max(0.05, deadline.timeIntervalSinceNow)
+        pasteClipboardExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self,
+                  !Task.isCancelled,
+                  var current = self.activePasteRecovery,
+                  current.id == recoveryID,
+                  !current.didUserExplicitlyCopy else {
+                return
+            }
+            current.isCopiedToClipboard = false
+            current.clipboardHoldDeadline = nil
+            self.activePasteRecovery = current
+        }
+    }
+
+    func markPasteRecoveryCopied() {
+        pasteClipboardExpiryTask?.cancel()
+        pasteClipboardExpiryTask = nil
+        guard var current = activePasteRecovery else { return }
+        current.didUserExplicitlyCopy = true
+        current.isCopiedToClipboard = true
+        current.clipboardHoldDeadline = nil
+        activePasteRecovery = current
+    }
+
+    func setModelStatus(_ status: PillModelStatus?, autoDismissAfter timeout: Duration? = nil) {
+        modelStatusAutoDismissTask?.cancel()
+        modelStatusAutoDismissTask = nil
+        activeModelStatus = status
+        guard let status, let timeout else { return }
+        let statusID = status.id
+        modelStatusAutoDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self, !Task.isCancelled, self.activeModelStatus?.id == statusID else { return }
+            self.activeModelStatus = nil
+        }
+    }
+
+    func clearModelStatus() {
+        modelStatusAutoDismissTask?.cancel()
+        modelStatusAutoDismissTask = nil
+        activeModelStatus = nil
+    }
+
     /// Immediately clears a visible error banner without waiting for the
     /// error-hold minimum duration (used when the user presses the trigger key
     /// again and nothing is blocking a fresh capture).
     func dismissErrorImmediately() {
         clearLastIssue()
+        setPasteRecovery(nil)
         guard case .error = state else { return }
         applyPresentationRequest(
             NotchPresentationRequest(state: .idle, bypassesErrorHold: true)
@@ -484,12 +526,12 @@ final class NotchCoordinator {
 
     func showError(_ message: String, subtype: NotchOverlayState.ErrorSubtype = .generic) {
         lastIssue = LastIssue(message: message, subtype: subtype, at: Date())
+        let autoDismiss = NotchErrorPresentationPolicy.autoDismiss(for: subtype).map {
+            NotchAutoDismiss(timeout: $0, fallback: .idle)
+        }
         applyPresentationRequest(NotchPresentationRequest(
             state: .error(message: message, subtype: subtype),
-            autoDismiss: NotchAutoDismiss(
-                timeout: NotchErrorPresentationPolicy.autoDismissDuration(for: subtype),
-                fallback: .idle
-            )
+            autoDismiss: autoDismiss
         ))
     }
 
@@ -597,7 +639,6 @@ final class NotchCoordinator {
         case .command(let stage):
             switch stage {
             case .listening:          return "Listening for command…"
-            case .awaitingFollowUp(_, _, let status): return status
             case .thinking(let status): return status
             case .result(let text, _): return text
             }
@@ -681,7 +722,7 @@ final class NotchCoordinator {
         case .done:
             return !isLocalModelReadyDone
         case .idle, .recording, .processing, .notice, .hotMic,
-             .command(.listening), .command(.awaitingFollowUp), .command(.thinking):
+             .command(.listening), .command(.thinking):
             return true
         }
     }
@@ -754,8 +795,6 @@ final class NotchCoordinator {
             switch stage {
             case .listening:
                 return .command(stage: .listening(level: 0, elapsed: 0))
-            case .awaitingFollowUp(_, _, let status):
-                return .command(stage: .awaitingFollowUp(level: 0, elapsed: 0, status: status))
             case .thinking, .result:
                 return state
             }
@@ -772,8 +811,6 @@ final class NotchCoordinator {
             return (level, 0)
         case .command(.listening(let level, let elapsed)):
             return (level, elapsed)
-        case .command(.awaitingFollowUp(let level, let elapsed, _)):
-            return (level, elapsed)
         case .idle, .processing, .done, .notice, .error, .command(.thinking), .command(.result):
             return (0, 0)
         }
@@ -781,7 +818,7 @@ final class NotchCoordinator {
 
     private static func isLiveMeterState(_ state: NotchOverlayState) -> Bool {
         switch state {
-        case .recording, .hotMic, .command(.listening), .command(.awaitingFollowUp):
+        case .recording, .hotMic, .command(.listening):
             return true
         case .idle, .processing, .done, .notice, .error, .command(.thinking), .command(.result):
             return false
@@ -993,7 +1030,7 @@ final class NotchCoordinator {
             return true
         case .command(let stage):
             switch stage {
-            case .listening, .awaitingFollowUp, .thinking:
+            case .listening, .thinking:
                 return true
             case .result:
                 return false
@@ -1008,8 +1045,6 @@ final class NotchCoordinator {
         case .recording(_, let level, _):
             return level
         case .command(.listening(let level, _)):
-            return level
-        case .command(.awaitingFollowUp(let level, _, _)):
             return level
         default:
             return nil
@@ -1043,6 +1078,30 @@ final class NotchCoordinator {
         }
 
         updateSilenceTracking(old: old, new: new)
+
+        if case .error(_, subtype: .paste) = new {
+            // Keep active paste recovery alive while the persistent paste error is visible.
+        } else if activePasteRecovery != nil {
+            setPasteRecovery(nil)
+        }
+
+        switch new {
+        case .error:
+            clearModelStatus()
+        case .idle, .done:
+            if let status = activeModelStatus {
+                switch status.kind {
+                case .warmingWhileListening, .bufferingAtStop, .downloadingForNext:
+                    clearModelStatus()
+                case .needsDownload, .unavailable:
+                    break
+                }
+            }
+        default:
+            if Self.isAudioSessionState(new), !Self.isAudioSessionState(old), activeModelStatus != nil {
+                clearModelStatus()
+            }
+        }
 
         if case .idle = new {
             clearTargetContext()
@@ -1205,7 +1264,7 @@ final class NotchCoordinator {
                     return "Listening for command on \(trimmedMic)"
                 }
                 return "Listening for command"
-            case .thinking, .awaitingFollowUp, .result:
+            case .thinking, .result:
                 return nil
             }
         case .idle, .notice, .hotMic:
@@ -1221,7 +1280,6 @@ final class NotchCoordinator {
 extension NotchOverlayState.CommandStage {
     var isListening: Bool {
         if case .listening = self { return true }
-        if case .awaitingFollowUp = self { return true }
         return false
     }
 }

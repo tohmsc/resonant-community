@@ -225,6 +225,26 @@ export function MeetingsSettings({ onBack }: { onBack?: () => void }) {
 
         <SettingsAdvanced>
           <SettingsSection title="While recording" description="What happens while a meeting is being recorded.">
+            <SettingsRow
+              id="sec-smart-auto-stop"
+              title={
+                <span className="labs-title">
+                  <span>Smart meeting auto-stop</span>
+                  <span className="mdl-tag beta">Beta</span>
+                </span>
+              }
+              description="Uses per-app microphone and audio-output detection so other computer audio doesn’t keep recordings running."
+            >
+              <Switch.Root
+                className="sw"
+                checked={Boolean(s?.labsSmartAutoStopEnabled)}
+                disabled={!s}
+                onCheckedChange={(v) => void update({ labsSmartAutoStopEnabled: v })}
+                aria-label="Smart meeting auto-stop"
+              >
+                <Switch.Thumb className="sw-th" />
+              </Switch.Root>
+            </SettingsRow>
             <ToggleRow s={s} k="pauseMediaWhileRecording" update={update} title="Pause media while recording" description="Pause Music or video playback when a meeting starts." />
             <SettingsRow
               title="Use fixed meeting microphone"
@@ -342,7 +362,7 @@ export function MeetingsSettings({ onBack }: { onBack?: () => void }) {
               </div>
             </div>
           )}
-            <ToggleRow s={s} k="meetingVoiceprintLearningEnabled" update={update} title="Remember participant voices" description="Learn speaker voiceprints across meetings when you rename participants." />
+            <ToggleRow s={s} k="meetingVoiceprintLearningEnabled" update={update} title="Remember participant voices" description="Recognize recurring speakers across meetings automatically. Turn off for privacy." />
             <SettingsRow title="Learned speaker voiceprints" description={`Clear all saved speaker embeddings from ${thisDevice()}.`}>
               <button type="button" className="btn s sm" onClick={() => void call("voice.resetVoiceprints").then(setVoice)}>Reset voiceprints</button>
             </SettingsRow>

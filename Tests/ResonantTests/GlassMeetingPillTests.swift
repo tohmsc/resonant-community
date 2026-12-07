@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Resonant
 
@@ -573,5 +575,289 @@ final class GlassMeetingPillTests: XCTestCase {
         // Paste normalizes *, bullet, en-dash prefixes and tabs cleanly.
         let pasted = FloatingNotesBulletEditor.normalizePastedPlainText("• one\r\n\t* two\r\n\t\t– three\nplain\ttext")
         XCTAssertEqual(pasted, "- one\n  - two\n    - three\nplain  text")
+    }
+
+    @MainActor
+    func testPauseGlyphAndRecordDiscCentering() throws {
+        // Standalone pause glyphs at 2x: disc (21x21), quick-bar (8x10), notch (9x9)
+        try assertRenderedCenter(
+            GlassPillPauseGlyph(color: .white).frame(width: 21, height: 21),
+            canvasSize: CGSize(width: 21, height: 21),
+            scale: 2.0,
+            requireCrispMidRow: true,
+            label: "GlassPillPauseGlyph 21x21 @2x"
+        )
+        try assertRenderedCenter(
+            GlassPillPauseGlyph(cornerRadius: 0.5, color: .white).frame(width: 8, height: 10),
+            canvasSize: CGSize(width: 8, height: 10),
+            scale: 2.0,
+            requireCrispMidRow: true,
+            label: "GlassPillPauseGlyph quickBar 8x10 @2x"
+        )
+        try assertRenderedCenter(
+            GlassPillPauseGlyph(barWidth: 1.5, barHeight: 7.0, gap: 2.0, cornerRadius: 0.5, color: .white)
+                .frame(width: 9, height: 9),
+            canvasSize: CGSize(width: 9, height: 9),
+            scale: 2.0,
+            requireCrispMidRow: true,
+            label: "GlassPillPauseGlyph notch 9x9 @2x"
+        )
+
+        // 1x snapping keeps left/top pixel-aligned on external displays.
+        try assertRenderedCenter(
+            GlassPillPauseGlyph(color: .white)
+                .frame(width: 21, height: 21)
+                .environment(\.displayScale, 1.0),
+            canvasSize: CGSize(width: 21, height: 21),
+            scale: 1.0,
+            maxCenterDriftPx: 1.0,
+            requireCrispMidRow: true,
+            label: "GlassPillPauseGlyph 21x21 @1x"
+        )
+
+        // Full GlassPillMeetingRecordDisc(.paused): segment the inner pause ink across all 3 palettes.
+        let pausedPalettes: [(String, GlassPillPalette, Bool)] = [
+            ("darkHud", .darkHud, true),
+            ("clearDark", .clearDark, true),
+            ("clearLight", .clearLight, false),
+        ]
+        for (name, palette, expectsBrightInk) in pausedPalettes {
+            let disc = GlassPillMeetingRecordDisc(phase: .paused)
+                .environment(\.glassPillPalette, palette)
+            let box = try assertRenderedCenter(
+                disc,
+                canvasSize: CGSize(width: 21, height: 21),
+                scale: 2.0,
+                label: "GlassPillMeetingRecordDisc(.paused, \(name))"
+            ) { r, g, b, a in
+                guard a > 0.50 else { return false }
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                return expectsBrightInk ? lum > 0.50 : lum < 0.30
+            }
+            XCTAssertEqual(Double(box.width), 12.0, accuracy: 1.0, "\(name) pause ink width should match 6pt @2x")
+            XCTAssertEqual(Double(box.height), 16.0, accuracy: 1.0, "\(name) pause ink height should match 8pt @2x")
+        }
+
+        // Recording state crimson dot (8x8 pt = 16x16 px @2x) inside the disc.
+        let recordingDisc = GlassPillMeetingRecordDisc(phase: .recording)
+            .environment(\.glassPillPalette, .darkHud)
+        let dotBox = try assertRenderedCenter(
+            recordingDisc,
+            canvasSize: CGSize(width: 21, height: 21),
+            scale: 2.0,
+            label: "GlassPillMeetingRecordDisc(.recording)"
+        ) { r, g, _, a in
+            a > 0.55 && r > 0.70 && g < 0.45
+        }
+        XCTAssertEqual(Double(dotBox.width), 16.0, accuracy: 1.0, "recording dot width should match 8pt @2x")
+        XCTAssertEqual(Double(dotBox.height), 16.0, accuracy: 1.0, "recording dot height should match 8pt @2x")
+    }
+
+    func testMeetingQuickBarMenuRectIsCentredWhileAnchorStaysOnZone() {
+        let quickBar = GlassPillMenuContent.meetingQuickBar(isPaused: false, isNotesOpen: false)
+        XCTAssertTrue(quickBar.prefersCentredMenu)
+        XCTAssertFalse(GlassPillMenuContent.models([]).prefersCentredMenu)
+
+        for pillWidth: CGFloat in [178, 185, 196] {
+            let geometry = GlassPillMenuGeometry(
+                zone: .model,
+                pillSize: CGSize(width: pillWidth, height: GlassPillMetrics.height),
+                menuSize: quickBar.size,
+                centred: false,
+                trailingOffset: 0,
+                menuCentred: quickBar.prefersCentredMenu
+            )
+
+            XCTAssertEqual(geometry.menuRect.midX, pillWidth / 2, accuracy: 0.01)
+            XCTAssertLessThanOrEqual(geometry.menuRect.minX, geometry.anchor.minX)
+            XCTAssertGreaterThanOrEqual(geometry.menuRect.maxX, geometry.anchor.maxX)
+            XCTAssertEqual(geometry.anchor.minX, GlassPillMetrics.inset, accuracy: 0.01)
+        }
+
+        // Quick-bar Flag variant fixed slots must fit measured 11pt labels without reflow or clipping.
+        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let measure: (String) -> CGFloat = { text in
+            ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        }
+        XCTAssertLessThanOrEqual(measure("Pause") + 8 + 4 + 6, GlassPillMeetingQuickBar.flagPauseSlotWidth)
+        XCTAssertLessThanOrEqual(measure("Resume") + 8 + 4 + 6, GlassPillMeetingQuickBar.flagPauseSlotWidth)
+        XCTAssertLessThanOrEqual(measure("Flag") + 10 + 4 + 6, GlassPillMeetingQuickBar.flagButtonSlotWidth)
+        XCTAssertLessThanOrEqual(measure("Notes") + 12 + 4 + 6, GlassPillMeetingQuickBar.flagNotesSlotWidth)
+        XCTAssertLessThanOrEqual(measure("Stop") + 9 + 4 + 6, GlassPillMeetingQuickBar.flagStopSlotWidth)
+
+        let totalFlagBarInner = GlassPillMeetingQuickBar.flagPauseSlotWidth
+            + GlassPillMeetingQuickBar.flagButtonSlotWidth
+            + GlassPillMeetingQuickBar.flagNotesSlotWidth
+            + GlassPillMeetingQuickBar.flagStopSlotWidth
+            + (4 * GlassPillMeetingQuickBar.flagSpacing)
+            + GlassPillMeetingQuickBar.dividerWidth
+        XCTAssertLessThanOrEqual(
+            totalFlagBarInner,
+            GlassPillMenuGeometry.width - 2 * GlassPillMenuGeometry.padding + 0.01
+        )
+    }
+
+    func testFloatingNotesSurfaceAppearanceRemainsSeeThrough() {
+        let styles: [GlassPillSurfaceStyle] = [.dark, .clear]
+        let lights = [false, true]
+        let systemGlassModes = [true, false]
+
+        for style in styles {
+            for isLight in lights {
+                for usesSystemGlass in systemGlassModes {
+                    let resting = FloatingNotesSurfaceAppearance.veilOpacity(
+                        style: style,
+                        isLight: isLight,
+                        usesSystemGlass: usesSystemGlass,
+                        isFocusedOrHovered: false
+                    )
+                    let active = FloatingNotesSurfaceAppearance.veilOpacity(
+                        style: style,
+                        isLight: isLight,
+                        usesSystemGlass: usesSystemGlass,
+                        isFocusedOrHovered: true
+                    )
+                    XCTAssertGreaterThanOrEqual(active - resting, 0.099, "Expected focus/hover veil lift >= 0.10")
+                    XCTAssertLessThanOrEqual(active, 0.66, "Expected translucent active veil <= 0.66")
+
+                    if usesSystemGlass {
+                        if style == .clear && isLight {
+                            XCTAssertGreaterThanOrEqual(resting, 0.38)
+                        } else if style == .clear && !isLight {
+                            XCTAssertGreaterThanOrEqual(resting, 0.40)
+                        } else {
+                            XCTAssertGreaterThanOrEqual(resting, 0.44)
+                            XCTAssertGreaterThanOrEqual(active, 0.58)
+                        }
+                    } else {
+                        if style == .clear && isLight {
+                            XCTAssertGreaterThanOrEqual(resting, 0.42)
+                        } else if style == .clear && !isLight {
+                            XCTAssertGreaterThanOrEqual(resting, 0.22)
+                        } else {
+                            XCTAssertGreaterThanOrEqual(resting, 0.32)
+                        }
+                    }
+
+                    // Accessibility overrides remove see-through lift cleanly.
+                    XCTAssertEqual(
+                        FloatingNotesSurfaceAppearance.veilOpacity(
+                            style: style,
+                            isLight: isLight,
+                            usesSystemGlass: usesSystemGlass,
+                            isFocusedOrHovered: false,
+                            reduceTransparency: true
+                        ),
+                        1.0
+                    )
+                    XCTAssertEqual(
+                        FloatingNotesSurfaceAppearance.veilOpacity(
+                            style: style,
+                            isLight: isLight,
+                            usesSystemGlass: usesSystemGlass,
+                            isFocusedOrHovered: true,
+                            reduceTransparency: true
+                        ),
+                        1.0
+                    )
+                    XCTAssertEqual(
+                        FloatingNotesSurfaceAppearance.veilOpacity(
+                            style: style,
+                            isLight: isLight,
+                            usesSystemGlass: usesSystemGlass,
+                            isFocusedOrHovered: false,
+                            increasedContrast: true
+                        ),
+                        0.92
+                    )
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testFloatingNotesControllerFocusLifecycle() {
+        let controller = MeetingFloatingNotesWindowController()
+        XCTAssertFalse(controller.isWindowKey)
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+        XCTAssertTrue(controller.isWindowKey)
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        XCTAssertFalse(controller.isWindowKey)
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+        XCTAssertTrue(controller.isWindowKey)
+        controller.hide(animated: false)
+        XCTAssertFalse(controller.isWindowKey)
+        controller.closeAndReset(animated: false)
+        XCTAssertFalse(controller.isWindowKey)
+    }
+
+    @MainActor
+    @discardableResult
+    private func assertRenderedCenter<V: View>(
+        _ view: V,
+        canvasSize: CGSize,
+        scale: CGFloat,
+        maxCenterDriftPx: Double = 0.5,
+        requireCrispMidRow: Bool = false,
+        label: String,
+        inkPredicate: (_ r: Double, _ g: Double, _ b: Double, _ a: Double) -> Bool = { _, _, _, a in a > 0.05 }
+    ) throws -> (width: Int, height: Int) {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = scale
+        renderer.isOpaque = false
+        let cgImage = try XCTUnwrap(renderer.cgImage, "Failed to render \(label)")
+
+        let w = cgImage.width
+        let h = cgImage.height
+        XCTAssertEqual(w, Int(canvasSize.width * scale))
+        XCTAssertEqual(h, Int(canvasSize.height * scale))
+
+        let bpr = w * 4
+        var data = [UInt8](repeating: 0, count: h * bpr)
+        let ctx = try XCTUnwrap(CGContext(
+            data: &data,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bpr,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var minX = w, maxX = -1, minY = h, maxY = -1
+        for y in 0..<h {
+            for x in 0..<w {
+                let offset = y * bpr + x * 4
+                let aByte = data[offset + 3]
+                let a = Double(aByte) / 255.0
+                let r = a > 0 ? min(1.0, Double(data[offset + 0]) / 255.0 / a) : 0
+                let g = a > 0 ? min(1.0, Double(data[offset + 1]) / 255.0 / a) : 0
+                let b = a > 0 ? min(1.0, Double(data[offset + 2]) / 255.0 / a) : 0
+                if inkPredicate(r, g, b, a) {
+                    minX = min(minX, x)
+                    maxX = max(maxX, x)
+                    minY = min(minY, y)
+                    maxY = max(maxY, y)
+                }
+            }
+        }
+        XCTAssertLessThanOrEqual(minX, maxX, "\(label) rendered no visible ink pixels")
+        if requireCrispMidRow {
+            let midY = (minY + maxY) / 2
+            for x in 0..<w {
+                let alpha = data[midY * bpr + x * 4 + 3]
+                XCTAssertTrue(
+                    alpha == 0 || alpha == 255,
+                    "\(label) mid-row x=\(x) had soft alpha \(alpha)"
+                )
+            }
+        }
+        let bboxMidX = Double(minX + maxX + 1) / 2.0
+        let bboxMidY = Double(minY + maxY + 1) / 2.0
+        XCTAssertEqual(bboxMidX, Double(w) / 2.0, accuracy: maxCenterDriftPx, "\(label) horizontal bbox center drifted")
+        XCTAssertEqual(bboxMidY, Double(h) / 2.0, accuracy: maxCenterDriftPx, "\(label) vertical bbox center drifted")
+        return (width: maxX - minX + 1, height: maxY - minY + 1)
     }
 }

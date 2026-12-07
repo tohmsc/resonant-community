@@ -242,7 +242,9 @@ try {
       assert.equal(await o.page.evaluate(() => document.documentElement.classList.contains("platform-win")), true);
       assert.equal(await heading(o.page), "General");
       await assertRevealed(o.page, "sec-labs");
-      assert.match(await o.page.locator("#sec-labs").innerText(), /No beta flags on Windows right now/);
+      const labsText = await o.page.locator("#sec-labs").innerText();
+      assert.match(labsText, /Smart meeting auto-stop/);
+      assert.doesNotMatch(labsText, /Additional indicators/);
       await settle(o.page);
       assertClean(o.errors, "platform=win");
     } finally {

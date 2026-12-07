@@ -151,7 +151,7 @@ enum CloudContextSanitizer {
 
         switch entity.source {
         case .dictionary, .correctionMemory, .focusedField, .selectedText,
-             .windowTitle, .browserURL, .appMetadata, .openFile, .visibleSnippet:
+             .windowTitle, .browserURL, .appMetadata, .openFile, .visibleSnippet, .activePane:
             break
         default:
             return false

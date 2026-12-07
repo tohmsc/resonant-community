@@ -204,6 +204,68 @@ fn extract_meeting_url(title: &str, domain: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackedAppAudioActivity {
+    pub mic_active: Option<bool>,
+    pub output_active: Option<bool>,
+}
+
+/// Returns true when a running Windows process exe belongs to the tracked meeting app/browser.
+pub fn matches_tracked_process_exe(tracked_hint: &str, exe_name: &str) -> bool {
+    let hint = tracked_hint.trim().to_ascii_lowercase();
+    let exe = exe_name.trim().to_ascii_lowercase();
+    if hint.is_empty() || exe.is_empty() {
+        return false;
+    }
+    let hint_stem = hint.strip_suffix(".exe").unwrap_or(&hint);
+    let exe_stem = exe.strip_suffix(".exe").unwrap_or(&exe);
+    if hint == exe || hint_stem == exe_stem {
+        return true;
+    }
+    if hint.contains("zoom") {
+        return exe_stem.contains("zoom") || exe_stem == "caphost" || exe_stem == "cpthost";
+    }
+    if hint.contains("teams") {
+        return exe_stem.contains("teams") || exe_stem == "msedgewebview2";
+    }
+    if hint.contains("webex") {
+        return exe_stem.contains("webex") || exe_stem.contains("ciscocollabhost");
+    }
+    if hint.contains("slack") {
+        return exe_stem.contains("slack");
+    }
+    if hint.contains("discord") {
+        return exe_stem.contains("discord");
+    }
+    if hint.contains("google meet") {
+        return matches!(
+            exe_stem,
+            "chrome" | "msedge" | "firefox" | "brave" | "arc" | "opera" | "vivaldi"
+        );
+    }
+    false
+}
+
+/// Inspects active WASAPI capture (`eCapture`) and render (`eRender`) audio sessions to report
+/// whether the tracked meeting process currently holds a mic or audio output session.
+pub fn inspect_tracked_app_audio_activity(process_hint: &str) -> TrackedAppAudioActivity {
+    if process_hint.trim().is_empty() {
+        return TrackedAppAudioActivity::default();
+    }
+    let (capture_pids, render_pids) = crate::audio::cues::active_capture_and_render_pids();
+    let now = Instant::now();
+    let any_match = |pids: HashSet<u32>| -> bool {
+        pids.into_iter().any(|pid| {
+            cached_process_exe_name(pid, now)
+                .is_some_and(|exe| matches_tracked_process_exe(process_hint, &exe))
+        })
+    };
+    TrackedAppAudioActivity {
+        mic_active: capture_pids.map(any_match),
+        output_active: render_pids.map(any_match),
+    }
+}
+
 /// Scans top-level Windows surfaces for an active call window using both process name and window title.
 pub fn detect_running_meeting() -> Option<DetectedMeetingApp> {
     struct ScanState {
@@ -354,5 +416,15 @@ mod tests {
         cache.retain_seen(&seen, t0 + Duration::from_secs(46));
         assert_eq!(cache.entries.len(), 1);
         assert!(cache.entries.contains_key(&103));
+    }
+
+    #[test]
+    fn tracked_process_matching_handles_helpers_and_browsers() {
+        assert!(matches_tracked_process_exe("Zoom.exe", "Zoom.exe"));
+        assert!(matches_tracked_process_exe("Zoom", "CptHost.exe"));
+        assert!(matches_tracked_process_exe("Zoom", "caphost.exe"));
+        assert!(matches_tracked_process_exe("ms-teams.exe", "msedgewebview2.exe"));
+        assert!(matches_tracked_process_exe("Google Meet", "msedge.exe"));
+        assert!(!matches_tracked_process_exe("Zoom.exe", "Spotify.exe"));
     }
 }

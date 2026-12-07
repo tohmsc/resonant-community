@@ -85,11 +85,19 @@ final class BottomPillVisualizationAdapter: IndicatorVisualizationAdapter {
 
     private let coordinator: NotchCoordinator
     private let appState: AppState
-    private var controller: BottomDictationPillController?
+    private var capsuleController: BottomDictationPillController?
+    private var circleController: GlassCircleController?
     private var isSetUp = false
 
+    private var usesCircle: Bool {
+        appState.settingsManager.bottomPillLayout == .glass && appState.settingsManager.glassCircleEnabled
+    }
+
     var isVisible: Bool {
-        controller?.isPanelVisibleForTesting ?? false
+        if usesCircle {
+            return circleController?.isVisible ?? false
+        }
+        return capsuleController?.isPanelVisibleForTesting ?? false
     }
 
     init(coordinator: NotchCoordinator, appState: AppState) {
@@ -103,24 +111,44 @@ final class BottomPillVisualizationAdapter: IndicatorVisualizationAdapter {
 
     func teardown() {
         isSetUp = false
-        controller?.teardown()
-        controller = nil
+        capsuleController?.teardown()
+        capsuleController = nil
+        circleController?.teardown()
+        circleController = nil
     }
 
     func render(snapshot: IndicatorVisualizationSnapshot, isActiveForSelection: Bool) {
-        if !isActiveForSelection && controller == nil {
+        guard isActiveForSelection else {
+            capsuleController?.render(snapshot: snapshot, isActiveForSelection: false)
+            circleController?.render(snapshot: snapshot, isActiveForSelection: false)
             return
         }
-        let activeController = ensureController()
-        activeController.render(snapshot: snapshot, isActiveForSelection: isActiveForSelection)
+        if usesCircle {
+            capsuleController?.teardown()
+            capsuleController = nil
+            let active = ensureCircleController()
+            active.render(snapshot: snapshot, isActiveForSelection: true)
+        } else {
+            circleController?.teardown()
+            circleController = nil
+            let active = ensureCapsuleController()
+            active.render(snapshot: snapshot, isActiveForSelection: true)
+        }
     }
 
     func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
-        controller?.indicatorAnchor()
+        if usesCircle {
+            return circleController?.indicatorAnchor()
+        }
+        return capsuleController?.indicatorAnchor()
     }
 
     func repositionForDisplayChange() {
-        controller?.repositionForDisplayChange()
+        if usesCircle {
+            circleController?.repositionForDisplayChange()
+        } else {
+            capsuleController?.repositionForDisplayChange()
+        }
     }
 
     func presentModelReady(
@@ -133,6 +161,16 @@ final class BottomPillVisualizationAdapter: IndicatorVisualizationAdapter {
         guard appState.isOverlayReadyForPresentation else {
             return false
         }
+        if usesCircle {
+            let active = ensureCircleController()
+            return active.presentModelReady(
+                title: title,
+                detail: detail,
+                source: source,
+                duration: duration,
+                isQuietSettingsCompletion: isQuietSettingsCompletion
+            )
+        }
         guard !NotchCoordinator.isDictationFlowState(coordinator.state) else {
             return true
         }
@@ -140,15 +178,28 @@ final class BottomPillVisualizationAdapter: IndicatorVisualizationAdapter {
         return true
     }
 
-    private func ensureController() -> BottomDictationPillController {
-        if let controller {
-            return controller
+    private func ensureCapsuleController() -> BottomDictationPillController {
+        if let capsuleController {
+            return capsuleController
         }
         let created = BottomDictationPillController(coordinator: coordinator, appState: appState)
         if isSetUp {
             created.setup(externallyDriven: true)
         }
-        controller = created
+        capsuleController = created
+        return created
+    }
+
+    private func ensureCircleController() -> GlassCircleController {
+        if let circleController {
+            return circleController
+        }
+        let created = GlassCircleController(coordinator: coordinator, appState: appState)
+        created.setExternallyDriven(true)
+        if isSetUp {
+            created.setup()
+        }
+        circleController = created
         return created
     }
 }

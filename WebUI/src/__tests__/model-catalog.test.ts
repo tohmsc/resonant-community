@@ -26,6 +26,8 @@ describe("model catalog", () => {
   it("gives meeting backends their shared dictation model's date", () => {
     expect(releasedOn("parakeet")).toBe(releasedOn("parakeet-tdt-0.6b-v3"));
     expect(releasedOn("qwen3")).toBe(releasedOn("qwen3-asr-0.6b"));
+    expect(releasedOn("cohere2Nano")).toBe(releasedOn("cohere-transcribe-2-nano-q8"));
+    expect(releasedOn("cohere2")).toBe(releasedOn("cohere-transcribe-2-q8"));
   });
 
   it("formats as month and year", () => {
@@ -35,8 +37,12 @@ describe("model catalog", () => {
 
   it("maps meeting backends to the dictation weights they share", () => {
     expect(sharedWeightsOf("qwen3")).toBe("qwen3-asr-0.6b");
+    expect(sharedWeightsOf("cohere2Nano")).toBe("cohere-transcribe-2-nano-q8");
+    expect(sharedWeightsOf("cohere2")).toBe("cohere-transcribe-2-q8");
     expect(sharedWeightsOf("deepgram")).toBeNull();
     expect(meetingBackendOf("qwen3-asr-0.6b")).toBe("qwen3");
+    expect(meetingBackendOf("cohere-transcribe-2-nano-q8")).toBe("cohere2Nano");
+    expect(meetingBackendOf("cohere-transcribe-2-q8")).toBe("cohere2");
     expect(meetingBackendOf("bark-3.0-clean")).toBeNull();
   });
 
@@ -46,6 +52,10 @@ describe("model catalog", () => {
     expect(speechBackendOf("nemotron-streaming-en-1120")).toBe("nemotron");
     expect(speechBackendOf("qwen3-asr-0.6b")).toBe("qwen3");
     expect(speechBackendOf("cohere")).toBe("cohere");
+    expect(speechBackendOf("cohere-transcribe-2-nano-q8")).toBe("cohere");
+    expect(speechBackendOf("cohere-transcribe-2-q8")).toBe("cohere");
+    expect(speechBackendOf("cohere2Nano")).toBe("cohere");
+    expect(speechBackendOf("cohere2")).toBe("cohere");
     expect(speechBackendOf("bark-3.0-clean")).toBe("bark");
     expect(speechBackendOf("unknown-id")).toBeNull();
   });
@@ -90,5 +100,11 @@ describe("model catalog", () => {
         { id: "qwen3", sizeLabel: "~1.2 GB", isDownloaded: false },
       ),
     ).toBe(1800);
+    expect(
+      combinedDownloadMB(
+        { id: "cohere-transcribe-2-q8", sizeLabel: "~2.4 GB", isDownloaded: true },
+        { id: "cohere2", sizeLabel: "~2.4 GB", isDownloaded: false },
+      ),
+    ).toBe(0);
   });
 });

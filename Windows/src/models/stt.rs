@@ -37,11 +37,12 @@ pub fn shared_ort_environment() -> Result<parakeet_rs::ort::environment::Environ
     }
 }
 
-/// Active ONNX Runtime hardware execution provider selected for a loaded model.
+/// Active hardware execution provider selected for a loaded model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionBackend {
     DirectML,
+    Vulkan,
     Cpu,
 }
 
@@ -49,6 +50,7 @@ impl std::fmt::Display for ExecutionBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DirectML => write!(f, "DirectML"),
+            Self::Vulkan => write!(f, "Vulkan"),
             Self::Cpu => write!(f, "CPU"),
         }
     }
@@ -127,6 +129,7 @@ enum LoadedSttModel {
     ParakeetUnified(ParakeetUnified),
     Nemotron(Nemotron),
     Cohere(CohereASR),
+    Cohere2(crate::models::transcribe_ffi::Cohere2Model),
 }
 
 struct CachedSttSlot {
@@ -215,9 +218,32 @@ impl LocalSttEngine {
         wav_path: &Path,
         language: Option<&str>,
     ) -> Result<TranscriptionOutput> {
+        self.transcribe_wav_file_with_options(
+            model_id,
+            wav_path,
+            language,
+            &[],
+            crate::models::transcribe_ffi::TranscriptStyle::Clean,
+        )
+    }
+
+    pub fn transcribe_wav_file_with_options(
+        &self,
+        model_id: &str,
+        wav_path: &Path,
+        language: Option<&str>,
+        primed_languages: &[String],
+        style: crate::models::transcribe_ffi::TranscriptStyle,
+    ) -> Result<TranscriptionOutput> {
         let samples = read_wav_as_mono_16k(wav_path)
             .with_context(|| format!("Failed to load WAV {}", wav_path.display()))?;
-        self.transcribe_samples(model_id, &samples, language)
+        self.transcribe_samples_with_options(
+            model_id,
+            &samples,
+            language,
+            primed_languages,
+            style,
+        )
     }
 
     /// Transcribes mono 16kHz `f32` audio samples using `model_id`.
@@ -226,6 +252,23 @@ impl LocalSttEngine {
         model_id: &str,
         samples_16k_mono: &[f32],
         language: Option<&str>,
+    ) -> Result<TranscriptionOutput> {
+        self.transcribe_samples_with_options(
+            model_id,
+            samples_16k_mono,
+            language,
+            &[],
+            crate::models::transcribe_ffi::TranscriptStyle::Clean,
+        )
+    }
+
+    pub fn transcribe_samples_with_options(
+        &self,
+        model_id: &str,
+        samples_16k_mono: &[f32],
+        language: Option<&str>,
+        primed_languages: &[String],
+        style: crate::models::transcribe_ffi::TranscriptStyle,
     ) -> Result<TranscriptionOutput> {
         let duration_seconds = samples_16k_mono.len() as f64 / TARGET_SAMPLE_RATE as f64;
         if samples_16k_mono.len() < 400 {
@@ -257,8 +300,8 @@ impl LocalSttEngine {
         let slot = guard
             .as_mut()
             .ok_or_else(|| anyhow!("Model slot unexpectedly empty after load"))?;
-        let execution_backend = slot.backend;
-        let backend_label = format!("{} ({})", slot.model_id, execution_backend);
+        let mut execution_backend = slot.backend;
+        let mut backend_label = format!("{} ({})", slot.model_id, execution_backend);
 
         let (text, tokens) = match &mut slot.model {
             LoadedSttModel::ParakeetTdt(tdt) => {
@@ -333,6 +376,29 @@ impl LocalSttEngine {
                 let text = transcribe_cohere_chunked(cohere, samples_16k_mono, &lang)?;
                 (text, Vec::new())
             }
+            LoadedSttModel::Cohere2(cohere2) => {
+                let res = cohere2.transcribe(
+                    samples_16k_mono,
+                    language,
+                    primed_languages,
+                    style,
+                );
+                let drop_slot = res.is_err() && !cohere2.is_usable();
+                match res {
+                    Ok((txt, toks, used_backend)) => {
+                        execution_backend = used_backend;
+                        slot.backend = used_backend;
+                        backend_label = format!("{} ({})", slot.model_id, execution_backend);
+                        (txt, toks)
+                    }
+                    Err(err) => {
+                        if drop_slot {
+                            *guard = None;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
         };
 
         Ok(TranscriptionOutput {
@@ -382,6 +448,16 @@ fn load_model_slot(models_root: &Path, model_id: &str) -> Result<CachedSttSlot> 
                 CohereASR::from_pretrained(&model_dir, Some(cfg))
             })?;
             (LoadedSttModel::Cohere(m), b)
+        }
+        SttEngineKind::CohereTranscribe2 => {
+            let model_file = spec
+                .files
+                .first()
+                .ok_or_else(|| anyhow!("Missing GGUF file spec for '{model_id}'"))?;
+            let gguf_path = model_dir.join(&model_file.relative_path);
+            let (m, b) =
+                crate::models::transcribe_ffi::Cohere2Model::load(&gguf_path, models_root)?;
+            (LoadedSttModel::Cohere2(m), b)
         }
     };
 

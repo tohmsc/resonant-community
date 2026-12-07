@@ -3,7 +3,7 @@ import { call, isNative, onPush } from "../bridge";
 import { MicPicker } from "../components/MeetingPanel";
 import { BrandMark } from "../components/AppLogo";
 import { Icons } from "../components/Icons";
-import { autoStopLeft, liveElapsed, notesDraft, useMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, liveElapsed, notesDraft, useMeetings } from "../meetings";
 import { isWindowsPlatform } from "../platform";
 
 // Compact floating meeting companion:
@@ -476,7 +476,7 @@ function ControlPopover({ setMode }: { setMode: (m: ActiveCompanionMode | "open-
 
       {stopIn != null && (
         <div className="comp-pop-alert" role="status">
-          <span>Call ended · Stops in <b>{stopIn}s</b></span>
+          <span>{autoStopHeadline(live)} · Stops in <b>{stopIn}s</b></span>
           <button type="button" className="btn s sm" onClick={() => void keepRecording()} disabled={busy}>
             Keep
           </button>

@@ -564,6 +564,17 @@ impl MeetingLoopbackSession {
         }
     }
 
+    /// Seconds elapsed since the local microphone last carried audible speech/audio.
+    pub fn seconds_since_mic_audible(&self) -> f64 {
+        self.shared
+            .last_mic_audible
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or_else(|| self.shared.started_at.elapsed().as_secs_f64())
+    }
+
     /// Seconds elapsed since system loopback last carried audible call audio (or mic if Room Mode).
     pub fn seconds_since_system_audible(&self) -> f64 {
         if !self.shared.capture_system {

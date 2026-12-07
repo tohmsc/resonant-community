@@ -116,6 +116,43 @@ enum MeetingFloatingNotesWindowPolicy {
     }
 }
 
+/// Translucent veil policy for the floating meeting notes glass surface.
+enum FloatingNotesSurfaceAppearance {
+    /// Returns the veil opacity layered over Liquid Glass (macOS 26+) or HUD
+    /// material (macOS 14–15), keeping underlying screen content visible at rest
+    /// while preserving `GlassPillClearGlass` legibility floors and lifting on focus/hover.
+    static func veilOpacity(
+        style: GlassPillSurfaceStyle,
+        isLight: Bool,
+        usesSystemGlass: Bool,
+        isFocusedOrHovered: Bool,
+        reduceTransparency: Bool = false,
+        increasedContrast: Bool = false
+    ) -> Double {
+        if reduceTransparency { return 1.0 }
+        if increasedContrast { return 0.92 }
+        if usesSystemGlass {
+            switch (style, isLight, isFocusedOrHovered) {
+            case (.dark, _, true): return 0.62
+            case (.dark, _, false): return 0.46
+            case (.clear, true, true): return 0.52
+            case (.clear, true, false): return 0.38
+            case (.clear, false, true): return 0.56
+            case (.clear, false, false): return 0.40
+            }
+        } else {
+            switch (style, isLight, isFocusedOrHovered) {
+            case (.dark, _, true): return 0.46
+            case (.dark, _, false): return 0.34
+            case (.clear, true, true): return 0.52
+            case (.clear, true, false): return 0.42
+            case (.clear, false, true): return 0.34
+            case (.clear, false, false): return 0.22
+            }
+        }
+    }
+}
+
 /// Pure UTF-16 Markdown bullet-list editing state machine keeping `liveNotes` as clean `- ` Markdown.
 enum FloatingNotesBulletEditor {
     static let maxLevel = 2
@@ -670,6 +707,7 @@ private final class FloatingMeetingNotesPanel: NSPanel {
 @Observable
 final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
     private(set) var isVisible = false
+    private(set) var isWindowKey = false
     var isPinned = true {
         didSet {
             panel?.level = MeetingFloatingNotesWindowPolicy.windowLevel(isPinned: isPinned)
@@ -717,6 +755,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
             panel.setFrame(startFrame, display: false)
             panel.alphaValue = 0
             orderPanel(panel, activate: activate)
+            isWindowKey = panel.isKeyWindow
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.18
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -727,6 +766,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
             panel.setFrame(targetFrame, display: true)
             panel.alphaValue = 1
             orderPanel(panel, activate: activate)
+            isWindowKey = panel.isKeyWindow
         }
         isVisible = true
     }
@@ -737,6 +777,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
         let gen = animationGeneration
         guard let panel else {
             isVisible = false
+            isWindowKey = false
             return
         }
         persistSavedFrame(panel.frame)
@@ -745,6 +786,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
         guard animated, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             panel.alphaValue = 1
             panel.orderOut(nil)
+            isWindowKey = false
             return
         }
 
@@ -760,6 +802,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
             Task { @MainActor in
                 guard let self, self.animationGeneration == gen else { return }
                 panel?.orderOut(nil)
+                self.isWindowKey = false
                 panel?.alphaValue = 1
                 panel?.setFrame(restingFrame, display: false)
             }
@@ -772,10 +815,12 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
         let gen = animationGeneration
         guard let panel else {
             isVisible = false
+            isWindowKey = false
             return
         }
         persistSavedFrame(panel.frame)
         isVisible = false
+        isWindowKey = false
 
         guard animated, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             panel.delegate = nil
@@ -818,6 +863,15 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         isVisible = false
+        isWindowKey = false
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        isWindowKey = true
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        isWindowKey = false
     }
 
     private func orderPanel(_ panel: NSPanel, activate: Bool) {
@@ -2004,27 +2058,35 @@ private struct MeetingFloatingNotesEditorView: View {
 
 private struct FloatingNotesGlassBackground: View {
     let style: GlassPillSurfaceStyle
+    let isActive: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: MeetingFloatingNotesWindowPolicy.cornerRadius, style: .continuous)
         let light = style == .clear && colorScheme == .light
+        let increasedContrast = colorSchemeContrast == .increased
+        let veilOpacity = FloatingNotesSurfaceAppearance.veilOpacity(
+            style: style,
+            isLight: light,
+            usesSystemGlass: GlassPillSurface.usesSystemGlass,
+            isFocusedOrHovered: isActive,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast
+        )
+        let veilBase: Color = (style == .clear && light) ? .white : GlassPillPalette.warmInk
+        let veil = veilBase.opacity(veilOpacity)
 
         Group {
-            if #available(macOS 26.0, *) {
-                let veil: Color = switch style {
-                case .dark: GlassPillPalette.warmInk.opacity(0.76)
-                case .clear: light ? Color.white.opacity(0.76) : GlassPillPalette.warmInk.opacity(0.72)
-                }
+            if reduceTransparency {
+                shape.fill(veil)
+            } else if #available(macOS 26.0, *) {
                 ZStack {
                     Color.clear.glassEffect(.clear, in: shape)
                     shape.fill(veil)
                 }
             } else {
-                let veil: Color = switch style {
-                case .dark: GlassPillPalette.warmInk.opacity(0.74)
-                case .clear: light ? Color.white.opacity(0.72) : GlassPillPalette.warmInk.opacity(0.68)
-                }
                 ZStack {
                     if light {
                         LightHudMaterialBackground()
@@ -2036,6 +2098,12 @@ private struct FloatingNotesGlassBackground: View {
                 .clipShape(shape)
             }
         }
+        .animation(
+            (reduceTransparency || increasedContrast)
+                ? nil
+                : (isActive ? .easeOut(duration: 0.16) : .easeOut(duration: 0.35).delay(0.25)),
+            value: isActive
+        )
         .overlay {
             let rimStops: [Gradient.Stop] = light
                 ? [
@@ -2209,7 +2277,12 @@ struct MeetingFloatingNotesView: View {
             }
             .zIndex(3)
         }
-        .background(FloatingNotesGlassBackground(style: surfaceStyle))
+        .background(
+            FloatingNotesGlassBackground(
+                style: surfaceStyle,
+                isActive: controller.isWindowKey || isWindowHovered
+            )
+        )
         .environment(\.glassPillPalette, palette)
         .environment(\.colorScheme, surfaceStyle == .clear ? systemColorScheme : .dark)
         .onDisappear {

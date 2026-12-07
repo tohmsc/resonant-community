@@ -190,6 +190,13 @@ enum BottomPillLayout: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Which physical form the Glass Pill takes: the standard bottom capsule or
+/// the experimental floating circular form (`SettingsManager.glassCircleEnabled`).
+enum GlassPillForm: String, Codable, CaseIterable, Sendable {
+    case capsule
+    case circle
+}
+
 enum HotkeyTrigger: Hashable, Equatable {
     case fn
     case rightOption
@@ -606,7 +613,6 @@ enum NotchOverlayState: Equatable {
 
     enum CommandStage: Equatable {
         case listening(level: Float, elapsed: TimeInterval)
-        case awaitingFollowUp(level: Float, elapsed: TimeInterval, status: String)
         case thinking(status: String)
         case result(text: String, success: Bool)
     }

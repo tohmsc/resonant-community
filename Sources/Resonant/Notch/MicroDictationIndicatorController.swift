@@ -327,6 +327,7 @@ final class MicroDictationIndicatorController {
                 _ = coordinator.state
                 _ = coordinator.recordingMicInfo
                 _ = coordinator.recordingLiveText
+                _ = coordinator.activePasteRecovery
                 _ = MicSwitcherPopoverController.shared.isPresented
                 _ = settings.onboardingCompleted
                 _ = appState.modelRegistry.preparationState
@@ -635,11 +636,19 @@ final class MicroDictationIndicatorController {
         }
         var issue: NotchIssuePresentation?
         if case .error(let message, let subtype) = state {
-            issue = notchIssuePresentation(
+            var resolved = notchIssuePresentation(
                 message: message,
                 subtype: subtype,
                 offersRetry: appState.canRetryLastFailedDictation
             )
+            if subtype == .paste, let recovery = coordinator.activePasteRecovery {
+                resolved.title = recovery.headline
+                resolved.detail = recovery.detailLine ?? resolved.detail
+                if resolved.actionLabel == nil {
+                    resolved.actionLabel = recovery.didUserExplicitlyCopy ? "Copied" : "Copy"
+                }
+            }
+            issue = resolved
         }
         let indicator = micAnchorRect(for: style, panelFrame: panelFrame)
         // The passive mic warning keeps the spot next to the indicator; the
@@ -664,6 +673,10 @@ final class MicroDictationIndicatorController {
             subtype: subtype,
             offersRetry: appState.canRetryLastFailedDictation
         )
+        if subtype == .paste, issue.actionLabel == nil, coordinator.activePasteRecovery != nil {
+            appState.copyActivePasteRecovery()
+            return
+        }
         if issue.performsRetry {
             Task { await appState.retryLastFailedDictation() }
         } else {

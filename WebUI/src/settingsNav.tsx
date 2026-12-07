@@ -238,7 +238,7 @@ export const SETTINGS_SECTIONS: SettingsSectionEntry[] = [
   sec("meetings", "Calendar", "calendar google icloud exchange connect"),
   sec("meetings", "Default note template", "template notes manage", "sec-note-template"),
   sec("meetings", "After a meeting", "open notes when ready floating notes"),
-  adv("meetings", "While recording", "pause media fixed microphone floating notes meeting starts"),
+  adv("meetings", "While recording", "pause media fixed microphone floating notes meeting starts smart meeting auto-stop"),
   adv("meetings", "Summaries", "summary detail summarization ai notes"),
   adv("meetings", "People", "your emails attendee profile photos gravatar"),
   adv("meetings", "Ask templates", "ask recipes templates"),
@@ -279,7 +279,7 @@ export const SETTINGS_SECTIONS: SettingsSectionEntry[] = [
   adv("general", "Sidebar shortcuts", "sidebar shortcuts home dictations meetings memos", "sec-sidebar"),
   adv("general", "Welcome guide", "welcome guide setup onboarding replay"),
   adv("general", "Diagnostic report", "diagnostics logs report export", "sec-diagnostic-report"),
-  adv("general", "Labs", "labs beta experimental feature flags additional indicators clear glass pill live field streaming type live", "sec-labs"),
+  adv("general", "Labs", "labs beta experimental feature flags additional indicators clear glass pill live field streaming type live meeting tags smart meeting auto-stop", "sec-labs"),
 ];
 
 export interface SettingsSearchHit extends SettingsSectionEntry {
@@ -347,6 +347,16 @@ export function isSlashShortcut(e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrl
 
 // ── reveal ─────────────────────────────────────────────────────────────────
 
+function findScrollContainer(el: HTMLElement): HTMLElement | null {
+  for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+    const overflowY = getComputedStyle(p).overflowY;
+    if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") && typeof p.scrollTo === "function") {
+      return p;
+    }
+  }
+  return null;
+}
+
 /** Scroll to an element by id, first opening every collapsed `<details>` around it
  *  (Advanced sections, disclosures). Returns false while it isn't rendered yet. */
 export function revealAnchor(id: string, { behavior = "smooth" }: { behavior?: ScrollBehavior } = {}): boolean {
@@ -356,6 +366,13 @@ export function revealAnchor(id: string, { behavior = "smooth" }: { behavior?: S
   for (let p: HTMLElement | null = el; p; p = p.parentElement) {
     if (p.tagName === "DETAILS" && !(p as HTMLDetailsElement).open) (p as HTMLDetailsElement).open = true;
   }
-  el.scrollIntoView?.({ behavior, block: "start" });
+  const scroller = findScrollContainer(el);
+  if (scroller) {
+    const marginTop = parseFloat(getComputedStyle(el).scrollMarginTop) || 0;
+    const top = scroller.scrollTop + (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - marginTop;
+    scroller.scrollTo({ top: Math.max(0, top), behavior });
+  } else {
+    el.scrollIntoView?.({ behavior, block: "start" });
+  }
   return true;
 }

@@ -250,82 +250,6 @@ final class WorkspaceSyncEngineTests: XCTestCase {
         )
     }
 
-    @MainActor
-    func testCloudTextSyncIsDisabledEvenWhenForced() {
-        XCTAssertFalse(WorkspaceSyncEngine.shouldSyncCloudText(
-            permissionGranted: false,
-            override: true,
-            exportDirty: true,
-            lastSyncedAt: nil
-        ))
-
-        XCTAssertFalse(WorkspaceSyncEngine.shouldSyncCloudText(
-            permissionGranted: false,
-            override: false,
-            exportDirty: true,
-            lastSyncedAt: Date()
-        ))
-
-        XCTAssertFalse(WorkspaceSyncEngine.shouldSyncCloudText(
-            permissionGranted: true,
-            override: true,
-            exportDirty: false,
-            lastSyncedAt: Date()
-        ))
-    }
-
-    /// An upload stopped because the account changed retires to idle for the
-    /// account signed in now; it never shows that account a failure.
-    @MainActor
-    func testCloudUploadStoppedByAnAccountChangeRetiresQuietlyToIdle() {
-        let lastSyncedAt = Date(timeIntervalSince1970: 1_700_000_000)
-        let finishedAt = Date(timeIntervalSince1970: 1_700_000_500)
-
-        let state = WorkspaceSyncEngine.cloudUploadState(
-            after: .failure(.accountChanged),
-            finishedAt: finishedAt,
-            lastSyncedAt: lastSyncedAt
-        )
-        XCTAssertEqual(state, .idle(lastSyncedAt: lastSyncedAt))
-        if case .failed = state { XCTFail("an account change showed as a failure") }
-
-        XCTAssertEqual(
-            WorkspaceSyncEngine.cloudUploadState(after: .failure(.accountChanged), finishedAt: finishedAt, lastSyncedAt: nil),
-            .idle(lastSyncedAt: nil)
-        )
-    }
-
-    /// Real failures and successes still show as such.
-    @MainActor
-    func testCloudUploadFailureAndSuccessStillReport() {
-        let finishedAt = Date(timeIntervalSince1970: 1_700_000_500)
-
-        XCTAssertEqual(
-            WorkspaceSyncEngine.cloudUploadState(
-                after: .failure(.sessionExpired("Session expired. Sign in again to sync your workspace.")),
-                finishedAt: finishedAt,
-                lastSyncedAt: nil
-            ),
-            .failed("Session expired. Sign in again to sync your workspace.")
-        )
-        XCTAssertEqual(
-            WorkspaceSyncEngine.cloudUploadState(
-                after: .failure(.serverError("Upload failed")),
-                finishedAt: finishedAt,
-                lastSyncedAt: nil
-            ),
-            .failed("Upload failed")
-        )
-        XCTAssertEqual(
-            WorkspaceSyncEngine.cloudUploadState(
-                after: .success(ConvexClient.WorkspaceTextSyncResult(inserted: 3, updated: 2)),
-                finishedAt: finishedAt,
-                lastSyncedAt: finishedAt
-            ),
-            .succeeded(inserted: 3, updated: 2, syncedAt: finishedAt)
-        )
-    }
-
     func testExportMeetingHistoryIncludesCalendarMetadata() {
         let startedAt = Date(timeIntervalSince1970: 1_700_000_000)
         let endedAt = startedAt.addingTimeInterval(1_800)
@@ -452,8 +376,7 @@ final class WorkspaceSyncEngineTests: XCTestCase {
             memoManager: MemoManager(),
             feedManager: FeedManager(),
             journalManager: JournalManager(),
-            archiveWriter: ArchiveWriter(),
-            convexClient: ConvexClient(authManager: AuthManager())
+            archiveWriter: ArchiveWriter()
         )
     }
 }

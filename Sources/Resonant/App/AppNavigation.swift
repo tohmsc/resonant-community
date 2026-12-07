@@ -41,12 +41,10 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case models           = "Models"
     // Settings — Workspace
     case workspace             = "Workspace"
-    case workspaceCloud        = "WorkspaceCloud"
     case workspaceExcludedApps = "WorkspaceExcludedApps"
     case mcpServer             = "MCP Server"
     case apiCli                = "API"
     case advanced              = "Advanced"
-    case dispatchDebug         = "Dispatch Debug"
     // Settings — Display
     case appearance  = "Appearance"
     case progression = "Progression"
@@ -76,12 +74,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
             ("Advanced",  [.advanced]),
         ]
         if isDebugBuild {
-            var developerTabs: [SettingsTab] = []
-            if AppFeatureVisibility.dispatch {
-                developerTabs.append(.dispatchDebug)
-            }
-            developerTabs.append(.personalization)
-            sections.append(("Developer", developerTabs))
+            sections.append(("Developer", [.personalization]))
         }
 
         return sections
@@ -108,7 +101,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     var parentSettingsTab: SettingsTab? {
         switch self {
         case .meetingAdvanced: .meetingSettings
-        case .workspaceCloud, .workspaceExcludedApps: .workspace
+        case .workspaceExcludedApps: .workspace
         default: nil
         }
     }
@@ -122,8 +115,6 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         environment: AppEnvironment
     ) -> Bool {
         switch self {
-        case .dispatchDebug:
-            isDebugBuild && AppFeatureVisibility.dispatch && environment == .development
         case .personalization:
             isDebugBuild && environment == .development
         default:
@@ -146,12 +137,10 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .meetingAdvanced:       "Meeting advanced"
         case .models:                "Models & Language"
         case .workspace:             "Privacy"
-        case .workspaceCloud:        "Cloud Sync"
         case .workspaceExcludedApps: "Excluded apps"
         case .mcpServer:             "MCP Server"
         case .apiCli:                "Local API"
         case .pro:                   "Subscription"
-        case .dispatchDebug:         "Dispatch"
         default: rawValue
         }
     }
@@ -182,7 +171,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
             WebNavigationRoute(screen: "settings", section: "meetings")
         case .models:
             WebNavigationRoute(screen: "settings", section: "models")
-        case .workspace, .workspaceCloud, .workspaceExcludedApps, .apiCli, .dispatchDebug:
+        case .workspace, .workspaceExcludedApps, .apiCli:
             WebNavigationRoute(screen: "settings", section: "privacy")
         case .account, .pro, .support:
             WebNavigationRoute(screen: "settings", section: "backup")

@@ -192,7 +192,7 @@ extension WebUIBridge {
 
         case "models.selectDictation":
             let id = try BridgeParams.decode(ModelIDParams.self, from: params, errorDescription: "models.selectDictation needs id").id
-            guard !appState.modelRegistry.isDownloading else {
+            guard !appState.modelRegistry.isActivelyDownloadingFiles else {
                 throw BridgeError(errorDescription: "Wait for the current model download to finish before switching.")
             }
             guard appState.modelRegistry.all.contains(where: { $0.id == id }) else {
@@ -205,7 +205,7 @@ extension WebUIBridge {
 
         case "models.downloadDictation":
             let id = try BridgeParams.decode(ModelIDParams.self, from: params, errorDescription: "models.downloadDictation needs id").id
-            guard !appState.modelRegistry.isDownloading else {
+            guard !appState.modelRegistry.isActivelyDownloadingFiles else {
                 throw BridgeError(errorDescription: "Another speech model is already downloading.")
             }
             guard appState.meetingBackendDownloader.activeKind?.sharedDictationModelID != id else {
@@ -563,7 +563,7 @@ extension WebUIBridge {
         let meetingDTOs: [MeetingModelDTO] = listedMeetingKinds.map { kind in
             let isActive = kind == activeMeetingBackend
             let downloadingViaMeeting = meetingDownloadingKind == kind
-            let downloadingViaDictation = registry.isDownloading && activeID != nil && kind.sharedDictationModelID == activeID
+            let downloadingViaDictation = registry.isActivelyDownloadingFiles && activeID != nil && kind.sharedDictationModelID == activeID
             let isDownloadingThis = downloadingViaMeeting || downloadingViaDictation
             let isDownloaded = meetingDownloadedLookup(kind)
             let progress = downloadingViaMeeting
@@ -635,13 +635,13 @@ extension WebUIBridge {
         }
 
         let dictationSharedBusy = meetingDownloadingKind?.sharedDictationModelID != nil
-        let meetingSharedBusy = registry.isDownloading
+        let meetingSharedBusy = registry.isActivelyDownloadingFiles
             && activeID != nil
             && listedMeetingKinds.contains(where: { $0.sharedDictationModelID == activeID })
 
         return ModelsSnapshot(
             activeDictationModelId: activeID,
-            isDictationBusy: registry.isDownloading || dictationSharedBusy,
+            isDictationBusy: registry.isActivelyDownloadingFiles || dictationSharedBusy,
             dictation: dictationDTOs,
             activeMeetingBackendId: activeMeetingBackend.rawValue,
             isMeetingRecording: isMeetingRecording,
@@ -673,6 +673,10 @@ extension WebUIBridge {
             return "30 languages with strong multilingual accuracy (~7 s caption lag)."
         case .cohere:
             return "14 languages with highest local accuracy on supported languages."
+        case .cohere2Nano:
+            return CohereTranscribe2Adapter.Variant.nano.meetingDescription
+        case .cohere2:
+            return CohereTranscribe2Adapter.Variant.large.meetingDescription
         case .deepgram:
             return "Cloud transcription through Deepgram Nova-3."
         }
@@ -692,7 +696,7 @@ extension WebUIBridge {
         switch kind {
         case .parakeet, .parakeetUltra, .nemotron35Lite: return "nvidia"
         case .qwen3: return "qwen"
-        case .cohere: return "cohere"
+        case .cohere, .cohere2Nano, .cohere2: return "cohere"
         case .deepgram: return "deepgram"
         }
     }

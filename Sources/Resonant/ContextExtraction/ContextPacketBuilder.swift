@@ -271,7 +271,8 @@ enum ContextPacketBuilder {
         let cold = ContextExtractor.ColdContext(
             codeFiles: context.codeFiles,
             slackMembers: context.slackMembers,
-            visibleTextSnippets: context.visibleTextSnippets
+            visibleTextSnippets: context.visibleTextSnippets,
+            activePaneSnippets: context.activePaneSnippets
         )
         return build(
             transcript: transcript,

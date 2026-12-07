@@ -49,9 +49,8 @@ final class WorkspaceSyncEngine {
         let succeeded: Bool
     }
 
-    /// What the detached export hands back. The collected rows return only
-    /// when the cloud upload needs them; otherwise they are built, written
-    /// and released off the main actor.
+    /// What the detached export hands back. The collected rows are built,
+    /// written and released off the main actor.
     private struct ExportSummary {
         let writeResult: ExportWriteResult
         let dictationCount: Int
@@ -59,13 +58,6 @@ final class WorkspaceSyncEngine {
         let meetingCount: Int
         let collectMilliseconds: Int64
         let writeMilliseconds: Int64
-        let cloudText: CloudTextPayload?
-    }
-
-    private struct CloudTextPayload {
-        let dictations: [[String: Any]]
-        let voiceNotes: [[String: Any]]
-        let meetings: [[String: Any]]
     }
 
     /// One sync's read of the mirror. It never reaches the main actor: the
@@ -264,7 +256,6 @@ final class WorkspaceSyncEngine {
     private let feedManager: FeedManager
     private let journalManager: JournalManager
     private let archiveWriter: ArchiveWriter
-    private let convexClient: ConvexClient
 
     private var startupTask: TrackedTask?
     private var syncTask: Task<Void, Never>?
@@ -273,7 +264,6 @@ final class WorkspaceSyncEngine {
     private var exportDirty = true
     private var suppressContinuousRoamingSettingsImport = false
     private var lastFullExportDate: Date = .distantPast
-    private var isCloudUploadInFlight = false
     private var isWorkspaceClearPrepared = false
     private let exportFence = WorkspaceExportFence()
     private nonisolated static let diagnosticsLog = Logger(
@@ -291,8 +281,6 @@ final class WorkspaceSyncEngine {
     private static let exportThrottleInterval: TimeInterval = 30 * 60
     private nonisolated static let ambientImportBatchSize = 500
 
-    var onCloudUploadStateChange: ((WorkspaceCloudUploadState) -> Void)?
-
     init(
         dataStore: DataStore,
         settingsManager: SettingsManager,
@@ -301,8 +289,7 @@ final class WorkspaceSyncEngine {
         memoManager: MemoManager,
         feedManager: FeedManager,
         journalManager: JournalManager,
-        archiveWriter: ArchiveWriter,
-        convexClient: ConvexClient
+        archiveWriter: ArchiveWriter
     ) {
         self.dataStore = dataStore
         self.settingsManager = settingsManager
@@ -312,7 +299,6 @@ final class WorkspaceSyncEngine {
         self.feedManager = feedManager
         self.journalManager = journalManager
         self.archiveWriter = archiveWriter
-        self.convexClient = convexClient
     }
 
     func start() async {
@@ -375,18 +361,6 @@ final class WorkspaceSyncEngine {
 
     func flushPendingExport() async {
         await exportIfNeeded(force: true)
-    }
-
-    func uploadWorkspaceTextToCloud(enableBackgroundSync: Bool) async {
-        guard AppFeatureVisibility.cloudSync else {
-            settingsManager.workspaceCloudUploadEnabled = false
-            onCloudUploadStateChange?(.idle(lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt]))
-            return
-        }
-        if enableBackgroundSync {
-            settingsManager.workspaceCloudUploadEnabled = true
-        }
-        await exportIfNeeded(force: true, syncCloudTextOverride: true)
     }
 
     func clearWorkspaceData() async {
@@ -592,7 +566,7 @@ final class WorkspaceSyncEngine {
         trackedModificationDates = dates
     }
 
-    private func exportIfNeeded(force: Bool, syncCloudTextOverride: Bool = false) async {
+    private func exportIfNeeded(force: Bool) async {
         guard !isWorkspaceClearPrepared else { return }
         guard let fileURL = Self.workspaceSettingsFileURL() else { return }
 
@@ -606,12 +580,6 @@ final class WorkspaceSyncEngine {
         let exportStartedAt = ContinuousClock.now
         let exportSignpostID = Self.exportSignposter.makeSignpostID()
         Self.exportSignposter.emitEvent("workspace.export.start", id: exportSignpostID)
-        let shouldSyncCloudText = Self.shouldSyncCloudText(
-            permissionGranted: AppFeatureVisibility.cloudSync && settingsManager.workspaceCloudUploadEnabled,
-            override: syncCloudTextOverride,
-            exportDirty: exportDirty,
-            lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt]
-        )
         exportDirty = false
         lastFullExportDate = now
 
@@ -660,14 +628,7 @@ final class WorkspaceSyncEngine {
                 voiceNoteCount: voiceNotes.count,
                 meetingCount: meetingHistory.count,
                 collectMilliseconds: collectMilliseconds,
-                writeMilliseconds: DiagnosticTiming.milliseconds(from: writeStartedAt),
-                cloudText: shouldSyncCloudText
-                    ? CloudTextPayload(
-                        dictations: dictationData.history,
-                        voiceNotes: voiceNotes,
-                        meetings: meetingHistory
-                    )
-                    : nil
+                writeMilliseconds: DiagnosticTiming.milliseconds(from: writeStartedAt)
             )
         }.value
         guard let summary, exportFence.isCurrent(exportGeneration) else { return }
@@ -683,7 +644,6 @@ final class WorkspaceSyncEngine {
                 meetingCount: summary.meetingCount,
                 byteCount: writeResult.byteCount,
                 didWrite: false,
-                shouldSyncCloudText: false,
                 collectMilliseconds: summary.collectMilliseconds,
                 writeMilliseconds: summary.writeMilliseconds,
                 totalMilliseconds: DiagnosticTiming.milliseconds(from: exportStartedAt)
@@ -702,23 +662,11 @@ final class WorkspaceSyncEngine {
             meetingCount: summary.meetingCount,
             byteCount: writeResult.byteCount,
             didWrite: writeResult.didWrite,
-            shouldSyncCloudText: shouldSyncCloudText,
             collectMilliseconds: summary.collectMilliseconds,
             writeMilliseconds: summary.writeMilliseconds,
             totalMilliseconds: DiagnosticTiming.milliseconds(from: exportStartedAt)
         )
         Self.exportSignposter.emitEvent("workspace.export.finish", id: exportSignpostID)
-
-        // Without a pending upload the rows were never sent back, and the
-        // upload ignores them anyway.
-        await syncCloudTextIfNeeded(
-            shouldSync: shouldSyncCloudText,
-            dictations: summary.cloudText?.dictations ?? [],
-            voiceNotes: summary.cloudText?.voiceNotes ?? [],
-            meetings: summary.cloudText?.meetings ?? [],
-            smartLinks: smartLinks,
-            dictionaryWords: dictionaryWords
-        )
     }
 
     /// Merges `settingsJSON` into the mirror and replaces the file only when
@@ -826,84 +774,6 @@ final class WorkspaceSyncEngine {
         )
     }
 
-    private func syncCloudTextIfNeeded(
-        shouldSync: Bool,
-        dictations: [[String: Any]],
-        voiceNotes: [[String: Any]],
-        meetings: [[String: Any]],
-        smartLinks: [SmartLink],
-        dictionaryWords: [DictionaryStore.WorkspaceWord]
-    ) async {
-        guard AppFeatureVisibility.cloudSync else {
-            settingsManager.workspaceCloudUploadEnabled = false
-            onCloudUploadStateChange?(.idle(lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt]))
-            return
-        }
-        guard shouldSync else { return }
-        guard settingsManager.workspaceCloudUploadEnabled else {
-            onCloudUploadStateChange?(.idle(lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt]))
-            return
-        }
-        guard !isCloudUploadInFlight else { return }
-
-        isCloudUploadInFlight = true
-        onCloudUploadStateChange?(.preparing)
-        let result = await convexClient.syncWorkspaceTextBatch(
-            dictations: dictations,
-            voiceNotes: voiceNotes,
-            meetings: meetings,
-            smartLinks: smartLinks,
-            dictionaryWords: dictionaryWords,
-            progress: { [weak self] completed, total in
-                self?.onCloudUploadStateChange?(.uploading(completed: completed, total: total))
-            }
-        )
-        isCloudUploadInFlight = false
-
-        let finishedAt = Date()
-        if case .success = result {
-            Defaults[.workspaceCloudTextLastSyncedAt] = finishedAt
-        }
-        onCloudUploadStateChange?(Self.cloudUploadState(
-            after: result,
-            finishedAt: finishedAt,
-            lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt]
-        ))
-    }
-
-    /// What a finished upload shows. An upload stopped because the account
-    /// changed is not the new account's failure: it goes back to idle
-    /// quietly instead of showing an error to whoever is signed in now.
-    static func cloudUploadState(
-        after result: Result<ConvexClient.WorkspaceTextSyncResult, ConvexError>,
-        finishedAt: Date,
-        lastSyncedAt: Date?
-    ) -> WorkspaceCloudUploadState {
-        switch result {
-        case .success(let syncResult):
-            return .succeeded(
-                inserted: syncResult.inserted,
-                updated: syncResult.updated,
-                syncedAt: finishedAt
-            )
-        case .failure(.accountChanged):
-            return .idle(lastSyncedAt: lastSyncedAt)
-        case .failure(let error):
-            return .failed(error.localizedDescription)
-        }
-    }
-
-    static func shouldSyncCloudText(
-        permissionGranted: Bool,
-        override: Bool,
-        exportDirty: Bool,
-        lastSyncedAt: Date?
-    ) -> Bool {
-        guard AppFeatureVisibility.cloudSync else { return false }
-        guard permissionGranted else { return false }
-        return override || exportDirty || lastSyncedAt == nil
-    }
-
     private nonisolated static func exportReason(force: Bool, dirty: Bool, periodic: Bool) -> String {
         if force { return "force" }
         if dirty { return "dirty" }
@@ -918,12 +788,11 @@ final class WorkspaceSyncEngine {
         meetingCount: Int,
         byteCount: Int,
         didWrite: Bool,
-        shouldSyncCloudText: Bool,
         collectMilliseconds: Int64,
         writeMilliseconds: Int64,
         totalMilliseconds: Int64
     ) {
-        let line = "reason=\(reason) dictations=\(dictationCount) voiceNotes=\(voiceNoteCount) meetings=\(meetingCount) bytes=\(byteCount) wrote=\(didWrite) cloudSync=\(shouldSyncCloudText) collect=\(collectMilliseconds)ms write=\(writeMilliseconds)ms total=\(totalMilliseconds)ms"
+        let line = "reason=\(reason) dictations=\(dictationCount) voiceNotes=\(voiceNoteCount) meetings=\(meetingCount) bytes=\(byteCount) wrote=\(didWrite) collect=\(collectMilliseconds)ms write=\(writeMilliseconds)ms total=\(totalMilliseconds)ms"
         diagnosticsLog.info("workspace.export \(line, privacy: .public)")
         NSLog("[WorkspaceSync] export %@", line)
     }

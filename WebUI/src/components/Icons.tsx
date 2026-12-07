@@ -93,4 +93,6 @@ export const Icons = {
   route: () => <Icon size={14}><circle cx="3.8" cy="4" r="1.6" /><circle cx="12.2" cy="12" r="1.6" /><path d="M5.4 4h4.1a2.5 2.5 0 0 1 0 5h-3a2.5 2.5 0 0 0 0 5h4.1" /></Icon>,
   /** Labs: an Erlenmeyer flask. */
   labs: () => <Icon><path d="M6.2 2.5h3.6M6.8 2.5v3.3L3.3 12a1 1 0 0 0 .9 1.5h7.6a1 1 0 0 0 .9-1.5L9.2 5.8V2.5" /><path d="M4.8 9.5h6.4" /></Icon>,
+  refresh: () => <Icon size={13}><path d="M13 8a5 5 0 1 1-1.3-3.4" /><path d="M13 2.5v2.9h-2.9" /></Icon>,
+  slash: () => <Icon size={13}><path d="M10.4 3.2 5.6 12.8" /></Icon>,
 };

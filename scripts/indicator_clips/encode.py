@@ -25,8 +25,16 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from PIL import Image
+if TYPE_CHECKING:
+    from PIL import Image
+
+
+def _pil_image():
+    from PIL import Image
+
+    return Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clipsource  # noqa: E402
@@ -48,12 +56,13 @@ def ffmpeg() -> str:
 
 
 def slice_frames(capture: Path, meta: dict) -> list[Image.Image]:
+    image_mod = _pil_image()
     base = f"{meta['id']}.{meta['theme']}"
     cw, ch = meta["cellWidth"], meta["cellHeight"]
     cols, rows = meta["columns"], meta["rows"]
     frames: list[Image.Image] = []
     for sheet_index in range(meta["sheets"]):
-        sheet = Image.open(capture / f"{base}.sheet-{sheet_index:02d}.png").convert("RGB")
+        sheet = image_mod.open(capture / f"{base}.sheet-{sheet_index:02d}.png").convert("RGB")
         for slot in range(cols * rows):
             if len(frames) == meta["frames"]:
                 break
@@ -65,16 +74,22 @@ def slice_frames(capture: Path, meta: dict) -> list[Image.Image]:
 
 
 def resize(frames: list[Image.Image], meta: dict, scale: float) -> list[Image.Image]:
+    image_mod = _pil_image()
     size = (round(meta["stageWidth"] * scale), round(meta["stageHeight"] * scale))
     if frames[0].size == size:
         return frames
-    return [frame.resize(size, Image.Resampling.LANCZOS) for frame in frames]
+    return [frame.resize(size, image_mod.Resampling.LANCZOS) for frame in frames]
 
 
 def encode_poster(frame: Image.Image) -> bytes:
+    image_mod = _pil_image()
     best = b""
     for colors in POSTER_COLORS:
-        quantized = frame.quantize(colors=colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
+        quantized = frame.quantize(
+            colors=colors,
+            method=image_mod.Quantize.MEDIANCUT,
+            dither=image_mod.Dither.FLOYDSTEINBERG,
+        )
         buffer = io.BytesIO()
         quantized.save(buffer, format="PNG", optimize=True)
         best = buffer.getvalue()
@@ -108,7 +123,7 @@ def encode_gif(frames: list[Image.Image], colors: int) -> bytes:
 
 
 def gif_delays_cs(data: bytes) -> set[int]:
-    image = Image.open(io.BytesIO(data))
+    image = _pil_image().open(io.BytesIO(data))
     delays: set[int] = set()
     for index in range(getattr(image, "n_frames", 1)):
         image.seek(index)

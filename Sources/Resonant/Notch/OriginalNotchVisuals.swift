@@ -830,6 +830,12 @@ struct MinimalStrip: View {
 
             // Error row — title and guidance below the hardware notch.
             if let issue = errorIssue {
+                let pasteRecovery: PasteRecoveryContext? = (errorSubtype == .paste)
+                    ? appState.notchCoordinator.activePasteRecovery
+                    : nil
+                let titleText = pasteRecovery?.headline ?? issue.title
+                let detailText = pasteRecovery?.detailLine ?? issue.detail
+
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: issue.icon)
                         .font(.system(size: 15, weight: .semibold))
@@ -837,13 +843,13 @@ struct MinimalStrip: View {
                         .frame(width: 18)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(issue.title)
+                        Text(titleText)
                             .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                             .minimumScaleFactor(0.88)
 
-                        if let detail = issue.detail {
+                        if let detail = detailText {
                             Text(detail)
                                 .font(.system(size: 11, weight: .medium, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.68))
@@ -855,12 +861,17 @@ struct MinimalStrip: View {
 
                     Spacer(minLength: 8)
 
-                    if let actionLabel = issue.actionLabel {
-                        Button {
-                            performIssueAction(issue)
-                        } label: {
-                            Text(actionLabel)
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    HStack(spacing: 6) {
+                        if let pasteRecovery {
+                            Button {
+                                appState.copyActivePasteRecovery()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: pasteRecovery.didUserExplicitlyCopy ? "checkmark" : "doc.on.clipboard")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(pasteRecovery.didUserExplicitlyCopy ? "Copied" : "Copy")
+                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                }
                                 .foregroundStyle(.white.opacity(0.92))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
@@ -869,8 +880,42 @@ struct MinimalStrip: View {
                                     Capsule(style: .continuous)
                                         .fill(Color.white.opacity(0.12))
                                 )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+
+                        if let actionLabel = issue.actionLabel {
+                            Button {
+                                performIssueAction(issue)
+                            } label: {
+                                Text(actionLabel)
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .contentShape(Capsule(style: .continuous))
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(Color.white.opacity(0.12))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if pasteRecovery != nil {
+                            Button {
+                                appState.dismissPasteRecovery()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Circle())
+                                    .background(Circle().fill(Color.white.opacity(0.10)))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss")
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity)

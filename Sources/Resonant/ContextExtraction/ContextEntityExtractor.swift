@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import NaturalLanguage
 
 enum ContextEntityExtractor {
     private struct Candidate: Hashable {
@@ -57,6 +58,29 @@ enum ContextEntityExtractor {
                     confidence: 0.78,
                     proximity: 0.72,
                     evidence: "visible chat participant",
+                    into: &candidates
+                )
+            }
+
+            for snippet in cold.activePaneSnippets.prefix(30) {
+                if let singleName = singleWordActivePaneName(from: snippet) {
+                    appendCandidate(
+                        value: singleName,
+                        type: .personName,
+                        source: .activePane,
+                        confidence: 0.84,
+                        proximity: 0.92,
+                        evidence: "active pane header or sender",
+                        into: &candidates
+                    )
+                }
+                addCandidates(
+                    from: snippet,
+                    source: .activePane,
+                    confidence: 0.78,
+                    proximity: 0.90,
+                    evidence: "active conversation pane",
+                    surface: surface,
                     into: &candidates
                 )
             }
@@ -173,7 +197,8 @@ enum ContextEntityExtractor {
         }
         for domain in matches(domainPattern, in: text) {
             guard !domain.contains("@") else { continue }
-            appendCandidate(value: domain, type: .siteDomain, source: source, confidence: min(confidence + 0.05, 0.92), proximity: proximity, evidence: evidence, into: &candidates)
+            guard let hostOnly = hostOnlyDomain(domain) else { continue }
+            appendCandidate(value: hostOnly, type: .siteDomain, source: source, confidence: min(confidence + 0.05, 0.92), proximity: proximity, evidence: evidence, into: &candidates)
         }
 
         if surface.kind == .code || source == .openFile {
@@ -259,7 +284,7 @@ enum ContextEntityExtractor {
     private static func recencyScore(for source: EvidenceSource) -> Double {
         switch source {
         case .selectedText: 0.16
-        case .focusedField: 0.14
+        case .focusedField, .activePane: 0.14
         case .windowTitle, .browserURL, .appMetadata: 0.12
         case .openFile: 0.13
         case .visibleSnippet: 0.08
@@ -305,36 +330,97 @@ enum ContextEntityExtractor {
         }
 
         var forms = Set<String>()
-        let withoutAt = value.trimmingCharacters(in: CharacterSet(charactersIn: "@#"))
-        let basename = (withoutAt as NSString).lastPathComponent
-        let noExtension = (basename as NSString).deletingPathExtension
-        let extensionPart = (basename as NSString).pathExtension
-        let tokenized = spokenTokenize(noExtension)
-
-        forms.insert(normalizedKey(value))
-        forms.insert(spokenTokenize(value))
-        forms.insert(tokenized)
 
         switch type {
         case .personHandle:
-            forms.insert("at \(spokenTokenize(withoutAt))")
-        case .chatChannel:
-            forms.insert("channel \(spokenTokenize(withoutAt))")
-        case .fileName, .filePath:
-            if !extensionPart.isEmpty {
-                forms.insert("\(tokenized) \(extensionPart.lowercased())")
-                forms.insert("\(tokenized) dot \(extensionPart.lowercased())")
+            let withoutPrefix = value.trimmingCharacters(in: CharacterSet(charactersIn: "@#"))
+            let tokenized = spokenTokenize(withoutPrefix)
+            forms.insert(normalizedKey(value))
+            if !tokenized.isEmpty {
+                forms.insert("at \(tokenized)")
             }
+
+        case .chatChannel:
+            forms.insert(normalizedKey(value))
+            let lowered = value.lowercased()
+            if lowered.hasPrefix("#") {
+                let name = spokenTokenize(String(value.dropFirst()))
+                if !name.isEmpty {
+                    forms.insert("channel \(name)")
+                    forms.insert("hashtag \(name)")
+                    forms.insert("hash \(name)")
+                }
+            } else if lowered.hasPrefix("r/") {
+                let name = spokenTokenize(String(value.dropFirst(2)))
+                if !name.isEmpty {
+                    forms.insert("r slash \(name)")
+                    forms.insert("subreddit \(name)")
+                }
+            } else if lowered.hasPrefix("u/") {
+                let name = spokenTokenize(String(value.dropFirst(2)))
+                if !name.isEmpty {
+                    forms.insert("u slash \(name)")
+                }
+            }
+
+        case .fileName, .filePath:
+            forms.insert(normalizedKey(value))
+            let basename = (value as NSString).lastPathComponent
+            if basename.contains("."), basename.caseInsensitiveCompare(value) != .orderedSame {
+                forms.insert(normalizedKey(basename))
+            }
+            let noExtension = (basename as NSString).deletingPathExtension
+            let extensionPart = (basename as NSString).pathExtension
+            let tokenized = spokenTokenize(noExtension)
+            if !extensionPart.isEmpty, !tokenized.isEmpty {
+                let ext = extensionPart.lowercased()
+                forms.insert("\(tokenized) \(ext)")
+                forms.insert("\(tokenized) dot \(ext)")
+            }
+
         case .ticketID:
+            forms.insert(normalizedKey(value))
+            forms.insert(spokenTokenize(value))
             forms.insert(value.replacingOccurrences(of: "-", with: " ").lowercased())
+
+        case .personName:
+            forms.insert(normalizedKey(value))
+            let tokenized = spokenTokenize(value)
+            forms.insert(tokenized)
+            let folded = tokenized.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            if !folded.isEmpty {
+                forms.insert(folded)
+            }
+
         default:
-            break
+            forms.insert(normalizedKey(value))
+            forms.insert(spokenTokenize(value))
         }
 
         return forms
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.count >= 3 }
             .sorted { $0.count > $1.count }
+    }
+
+    private static func hostOnlyDomain(_ raw: String) -> String? {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        host = host.replacingOccurrences(of: #"^[a-zA-Z]+://"#, with: "", options: .regularExpression)
+        if let slash = host.firstIndex(of: "/") {
+            host = String(host[..<slash])
+        }
+        if let query = host.firstIndex(of: "?") {
+            host = String(host[..<query])
+        }
+        if let fragment = host.firstIndex(of: "#") {
+            host = String(host[..<fragment])
+        }
+        if host.lowercased().hasPrefix("www.") {
+            host = String(host.dropFirst(4))
+        }
+        let labels = host.split(separator: ".")
+        guard labels.count >= 2, host.count >= 4 else { return nil }
+        return host
     }
 
     /// Domain-shaped spoken forms only. Never emits the bare brand label on its
@@ -368,7 +454,7 @@ enum ContextEntityExtractor {
         let lowered = host.lowercased()
         var labels = lowered.split(separator: ".").map(String.init)
         if labels.first == "www" { labels.removeFirst() }
-        guard let label = labels.first, label.count >= 3 else { return nil }
+        guard let label = registrableBrandLabel(from: labels), label.count >= 3 else { return nil }
         guard label.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
         if isLikelySentenceWord(label) || isCommonDictionaryWord(label) { return nil }
 
@@ -377,6 +463,22 @@ enum ContextEntityExtractor {
         guard cased != label else { return nil }
         return (label, cased)
     }
+
+    private static func registrableBrandLabel(from labels: [String]) -> String? {
+        guard labels.count >= 2 else { return nil }
+        let suffixTwo = "\(labels[labels.count - 2]).\(labels[labels.count - 1])"
+        if labels.count >= 3, multiPartPublicSuffixes.contains(suffixTwo) {
+            return labels[labels.count - 3]
+        }
+        return labels[labels.count - 2]
+    }
+
+    private static let multiPartPublicSuffixes: Set<String> = [
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+        "com.au", "net.au", "org.au",
+        "co.jp", "ne.jp", "or.jp",
+        "com.br", "co.nz", "co.in", "co.za", "co.kr",
+    ]
 
     private static func brandCasing(for label: String, windowTitle: String?) -> String {
         if let title = normalize(windowTitle) {
@@ -403,6 +505,7 @@ enum ContextEntityExtractor {
         "openai": "OpenAI",
         "posthog": "PostHog",
         "substack": "Substack",
+        "whatsapp": "WhatsApp",
         "wordpress": "WordPress",
         "dropbox": "Dropbox",
         "figjam": "FigJam",
@@ -410,6 +513,28 @@ enum ContextEntityExtractor {
         "stackoverflow": "StackOverflow",
         "typeform": "Typeform",
     ]
+
+    private static func singleWordActivePaneName(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 30, !trimmed.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        guard trimmed.range(
+            of: #"^\p{Lu}[\p{L}\p{M}'’\-]{1,29}$"#,
+            options: .regularExpression
+        ) != nil else {
+            return nil
+        }
+        // Reject all-caps acronyms (e.g. "PDF", "API").
+        guard trimmed.contains(where: \.isLowercase) else { return nil }
+        let canonical = trimmed
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .lowercased()
+        guard !ActiveRecipientResolver.singleWordHeaderStopWords.contains(canonical) else {
+            return nil
+        }
+        return isFramedPersonalName(trimmed) ? trimmed : nil
+    }
 
     private static func personNameCandidates(from text: String, surface: SurfaceDescriptor) -> [String] {
         let clean = text
@@ -432,10 +557,10 @@ enum ContextEntityExtractor {
         if [.email, .chat, .social].contains(surface.kind) {
             confidence += 0.08
         }
-        if source == .visibleSnippet || source == .windowTitle {
-            confidence += 0.03
+        if source == .visibleSnippet || source == .windowTitle || source == .activePane {
+            confidence += 0.04
         }
-        return min(confidence, 0.91)
+        return min(confidence, 0.94)
     }
 
     private static func matches(_ pattern: NSRegularExpression, in text: String) -> [String] {
@@ -454,19 +579,20 @@ enum ContextEntityExtractor {
 
     private static func normalizedKey(_ value: String) -> String {
         value
+            .precomposedStringWithCanonicalMapping
             .lowercased()
-            .replacingOccurrences(of: #"[^a-z0-9@#._/\-]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[^\p{L}\p{M}\p{N}@#._/\-]+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func spokenTokenize(_ value: String) -> String {
-        let separatedCamel = value.replacingOccurrences(
-            of: #"([a-z0-9])([A-Z])"#,
+        let separatedCamel = value.precomposedStringWithCanonicalMapping.replacingOccurrences(
+            of: #"([\p{Ll}0-9])(\p{Lu})"#,
             with: "$1 $2",
             options: .regularExpression
         )
         return separatedCamel
-            .replacingOccurrences(of: #"[^A-Za-z0-9]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[^\p{L}\p{M}\p{N}]+"#, with: " ", options: .regularExpression)
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -499,6 +625,18 @@ enum ContextEntityExtractor {
         SpellCheckSerialization.isSpelledCorrectly(value.lowercased(), language: "en")
     }
 
+    static func isFramedPersonalName(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let first = trimmed.first else { return false }
+        let capitalized = first.uppercased() + trimmed.dropFirst()
+        let framed = "Hello \(capitalized), how are you?"
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = framed
+        let index = framed.index(framed.startIndex, offsetBy: 6)
+        let (tag, _) = tagger.tag(at: index, unit: .word, scheme: .nameType)
+        return tag == .personalName
+    }
+
     private static func clamp(_ value: Double) -> Double {
         min(max(value, 0), 1)
     }
@@ -513,7 +651,7 @@ enum ContextEntityExtractor {
     private static let pathPattern = try! NSRegularExpression(pattern: #"(?:[\w.-]+/){1,}[\w.-]+\.(?:swift|ts|tsx|js|jsx|py|go|rs|java|kt|cpp|c|h|cs|vue|rb|json|md|yml|yaml|toml|sql|html|css)"#, options: [.caseInsensitive])
     private static let domainPattern = try! NSRegularExpression(pattern: #"(?<!@)\b(?:[a-z0-9-]+\.)+(?:com|ai|app|dev|io|net|org|co|me)\b(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?"#, options: [.caseInsensitive])
     private static let codeSymbolPattern = try! NSRegularExpression(pattern: #"\b(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][A-Za-z0-9]+(?:[A-Z][a-z0-9]+)+|[a-z][a-z0-9]+_[a-z0-9_]+)\b"#)
-    private static let personNamePattern = try! NSRegularExpression(pattern: #"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3}\b"#)
+    private static let personNamePattern = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{M}\p{N}])\p{Lu}(?=[\p{L}\p{M}'’\-]*\p{Ll})[\p{L}\p{M}'’\-]{1,39}(?:\s+(?:\p{Lu}(?=[\p{L}\p{M}'’\-]*\p{Ll})[\p{L}\p{M}'’\-]{1,39}|del|den|der|van|von|de|da|la|le)){1,3}(?![\p{L}\p{M}\p{N}])"#)
 
     private static let personNameStopPhrases: Set<String> = [
         "google docs", "apple mail", "microsoft teams", "visual studio code",

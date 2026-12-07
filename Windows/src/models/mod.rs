@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod diarizer;
 pub mod downloader;
 pub mod stt;
+pub mod transcribe_ffi;
 
 pub use catalog::{
     DEFAULT_DICTATION_MODEL_ID, DEFAULT_MEETING_BACKEND_ID, DictationModelDTO, DictationModelSpec,

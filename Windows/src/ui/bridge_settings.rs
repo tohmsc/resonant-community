@@ -74,9 +74,38 @@ pub async fn handle(
                 state.analytics.set_analytics_enabled(next.analytics_enabled);
             }
             if prev.extended_telemetry_enabled != next.extended_telemetry_enabled {
+                let source = if !prev.extended_telemetry_enabled
+                    && next.extended_telemetry_enabled
+                    && !prev.labs_smart_auto_stop_enabled
+                    && next.labs_smart_auto_stop_enabled
+                    && !patch.get("extendedTelemetryEnabled").is_some_and(Value::is_boolean)
+                {
+                    "labs_auto_enable"
+                } else {
+                    "privacy_settings"
+                };
                 state.analytics.set_extended_telemetry_enabled(
                     next.extended_telemetry_enabled,
-                    "privacy_settings",
+                    source,
+                );
+            }
+            if prev.labs_smart_auto_stop_enabled != next.labs_smart_auto_stop_enabled {
+                let auto_enabled_extended = !prev.extended_telemetry_enabled
+                    && next.extended_telemetry_enabled
+                    && !prev.labs_smart_auto_stop_enabled
+                    && next.labs_smart_auto_stop_enabled
+                    && !patch.get("extendedTelemetryEnabled").is_some_and(Value::is_boolean);
+                state.analytics.capture(
+                    "labs_feature_flag_changed",
+                    build_props([
+                        ("flag", json!("smart_auto_stop")),
+                        ("enabled", json!(next.labs_smart_auto_stop_enabled)),
+                        (
+                            "extended_telemetry_enabled",
+                            json!(next.effective_extended_telemetry_enabled()),
+                        ),
+                        ("auto_enabled_extended_telemetry", json!(auto_enabled_extended)),
+                    ]),
                 );
             }
             if prev.beta_updates != next.beta_updates {

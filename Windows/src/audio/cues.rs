@@ -11,8 +11,9 @@ use anyhow::{Result, anyhow};
 use tracing::{debug, warn};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 use windows::Win32::Media::Audio::{
-    AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eRender,
+    AudioSessionStateActive, EDataFlow, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eCommunications,
+    eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -420,6 +421,74 @@ fn with_render_sessions<T>(
     }
 
     result
+}
+
+/// Enumerates process IDs owning active WASAPI audio sessions on the default console or
+/// communications endpoint for `flow` (`eCapture` or `eRender`), excluding this process.
+pub fn active_audio_session_pids(flow: EDataFlow) -> Result<std::collections::HashSet<u32>> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let should_uninit = hr.is_ok();
+    let my_pid = std::process::id();
+
+    let result = (|| -> Result<std::collections::HashSet<u32>> {
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .map_err(|e| anyhow!("CoCreateInstance(MMDeviceEnumerator): {e}"))?;
+        let mut pids = std::collections::HashSet::new();
+        let mut saw_device = false;
+        for role in [eConsole, eCommunications] {
+            let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }) else {
+                continue;
+            };
+            saw_device = true;
+            let Ok(manager) = activate_device_interface::<IAudioSessionManager2>(&device) else {
+                continue;
+            };
+            let Ok(session_enum) = (unsafe { manager.GetSessionEnumerator() }) else {
+                continue;
+            };
+            let count = unsafe { session_enum.GetCount() }.unwrap_or(0);
+            for idx in 0..count {
+                let Ok(ctrl) = (unsafe { session_enum.GetSession(idx) }) else {
+                    continue;
+                };
+                let state = unsafe { ctrl.GetState() }.ok();
+                if state != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if let Ok(pid) = unsafe { ctrl2.GetProcessId() } {
+                    if pid != 0 && pid != my_pid {
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
+        if !saw_device {
+            return Err(anyhow!("No default audio endpoint for flow {}", flow.0));
+        }
+        Ok(pids)
+    })();
+
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+
+    result
+}
+
+/// Returns `(active_capture_pids, active_render_pids)` across default Windows audio endpoints.
+pub fn active_capture_and_render_pids(
+) -> (
+    Option<std::collections::HashSet<u32>>,
+    Option<std::collections::HashSet<u32>>,
+) {
+    (
+        active_audio_session_pids(eCapture).ok(),
+        active_audio_session_pids(eRender).ok(),
+    )
 }
 
 /// Calls `IMMDevice::Activate(iid, CLSCTX_ALL, NULL, &out)` directly via COM vtable slot 3

@@ -202,7 +202,7 @@ describe("Notes & Ask engine placement", () => {
       expect(html.indexOf(t)).toBeGreaterThan(0);
       expect(html.indexOf(t)).toBeLessThan(adv);
     }
-    for (const t of ["Pause media while recording", "Voice ID", "Post-meeting webhooks", "Attendee profile photos"]) expect(html.indexOf(t)).toBeGreaterThan(adv);
+    for (const t of ["Smart meeting auto-stop", "Pause media while recording", "Voice ID", "Post-meeting webhooks", "Attendee profile photos"]) expect(html.indexOf(t)).toBeGreaterThan(adv);
     expect(html).not.toContain("Notes &amp; Ask engine");
   });
 
@@ -230,5 +230,21 @@ describe("Notes & Ask engine placement", () => {
       const src = readFileSync(resolve(SRC, f), "utf8");
       expect(src).not.toMatch(/[✨★✦⭐]|sparkle|Icons\.star/i);
     }
+  });
+
+  it("contains scroll regions within the window shell and fits the Indicator wing bar", () => {
+    const stylesCss = readFileSync(resolve(SRC, "styles.css"), "utf8");
+    expect(stylesCss).toMatch(/html,\s*body\s*\{[^}]*overflow:\s*clip;/);
+    expect(stylesCss).toMatch(/\.win\s*\{[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\);[^}]*overflow:\s*clip;/);
+    expect(stylesCss).toMatch(/\.content\s*\{[^}]*position:\s*relative;/);
+    expect(stylesCss).toMatch(/\.main-body\s*\{[^}]*overflow:\s*clip;/);
+
+    const layoutCss = readFileSync(resolve(SRC, "settings-layout.css"), "utf8");
+    expect(layoutCss).toContain(".mu-gallery { gap: 0; }");
+    expect(layoutCss).toContain(".mu-gallery > .mu-wings { justify-self: start; }");
+    expect(layoutCss).not.toContain(".mu-stage > .mu-wings");
+
+    const museumCss = readFileSync(resolve(SRC, "screens/indicator-museum.css"), "utf8");
+    expect(museumCss).toMatch(/\.mu-wings\s*\{[^}]*width:\s*fit-content;/);
   });
 });

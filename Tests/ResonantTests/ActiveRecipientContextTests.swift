@@ -223,6 +223,102 @@ final class ActiveRecipientContextTests: XCTestCase {
         XCTAssertEqual(recipient.firstName, "Élodie")
     }
 
+    func testNativeWhatsAppAndMessagesComposersAreEligibleWhileSearchIsRejected() {
+        let whatsappHot = ContextExtractor.HotContext(
+            appName: "WhatsApp",
+            bundleId: "net.whatsapp.whatsapp",
+            windowTitle: "WhatsApp",
+            targetFingerprint: ContextTargetFingerprint(role: "AXTextArea", isSensitiveInput: false)
+        )
+        XCTAssertEqual(ActiveRecipientEligibility.resolutionMode(for: whatsappHot), .conversationPane)
+        XCTAssertTrue(ActiveRecipientEligibility.allows(hot: whatsappHot))
+
+        let messagesHot = ContextExtractor.HotContext(
+            appName: "Messages",
+            bundleId: "com.apple.MobileSMS",
+            windowTitle: "Nik",
+            targetFingerprint: ContextTargetFingerprint(role: "AXTextField", isSensitiveInput: false)
+        )
+        XCTAssertEqual(ActiveRecipientEligibility.resolutionMode(for: messagesHot), .conversationPane)
+        XCTAssertTrue(ActiveRecipientEligibility.allows(hot: messagesHot))
+
+        XCTAssertTrue(
+            ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
+                attributes: ["AXTextArea"],
+                mode: .conversationPane
+            )
+        )
+        XCTAssertFalse(
+            ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
+                attributes: ["AXSearchField", "Search chats"],
+                mode: .conversationPane
+            )
+        )
+        XCTAssertFalse(
+            ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
+                attributes: ["AXTextField", "Suchen"],
+                mode: .conversationPane
+            )
+        )
+    }
+
+    func testConversationPaneResolvesSingleWordNativeHeaderAndIgnoresSidebarAndChrome() throws {
+        let sharedScope = CGRect(x: 100, y: 100, width: 820, height: 620)
+        let resolved = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: sharedScope,
+            composerFrame: composer,
+            evidence: [
+                ActiveRecipientEvidence(text: "Nik", kind: .staticText, frame: CGRect(x: 540, y: 112, width: 80, height: 24)),
+                ActiveRecipientEvidence(text: "Online", kind: .staticText, frame: CGRect(x: 540, y: 136, width: 90, height: 18)),
+                ActiveRecipientEvidence(text: "Last seen today", kind: .staticText, frame: CGRect(x: 540, y: 156, width: 140, height: 18)),
+                ActiveRecipientEvidence(text: "14:32", kind: .staticText, frame: CGRect(x: 820, y: 112, width: 50, height: 18)),
+                ActiveRecipientEvidence(text: "WhatsApp", kind: .staticText, frame: CGRect(x: 540, y: 112, width: 90, height: 22)),
+                ActiveRecipientEvidence(text: "Ada Lovelace", kind: .button, frame: CGRect(x: 130, y: 120, width: 160, height: 30)),
+                ActiveRecipientEvidence(text: "Nick Moore", kind: .button, frame: CGRect(x: 130, y: 180, width: 160, height: 30)),
+            ],
+            mode: .conversationPane,
+            knownFirstNames: ["nik"]
+        ))
+
+        XCTAssertEqual(resolved.fullName, "Nik")
+        XCTAssertEqual(resolved.firstName, "Nik")
+        XCTAssertEqual(resolved.confidence, 0.96, accuracy: 0.001)
+
+        // Multi-word header name wins over stray single-word header labels ("Friday").
+        let withStrayHeading = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: sharedScope,
+            composerFrame: composer,
+            evidence: [
+                ActiveRecipientEvidence(text: "Nik Patel", kind: .heading, frame: CGRect(x: 540, y: 112, width: 160, height: 24)),
+                ActiveRecipientEvidence(text: "Friday", kind: .heading, frame: CGRect(x: 540, y: 144, width: 80, height: 20)),
+            ],
+            mode: .conversationPane
+        ))
+        XCTAssertEqual(withStrayHeading.fullName, "Nik Patel")
+
+        // Lone UI labels in top-strip fallback must return nil, never become recipient.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: sharedScope,
+            composerFrame: composer,
+            evidence: [
+                ActiveRecipientEvidence(text: "FaceTime", kind: .button, frame: CGRect(x: 540, y: 112, width: 90, height: 24)),
+                ActiveRecipientEvidence(text: "Cc", kind: .staticText, frame: CGRect(x: 540, y: 138, width: 40, height: 20)),
+            ],
+            mode: .conversationPane
+        ))
+
+        // Uncorroborated lone single-word name stays below the 0.90 repair threshold.
+        let uncorroborated = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: sharedScope,
+            composerFrame: composer,
+            evidence: [
+                ActiveRecipientEvidence(text: "Nik", kind: .staticText, frame: CGRect(x: 540, y: 112, width: 80, height: 24)),
+            ],
+            mode: .conversationPane
+        ))
+        XCTAssertLessThan(uncorroborated.confidence, 0.9)
+    }
+
     private func linkedInHot() -> ContextExtractor.HotContext {
         ContextExtractor.HotContext(
             appName: "Brave Browser",

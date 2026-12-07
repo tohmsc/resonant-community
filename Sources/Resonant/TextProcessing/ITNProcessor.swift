@@ -1569,12 +1569,11 @@ struct ITNProcessor {
     /// the "at"/"dot" trigger only fires on a real top-level domain.
     private static let emailTopLevelDomains: Set<String> = [
         "com", "org", "net", "edu", "gov", "mil", "int", "co", "io", "ai",
-        "app", "dev", "me", "info", "biz", "xyz", "tech", "online", "store",
-        "site", "cloud", "email", "news", "live", "team", "design", "page",
-        "us", "uk", "ca", "au", "de", "fr", "es", "it", "nl", "se", "no",
-        "fi", "dk", "ie", "ch", "at", "be", "pl", "pt", "cz", "eu", "jp",
-        "cn", "in", "br", "mx", "ru", "za", "nz", "kr", "tv", "fm", "gg",
-        "ly", "sh", "so", "to", "cc", "ws", "id", "ai",
+        "app", "dev", "info", "biz", "xyz", "tech",
+        "uk", "ca", "au", "de", "fr", "es", "it", "nl", "se", "no",
+        "fi", "dk", "ie", "ch", "be", "pl", "pt", "cz", "eu", "jp",
+        "cn", "br", "mx", "ru", "za", "nz", "kr", "tv", "fm", "gg",
+        "ly", "sh", "cc", "ws",
     ]
 
     /// One word, then one or more spoken "dot <label>" segments, then an

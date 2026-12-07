@@ -756,8 +756,16 @@ export interface FullSettings {
   bottomPillLayout?: BottomPillLayout;
   /** Beta, Mac only: the Glass pill on clear glass with ink that follows the appearance. Off by default. */
   glassPillClearGlass?: boolean;
+  /** Labs beta flag, Mac only: shrinks the Glass Pill into a draggable circle. Off by default. */
+  glassCircleEnabled?: boolean;
+  glassCircleHideWhenIdle?: boolean;
+  isGlassCircleAtHome?: boolean;
   /** Labs beta flag, Mac only: unlocks all dictation/meeting indicators and pill layouts. */
   labsAllIndicatorsEnabled?: boolean;
+  /** Labs beta flag: shows #tags and tag controls on meetings. */
+  labsMeetingTagsEnabled?: boolean;
+  /** Labs beta flag: uses per-app audio ownership and speech-gated silence tracking for meeting auto-stop. */
+  labsSmartAutoStopEnabled?: boolean;
   /** True when this version offers only the Glass pill (the other indicators are parked). */
   glassOnlyIndicators?: boolean;
   /** Display ID to pin all indicators to, or null to follow the active screen. */
@@ -992,6 +1000,8 @@ export interface LiveMeeting {
   continuingMeetingTitle?: string | null;
   /** The meeting closed: recording stops at this time unless you go back in or keep recording. */
   autoStopAt?: string | null;
+  /** Reason code for the active auto-stop countdown (for example, tracked_app_audio_ended or continuous_silence). */
+  autoStopReason?: string | null;
   /** Companion saved-state filing summary & triage prompt. */
   savedMeetingId?: string | null;
   savedFolderId?: string | null;
@@ -1006,6 +1016,16 @@ export interface LiveMeeting {
   savedRuleCompanyHasOffer?: boolean;
   aiEngineId?: string | null;
   aiEngineLabel?: string | null;
+}
+
+export interface SpeakerVoiceStatus {
+  speakerKey: string;
+  state: "confirmed" | "suggested" | "unknown";
+  displayName?: string | null;
+  email?: string | null;
+  confidence?: number | null;
+  voiceKnown: boolean;
+  reason?: string | null;
 }
 
 export interface MeetingDetail {
@@ -1045,6 +1065,9 @@ export interface MeetingDetail {
   pinned?: boolean;
   templateId?: string | null;
   speakerAliases?: Record<string, string>;
+  speakerStatuses?: SpeakerVoiceStatus[];
+  voiceIdEnabled?: boolean;
+  meetingTagsEnabled?: boolean;
   appleNotesSynced?: boolean;
   enhancedNotesEngine?: string | null;
   isEnhancingNotes?: boolean;
@@ -1347,7 +1370,7 @@ interface Methods {
   "personalization.reset": { params: undefined; result: PersonalizationStatus };
   "meetings.update": { params: { id: string; customTitle?: string | null; userNotes?: string | null; postMeetingNotes?: string | null; pinned?: boolean; folderId?: string | null }; result: MeetingDetail };
   "meetings.toggleActionItem": { params: { id: string; actionItemId?: string; text: string; owner?: string | null; due?: string | null; done?: boolean; seconds?: number | null }; result: MeetingDetail };
-  "meetings.renameSpeaker": { params: { id: string; speakerKey: string; label: string }; result: MeetingDetail };
+  "meetings.renameSpeaker": { params: { id: string; speakerKey: string; label: string; confirmVoice?: boolean; rememberVoice?: boolean }; result: MeetingDetail };
   "meetings.regenerateNotes": { params: { id: string; templateId?: string | null }; result: MeetingDetail };
   "meetings.importAudio": { params: undefined; result: { ok: boolean } };
   "templates.list": { params: undefined; result: MeetingTemplateDTO[] };

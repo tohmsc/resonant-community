@@ -78,6 +78,7 @@ final class FluidAudio018ModelsTests: XCTestCase {
         let ultra = FluidAudioAdapter(variant: .parakeetUltra)
         XCTAssertEqual(ultra.id, "parakeet-ultra-0.6b")
         XCTAssertEqual(ultra.variant.modelVersion, .ultra)
+        XCTAssertEqual(ultra.variant.repo, .parakeetUltra)
         XCTAssertTrue(ultra.supportsAutoLanguageDetection)
         XCTAssertTrue(ultra.supportedLanguageCodes.contains("en"))
         XCTAssertTrue(ultra.supportedLanguageCodes.contains("de"))
@@ -85,8 +86,11 @@ final class FluidAudio018ModelsTests: XCTestCase {
         let bark = FluidAudioAdapter(variant: .bark3Clean)
         XCTAssertEqual(bark.id, "bark-3.0-clean")
         XCTAssertEqual(bark.variant.modelVersion, .bark3Clean)
+        XCTAssertEqual(bark.variant.repo, .bark3Clean)
         XCTAssertFalse(bark.supportsAutoLanguageDetection)
         XCTAssertEqual(bark.supportedLanguageCodes, ["en"])
+
+        XCTAssertEqual(FluidAudioAdapter.Variant.parakeetV3.repo, .parakeetV3)
     }
 
     @MainActor
@@ -133,11 +137,11 @@ final class FluidAudio018ModelsTests: XCTestCase {
         }
     }
 
-    // MARK: - Paradee-8M v1.3 WAV encoding
+    // MARK: - WAV encoding
 
-    func testVoiceFeedbackEncodeWAVProducesValidPlayableHeader() throws {
+    func testWAVEncoderProducesValidPlayableHeader() throws {
         let samples: [Float] = [0.0, 0.5, -0.5, 1.5, -1.5, .nan]
-        let wav = VoiceFeedback.encodeWAV(samples: samples, sampleRate: 24_000)
+        let wav = WAVEncoder.encode(samples: samples, sampleRate: 24_000)
 
         XCTAssertEqual(wav.count, 44 + samples.count * 2)
         XCTAssertEqual(String(data: wav[0..<4], encoding: .ascii), "RIFF")

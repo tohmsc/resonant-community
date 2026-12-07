@@ -379,6 +379,510 @@ final class GlassPillPointerTests: XCTestCase {
         }
     }
 
+    func testPointerMovesUseCachedScreenTopologyUntilInvalidated() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to put the panel on")
+        let settings = SettingsManager.shared
+        let savedStyle = settings.dictationIndicatorStyle
+        let savedLayout = settings.bottomPillLayout
+        let savedPinned = settings.pinnedDisplayId
+        defer {
+            settings.dictationIndicatorStyle = savedStyle
+            settings.bottomPillLayout = savedLayout
+            settings.pinnedDisplayId = savedPinned
+        }
+        settings.dictationIndicatorStyle = .bottomPill
+        settings.bottomPillLayout = .glass
+        settings.pinnedDisplayId = nil
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GlassPillTopologyCache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = ModelRegistry(
+            adapters: [PointerStubTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: "parakeet-tdt-0.6b-v3", persistSelection: false)
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            modelRegistry: registry,
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.memoManager.supportRootOverrideForTesting = root
+        appState.notchCoordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        try await registry.prepareActive(source: .appLaunch)
+
+        var topologyQueries = 0
+        let sampleEntry = BottomDictationPillController.ScreenTopologyEntry(
+            displayID: NSScreen.screens[0].displayID,
+            frame: NSScreen.screens[0].frame,
+            visibleFrame: NSScreen.screens[0].visibleFrame
+        )
+        let controller = BottomDictationPillController(
+            coordinator: appState.notchCoordinator,
+            appState: appState,
+            screenTopologyProvider: {
+                topologyQueries += 1
+                return [sampleEntry]
+            }
+        )
+        var pointer = CGPoint(x: sampleEntry.frame.midX, y: sampleEntry.frame.midY)
+        controller.pointerLocationProvider = { pointer }
+        controller.setup()
+        defer {
+            controller.teardown()
+            appState.shutdown()
+        }
+
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+        for _ in 0..<40 where !(controller.isPanelVisibleForTesting && !controller.pillFrameInHostForTesting.isEmpty) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try XCTSkipUnless(controller.isPanelVisibleForTesting, "the panel could not be shown here")
+
+        let queriesBeforeMoves = topologyQueries
+        for offset in 0..<20 {
+            pointer = CGPoint(x: sampleEntry.frame.midX + CGFloat(offset), y: sampleEntry.frame.midY)
+            controller.handlePointerMoved()
+        }
+        XCTAssertEqual(topologyQueries, max(1, queriesBeforeMoves))
+        let countAfterMoves = topologyQueries
+
+        controller.repositionForDisplayChange()
+        controller.handlePointerMoved()
+        XCTAssertEqual(topologyQueries, countAfterMoves + 1)
+    }
+
+    // MARK: - Dragging & Positioning
+
+    func testBottomPillGeometryDefaultClampingSnapAndFlip() {
+        let visible = CGRect(x: 0, y: 76, width: 1440, height: 860)
+        let glassSize = CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height)
+
+        let defaultPlacement = BottomPillGeometry.resolvePlacement(
+            normalized: BottomPillGeometry.defaultPosition,
+            referencePillSize: glassSize,
+            visibleFrame: visible
+        )
+        XCTAssertEqual(defaultPlacement.menuDirection, .above)
+        XCTAssertEqual(defaultPlacement.panelOrigin, BottomDictationPillController.panelOrigin(for: visible))
+        XCTAssertTrue(BottomPillGeometry.isDefaultPosition(BottomPillGeometry.defaultPosition))
+        XCTAssertFalse(BottomPillGeometry.isDefaultPosition(CGPoint(x: 0.25, y: 0)))
+
+        XCTAssertEqual(BottomPillGeometry.clampedNormalized(CGPoint(x: -1, y: 2)), CGPoint(x: 0, y: 1))
+        XCTAssertEqual(
+            BottomPillGeometry.clampedNormalized(CGPoint(x: CGFloat.nan, y: CGFloat.infinity)),
+            BottomPillGeometry.defaultPosition
+        )
+
+        let travel = BottomPillGeometry.travelRect(pillSize: glassSize, visibleFrame: visible)
+        XCTAssertEqual(
+            BottomPillGeometry.snapped(CGPoint(x: 0.01, y: 0.49), travelSize: travel.size),
+            CGPoint(x: 0, y: 0.5)
+        )
+        XCTAssertEqual(
+            BottomPillGeometry.snapped(CGPoint(x: 0.99, y: 0.99), travelSize: travel.size),
+            CGPoint(x: 1, y: 1)
+        )
+        XCTAssertEqual(
+            BottomPillGeometry.snapped(CGPoint(x: 0.30, y: 0.72), travelSize: travel.size),
+            CGPoint(x: 0.30, y: 0.72)
+        )
+
+        // Top-right flips hover menus below and limits right overhang to stay onscreen.
+        let topRight = BottomPillGeometry.resolvePlacement(
+            normalized: CGPoint(x: 1, y: 1),
+            referencePillSize: glassSize,
+            visibleFrame: visible
+        )
+        XCTAssertEqual(topRight.menuDirection, .below)
+        XCTAssertEqual(topRight.pillRect.maxX, visible.maxX - BottomPillGeometry.edgeInset)
+        XCTAssertEqual(topRight.pillRect.maxY, visible.maxY - BottomPillGeometry.edgeInset)
+        XCTAssertEqual(
+            topRight.availableRightOverhang,
+            BottomPillGeometry.edgeInset - BottomPillGeometry.menuScreenInset
+        )
+
+        // Wide card parked on the left edge stays clamped inside the visible frame.
+        let wideCard = BottomPillGeometry.resolvePlacement(
+            normalized: CGPoint(x: 0, y: 0),
+            referencePillSize: glassSize,
+            actualPillSize: CGSize(width: 440, height: 120),
+            visibleFrame: visible
+        )
+        XCTAssertEqual(wideCard.pillRect.minX, visible.minX + BottomPillGeometry.edgeInset)
+        XCTAssertEqual(wideCard.pillRect.minY, visible.minY + BottomPillGeometry.edgeInset)
+    }
+
+    func testGlassMenuGeometryBelowAndClampedOverhangAndMirroredOutline() {
+        let pillSize = CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height)
+        let menuSize = CGSize(
+            width: GlassPillMenuGeometry.width,
+            height: GlassPillMenuGeometry.menuHeight(rows: 3)
+        )
+
+        let geometry = GlassPillMenuGeometry(
+            zone: .model,
+            pillSize: pillSize,
+            menuSize: menuSize,
+            availableLeftOverhang: 4,
+            availableRightOverhang: 800
+        )
+        XCTAssertEqual(geometry.menuRect.minY, -(GlassPillMenuGeometry.gap + menuSize.height))
+        XCTAssertEqual(geometry.menuRect.minX, -4)
+
+        let rightEdge = GlassPillMenuGeometry(
+            zone: .model,
+            pillSize: pillSize,
+            menuSize: menuSize,
+            availableLeftOverhang: 800,
+            availableRightOverhang: 4
+        )
+        XCTAssertEqual(rightEdge.menuRect.maxX, pillSize.width + 4)
+
+        let blob = GlassPillBlob.settled(GlassPillMenuPlacement(geometry))
+        let reveal = blob.reveal(edge: .below)
+        XCTAssertEqual(reveal.edge, .below)
+        XCTAssertEqual(reveal.rowOpacity(0, of: 3), 1, accuracy: 0.001)
+        XCTAssertEqual(reveal.rowOffset(0, of: 3), 0, accuracy: 0.001)
+
+        let partial = GlassPillBlob(placement: GlassPillMenuPlacement(geometry), rise: 0.45, spread: 0.5)
+        let partialReveal = partial.reveal(edge: .below)
+        XCTAssertGreaterThanOrEqual(partialReveal.rowOpacity(0, of: 3), partialReveal.rowOpacity(2, of: 3))
+        XCTAssertLessThanOrEqual(partialReveal.rowOffset(2, of: 3), 0)
+
+        let shapeBounds = CGRect(
+            x: 0,
+            y: 0,
+            width: pillSize.width + 2 * GlassPillGooShape.sideMargin,
+            height: pillSize.height + GlassPillGooShape.topMargin
+        )
+        let shape = GlassPillGooShape(
+            cornerRadius: GlassPillMetrics.cornerRadius,
+            blob: blob,
+            margins: .pillBelow,
+            edge: .below
+        )
+        let pathBounds = shape.path(in: shapeBounds).cgPath.boundingBoxOfPath
+        XCTAssertGreaterThan(pathBounds.maxY, pillSize.height + GlassPillMenuGeometry.gap)
+        XCTAssertLessThanOrEqual(pathBounds.minY, 1)
+
+        let litBounds = GlassPillSurface.litBounds(
+            in: shapeBounds.size,
+            blob: blob,
+            margins: .pillBelow,
+            edge: .below
+        )
+        XCTAssertGreaterThan(litBounds.maxY, pillSize.height + GlassPillMenuGeometry.gap)
+    }
+
+    func testBottomPillGeometryRoundTripsNonReferenceSizesAndZeroTravelFallback() {
+        let visible = CGRect(x: 0, y: 76, width: 1440, height: 860)
+        let glassRef = CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height)
+
+        // Zero travel length must fall back to each axis's own default (0.5, 0).
+        XCTAssertEqual(
+            BottomPillGeometry.snapped(CGPoint(x: 0.25, y: 0.75), travelSize: .zero),
+            BottomPillGeometry.defaultPosition
+        )
+
+        // Working row (89x34) and wide card (440x120) must round-trip without drift.
+        let cases: [(CGSize, CGPoint)] = [
+            (CGSize(width: 89, height: 34), CGPoint(x: 312, y: 240)),
+            (CGSize(width: 440, height: 120), CGPoint(x: 256, y: 200)),
+            // Near top edge (.below anchoring matches maxY rather than minY).
+            (CGSize(width: 440, height: 120), CGPoint(x: 256, y: visible.maxY - BottomPillGeometry.edgeInset - 120)),
+        ]
+        for (actualSize, dropOrigin) in cases {
+            let droppedRect = CGRect(origin: dropOrigin, size: actualSize)
+            let refOrigin = BottomPillGeometry.referenceOrigin(
+                forActualPillRect: droppedRect,
+                referencePillSize: glassRef,
+                visibleFrame: visible
+            )
+            let normalized = BottomPillGeometry.normalized(
+                pillOrigin: refOrigin,
+                pillSize: glassRef,
+                visibleFrame: visible
+            )
+            let resolved = BottomPillGeometry.resolvePlacement(
+                normalized: normalized,
+                referencePillSize: glassRef,
+                actualPillSize: actualSize,
+                visibleFrame: visible
+            )
+            XCTAssertEqual(resolved.pillRect.origin.x, dropOrigin.x, accuracy: 1)
+            XCTAssertEqual(resolved.pillRect.origin.y, dropOrigin.y, accuracy: 1)
+        }
+    }
+
+    func testSettingsManagerPersistsAndClampsBottomPillPosition() {
+        let settings = SettingsManager.shared
+        let saved = settings.bottomPillPosition
+        defer { settings.bottomPillPosition = saved }
+
+        XCTAssertTrue(SettingsManager.defaultsBackedKeys.contains("bottomPillPositionX"))
+        XCTAssertTrue(SettingsManager.defaultsBackedKeys.contains("bottomPillPositionY"))
+
+        settings.bottomPillPosition = CGPoint(x: 1.4, y: -0.3)
+        XCTAssertEqual(settings.bottomPillPosition, CGPoint(x: 1, y: 0))
+
+        settings.bottomPillPosition = CGPoint(x: 0.25, y: 0.75)
+        settings.persistUserDefaultsBackedValues()
+        XCTAssertEqual(AppDefaults.suite.double(forKey: "bottomPillPositionX"), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(AppDefaults.suite.double(forKey: "bottomPillPositionY"), 0.75, accuracy: 0.0001)
+    }
+
+    func testDraggingPillMovesPersistsAndResetRestoresDefault() async throws {
+        try await withLivePill { pill in
+            try await pill.settle { !pill.controller.pillBodyFrameInHostForTesting.isEmpty }
+            let body = pill.controller.pillBodyFrameInHostForTesting
+            let initialOrigin = pill.panel.frame.origin
+
+            pill.drag(
+                from: CGPoint(x: body.midX, y: body.midY),
+                byScreenDelta: CGPoint(x: -140, y: 180)
+            )
+            try await pill.settle {
+                !BottomPillGeometry.isDefaultPosition(SettingsManager.shared.bottomPillPosition)
+            }
+            XCTAssertFalse(BottomPillGeometry.isDefaultPosition(SettingsManager.shared.bottomPillPosition))
+            XCTAssertNotEqual(pill.panel.frame.origin, initialOrigin)
+            XCTAssertFalse(pill.controller.isDraggingForTesting)
+
+            pill.appState.resetBottomPillPosition()
+            try await pill.settle {
+                abs(pill.panel.frame.origin.x - initialOrigin.x) <= 1
+                    && abs(pill.panel.frame.origin.y - initialOrigin.y) <= 1
+            }
+            XCTAssertTrue(BottomPillGeometry.isDefaultPosition(SettingsManager.shared.bottomPillPosition))
+            XCTAssertEqual(pill.panel.frame.origin.x, initialOrigin.x, accuracy: 1)
+            XCTAssertEqual(pill.panel.frame.origin.y, initialOrigin.y, accuracy: 1)
+        }
+    }
+
+    func testDraggingFromOpenHoverMenuDoesNotMovePill() async throws {
+        try await withLivePill { pill in
+            let hover = pill.controller.glassHoverForTesting
+            let disc = try XCTUnwrap(hover.pointerMap.zones[.model])
+            pill.move(to: CGPoint(x: disc.midX, y: disc.midY))
+            try await pill.settle { !hover.pointerMap.menu.isEmpty }
+
+            let initialOrigin = pill.panel.frame.origin
+            let menu = hover.pointerMap.menu
+            let menuRow = CGPoint(x: menu.midX, y: menu.minY + GlassPillMenuGeometry.padding + 12)
+            pill.drag(from: menuRow, byScreenDelta: CGPoint(x: 90, y: 120))
+            XCTAssertEqual(pill.panel.frame.origin, initialOrigin)
+            XCTAssertFalse(pill.controller.isDraggingForTesting)
+        }
+    }
+
+    func testDraggingPillToTopFlipsMenuDirectionBelowAndPicksRow() async throws {
+        try await withLivePill { pill in
+            try await pill.settle { !pill.controller.pillBodyFrameInHostForTesting.isEmpty }
+            let body = pill.controller.pillBodyFrameInHostForTesting
+            let screen = try XCTUnwrap(pill.panel.screen ?? NSScreen.main)
+            let dragY = screen.visibleFrame.maxY - pill.panel.frame.minY + 100
+
+            pill.drag(
+                from: CGPoint(x: body.midX, y: body.midY),
+                byScreenDelta: CGPoint(x: 0, y: dragY)
+            )
+            try await pill.settle {
+                pill.controller.menuDirectionForTesting == .below
+                    && !pill.controller.isDraggingForTesting
+                    && (pill.controller.glassHoverForTesting.pointerMap.zones[.model]?.maxY ?? .infinity)
+                        < pill.panel.frame.height / 2
+            }
+            XCTAssertEqual(pill.controller.menuDirectionForTesting, .below)
+
+            let hover = pill.controller.glassHoverForTesting
+            let disc = try XCTUnwrap(hover.pointerMap.zones[.model])
+            pill.move(to: CGPoint(x: disc.midX, y: disc.midY))
+            XCTAssertTrue(hover.isOpen)
+            XCTAssertEqual(hover.zone, .model)
+
+            try await pill.settle {
+                hover.isOpen && !hover.isAnimating && !hover.pointerMap.menu.isEmpty
+            }
+            XCTAssertTrue(hover.isOpen)
+            XCTAssertFalse(hover.isAnimating)
+            XCTAssertFalse(hover.pointerMap.menu.isEmpty)
+            let menu = hover.pointerMap.menu
+            XCTAssertGreaterThan(menu.minY, disc.maxY)
+
+            let target = CGPoint(
+                x: menu.midX,
+                y: menu.minY + GlassPillMenuGeometry.gap + GlassPillMenuGeometry.padding + GlassPillMenuGeometry.rowHeight * 1.5
+            )
+            pill.move(to: target)
+            XCTAssertTrue(hover.isOpen)
+            pill.click(at: target)
+            try await pill.settle { pill.registry.active?.id == "cohere-transcribe-q8" }
+            XCTAssertEqual(pill.registry.active?.id, "cohere-transcribe-q8")
+        }
+    }
+
+    func testDisconnectedPinnedDisplayKeepsCrossDisplayDropOnTargetScreen() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to put the panel on")
+        let settings = SettingsManager.shared
+        let savedModel = settings.selectedModelId
+        let savedStyle = settings.dictationIndicatorStyle
+        let savedLayout = settings.bottomPillLayout
+        let savedCircle = settings.glassCircleEnabled
+        let savedLivePreview = settings.liveTranscriptPreviewEnabled
+        let savedPosition = settings.bottomPillPosition
+        let savedPinned = settings.pinnedDisplayId
+        defer {
+            settings.selectedModelId = savedModel
+            settings.dictationIndicatorStyle = savedStyle
+            settings.bottomPillLayout = savedLayout
+            settings.glassCircleEnabled = savedCircle
+            settings.liveTranscriptPreviewEnabled = savedLivePreview
+            settings.bottomPillPosition = savedPosition
+            settings.pinnedDisplayId = savedPinned
+        }
+        settings.dictationIndicatorStyle = .bottomPill
+        settings.bottomPillLayout = .glass
+        settings.glassCircleEnabled = false
+        settings.liveTranscriptPreviewEnabled = false
+        settings.bottomPillPosition = BottomPillGeometry.defaultPosition
+        settings.pinnedDisplayId = 9_999_999
+        try XCTSkipUnless(settings.bottomPillLayout == .glass, "the Glass layout is not offered")
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GlassPillDisconnectedPin-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = ModelRegistry(
+            adapters: [PointerStubTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: "parakeet-tdt-0.6b-v3", persistSelection: false)
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            modelRegistry: registry,
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.memoManager.supportRootOverrideForTesting = root
+        let coordinator = appState.notchCoordinator
+        coordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        try await registry.prepareActive(source: .appLaunch)
+
+        let real = NSScreen.screens[0]
+        let primary = BottomDictationPillController.ScreenTopologyEntry(
+            displayID: real.displayID,
+            frame: real.frame,
+            visibleFrame: real.visibleFrame
+        )
+        let secondary = BottomDictationPillController.ScreenTopologyEntry(
+            displayID: 9_999_991,
+            frame: real.frame.offsetBy(dx: real.frame.width, dy: 0),
+            visibleFrame: real.visibleFrame.offsetBy(dx: real.frame.width, dy: 0)
+        )
+        let controller = BottomDictationPillController(
+            coordinator: coordinator,
+            appState: appState,
+            screenTopologyProvider: { [primary, secondary] }
+        )
+        controller.pointerLocationProvider = { CGPoint(x: -10_000, y: -10_000) }
+        controller.setup()
+        defer {
+            controller.teardown()
+            appState.shutdown()
+        }
+        coordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+        coordinator.recordingLocked = true
+
+        let panel = try XCTUnwrap(controller.panelForTesting)
+        let pill = LivePill(
+            controller: controller,
+            coordinator: coordinator,
+            registry: registry,
+            appState: appState,
+            panel: panel
+        )
+        controller.pointerLocationProvider = { [unowned pill] in pill.pointer }
+        try await pill.settle {
+            controller.isPanelVisibleForTesting && !controller.pillBodyFrameInHostForTesting.isEmpty
+        }
+        try XCTSkipUnless(controller.isPanelVisibleForTesting, "the panel could not be shown here")
+
+        let body = controller.pillBodyFrameInHostForTesting
+        pill.drag(
+            from: CGPoint(x: body.midX, y: body.midY),
+            byScreenDelta: CGPoint(x: primary.frame.width, y: 120)
+        )
+        try await pill.settle {
+            !controller.isDraggingForTesting && panel.frame.midX >= secondary.visibleFrame.minX
+        }
+        XCTAssertGreaterThanOrEqual(panel.frame.midX, secondary.visibleFrame.minX)
+
+        // Subsequent updates while pointer rests on primary must keep the pill on secondary.
+        let panelOriginAfterDrop = panel.frame.origin
+        pill.pointer = CGPoint(x: primary.frame.minX + 10, y: primary.frame.minY + 10)
+        settings.bottomPillPosition = CGPoint(x: 0.6, y: 0.4)
+        try await pill.settle { panel.frame.origin != panelOriginAfterDrop }
+        XCTAssertGreaterThanOrEqual(panel.frame.midX, secondary.visibleFrame.minX)
+    }
+
+    func testDraggingOverPillButtonDoesNotTriggerButtonAction() async throws {
+        let settings = SettingsManager.shared
+        let savedLabs = settings.labsAllIndicatorsEnabled
+        let savedPrimed = settings.primedLanguages
+        let savedLanguage = settings.transcriptionLanguage
+        defer {
+            settings.labsAllIndicatorsEnabled = savedLabs
+            settings.primedLanguages = savedPrimed
+            settings.transcriptionLanguage = savedLanguage
+        }
+        settings.labsAllIndicatorsEnabled = true
+        settings.primedLanguages = ["en", "es"]
+        settings.transcriptionLanguage = "en"
+
+        try await withLivePill { pill in
+            settings.bottomPillLayout = .compact
+            try XCTSkipUnless(settings.bottomPillLayout == .compact, "Compact layout is not offered")
+            try await pill.settle {
+                !pill.controller.pillBodyFrameInHostForTesting.isEmpty
+                    && pill.controller.pillBodyFrameInHostForTesting.width > 200
+            }
+
+            let body = pill.controller.pillBodyFrameInHostForTesting
+            let initialOrigin = pill.panel.frame.origin
+            let languageButtonPoint = CGPoint(x: body.maxX - 64, y: body.midY)
+
+            pill.click(at: languageButtonPoint)
+            try await pill.settle { settings.transcriptionLanguage == "es" }
+            XCTAssertEqual(settings.transcriptionLanguage, "es", "clicking the chip toggles language")
+
+            pill.drag(from: languageButtonPoint, byScreenDelta: CGPoint(x: 0, y: 120))
+            try await pill.settle { !pill.controller.isDraggingForTesting }
+            XCTAssertGreaterThan(pill.panel.frame.origin.y, initialOrigin.y)
+            XCTAssertEqual(settings.transcriptionLanguage, "es", "dragging from the chip must not trigger it")
+        }
+    }
+
     // MARK: - Harness
 
     @MainActor
@@ -386,13 +890,21 @@ final class GlassPillPointerTests: XCTestCase {
         let controller: BottomDictationPillController
         let coordinator: NotchCoordinator
         let registry: ModelRegistry
+        let appState: AppState
         let panel: NSPanel
         var pointer = CGPoint(x: -10_000, y: -10_000)
 
-        init(controller: BottomDictationPillController, coordinator: NotchCoordinator, registry: ModelRegistry, panel: NSPanel) {
+        init(
+            controller: BottomDictationPillController,
+            coordinator: NotchCoordinator,
+            registry: ModelRegistry,
+            appState: AppState,
+            panel: NSPanel
+        ) {
             self.controller = controller
             self.coordinator = coordinator
             self.registry = registry
+            self.appState = appState
             self.panel = panel
         }
 
@@ -427,6 +939,55 @@ final class GlassPillPointerTests: XCTestCase {
             }
         }
 
+        func drag(from startCanvas: CGPoint, byScreenDelta delta: CGPoint, steps: Int = 6) {
+            move(to: startCanvas)
+            let startScreen = screenPoint(startCanvas)
+            let downInWindow = CGPoint(x: startCanvas.x, y: panel.frame.height - startCanvas.y)
+            let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: downInWindow,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+            panel.sendEvent(down)
+            for step in 1...steps {
+                let t = CGFloat(step) / CGFloat(steps)
+                pointer = CGPoint(x: startScreen.x + delta.x * t, y: startScreen.y + delta.y * t)
+                let inWindow = CGPoint(x: pointer.x - panel.frame.minX, y: pointer.y - panel.frame.minY)
+                let dragged = NSEvent.mouseEvent(
+                    with: .leftMouseDragged,
+                    location: inWindow,
+                    modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: panel.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: 1,
+                    pressure: 1
+                )!
+                panel.sendEvent(dragged)
+            }
+            let upInWindow = CGPoint(x: pointer.x - panel.frame.minX, y: pointer.y - panel.frame.minY)
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: upInWindow,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 0
+            )!
+            panel.sendEvent(up)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+
         func settle(timeout: Duration = .seconds(2), _ condition: () -> Bool) async throws {
             let clock = ContinuousClock()
             let deadline = clock.now + timeout
@@ -444,16 +1005,22 @@ final class GlassPillPointerTests: XCTestCase {
         let savedModel = settings.selectedModelId
         let savedStyle = settings.dictationIndicatorStyle
         let savedLayout = settings.bottomPillLayout
+        let savedCircle = settings.glassCircleEnabled
         let savedLivePreview = settings.liveTranscriptPreviewEnabled
+        let savedPosition = settings.bottomPillPosition
         defer {
             settings.selectedModelId = savedModel
             settings.dictationIndicatorStyle = savedStyle
             settings.bottomPillLayout = savedLayout
+            settings.glassCircleEnabled = savedCircle
             settings.liveTranscriptPreviewEnabled = savedLivePreview
+            settings.bottomPillPosition = savedPosition
         }
         settings.dictationIndicatorStyle = .bottomPill
         settings.bottomPillLayout = .glass
+        settings.glassCircleEnabled = false
         settings.liveTranscriptPreviewEnabled = false
+        settings.bottomPillPosition = BottomPillGeometry.defaultPosition
         try XCTSkipUnless(settings.bottomPillLayout == .glass, "the Glass layout is not offered")
         try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to put the panel on")
 
@@ -501,7 +1068,13 @@ final class GlassPillPointerTests: XCTestCase {
         coordinator.recordingLocked = true
 
         let panel = try XCTUnwrap(controller.panelForTesting)
-        let pill = LivePill(controller: controller, coordinator: coordinator, registry: registry, panel: panel)
+        let pill = LivePill(
+            controller: controller,
+            coordinator: coordinator,
+            registry: registry,
+            appState: appState,
+            panel: panel
+        )
         controller.pointerLocationProvider = { [unowned pill] in pill.pointer }
         try await pill.settle {
             controller.isPanelVisibleForTesting
@@ -537,4 +1110,98 @@ private final class PointerStubTranscriber: Transcriber, @unchecked Sendable {
     func transcribe(audioSamples: [Float], language: String?) async throws -> String { "" }
     func unload() {}
     func purgeDownloadedModel() {}
+}
+
+// MARK: - Memory whisper: the drop eases between its widths
+
+extension GlassPillPointerTests {
+    private func whisperPlacement(_ whisper: GlassPillWhisper) -> GlassPillMenuPlacement {
+        GlassPillMenuPlacement(GlassPillMenuGeometry(
+            zone: .waveform,
+            pillSize: CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height),
+            menuSize: GlassPillMenuContent.whisper(whisper).size
+        ))
+    }
+
+    func testWhisperMorphAndUndoRevealResizeTheSameDrop() {
+        let row = WordLearningPrompt(
+            kind: .autoLearned(pairs: [WordLearningPair(spoken: "grafanna", written: "Grafana")])
+        ).whisper
+        let spoken = whisperPlacement(GlassPillWhisper(row, isMorphed: false))
+        let resolved = whisperPlacement(GlassPillWhisper(row, isMorphed: true))
+        let hovered = whisperPlacement(GlassPillWhisper(row, isMorphed: true, isHovered: true))
+        XCTAssertLessThan(spoken.target.width, resolved.target.width)
+        XCTAssertLessThan(resolved.target.width, hovered.target.width)
+        // All three hang from the same place on the pill.
+        XCTAssertEqual(spoken.target.midX, resolved.target.midX, accuracy: 0.001)
+        XCTAssertEqual(resolved.target.midX, hovered.target.midX, accuracy: 0.001)
+
+        var motion = GlassPillMotion()
+        motion.snap(open: true)
+
+        // 0.4 s: spoken resolves into spoken → written.
+        motion.resize(from: spoken)
+        XCTAssertTrue(motion.resizing)
+        XCTAssertEqual(motion.slideOpacity, 1, "the row never dissolves while the drop widens")
+        XCTAssertTrue(motion.blob(toward: resolved).steady)
+        XCTAssertEqual(motion.placement(toward: resolved).target.width, spoken.target.width, accuracy: 0.001)
+
+        var lastWidth = spoken.target.width
+        for _ in 0..<12 {
+            motion.advance(open: true, dt: 1.0 / 60)
+            lastWidth = motion.placement(toward: resolved).target.width
+        }
+        XCTAssertGreaterThan(lastWidth, spoken.target.width, "it is on its way within 0.2 s")
+        for _ in 0..<120 { motion.advance(open: true, dt: 1.0 / 60) }
+        XCTAssertFalse(motion.resizing)
+        XCTAssertEqual(motion.placement(toward: resolved).target.width, resolved.target.width, accuracy: 0.001)
+        XCTAssertTrue(motion.isSettled(open: true))
+
+        // Hover: the same drop widens again for Undo, and back when you leave.
+        motion.resize(from: resolved)
+        XCTAssertTrue(motion.resizing)
+        for _ in 0..<120 { motion.advance(open: true, dt: 1.0 / 60) }
+        XCTAssertEqual(motion.placement(toward: hovered).target.width, hovered.target.width, accuracy: 0.001)
+        motion.resize(from: hovered)
+        for _ in 0..<120 { motion.advance(open: true, dt: 1.0 / 60) }
+        XCTAssertEqual(motion.placement(toward: resolved).target.width, resolved.target.width, accuracy: 0.001)
+        XCTAssertFalse(motion.resizing)
+    }
+
+    func testWhisperSwellsOutAndIsAbsorbedOnTheDropsOwnSprings() {
+        // Out: 0.18 / 0.62 and 0.21 / 0.74. Back: 0.17 / 0.96 and 0.14 / 0.96.
+        XCTAssertEqual(GlassPillMotion.openRise.response, 0.18, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.openRise.damping, 0.62, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.openSpread.response, 0.21, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.openSpread.damping, 0.74, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.closeRise.response, 0.17, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.closeRise.damping, 0.96, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.closeSpread.response, 0.14, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.closeSpread.damping, 0.96, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.slideAcross.response, 0.19, accuracy: 0.0001)
+        XCTAssertEqual(GlassPillMotion.slideAcross.damping, 0.76, accuracy: 0.0001)
+
+        // The whisper rests over the waveform, opens by itself, and goes
+        // back in when its prompt does, well inside the absorb tail.
+        let hover = GlassPillHoverModel()
+        hover.reduceMotion = true
+        hover.setResting(.waveform)
+        XCTAssertTrue(hover.isOpen)
+        XCTAssertEqual(hover.zone, .waveform)
+        hover.setResting(nil)
+        XCTAssertFalse(hover.isOpen)
+
+        var motion = GlassPillMotion()
+        motion.snap(open: true)
+        var frames = 0
+        while !motion.isSettled(open: false), frames < 600 {
+            motion.advance(open: false, dt: 1.0 / 120)
+            frames += 1
+        }
+        XCTAssertLessThan(
+            Double(frames) / 120,
+            MemoryWhisperTimeline.absorbTail,
+            "the drop is back in the pill before the pill lets go"
+        )
+    }
 }

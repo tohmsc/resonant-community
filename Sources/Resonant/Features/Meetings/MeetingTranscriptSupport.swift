@@ -585,11 +585,15 @@ enum MeetingVoiceprintEnrollmentHelper {
         attendeeEmails: [String],
         vault: MeetingVoiceprintVault = MeetingVoiceprintVault(),
         learningEnabled: Bool? = nil,
+        confirmSpeakerKeys: Set<String> = [],
+        onVaultWriteFinished: (@Sendable (_ didMutateVault: Bool) async -> Void)? = nil,
         onVaultMutationFinished: (@Sendable (_ didMutateVault: Bool) async -> Void)? = nil
     ) -> Task<Void, Never>? {
         let isLearningEnabled = learningEnabled ?? SettingsManager.shared.meetingVoiceprintLearningEnabled
 
-        let allParticipantKeys = Set(previousAliases.keys).union(newAliases.keys)
+        let allParticipantKeys = Set(previousAliases.keys)
+            .union(newAliases.keys)
+            .union(confirmSpeakerKeys)
             .filter { $0.hasPrefix("participant:") }
         var changedAliases: [(storageKey: String, previousName: String?, newName: String?)] = []
         for key in allParticipantKeys.sorted() {
@@ -597,7 +601,8 @@ enum MeetingVoiceprintEnrollmentHelper {
             let next = newAliases[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let normPrev = (prev?.isEmpty == false) ? prev : nil
             let normNext = (next?.isEmpty == false) ? next : nil
-            guard normPrev != normNext else { continue }
+            let isExplicitConfirm = confirmSpeakerKeys.contains(key) && normNext != nil
+            guard normPrev != normNext || isExplicitConfirm else { continue }
             changedAliases.append((storageKey: key, previousName: normPrev, newName: normNext))
         }
         guard !changedAliases.isEmpty else { return nil }
@@ -647,6 +652,9 @@ enum MeetingVoiceprintEnrollmentHelper {
                 }
             }
 
+            if let onVaultWriteFinished {
+                await onVaultWriteFinished(didMutateVault)
+            }
             if let onVaultMutationFinished {
                 await onVaultMutationFinished(didMutateVault)
             } else if let defaultRefresh {

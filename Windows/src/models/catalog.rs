@@ -22,6 +22,8 @@ pub enum SttEngineKind {
     NemotronStreaming,
     /// Cohere Transcribe 2B Conformer + Transformer decoder (`parakeet_rs::CohereASR`).
     CohereTranscribe,
+    /// Cohere Transcribe 2 / 2 Nano GGUF via `transcribe.cpp` (`transcribe.dll`).
+    CohereTranscribe2,
     /// Qwen3 ASR catalog entry (uses Parakeet TDT local fallback on Windows when ONNX weights are absent).
     Qwen3Fallback,
 }
@@ -518,6 +520,44 @@ pub fn dictation_model_catalog() -> Vec<DictationModelSpec> {
                 },
             ],
         },
+        DictationModelSpec {
+            id: "cohere-transcribe-2-nano-q8",
+            display_name: "Cohere Transcribe 2 Nano",
+            description: "14 languages · auto-detect · 10 ms timings · Vulkan / CPU · ~530 MB",
+            size_bytes: 527_797_280,
+            model_url: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
+            maker: "cohere",
+            engine: SttEngineKind::CohereTranscribe2,
+            supports_auto_language: true,
+            supported_languages: COHERE_LANGS,
+            files: vec![ModelFileSpec {
+                relative_path: "cohere-transcribe-2.0-nano-Q8_0.gguf".into(),
+                url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf".into(),
+                expected_bytes: 527_797_280,
+                sha256: Some(
+                    "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89".into(),
+                ),
+            }],
+        },
+        DictationModelSpec {
+            id: "cohere-transcribe-2-q8",
+            display_name: "Cohere Transcribe 2",
+            description: "14 languages · auto-detect · 10 ms timings · Vulkan / CPU · ~2.4 GB",
+            size_bytes: 2_352_361_856,
+            model_url: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0",
+            maker: "cohere",
+            engine: SttEngineKind::CohereTranscribe2,
+            supports_auto_language: true,
+            supported_languages: COHERE_LANGS,
+            files: vec![ModelFileSpec {
+                relative_path: "cohere-transcribe-2.0-Q8_0.gguf".into(),
+                url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf".into(),
+                expected_bytes: 2_352_361_856,
+                sha256: Some(
+                    "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca".into(),
+                ),
+            }],
+        },
     ]
 }
 
@@ -586,6 +626,32 @@ pub fn meeting_backend_catalog() -> Vec<MeetingBackendSpec> {
             shared_dictation_model_id: Some("cohere-transcribe-q8"),
             unavailable_reason: None,
             note: Some("Uses your Windows system locale (falls back to English when unsupported)."),
+            maker: "cohere",
+            is_cloud: false,
+        },
+        MeetingBackendSpec {
+            id: "cohere2Nano",
+            display_name: "Cohere Transcribe 2 Nano",
+            description: "Fast 450M multilingual model with auto-detect and word timings across 14 languages.",
+            size_label: "~530 MB",
+            is_default: false,
+            shares_memory: false,
+            shared_dictation_model_id: Some("cohere-transcribe-2-nano-q8"),
+            unavailable_reason: None,
+            note: None,
+            maker: "cohere",
+            is_cloud: false,
+        },
+        MeetingBackendSpec {
+            id: "cohere2",
+            display_name: "Cohere Transcribe 2",
+            description: "Highest-accuracy 2B Cohere model with auto-detect and word timings across 14 languages.",
+            size_label: "~2.4 GB",
+            is_default: false,
+            shares_memory: false,
+            shared_dictation_model_id: Some("cohere-transcribe-2-q8"),
+            unavailable_reason: None,
+            note: None,
             maker: "cohere",
             is_cloud: false,
         },
@@ -674,6 +740,16 @@ pub fn is_dictation_model_downloaded(models_root: &Path, model_id: &str) -> bool
         return false;
     }
 
+    // GGUF models require exact verified file size (partial downloads never count as ready).
+    if spec.engine == SttEngineKind::CohereTranscribe2 {
+        return !spec.files.is_empty()
+            && spec.files.iter().all(|f| {
+                std::fs::metadata(dir.join(&f.relative_path))
+                    .map(|m| m.is_file() && m.len() == f.expected_bytes)
+                    .unwrap_or(false)
+            });
+    }
+
     // Primary check: every file declared in the spec is present and non-empty.
     if all_spec_files_present(&dir, &spec.files) {
         return true;
@@ -723,6 +799,7 @@ pub fn is_dictation_model_downloaded(models_root: &Path, model_id: &str) -> bool
                 || non_empty(&dir.join("decoder_model_merged.onnx"));
             has_enc && has_dec && non_empty(&dir.join("tokenizer.json"))
         }
+        SttEngineKind::CohereTranscribe2 => false,
     }
 }
 
@@ -794,6 +871,8 @@ mod tests {
         assert!(ids.contains(&"nemotron-3.5-transcribe-lite"));
         assert!(ids.contains(&"qwen3-asr-0.6b"));
         assert!(ids.contains(&"cohere-transcribe-q8"));
+        assert!(ids.contains(&"cohere-transcribe-2-nano-q8"));
+        assert!(ids.contains(&"cohere-transcribe-2-q8"));
 
         let parakeet = dictation_model_spec("parakeet-tdt-0.6b-v3").unwrap();
         assert_eq!(parakeet.maker, "nvidia");
@@ -806,6 +885,20 @@ mod tests {
         assert_eq!(cohere.supported_languages.len(), 14);
         assert!(cohere.files[0].url.contains("onnx-community/cohere-transcribe-03-2026-ONNX"));
 
+        let cohere2_nano = dictation_model_spec("cohere-transcribe-2-nano-q8").unwrap();
+        assert_eq!(cohere2_nano.maker, "cohere");
+        assert!(cohere2_nano.supports_auto_language);
+        assert_eq!(cohere2_nano.supported_languages.len(), 14);
+        assert_eq!(cohere2_nano.files.len(), 1);
+        assert!(cohere2_nano.files[0].sha256.is_some());
+
+        let cohere2 = dictation_model_spec("cohere-transcribe-2-q8").unwrap();
+        assert_eq!(cohere2.maker, "cohere");
+        assert!(cohere2.supports_auto_language);
+        assert_eq!(cohere2.supported_languages.len(), 14);
+        assert_eq!(cohere2.files.len(), 1);
+        assert!(cohere2.files[0].sha256.is_some());
+
         let meetings = meeting_backend_catalog();
         let meeting_ids: Vec<&str> = meetings.iter().map(|m| m.id).collect();
         assert_eq!(
@@ -816,6 +909,8 @@ mod tests {
                 "nemotron35Lite",
                 "qwen3",
                 "cohere",
+                "cohere2Nano",
+                "cohere2",
                 "deepgram"
             ]
         );
@@ -843,6 +938,18 @@ mod tests {
 
         std::fs::write(dir.join("encoder-model.onnx.data"), b"weights").unwrap();
         assert!(is_dictation_model_downloaded(tmp.path(), "parakeet-ultra-0.6b"));
+    }
+
+    #[test]
+    fn cohere2_partial_gguf_is_not_marked_downloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cohere-transcribe-2-nano-q8");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cohere-transcribe-2.0-nano-Q8_0.gguf"), b"partial").unwrap();
+        assert!(!is_dictation_model_downloaded(
+            tmp.path(),
+            "cohere-transcribe-2-nano-q8"
+        ));
     }
 
     #[test]

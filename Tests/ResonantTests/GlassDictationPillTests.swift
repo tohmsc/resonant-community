@@ -374,6 +374,52 @@ final class GlassDictationPillTests: XCTestCase {
         XCTAssertEqual(-rect.minX, rect.maxX - pill.width, accuracy: 0.001)
     }
 
+    func testWordsBubbleStaysCentredOverWiderLockedPill() {
+        let shortSize = GlassPillMenuContent.wordsSize("Hold fn to talk")
+        let longSize = GlassPillMenuContent.wordsSize(String(repeating: "word ", count: 80))
+
+        for pillWidth: CGFloat in [177.5, 184, 89] {
+            let pillSize = CGSize(width: pillWidth, height: GlassPillMetrics.height)
+            for menuSize in [shortSize, longSize] {
+                for centred in [false, true] {
+                    let geometry = GlassPillMenuGeometry(
+                        zone: .waveform,
+                        pillSize: pillSize,
+                        menuSize: menuSize,
+                        centred: centred
+                    )
+                    XCTAssertEqual(geometry.anchor.midX, pillWidth / 2, accuracy: 0.001)
+                    let rect = geometry.menuRect
+                    XCTAssertEqual(rect.midX, pillWidth / 2, accuracy: 0.001)
+                    if menuSize.width > pillWidth {
+                        XCTAssertLessThan(rect.minX, 0)
+                        XCTAssertGreaterThan(rect.maxX, pillWidth)
+                        XCTAssertEqual(-rect.minX, rect.maxX - pillWidth, accuracy: 0.001)
+                    } else {
+                        XCTAssertGreaterThanOrEqual(rect.minX, 0)
+                        XCTAssertLessThanOrEqual(rect.maxX, pillWidth)
+                        XCTAssertEqual(rect.minX, pillWidth - rect.maxX, accuracy: 0.001)
+                    }
+                }
+            }
+
+            let lockedPillRect = CGRect(x: 211.5, y: 164, width: pillWidth, height: GlassPillMetrics.height)
+            let outlineGeometry = GlassPillMenuGeometry(
+                zone: .waveform,
+                pillSize: lockedPillRect.size,
+                menuSize: longSize,
+                centred: true
+            )
+            let outline = GlassPillGooShape.outline(
+                pill: lockedPillRect,
+                cornerRadius: GlassPillMetrics.cornerRadius,
+                menu: outlineGeometry,
+                progress: 1
+            )
+            XCTAssertEqual(outline.boundingRect.midX, lockedPillRect.midX, accuracy: 0.5)
+        }
+    }
+
     func testStreamingTailKeepsTheNewestWholeWordsWithoutAnEllipsis() {
         let said = (1...200).map { "word\($0)" }.joined(separator: "  ")
         let tail = BottomDictationPill.streamingTail(said)
@@ -410,7 +456,9 @@ final class GlassDictationPillTests: XCTestCase {
     }
 
     func testWordsDissolveAtBothEdgesOnlyWhenTheyOverflow() {
+        XCTAssertEqual(GlassPillMenuContent.wordsTrailingFeather, GlassPillMetrics.disc)
         let width = GlassPillMenuContent.wordsMaxWidth
+        let trailStop = 1 - GlassPillMenuContent.wordsTrailingFeather / width
         let sharp = GlassPillWordsStream.edgeStops(width: width, sharp: true)
         let soft = GlassPillWordsStream.edgeStops(width: width, sharp: false)
         XCTAssertEqual(sharp.first?.opacity, 0, "clear at the left edge")
@@ -419,6 +467,9 @@ final class GlassDictationPillTests: XCTestCase {
         let crisp = sharp.filter { $0.opacity == 1 }.map(\.location)
         XCTAssertLessThan(crisp.min() ?? 1, 0.15)
         XCTAssertGreaterThan(crisp.max() ?? 0, 0.9)
+        XCTAssertEqual(sharp.first { abs($0.location - trailStop) < 0.0001 }?.opacity, 1, "newest word at rest is crisp")
+        XCTAssertEqual(soft.first { abs($0.location - trailStop) < 0.0001 }?.opacity, 0, "no blur on settled newest word")
+        XCTAssertEqual(soft.filter { $0.location > trailStop }.map(\.opacity).max() ?? 0, 0.8, accuracy: 0.001, "soft blur peaks at 0.8 in right feather")
         XCTAssertTrue(soft.contains { $0.opacity > 0.5 && $0.location < 0.15 }, "blur peaks near the left edge")
         XCTAssertTrue(soft.contains { $0.opacity > 0.5 && $0.location > 0.9 }, "and near the right edge")
         XCTAssertEqual(soft.first?.opacity, 0)
@@ -1610,5 +1661,288 @@ final class GlassDictationPillTests: XCTestCase {
         // The default every key registers is not a choice either.
         XCTAssertEqual(suite.object(forKey: key) as? Bool, false)
         XCTAssertFalse(SettingsManager.hasExplicitGlassPillClearGlassPreference(in: suite, domain: AppRuntime.defaultsSuiteName))
+    }
+
+    func testHoverModelCoalescesSameFrameSubMillisecondTimestamps() {
+        let hover = GlassPillHoverModel()
+        let placement = samplePlacement(.model)
+        hover.open(.model)
+
+        var time = 100.0
+        _ = hover.frame(toward: placement, at: time)
+        time += 1.0 / 60
+        let baseline = hover.frame(toward: placement, at: time)
+        let sameFrameSubMs = hover.frame(toward: placement, at: time + 0.0005)
+        XCTAssertEqual(sameFrameSubMs.blob, baseline.blob)
+
+        let nextFrame = hover.frame(toward: placement, at: time + 1.0 / 120)
+        XCTAssertGreaterThan(nextFrame.blob.rise, baseline.blob.rise)
+    }
+
+    func testLiquidOutlineMatchesAcrossReusedScratchBuffers() {
+        let pillSize = CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height)
+        let tallMenu = GlassPillMenuGeometry(
+            zone: .model,
+            pillSize: pillSize,
+            menuSize: CGSize(width: GlassPillMenuGeometry.width, height: GlassPillMenuGeometry.menuHeight(rows: 9))
+        )
+        let smallMenu = GlassPillMenuGeometry(
+            zone: .waveform,
+            pillSize: pillSize,
+            menuSize: GlassPillMenuContent.words("hello", isHint: true).size
+        )
+
+        let tallBlob = GlassPillBlob.settled(GlassPillMenuPlacement(tallMenu), progress: 0.7)
+        let smallBlob = GlassPillBlob.settled(GlassPillMenuPlacement(smallMenu), progress: 0.7)
+
+        var scratch = GlassPillLiquid.Scratch()
+        _ = GlassPillLiquid(pillSize: pillSize, pillRadius: GlassPillMetrics.cornerRadius, blob: tallBlob)
+            .outline(using: &scratch)
+        let reusedPath = GlassPillLiquid(pillSize: pillSize, pillRadius: GlassPillMetrics.cornerRadius, blob: smallBlob)
+            .outline(using: &scratch)
+        let freshPath = GlassPillLiquid(pillSize: pillSize, pillRadius: GlassPillMetrics.cornerRadius, blob: smallBlob)
+            .outline()
+
+        XCTAssertEqual(reusedPath.boundingBoxOfPath.minX, freshPath.boundingBoxOfPath.minX, accuracy: 0.001)
+        XCTAssertEqual(reusedPath.boundingBoxOfPath.minY, freshPath.boundingBoxOfPath.minY, accuracy: 0.001)
+        XCTAssertEqual(reusedPath.boundingBoxOfPath.width, freshPath.boundingBoxOfPath.width, accuracy: 0.001)
+        XCTAssertEqual(reusedPath.boundingBoxOfPath.height, freshPath.boundingBoxOfPath.height, accuracy: 0.001)
+
+        let insidePoint = CGPoint(x: pillSize.width / 2, y: GlassPillMetrics.height / 2)
+        XCTAssertTrue(reusedPath.contains(insidePoint))
+        XCTAssertEqual(
+            reusedPath.contains(CGPoint(x: smallBlob.rect.midX, y: smallBlob.rect.midY)),
+            freshPath.contains(CGPoint(x: smallBlob.rect.midX, y: smallBlob.rect.midY))
+        )
+    }
+}
+
+// MARK: - Memory whisper: the drop's size and the mark's absorption pulse
+
+extension GlassDictationPillTests {
+    private func whisper(
+        spoken: String? = "acme",
+        written: String = "Acme",
+        isMorphed: Bool = true,
+        isHovered: Bool = false
+    ) -> GlassPillWhisper {
+        let pairs = [WordLearningPair(spoken: spoken ?? "", written: written)]
+        return GlassPillWhisper(
+            WordLearningPrompt(kind: .autoLearned(pairs: pairs)).whisper,
+            isMorphed: isMorphed,
+            isHovered: isHovered
+        )
+    }
+
+    func testWhisperDropIsOneRowThatHugsWhatItSays() {
+        let spoken = whisper(isMorphed: false)
+        let resolved = whisper(isMorphed: true)
+        let hovered = whisper(isMorphed: true, isHovered: true)
+
+        // Before the morph only the spoken form is out, and no button.
+        XCTAssertTrue(spoken.showsLeadOnly)
+        XCTAssertEqual(spoken.actions, [])
+        XCTAssertFalse(resolved.showsLeadOnly)
+        XCTAssertEqual(resolved.actions, [], "zero buttons at rest on a passive learn")
+        XCTAssertEqual(hovered.actions, [.undo])
+
+        for size in [spoken.size, resolved.size, hovered.size] {
+            XCTAssertEqual(size.height, GlassPillMetrics.height, "never a second row")
+            XCTAssertGreaterThanOrEqual(size.width, GlassPillWhisper.minWidth)
+            XCTAssertLessThanOrEqual(size.width, GlassPillWhisper.maxWidth)
+            XCTAssertEqual(size.width.truncatingRemainder(dividingBy: GlassPillMetrics.gap), 0, accuracy: 0.001)
+        }
+        // spoken → spoken → written → … with Undo: each wider than the last.
+        XCTAssertLessThan(spoken.size.width, resolved.size.width)
+        XCTAssertLessThan(resolved.size.width, hovered.size.width)
+        XCTAssertGreaterThanOrEqual(
+            hovered.size.width - resolved.size.width,
+            GlassPillWhisper.buttonWidth("Undo") - GlassPillMetrics.gap,
+            "the drop widens by about the Undo capsule"
+        )
+
+        // The golden steps: 56 is the floor (34 + 21, on the 8 step).
+        XCTAssertEqual(GlassPillWhisper.minWidth, 56)
+        XCTAssertEqual(GlassPillWhisper.height, 34)
+        XCTAssertEqual(whisper(spoken: "ok", written: "OK", isMorphed: false).size.width, 56)
+        XCTAssertEqual(GlassPillMenuContent.whisper(resolved).size, resolved.size)
+
+        // However long the words, it stays inside the widest bubble.
+        let long = whisper(
+            spoken: String(repeating: "supercalifragilistic", count: 4),
+            written: String(repeating: "Expialidocious", count: 6),
+            isHovered: true
+        )
+        XCTAssertLessThanOrEqual(long.size.width, GlassPillMenuContent.wordsMaxWidth)
+        XCTAssertEqual(long.size.height, GlassPillMetrics.height)
+    }
+
+    func testWhisperQuestionKeepsItsAnswersOutAndAnsweredShowsOnlyStatus() {
+        var prompt = WordLearningPrompt(
+            kind: .confirmSuggestion(pair: WordLearningPair(spoken: "savior", written: "Xavier"))
+        )
+        let question = GlassPillWhisper(prompt.whisper, isMorphed: true, isHovered: false)
+        XCTAssertEqual(question.actions, [.keep, .skip])
+        XCTAssertEqual(GlassPillWhisper(prompt.whisper, isMorphed: true, isHovered: true).actions, [.keep, .skip])
+        XCTAssertEqual(question.size.height, GlassPillMetrics.height, "the same single 34 pt row")
+        XCTAssertGreaterThan(
+            question.size.width,
+            GlassPillWhisper.buttonWidth("Keep") + GlassPillWhisper.buttonWidth("Skip")
+        )
+        // Until the morph, only what was heard.
+        XCTAssertEqual(GlassPillWhisper(prompt.whisper, isMorphed: false).actions, [])
+
+        prompt.feedback = .confirmed(label: "Saved")
+        let answered = GlassPillWhisper(prompt.whisper, isMorphed: true, isHovered: true)
+        XCTAssertEqual(answered.actions, [])
+        XCTAssertFalse(answered.showsLeadOnly)
+        XCTAssertLessThan(answered.size.width, question.size.width)
+    }
+
+    func testWhisperMessagesWithAGlyphAreOneRowToo() {
+        for note in [MemoryNote.voiceprint, .recipientMatch(name: "Anna")] {
+            let row = WordLearningPrompt(kind: .memory(note)).whisper
+            let resting = GlassPillWhisper(row, isMorphed: false, isHovered: false)
+            // Nothing to resolve: it is whole from the first frame.
+            XCTAssertFalse(resting.showsLeadOnly)
+            XCTAssertEqual(resting.size, GlassPillWhisper(row, isMorphed: true).size)
+            XCTAssertEqual(resting.size.height, GlassPillMetrics.height)
+            XCTAssertGreaterThan(
+                resting.naturalWidth,
+                GlassPillWhisper.textWidth(row.text, max: GlassPillWhisper.maxTextWidth) + GlassPillWhisper.symbolWidth
+            )
+        }
+    }
+
+    func testWhisperDropSitsCentredOverThePill() {
+        let pill = CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height)
+        for content in [whisper(isMorphed: false), whisper(), whisper(isHovered: true)] {
+            let rect = GlassPillMenuGeometry(zone: .waveform, pillSize: pill, menuSize: content.size).menuRect
+            XCTAssertEqual(rect.midX, pill.width / 2, accuracy: 0.001)
+            XCTAssertEqual(rect.height, GlassPillMetrics.height)
+            XCTAssertEqual(rect.maxY, -GlassPillMenuGeometry.gap)
+        }
+    }
+
+    func testWhisperIsAGlassRowOnDarkAndOnClearGlass() {
+        // The row is drawn by the glass path (palette ink on whichever glass
+        // is on), never by the dark card.
+        XCTAssertTrue(BottomDictationPill.drawsGlassRow(layout: .glass, state: .idle, activity: nil, hasWhisper: true))
+        XCTAssertFalse(BottomDictationPill.drawsGlassRow(layout: .glass, state: .idle, activity: nil, hasWhisper: false))
+        XCTAssertFalse(BottomDictationPill.drawsGlassRow(layout: .classic, state: .idle, activity: nil, hasWhisper: true))
+
+        XCTAssertEqual(
+            BottomDictationPill.glassMenuScope(for: .idle, activity: nil, showsCard: false, showsWhisper: true),
+            BottomDictationPill.GlassMenuScope.whisper
+        )
+        // A whisper outranks a card: the glass pill never shows the card for it.
+        XCTAssertEqual(
+            BottomDictationPill.glassMenuScope(for: .idle, activity: nil, showsCard: true, showsWhisper: true),
+            BottomDictationPill.GlassMenuScope.whisper
+        )
+        // A dictation takes the pill back at once.
+        let recording = NotchOverlayState.recording(mode: .dictation, level: 0, elapsed: 0)
+        XCTAssertNotEqual(
+            BottomDictationPill.glassMenuScope(for: recording, activity: nil, showsCard: false, showsWhisper: true),
+            BottomDictationPill.GlassMenuScope.whisper
+        )
+
+        XCTAssertTrue(BottomDictationPill.glassWhisperRests(isGlass: true, showsWhisper: true, isDictationFlow: false))
+        XCTAssertFalse(BottomDictationPill.glassWhisperRests(isGlass: false, showsWhisper: true, isDictationFlow: false))
+        XCTAssertFalse(BottomDictationPill.glassWhisperRests(isGlass: true, showsWhisper: false, isDictationFlow: false))
+        XCTAssertFalse(BottomDictationPill.glassWhisperRests(isGlass: true, showsWhisper: true, isDictationFlow: true))
+        XCTAssertFalse(BottomDictationPill.glassWhisperRests(
+            isGlass: true, showsWhisper: true, isDictationFlow: false, isDragging: true
+        ))
+    }
+
+    func testAbsorptionPulseIsOneBeatOf250Milliseconds() throws {
+        typealias Mark = GlassPillProcessingMark
+        XCTAssertEqual(Mark.absorptionDuration, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(Mark.absorptionRingPeak, 1.24, accuracy: 0.0001)
+        XCTAssertEqual(Mark.absorptionCentrePeak, 1.12, accuracy: 0.0001)
+        XCTAssertEqual(Mark.absorptionHaloAlpha, 0.35, accuracy: 0.0001)
+
+        // Nothing before it starts or after it ends.
+        XCTAssertNil(Mark.absorptionPulse(elapsed: -0.001, reduceMotion: false))
+        XCTAssertNil(Mark.absorptionPulse(elapsed: 0.2501, reduceMotion: false))
+
+        // At rest at both ends, so there is no jump into or out of the beat.
+        let start = try XCTUnwrap(Mark.absorptionPulse(elapsed: 0, reduceMotion: false))
+        XCTAssertEqual(start.progress, 0, accuracy: 0.0001)
+        XCTAssertEqual(start.ringScale, 1, accuracy: 0.0001)
+        XCTAssertEqual(start.centreScale, 1, accuracy: 0.0001)
+        XCTAssertEqual(start.haloAlpha, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(start.haloRadius, Mark.inkSize / 2, accuracy: 0.0001)
+
+        let end = try XCTUnwrap(Mark.absorptionPulse(elapsed: 0.25, reduceMotion: false))
+        XCTAssertEqual(end.progress, 1, accuracy: 0.0001)
+        XCTAssertEqual(end.ringScale, 1, accuracy: 0.0001)
+        XCTAssertEqual(end.centreScale, 1, accuracy: 0.0001)
+        XCTAssertEqual(end.haloAlpha, 0, accuracy: 0.0001)
+        XCTAssertEqual(end.haloRadius, GlassPillMetrics.disc / 2, accuracy: 0.0001)
+
+        // The top of the beat: the six at ×1.24, the centre at ×1.12.
+        let peak = try XCTUnwrap(Mark.absorptionPulse(elapsed: 0.125, reduceMotion: false))
+        XCTAssertEqual(peak.progress, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(peak.ringScale, 1.24, accuracy: 0.0001)
+        XCTAssertEqual(peak.centreScale, 1.12, accuracy: 0.0001)
+        // The ring fades as 0.35 · (1 − p)².
+        XCTAssertEqual(peak.haloAlpha, 0.35 * 0.25, accuracy: 0.0001)
+
+        var lastRadius: CGFloat = 0
+        var lastAlpha = 1.0
+        for step in 0...25 {
+            let elapsed = min(Double(step) * 0.01, 0.25)
+            let pulse = try XCTUnwrap(Mark.absorptionPulse(elapsed: elapsed, reduceMotion: false))
+            let p = elapsed / 0.25
+            XCTAssertEqual(pulse.haloAlpha, 0.35 * (1 - p) * (1 - p), accuracy: 0.0001)
+            XCTAssertGreaterThanOrEqual(pulse.haloRadius, lastRadius, "the ring only travels out")
+            XCTAssertLessThanOrEqual(pulse.haloAlpha, lastAlpha, "and only fades")
+            XCTAssertGreaterThanOrEqual(pulse.ringScale, 1)
+            XCTAssertLessThanOrEqual(pulse.ringScale, 1.24 + 0.0001)
+            XCTAssertLessThanOrEqual(pulse.haloRadius, GlassPillMetrics.disc / 2 + 0.0001, "never past the disc")
+            lastRadius = pulse.haloRadius
+            lastAlpha = pulse.haloAlpha
+        }
+
+        // Another duration keeps the same shape.
+        let slow = try XCTUnwrap(Mark.absorptionPulse(elapsed: 0.5, reduceMotion: false, duration: 1))
+        XCTAssertEqual(slow.ringScale, 1.24, accuracy: 0.0001)
+        XCTAssertNil(Mark.absorptionPulse(elapsed: 0.1, reduceMotion: false, duration: 0))
+    }
+
+    func testAbsorptionPulseHoldsStillUnderReduceMotion() {
+        for elapsed in [0, 0.05, 0.125, 0.2, 0.25] {
+            XCTAssertNil(GlassPillProcessingMark.absorptionPulse(elapsed: elapsed, reduceMotion: true))
+        }
+        // No pulse: exactly the mark at rest.
+        XCTAssertEqual(GlassPillProcessingMark.absorptionDots(nil), GlassPillProcessingMark.resonantDots())
+        XCTAssertEqual(
+            GlassPillProcessingMark.absorptionDots(.rest),
+            GlassPillProcessingMark.resonantDots()
+        )
+    }
+
+    func testAbsorptionPulseMovesTheSixOutAndSwellsTheCentre() throws {
+        let rest = GlassPillProcessingMark.resonantDots()
+        XCTAssertEqual(rest.count, 7, "the 1 + 6 mark")
+        let peak = try XCTUnwrap(GlassPillProcessingMark.absorptionPulse(elapsed: 0.125, reduceMotion: false))
+        let dots = GlassPillProcessingMark.absorptionDots(peak)
+        XCTAssertEqual(dots.count, rest.count)
+
+        // The centre dot stays put and swells by ×1.12.
+        XCTAssertEqual(dots[0].centre, .zero)
+        XCTAssertEqual(dots[0].radius, rest[0].radius * 1.12, accuracy: 0.0001)
+        // The six keep their size and step out to ×1.24 of their radius.
+        for index in 1..<rest.count {
+            XCTAssertEqual(dots[index].radius, rest[index].radius, accuracy: 0.0001)
+            XCTAssertEqual(dots[index].opacity, rest[index].opacity, accuracy: 0.0001)
+            let before = hypot(rest[index].centre.x, rest[index].centre.y)
+            let after = hypot(dots[index].centre.x, dots[index].centre.y)
+            XCTAssertEqual(after, before * 1.24, accuracy: 0.0001)
+            // Even at the top of the beat the mark stays inside its disc.
+            XCTAssertLessThanOrEqual(after + dots[index].radius, GlassPillMetrics.disc / 2 + 0.0001)
+        }
     }
 }

@@ -33,6 +33,9 @@ final class ContactNameStore {
     private(set) var importedNames: [String] = [] {
         didSet { onVocabularyTermsChanged?() }
     }
+    /// Folded first names and nicknames (>= 2 letters) used only to corroborate
+    /// active-pane recipient detection (never pushed into acoustic CTC boost).
+    private(set) var knownFirstNames: Set<String> = []
     private(set) var lastImportedAt: Date?
 
     @ObservationIgnored var onVocabularyTermsChanged: VocabularyTermsObserver?
@@ -42,6 +45,7 @@ final class ContactNameStore {
 
     private struct Snapshot: Codable {
         let names: [String]
+        let firstNames: [String]?
         let importedAt: Date
     }
 
@@ -69,26 +73,30 @@ final class ContactNameStore {
             throw ImportError.accessDenied
         }
 
-        let names = try await Task.detached(priority: .userInitiated) {
-            try Self.fetchNames(from: store)
+        let fetched = try await Task.detached(priority: .userInitiated) {
+            try Self.fetchNamesAndFirstNames(from: store)
         }.value
 
-        importedNames = names
+        importedNames = fetched.names
+        knownFirstNames = fetched.firstNames
         lastImportedAt = Date()
         persistToDisk()
-        log.info("Imported \(names.count, privacy: .public) contact names")
-        return names.count
+        log.info("Imported \(fetched.names.count, privacy: .public) contact names")
+        return fetched.names.count
     }
 
     func clear() {
         importedNames = []
+        knownFirstNames = []
         lastImportedAt = nil
         try? FileManager.default.removeItem(at: storeURL)
     }
 
     // MARK: - Name shaping
 
-    nonisolated private static func fetchNames(from store: CNContactStore) throws -> [String] {
+    nonisolated private static func fetchNamesAndFirstNames(
+        from store: CNContactStore
+    ) throws -> (names: [String], firstNames: Set<String>) {
         let keys: [CNKeyDescriptor] = [
             CNContactGivenNameKey as CNKeyDescriptor,
             CNContactFamilyNameKey as CNKeyDescriptor,
@@ -99,6 +107,7 @@ final class ContactNameStore {
         request.unifyResults = true
 
         var rawNames: [String] = []
+        var rawFirstNames: [String] = []
         try store.enumerateContacts(with: request) { contact, _ in
             rawNames.append(contentsOf: candidateNames(
                 given: contact.givenName,
@@ -106,8 +115,29 @@ final class ContactNameStore {
                 nickname: contact.nickname,
                 organization: contact.organizationName
             ))
+            rawFirstNames.append(contact.givenName)
+            rawFirstNames.append(contact.nickname)
         }
-        return normalizedNames(rawNames)
+        return (
+            names: normalizedNames(rawNames),
+            firstNames: normalizedFirstNames(rawFirstNames)
+        )
+    }
+
+    nonisolated static func normalizedFirstNames(_ rawFirstNames: [String]) -> Set<String> {
+        var result = Set<String>()
+        for raw in rawFirstNames {
+            for part in raw.split(whereSeparator: \.isWhitespace) {
+                let canonical = String(part)
+                    .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                    .lowercased()
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard canonical.count >= 2, canonical.contains(where: \.isLetter) else { continue }
+                result.insert(canonical)
+                if result.count >= 1_000 { return result }
+            }
+        }
+        return result
     }
 
     /// Which spellable strings a single contact contributes. Full names are
@@ -165,11 +195,26 @@ final class ContactNameStore {
             return
         }
         importedNames = snapshot.names
+        if let firstNames = snapshot.firstNames {
+            knownFirstNames = Self.normalizedFirstNames(firstNames)
+        } else {
+            // Backfill first-name corroboration set from persisted full names.
+            knownFirstNames = Self.normalizedFirstNames(
+                snapshot.names.compactMap { name in
+                    let parts = name.split(whereSeparator: \.isWhitespace)
+                    return parts.count >= 2 ? String(parts[0]) : nil
+                }
+            )
+        }
         lastImportedAt = snapshot.importedAt
     }
 
     private func persistToDisk() {
-        let snapshot = Snapshot(names: importedNames, importedAt: lastImportedAt ?? Date())
+        let snapshot = Snapshot(
+            names: importedNames,
+            firstNames: Array(knownFirstNames).sorted(),
+            importedAt: lastImportedAt ?? Date()
+        )
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         do {
             try data.write(to: storeURL, options: [.atomic])

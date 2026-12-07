@@ -102,6 +102,9 @@ export function modelSupportsLanguage(m: SpeechModelLike, lang: string | null | 
 }
 
 const usable = (m: SpeechModelLike) => !m.unavailableReason;
+const COHERE2_NANO_IDS = new Set(["cohere-transcribe-2-nano-q8", "cohere2Nano"]);
+const COHERE2_LARGE_IDS = new Set(["cohere-transcribe-2-q8", "cohere2"]);
+const cohere2Bonus = (id: string) => (COHERE2_NANO_IDS.has(id) ? 36 : COHERE2_LARGE_IDS.has(id) ? 34 : 0);
 
 function makerOf(m: SpeechModelLike): string {
   if (m.maker) return m.maker.toLowerCase();
@@ -121,6 +124,8 @@ export function fitScore(m: SpeechModelLike, lang: string | null | undefined): n
   if (isBeta(m)) score -= 30;
   if (m.isDownloaded) score += 8;
   if (m.isDefault) score += 2;
+  const c2 = cohere2Bonus(m.id);
+  if (c2 > 0) return score + c2;
   switch (group) {
     case "english":
       if (isEnglishOnly(m)) score += 20;
@@ -144,20 +149,24 @@ export function fitScore(m: SpeechModelLike, lang: string | null | undefined): n
   return score;
 }
 
+function englishReason(m: SpeechModelLike): string {
+  if (COHERE2_NANO_IDS.has(m.id)) return "Fast, accurate English with auto-detect and 10 ms timings.";
+  if (COHERE2_LARGE_IDS.has(m.id)) return "Highest-accuracy English with auto-detect and 10 ms timings.";
+  if (isEnglishOnly(m) && isStreaming(m)) return "Built for English and writes as you speak, with the lowest lag.";
+  if (isEnglishOnly(m)) return "Tuned for English only, so it’s fast and precise.";
+  return byPlatform("Fast, accurate English on the Neural Engine.", "Fast, accurate English, right on your PC.");
+}
+
 function reasonFor(m: SpeechModelLike, lang: string | null | undefined): string {
   const label = languageLabel(lang);
   const n = languageCount(m);
   let why: string;
   switch (languageGroup(lang)) {
     case "english":
-      why = isEnglishOnly(m) && isStreaming(m)
-        ? "Built for English and writes as you speak, with the lowest lag."
-        : isEnglishOnly(m)
-          ? "Tuned for English only, so it’s fast and precise."
-          : byPlatform("Fast, accurate English on the Neural Engine.", "Fast, accurate English, right on your PC.");
+      why = englishReason(m);
       break;
     case "european":
-      why = `Strong ${label} accuracy${n > 1 ? `, with ${n} European languages covered` : ""}.`;
+      why = `Strong ${label} accuracy${n > 1 ? `, with ${n} languages covered` : ""}.`;
       break;
     case "global":
       why = `Understands ${label}${n > 1 ? ` among ${n} languages` : ""}, including Asian and Middle Eastern languages.`;
@@ -218,13 +227,7 @@ function rank<M extends SpeechModelLike>(models: M[], score: (m: M) => number) {
   return models
     .map((m, i) => ({ m, i, s: score(m) }))
     .filter((x) => x.s > -Infinity)
-    .sort(
-      (a, b) =>
-        Number(isBeta(a.m)) - Number(isBeta(b.m))
-        || b.s - a.s
-        || Number(b.m.isDownloaded) - Number(a.m.isDownloaded)
-        || a.i - b.i,
-    );
+    .sort((a, b) => Number(isBeta(a.m)) - Number(isBeta(b.m)) || b.s - a.s || Number(b.m.isDownloaded) - Number(a.m.isDownloaded) || a.i - b.i);
 }
 
 function recommend<M extends SpeechModelLike>(
@@ -257,25 +260,17 @@ function recommend<M extends SpeechModelLike>(
 }
 
 /** The best dictation model for the spoken language (and any primed languages), or null when none covers it. */
-export function recommendDictationModel<M extends DictationModel>(
-  models: M[],
-  activeLanguage: string | null | undefined,
-  primedLanguages?: readonly string[] | null,
-): Recommendation<M> | null {
-  return recommend(models, activeLanguage, primedLanguages);
-}
+export const recommendDictationModel = <M extends DictationModel>(
+  models: M[], activeLanguage: string | null | undefined, primedLanguages?: readonly string[] | null,
+): Recommendation<M> | null => recommend(models, activeLanguage, primedLanguages);
 
 /** Older name for {@link recommendDictationModel}. */
 export const recommendDictationModels = recommendDictationModel;
 
 /** The best meeting transcription model for the spoken language (and any primed languages), or null when none covers it. */
-export function recommendMeetingModel<M extends MeetingModel>(
-  models: M[],
-  activeLanguage: string | null | undefined,
-  primedLanguages?: readonly string[] | null,
-): Recommendation<M> | null {
-  return recommend(models, activeLanguage, primedLanguages);
-}
+export const recommendMeetingModel = <M extends MeetingModel>(
+  models: M[], activeLanguage: string | null | undefined, primedLanguages?: readonly string[] | null,
+): Recommendation<M> | null => recommend(models, activeLanguage, primedLanguages);
 
 /** One plain sentence when `model` can't handle the language you'll speak next or a
  *  language you primed (an English-only model with German primed, say); null when it fits. */

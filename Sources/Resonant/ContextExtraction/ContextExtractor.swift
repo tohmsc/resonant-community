@@ -17,6 +17,7 @@ final class ContextExtractor {
         var focusedFieldContent: String = ""
         var targetFingerprint: ContextTargetFingerprint? = nil
         var visibleTextSnippets: [String] = []
+        var activePaneSnippets: [String] = []
 
         var primaryCodeFile: String? {
             codeFiles.first(where: { !$0.isEmpty })
@@ -45,6 +46,19 @@ final class ContextExtractor {
         var codeFiles: [String] = []
         var slackMembers: [String] = []
         var visibleTextSnippets: [String] = []
+        var activePaneSnippets: [String] = []
+
+        init(
+            codeFiles: [String] = [],
+            slackMembers: [String] = [],
+            visibleTextSnippets: [String] = [],
+            activePaneSnippets: [String] = []
+        ) {
+            self.codeFiles = codeFiles
+            self.slackMembers = slackMembers
+            self.visibleTextSnippets = visibleTextSnippets
+            self.activePaneSnippets = activePaneSnippets
+        }
 
         var primaryCodeFile: String? {
             codeFiles.first(where: { !$0.isEmpty })
@@ -76,7 +90,10 @@ final class ContextExtractor {
 
     private struct ActiveRecipientExtractionRequest: Sendable {
         let processIdentifier: pid_t
+        let bundleId: String
         let expectedTargetFingerprint: ContextTargetFingerprint
+        let resolutionMode: ActiveRecipientResolutionMode
+        let knownFirstNames: Set<String>
     }
 
     // MARK: - Extract
@@ -178,17 +195,21 @@ final class ContextExtractor {
     /// already published by the capture session.
     func makeActiveRecipientExtractionTask(
         from app: NSRunningApplication?,
-        hot: HotContext
+        hot: HotContext,
+        knownFirstNames: Set<String> = []
     ) -> Task<ActiveRecipientContext?, Never>? {
         guard let app,
               !Self.isOwnProcess(app.processIdentifier),
-              ActiveRecipientEligibility.allows(hot: hot),
+              let resolutionMode = ActiveRecipientEligibility.resolutionMode(for: hot),
               let expectedTargetFingerprint = hot.targetFingerprint else {
             return nil
         }
         let request = ActiveRecipientExtractionRequest(
             processIdentifier: app.processIdentifier,
-            expectedTargetFingerprint: expectedTargetFingerprint
+            bundleId: hot.bundleId,
+            expectedTargetFingerprint: expectedTargetFingerprint,
+            resolutionMode: resolutionMode,
+            knownFirstNames: knownFirstNames
         )
         return Task.detached(priority: .utility) {
             Self.extractActiveRecipientContext(from: request)
@@ -203,16 +224,23 @@ final class ContextExtractor {
         windowTitle: String,
         browserURL: String
     ) async -> ColdContext {
-        guard let app, !Self.isOwnProcess(app.processIdentifier) else { return ColdContext() }
+        guard let app, !Self.isOwnProcess(app.processIdentifier), !Task.isCancelled else {
+            return ColdContext()
+        }
         let request = ColdExtractionRequest(
             processIdentifier: app.processIdentifier,
             bundleId: bundleId,
             windowTitle: windowTitle,
             browserURL: browserURL
         )
-        return await Task.detached(priority: .utility) {
+        let inner = Task.detached(priority: .utility) {
             Self.extractColdContext(from: request)
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await inner.value
+        } onCancel: {
+            inner.cancel()
+        }
     }
 
     private static func composeContext(
@@ -232,6 +260,7 @@ final class ContextExtractor {
         context.codeFiles = cold.codeFiles
         context.slackMembers = cold.slackMembers
         context.visibleTextSnippets = cold.visibleTextSnippets
+        context.activePaneSnippets = cold.activePaneSnippets
         return context
     }
 
@@ -312,13 +341,26 @@ final class ContextExtractor {
 
         if targetProfile.collectsVisibleTextSnippets {
             let focused = focusedElement(axApp: axApp)
-            cold.visibleTextSnippets = visibleTextSnippets(
-                axApp: axApp,
+            let surface = SurfaceClassifier.classify(
+                appName: nil,
+                bundleId: request.bundleId,
+                windowTitle: request.windowTitle,
+                browserURL: request.browserURL
+            )
+            let composerFrame: CGRect? = ([.chat, .email].contains(surface.kind))
+                ? focused.flatMap { frame(for: $0) }
+                : nil
+            let rootElement = focusedWindow(axApp: axApp) ?? firstWindow(axApp: axApp) ?? axApp
+            let partitioned = visibleTextSnippetsPartitioned(
+                rootElement: rootElement,
                 bundleId: request.bundleId,
                 windowTitle: request.windowTitle,
                 browserURL: request.browserURL,
-                excludedSubtreeRoot: focused
+                excludedSubtreeRoot: focused,
+                composerFrame: composerFrame
             )
+            cold.activePaneSnippets = partitioned.activePane
+            cold.visibleTextSnippets = partitioned.background
         }
 
         return cold
@@ -349,13 +391,28 @@ final class ContextExtractor {
         )
     }
 
+    private static let electronChatBundles: Set<String> = [
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "ru.keepcoder.telegram",
+        "org.whispersystems.signal-desktop",
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "net.whatsapp.whatsapp",
+    ]
+
     private static func extractActiveRecipientContext(
         from request: ActiveRecipientExtractionRequest
     ) -> ActiveRecipientContext? {
         guard !Task.isCancelled else { return nil }
-        let deadline = DispatchTime.now().uptimeNanoseconds + 220_000_000
+        let deadline = DispatchTime.now().uptimeNanoseconds + 450_000_000
         let axApp = AXUIElementCreateApplication(request.processIdentifier)
-        guard let focused = focusedElement(axApp: axApp),
+        var maybeFocused = focusedElement(axApp: axApp)
+        if maybeFocused == nil, electronChatBundles.contains(request.bundleId.lowercased()) {
+            AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            maybeFocused = focusedElement(axApp: axApp)
+        }
+        guard let focused = maybeFocused,
               activeRecipientFingerprint(
                 for: focused,
                 expected: request.expectedTargetFingerprint
@@ -374,15 +431,16 @@ final class ContextExtractor {
             copyStringAttribute(focused, kAXHelpAttribute as CFString),
         ].compactMap { $0 }
         guard ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
-            attributes: focusedSemantics
+            attributes: focusedSemantics,
+            mode: request.resolutionMode
         ) else {
             return nil
         }
 
         var current = focused
         var seenFrames = Set<String>()
-        var remainingNodes = 320
-        for _ in 0..<9 {
+        var remainingNodes = 640
+        for _ in 0..<15 {
             guard !Task.isCancelled,
                   DispatchTime.now().uptimeNanoseconds <= deadline,
                   remainingNodes > 0,
@@ -420,7 +478,9 @@ final class ContextExtractor {
             guard let recipient = ActiveRecipientResolver.resolve(
                 scopeFrame: scopeFrame,
                 composerFrame: composerFrame,
-                evidence: evidence
+                evidence: evidence,
+                mode: request.resolutionMode,
+                knownFirstNames: request.knownFirstNames
             ) else {
                 continue
             }
@@ -457,10 +517,10 @@ final class ContextExtractor {
     ) -> Bool {
         guard scopeFrame.width >= 220,
               scopeFrame.height >= 180,
-              scopeFrame.width <= 1_200,
-              scopeFrame.height <= 1_200,
+              scopeFrame.width <= 2_800,
+              scopeFrame.height <= 2_800,
               scopeFrame.width >= composerFrame.width * 0.85,
-              scopeFrame.width <= max(composerFrame.width * 2.4, 560),
+              scopeFrame.width <= max(composerFrame.width * 3.0, 720),
               scopeFrame.contains(CGPoint(x: composerFrame.midX, y: composerFrame.midY))
         else {
             return false
@@ -491,7 +551,7 @@ final class ContextExtractor {
             let item = queue[index]
             index += 1
             remainingNodes -= 1
-            guard item.depth <= 7 else { continue }
+            guard item.depth <= 12 else { continue }
             if CFEqual(item.element, focused) {
                 continue
             }
@@ -533,7 +593,7 @@ final class ContextExtractor {
                 evidence.append(contentsOf: batch.evidence)
             }
 
-            guard item.depth < 7,
+            guard item.depth < 12,
                   !Task.isCancelled,
                   let children = copyElementArrayAttribute(
                       item.element,
@@ -935,59 +995,192 @@ final class ContextExtractor {
         kAXStaticTextRole, "AXButton", "AXHeading", "AXLink", "AXCell", "AXMenuItem"
     ]
 
-    private static func visibleTextSnippets(
-        axApp: AXUIElement,
+    private static func focusedWindow(axApp: AXUIElement) -> AXUIElement? {
+        copyElementAttribute(axApp, kAXFocusedWindowAttribute as CFString)
+            ?? copyElementAttribute(axApp, kAXMainWindowAttribute as CFString)
+    }
+
+    private static func firstWindow(axApp: AXUIElement) -> AXUIElement? {
+        var windows: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windows) == .success,
+              let windowList = windows as? [AXUIElement] else {
+            return nil
+        }
+        return windowList.first
+    }
+
+    private static func conversationPaneRoot(
+        from focused: AXUIElement?,
+        composerFrame: CGRect?
+    ) -> AXUIElement? {
+        guard let focused, let composerFrame else { return nil }
+        let maxPaneWidth = max(composerFrame.width * 1.6, 800)
+        let center = CGPoint(x: composerFrame.midX, y: composerFrame.midY)
+        var current = focused
+        var bestPane: AXUIElement?
+        for _ in 0..<6 {
+            guard !Task.isCancelled,
+                  let parent = copyElementAttribute(current, kAXParentAttribute as CFString) else {
+                break
+            }
+            current = parent
+            if let f = frame(for: parent),
+               f.width >= 220,
+               f.height >= 180,
+               f.width <= maxPaneWidth,
+               f.contains(center) {
+                bestPane = parent
+            }
+        }
+        return bestPane
+    }
+
+    private static func snippetText(
+        for element: AXUIElement,
+        bundleId: String,
+        windowTitle: String,
+        browserURL: String
+    ) -> String? {
+        var role: AnyObject?
+        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
+        guard let roleStr = role as? String, snippetRoles.contains(roleStr) else {
+            return nil
+        }
+
+        let text: String? = {
+            var value: AnyObject?
+            if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
+               let str = value as? String, !str.isEmpty {
+                return str
+            }
+            var title: AnyObject?
+            if AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &title) == .success,
+               let str = title as? String, !str.isEmpty {
+                return str
+            }
+            return nil
+        }()
+
+        guard let text,
+              text.count >= 2,
+              AccessibilityPlaceholderFilter.shouldKeepVisibleSnippet(
+                text,
+                bundleID: bundleId,
+                windowTitle: windowTitle,
+                browserURL: browserURL
+              ) else {
+            return nil
+        }
+        return String(text.prefix(500))
+    }
+
+    private static func visibleTextSnippetsPartitioned(
+        rootElement: AXUIElement,
         bundleId: String,
         windowTitle: String,
         browserURL: String,
-        excludedSubtreeRoot: AXUIElement?
-    ) -> [String] {
-        var snippets: [String] = []
-        var seen = Set<String>()
+        excludedSubtreeRoot: AXUIElement?,
+        composerFrame: CGRect?
+    ) -> (activePane: [String], background: [String]) {
+        let deadline = DispatchTime.now().uptimeNanoseconds + 350_000_000
+        var activePane: [String] = []
+        var background: [String] = []
+        var seenActive = Set<String>()
+        var seenBackground = Set<String>()
 
-        walkTree(element: axApp, depth: 0, maxDepth: 4) { element in
-            guard snippets.count < 50 else { return .stop }
-            if let excludedSubtreeRoot, CFEqual(element, excludedSubtreeRoot) {
-                return .skipChildren
-            }
+        let paneRoot = conversationPaneRoot(from: excludedSubtreeRoot, composerFrame: composerFrame)
+        if let paneRoot, let composerFrame {
+            var queue: [(element: AXUIElement, depth: Int)] = [(paneRoot, 0)]
+            var index = 0
+            var remainingPaneNodes = 200
+            while index < queue.count,
+                  remainingPaneNodes > 0,
+                  activePane.count < 30,
+                  !Task.isCancelled,
+                  DispatchTime.now().uptimeNanoseconds <= deadline {
+                let item = queue[index]
+                index += 1
+                remainingPaneNodes -= 1
+                if item.depth == 0, isOwnProcess(item.element) { break }
+                if let excludedSubtreeRoot, CFEqual(item.element, excludedSubtreeRoot) { continue }
 
-            var role: AnyObject?
-            AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
-            guard let roleStr = role as? String, snippetRoles.contains(roleStr) else {
-                return .continueTraversal
-            }
-
-            let text: String? = {
-                var value: AnyObject?
-                if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
-                   let str = value as? String, !str.isEmpty {
-                    return str
-                }
-                var title: AnyObject?
-                if AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &title) == .success,
-                   let str = title as? String, !str.isEmpty {
-                    return str
-                }
-                return nil
-            }()
-
-            guard let text,
-                  text.count >= 3,
-                  AccessibilityPlaceholderFilter.shouldKeepVisibleSnippet(
-                    text,
-                    bundleID: bundleId,
+                if let snippet = snippetText(
+                    for: item.element,
+                    bundleId: bundleId,
                     windowTitle: windowTitle,
                     browserURL: browserURL
-                  )
-            else { return .continueTraversal }
-            let snippet = String(text.prefix(500))
-            if seen.insert(snippet).inserted {
-                snippets.append(snippet)
+                ) {
+                    if let elemFrame = frame(for: item.element) {
+                        if elemFrame.midX >= composerFrame.minX - 48,
+                           elemFrame.midX <= composerFrame.maxX + 48,
+                           elemFrame.width <= max(composerFrame.width * 1.4, 720),
+                           seenActive.insert(snippet).inserted {
+                            activePane.append(snippet)
+                        }
+                    } else if seenActive.insert(snippet).inserted {
+                        activePane.append(snippet)
+                    }
+                }
+
+                if item.depth < 12,
+                   let children = copyElementArrayAttribute(item.element, kAXChildrenAttribute as CFString) {
+                    for child in children.prefix(64) {
+                        queue.append((child, item.depth + 1))
+                    }
+                }
             }
-            return .continueTraversal
         }
 
-        return snippets
+        var rootQueue: [(element: AXUIElement, depth: Int)] = [(rootElement, 0)]
+        var rootIndex = 0
+        var remainingRootNodes = paneRoot == nil ? 450 : 250
+        let rootMaxDepth = 10
+        while rootIndex < rootQueue.count,
+              remainingRootNodes > 0,
+              !Task.isCancelled,
+              DispatchTime.now().uptimeNanoseconds <= deadline {
+            if let _ = composerFrame {
+                guard activePane.count < 30 || background.count < 50 else { break }
+            } else {
+                guard background.count < 50 else { break }
+            }
+            let item = rootQueue[rootIndex]
+            rootIndex += 1
+            remainingRootNodes -= 1
+            if item.depth == 0, isOwnProcess(item.element) { break }
+            if let excludedSubtreeRoot, CFEqual(item.element, excludedSubtreeRoot) { continue }
+            if let paneRoot, CFEqual(item.element, paneRoot) { continue }
+
+            if let snippet = snippetText(
+                for: item.element,
+                bundleId: bundleId,
+                windowTitle: windowTitle,
+                browserURL: browserURL
+            ) {
+                if let composerFrame,
+                   let elemFrame = frame(for: item.element),
+                   elemFrame.midX >= composerFrame.minX - 48,
+                   elemFrame.midX <= composerFrame.maxX + 48,
+                   elemFrame.width <= max(composerFrame.width * 1.4, 720) {
+                    if activePane.count < 30, seenActive.insert(snippet).inserted {
+                        activePane.append(snippet)
+                    }
+                } else if background.count < 50,
+                          snippet.count >= 3,
+                          seenBackground.insert(snippet).inserted {
+                    background.append(snippet)
+                }
+            }
+
+            if item.depth < rootMaxDepth,
+               let children = copyElementArrayAttribute(item.element, kAXChildrenAttribute as CFString) {
+                for child in children.prefix(64) {
+                    rootQueue.append((child, item.depth + 1))
+                }
+            }
+        }
+
+        return (activePane, background)
     }
 
     static func focusedElement(axApp: AXUIElement) -> AXUIElement? {

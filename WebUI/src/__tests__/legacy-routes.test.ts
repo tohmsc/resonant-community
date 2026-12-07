@@ -183,4 +183,22 @@ describe("anchors Swift and the route table name exist on their pages", () => {
     expect(revealAnchor("missing")).toBe(false);
     document.body.innerHTML = "";
   });
+
+  it("revealAnchor scrolls the nearest overflow container instead of calling scrollIntoView on the viewport", () => {
+    document.body.innerHTML = '<div id="scroller" class="content" style="overflow-y: auto"><div id="target" style="scroll-margin-top: 16px">x</div></div>';
+    const scroller = document.getElementById("scroller")!;
+    const target = document.getElementById("target")!;
+    const scrollTo = vi.fn();
+    const scrollIntoView = vi.fn();
+    scroller.scrollTop = 100;
+    scroller.scrollTo = scrollTo;
+    scroller.getBoundingClientRect = () => ({ top: 52, left: 0, right: 800, bottom: 752, width: 800, height: 700, x: 0, y: 52, toJSON: () => ({}) } as DOMRect);
+    target.getBoundingClientRect = () => ({ top: 400, left: 0, right: 720, bottom: 782, width: 720, height: 382, x: 0, y: 400, toJSON: () => ({}) } as DOMRect);
+    target.scrollIntoView = scrollIntoView;
+
+    expect(revealAnchor("target")).toBe(true);
+    expect(scrollTo).toHaveBeenCalledWith({ top: 432, behavior: "smooth" });
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    document.body.innerHTML = "";
+  });
 });

@@ -42,6 +42,22 @@ final class SentryManager {
     private(set) var diagnosticsUserID: String?
     private var hasLoggedMissingConfiguration = false
 
+    private struct DevTelemetrySelfTestError: LocalizedError {
+        var errorDescription: String? { "Manual dev telemetry self-test exception" }
+    }
+
+    var isSentryConfigured: Bool {
+        isConfigured
+    }
+
+    static var hasConfiguredDSN: Bool {
+        SentryRuntimeConfiguration.from(infoDictionary: Bundle.main.infoDictionary) != nil
+    }
+
+    static var configuredProject: String? {
+        SentryRuntimeConfiguration.from(infoDictionary: Bundle.main.infoDictionary)?.project
+    }
+
     private init() {}
 
     // MARK: - Setup
@@ -158,10 +174,27 @@ final class SentryManager {
     }
 
     func captureException(_ error: Error, context: [String: Any] = [:]) {
-        guard shouldCaptureDiagnostics else { return }
+        let deliveredRemotely = shouldCaptureDiagnostics
+        let mirrorLocally = !settings.hipaaMode
+            && LocalTelemetryMirror.shared.isEnabledForCurrentRuntime(hipaaMode: settings.hipaaMode)
+        guard deliveredRemotely || mirrorLocally else { return }
         guard !SentryDiagnosticsSanitizer.shouldDropCapturedException(error, context: context) else {
             return
         }
+        if mirrorLocally {
+            let mirrorContext = diagnosticContext(for: error, extras: context)
+            let scrubbedMirror = AnalyticsEventSanitizer.sanitizedProperties(
+                SentryDiagnosticsSanitizer.sanitizeDictionary(mirrorContext)
+            )
+            LocalTelemetryMirror.shared.record(
+                channel: "sentry_error",
+                name: String(reflecting: type(of: error)),
+                environment: AppRuntime.appEnvironment,
+                deliveredRemotely: deliveredRemotely,
+                properties: scrubbedMirror
+            )
+        }
+        guard deliveredRemotely else { return }
         SentrySDK.capture(error: error) { scope in
             for (key, value) in context {
                 scope.setExtra(value: value, key: key)
@@ -170,8 +203,26 @@ final class SentryManager {
     }
 
     func captureMessage(_ message: String, level: SentryLevel = .info, context: [String: Any] = [:]) {
-        guard shouldCaptureDiagnostics else { return }
+        let deliveredRemotely = shouldCaptureDiagnostics
+        let mirrorLocally = !settings.hipaaMode
+            && LocalTelemetryMirror.shared.isEnabledForCurrentRuntime(hipaaMode: settings.hipaaMode)
+        guard deliveredRemotely || mirrorLocally else { return }
         let sanitizedMessage = SentryDiagnosticsSanitizer.sanitizeFreeformText(message)
+        if mirrorLocally {
+            var mirrorContext = context
+            mirrorContext["level"] = Self.sentryLevelLabel(level)
+            let scrubbedMirror = AnalyticsEventSanitizer.sanitizedProperties(
+                SentryDiagnosticsSanitizer.sanitizeDictionary(mirrorContext)
+            )
+            LocalTelemetryMirror.shared.record(
+                channel: "sentry_message",
+                name: sanitizedMessage,
+                environment: AppRuntime.appEnvironment,
+                deliveredRemotely: deliveredRemotely,
+                properties: scrubbedMirror
+            )
+        }
+        guard deliveredRemotely else { return }
         SentrySDK.capture(message: sanitizedMessage) { scope in
             scope.setLevel(level)
             for (key, value) in context {
@@ -180,10 +231,68 @@ final class SentryManager {
         }
     }
 
+    @discardableResult
+    func captureDevSelfTestEvent() -> Bool {
+        guard AppRuntime.appEnvironment == .development else { return false }
+        captureMessage(
+            "dev_telemetry_self_test",
+            level: .info,
+            context: [
+                "self_test": true,
+                "app_environment": AppRuntime.appEnvironment.rawValue,
+            ]
+        )
+        guard shouldCaptureDiagnostics else { return false }
+        SentrySDK.flush(timeout: 2.0)
+        return true
+    }
+
+    @discardableResult
+    func captureDevSelfTestException() -> Bool {
+        guard AppRuntime.appEnvironment == .development else { return false }
+        captureException(
+            DevTelemetrySelfTestError(),
+            context: [
+                "self_test": true,
+                "source": "DevDiagnosticsMenu",
+                "app_environment": AppRuntime.appEnvironment.rawValue,
+            ]
+        )
+        guard shouldCaptureDiagnostics else { return false }
+        SentrySDK.flush(timeout: 2.0)
+        return true
+    }
+
+    #if DEBUG
+    func triggerDevTestCrash() {
+        guard AppRuntime.appEnvironment == .development else { return }
+        SentrySDK.crash()
+    }
+    #endif
+
     // MARK: - Breadcrumbs
 
     func addBreadcrumb(category: String, message: String, level: SentryLevel = .info, data: [String: Any]? = nil) {
-        guard shouldCaptureDiagnostics else { return }
+        let deliveredRemotely = shouldCaptureDiagnostics
+        let mirrorLocally = !settings.hipaaMode
+            && LocalTelemetryMirror.shared.isEnabledForCurrentRuntime(hipaaMode: settings.hipaaMode)
+        guard deliveredRemotely || mirrorLocally else { return }
+        if mirrorLocally {
+            var mirrorContext = data ?? [:]
+            mirrorContext["category"] = category
+            mirrorContext["level"] = Self.sentryLevelLabel(level)
+            let scrubbedMirror = AnalyticsEventSanitizer.sanitizedProperties(
+                SentryDiagnosticsSanitizer.sanitizeDictionary(mirrorContext)
+            )
+            LocalTelemetryMirror.shared.record(
+                channel: "sentry_breadcrumb",
+                name: "\(category).\(message)",
+                environment: AppRuntime.appEnvironment,
+                deliveredRemotely: deliveredRemotely,
+                properties: scrubbedMirror
+            )
+        }
+        guard deliveredRemotely else { return }
         let crumb = Breadcrumb(level: level, category: category)
         crumb.message = message
         crumb.data = data
@@ -346,9 +455,13 @@ final class SentryManager {
         let extendedTelemetry = settings.effectiveExtendedTelemetryEnabled
         let labsAllIndicators = settings.labsAllIndicatorsEnabled
         let labsClearGlassPill = settings.glassPillClearGlass
+        let labsGlassCircle = settings.glassCircleEnabled
         let labsLiveFieldStreaming = settings.liveFieldStreamingEnabled
+        let labsMeetingTags = settings.labsMeetingTagsEnabled
+        let labsSmartAutoStop = settings.labsSmartAutoStopEnabled
         let dictationIndicatorStyle = settings.dictationIndicatorStyle.rawValue
         let bottomPillLayout = settings.bottomPillLayout.rawValue
+        let glassPillForm = settings.glassPillForm.rawValue
         let meetingIndicatorStyle = settings.meetingIndicatorStyle.rawValue
 
         SentrySDK.configureScope { scope in
@@ -369,17 +482,25 @@ final class SentryManager {
             if extendedTelemetry {
                 scope.setTag(value: labsAllIndicators ? "true" : "false", key: "labs_all_indicators")
                 scope.setTag(value: labsClearGlassPill ? "true" : "false", key: "labs_clear_glass_pill")
+                scope.setTag(value: labsGlassCircle ? "true" : "false", key: "labs_glass_circle")
                 scope.setTag(value: labsLiveFieldStreaming ? "true" : "false", key: "labs_live_field_streaming")
+                scope.setTag(value: labsMeetingTags ? "true" : "false", key: "labs_meeting_tags")
+                scope.setTag(value: labsSmartAutoStop ? "true" : "false", key: "labs_smart_auto_stop")
                 scope.setTag(value: dictationIndicatorStyle, key: "dictation_indicator_style")
                 scope.setTag(value: bottomPillLayout, key: "bottom_pill_layout")
+                scope.setTag(value: glassPillForm, key: "glass_pill_form")
                 scope.setTag(value: meetingIndicatorStyle, key: "meeting_indicator_style")
             } else {
                 for key in [
                     "labs_all_indicators",
                     "labs_clear_glass_pill",
+                    "labs_glass_circle",
                     "labs_live_field_streaming",
+                    "labs_meeting_tags",
+                    "labs_smart_auto_stop",
                     "dictation_indicator_style",
                     "bottom_pill_layout",
+                    "glass_pill_form",
                     "meeting_indicator_style",
                 ] {
                     scope.removeTag(key: key)
@@ -388,6 +509,18 @@ final class SentryManager {
             if let sentryProject {
                 scope.setTag(value: sentryProject, key: "sentry_project")
             }
+        }
+    }
+
+    private static func sentryLevelLabel(_ level: SentryLevel) -> String {
+        switch level {
+        case .none: "none"
+        case .debug: "debug"
+        case .info: "info"
+        case .warning: "warning"
+        case .error: "error"
+        case .fatal: "fatal"
+        @unknown default: "unknown"
         }
     }
 
@@ -544,6 +677,15 @@ enum SentryDiagnosticsSanitizer {
 
     static func sanitizeExceptionValue(_ input: String) -> String {
         sanitizeText(input, aggressivelyRedactFreeformText: true)
+    }
+
+    static func sanitizeDictionary(_ input: [String: Any]) -> [String: Any] {
+        var result: [String: Any] = [:]
+        result.reserveCapacity(input.count)
+        for (key, value) in input {
+            result[key] = scrubValue(value, forKey: key)
+        }
+        return result
     }
 
     private static func scrubValue(_ value: Any?, forKey key: String) -> Any? {

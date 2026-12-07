@@ -138,6 +138,8 @@ export interface ItemMenuActions {
   onNewFolder: (item: FeedItem) => void;
   onEditTags: (item: FeedItem) => void;
   onAutoTag?: (item: FeedItem) => void;
+  showTags?: boolean;
+  appleNotes?: { synced: boolean; copied?: boolean; busy?: boolean; onSelect: () => void };
   onDelete?: (item: FeedItem) => void;
 }
 
@@ -237,6 +239,7 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
             {
               type: "item" as const,
               label: "Remove from Project",
+              icon: <Icons.x />,
               onSelect: () => { void call("org.removeFromFolder", { itemId: item.id, folderId: current }); },
             },
           ]
@@ -249,19 +252,21 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
       icon: <Icons.folder />,
       entries: moveEntries,
     });
-    entries.push({
-      type: "item",
-      label: item.tags?.length ? "Tags…" : "Add Tags…",
-      icon: <Icons.tag />,
-      onSelect: () => actions.onEditTags(item),
-    });
-    if (actions.onAutoTag) {
+    if (actions.showTags !== false) {
       entries.push({
         type: "item",
-        label: "Auto-Tag from Notes",
+        label: item.tags?.length ? "Tags…" : "Add Tags…",
         icon: <Icons.tag />,
-        onSelect: () => actions.onAutoTag!(item),
+        onSelect: () => actions.onEditTags(item),
       });
+      if (actions.onAutoTag) {
+        entries.push({
+          type: "item",
+          label: "Auto-Tag from Notes",
+          icon: <Icons.tag />,
+          onSelect: () => actions.onAutoTag!(item),
+        });
+      }
     }
     entries.push({ type: "separator" });
     entries.push({
@@ -294,6 +299,16 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
         label: `Show in ${fileManagerName()}`,
         icon: <Icons.folder />,
         onSelect: () => { void call("meetings.revealFile", { id: item.id }); },
+      });
+    }
+    if (actions.appleNotes && !isWindowsPlatform()) {
+      const { synced, copied, busy, onSelect } = actions.appleNotes;
+      entries.push({
+        type: "item",
+        label: copied ? "Backed up to Apple Notes" : synced ? "Open in Apple Notes" : "Back up to Apple Notes",
+        icon: copied ? <Icons.check /> : <Icons.note />,
+        disabled: busy,
+        onSelect,
       });
     }
     if (actions.onDelete) {
@@ -356,6 +371,7 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
       entries.push({
         type: "item",
         label: actions.expanded ? "Collapse" : "Expand",
+        icon: <Icons.chevDown />,
         onSelect: () => actions.onExpandToggle!(item),
       });
     }
@@ -403,6 +419,7 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
       entries.push({
         type: "item",
         label: actions.expanded ? "Collapse" : "Expand",
+        icon: <Icons.chevDown />,
         onSelect: () => actions.onExpandToggle!(item),
       });
     }
@@ -434,6 +451,8 @@ export function ItemMenu({
   onNewFolder,
   onEditTags,
   onAutoTag,
+  showTags,
+  appleNotes,
   onDelete,
   onOpenNotes,
   onOpenTranscript,
@@ -449,6 +468,8 @@ export function ItemMenu({
   onNewFolder: () => void;
   onEditTags: () => void;
   onAutoTag?: () => void;
+  showTags?: boolean;
+  appleNotes?: { synced: boolean; copied?: boolean; busy?: boolean; onSelect: () => void };
   onDelete?: (item: FeedItem) => void;
   onOpenNotes?: (item: FeedItem) => void;
   onOpenTranscript?: (item: FeedItem) => void;
@@ -463,6 +484,8 @@ export function ItemMenu({
     onNewFolder: () => onNewFolder(),
     onEditTags: () => onEditTags(),
     onAutoTag: onAutoTag ? () => onAutoTag() : undefined,
+    showTags,
+    appleNotes,
     onDelete,
     onOpenNotes,
     onOpenTranscript,

@@ -29,6 +29,9 @@ final class DictationManager {
 
     let streaming = DictationStreamingController()
     private var captureTranscriber: (any Transcriber)?
+    private var fallbackCaptureTranscriber: (any Transcriber)?
+    private var requestedFallbackModelID: String?
+    private(set) var isWaitingForModelAtStop = false
     private var captureLanguage: String?
     private let audioRecorder: AudioRecorder
     private let modelRegistry: ModelRegistry
@@ -98,6 +101,22 @@ final class DictationManager {
         }.value
     }
 
+    var currentCaptureModelID: String? {
+        captureTranscriber?.id
+    }
+
+    var currentFallbackModelOption: ModelSwitchFallbackOption? {
+        guard let fallback = fallbackCaptureTranscriber,
+              fallback.isLoaded || fallback.isDownloaded else {
+            return nil
+        }
+        return ModelSwitchFallbackOption(
+            id: fallback.id,
+            name: ModelSwitchPolicy.cleanName(fallback.displayName),
+            isLoaded: fallback.isLoaded
+        )
+    }
+
     /// Lets in-flight dictation respect a live language switch (e.g. clicking
     /// the bottom pill language chip while recording before release/transcribe).
     func updateCaptureLanguageIfRecording(_ language: String) {
@@ -105,6 +124,58 @@ final class DictationManager {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return }
         captureLanguage = trimmed
+    }
+
+    /// Switches the model assigned to the active recording while keeping a
+    /// previously loaded model pinned as an instant fallback if the new model
+    /// needs warm-up at stop time.
+    func switchCaptureModelIfRecording(to newModel: any Transcriber) {
+        guard activePipeline == nil,
+              let current = captureTranscriber,
+              current.id != newModel.id else {
+            return
+        }
+        if let existingFallback = fallbackCaptureTranscriber,
+           existingFallback.id == newModel.id {
+            fallbackCaptureTranscriber = current.isLoaded || current.isDownloaded ? current : nil
+            if fallbackCaptureTranscriber == nil {
+                modelRegistry.releaseAfterUse(current)
+            }
+            captureTranscriber = existingFallback
+        } else {
+            if let existingFallback = fallbackCaptureTranscriber {
+                if !existingFallback.isLoaded && current.isLoaded {
+                    modelRegistry.releaseAfterUse(existingFallback)
+                    fallbackCaptureTranscriber = current
+                } else {
+                    modelRegistry.releaseAfterUse(current)
+                }
+            } else if current.isLoaded || current.isDownloaded {
+                fallbackCaptureTranscriber = current
+            } else {
+                modelRegistry.releaseAfterUse(current)
+            }
+            modelRegistry.retainForUse(newModel)
+            captureTranscriber = newModel
+        }
+        _ = streaming.cancel()
+        audioRecorder.prepareStreamingCapture(enabled: false)
+    }
+
+    /// Wakes a stop-time model wait and switches transcription immediately to
+    /// `id` (usually the already-loaded fallback model).
+    func requestFallbackTranscriber(id: String) {
+        requestedFallbackModelID = id
+    }
+
+    func setCaptureModelForTesting(_ model: any Transcriber) {
+        releaseCaptureModel()
+        captureTranscriber = model
+        modelRegistry.retainForUse(model)
+    }
+
+    func releaseCaptureModelForTesting() {
+        releaseCaptureModel()
     }
 
     // MARK: - Recording
@@ -159,6 +230,7 @@ final class DictationManager {
     func stopAndTranscribe(
         targetApplication: NSRunningApplication?,
         preloadedHotContext: Task<ContextExtractor.HotContext, Never>? = nil,
+        preloadedColdContext: Task<ContextExtractor.ColdContext, Never>? = nil,
         activeRecipientContext: ActiveRecipientContext? = nil,
         fallbackSelectedText: String? = nil,
         fallbackSelectedRange: SelectionRange? = nil,
@@ -180,6 +252,7 @@ final class DictationManager {
             try await performStopAndTranscribe(
                 targetApplication: targetApplication,
                 preloadedHotContext: preloadedHotContext,
+                preloadedColdContext: preloadedColdContext,
                 activeRecipientContext: activeRecipientContext,
                 fallbackSelectedText: fallbackSelectedText,
                 fallbackSelectedRange: fallbackSelectedRange,
@@ -228,6 +301,7 @@ final class DictationManager {
             try await performStopAndTranscribe(
                 targetApplication: targetApplication,
                 preloadedHotContext: nil,
+                preloadedColdContext: nil,
                 activeRecipientContext: nil,
                 fallbackSelectedText: nil,
                 fallbackSelectedRange: nil,
@@ -260,6 +334,7 @@ final class DictationManager {
     private func performStopAndTranscribe(
         targetApplication: NSRunningApplication?,
         preloadedHotContext: Task<ContextExtractor.HotContext, Never>?,
+        preloadedColdContext: Task<ContextExtractor.ColdContext, Never>?,
         activeRecipientContext: ActiveRecipientContext?,
         fallbackSelectedText: String?,
         fallbackSelectedRange: SelectionRange?,
@@ -348,11 +423,28 @@ final class DictationManager {
             SentryManager.shared.micCaptureError(captureError)
             throw captureError
         }
-        guard let transcriber = captureTranscriber ?? modelRegistry.active else {
+        guard var transcriber: any Transcriber = captureTranscriber ?? modelRegistry.active else {
             throw DictationError.noModelSelected
         }
-        modelRegistry.retainForUse(transcriber)
-        defer { modelRegistry.releaseAfterUse(transcriber) }
+        var pinnedTranscriber: any Transcriber = transcriber
+        modelRegistry.retainForUse(pinnedTranscriber)
+        defer { modelRegistry.releaseAfterUse(pinnedTranscriber) }
+
+        func applyRequestedFallbackIfNeeded() -> Bool {
+            guard let fallbackID = requestedFallbackModelID else { return false }
+            requestedFallbackModelID = nil
+            let candidate = (fallbackCaptureTranscriber?.id == fallbackID ? fallbackCaptureTranscriber : nil)
+                ?? modelRegistry.all.first(where: { $0.id == fallbackID })
+            guard let candidate, candidate.isLoaded || candidate.isDownloaded else { return false }
+            if candidate.id != pinnedTranscriber.id {
+                modelRegistry.retainForUse(candidate)
+                modelRegistry.releaseAfterUse(pinnedTranscriber)
+                pinnedTranscriber = candidate
+                transcriber = candidate
+            }
+            return true
+        }
+
         // The capture was accepted while the model was still preparing (launch/
         // wake bursts or right after switching models). The audio is safely on
         // disk — join or kick the single serialized ModelRegistry preparation so
@@ -362,20 +454,36 @@ final class DictationManager {
                 _ = modelRegistry.ensureActivePreparationStarted(source: .dictationStart)
             }
             if modelRegistry.preparationState.isPreparing {
+                isWaitingForModelAtStop = true
+                defer { isWaitingForModelAtStop = false }
                 onModelWaitBegan?()
                 latencyLogger?.mark("modelWaitStart")
                 let deadline = Date().addingTimeInterval(DictationModelReadinessPolicy.stopWaitSeconds)
-                while DictationModelReadinessPolicy.shouldKeepWaiting(
-                    isLoaded: transcriber.isLoaded,
-                    isPreparing: modelRegistry.preparationState.isPreparing,
-                    now: Date(),
-                    deadline: deadline
-                ) {
+                while !Task.isCancelled {
                     try cancellationToken.check()
+                    if applyRequestedFallbackIfNeeded() {
+                        if transcriber.isLoaded {
+                            break
+                        }
+                        if !modelRegistry.preparationState.isPreparing,
+                           transcriber.isDownloaded,
+                           transcriber.id == modelRegistry.active?.id {
+                            _ = modelRegistry.ensureActivePreparationStarted(source: .dictationStart)
+                        }
+                    }
+                    guard DictationModelReadinessPolicy.shouldKeepWaiting(
+                        isLoaded: transcriber.isLoaded,
+                        isPreparing: modelRegistry.preparationState.isPreparing,
+                        now: Date(),
+                        deadline: deadline
+                    ) else {
+                        break
+                    }
                     try? await Task.sleep(nanoseconds: DictationModelReadinessPolicy.pollIntervalNanoseconds)
                 }
                 latencyLogger?.mark("modelWaitEnd")
                 try cancellationToken.check()
+                _ = applyRequestedFallbackIfNeeded()
             }
             if !transcriber.isLoaded {
                 let preparationFailed: Bool
@@ -384,16 +492,24 @@ final class DictationManager {
                 } else {
                     preparationFailed = false
                 }
-                if modelRegistry.preparationState.isPreparing || preparationFailed {
+                if modelRegistry.preparationState.isPreparing || preparationFailed || !transcriber.isDownloaded {
                     lastCaptureDiagnostics = estimatedCaptureDiagnostics
                     lastCaptureWallDurationSeconds = duration
                     if recordingRetention == .recoverable,
                        FileManager.default.fileExists(atPath: url.path) {
                         lastFailedRecordingStash = FailedRecordingStash(url: url, duration: duration)
                     }
-                    throw TranscriberError.notLoaded
+                    throw transcriber.isDownloaded ? TranscriberError.notLoaded : TranscriberError.notDownloaded
                 }
             }
+        } else if !transcriber.isLoaded, !transcriber.isDownloaded {
+            lastCaptureDiagnostics = estimatedCaptureDiagnostics
+            lastCaptureWallDurationSeconds = duration
+            if recordingRetention == .recoverable,
+               FileManager.default.fileExists(atPath: url.path) {
+                lastFailedRecordingStash = FailedRecordingStash(url: url, duration: duration)
+            }
+            throw TranscriberError.notDownloaded
         }
         if transcriber.isLoaded {
             try cancellationToken.check()
@@ -485,7 +601,7 @@ final class DictationManager {
             // when already ready by post-processing time; otherwise it still
             // attaches to persisted metadata after paste.
             if captureRichContext && extractColdContext {
-                coldTask = Task.detached(priority: .utility) {
+                coldTask = preloadedColdContext ?? Task.detached(priority: .utility) {
                     let hot = await hotContextTask.value
                     return await extractor.extractCold(
                         from: targetApplication,
@@ -495,6 +611,7 @@ final class DictationManager {
                     )
                 }
             } else {
+                preloadedColdContext?.cancel()
                 coldTask = nil
             }
 
@@ -783,9 +900,14 @@ final class DictationManager {
 
     private func releaseCaptureModel() {
         captureLanguage = nil
+        requestedFallbackModelID = nil
         if let model = captureTranscriber {
             captureTranscriber = nil
             modelRegistry.releaseAfterUse(model)
+        }
+        if let fallback = fallbackCaptureTranscriber {
+            fallbackCaptureTranscriber = nil
+            modelRegistry.releaseAfterUse(fallback)
         }
     }
 

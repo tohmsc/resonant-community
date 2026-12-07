@@ -1,7 +1,7 @@
 import Foundation
 
 enum ProFeature: CaseIterable, Identifiable {
-    case cloudCleanup, selectionTransform, journalSummaries, memoDistillation, cloudSync, meetingSummaries, cohereModel, meetingWebhook
+    case cloudCleanup, selectionTransform, journalSummaries, memoDistillation, meetingSummaries, cohereModel, meetingWebhook
 
     var id: String {
         switch self {
@@ -9,7 +9,6 @@ enum ProFeature: CaseIterable, Identifiable {
         case .selectionTransform: "transform"
         case .journalSummaries:   "journal"
         case .memoDistillation:   "distill"
-        case .cloudSync:          "cloud_sync"
         case .meetingSummaries:   "meeting_summary"
         case .cohereModel:        "cohere_model"
         case .meetingWebhook:     "meeting_webhook"
@@ -22,7 +21,6 @@ enum ProFeature: CaseIterable, Identifiable {
         case .selectionTransform: "arrow.triangle.2.circlepath"
         case .journalSummaries:   "book.closed.fill"
         case .memoDistillation:   "text.redaction"
-        case .cloudSync:          "icloud.and.arrow.up.fill"
         case .meetingSummaries:   "person.2.wave.2.fill"
         case .cohereModel:        "waveform"
         case .meetingWebhook:     "arrow.up.forward.app.fill"
@@ -35,7 +33,6 @@ enum ProFeature: CaseIterable, Identifiable {
         case .selectionTransform: "Selection transform"
         case .journalSummaries:   "Journal summaries"
         case .memoDistillation:   "Memo distillation"
-        case .cloudSync:          "CloudSync"
         case .meetingSummaries:   "Meeting summaries"
         case .cohereModel:        "Best transcription models"
         case .meetingWebhook:     "Meeting webhooks"
@@ -48,7 +45,6 @@ enum ProFeature: CaseIterable, Identifiable {
         case .selectionTransform: "Transform"
         case .journalSummaries:   "Journal"
         case .memoDistillation:   "Distill"
-        case .cloudSync:          "Sync"
         case .meetingSummaries:   "Meeting"
         case .cohereModel:        "Models"
         case .meetingWebhook:     "Webhook"
@@ -61,7 +57,6 @@ enum ProFeature: CaseIterable, Identifiable {
         case .selectionTransform: "Rewrite highlighted text with spoken commands"
         case .journalSummaries:   "AI-generated daily summaries from your dictations"
         case .memoDistillation:   "Summarize and distill memos with custom prompts"
-        case .cloudSync:          "Sync your workspace text to your account"
         case .meetingSummaries:   "Decisions and action items after every meeting"
         case .cohereModel:        "Higher-accuracy local and cloud transcription"
         case .meetingWebhook:     "Pipe meeting events into your tools and automations"
@@ -78,8 +73,6 @@ enum ProFeature: CaseIterable, Identifiable {
             "Dictations roll up into a daily view with AI summaries and topic labels."
         case .memoDistillation:
             "Pulls action items, recaps, and key points from long voice notes."
-        case .cloudSync:
-            "Uploads your dictations, memos, and meetings so your account can search your voice workspace across devices."
         case .meetingSummaries:
             "Every recorded meeting gets a TL;DR, decisions list, and action items as soon as the call ends."
         case .cohereModel:
@@ -92,12 +85,12 @@ enum ProFeature: CaseIterable, Identifiable {
     var hasToggle: Bool {
         switch self {
         case .cloudCleanup, .selectionTransform, .journalSummaries, .meetingSummaries, .meetingWebhook: true
-        case .memoDistillation, .cloudSync, .cohereModel: false
+        case .memoDistillation, .cohereModel: false
         }
     }
 
     static var all: [ProFeature] {
-        var features: [ProFeature] = [
+        [
             .cloudCleanup,
             .selectionTransform,
             .journalSummaries,
@@ -106,10 +99,6 @@ enum ProFeature: CaseIterable, Identifiable {
             .cohereModel,
             .meetingWebhook,
         ]
-        if AppFeatureVisibility.cloudSync {
-            features.insert(.cloudSync, at: 4)
-        }
-        return features
     }
 }
 
@@ -127,7 +116,7 @@ enum ProGating {
         switch kind {
         case .deepgram:
             true
-        case .parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere:
+        case .parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere, .cohere2Nano, .cohere2:
             false
         }
     }

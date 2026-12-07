@@ -78,17 +78,23 @@ enum GlassOrbGeometry {
     }
 
     /// Magnetic edges: each axis snaps to 0, 0.5 or 1 when the drop lands
-    /// within `snapDistance` points of it, so corners, edge midpoints and the
+    /// within `snapDistance` points of it (or `centerSnapDistance` for the
+    /// centre line 0.5 when specified), so corners, edge midpoints and the
     /// bottom centre are easy to hit while anywhere else stays free.
     static func snapped(
         _ normalized: CGPoint,
         travelSize: CGSize,
-        snapDistance: CGFloat = GlassOrbGeometry.snapDistance
+        snapDistance: CGFloat = GlassOrbGeometry.snapDistance,
+        centerSnapDistance: CGFloat? = nil
     ) -> CGPoint {
+        let centerDistance = centerSnapDistance ?? snapDistance
         func snap(_ value: CGFloat, length: CGFloat) -> CGFloat {
             guard length > 0 else { return 0.5 }
-            for target: CGFloat in [0, 0.5, 1] where abs(value - target) * length <= snapDistance {
-                return target
+            for target: CGFloat in [0, 0.5, 1] {
+                let threshold = target == 0.5 ? centerDistance : snapDistance
+                if abs(value - target) * length <= threshold {
+                    return target
+                }
             }
             return value
         }

@@ -323,6 +323,65 @@ final class ScreenNameSpellingRepairTests: XCTestCase {
         XCTAssertNotEqual(ScreenNameSpellingRepair.soundKey("Dan"), ScreenNameSpellingRepair.soundKey("Don"))
     }
 
+    func testActivePaneSurvivesCrowdedSidebarForThirdPersonAndDirectMentions() {
+        var context = ContextExtractor.Context()
+        context.appName = "WhatsApp"
+        context.bundleId = "net.whatsapp.whatsapp"
+        context.windowTitle = "WhatsApp"
+        context.activePaneSnippets = ["Nik"]
+        context.visibleTextSnippets = [
+            "Jon Smith", "Sarah Lee", "Marc Dubois", "Katie Wong",
+            "Steven Park", "Erik Larsen", "Bryan Cole", "Grace Kim",
+            "Claire Nova", "Lucas Meyer",
+        ]
+        let packet = ContextPacketBuilder.build(transcript: "I'll ask Nick tomorrow.", context: context)
+
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("I'll ask Nick tomorrow.", using: packet).text,
+            "I'll ask Nik tomorrow."
+        )
+    }
+
+    func testExtendedPhoneticVariantsAndTwoTokenSplitNames() {
+        let pairs = [
+            ("Shawn", "Sean"),
+            ("Katelyn", "Caitlin"),
+            ("Jeff", "Geoff"),
+        ]
+        for (spoken, screen) in pairs {
+            let packet = slackPacket(windowTitle: "\(screen) Lindqvist (DM) - Acme - Slack")
+            XCTAssertEqual(
+                ContextualEntityRepair.repair("I talked to \(spoken) today", using: packet).text,
+                "I talked to \(screen) today",
+                "\(spoken) -> \(screen)"
+            )
+        }
+
+        let kyliePacket = slackPacket(windowTitle: "Kylie Morgan (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("I asked Kai Lee about the rollout.", using: kyliePacket).text,
+            "I asked Kylie about the rollout."
+        )
+
+        let joannePacket = slackPacket(windowTitle: "Joanne Morgan (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("I asked Jo Anne about the rollout.", using: joannePacket).text,
+            "I asked Joanne about the rollout."
+        )
+
+        let rileyPacket = slackPacket(windowTitle: "Riley Morgan (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Really, I think we should ship tomorrow.", using: rileyPacket).text,
+            "Really, I think we should ship tomorrow."
+        )
+
+        let williamPacket = slackPacket(windowTitle: "William Morgan (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Will Liam come to the meeting?", using: williamPacket).text,
+            "Will Liam come to the meeting?"
+        )
+    }
+
     private func inboxPacket(focusedField: String, visibleSnippets: [String]) -> ContextPacket {
         var context = ContextExtractor.Context()
         context.appName = "Google Chrome"

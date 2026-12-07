@@ -1,12 +1,12 @@
 import Foundation
 
-/// Tests Memos, JournalSignalEngine, PersonalizationMemoryStore, FormatCorrectionClassifier,
+/// Tests Memos, PersonalizationMemoryStore, FormatCorrectionClassifier,
 /// TagStore, SmartLinkProcessor, LevelSystem, SurfaceClassifier, and ContextPacketBuilder in isolation.
 @MainActor
 struct WorkspaceFeaturesHarnessSuite: HarnessSuite {
     let id = "workspace_features"
     let title = "Memos, Journal, Personalization & Context"
-    let description = "Verifies sandboxed Memo persistence, Journal signal extraction, Personalization memory & evaluation, TagStore, SmartLinkProcessor, LevelSystem, and ContextPacketBuilder."
+    let description = "Verifies sandboxed Memo persistence, Personalization memory & evaluation, TagStore, SmartLinkProcessor, LevelSystem, and ContextPacketBuilder."
 
     func run(context: HarnessRunContext) async -> HarnessSuiteResult {
         await HarnessCaseRunner.executeSuite(
@@ -18,8 +18,8 @@ struct WorkspaceFeaturesHarnessSuite: HarnessSuite {
                 HarnessCase("memos_and_tags", "MemoManager save/load/rollback + isolated TagStore") {
                     try await runMemosAndTagsCase()
                 },
-                HarnessCase("journal_signals_and_levels", "JournalSignalEngine multi-day signals + LevelSystem progression") {
-                    try runJournalAndLevelsCase()
+                HarnessCase("levels", "LevelSystem progression") {
+                    try runLevelsCase()
                 },
                 HarnessCase("personalization_memory_and_eval", "PersonalizationMemoryStore + EvaluationEngine + FormatCorrectionClassifier") {
                     try await runPersonalizationCase()
@@ -67,42 +67,14 @@ struct WorkspaceFeaturesHarnessSuite: HarnessSuite {
         )
     }
 
-    private func runJournalAndLevelsCase() throws -> HarnessCaseOutcome {
-        let now = Date()
-        let cal = Calendar.current
-        var days: [JournalDay] = []
-        for offset in stride(from: -4, through: 0, by: 1) {
-            let date = cal.date(byAdding: .day, value: offset, to: now) ?? now
-            let blocks = [
-                JournalBlock(
-                    id: UUID(),
-                    appName: "Xcode",
-                    bundleId: "com.apple.dt.Xcode",
-                    contextLabel: "Swift",
-                    entries: ["Built observable harness", "Verified CoreML inference", "Analyzed state machines"],
-                    startTime: date.addingTimeInterval(-5400),
-                    endTime: date,
-                    summary: "Deep Swift engineering sprint",
-                    wordCount: 450,
-                    appsUsed: nil,
-                    topicLabel: "Engineering",
-                    contextClues: ["HarnessCLI.swift"],
-                    accomplishment: "Shipped E2E harness"
-                ),
-            ]
-            let data = (try? JSONEncoder().encode(blocks)) ?? Data()
-            days.append(JournalDay(date: date, blocksJSON: data, summary: "Focused engineering sprint"))
-        }
-
-        let signals = JournalSignalEngine.signals(from: days, referenceDate: now)
+    private func runLevelsCase() throws -> HarnessCaseOutcome {
         let levelSys = LevelSystem()
         let startLevel = levelSys.level(for: 0)
         let leveledUp = levelSys.didLevelUp(before: 450, after: 1_200)
 
         return HarnessCaseOutcome(
-            summary: "Extracted \(signals.count) journal signal(s); LevelSystem transition \(startLevel.name) -> \(leveledUp?.name ?? "none")",
+            summary: "LevelSystem transition \(startLevel.name) -> \(leveledUp?.name ?? "none")",
             assertions: [
-                HarnessAssertionResult(name: "journal_signals_returned", passed: !signals.isEmpty, expected: ">= 1 signal", actual: "\(signals.count)"),
                 HarnessAssertionResult(name: "level_progression_triggers", passed: leveledUp != nil && leveledUp != startLevel, expected: "level up", actual: leveledUp?.name ?? "nil"),
             ]
         )

@@ -242,6 +242,7 @@ extension PersonalizationMemoryStore:
         await recordScreenEntityUsage(
             pastedText: event.pastedText,
             editedText: event.editedText,
+            rawTranscript: event.rawTranscript,
             corrections: event.corrections,
             context: event.context,
             boostInsertedTerms: Set(event.ctcAppliedTerms.map { $0.lowercased() }),

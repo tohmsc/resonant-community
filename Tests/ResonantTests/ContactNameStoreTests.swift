@@ -61,4 +61,14 @@ final class ContactNameStoreTests: XCTestCase {
         XCTAssertEqual(names.count, ContactNameStore.maximumStoredNames)
         XCTAssertEqual(names.first, "Contact Number0")
     }
+
+    func testNormalizedFirstNamesPreservesShortGivenNamesWhileCTCKeepsMinimumLength() {
+        let firstNames = ContactNameStore.normalizedFirstNames(["Nik", "Bo", "Élodie"])
+        XCTAssertTrue(firstNames.contains("nik"))
+        XCTAssertTrue(firstNames.contains("bo"))
+        XCTAssertTrue(firstNames.contains("elodie"))
+
+        let ctcNames = ContactNameStore.normalizedNames(["Nik", "Bo"])
+        XCTAssertTrue(ctcNames.isEmpty)
+    }
 }

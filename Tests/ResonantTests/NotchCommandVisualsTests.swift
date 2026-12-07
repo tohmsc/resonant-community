@@ -49,21 +49,6 @@ final class NotchCommandVisualsTests: XCTestCase {
     }
 
     @MainActor
-    func testCommandFollowUpExposesStatusAndAudioLevel() {
-        let coordinator = NotchCoordinator()
-
-        coordinator.setState(.command(stage: .awaitingFollowUp(
-            level: 0.31,
-            elapsed: 2.0,
-            status: "Listening for follow-up..."
-        )))
-
-        XCTAssertEqual(coordinator.modeLabel, "Listening for follow-up...")
-        XCTAssertEqual(coordinator.audioLevel, 0.31, accuracy: 0.001)
-        XCTAssertEqual(coordinator.recordingElapsed, 2.0, accuracy: 0.001)
-    }
-
-    @MainActor
     func testPasteSuccessStaysInsideClosedNotch() {
         let coordinator = NotchCoordinator()
         let closedHeight = currentClosedNotchSize().height

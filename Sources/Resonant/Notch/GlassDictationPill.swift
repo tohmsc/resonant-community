@@ -537,6 +537,12 @@ struct GlassPillSurface: View {
     var blob: GlassPillBlob? = nil
     /// Dark glass unless the clear glass beta is on (`GlassPillFeatureFlag`).
     var style: GlassPillSurfaceStyle = .dark
+    /// Padding margins around the pill/circle for the rising/hanging drop.
+    var margins: GlassPillGooShape.Margins = .pill
+    /// Whether the drop rises above or hangs below the surface.
+    var edge: GlassPillGooShape.DropEdge = .above
+    /// Subtle rim-light angular rotation toward the pointer (radians, clamped to ±20°).
+    var pointerLightAngleBias: Double = 0
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -548,7 +554,7 @@ struct GlassPillSurface: View {
     private static let ink = Color(red: 0.094, green: 0.086, blue: 0.078)
 
     var body: some View {
-        let shape = GlassPillGooShape(cornerRadius: cornerRadius, blob: blob)
+        let shape = GlassPillGooShape(cornerRadius: cornerRadius, blob: blob, margins: margins, edge: edge)
         Group {
             if style == .clear {
                 clearGlass(shape)
@@ -561,6 +567,11 @@ struct GlassPillSurface: View {
                     shape.fill(Self.ink.opacity(0.58))
                 }
             } else {
+                let (rimStart, rimEnd) = Self.biasedGradientPoints(
+                    from: CGPoint(x: 0, y: 0),
+                    to: CGPoint(x: 1, y: 1),
+                    biasRadians: pointerLightAngleBias
+                )
                 ZStack {
                     DarkHudMaterialBackground()
                     Self.ink.opacity(0.46)
@@ -583,17 +594,18 @@ struct GlassPillSurface: View {
                                 .init(color: .white.opacity(0.03), location: 0.56),
                                 .init(color: .white.opacity(0.36), location: 1),
                             ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                            startPoint: rimStart,
+                            endPoint: rimEnd
                         ),
                         lineWidth: 0.75
                     )
                 }
             }
         }
-        // Room for the menu, which grows out above and past the pill's sides.
-        .padding(.top, -GlassPillGooShape.topMargin)
-        .padding(.horizontal, -GlassPillGooShape.sideMargin)
+        // Room for the menu, which grows out above (or below) and past the sides.
+        .padding(.top, -margins.top)
+        .padding(.bottom, -margins.bottom)
+        .padding(.horizontal, -margins.side)
         .allowsHitTesting(false)
     }
 
@@ -631,9 +643,14 @@ struct GlassPillSurface: View {
     /// together, so the two are lit as one piece of glass at every frame.
     private func rim(_ shape: GlassPillGooShape, _ recipe: GlassPillClearGlass) -> some View {
         GeometryReader { proxy in
-            let lit = Self.litBounds(in: proxy.size, blob: blob)
+            let lit = Self.litBounds(in: proxy.size, blob: blob, margins: margins, edge: edge)
             let width = max(proxy.size.width, 1)
             let height = max(proxy.size.height, 1)
+            let (startPoint, endPoint) = Self.biasedGradientPoints(
+                from: CGPoint(x: lit.minX / width, y: lit.minY / height),
+                to: CGPoint(x: lit.maxX / width, y: lit.maxY / height),
+                biasRadians: pointerLightAngleBias
+            )
             ZStack {
                 if let edge = recipe.edge {
                     shape.stroke(edge, lineWidth: recipe.rimWidth + 0.5)
@@ -641,8 +658,8 @@ struct GlassPillSurface: View {
                 shape.stroke(
                     LinearGradient(
                         stops: recipe.rim,
-                        startPoint: UnitPoint(x: lit.minX / width, y: lit.minY / height),
-                        endPoint: UnitPoint(x: lit.maxX / width, y: lit.maxY / height)
+                        startPoint: startPoint,
+                        endPoint: endPoint
                     ),
                     lineWidth: recipe.rimWidth
                 )
@@ -650,17 +667,50 @@ struct GlassPillSurface: View {
         }
     }
 
+    static func biasedGradientPoints(
+        from p0: CGPoint,
+        to p1: CGPoint,
+        biasRadians: Double
+    ) -> (UnitPoint, UnitPoint) {
+        let maxBias = Double.pi / 9 // ±20°
+        let clamped = min(max(biasRadians, -maxBias), maxBias)
+        guard abs(clamped) > 0.0001 else {
+            return (UnitPoint(x: p0.x, y: p0.y), UnitPoint(x: p1.x, y: p1.y))
+        }
+        let mid = CGPoint(x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2)
+        let cosA = cos(clamped)
+        let sinA = sin(clamped)
+        func rot(_ p: CGPoint) -> UnitPoint {
+            let dx = Double(p.x - mid.x)
+            let dy = Double(p.y - mid.y)
+            return UnitPoint(
+                x: Double(mid.x) + dx * cosA - dy * sinA,
+                y: Double(mid.y) + dx * sinA + dy * cosA
+            )
+        }
+        return (rot(p0), rot(p1))
+    }
+
     /// The pill and its drop in the surface's own frame, which is larger
     /// than the pill by the shape's margins.
-    static func litBounds(in size: CGSize, blob: GlassPillBlob?) -> CGRect {
+    static func litBounds(
+        in size: CGSize,
+        blob: GlassPillBlob?,
+        margins: GlassPillGooShape.Margins = .pill,
+        edge: GlassPillGooShape.DropEdge = .above
+    ) -> CGRect {
         let pill = CGRect(
-            x: GlassPillGooShape.sideMargin,
-            y: GlassPillGooShape.topMargin,
-            width: max(0, size.width - 2 * GlassPillGooShape.sideMargin),
-            height: max(0, size.height - GlassPillGooShape.topMargin)
+            x: margins.side,
+            y: margins.top,
+            width: max(0, size.width - 2 * margins.side),
+            height: max(0, size.height - margins.top - margins.bottom)
         )
         guard let blob, blob.rise > 0.001 || blob.spread > 0.001 else { return pill }
-        return pill.union(blob.rect.offsetBy(dx: pill.minX, dy: pill.minY))
+        let raw = blob.rect
+        let oriented = edge == .below
+            ? CGRect(x: raw.minX, y: pill.height - raw.maxY, width: raw.width, height: raw.height)
+            : raw
+        return pill.union(oriented.offsetBy(dx: pill.minX, dy: pill.minY))
     }
 }
 
@@ -765,21 +815,31 @@ struct GlassPillMenuGeometry: Equatable, Sendable {
     let zone: GlassPillZone
     let pillSize: CGSize
     let menuSize: CGSize
-    /// A problem's drop sits centred over the pill, balanced, whichever
-    /// disc it grows from. Menus stay over their own disc.
+    /// A problem's drop and the live words bubble sit centred over the pill,
+    /// balanced even when a timer or control widens one side. Menus stay over
+    /// their own disc unless `menuCentred` overrides the target horizontally.
     var centred = false
     /// Distance from the pill's right edge to the `.mic` slot when another
     /// trailing control (such as the meeting stop button) sits to its right.
     var trailingOffset: CGFloat = 0
+    /// Optional horizontal overhang caps (in pill-local coordinates) so a
+    /// dragged pill near a screen edge keeps its menus inside the display.
+    var availableLeftOverhang: CGFloat? = nil
+    var availableRightOverhang: CGFloat? = nil
+    /// Centers only the expanded menu horizontally over the pill while keeping
+    /// `anchor` on the hovered zone (for example, `.meetingQuickBar` rising
+    /// from the recording disc).
+    var menuCentred = false
 
     /// The part of the pill the menu grows from.
     var anchor: CGRect {
         let disc = GlassPillMetrics.disc
         let inset = GlassPillMetrics.inset
         let y = (pillSize.height - disc) / 2
-        // A centred drop rises out of the pill's middle, so it is balanced
-        // at every frame and not only at rest.
-        if centred {
+        // A centred drop (or the live words bubble) rises out of the pill's
+        // middle, so it is balanced at every frame and not only when the pill
+        // is at its unlocked rest width.
+        if centred || zone == .waveform {
             let x = inset + disc + GlassPillMetrics.gap
             let width = max(disc, min(GlassPillMetrics.waveformWidth, pillSize.width - 2 * x))
             return CGRect(x: (pillSize.width - width) / 2, y: y, width: width, height: disc)
@@ -792,18 +852,28 @@ struct GlassPillMenuGeometry: Equatable, Sendable {
         case .waveform:
             let x = inset + disc + GlassPillMetrics.gap
             let width = max(disc, min(GlassPillMetrics.waveformWidth, pillSize.width - 2 * x))
-            return CGRect(x: x, y: y, width: width, height: disc)
+            return CGRect(x: (pillSize.width - width) / 2, y: y, width: width, height: disc)
         }
     }
 
     var menuRect: CGRect {
-        let x: CGFloat = if centred {
+        let isMenuCentred = centred || menuCentred
+        var x: CGFloat = if isMenuCentred {
             (pillSize.width - menuSize.width) / 2
         } else {
             switch zone {
             case .model: -Self.overhang
             case .mic: pillSize.width - trailingOffset + Self.overhang - menuSize.width
-            case .waveform: anchor.midX - menuSize.width / 2
+            case .waveform: (pillSize.width - menuSize.width) / 2
+            }
+        }
+        if let left = availableLeftOverhang, let right = availableRightOverhang {
+            let minX = -max(0, left)
+            let maxX = pillSize.width + max(0, right) - menuSize.width
+            if minX <= maxX {
+                x = min(max(x, minX), maxX)
+            } else {
+                x = (minX + maxX) / 2
             }
         }
         return CGRect(x: x, y: -(Self.gap + menuSize.height), width: menuSize.width, height: menuSize.height)
@@ -915,6 +985,10 @@ struct GlassPillBlob: Equatable, Sendable {
 
     /// How the menu's contents ride this frame of the drop.
     var reveal: GlassPillMenuReveal {
+        reveal(edge: .above)
+    }
+
+    func reveal(edge: GlassPillGooShape.DropEdge) -> GlassPillMenuReveal {
         let target = placement.target
         let rect = rect
         return GlassPillMenuReveal(
@@ -922,10 +996,11 @@ struct GlassPillBlob: Equatable, Sendable {
             carrying: !isAtRest,
             rise: rise,
             scale: GlassPillMenuHost<EmptyView>.contentScale(rect: rect, target: target),
-            drop: GlassPillMenuHost<EmptyView>.window(rect: rect, target: target),
+            drop: GlassPillMenuHost<EmptyView>.window(rect: rect, target: target, edge: edge),
             size: target.size,
             source: CGPoint(x: placement.anchor.midX - target.minX, y: placement.anchor.height / 2),
-            corner: min(cornerRadius, rect.width / 2, rect.height / 2)
+            corner: min(cornerRadius, rect.width / 2, rect.height / 2),
+            edge: edge
         )
     }
 }
@@ -961,6 +1036,8 @@ struct GlassPillMenuReveal: Equatable, Sendable {
     /// the mic). Off when the pill shows something else there (the lock):
     /// then the pill keeps its glyph and the icon appears above it.
     var carriesSource = true
+    /// Direction the drop grows from the pill/circle.
+    var edge: GlassPillGooShape.DropEdge = .above
 
     static let rest = GlassPillMenuReveal(spread: 1, carrying: false)
 
@@ -978,7 +1055,7 @@ struct GlassPillMenuReveal: Equatable, Sendable {
 
     /// How much of a line whose middle is `centreY` down the menu is there.
     func opacity(centreY: CGFloat) -> CGFloat {
-        let clear = centreY - drop.minY
+        let clear = edge == .below ? (drop.maxY - centreY) : (centreY - drop.minY)
         let t = min(max((clear - Self.rowClearance) / Self.rowFade, 0), 1)
         return t * t * (3 - 2 * t)
     }
@@ -986,13 +1063,18 @@ struct GlassPillMenuReveal: Equatable, Sendable {
     /// `index` counts from the top of `count` rows. Rows ride the drop's
     /// bottom edge, so the one nearest the pill is inside it first.
     func rowOpacity(_ index: Int, of count: Int) -> CGFloat {
+        if edge == .below {
+            let centre = GlassPillMenuGeometry.padding + (CGFloat(index) + 0.5) * GlassPillMenuGeometry.rowHeight
+            return opacity(centreY: centre)
+        }
         let fromBottom = CGFloat(max(0, count - 1 - index))
         let centre = size.height - GlassPillMenuGeometry.padding - (fromBottom + 0.5) * GlassPillMenuGeometry.rowHeight
         return opacity(centreY: centre)
     }
 
     func rowOffset(_ index: Int, of count: Int) -> CGFloat {
-        (1 - rowOpacity(index, of: count)) * Self.rowLift
+        let lift = (1 - rowOpacity(index, of: count)) * Self.rowLift
+        return edge == .below ? -lift : lift
     }
 
     func rowBlur(_ index: Int, of count: Int) -> CGFloat {
@@ -1060,6 +1142,12 @@ struct GlassPillMenuReveal: Equatable, Sendable {
     /// round, so it is inside the drop, clear of its edge, at every frame.
     func carriedPoint(row: CGPoint) -> CGPoint {
         let t = carriedProgress
+        if edge == .below {
+            let start = drop.minY + source.y
+            let y = start + (row.y - start) * t
+            let bottom = drop.maxY - max(source.y, min(corner, drop.height / 2))
+            return CGPoint(x: source.x + (row.x - source.x) * t, y: max(min(y, bottom), min(start, bottom)))
+        }
         let start = drop.maxY - source.y
         let y = start + (row.y - start) * t
         let top = drop.minY + max(source.y, min(corner, drop.height / 2))
@@ -1067,14 +1155,15 @@ struct GlassPillMenuReveal: Equatable, Sendable {
     }
 
     /// Where to draw it so it is seen there: the rows' uniform scale is
-    /// anchored on the drop's bottom centre, and the icon is drawn inside
+    /// anchored on the drop's near-circle centre, and the icon is drawn inside
     /// them.
     func carriedCentre(row: CGPoint) -> CGPoint {
         let seen = carriedPoint(row: row)
         let k = max(scale, 0.01)
+        let anchorY = edge == .below ? drop.minY : drop.maxY
         return CGPoint(
             x: drop.midX + (seen.x - drop.midX) / k,
-            y: drop.maxY + (seen.y - drop.maxY) / k
+            y: anchorY + (seen.y - anchorY) / k
         )
     }
 
@@ -1084,10 +1173,15 @@ struct GlassPillMenuReveal: Equatable, Sendable {
     func iconOpacity(row index: Int, active: Int?) -> CGFloat {
         guard carrying, let active else { return 1 }
         if index == active { return 0 }
-        guard index > active else { return 1 }
         func centre(_ row: Int) -> CGFloat {
             GlassPillMenuGeometry.padding + (CGFloat(row) + 0.5) * GlassPillMenuGeometry.rowHeight
         }
+        if edge == .below {
+            guard index < active else { return 1 }
+            let carried = carriedPoint(row: CGPoint(x: source.x, y: centre(active))).y
+            return Self.smooth((carried - centre(index) - GlassPillMetrics.glyph) / GlassPillMetrics.gap)
+        }
+        guard index > active else { return 1 }
         let carried = carriedPoint(row: CGPoint(x: source.x, y: centre(active))).y
         return Self.smooth((centre(index) - carried - GlassPillMetrics.glyph) / GlassPillMetrics.gap)
     }
@@ -1142,20 +1236,42 @@ extension EnvironmentValues {
 /// then settles fused to the pill with a waist, like two drops that have
 /// run together. See `GlassPillLiquid` for how the surface is found.
 struct GlassPillGooShape: Shape {
-    static let topMargin: CGFloat = 164
-    static let sideMargin: CGFloat = 228
+    struct Margins: Equatable, Sendable {
+        var top: CGFloat
+        var side: CGFloat
+        var bottom: CGFloat
+
+        static let pill = Margins(top: topMargin, side: sideMargin, bottom: 0)
+        static let pillBelow = Margins(top: 0, side: sideMargin, bottom: topMargin)
+        static let circle = Margins(top: 204, side: 272, bottom: 204)
+    }
+
+    enum DropEdge: String, Equatable, Sendable {
+        case above
+        case below
+    }
+
+    nonisolated static let topMargin: CGFloat = 164
+    nonisolated static let sideMargin: CGFloat = 228
 
     var cornerRadius: CGFloat
     var blob: GlassPillBlob?
+    var margins: Margins = .pill
+    var edge: DropEdge = .above
 
     func path(in rect: CGRect) -> Path {
         let pill = CGRect(
-            x: rect.minX + Self.sideMargin,
-            y: rect.minY + Self.topMargin,
-            width: max(0, rect.width - 2 * Self.sideMargin),
-            height: max(0, rect.height - Self.topMargin)
+            x: rect.minX + margins.side,
+            y: rect.minY + margins.top,
+            width: max(0, rect.width - 2 * margins.side),
+            height: max(0, rect.height - margins.top - margins.bottom)
         )
-        return Self.outline(pill: pill, cornerRadius: cornerRadius, blob: blob)
+        let base = Self.outline(pill: pill, cornerRadius: cornerRadius, blob: blob)
+        guard edge == .below, let blob, pill.width > 0, blob.rise > 0.001 || blob.spread > 0.001 else {
+            return base
+        }
+        let mirror = CGAffineTransform(translationX: 0, y: 2 * pill.midY).scaledBy(x: 1, y: -1)
+        return base.applying(mirror)
     }
 
     /// The outline with the menu `progress` of the way out and at rest.
@@ -1174,10 +1290,11 @@ struct GlassPillGooShape: Shape {
         }
         // The surface and the glass's own fill ask for the same frame.
         let key = Frame(size: pill.size, radius: pillRadius, blob: blob)
-        let local = lastFrame.withLock { cached -> CGPath in
-            if let cached, cached.frame == key { return cached.path }
-            let path = GlassPillLiquid(pillSize: pill.size, pillRadius: pillRadius, blob: blob).outline()
-            cached = (key, path)
+        let local = cache.withLock { state -> CGPath in
+            if let last = state.last, last.frame == key { return last.path }
+            let path = GlassPillLiquid(pillSize: pill.size, pillRadius: pillRadius, blob: blob)
+                .outline(using: &state.scratch)
+            state.last = (key, path)
             return path
         }
         var shift = CGAffineTransform(translationX: pill.minX, y: pill.minY)
@@ -1190,7 +1307,12 @@ struct GlassPillGooShape: Shape {
         var blob: GlassPillBlob
     }
 
-    private static let lastFrame = OSAllocatedUnfairLock<(frame: Frame, path: CGPath)?>(uncheckedState: nil)
+    private struct Cache {
+        var last: (frame: Frame, path: CGPath)?
+        var scratch = GlassPillLiquid.Scratch()
+    }
+
+    private static let cache = OSAllocatedUnfairLock<Cache>(uncheckedState: Cache())
 }
 
 /// The pill, the drop and the glass between them as one liquid surface.
@@ -1336,8 +1458,36 @@ struct GlassPillLiquid {
         return Self.union(pill, hung, k)
     }
 
+    struct Scratch {
+        var field: [CGFloat] = []
+        var next: [Int32] = []
+        var loop: [CGPoint] = []
+        var points: [CGPoint] = []
+    }
+
     /// Where the field is zero, traced clockwise on screen.
     func outline() -> CGPath {
+        var scratch = Scratch()
+        return outline(using: &scratch)
+    }
+
+    /// Where the field is zero, traced clockwise on screen, reusing caller-owned buffers.
+    func outline(using scratch: inout Scratch) -> CGPath {
+        var field = scratch.field
+        var next = scratch.next
+        var loop = scratch.loop
+        var points = scratch.points
+        scratch.field = []
+        scratch.next = []
+        scratch.loop = []
+        scratch.points = []
+        defer {
+            scratch.field = field
+            scratch.next = next
+            scratch.loop = loop
+            scratch.points = points
+        }
+
         let h = Self.grid
         // The field is only worked out near the surface: first on a grid
         // `coarse` times wider, then finely in the cells of that grid the
@@ -1356,12 +1506,30 @@ struct GlassPillLiquid {
         let stride = nx + 1
         // Cell half-diagonal is 2*sqrt(2) ~= 2.83 pt; with smooth-union gradient <= 1.2, 4.6 pt is strictly safe.
         let far = h * CGFloat(coarse) * 1.15
-        var field = [CGFloat](repeating: .nan, count: stride * (ny + 1))
+        let fieldCount = stride * (ny + 1)
+        let edgeCount = 2 * fieldCount
+        if field.count < fieldCount {
+            field = [CGFloat](repeating: .nan, count: fieldCount)
+        } else {
+            field.withUnsafeMutableBufferPointer { buffer in
+                for index in 0..<fieldCount {
+                    buffer[index] = .nan
+                }
+            }
+        }
         // Every grid edge the surface crosses gets a point; each cell joins
         // its points so that the glass is on the right of the way round.
         // Edge ids: 2n for the edge running right from grid point n, 2n + 1
         // for the one running down.
-        var next = [Int32](repeating: -1, count: 2 * field.count)
+        if next.count < edgeCount {
+            next = [Int32](repeating: -1, count: edgeCount)
+        } else {
+            next.withUnsafeMutableBufferPointer { buffer in
+                for index in 0..<edgeCount {
+                    buffer[index] = -1
+                }
+            }
+        }
         field.withUnsafeMutableBufferPointer { field in
             next.withUnsafeMutableBufferPointer { next in
                 @inline(__always) func value(_ i: Int, _ j: Int) -> CGFloat {
@@ -1444,8 +1612,7 @@ struct GlassPillLiquid {
         }
 
         let path = CGMutablePath()
-        var loop: [CGPoint] = []
-        for start in 0..<next.count where next[start] >= 0 {
+        for start in 0..<edgeCount where next[start] >= 0 {
             loop.removeAll(keepingCapacity: true)
             var edge = start
             while next[edge] >= 0 {
@@ -1454,7 +1621,7 @@ struct GlassPillLiquid {
                 next[edge] = -1
                 edge = following
             }
-            Self.add(loop, to: path)
+            Self.add(loop, points: &points, to: path)
         }
         return path
     }
@@ -1462,11 +1629,13 @@ struct GlassPillLiquid {
     /// Adds a closed run of points as one smooth curve: straight where the
     /// points are in line, and through the middle of each short chord
     /// elsewhere, so there is no corner at any of them.
-    private static func add(_ loop: [CGPoint], to path: CGMutablePath) {
+    private static func add(_ loop: [CGPoint], points: inout [CGPoint], to path: CGMutablePath) {
         guard loop.count >= 3 else { return }
         // Points in line with their neighbours say nothing.
-        var points: [CGPoint] = []
-        points.reserveCapacity(loop.count)
+        points.removeAll(keepingCapacity: true)
+        if points.capacity < loop.count {
+            points.reserveCapacity(loop.count)
+        }
         for (index, point) in loop.enumerated() {
             let before = points.last ?? loop[loop.count - 1]
             let after = loop[(index + 1) % loop.count]
@@ -1667,11 +1836,16 @@ struct GlassPillModelDisc: View {
         case vendor(SpeechModelVendor)
         /// Something other than the speech model is working (a command agent).
         case symbol(String)
+        /// Resonant's own `1 + 6` mark, while a memory whisper is out. It
+        /// pulses once from `pulseStartsAt`, when the whisper is absorbed.
+        case resonant(pulseStartsAt: Date?)
     }
 
     let mark: Mark
     var accent: Color = .white
     var isWorking = false
+    /// Subtle turning ring while a freshly switched model warms up in memory.
+    var isPreparingModel = false
     /// Subtle crimson indicator on the disc when dictation runs over an active meeting.
     var showsMeetingBadge = false
     /// What VoiceOver reads, e.g. "Parakeet v3 · NVIDIA".
@@ -1688,7 +1862,7 @@ struct GlassPillModelDisc: View {
 
     private var showsRing: Bool {
         if case .symbol = mark { return isWorking }
-        return false
+        return isPreparingModel && !isWorking
     }
 
     var body: some View {
@@ -1741,6 +1915,8 @@ struct GlassPillModelDisc: View {
             Image(systemName: name)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(palette.symbol)
+        case .resonant(let pulseStartsAt):
+            GlassPillWhisperMark(pulseStartsAt: pulseStartsAt)
         }
     }
 
@@ -2514,6 +2690,8 @@ final class GlassPillHoverModel {
         return motion.blob(toward: lastPlacement).reveal.sourceOpacity
     }
 
+    private static let sameFrameThreshold: TimeInterval = 0.002
+
     /// This frame of the drop. Called from the views that draw it, once or
     /// more per display frame; it only moves time forward once.
     func frame(
@@ -2524,7 +2702,8 @@ final class GlassPillHoverModel {
         motion.carrySlide(toward: placement)
         let dt: Double
         if let last = lastFrameTime {
-            dt = time > last ? min(time - last, 1.0 / 30) : 0
+            let delta = time - last
+            dt = delta >= Self.sameFrameThreshold ? min(delta, 1.0 / 30) : 0
         } else if !reduceMotion, let startedAt = transitionStartedAt, time >= startedAt, time - startedAt < 0.2 {
             dt = min(max(time - startedAt, 1.0 / 120), 1.0 / 30)
         } else {
@@ -2535,7 +2714,7 @@ final class GlassPillHoverModel {
         } else if dt > 0 {
             motion.advance(open: isOpen, dt: dt)
         }
-        if lastFrameTime.map({ time > $0 }) ?? true {
+        if lastFrameTime == nil || dt > 0 {
             lastFrameTime = time
             transitionStartedAt = nil
         }
@@ -2636,6 +2815,8 @@ struct GlassPillMenuHost<Content: View>: View {
     /// Off when the pill shows another glyph than the icon this menu
     /// carries (see `GlassPillMenuReveal.carriesSource`).
     var carriesSource = true
+    var edge: GlassPillGooShape.DropEdge = .above
+    var pillHeight: CGFloat = GlassPillMetrics.height
     @ViewBuilder var content: () -> Content
 
     /// The smallest the rows ever get, as a uniform scale.
@@ -2659,12 +2840,16 @@ struct GlassPillMenuHost<Content: View>: View {
     }
 
     /// The drop's body in the content's own coordinates: the content is laid
-    /// out at the menu's size, across where the menu rests and down on the
-    /// drop's bottom edge.
-    static func window(rect: CGRect, target: CGRect) -> CGRect {
+    /// out at the menu's size, across where the menu rests and anchored to
+    /// the edge nearest the pill/circle.
+    static func window(
+        rect: CGRect,
+        target: CGRect,
+        edge: GlassPillGooShape.DropEdge = .above
+    ) -> CGRect {
         CGRect(
             x: rect.minX - target.minX,
-            y: target.height - rect.height,
+            y: edge == .below ? 0 : (target.height - rect.height),
             width: rect.width,
             height: rect.height
         )
@@ -2673,17 +2858,18 @@ struct GlassPillMenuHost<Content: View>: View {
     var body: some View {
         let target = blob.placement.target
         let rect = blob.rect
-        let window = Self.window(rect: rect, target: target)
-        var reveal = blob.reveal
+        let window = Self.window(rect: rect, target: target, edge: edge)
+        var reveal = blob.reveal(edge: edge)
         reveal.carriesSource = carriesSource
+        let yOffset = edge == .below ? (pillHeight - rect.maxY) : (rect.maxY - target.height)
         return content()
             .environment(\.glassPillMenuReveal, reveal)
-            // Rows ride the drop's bottom edge, also while it changes
+            // Rows ride the drop's near-pill edge, also while it changes
             // height on its way to another menu's size.
-            .frame(width: target.width, height: target.height, alignment: .bottom)
+            .frame(width: target.width, height: target.height, alignment: edge == .below ? .top : .bottom)
             .scaleEffect(
                 blob.steady ? 1 : Self.contentScale(rect: rect, target: target),
-                anchor: UnitPoint(x: target.width > 0 ? window.midX / target.width : 0.5, y: 1)
+                anchor: UnitPoint(x: target.width > 0 ? window.midX / target.width : 0.5, y: edge == .below ? 0 : 1)
             )
             .blur(radius: Self.contentBlur(opacity: opacity))
             .mask {
@@ -2691,7 +2877,7 @@ struct GlassPillMenuHost<Content: View>: View {
                 Path(GlassPillCorner(radius: blob.cornerRadius, in: window.size).roundedRect(window))
             }
             .opacity(opacity)
-            .offset(x: target.minX, y: rect.maxY - target.height)
+            .offset(x: target.minX, y: yOffset)
     }
 }
 
@@ -2783,10 +2969,33 @@ struct GlassPillMenuRow<Icon: View>: View {
 
 /// A model you could switch to from the pill.
 struct GlassPillModelOption: Identifiable, Equatable, Sendable {
+    enum Status: Equatable, Sendable {
+        case ready
+        case downloaded
+        case loading
+        case downloading(Double)
+        case needsDownload(sizeLabel: String)
+    }
+
     let id: String
     let name: String
     let vendor: SpeechModelVendor
     let isActive: Bool
+    var status: Status = .downloaded
+
+    var statusDetail: String? {
+        switch status {
+        case .ready, .downloaded:
+            return nil
+        case .loading:
+            return "Loading…"
+        case .downloading(let progress):
+            let pct = Int((min(max(progress, 0), 1) * 100).rounded())
+            return "\(pct)%"
+        case .needsDownload(let sizeLabel):
+            return sizeLabel.isEmpty ? "Download" : "↓ \(sizeLabel)"
+        }
+    }
 
     /// Models that are on this Mac (so a switch is instant), the one in use
     /// first in its usual place and always listed.
@@ -2806,67 +3015,42 @@ struct GlassPillModelOption: Identifiable, Equatable, Sendable {
             GlassPillModelOption(id: $0.id, name: $0.name, vendor: vendor($0.id), isActive: $0.id == activeID)
         }
     }
-}
 
-/// Live input/output channel attribution shown at the top of the meeting mic hover drop.
-struct GlassPillListeningFrom: Equatable, Sendable {
-    enum ChannelStatus: Equatable, Sendable {
-        case active
-        case silentWarning
-        case disabled
-    }
-
-    let micLabel: String
-    let micStatus: ChannelStatus
-    let systemLabel: String
-    let systemStatus: ChannelStatus
-
-    static func resolve(
-        micName: String?,
-        captureMode: MeetingCaptureMode,
-        systemDeviceName: String?,
-        detectedAppName: String?,
-        healthSubtype: NotchOverlayState.ErrorSubtype?,
-        hasHealthWarning: Bool
-    ) -> GlassPillListeningFrom {
-        let micStatus: ChannelStatus = (hasHealthWarning && healthSubtype == .microphone)
-            ? .silentWarning
-            : .active
-
-        let resolvedMic: String = {
-            if micStatus == .silentWarning {
-                return "Mic silent"
+    /// Lists downloaded/active models first, followed by models available to
+    /// download (with size cue), while keeping the active model visible.
+    static func listedWithAvailability(
+        _ models: [(id: String, name: String, status: Status)],
+        activeID: String?,
+        vendor: (String) -> SpeechModelVendor,
+        limit: Int = GlassPillMenuGeometry.maxRows
+    ) -> [GlassPillModelOption] {
+        let local = models.filter {
+            if $0.id == activeID { return true }
+            switch $0.status {
+            case .ready, .downloaded, .loading, .downloading: return true
+            case .needsDownload: return false
             }
-            if let trimmed = micName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                let compact = MicLabelFormatter.compactName(trimmed, maxCharacters: 22)
-                return compact.isEmpty ? trimmed : compact
-            }
-            return "System Default"
-        }()
-
-        let (resolvedSystem, systemStatus): (String, ChannelStatus) = {
-            if captureMode != .onlineCall {
-                return ("Mic only (Room)", .disabled)
-            }
-            if hasHealthWarning && healthSubtype == .meetingSystemAudio {
-                return ("Not heard", .silentWarning)
-            }
-            if let dev = systemDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !dev.isEmpty {
-                let compact = MicLabelFormatter.compactName(dev, maxCharacters: 22)
-                return (compact.isEmpty ? dev : compact, .active)
-            }
-            if let app = detectedAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
-                return ("System · \(app)", .active)
-            }
-            return ("System audio", .active)
-        }()
-
-        return GlassPillListeningFrom(
-            micLabel: resolvedMic,
-            micStatus: micStatus,
-            systemLabel: resolvedSystem,
-            systemStatus: systemStatus
-        )
+        }
+        let remote = models.filter {
+            if $0.id == activeID { return false }
+            if case .needsDownload = $0.status { return true }
+            return false
+        }
+        let ordered = local + remote
+        var listed = Array(ordered.prefix(max(1, limit)))
+        if let activeID, !listed.contains(where: { $0.id == activeID }),
+           let active = ordered.first(where: { $0.id == activeID }) {
+            listed[listed.count - 1] = active
+        }
+        return listed.map {
+            GlassPillModelOption(
+                id: $0.id,
+                name: $0.name,
+                vendor: vendor($0.id),
+                isActive: $0.id == activeID,
+                status: $0.status
+            )
+        }
     }
 }
 
@@ -2902,6 +3086,7 @@ struct GlassPillListeningDot: View {
 /// Action triggered from the compact hover bar above the meeting recording disc.
 enum GlassPillMeetingQuickAction: Equatable, Sendable {
     case togglePause
+    case flag
     case stop
     case toggleNotes
 }
@@ -2916,6 +3101,8 @@ enum GlassPillMenuContent: Equatable {
     case words(String, isHint: Bool)
     /// A problem and its fix, out of the hazard in the right disc.
     case issue(GlassPillIssue)
+    /// Something Resonant just remembered, on one quiet row.
+    case whisper(GlassPillWhisper)
 
     static let wordsFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     static let wordsInset: CGFloat = 13
@@ -2923,10 +3110,12 @@ enum GlassPillMenuContent: Equatable {
     /// both sides as you speak, up to the menu's 233 plus the pill's 34.
     static let wordsMaxWidth: CGFloat = GlassPillMenuGeometry.width + GlassPillMetrics.height
     /// How far in from each edge the words dissolve (blur, then fade) once
-    /// they overflow: the pill's height on the left where old words leave,
-    /// the inset on the right where new ones arrive.
+    /// they overflow: the pill's height (34) on the left where old words leave,
+    /// and a disc (21) on the right so the 21 pt right feather mirrors the left
+    /// dissolve's perceptual inset, keeping visible text optically centred while
+    /// incoming words softly blur in and settled words stay crisp.
     static let wordsLeadingFeather: CGFloat = GlassPillMetrics.height
-    static let wordsTrailingFeather: CGFloat = wordsInset
+    static let wordsTrailingFeather: CGFloat = GlassPillMetrics.disc
 
     /// The width of `text` on one line in the words font.
     static func wordsTextWidth(_ text: String) -> CGFloat {
@@ -2955,6 +3144,13 @@ enum GlassPillMenuContent: Equatable {
     static let maxMeetingMicRows = 3
     static let quickBarWidth: CGFloat = 200
 
+    var prefersCentredMenu: Bool {
+        switch self {
+        case .meetingQuickBar, .issue, .words, .whisper: true
+        case .models, .mics, .meetingMics: false
+        }
+    }
+
     var size: CGSize {
         let width = GlassPillMenuGeometry.width
         switch self {
@@ -2980,6 +3176,8 @@ enum GlassPillMenuContent: Equatable {
         case .words(let text, _):
             // Always one row, exactly as tall as the pill.
             return Self.wordsSize(text)
+        case .whisper(let whisper):
+            return whisper.size
         }
     }
 }
@@ -3016,7 +3214,7 @@ struct GlassPillWordsStream: View {
             if overflows {
                 let stream = line
                     .offset(x: glide)
-                    .padding(.trailing, inset)
+                    .padding(.trailing, GlassPillMenuContent.wordsTrailingFeather)
                     .frame(width: size.width, height: size.height, alignment: .trailing)
                 ZStack {
                     // Soft at the edges...
@@ -3065,11 +3263,11 @@ struct GlassPillWordsStream: View {
         let lead = min(GlassPillMenuContent.wordsLeadingFeather / width, 0.45)
         let trail = min(GlassPillMenuContent.wordsTrailingFeather / width, 0.45)
         if sharp {
-            return [(0, 0), (lead * 0.25, 0), (lead, 1), (1 - trail, 1), (1 - trail * 0.3, 0), (1, 0)]
+            return [(0, 0), (lead * 0.25, 0), (lead, 1), (1 - trail, 1), (1 - trail * 0.25, 0), (1, 0)]
         }
         return [
             (0, 0), (lead * 0.25, 0.8), (lead * 0.65, 0.4), (lead, 0),
-            (1 - trail, 0), (1 - trail * 0.6, 0.6), (1, 0),
+            (1 - trail, 0), (1 - trail * 0.65, 0.4), (1 - trail * 0.25, 0.8), (1, 0),
         ]
     }
 
@@ -3095,11 +3293,13 @@ struct GlassPillWordsStream: View {
 struct GlassPillMenuView: View {
     let content: GlassPillMenuContent
     var liveAudioMeter: MeetingLiveAudioMeter? = nil
+    var mirroredOverride: Bool? = nil
     var onPickModel: (GlassPillModelOption) -> Void = { _ in }
     var onMeetingAction: (GlassPillMeetingQuickAction) -> Void = { _ in }
     var onPickMic: (MicSwitcherOption) -> Void = { _ in }
     var onFix: (GlassPillIssue.Solution) -> Void = { _ in }
     var onDismissIssue: () -> Void = {}
+    var onWhisperAction: (MemoryWhisper.Action) -> Void = { _ in }
 
     @Environment(\.glassPillMenuReveal) private var reveal
     @Environment(\.glassPillPalette) private var palette
@@ -3114,12 +3314,15 @@ struct GlassPillMenuView: View {
         switch content {
         case .models(let options):
             let active = options.firstIndex(where: \.isActive)
+            let mirrored = mirroredOverride ?? false
             VStack(spacing: 0) {
                 ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
                     GlassPillMenuRow(
                         title: option.name,
+                        detail: option.statusDetail,
                         isSelected: option.isActive,
                         iconOpacity: reveal.iconOpacity(row: index, active: active),
+                        mirrored: mirrored,
                         action: { onPickModel(option) }
                     ) {
                         Self.modelIcon(option.vendor)
@@ -3131,7 +3334,7 @@ struct GlassPillMenuView: View {
             .mask { GlassPillWipe(reveal: reveal) }
             .overlay {
                 if reveal.carrying, let active {
-                    carried(row: active, startScale: 1 / Self.modelIconScale) {
+                    carried(row: active, startScale: 1 / Self.modelIconScale, mirrored: mirrored) {
                         Self.modelIcon(options[active].vendor)
                     }
                 }
@@ -3153,6 +3356,7 @@ struct GlassPillMenuView: View {
         case .mics(let options, let pendingName):
             let active = options.firstIndex(where: \.isSelected)
             let count = options.count + (pendingName == nil ? 0 : 1)
+            let mirrored = mirroredOverride ?? true
             VStack(spacing: 0) {
                 ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
                     GlassPillMenuRow(
@@ -3161,7 +3365,7 @@ struct GlassPillMenuView: View {
                             : MicLabelFormatter.compactName(option.name, maxCharacters: 26),
                         isSelected: option.isSelected,
                         iconOpacity: reveal.iconOpacity(row: index, active: active),
-                        mirrored: true,
+                        mirrored: mirrored,
                         action: { onPickMic(option) }
                     ) {
                         Self.micIcon(selected: option.isSelected, palette: palette)
@@ -3173,7 +3377,7 @@ struct GlassPillMenuView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.detail)
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: mirrored ? .trailing : .leading)
                         .padding(.horizontal, GlassPillMenuGeometry.rowInset)
                         .frame(height: GlassPillMenuContent.noteHeight)
                         .glassPillMaterialise(reveal, row: count - 1, of: count)
@@ -3183,7 +3387,7 @@ struct GlassPillMenuView: View {
             .mask { GlassPillWipe(reveal: reveal) }
             .overlay {
                 if reveal.carrying, let active {
-                    carried(row: active, startScale: Self.pillMicIconSize / Self.micIconSize, mirrored: true) {
+                    carried(row: active, startScale: Self.pillMicIconSize / Self.micIconSize, mirrored: mirrored) {
                         Self.micIcon(selected: true, palette: palette)
                     }
                 }
@@ -3194,8 +3398,9 @@ struct GlassPillMenuView: View {
         case .meetingMics(let options, let listeningFrom):
             let visibleOptions = Array(options.prefix(GlassPillMenuContent.maxMeetingMicRows))
             let totalCount = visibleOptions.count + 1
+            let mirrored = mirroredOverride ?? true
             VStack(spacing: 0) {
-                meetingListeningFromHeader(listeningFrom)
+                Self.meetingListeningFromHeader(listeningFrom, palette: palette, liveAudioMeter: liveAudioMeter)
                     .frame(height: GlassPillMenuContent.listeningHeaderHeight, alignment: .top)
                     .glassPillMaterialise(reveal, row: 0, of: totalCount)
 
@@ -3206,7 +3411,7 @@ struct GlassPillMenuView: View {
                             : MicLabelFormatter.compactName(option.name, maxCharacters: 26),
                         isSelected: option.isSelected,
                         iconOpacity: 1,
-                        mirrored: true,
+                        mirrored: mirrored,
                         action: { onPickMic(option) }
                     ) {
                         Self.micIcon(selected: option.isSelected, palette: palette)
@@ -3220,10 +3425,15 @@ struct GlassPillMenuView: View {
             .accessibilityLabel("Listening sources and microphone")
 
         case .issue(let issue):
-            // Centred and balanced over the pill: what is wrong, and under
-            // it the one way out. The hazard stays in the disc it belongs to.
-            let hasActionRow = issue.solution != nil || issue.progress != nil || issue.showsDismiss
-            let count = hasActionRow ? 2 : 1
+            // Centred and balanced over the pill: what is wrong (plus optional
+            // detail and progress), and under it the actions.
+            let hasDetail = issue.detail?.isEmpty == false
+            let hasSeparateProgress = issue.hasProgressRow && issue.hasButtonRow
+            let hasBottomRow = issue.hasProgressRow || issue.hasButtonRow
+            let count = 1 + (hasDetail ? 1 : 0) + (hasSeparateProgress ? 1 : 0) + (hasBottomRow ? 1 : 0)
+            let detailIndex = 1
+            let progressIndex = 1 + (hasDetail ? 1 : 0)
+            let bottomIndex = 1 + (hasDetail ? 1 : 0) + (hasSeparateProgress ? 1 : 0)
             // Nothing is shown until the drop can hold it whole: no word is
             // ever cut by the edge, and the fix never shows before its drop.
             let fit = GlassPillIssue.fit(drop: reveal.drop.size, full: issue.size)
@@ -3241,12 +3451,52 @@ struct GlassPillMenuView: View {
                     .opacity(reveal.rowOpacity(0, of: count))
                     .offset(y: reveal.rowOffset(0, of: count))
 
-                if count == 2 {
-                    HStack(spacing: GlassPillMetrics.gap) {
+                if hasDetail, let detail = issue.detail {
+                    Text(detail)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(palette.detail)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.horizontal, GlassPillMenuGeometry.rowInset)
+                        .frame(height: GlassPillIssue.detailHeight, alignment: .top)
+                        .opacity(reveal.rowOpacity(detailIndex, of: count))
+                        .offset(y: reveal.rowOffset(detailIndex, of: count))
+                }
+
+                if hasSeparateProgress {
+                    Group {
                         if let progress = issue.progress {
                             GlassPillIssueProgress(progress: progress)
-                        } else if let solution = issue.solution {
-                            GlassPillFixButton(label: solution.label) { onFix(solution) }
+                        } else {
+                            GlassPillIndeterminateProgress()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .frame(height: GlassPillIssue.progressRowHeight, alignment: .center)
+                    .opacity(reveal.rowOpacity(progressIndex, of: count))
+                    .offset(y: reveal.rowOffset(progressIndex, of: count))
+                }
+
+                if hasBottomRow {
+                    HStack(spacing: GlassPillMetrics.gap) {
+                        if !hasSeparateProgress && issue.hasProgressRow {
+                            if let progress = issue.progress {
+                                GlassPillIssueProgress(progress: progress)
+                            } else {
+                                GlassPillIndeterminateProgress()
+                            }
+                        } else {
+                            if let solution = issue.solution {
+                                GlassPillFixButton(label: solution.label, icon: solution.icon) {
+                                    onFix(solution)
+                                }
+                            }
+                            if let secondary = issue.secondarySolution {
+                                GlassPillFixButton(label: secondary.label, icon: secondary.icon) {
+                                    onFix(secondary)
+                                }
+                            }
                         }
                         if issue.showsDismiss {
                             GlassPillDismissButton(action: onDismissIssue)
@@ -3254,8 +3504,8 @@ struct GlassPillMenuView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
                     .frame(height: GlassPillMenuGeometry.rowHeight, alignment: .top)
-                    .opacity(reveal.rowOpacity(1, of: count))
-                    .offset(y: reveal.rowOffset(1, of: count))
+                    .opacity(reveal.rowOpacity(bottomIndex, of: count))
+                    .offset(y: reveal.rowOffset(bottomIndex, of: count))
                 }
             }
             .padding(GlassPillMenuGeometry.padding)
@@ -3267,6 +3517,11 @@ struct GlassPillMenuView: View {
 
         case .words(let text, let isHint):
             GlassPillWordsStream(text: text, isHint: isHint)
+                .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
+                .mask { GlassPillWipe(reveal: reveal) }
+
+        case .whisper(let whisper):
+            GlassPillWhisperRow(whisper: whisper, onAction: onWhisperAction)
                 .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
                 .mask { GlassPillWipe(reveal: reveal) }
         }
@@ -3283,6 +3538,14 @@ struct GlassPillMenuView: View {
     }
 
     private func meetingListeningFromHeader(_ listeningFrom: GlassPillListeningFrom) -> some View {
+        Self.meetingListeningFromHeader(listeningFrom, palette: palette, liveAudioMeter: liveAudioMeter)
+    }
+
+    static func meetingListeningFromHeader(
+        _ listeningFrom: GlassPillListeningFrom,
+        palette: GlassPillPalette,
+        liveAudioMeter: MeetingLiveAudioMeter?
+    ) -> some View {
         let micColor: Color = listeningFrom.micStatus == .silentWarning
             ? palette.warning
             : GlassPillMeetingColors.micAccent
@@ -3406,10 +3669,11 @@ extension View {
     func glassPillMaterialise(_ reveal: GlassPillMenuReveal, centreY: CGFloat) -> some View {
         let opacity = reveal.opacity(centreY: centreY)
         let blur = (1 - opacity) * GlassPillMenuReveal.rowBlur
+        let lift = (1 - opacity) * GlassPillMenuReveal.rowLift
         return self
             .opacity(opacity)
             .blur(radius: blur < 0.01 ? 0 : blur)
-            .offset(y: (1 - opacity) * GlassPillMenuReveal.rowLift)
+            .offset(y: reveal.edge == .below ? -lift : lift)
     }
 }
 
@@ -3422,19 +3686,60 @@ enum GlassPillMeetingColors {
     static let systemAccent = Color(red: 185.0 / 255.0, green: 164.0 / 255.0, blue: 242.0 / 255.0)
 }
 
-/// Compact 34pt hover bar above the meeting recording disc (`Pause · Notes ┃ Stop`, 2-click armed Stop).
+/// Geometrically centered two-bar pause glyph avoiding SF Symbol bounding-box drift in small discs and pills.
+struct GlassPillPauseGlyph: View {
+    var barWidth: CGFloat = 2.0
+    var barHeight: CGFloat = 8.0
+    var gap: CGFloat = 2.0
+    var cornerRadius: CGFloat = 0.75
+    var color: Color
+
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        Canvas { graphics, size in
+            let scale = max(1, displayScale)
+            let snap: (CGFloat) -> CGFloat = { ($0 * scale).rounded(.down) / scale }
+            let totalWidth = 2 * barWidth + gap
+            let leftX = snap((size.width - totalWidth) / 2)
+            let rightX = leftX + barWidth + gap
+            let topY = snap((size.height - barHeight) / 2)
+            let leftBar = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .path(in: CGRect(x: leftX, y: topY, width: barWidth, height: barHeight))
+            let rightBar = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .path(in: CGRect(x: rightX, y: topY, width: barWidth, height: barHeight))
+            graphics.fill(leftBar, with: .color(color))
+            graphics.fill(rightBar, with: .color(color))
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Compact 34pt hover bar above the meeting recording disc (`Pause · Notes ┃ Stop`, or `Pause · Flag · Notes ┃ Stop` in Glass Circle; 2-click armed Stop).
 struct GlassPillMeetingQuickBar: View {
+    static let flagPauseSlotWidth: CGFloat = 62
+    static let flagButtonSlotWidth: CGFloat = 48
+    static let flagNotesSlotWidth: CGFloat = 58.5
+    static let flagStopSlotWidth: CGFloat = 46
+    static let flagSpacing: CGFloat = 2
+    static let dividerWidth: CGFloat = 0.5
+
     let isPaused: Bool
     let isNotesOpen: Bool
+    var showsFlag: Bool = false
+    var width: CGFloat = GlassPillMenuContent.quickBarWidth
     let onAction: (GlassPillMeetingQuickAction) -> Void
 
     @State private var isStopArmed = false
+    @State private var stopArmedAt: Date?
+    @State private var isFlaggedFeedback = false
     @State private var disarmTask: Task<Void, Never>?
+    @State private var flagResetTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: showsFlag ? Self.flagSpacing : 4) {
             if isStopArmed {
                 GlassPillMeetingQuickBarButton(
                     title: "Cancel",
@@ -3447,26 +3752,51 @@ struct GlassPillMeetingQuickBar: View {
                 .frame(width: 58)
 
                 GlassPillMeetingArmedStopButton {
+                    let armedElapsed = Date().timeIntervalSince(stopArmedAt ?? .distantPast)
+                    guard armedElapsed >= NSEvent.doubleClickInterval else { return }
                     disarmStop()
                     onAction(.stop)
                 }
             } else {
                 GlassPillMeetingQuickBarButton(
                     title: isPaused ? "Resume" : "Pause",
-                    symbolName: isPaused ? "play.fill" : "pause.fill",
+                    symbolName: isPaused ? "play.fill" : nil,
+                    usesGeometricPauseGlyph: !isPaused,
                     tint: isPaused ? GlassPillMeetingColors.crimson : palette.primary,
                     hoverFill: palette.rowHover
                 ) {
                     onAction(.togglePause)
                 }
+                .frame(
+                    width: showsFlag ? Self.flagPauseSlotWidth : nil
+                )
+                .frame(maxWidth: showsFlag ? nil : .infinity)
+
+                if showsFlag {
+                    GlassPillMeetingQuickBarButton(
+                        title: "Flag",
+                        symbolName: isFlaggedFeedback ? "checkmark" : "flag.fill",
+                        tint: isFlaggedFeedback ? GlassPillMeetingColors.savedEmerald : palette.primary,
+                        hoverFill: palette.rowHover
+                    ) {
+                        onAction(.flag)
+                        triggerFlagFeedback()
+                    }
+                    .frame(width: Self.flagButtonSlotWidth)
+                    .accessibilityValue(isFlaggedFeedback ? "Flagged" : "")
+                }
 
                 GlassPillMeetingQuickBarNotesButton(isOpen: isNotesOpen) {
                     onAction(.toggleNotes)
                 }
+                .frame(
+                    width: showsFlag ? Self.flagNotesSlotWidth : nil
+                )
+                .frame(maxWidth: showsFlag ? nil : .infinity)
 
                 Rectangle()
                     .fill(palette.fixBorder)
-                    .frame(width: 0.5, height: 14)
+                    .frame(width: Self.dividerWidth, height: 14)
 
                 GlassPillMeetingQuickBarButton(
                     title: "Stop",
@@ -3476,12 +3806,13 @@ struct GlassPillMeetingQuickBar: View {
                 ) {
                     armStop()
                 }
-                .frame(width: 52)
+                .frame(width: showsFlag ? Self.flagStopSlotWidth : 55)
             }
         }
         .padding(GlassPillMenuGeometry.padding)
-        .frame(width: GlassPillMenuContent.quickBarWidth, height: GlassPillMetrics.height)
+        .frame(width: width, height: GlassPillMetrics.height)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isStopArmed)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFlaggedFeedback)
         .overlay {
             AlwaysActiveHoverOverlay { hovering, _ in
                 if !hovering && isStopArmed {
@@ -3491,15 +3822,31 @@ struct GlassPillMeetingQuickBar: View {
         }
         .onDisappear {
             disarmStop()
+            flagResetTask?.cancel()
+            flagResetTask = nil
+            isFlaggedFeedback = false
+        }
+    }
+
+    private func triggerFlagFeedback() {
+        isFlaggedFeedback = true
+        flagResetTask?.cancel()
+        flagResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            isFlaggedFeedback = false
+            flagResetTask = nil
         }
     }
 
     private func armStop() {
+        stopArmedAt = Date()
         isStopArmed = true
         disarmTask?.cancel()
         disarmTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
+            stopArmedAt = nil
             isStopArmed = false
             disarmTask = nil
         }
@@ -3508,6 +3855,7 @@ struct GlassPillMeetingQuickBar: View {
     private func disarmStop() {
         disarmTask?.cancel()
         disarmTask = nil
+        stopArmedAt = nil
         isStopArmed = false
     }
 }
@@ -3515,6 +3863,7 @@ struct GlassPillMeetingQuickBar: View {
 private struct GlassPillMeetingQuickBarButton: View {
     let title: String
     let symbolName: String?
+    var usesGeometricPauseGlyph: Bool = false
     let tint: Color
     let hoverFill: Color
     let action: () -> Void
@@ -3524,8 +3873,11 @@ private struct GlassPillMeetingQuickBarButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                if let symbolName {
+            HStack(alignment: .center, spacing: 4) {
+                if usesGeometricPauseGlyph {
+                    GlassPillPauseGlyph(cornerRadius: 0.5, color: tint)
+                        .frame(width: 8, height: 10)
+                } else if let symbolName {
                     Image(systemName: symbolName)
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(tint)
@@ -3710,9 +4062,8 @@ struct GlassPillMeetingRecordDisc: View {
             }
         case .recording:
             if morphsOnHover && isHovered {
-                Image(systemName: "pause.fill")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(palette.primary)
+                GlassPillPauseGlyph(color: palette.primary)
+                    .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
             } else {
                 Circle()
                     .fill(GlassPillMeetingColors.crimson)
@@ -3725,9 +4076,8 @@ struct GlassPillMeetingRecordDisc: View {
                     .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(GlassPillMeetingColors.crimson)
             } else {
-                Image(systemName: "pause.fill")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(palette.ink.opacity(0.76))
+                GlassPillPauseGlyph(color: palette.ink.opacity(0.76))
+                    .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
             }
         case .saving:
             if reduceMotion {
@@ -3776,7 +4126,7 @@ struct GlassPillMeetingRecordDisc: View {
     }
 }
 
-private struct MeetingSavedCheckmarkShape: Shape {
+struct MeetingSavedCheckmarkShape: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()
         path.move(to: CGPoint(x: rect.minX + rect.width * 0.22, y: rect.minY + rect.height * 0.53))

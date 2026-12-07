@@ -23,6 +23,7 @@ enum WordLearningPromptAnchorResolver {
         glassOrbSize: GlassOrbSize = .medium,
         glassOrbPosition: CGPoint = GlassOrbGeometry.defaultPosition,
         statusItemRect: CGRect? = nil,
+        glassCircleAnchor: (rect: CGRect, edge: FloatingTooltipEdge)? = nil,
         trackedRead: MicroTrackedAnchorRead? = nil,
         mouseLocation: CGPoint = .zero
     ) -> AnchorResolution? {
@@ -190,6 +191,16 @@ enum WordLearningPromptAnchorResolver {
             )
 
         case .bottomPill:
+            if let glassCircleAnchor {
+                let anchorCenter = CGPoint(x: glassCircleAnchor.rect.midX, y: glassCircleAnchor.rect.midY)
+                let anchorScreen = screens.first(where: { $0.frame.contains(anchorCenter) }) ?? targetScreen
+                guard let anchorScreen else { return nil }
+                return AnchorResolution(
+                    anchorRect: glassCircleAnchor.rect,
+                    edge: glassCircleAnchor.edge,
+                    screenVisibleFrame: anchorScreen.visibleFrame
+                )
+            }
             guard let targetScreen else { return nil }
             let visible = targetScreen.visibleFrame
             let bottomCenter = CGRect(
@@ -246,14 +257,8 @@ private struct WordLearningPopoverContainerView: View {
     }
 
     private var borderColor: Color {
-        switch prompt.feedback {
-        case .confirmed:
-            return Color(red: 0.24, green: 0.84, blue: 0.56).opacity(0.34)
-        case .undone:
-            return Color(red: 0.96, green: 0.66, blue: 0.24).opacity(0.34)
-        case .active:
-            return Color.white.opacity(0.16)
-        }
+        // Monochrome: feedback only firms the edge up.
+        Color.white.opacity(prompt.feedback.isActive ? 0.16 : 0.24)
     }
 }
 
@@ -451,6 +456,7 @@ final class WordLearningPromptPopoverController {
             glassOrbSize: appState.settingsManager.glassOrbSize,
             glassOrbPosition: appState.settingsManager.glassOrbPosition,
             statusItemRect: anchorStyle == .menuBarGlyph ? statusItemRectProvider() : nil,
+            glassCircleAnchor: anchorStyle == .bottomPill ? appState.indicatorRouter?.activeIndicatorAnchor() : nil,
             trackedRead: cachedDynamicRead,
             mouseLocation: NSEvent.mouseLocation
         ) else { return }

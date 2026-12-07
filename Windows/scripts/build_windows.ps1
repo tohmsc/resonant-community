@@ -134,5 +134,59 @@ if (Test-Path $AssetsSrc) {
     }
 }
 
+# Stage pinned transcribe.cpp v0.6.0 Windows native runtime (transcribe.dll + ggml*.dll + licenses).
+$TranscribeVersion = "0.6.0"
+$TranscribeUrl = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz"
+$TranscribeSha256 = "d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f"
+$TranscribeCacheRoot = Join-Path $WinDir ".cache\transcribe-$TranscribeVersion"
+$TranscribeArchive = Join-Path $TranscribeCacheRoot "transcribe-native-$TranscribeVersion-windows-x86_64-cpu-vulkan.tar.gz"
+$TranscribeExtracted = Join-Path $TranscribeCacheRoot "transcribe-native-windows-x86_64-cpu-vulkan"
+$TranscribeDest = Join-Path $DistDir "transcribe"
+
+New-Item -ItemType Directory -Force -Path $TranscribeCacheRoot | Out-Null
+$needsDownload = $true
+if (Test-Path $TranscribeArchive) {
+    $existingHash = (Get-FileHash -Path $TranscribeArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($existingHash -eq $TranscribeSha256) {
+        $needsDownload = $false
+    } else {
+        Remove-Item $TranscribeArchive -Force
+    }
+}
+if ($needsDownload) {
+    Write-Host "Downloading transcribe.cpp v$TranscribeVersion Windows runtime..."
+    $tmpArchive = "$TranscribeArchive.partial"
+    Remove-Item $tmpArchive -Force -ErrorAction SilentlyContinue
+    Invoke-WebRequest -Uri $TranscribeUrl -OutFile $tmpArchive -UseBasicParsing -ErrorAction Stop
+    $downloadedHash = (Get-FileHash -Path $tmpArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($downloadedHash -ne $TranscribeSha256) {
+        Remove-Item $tmpArchive -Force -ErrorAction SilentlyContinue
+        throw "transcribe.cpp archive SHA-256 mismatch (expected $TranscribeSha256, got $downloadedHash)"
+    }
+    Move-Item $tmpArchive $TranscribeArchive -Force
+}
+
+$TranscribeMarker = "$TranscribeExtracted.ok"
+$ExistingMarker = if (Test-Path $TranscribeMarker) { (Get-Content $TranscribeMarker -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+if ($ExistingMarker -ne $TranscribeSha256 -or -not (Test-Path (Join-Path $TranscribeExtracted "transcribe.dll")) -or -not (Test-Path (Join-Path $TranscribeExtracted "licenses\LICENSE"))) {
+    $TranscribeStaging = Join-Path $TranscribeCacheRoot ".extract-$PID"
+    Remove-Item $TranscribeStaging, $TranscribeExtracted, $TranscribeMarker -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $TranscribeStaging | Out-Null
+    $TarExe = Join-Path $env:SystemRoot "System32\tar.exe"
+    Invoke-Checked "Extract transcribe.cpp runtime" { & $TarExe -xzf $TranscribeArchive -C $TranscribeStaging }
+    $StagedPayload = Join-Path $TranscribeStaging "transcribe-native-windows-x86_64-cpu-vulkan"
+    if (-not (Test-Path (Join-Path $StagedPayload "transcribe.dll"))) {
+        throw "Expected transcribe.dll missing under $StagedPayload"
+    }
+    if (-not (Test-Path (Join-Path $StagedPayload "licenses\LICENSE"))) {
+        throw "Expected transcribe.cpp LICENSE missing under $StagedPayload\licenses"
+    }
+    Move-Item $StagedPayload $TranscribeExtracted -Force
+    Remove-Item $TranscribeStaging -Recurse -Force -ErrorAction SilentlyContinue
+    Set-Content -Path $TranscribeMarker -Value $TranscribeSha256 -Encoding ASCII -NoNewline
+}
+New-Item -ItemType Directory -Force -Path $TranscribeDest | Out-Null
+Copy-Item (Join-Path $TranscribeExtracted "*") $TranscribeDest -Recurse -Force
+
 Write-Host "Packaged Windows bundle at: $DistDir"
 Get-ChildItem $DistDir | Select-Object Name, Length

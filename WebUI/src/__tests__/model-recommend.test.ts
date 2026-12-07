@@ -17,6 +17,7 @@ const EU18 = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "uk", "sv", 
 const EU25 = [...EU18, "bg", "hr", "et", "lt", "lv", "sk", "sl"];
 const QWEN30 = [...EU18, "zh", "ja", "ko", "ar", "hi", "vi", "th", "id", "tr", "ms", "yue", "fa"];
 const COHERE14 = ["en", "es", "fr", "de", "it", "pt", "ja", "zh", "ko", "ar", "nl", "pl", "ru", "tr"];
+const COHERE2_14 = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
 
 function dm(id: string, displayName: string, description: string, langs: string[], maker: string, downloaded = false): DictationModel {
   return {
@@ -182,5 +183,43 @@ describe("recommendMeetingModel", () => {
     expect(languageCount(countOnly)).toBe(25);
     expect(languageCoverage(countOnly)).toBe("25 languages");
     expect(countOnly.supportedLanguages).toBeUndefined();
+  });
+});
+
+describe("Cohere Transcribe 2 Best fit ranking", () => {
+  const DICTATION_WITH_C2: DictationModel[] = [
+    ...DICTATION,
+    dm("cohere-transcribe-2-nano-q8", "Cohere Transcribe 2 Nano", "14 languages · auto-detect · 10 ms timings", COHERE2_14, "cohere"),
+    dm("cohere-transcribe-2-q8", "Cohere Transcribe 2", "14 languages · auto-detect · 10 ms timings", COHERE2_14, "cohere"),
+  ];
+  const MEETING_WITH_C2: MeetingModel[] = [
+    ...MEETING,
+    mm("cohere2Nano", "Cohere Transcribe 2 Nano", "Fast 450M multilingual model.", COHERE2_14, "cohere"),
+    mm("cohere2", "Cohere Transcribe 2", "Highest-accuracy 2B Cohere model.", COHERE2_14, "cohere"),
+  ];
+
+  it("picks Cohere Transcribe 2 Nano as Best fit across its 14 languages and Auto-detect", () => {
+    for (const lang of ["en", "de", "ja", "auto"]) {
+      const dr = recommendDictationModels(DICTATION_WITH_C2, lang);
+      expect(dr?.model.id).toBe("cohere-transcribe-2-nano-q8");
+      expect(dr?.alternatives[0]?.id).toBe("cohere-transcribe-2-q8");
+
+      const mr = recommendMeetingModel(MEETING_WITH_C2, lang);
+      expect(mr?.model.id).toBe("cohere2Nano");
+      expect(mr?.alternatives[0]?.id).toBe("cohere2");
+    }
+    expect(recommendDictationModels(DICTATION_WITH_C2, "en")?.reason).not.toContain("Neural Engine");
+  });
+
+  it("keeps downloaded Cohere Transcribe 2 as Best fit over undownloaded Nano", () => {
+    const models = DICTATION_WITH_C2.map((m) => (m.id === "cohere-transcribe-2-q8" ? { ...m, isDownloaded: true } : m));
+    expect(recommendDictationModels(models, "en")?.model.id).toBe("cohere-transcribe-2-q8");
+    expect(recommendDictationModels(models, "ja")?.model.id).toBe("cohere-transcribe-2-q8");
+  });
+
+  it("keeps Qwen3 and Parakeet Ultra as Best fit for languages outside Cohere 2 coverage", () => {
+    expect(recommendDictationModels(DICTATION_WITH_C2, "hi")?.model.id).toBe("qwen3-asr-0.6b");
+    expect(recommendDictationModels(DICTATION_WITH_C2, "sv")?.model.id).toBe("parakeet-ultra-0.6b");
+    expect(recommendMeetingModel(MEETING_WITH_C2, "hi")?.model.id).toBe("qwen3");
   });
 });

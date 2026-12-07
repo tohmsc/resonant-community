@@ -105,27 +105,6 @@ final class SettingsManagerTests: XCTestCase {
         XCTAssertTrue(missingKeys.isEmpty, "Missing managed keys: \(missingKeys.sorted())")
     }
 
-    func testWorkspaceCloudUploadSettingStaysDisabledWhenCloudSyncIsHidden() {
-        XCTAssertFalse(AppFeatureVisibility.cloudSync)
-        let settings = SettingsManager.shared
-        let originalDefaultsValue = Defaults[.workspaceCloudUploadEnabled]
-
-        defer {
-            settings.workspaceCloudUploadEnabled = false
-            Defaults[.workspaceCloudUploadEnabled] = originalDefaultsValue
-        }
-
-        settings.workspaceCloudUploadEnabled = true
-
-        XCTAssertFalse(settings.workspaceCloudUploadEnabled)
-        XCTAssertFalse(Defaults[.workspaceCloudUploadEnabled])
-
-        settings.workspaceCloudUploadEnabled = false
-
-        XCTAssertFalse(settings.workspaceCloudUploadEnabled)
-        XCTAssertFalse(Defaults[.workspaceCloudUploadEnabled])
-    }
-
     func testHotkeyAlternatesPersistAndNormalizeAgainstPrimary() {
         let settings = SettingsManager.shared
         let suite = AppDefaults.suite

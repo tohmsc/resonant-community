@@ -57,6 +57,7 @@ enum EvidenceSource: String, Codable, Sendable, CaseIterable {
     case windowTitle
     case browserURL
     case visibleSnippet
+    case activePane
     case appMetadata
     case openFile
     case browserTab

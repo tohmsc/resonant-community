@@ -180,4 +180,77 @@ final class CleanupFactGuardTests: XCTestCase {
         XCTAssertEqual(sanitized.reason, "name-split")
         XCTAssertEqual(sanitized.text, original)
     }
+
+    // MARK: - URL and Context Entity Leakage
+
+    func testRejectsInventedURLsAndPathExpansionWhileAllowingSpokenDomains() {
+        XCTAssertEqual(
+            CleanupFactGuard.rejectionReason(
+                original: "Let's meet tomorrow afternoon.",
+                result: "Let's meet tomorrow afternoon at https://example.com/page."
+            ),
+            "url-inserted"
+        )
+        XCTAssertEqual(
+            CleanupFactGuard.rejectionReason(
+                original: "Check github.com later.",
+                result: "Check github.com/org/repo/pull/123 later."
+            ),
+            "url-inserted"
+        )
+        XCTAssertEqual(
+            CleanupFactGuard.rejectionReason(
+                original: "Open example.com/foobar today.",
+                result: "Open example.com/foo today."
+            ),
+            "url-inserted"
+        )
+        XCTAssertNil(
+            CleanupFactGuard.rejectionReason(
+                original: "Go to example dot com for details.",
+                result: "Go to example.com for details."
+            )
+        )
+        for leaked in [
+            "Join us on zoom.us later.",
+            "See the doc on notion.so tomorrow.",
+            "Ping t.me/alice tomorrow.",
+            "Watch youtu.be/abc later.",
+            "Check linktr.ee/team today.",
+            "Visit example.info now.",
+        ] {
+            XCTAssertEqual(
+                CleanupFactGuard.rejectionReason(
+                    original: "Let's meet tomorrow afternoon.",
+                    result: leaked
+                ),
+                "url-inserted",
+                leaked
+            )
+        }
+        XCTAssertNil(
+            CleanupFactGuard.rejectionReason(
+                original: "I went home.In the morning we met.",
+                result: "I went home.In the morning we met."
+            )
+        )
+    }
+
+    func testRejectsUnspokenForbiddenContextEntityWhileAllowingNameSpellingAlignment() {
+        XCTAssertEqual(
+            CleanupFactGuard.rejectionReason(
+                original: "Let's meet tomorrow afternoon.",
+                result: "Let's meet tomorrow afternoon, Sarah Chen.",
+                forbiddenContextTerms: ["Sarah Chen", "Chen"]
+            ),
+            "context-entity-inserted"
+        )
+        XCTAssertNil(
+            CleanupFactGuard.rejectionReason(
+                original: "Hey Nick, are you free?",
+                result: "Hey Nik, are you free?",
+                forbiddenContextTerms: ["Sarah Chen"]
+            )
+        )
+    }
 }

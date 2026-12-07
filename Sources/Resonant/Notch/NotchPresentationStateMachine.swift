@@ -29,6 +29,15 @@ enum NotchPresentationDecision {
 enum NotchErrorPresentationPolicy {
     static let minimumVisibleSeconds: TimeInterval = 1.6
 
+    static func autoDismiss(for subtype: NotchOverlayState.ErrorSubtype) -> Duration? {
+        switch subtype {
+        case .paste:
+            nil
+        case .transcription, .microphone, .model, .generic, .meetingSystemAudio:
+            autoDismissDuration(for: subtype)
+        }
+    }
+
     static func autoDismissDuration(for subtype: NotchOverlayState.ErrorSubtype) -> Duration {
         switch subtype {
         case .paste:
@@ -122,7 +131,7 @@ private extension NotchOverlayState {
             return stage.hasPrefix("Opening")
         case .command(let stage):
             switch stage {
-            case .listening, .awaitingFollowUp:
+            case .listening:
                 return true
             case .thinking, .result:
                 return false

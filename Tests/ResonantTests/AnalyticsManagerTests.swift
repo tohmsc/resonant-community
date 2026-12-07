@@ -163,6 +163,147 @@ final class AnalyticsManagerTests: XCTestCase {
         XCTAssertFalse(settings.extendedTelemetryEnabled)
     }
 
+    func testLocalTelemetryMirrorPolicyDefaultsAndOverrides() throws {
+        let suiteName = "AnalyticsManagerTests.LocalTelemetryMirror.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertTrue(
+            LocalTelemetryMirror.isEnabled(
+                environment: .development,
+                defaults: defaults,
+                hipaaMode: false,
+                isRunningTests: false
+            )
+        )
+        XCTAssertFalse(
+            LocalTelemetryMirror.isEnabled(
+                environment: .production,
+                defaults: defaults,
+                hipaaMode: false,
+                isRunningTests: false
+            )
+        )
+        XCTAssertFalse(
+            LocalTelemetryMirror.isEnabled(
+                environment: .development,
+                defaults: defaults,
+                hipaaMode: false,
+                isRunningTests: true
+            )
+        )
+
+        defaults.set(true, forKey: LocalTelemetryMirror.defaultsKey)
+        XCTAssertTrue(
+            LocalTelemetryMirror.isEnabled(
+                environment: .production,
+                defaults: defaults,
+                hipaaMode: false,
+                isRunningTests: false
+            )
+        )
+        XCTAssertFalse(
+            LocalTelemetryMirror.isEnabled(
+                environment: .production,
+                defaults: defaults,
+                hipaaMode: true,
+                isRunningTests: false
+            )
+        )
+        XCTAssertFalse(
+            LocalTelemetryMirror.isEnabled(
+                environment: .development,
+                defaults: defaults,
+                hipaaMode: true,
+                isRunningTests: false
+            )
+        )
+
+        defaults.set(false, forKey: LocalTelemetryMirror.defaultsKey)
+        XCTAssertFalse(
+            LocalTelemetryMirror.isEnabled(
+                environment: .development,
+                defaults: defaults,
+                hipaaMode: false,
+                isRunningTests: false
+            )
+        )
+    }
+
+    func testLocalTelemetryMirrorWritesSecuredJSONLAndPrunesExpiredFiles() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LocalTelemetryMirrorTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let expiredURL = tempDir.appendingPathComponent("telemetry-development-2026-11-20.jsonl")
+        let keptURL = tempDir.appendingPathComponent("telemetry-development-2026-12-02.jsonl")
+        try "{}\n".write(to: expiredURL, atomically: true, encoding: .utf8)
+        try "{}\n".write(to: keptURL, atomically: true, encoding: .utf8)
+
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = TimeZone(secondsFromGMT: 0)
+        components.year = 2026
+        components.month = 12
+        components.day = 7
+        components.hour = 12
+        let fixedDate = try XCTUnwrap(components.date)
+
+        let mirror = LocalTelemetryMirror(
+            baseDirectory: tempDir,
+            nowProvider: { fixedDate },
+            isRunningTests: false
+        )
+        mirror.record(
+            channel: "posthog",
+            name: "dev_telemetry_self_test",
+            environment: .development,
+            deliveredRemotely: true,
+            properties: [
+                "app_environment": "development",
+                "count": 2,
+                "non_finite": Double.infinity,
+            ]
+        )
+        mirror.recordStall(milliseconds: 1_250, environment: .development)
+        mirror.flushForTesting()
+
+        let currentURL = mirror.currentLogFileURL(environment: .development)
+        XCTAssertEqual(currentURL.lastPathComponent, "telemetry-development-2026-12-07.jsonl")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expiredURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keptURL.path))
+
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: tempDir.path)
+        XCTAssertEqual((dirAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: currentURL.path)
+        XCTAssertEqual((fileAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let lines = try String(contentsOf: currentURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        XCTAssertEqual(lines.count, 2)
+
+        let first = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(first["channel"] as? String, "posthog")
+        XCTAssertEqual(first["environment"] as? String, "development")
+        XCTAssertEqual(first["name"] as? String, "dev_telemetry_self_test")
+        XCTAssertEqual(first["delivered_remotely"] as? Bool, true)
+        let firstProps = try XCTUnwrap(first["properties"] as? [String: Any])
+        XCTAssertEqual(firstProps["app_environment"] as? String, "development")
+        XCTAssertEqual(firstProps["count"] as? Int, 2)
+
+        let second = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(lines[1].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(second["channel"] as? String, "stall")
+        XCTAssertEqual(second["name"] as? String, "main_actor_stall")
+        let secondProps = try XCTUnwrap(second["properties"] as? [String: Any])
+        XCTAssertEqual(secondProps["stall_ms"] as? Int, 1_250)
+    }
+
     private func clearMarketingAttributionDefaults() {
         Defaults[.marketingAttributionId] = nil
         Defaults[.marketingInitialUTMSource] = nil

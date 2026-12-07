@@ -33,32 +33,50 @@ final class CursorPasteHintController {
     /// Bumped per presentation. Dismissals queued by an earlier pill's
     /// monitors carry the old value, so they can't tear down its replacement.
     private var presentation = 0
-    /// Where the user's dictation indicator is (pill, orb, notch). Paste
-    /// recovery hints are warnings, so they come out of the indicator rather
-    /// than the pointer; the pointer is only the fallback.
+    /// Where the user's dictation indicator is (pill, orb, notch). Used when
+    /// a hint explicitly requests anchoring to the indicator instead of the
+    /// mouse cursor.
     var indicatorAnchorProvider: (@MainActor () -> (rect: CGRect, edge: FloatingTooltipEdge)?)?
+    /// Matches the Glass pill's dark or clear glass surface recipe.
+    var surfaceStyleProvider: (@MainActor () -> GlassPillSurfaceStyle)?
     /// The current hint sits on the indicator and does not follow the pointer.
     private var anchoredToIndicator: (rect: CGRect, edge: FloatingTooltipEdge)?
 
     // MARK: - Show / hide
 
-    func show(timeout: Duration = .seconds(6)) {
-        present(CursorPasteHintView(countdown: nil), timeout: timeout, anchorsToIndicator: true)
+    func show(
+        timeout: Duration = .seconds(6),
+        followCursor: Bool = true,
+        onPaste: (@MainActor () -> Void)? = nil
+    ) {
+        present(
+            CursorPasteHintView(countdown: nil),
+            timeout: timeout,
+            anchorsToIndicator: !followCursor
+        )
         expectedPasteboardChangeCount = NSPasteboard.general.changeCount
-        installKeyMonitors(for: presentation, onPaste: nil)
+        installKeyMonitors(for: presentation, onPaste: onPaste)
         startStaleClipboardTimer(for: presentation)
     }
 
     /// Shows the ⌘V hint for exactly as long as the dictated text holds the
     /// clipboard. `onPaste` fires when the user pastes it.
-    func showClipboardHold(remaining: Duration, onPaste: @escaping @MainActor () -> Void) {
+    func showClipboardHold(
+        remaining: Duration,
+        followCursor: Bool = true,
+        onPaste: @escaping @MainActor () -> Void
+    ) {
         let seconds = Double(remaining.components.seconds)
             + Double(remaining.components.attoseconds) / 1e18
         let countdown = CursorPasteHintView.Countdown(
             deadline: Date().addingTimeInterval(seconds),
             total: seconds
         )
-        present(CursorPasteHintView(countdown: countdown), timeout: remaining, anchorsToIndicator: true)
+        present(
+            CursorPasteHintView(countdown: countdown),
+            timeout: remaining,
+            anchorsToIndicator: !followCursor
+        )
         expectedPasteboardChangeCount = NSPasteboard.general.changeCount
         installKeyMonitors(for: presentation, onPaste: onPaste)
         startStaleClipboardTimer(for: presentation)
@@ -282,7 +300,8 @@ final class CursorPasteHintController {
     // MARK: - Panel
 
     private func makePanel(_ view: some View) -> NSPanel {
-        let host = NSHostingView(rootView: view)
+        let surfaceStyle = surfaceStyleProvider?() ?? .dark
+        let host = NSHostingView(rootView: CursorPillEnvironmentHost(surfaceStyle: surfaceStyle) { view })
         // Measure before opting out of SwiftUI-driven sizing: with no sizing
         // options the hosting view reports a zero fitting size.
         let size = host.fittingSize
@@ -309,7 +328,8 @@ final class CursorPasteHintController {
     }
 
     private func makeInteractivePanel(_ view: some View) -> NonActivatingPillPanel {
-        let host = FirstMouseHostingView(rootView: view)
+        let surfaceStyle = surfaceStyleProvider?() ?? .dark
+        let host = FirstMouseHostingView(rootView: CursorPillEnvironmentHost(surfaceStyle: surfaceStyle) { view })
         let size = host.fittingSize
         host.sizingOptions = []
         hintSize = size
@@ -512,35 +532,132 @@ final class CursorPasteHintController {
     }
 }
 
-/// Raised glass capsule treatment self-contained in Notch for cursor pills.
-private extension View {
-    @ViewBuilder
-    func cursorHintGlassPill() -> some View {
+struct CursorPillEnvironmentHost<Content: View>: View {
+    let surfaceStyle: GlassPillSurfaceStyle
+    @Environment(\.colorScheme) private var systemColorScheme
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        let palette = GlassPillPalette.resolve(surfaceStyle: surfaceStyle, colorScheme: systemColorScheme)
+        content()
+            .environment(\.cursorHintSurfaceStyle, surfaceStyle)
+            .environment(\.glassPillPalette, palette)
+            .environment(\.colorScheme, surfaceStyle == .clear ? systemColorScheme : .dark)
+    }
+}
+
+private struct CursorHintSurfaceStyleKey: EnvironmentKey {
+    static let defaultValue: GlassPillSurfaceStyle = .dark
+}
+
+private extension EnvironmentValues {
+    var cursorHintSurfaceStyle: GlassPillSurfaceStyle {
+        get { self[CursorHintSurfaceStyleKey.self] }
+        set { self[CursorHintSurfaceStyleKey.self] = newValue }
+    }
+}
+
+/// Raised glass capsule treatment matching the Glass Pill's dark or clear glass surface.
+private struct CursorHintPillChrome: ViewModifier {
+    private static let warmInk = Color(red: 0.094, green: 0.086, blue: 0.078)
+
+    @Environment(\.cursorHintSurfaceStyle) private var surfaceStyle
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
         let shape = Capsule(style: .continuous)
-        if #available(macOS 26.0, *) {
-            self
+        content
+            .background {
+                surface(shape: shape)
+            }
+            .shadow(
+                color: .black.opacity(surfaceStyle == .clear ? 0.14 : 0.24),
+                radius: GlassPillSurface.usesSystemGlass ? 10 : 8,
+                y: 3
+            )
+    }
+
+    @ViewBuilder
+    private func surface(shape: Capsule) -> some View {
+        if surfaceStyle == .clear {
+            let light = colorScheme == .light
+            if #available(macOS 26.0, *) {
+                let recipe: GlassPillClearGlass = light ? .light : .dark
+                ZStack {
+                    Color.clear.glassEffect(.clear, in: shape)
+                    shape.fill(recipe.veil)
+                    clearRim(shape: shape, recipe: recipe)
+                }
+            } else {
+                let recipe: GlassPillClearGlass = light ? .legacyLight : .legacyDark
+                ZStack {
+                    if light {
+                        LightHudMaterialBackground()
+                    } else {
+                        DarkHudMaterialBackground()
+                    }
+                    recipe.veil
+                }
                 .clipShape(shape)
-                .glassEffect(.regular, in: shape)
-                .shadow(color: .black.opacity(0.08), radius: 16, y: 6)
+                .overlay { clearRim(shape: shape, recipe: recipe) }
+            }
+        } else if #available(macOS 26.0, *) {
+            ZStack {
+                Color.clear.glassEffect(.clear, in: shape)
+                shape.fill(Self.warmInk.opacity(0.58))
+            }
         } else {
-            self
-                .background(shape.fill(.regularMaterial))
-                .clipShape(shape)
-                .overlay(
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.22),
-                                Color.white.opacity(0.04)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
+            ZStack {
+                DarkHudMaterialBackground()
+                Self.warmInk.opacity(0.46)
+                LinearGradient(
+                    stops: [
+                        .init(color: .white.opacity(0.15), location: 0),
+                        .init(color: .white.opacity(0), location: 0.48),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
-                .shadow(color: .black.opacity(0.08), radius: 16, y: 6)
+            }
+            .clipShape(shape)
+            .overlay {
+                shape.stroke(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white.opacity(0.8), location: 0),
+                            .init(color: .white.opacity(0.14), location: 0.28),
+                            .init(color: .white.opacity(0.03), location: 0.56),
+                            .init(color: .white.opacity(0.36), location: 1),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.75
+                )
+            }
         }
+    }
+
+    private func clearRim(shape: Capsule, recipe: GlassPillClearGlass) -> some View {
+        ZStack {
+            if let edge = recipe.edge {
+                shape.stroke(edge, lineWidth: recipe.rimWidth + 0.5)
+            }
+            shape.stroke(
+                LinearGradient(
+                    stops: recipe.rim,
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: recipe.rimWidth
+            )
+        }
+    }
+}
+
+extension View {
+    func cursorHintGlassPill() -> some View {
+        modifier(CursorHintPillChrome())
     }
 }
 
@@ -553,6 +670,7 @@ private struct CursorPasteHintView: View {
     }
 
     let countdown: Countdown?
+    @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
         HStack(spacing: 4) {
@@ -565,7 +683,7 @@ private struct CursorPasteHintView: View {
             Text("⌘V")
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .cursorHintGlassPill()
@@ -575,6 +693,7 @@ private struct CursorPasteHintView: View {
 
 private struct CountdownGlyph: View {
     let countdown: CursorPasteHintView.Countdown
+    @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
         TimelineView(.animation) { context in
@@ -582,10 +701,10 @@ private struct CountdownGlyph: View {
             let fraction = countdown.total > 0 ? min(max(remaining / countdown.total, 0), 1) : 0
             ZStack {
                 Circle()
-                    .stroke(.primary.opacity(0.15), lineWidth: 1.5)
+                    .stroke(palette.progressTrack, lineWidth: 1.5)
                 Circle()
                     .trim(from: 0, to: fraction)
-                    .stroke(.primary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .stroke(palette.progressFill, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Image(systemName: "doc.on.clipboard")
                     .font(.system(size: 7, weight: .semibold))
@@ -599,6 +718,7 @@ private struct CountdownGlyph: View {
 /// Brief success flash: checkmark + "Pasted"/"Sent", same pill as the hint.
 private struct CursorConfirmationView: View {
     let text: String
+    @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
         HStack(spacing: 4) {
@@ -608,7 +728,7 @@ private struct CursorConfirmationView: View {
             Text(text)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .cursorHintGlassPill()
@@ -619,6 +739,7 @@ private struct CursorConfirmationView: View {
 /// Interactive confirmation after a selection edit with one-click Undo.
 private struct CursorTransformUndoView: View {
     let onUndo: () -> Void
+    @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
         HStack(spacing: 7) {
@@ -631,7 +752,7 @@ private struct CursorTransformUndoView: View {
             }
 
             Rectangle()
-                .fill(.primary.opacity(0.18))
+                .fill(palette.fixBorder)
                 .frame(width: 1, height: 11)
 
             Button(action: onUndo) {
@@ -641,15 +762,16 @@ private struct CursorTransformUndoView: View {
                     Text("Undo")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                 }
-                .foregroundStyle(.primary)
+                .foregroundStyle(palette.fixText)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Capsule(style: .continuous).fill(.primary.opacity(0.10)))
+                .background(Capsule(style: .continuous).fill(palette.fixFill))
+                .overlay(Capsule(style: .continuous).strokeBorder(palette.fixBorder, lineWidth: 0.5))
                 .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .cursorHintGlassPill()
@@ -662,25 +784,27 @@ private struct CursorTransformUndoView: View {
 private struct CursorSelectionDisambiguationView: View {
     let onEdit: () -> Void
     let onPaste: () -> Void
+    @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
                 Image(systemName: "text.cursor")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.detail)
                 Text("Selection kept")
                     .font(.system(size: 11, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.detail)
             }
 
             Button(action: onEdit) {
                 Text("Apply as edit")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(palette.fixText)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Capsule(style: .continuous).fill(.primary.opacity(0.14)))
+                    .background(Capsule(style: .continuous).fill(palette.fixFillHover))
+                    .overlay(Capsule(style: .continuous).strokeBorder(palette.fixBorder, lineWidth: 0.5))
                     .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
@@ -688,15 +812,16 @@ private struct CursorSelectionDisambiguationView: View {
             Button(action: onPaste) {
                 Text("Paste words")
                     .font(.system(size: 11, weight: .medium, design: .rounded))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(palette.fixText)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Capsule(style: .continuous).fill(.primary.opacity(0.08)))
+                    .background(Capsule(style: .continuous).fill(palette.fixFill))
+                    .overlay(Capsule(style: .continuous).strokeBorder(palette.fixBorder, lineWidth: 0.5))
                     .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .cursorHintGlassPill()

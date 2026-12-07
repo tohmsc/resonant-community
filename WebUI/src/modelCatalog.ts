@@ -17,12 +17,16 @@ const RELEASED: Record<string, string> = {
   "bark-3.0-clean": "2026-10-21",
   "nemotron-3.5-transcribe-lite": "2026-10-28",
   "nemotron-unified-multilingual-int8": "2026-10-28",
+  "cohere-transcribe-2-nano-q8": "2026-12-07",
+  "cohere-transcribe-2-q8": "2026-12-07",
   // Meetings (MeetingBackendKind raw values)
   parakeet: "2025-08-17",
   parakeetUltra: "2026-09-24",
   nemotron35Lite: "2026-10-28",
   qwen3: "2026-01-30",
   cohere: "2026-04-03",
+  cohere2Nano: "2026-12-07",
+  cohere2: "2026-12-07",
 };
 
 /** ISO date the model was released on this Mac, or null when unknown. */
@@ -56,6 +60,8 @@ const SHARED_WEIGHTS: Record<string, string> = {
   nemotron35Lite: "nemotron-3.5-transcribe-lite",
   qwen3: "qwen3-asr-0.6b",
   cohere: "cohere-transcribe-q8",
+  cohere2Nano: "cohere-transcribe-2-nano-q8",
+  cohere2: "cohere-transcribe-2-q8",
 };
 
 /** The dictation model id whose weights a meeting backend uses, or null. */
@@ -74,12 +80,16 @@ const SPEECH_BACKENDS: Record<string, SpeechBackend> = {
   "nemotron-unified-multilingual-int8": "nemotron",
   "qwen3-asr-0.6b": "qwen3",
   "cohere-transcribe-q8": "cohere",
+  "cohere-transcribe-2-nano-q8": "cohere",
+  "cohere-transcribe-2-q8": "cohere",
   "bark-3.0-clean": "bark",
   parakeet: "parakeet",
   parakeetUltra: "parakeet",
   nemotron35Lite: "nemotron",
   qwen3: "qwen3",
   cohere: "cohere",
+  cohere2Nano: "cohere",
+  cohere2: "cohere",
 };
 
 const MEETING_BACKEND_BY_WEIGHTS: Record<string, string> = Object.fromEntries(

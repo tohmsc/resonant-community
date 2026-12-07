@@ -12,6 +12,7 @@ import {
   type MeetingDetail,
   type MeetingTemplateDTO,
   type ProjectTemplateSummary,
+  type SpeakerVoiceStatus,
   type TagSummary,
 } from "../bridge";
 import { AIActivityBanner, AIStatusPill, useAIStatus } from "../components/AIStatusPill";
@@ -19,9 +20,9 @@ import { AskTemplatesManager } from "../components/AskTemplatesManager";
 import { Icons } from "../components/Icons";
 import { MicPicker, Notes } from "../components/MeetingPanel";
 import { BrandMark } from "../components/AppLogo";
-import { autoStopLeft, liveElapsed, useOptionalMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, liveElapsed, useOptionalMeetings } from "../meetings";
 import { PersonFace } from "../components/PersonFace";
-import { MenuSpecItems } from "../components/ContextMenu";
+import { MenuSpecButton, MenuSpecItems, type MenuEntry } from "../components/ContextMenu";
 import { CompanyMark, ItemMenu, MeetingOrganizePopover, type Scope } from "../components/Organize";
 import {
   enqueueAutoTag,
@@ -29,18 +30,16 @@ import {
   getItemTags,
   meetingDestination,
   meetingTagTip,
-  mergeTagLists,
   subscribeItemTags,
-  suggestMeetingTags,
   type AutoTagFeedback,
 } from "../organization";
 import "./meeting-detail.css";
 import { fileManagerName, isWindowsPlatform } from "../platform";
 
-// The meeting page: a compact header (when, how long, on what, who), then Notes
-// and Transcript as tabs in a scrolling document, and a chat dock pinned under
-// it for asking about the meeting. The dock never scrolls with the document and
-// never covers it: the document ends where the dock begins.
+// The meeting page: a compact header (when, how long, on what, merged people &
+// organization context), Notes and Transcript as tabs in a scrolling document,
+// and a minified floating pill Ask dock centered near the bottom when a
+// transcript is present.
 
 type Tab = "notes" | "transcript";
 
@@ -100,44 +99,177 @@ export function parseTranscript(md: string): Turn[] {
   return turns.filter((t) => t.text);
 }
 
-/** "m:ss" or "h:mm:ss" to seconds. */
+/** "m:ss" or "h:mm:ss" to seconds. Rejects invalid minute/second components (>= 60). */
 export function turnSeconds(time: string | null): number | null {
   if (!time) return null;
   const parts = time.split(":").map(Number);
-  if (parts.some((n) => Number.isNaN(n))) return null;
+  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  if (parts[parts.length - 1]! >= 60) return null;
+  if (parts.length === 3 && parts[1]! >= 60) return null;
   return parts.reduce((acc, n) => acc * 60 + n, 0);
 }
 
-// ── tiny markdown (headings, bullets, checkboxes, bold) ──────────────────
+// ── markdown renderer (headings, nested lists, checkboxes, lead-ins, stamps) ─
 
-/** Bold, plus `[m:ss]` stamps as buttons into the transcript when `onStamp` is given (Ask answers). */
-function inline(text: string, onStamp?: (s: number) => void): ReactNode[] {
-  return text.split(/(\*\*[^*]+\*\*|\[\d+:\d{2}(?::\d{2})?\])/g).map((part, i) => {
-    if (part.startsWith("**") && part.endsWith("**")) return <b key={i}>{part.slice(2, -2)}</b>;
-    const at = /^\[(\d+:\d{2}(?::\d{2})?)\]$/.exec(part);
-    const sec = at ? turnSeconds(at[1]!) : null;
-    if (at && onStamp && sec != null) {
-      return <button key={i} type="button" className="md-ts md-cite" onClick={() => onStamp(sec)} aria-label={`${at[1]}, show in transcript`}>{at[1]}</button>;
+const INLINE_TOKEN_RE = /(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`]+`|\[\d{1,3}:\d{2}(?::\d{2})?(?:\s*[–—-]\s*\d{1,3}:\d{2}(?::\d{2})?)?\]|\(\d{1,3}:\d{2}(?::\d{2})?\))/g;
+
+/** Inline bold, italic, code, bold lead-ins on list items, and clickable timestamp chips. */
+function inline(text: string, onStamp?: (s: number) => void, opts?: { detectLead?: boolean }): ReactNode[] {
+  const parts = text.split(INLINE_TOKEN_RE);
+  return parts.map((part, i) => {
+    if (!part) return <Fragment key={i} />;
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      const inner = part.slice(2, -2);
+      const isLead = Boolean(
+        opts?.detectLead &&
+        i === 1 &&
+        parts[0] === "" &&
+        inner.length >= 1 &&
+        inner.length <= 45 &&
+        (inner.endsWith(":") || /^\s*[:—–-]/.test(parts[2] ?? "")),
+      );
+      return <b key={i} className={isLead ? "md-lead" : undefined}>{inner}</b>;
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return <em key={i}>{part.slice(1, -1)}</em>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return <code key={i}>{part.slice(1, -1)}</code>;
+    }
+    const br = /^\[(\d{1,3}:\d{2}(?::\d{2})?)(?:\s*([–—-])\s*(\d{1,3}:\d{2}(?::\d{2})?))?\]$/.exec(part);
+    if (br) {
+      const startTs = br[1]!;
+      const dash = br[2];
+      const endTs = br[3];
+      const sec = turnSeconds(startTs);
+      const endSec = endTs ? turnSeconds(endTs) : 0;
+      if (sec != null && (endTs == null || endSec != null)) {
+        const display = endTs ? `${startTs}${dash}${endTs}` : startTs;
+        return onStamp
+          ? <button key={i} type="button" className="md-ts md-stamp" onClick={() => onStamp(sec)} aria-label={`${display}, show in transcript`}>{display}</button>
+          : <span key={i} className="md-ts md-stamp">{display}</span>;
+      }
+      return <Fragment key={i}>{part}</Fragment>;
+    }
+    const pr = /^\((\d{1,3}:\d{2}(?::\d{2})?)\)$/.exec(part);
+    if (pr) {
+      const ts = pr[1]!;
+      const sec = turnSeconds(ts);
+      if (sec != null) {
+        return onStamp
+          ? <button key={i} type="button" className="md-ts md-stamp" onClick={() => onStamp(sec)} aria-label={`${ts}, show in transcript`}>{ts}</button>
+          : <span key={i} className="md-ts md-stamp">{ts}</span>;
+      }
+      return <Fragment key={i}>{part}</Fragment>;
     }
     return <Fragment key={i}>{part}</Fragment>;
   });
 }
 
-function Markdown({ text, onStamp }: { text: string; onStamp?: (s: number) => void }) {
+type SubListGroup = { type: "ul" | "ol"; items: ReactNode[] };
+type ListEntry = { key: number; className?: string; content: ReactNode; children: SubListGroup[] };
+type ListGroup = { type: "ul" | "ol"; entries: ListEntry[] };
+
+export function Markdown({ text, onStamp, ledeFirst }: { text: string; onStamp?: (s: number) => void; ledeFirst?: boolean }) {
   const blocks: ReactNode[] = [];
-  let list: ReactNode[] = [];
-  const flush = () => { if (list.length) { blocks.push(<ul key={blocks.length}>{list}</ul>); list = []; } };
+  let list: ListGroup | null = null;
+  let awaitingLede = false;
+
+  const renderEntry = (entry: ListEntry) => (
+    <li key={entry.key} className={entry.className}>
+      {entry.content}
+      {entry.children.map((sub, si) => (
+        sub.type === "ol"
+          ? <ol key={si}>{sub.items}</ol>
+          : <ul key={si}>{sub.items}</ul>
+      ))}
+    </li>
+  );
+
+  const flush = () => {
+    if (!list) return;
+    const rendered = list.entries.map(renderEntry);
+    blocks.push(
+      list.type === "ol"
+        ? <ol key={`l${blocks.length}`}>{rendered}</ol>
+        : <ul key={`l${blocks.length}`}>{rendered}</ul>,
+    );
+    list = null;
+  };
+
   text.split("\n").forEach((raw, i) => {
+    const indent = raw.match(/^[ \t]*/)?.[0].replace(/\t/g, "  ").length ?? 0;
     const line = raw.trim();
-    if (!line) { flush(); return; }
+    if (!line) {
+      flush();
+      return;
+    }
+
     const h = /^(#{1,4})\s+(.*)$/.exec(line);
-    if (h) { flush(); blocks.push(<h3 key={`h${i}`}>{inline(h[2]!, onStamp)}</h3>); return; }
+    if (h) {
+      flush();
+      const level = h[1]!.length;
+      const headingText = h[2]!.trim();
+      if (level <= 2) {
+        blocks.push(<h2 key={`h${i}`} className="md-h2">{inline(headingText, onStamp)}</h2>);
+        awaitingLede = /^(overview|summary)$/i.test(headingText);
+      } else {
+        blocks.push(<h3 key={`h${i}`} className="md-h3">{inline(headingText, onStamp)}</h3>);
+        awaitingLede = false;
+      }
+      return;
+    }
+
     const box = /^[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(line);
-    if (box) { list.push(<li key={i} className={"md-check" + (box[1] !== " " ? " done" : "")}><span className="md-box" aria-hidden="true">{box[1] !== " " && <Icons.check />}</span><span>{inline(box[2]!, onStamp)}</span></li>); return; }
-    const li = /^(?:[-*+•]|\d+[.)])\s+(.*)$/.exec(line);
-    if (li) { list.push(<li key={i}>{inline(li[1]!, onStamp)}</li>); return; }
+    const ul = !box ? /^[-*+•]\s+(.*)$/.exec(line) : null;
+    const ol = !box && !ul ? /^(\d+)[.)]\s+(.*)$/.exec(line) : null;
+    if (box || ul || ol) {
+      awaitingLede = false;
+      const kind: "ul" | "ol" = ol ? "ol" : "ul";
+      const entry: ListEntry = box
+        ? {
+            key: i,
+            className: "md-check" + (box[1] !== " " ? " done" : ""),
+            content: (
+              <>
+                <span className="md-box" aria-hidden="true">{box[1] !== " " && <Icons.check />}</span>
+                <span>{inline(box[2]!, onStamp, { detectLead: true })}</span>
+              </>
+            ),
+            children: [],
+          }
+        : ul
+          ? { key: i, content: inline(ul[1]!, onStamp, { detectLead: true }), children: [] }
+          : { key: i, content: inline(ol![2]!, onStamp, { detectLead: true }), children: [] };
+
+      if (indent >= 2 && list && list.entries.length > 0) {
+        const parent = list.entries[list.entries.length - 1]!;
+        if (!parent.className?.includes("md-check")) {
+          const lastSub = parent.children[parent.children.length - 1];
+          const childNode = <li key={entry.key} className={entry.className}>{entry.content}</li>;
+          if (lastSub && lastSub.type === kind) {
+            lastSub.items.push(childNode);
+          } else {
+            parent.children.push({ type: kind, items: [childNode] });
+          }
+          return;
+        }
+      }
+
+      if (list && list.type !== kind) flush();
+      if (!list) list = { type: kind, entries: [] };
+      list.entries.push(entry);
+      return;
+    }
+
     flush();
-    blocks.push(<p key={`p${i}`}>{inline(line, onStamp)}</p>);
+    const isLede = Boolean((ledeFirst && blocks.length === 0) || awaitingLede);
+    awaitingLede = false;
+    blocks.push(
+      <p key={`p${i}`} className={isLede ? "md-lede" : undefined}>
+        {inline(line, onStamp)}
+      </p>,
+    );
   });
   flush();
   return <div className="md">{blocks}</div>;
@@ -154,6 +286,16 @@ function IconAction({ label, onClick, danger, children }: { label: string; onCli
   );
 }
 
+interface SpeakerRosterItem {
+  key: string;
+  label: string;
+  state: "confirmed" | "suggested" | "unknown";
+  displayName: string | null;
+  email: string | null;
+  confidence: number | null;
+  voiceKnown: boolean;
+  reason: string | null;
+}
 
 // ── page ─────────────────────────────────────────────────────────────────
 
@@ -217,7 +359,7 @@ export function MeetingDetailScreen({
   } | null>(null);
   const ruleOfferTimer = useRef<number | null>(null);
   const [details, setDetails] = useState(false);
-  // A moment to show in the transcript (from an action item, bookmark or answer).
+  // A moment to show in the transcript (from an action item, bookmark, note stamp, or answer).
   const [jumpTo, setJumpTo] = useState<number | null>(null);
   const [flash, setFlash] = useState<number | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -233,8 +375,10 @@ export function MeetingDetailScreen({
   const [regenerating, setRegenerating] = useState(false);
   const [renamingSpeaker, setRenamingSpeaker] = useState<{ key: string; label: string } | null>(null);
   const [speakerDraft, setSpeakerDraft] = useState("");
+  const [hoveredSpeaker, setHoveredSpeaker] = useState<string | null>(null);
+  const [pinnedSpeaker, setPinnedSpeaker] = useState<string | null>(null);
+  const spksRef = useRef<HTMLDivElement>(null);
   const detailSeq = useRef(0);
-  // The document scrolls on its own; the chat dock below it stays put.
   const scroller = useRef<HTMLDivElement>(null);
   const flashTimer = useRef<number | null>(null);
   const detailsId = useId();
@@ -286,8 +430,8 @@ export function MeetingDetailScreen({
     if (flashTimer.current != null) { clearTimeout(flashTimer.current); flashTimer.current = null; }
     if (ruleOfferTimer.current != null) { clearTimeout(ruleOfferTimer.current); ruleOfferTimer.current = null; }
     setM(null); setError(null); setTab(initialTab ?? "notes"); setQuery(initialQuery ?? ""); setDetails(false); setFlash(null);
-    setEditingTitle(false); setEditingNotes(false); setRenamingSpeaker(null); setRegenTemplateId("");
-    setRuleOfferState(null);
+    setEditingTitle(false); setEditingNotes(false); setRenamingSpeaker(null); setHoveredSpeaker(null); setPinnedSpeaker(null);
+    setRegenTemplateId(""); setRuleOfferState(null);
     if (scroller.current) scroller.current.scrollTop = 0;
     void load();
     const unsub = onPush((e) => {
@@ -312,6 +456,30 @@ export function MeetingDetailScreen({
     return () => clearTimeout(t);
   }, [copied]);
 
+  useEffect(() => {
+    if (pinnedSpeaker === null && renamingSpeaker === null && hoveredSpeaker === null) return;
+    const onDown = (e: PointerEvent) => {
+      if (spksRef.current && !spksRef.current.contains(e.target as Node)) {
+        setPinnedSpeaker(null);
+        setHoveredSpeaker(null);
+        setRenamingSpeaker(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPinnedSpeaker(null);
+        setHoveredSpeaker(null);
+        setRenamingSpeaker(null);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [pinnedSpeaker, renamingSpeaker, hoveredSpeaker]);
+
   const [localTags, setLocalTags] = useState<string[]>(() => (item ? getItemTags(item.id, item.tags ?? []) : []));
   const feedbackSeq = useRef(0);
 
@@ -333,7 +501,6 @@ export function MeetingDetailScreen({
   useEffect(() => { setAutoTagFeedback(null); setOrgError(null); }, [id]);
 
   const reloadOrg = () => onAutoTagged?.();
-  // Swift reads the stored notes (not just the feed snippet) and returns every tag.
   const autoTag = async () => {
     if (!item || autoTagging) return;
     setAutoTagging(true);
@@ -386,8 +553,55 @@ export function MeetingDetailScreen({
     return [...seen.entries()].map(([key, label]) => ({ key, label }));
   }, [turns, m?.speakerAliases]);
 
-  // Scroll to the turn that holds the moment (the last one starting at or before
-  // it), centred in the document's own scroll area so it sits clear of the dock.
+  const people = useMemo(
+    () => (m ? (m.people.length ? m.people : m.organizer ? [{ name: m.organizer, email: null }] : []) : []),
+    [m],
+  );
+
+  const speakerRoster = useMemo<SpeakerRosterItem[]>(() => {
+    const statusByKey = new Map<string, SpeakerVoiceStatus>(
+      (m?.speakerStatuses ?? []).map((st) => [st.speakerKey, st]),
+    );
+    return speakerChips.map((ch) => {
+      const st = statusByKey.get(ch.key);
+      const targetName = (st?.displayName ?? ch.label).trim();
+      const matchedPerson = people.find(
+        (p) =>
+          (st?.email && p.email?.toLowerCase() === st.email.toLowerCase()) ||
+          (p.name && p.name.toLowerCase() === targetName.toLowerCase()),
+      );
+      if (st) {
+        return {
+          key: ch.key,
+          label: ch.label,
+          state: st.state,
+          displayName: st.displayName ?? null,
+          email: st.email ?? matchedPerson?.email ?? null,
+          confidence: st.confidence ?? null,
+          voiceKnown: st.voiceKnown,
+          reason: st.reason ?? null,
+        };
+      }
+      const isGeneric = /^speaker\s+\d+$/i.test(ch.label.trim());
+      return {
+        key: ch.key,
+        label: ch.label,
+        state: isGeneric ? "unknown" : "confirmed",
+        displayName: isGeneric ? null : ch.label,
+        email: isGeneric ? null : (matchedPerson?.email ?? null),
+        confidence: null,
+        voiceKnown: false,
+        reason: null,
+      };
+    });
+  }, [speakerChips, m?.speakerStatuses, people]);
+
+  const speakerByKey = useMemo(
+    () => new Map(speakerRoster.map((sp) => [sp.key, sp])),
+    [speakerRoster],
+  );
+
+  // Scroll to the turn that holds the moment.
   useEffect(() => {
     if (jumpTo == null || tab !== "transcript" || q) return;
     let idx = -1;
@@ -400,7 +614,7 @@ export function MeetingDetailScreen({
       if (sc && el) {
         const r = el.getBoundingClientRect(), box = sc.getBoundingClientRect();
         const offset = r.height < sc.clientHeight - 32 ? (sc.clientHeight - r.height) / 2 : 16;
-        sc.scrollTo({ top: Math.max(0, sc.scrollTop + r.top - box.top - offset), behavior: reducedMotion() ? "auto" : "smooth" });
+        sc.scrollTo?.({ top: Math.max(0, sc.scrollTop + r.top - box.top - offset), behavior: reducedMotion() ? "auto" : "smooth" });
       }
       setFlash(idx);
       if (flashTimer.current != null) clearTimeout(flashTimer.current);
@@ -416,6 +630,7 @@ export function MeetingDetailScreen({
       const detail = (ev as CustomEvent<{ key: string; label?: string }>).detail;
       if (!detail?.key) return;
       setTab("transcript");
+      setPinnedSpeaker(detail.key);
       setRenamingSpeaker({ key: detail.key, label: detail.label ?? "" });
       setSpeakerDraft(detail.label ?? "");
     };
@@ -490,14 +705,16 @@ export function MeetingDetailScreen({
     }
   };
 
-  const regenerateNotes = async () => {
+  const regenerateNotes = async (overrideTemplateId?: string) => {
     if (!m || regenerating) return;
+    const effectiveTemplate = overrideTemplateId !== undefined ? overrideTemplateId : regenTemplateId;
+    if (overrideTemplateId !== undefined) setRegenTemplateId(overrideTemplateId);
     setRegenerating(true);
     setError(null);
     try {
       const updated = await call("meetings.regenerateNotes", {
         id: m.id,
-        templateId: regenTemplateId || null,
+        templateId: effectiveTemplate || null,
       });
       setM(updated);
     } catch (e) {
@@ -507,18 +724,47 @@ export function MeetingDetailScreen({
     }
   };
 
+  const confirmSpeaker = async (speakerKey: string, label: string) => {
+    if (!m || busyAction) return;
+    const clean = label.trim();
+    if (!clean) return;
+    setBusyAction(true);
+    setError(null);
+    try {
+      const updated = await call("meetings.renameSpeaker", {
+        id: m.id,
+        speakerKey,
+        label: clean,
+        confirmVoice: true,
+      });
+      setM(updated);
+      setHoveredSpeaker(null);
+      setPinnedSpeaker(null);
+      setRenamingSpeaker(null);
+      setSpeakerDraft("");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const submitSpeakerRename = async () => {
     if (!m || !renamingSpeaker || busyAction) return;
+    const clean = speakerDraft.trim();
     setBusyAction(true);
     setError(null);
     try {
       const updated = await call("meetings.renameSpeaker", {
         id: m.id,
         speakerKey: renamingSpeaker.key,
-        label: speakerDraft.trim(),
+        label: clean,
+        ...(clean ? { confirmVoice: true } : {}),
       });
       setM(updated);
       setRenamingSpeaker(null);
+      setPinnedSpeaker(null);
+      setHoveredSpeaker(null);
       setSpeakerDraft("");
     } catch (e) {
       setError(errorText(e));
@@ -575,11 +821,10 @@ export function MeetingDetailScreen({
   const calendar = m ? [m.calendarName, m.calendarAccount && m.calendarAccount !== m.calendarName ? m.calendarAccount : null].filter(Boolean).join(" · ") : "";
   const onWhat = m ? m.appName ?? (m.conferencingURL ? safeHost(m.conferencingURL) : null) : null;
   const hasDetails = !!m && !!(m.location || m.wordCount || m.isRecurring || calendar || m.canOpenInCalendar || m.canOpenInGoogle || (m.scheduledStart && recorded !== when));
-  const people = m ? (m.people.length ? m.people : m.organizer ? [{ name: m.organizer, email: null }] : []) : [];
-  // Where the meeting lives and which topics its notes point to.
   const dest = meetingDestination(item, folders, companies);
   const itemTags = localTags;
-  const suggestedTags = m && item ? suggestMeetingTags(m.title, notesText, itemTags) : [];
+  const meetingTagsEnabled = Boolean(m?.meetingTagsEnabled);
+  const hasDock = Boolean(m && m.id === id && m.transcript);
 
   const isRecordingThis = Boolean(meetings?.recording && meetings.data?.live?.meetingId === id);
   const canContinueHere = !isWindowsPlatform()
@@ -604,8 +849,68 @@ export function MeetingDetailScreen({
     }
   };
 
+  const fallbackMoreEntries: MenuEntry[] = m ? [
+    ...(m.transcript
+      ? [{
+          type: "item" as const,
+          label: `Show in ${fileManagerName()}`,
+          icon: <Icons.folder />,
+          onSelect: () => run(call("meetings.revealFile", { id })),
+        }]
+      : []),
+    ...(!isWindowsPlatform()
+      ? [{
+          type: "item" as const,
+          label: copied === "appleNotes" ? "Backed up to Apple Notes" : m.appleNotesSynced ? "Open in Apple Notes" : "Back up to Apple Notes",
+          icon: copied === "appleNotes" ? <Icons.check /> : <Icons.note />,
+          disabled: notesBusy,
+          onSelect: () => { void handleAppleNotes(); },
+        }]
+      : []),
+  ] : [];
+
+  const regenMenuEntries: MenuEntry[] = [
+    { type: "label", label: "Note template" },
+    {
+      type: "radio",
+      value: regenTemplateId,
+      options: [
+        { value: "", label: "Default template" },
+        ...templates.map((tpl) => ({ value: tpl.id, label: tpl.name })),
+      ],
+      onValueChange: (v: string) => {
+        void regenerateNotes(v);
+      },
+    },
+    ...(onOpenAISettings
+      ? [
+          { type: "separator" as const },
+          {
+            type: "item" as const,
+            label: "AI engine settings…",
+            icon: <Icons.cpu />,
+            onSelect: onOpenAISettings,
+          },
+        ]
+      : []),
+  ];
+
+  const unmatchedPeople = people.filter((p) => {
+    const email = p.email?.toLowerCase();
+    const name = p.name?.toLowerCase();
+    if (!email && !name) return false;
+    return !speakerRoster.some((sp) => {
+      if (sp.state === "unknown") return false;
+      if (email && sp.email?.toLowerCase() === email) return true;
+      const dn = (sp.displayName ?? sp.label).toLowerCase();
+      return Boolean(name && dn === name);
+    });
+  }).slice(0, 4);
+
+  const enhancedHasOverview = Boolean(m?.enhancedNotes && /^\s*#{1,2}\s+(?:overview|summary)\b/i.test(m.enhancedNotes));
+
   return (
-    <section className="md-shell" aria-busy={!m}>
+    <section className={"md-shell" + (hasDock ? " has-dock" : "")} aria-busy={!m}>
       <div className="md-scroll" ref={scroller}>
         <div className="col md-page">
           <div className="md-top">
@@ -618,26 +923,34 @@ export function MeetingDetailScreen({
                 {!isRecordingThis && canContinueHere && (
                   <button
                     type="button"
-                    className="btn s sm md-continue"
+                    className="btn g sm md-continue"
                     disabled={busyAction || Boolean(meetings?.busy)}
                     onClick={() => void handleContinue()}
                   >
-                    <span className="mp-dot" aria-hidden="true" />
+                    <Icons.mic />
                     Continue
                   </button>
                 )}
                 {m.hasAudio && <IconAction label="Play audio" onClick={() => run(call("meetings.openAudio", { id }))}><Icons.play /></IconAction>}
-                {!isWindowsPlatform() && (
-                  <IconAction
-                    label={copied === "appleNotes" ? "Backed up to Apple Notes" : m.appleNotesSynced ? "Open in Apple Notes" : "Back up to Apple Notes"}
-                    onClick={() => void handleAppleNotes()}
-                  >
-                    {copied === "appleNotes" ? <Icons.check /> : <Icons.note />}
-                  </IconAction>
+                {item ? (
+                  <ItemMenu
+                    item={item}
+                    folders={folders}
+                    showTags={meetingTagsEnabled}
+                    appleNotes={!isWindowsPlatform() ? {
+                      synced: Boolean(m.appleNotesSynced),
+                      copied: copied === "appleNotes",
+                      busy: notesBusy,
+                      onSelect: () => { void handleAppleNotes(); },
+                    } : undefined}
+                    onNewFolder={() => onNewFolder(item)}
+                    onEditTags={() => onEditTags(item)}
+                    onAutoTag={() => void autoTag()}
+                    onDelete={onDelete}
+                  />
+                ) : (
+                  <MenuSpecButton spec={{ entries: fallbackMoreEntries }} triggerClassName="md-ia" ariaLabel="More actions" />
                 )}
-                {m.transcript && <IconAction label={`Show in ${fileManagerName()}`} onClick={() => run(call("meetings.revealFile", { id }))}><Icons.folder /></IconAction>}
-                {item && <IconAction label="Delete meeting" danger onClick={() => onDelete(item)}><Icons.trash /></IconAction>}
-                {item && <ItemMenu item={item} folders={folders} onNewFolder={() => onNewFolder(item)} onEditTags={() => onEditTags(item)} onAutoTag={() => void autoTag()} />}
                 {onOpenSettings && <><span className="md-acts-sep" aria-hidden="true" /><IconAction label="Meeting settings" onClick={onOpenSettings}><Icons.gear /></IconAction></>}
               </span>
             )}
@@ -662,7 +975,7 @@ export function MeetingDetailScreen({
                 <button
                   type="button"
                   className="md-title-btn"
-                  title="Click to rename meeting"
+                  data-tip="Click to rename meeting"
                   onClick={() => {
                     if (!m) return;
                     setTitleDraft(m.title);
@@ -712,51 +1025,14 @@ export function MeetingDetailScreen({
                 )}
               </dl>
             )}
-            {people.length > 0 && m && (() => {
-              const nonSelf = people.filter((p) => !p.email || !selfEmails?.has(p.email.toLowerCase()));
-              const hasSelf = people.some((p) => !!p.email && selfEmails?.has(p.email.toLowerCase()));
-              return (
-                <ul className="md-people" aria-label="People">
-                  {nonSelf.map((p, i) => {
-                    const key = (p.email?.toLowerCase() ?? p.name?.toLowerCase()) || "";
-                    const organizer = !!m.organizer && (p.name === m.organizer || (!!p.email && p.email.split("@")[0] === m.organizer));
-                    const pFirst = (p.name ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-                    const matchedChip = speakerChips.find((sp) => {
-                      const sl = sp.label.toLowerCase();
-                      return (p.name && sl === p.name.toLowerCase()) || (pFirst.length >= 2 && sl.startsWith(pFirst));
-                    });
-                    return (
-                      <li key={i}>
-                        <button
-                          type="button"
-                          className="md-pill"
-                          data-ctx="person"
-                          data-ctx-id={key}
-                          data-speaker-key={matchedChip?.key ?? ""}
-                          onClick={() => key && onOpenPerson(key)}
-                          title={p.email ?? undefined}
-                        >
-                          <PersonFace className="face md-face" name={p.name} email={p.email} letters={2} />
-                          <span className="md-pill-n">{p.name ?? p.email?.split("@")[0]}</span>
-                          {p.email && p.name && <span className="sr-only">, {p.email}</span>}
-                          {organizer && <span className="md-pill-tag">Organizer</span>}
-                        </button>
-                      </li>
-                    );
-                  })}
-                  {hasSelf && (
-                    <li key="self">
-                      <span className="md-pill me" tabIndex={0} data-ctx="self-pill">
-                        <PersonFace className="face md-face" name="You" email={null} letters={1} />
-                        <span className="md-pill-n">You</span>
-                      </span>
-                    </li>
-                  )}
-                </ul>
-              );
-            })()}
 
             {m && (() => {
+              const nonSelf = people.filter((p) => !p.email || !selfEmails?.has(p.email.toLowerCase()));
+              const hasSelf = people.some((p) => !!p.email && selfEmails?.has(p.email.toLowerCase()));
+              const shownPeople = nonSelf.slice(0, 4);
+              const overflowPeople = nonSelf.slice(4);
+              const hasPeopleSection = nonSelf.length > 0 || hasSelf;
+
               const currentFolderId = m.folderId ?? item?.folderIds?.[0] ?? null;
               const currentFolder = currentFolderId ? folders.find((f) => f.id === currentFolderId) : undefined;
               const topSugg = !currentFolderId ? item?.suggestions?.[0] : undefined;
@@ -813,10 +1089,10 @@ export function MeetingDetailScreen({
                     (f) =>
                       f.origin === `template:${t.id}` ||
                       f.id === t.id ||
-                      f.name.trim().toLowerCase() === t.name.trim().toLowerCase()
-                  )
+                      f.name.trim().toLowerCase() === t.name.trim().toLowerCase(),
+                  ),
               );
-              const projectPickerEntries = [
+              const projectPickerEntries: MenuEntry[] = [
                 ...(folders.length > 0
                   ? [
                       {
@@ -865,93 +1141,237 @@ export function MeetingDetailScreen({
                       {
                         type: "item" as const,
                         label: "Remove from Project",
+                        icon: <Icons.x />,
                         onSelect: () => { void fileInto(null); },
                       },
                     ]
                   : []),
               ];
 
-              if (ruleOfferState) {
-                return (
-                  <div className="md-filing" role="status">
-                    <Icons.folder />
-                    {ruleOfferState.phase === "ask" ? (
-                      <>
-                        <span>
-                          Filed to <b>{ruleOfferState.folderName}</b>. Always file <b>{ruleOfferState.companyName}</b> here?
-                        </span>
-                        <button
-                          type="button"
-                          className="btn s sm"
-                          onClick={async () => {
-                            await call("org.setEntityRule", {
-                              kind: "company",
-                              value: ruleOfferState.companyId,
-                              folderId: ruleOfferState.folderId,
-                            });
-                            setRuleOfferState({ ...ruleOfferState, phase: "added" });
-                            ruleOfferTimer.current = window.setTimeout(() => setRuleOfferState(null), 6000);
-                          }}
-                        >
-                          Always
-                        </button>
-                        <button
-                          type="button"
-                          className="btn g sm"
-                          onClick={async () => {
-                            await call("org.dismissRuleOffer", { companyId: ruleOfferState.companyId });
-                            setRuleOfferState(null);
-                          }}
-                        >
-                          Not now
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <span>
-                          Filed to <b>{ruleOfferState.folderName}</b> · {ruleOfferState.companyName} → {ruleOfferState.folderName} rule added
-                        </span>
-                        <button
-                          type="button"
-                          className="md-link"
-                          onClick={async () => {
-                            await call("org.setEntityRule", {
-                              kind: "company",
-                              value: ruleOfferState.companyId,
-                              folderId: null,
-                            });
-                            setRuleOfferState(null);
-                          }}
-                        >
-                          Undo
-                        </button>
-                      </>
-                    )}
-                  </div>
-                );
-              }
+              const showFiledProjectInContext = Boolean(currentFolder && m.filedReason);
+              const hasOrgContent = Boolean(
+                dest.companies.length > 0 ||
+                showFiledProjectInContext ||
+                dest.folder ||
+                (meetingTagsEnabled && item),
+              );
 
-              if (currentFolder && m.filedReason) {
-                return (
-                  <div className="md-filing">
-                    <Menu.Root>
-                      <Menu.Trigger className="proj-chip">
-                        <Icons.folder />
-                        <span>{currentFolder.name}</span>
-                        <Icons.chevDown />
-                      </Menu.Trigger>
-                      <Menu.Portal>
-                        <Menu.Positioner side="bottom" align="start" sideOffset={4} collisionPadding={8}>
-                          <Menu.Popup className="menu">
-                            <MenuSpecItems entries={projectPickerEntries} />
-                          </Menu.Popup>
-                        </Menu.Positioner>
-                      </Menu.Portal>
-                    </Menu.Root>
-                    <span className="md-filing-meta">
-                      by {m.filedReason} ·{" "}
+              const voiceStatusForPerson = (p: { name: string | null; email: string | null }) =>
+                (m.speakerStatuses ?? []).find(
+                  (st) =>
+                    (p.email && st.email?.toLowerCase() === p.email.toLowerCase()) ||
+                    (p.name && st.displayName?.toLowerCase() === p.name.toLowerCase()),
+                );
+
+              return (
+                <>
+                  {(hasPeopleSection || hasOrgContent) && (
+                    <div className="md-context" role="group" aria-label="People and organization">
+                      {hasPeopleSection && (
+                        <div className="md-people-inline" aria-label="People">
+                          {shownPeople.length > 0 && (
+                            <span className="md-faces" aria-hidden="true">
+                              {shownPeople.map((p, i) => (
+                                <PersonFace key={i} className="face md-face" name={p.name} email={p.email} letters={2} />
+                              ))}
+                            </span>
+                          )}
+                          <span className="md-people-names">
+                            {shownPeople.map((p, i) => {
+                              const key = (p.email?.toLowerCase() ?? p.name?.toLowerCase()) || "";
+                              const organizer = !!m.organizer && (p.name === m.organizer || (!!p.email && p.email.split("@")[0] === m.organizer));
+                              const pFirst = (p.name ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+                              const matchedChip = speakerChips.find((sp) => {
+                                const sl = sp.label.toLowerCase();
+                                return (p.name && sl === p.name.toLowerCase()) || (pFirst.length >= 2 && sl.startsWith(pFirst));
+                              });
+                              const st = voiceStatusForPerson(p);
+                              const tipText = [
+                                p.email,
+                                organizer ? "Organizer" : null,
+                                st?.voiceKnown ? "Voice known" : null,
+                              ].filter(Boolean).join(" · ") || undefined;
+                              return (
+                                <Fragment key={key || i}>
+                                  {i > 0 && <span className="md-people-comma" aria-hidden="true">, </span>}
+                                  <button
+                                    type="button"
+                                    className="md-person-link"
+                                    data-ctx="person"
+                                    data-ctx-id={key}
+                                    data-speaker-key={matchedChip?.key ?? ""}
+                                    onClick={() => key && onOpenPerson(key)}
+                                    data-tip={tipText}
+                                  >
+                                    <span>{p.name ?? p.email?.split("@")[0]}</span>
+                                    {p.email && p.name && <span className="sr-only">, {p.email}</span>}
+                                  </button>
+                                </Fragment>
+                              );
+                            })}
+                            {overflowPeople.length > 0 && (
+                              <span
+                                className="md-person-more"
+                                data-tip={overflowPeople.map((p) => p.name ?? p.email).filter(Boolean).join(", ")}
+                              >
+                                +{overflowPeople.length}
+                              </span>
+                            )}
+                            {hasSelf && (
+                              <>
+                                {shownPeople.length > 0 && <span className="md-people-comma" aria-hidden="true">, </span>}
+                                <span className="md-person-self" tabIndex={0} data-ctx="self-pill">You</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      )}
+
+                      {hasPeopleSection && hasOrgContent && <span className="md-sep" aria-hidden="true">·</span>}
+
+                      {dest.companies.map((c) => {
+                        const cid = c.id || c.domain;
+                        return (
+                          <button
+                            key={cid}
+                            type="button"
+                            className="md-ctx-chip"
+                            data-tip={`Automatic folder · Open ${c.name}`}
+                            onClick={() => onOpenScope?.({ type: "company", domain: cid })}
+                          >
+                            <CompanyMark className="md-co" domain={c.domain} name={c.name} size={16} />
+                            <span className="md-chip-n">{c.name}</span>
+                          </button>
+                        );
+                      })}
+
+                      {showFiledProjectInContext && currentFolder ? (
+                        <Menu.Root>
+                          <Menu.Trigger
+                            className="md-ctx-chip"
+                            data-tip={`Filed by ${m.filedReason} · Click to change`}
+                          >
+                            <Icons.folder />
+                            <span className="md-chip-n">{currentFolder.name}</span>
+                            <Icons.chevDown />
+                          </Menu.Trigger>
+                          <Menu.Portal>
+                            <Menu.Positioner side="bottom" align="start" sideOffset={4} collisionPadding={8}>
+                              <Menu.Popup className="menu">
+                                <MenuSpecItems entries={projectPickerEntries} />
+                              </Menu.Popup>
+                            </Menu.Positioner>
+                          </Menu.Portal>
+                        </Menu.Root>
+                      ) : dest.folder ? (
+                        <button
+                          type="button"
+                          className="md-ctx-chip"
+                          data-tip={`Project · Open ${dest.folder.name}`}
+                          onClick={() => onOpenScope?.({ type: "folder", id: dest.folder!.id })}
+                        >
+                          <Icons.folder />
+                          <span className="md-chip-n">{dest.folder.name}</span>
+                        </button>
+                      ) : null}
+
+                      {meetingTagsEnabled && item && (
+                        <>
+                          {itemTags.map((t) => (
+                            <span key={t} className="md-chip md-tag">
+                              <button type="button" className="md-tag-open" data-tip={`Open #${t}`} onClick={() => onOpenScope?.({ type: "tag", name: t })}>#{t}</button>
+                              <button type="button" className="md-tag-x" aria-label={`Remove tag ${t}`} onClick={() => void editItemTags((cur) => cur.filter((x) => x.toLowerCase() !== t.toLowerCase()))}><Icons.x /></button>
+                            </span>
+                          ))}
+                          <MeetingOrganizePopover
+                            item={item}
+                            folders={folders}
+                            companies={companies}
+                            allTags={allTags}
+                            notesText={notesText}
+                            onOpenScope={(s) => onOpenScope?.(s)}
+                            onNewFolder={onNewFolder}
+                            onChanged={reloadOrg}
+                            trigger={{
+                              className: "md-ctx-icon",
+                              label: "Tags and folders",
+                              tip: meetingTagTip(dest, autoTagFeedback),
+                              tipSeq: autoTagFeedback?.seq,
+                              busy: autoTagging,
+                              onContextMenu: (e) => { e.preventDefault(); e.stopPropagation(); void autoTag(); },
+                              children: autoTagFeedback?.kind === "added" && autoTagFeedback.tags.length ? <Icons.check /> : <Icons.tag />,
+                            }}
+                          />
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {ruleOfferState ? (
+                    <div className="md-filing" role="status">
+                      <Icons.folder />
+                      {ruleOfferState.phase === "ask" ? (
+                        <>
+                          <span>
+                            Filed to <b>{ruleOfferState.folderName}</b>. Always file <b>{ruleOfferState.companyName}</b> here?
+                          </span>
+                          <button
+                            type="button"
+                            className="btn s sm"
+                            onClick={async () => {
+                              await call("org.setEntityRule", {
+                                kind: "company",
+                                value: ruleOfferState.companyId,
+                                folderId: ruleOfferState.folderId,
+                              });
+                              setRuleOfferState({ ...ruleOfferState, phase: "added" });
+                              ruleOfferTimer.current = window.setTimeout(() => setRuleOfferState(null), 6000);
+                            }}
+                          >
+                            Always
+                          </button>
+                          <button
+                            type="button"
+                            className="btn g sm"
+                            onClick={async () => {
+                              await call("org.dismissRuleOffer", { companyId: ruleOfferState.companyId });
+                              setRuleOfferState(null);
+                            }}
+                          >
+                            Not now
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            Filed to <b>{ruleOfferState.folderName}</b> · {ruleOfferState.companyName} → {ruleOfferState.folderName} rule added
+                          </span>
+                          <button
+                            type="button"
+                            className="md-link"
+                            onClick={async () => {
+                              await call("org.setEntityRule", {
+                                kind: "company",
+                                value: ruleOfferState.companyId,
+                                folderId: null,
+                              });
+                              setRuleOfferState(null);
+                            }}
+                          >
+                            Undo
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  ) : topSugg ? (
+                    <div className="md-filing">
+                      <Icons.folder />
+                      <span>Part of <b>{topSugg.name}</b>?</span>
+                      <button type="button" className="btn s sm" onClick={() => void acceptSuggested()}>
+                        Yes
+                      </button>
                       <Menu.Root>
-                        <Menu.Trigger className="md-link">Change</Menu.Trigger>
+                        <Menu.Trigger className="btn g sm">Other<Icons.chevDown /></Menu.Trigger>
                         <Menu.Portal>
                           <Menu.Positioner side="bottom" align="start" sideOffset={4} collisionPadding={8}>
                             <Menu.Popup className="menu">
@@ -960,98 +1380,22 @@ export function MeetingDetailScreen({
                           </Menu.Positioner>
                         </Menu.Portal>
                       </Menu.Root>
-                    </span>
-                  </div>
-                );
-              }
-
-              if (topSugg) {
-                return (
-                  <div className="md-filing">
-                    <Icons.folder />
-                    <span>Part of <b>{topSugg.name}</b>?</span>
-                    <button type="button" className="btn s sm" onClick={() => void acceptSuggested()}>
-                      Yes
-                    </button>
-                    <Menu.Root>
-                      <Menu.Trigger className="btn g sm">Other<Icons.chevDown /></Menu.Trigger>
-                      <Menu.Portal>
-                        <Menu.Positioner side="bottom" align="start" sideOffset={4} collisionPadding={8}>
-                          <Menu.Popup className="menu">
-                            <MenuSpecItems entries={projectPickerEntries} />
-                          </Menu.Popup>
-                        </Menu.Positioner>
-                      </Menu.Portal>
-                    </Menu.Root>
-                    <button
-                      type="button"
-                      className="md-ia"
-                      aria-label="Dismiss filing suggestion"
-                      onClick={() => void call("org.dismissFilingSuggestion", { meetingId: m.id })}
-                    >
-                      <Icons.x />
-                    </button>
-                    <span className="md-filing-reason">{topSugg.reason}</span>
-                  </div>
-                );
-              }
-
-              return null;
+                      <button
+                        type="button"
+                        className="md-ia"
+                        aria-label="Dismiss filing suggestion"
+                        onClick={() => void call("org.dismissFilingSuggestion", { meetingId: m.id })}
+                      >
+                        <Icons.x />
+                      </button>
+                      <span className="md-filing-reason">{topSugg.reason}</span>
+                    </div>
+                  ) : null}
+                </>
+              );
             })()}
 
-            {m && item && (
-              <div className="md-org" role="group" aria-label="Folders and tags">
-                {dest.companies.map((c) => {
-                  const cid = c.id || c.domain;
-                  return (
-                    <button key={cid} type="button" className="md-chip" data-tip={`Automatic folder · Open ${c.name}`}
-                      onClick={() => onOpenScope?.({ type: "company", domain: cid })}>
-                      <CompanyMark className="md-co" domain={c.domain} name={c.name} size={16} />
-                      <span className="md-chip-n">{c.name}</span>
-                    </button>
-                  );
-                })}
-                {dest.folder && (
-                  <button type="button" className="md-chip" data-tip={`Folder · Open ${dest.folder.name}`}
-                    onClick={() => onOpenScope?.({ type: "folder", id: dest.folder!.id })}>
-                    <Icons.folder /><span className="md-chip-n">{dest.folder.name}</span>
-                  </button>
-                )}
-                {itemTags.map((t) => (
-                  <span key={t} className="md-chip md-tag">
-                    <button type="button" className="md-tag-open" data-tip={`Open #${t}`} onClick={() => onOpenScope?.({ type: "tag", name: t })}>#{t}</button>
-                    <button type="button" className="md-tag-x" aria-label={`Remove tag ${t}`} onClick={() => void editItemTags((cur) => cur.filter((x) => x.toLowerCase() !== t.toLowerCase()))}><Icons.x /></button>
-                  </span>
-                ))}
-                {suggestedTags.map((t) => (
-                  <button key={t} type="button" className="md-chip ghost" aria-label={`Add suggested tag ${t}`} data-tip="Suggested from the notes · Click to add"
-                    onClick={() => void editItemTags((cur) => mergeTagLists(cur, [t]))}>
-                    <Icons.plus />#{t}
-                  </button>
-                ))}
-                <MeetingOrganizePopover
-                  item={item}
-                  folders={folders}
-                  companies={companies}
-                  allTags={allTags}
-                  notesText={notesText}
-                  onOpenScope={(s) => onOpenScope?.(s)}
-                  onNewFolder={onNewFolder}
-                  onChanged={reloadOrg}
-                  trigger={{
-                    className: "md-chip md-org-btn",
-                    label: "Tags and folders",
-                    tip: meetingTagTip(dest, autoTagFeedback),
-                    tipSeq: autoTagFeedback?.seq,
-                    busy: autoTagging,
-                    onContextMenu: (e) => { e.preventDefault(); e.stopPropagation(); void autoTag(); },
-                    children: <>{autoTagFeedback?.kind === "added" && autoTagFeedback.tags.length ? <Icons.check /> : <Icons.tag />}<span className="md-chip-n">Tags and folders</span></>,
-                  }}
-                />
-              </div>
-            )}
             {orgError && <p className="md-err" role="alert">{orgError}</p>}
-
             {error && m && <p className="md-err" role="alert">{error}</p>}
           </header>
 
@@ -1084,7 +1428,7 @@ export function MeetingDetailScreen({
                 </div>
                 {stopIn != null && (
                   <div className="mp-alert mp-autostop" role="status">
-                    <span>The call ended. Recording stops in <b className="mp-count">{stopIn}s</b>.</span>
+                    <span>{autoStopHeadline(live)}. Recording stops in <b className="mp-count">{stopIn}s</b>.</span>
                     <button type="button" className="btn s sm" onClick={() => void meetings.keepRecording()} disabled={meetings.busy}>Keep recording</button>
                   </div>
                 )}
@@ -1104,37 +1448,43 @@ export function MeetingDetailScreen({
                 </Tabs.List>
                 {tab === "notes" && (
                   <span className="md-tools">
-                    {m.transcript && templates.length > 0 && (
-                      <>
-                        <span className="set-select-wrap">
-                          <select
-                            className="set-select"
-                            aria-label="Note template"
-                            value={regenTemplateId}
-                            onChange={(e) => setRegenTemplateId(e.target.value)}
-                            disabled={regenerating}
-                          >
-                            <option value="">Default template</option>
-                            {templates.map((tpl) => (
-                              <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
-                            ))}
-                          </select>
-                          <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-                        </span>
+                    {m.transcript && (
+                      <div className="md-split">
                         <button
-                          className="btn s sm"
+                          className="md-split-main"
                           type="button"
                           disabled={regenerating}
                           onClick={() => void regenerateNotes()}
                         >
-                          {regenerating ? "Regenerating…" : "Regenerate notes"}
+                          <Icons.refresh />
+                          <span>{regenerating ? "Regenerating…" : "Regenerate"}</span>
                         </button>
-                      </>
+                        <Menu.Root>
+                          <Menu.Trigger
+                            className="md-split-chev"
+                            aria-label="Choose note template"
+                            data-tip="Choose note template"
+                            disabled={regenerating}
+                          >
+                            <Icons.chevDown />
+                          </Menu.Trigger>
+                          <Menu.Portal>
+                            <Menu.Positioner side="bottom" align="end" sideOffset={4} collisionPadding={8}>
+                              <Menu.Popup className="menu">
+                                <MenuSpecItems entries={regenMenuEntries} prefix="tpl" />
+                              </Menu.Popup>
+                            </Menu.Positioner>
+                          </Menu.Portal>
+                        </Menu.Root>
+                      </div>
                     )}
                     {notesText && (
-                      <button className="btn g sm" type="button" onClick={() => copy("notes", notesText)}>
-                        {copied === "notes" ? <><Icons.check />Copied</> : <><Icons.copy />Copy</>}
-                      </button>
+                      <IconAction
+                        label={copied === "notes" ? "Copied" : "Copy notes"}
+                        onClick={() => void copy("notes", notesText)}
+                      >
+                        {copied === "notes" ? <Icons.check /> : <Icons.copy />}
+                      </IconAction>
                     )}
                   </span>
                 )}
@@ -1145,9 +1495,12 @@ export function MeetingDetailScreen({
                       <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape" && query) { e.stopPropagation(); setQuery(""); } }} placeholder="Find in transcript" aria-label="Find in transcript" />
                       {q && <span className="md-count" aria-live="polite">{shownTurns.length}</span>}
                     </label>
-                    <button className="btn g sm" type="button" onClick={() => copy("transcript", turns.map((t) => `${t.speaker ? `${t.speaker}${t.time ? ` (${t.time})` : ""}: ` : ""}${t.text}`).join("\n\n"))}>
-                      {copied === "transcript" ? <><Icons.check />Copied</> : <><Icons.copy />Copy</>}
-                    </button>
+                    <IconAction
+                      label={copied === "transcript" ? "Copied" : "Copy transcript"}
+                      onClick={() => void copy("transcript", turns.map((t) => `${t.speaker ? `${t.speaker}${t.time ? ` (${t.time})` : ""}: ` : ""}${t.text}`).join("\n\n"))}
+                    >
+                      {copied === "transcript" ? <Icons.check /> : <Icons.copy />}
+                    </IconAction>
                   </span>
                 )}
               </div>
@@ -1155,50 +1508,22 @@ export function MeetingDetailScreen({
               <Tabs.Panel value="notes" className="md-panel">
                 {(() => {
                   const enhancing = Boolean(isLiveProcessing || m.isEnhancingNotes || regenerating);
-                  const noteEngineLabel = m.enhancedNotesEngine ?? aiStatus?.resolvedMeetings?.label ?? null;
-                  const noteEngineLower = (m.enhancedNotesEngine ?? "").toLowerCase();
-                  const isFallbackNotes = !enhancing && Boolean(
-                    m.enhancedNotes && (
-                      noteEngineLower.includes("apple intelligence")
-                      || noteEngineLower.includes("built-in")
-                      || noteEngineLower.includes("local engine")
-                      || noteEngineLower === "on-device"
-                    )
-                  );
                   return (
                     <>
-                      <AIActivityBanner
-                        active={enhancing}
-                        title={isLiveProcessing
-                          ? (live?.status ?? "Finishing transcript & meeting notes…")
-                          : regenerating
-                            ? "Regenerating meeting notes…"
-                            : "Enhancing meeting notes…"}
-                        engineLabel={isLiveProcessing ? (live?.aiEngineLabel ?? aiStatus?.resolvedMeetings?.label) : aiStatus?.resolvedMeetings?.label}
-                        engineId={isLiveProcessing ? (live?.aiEngineId ?? aiStatus?.resolvedMeetings?.engineId) : aiStatus?.resolvedMeetings?.engineId}
-                        phases={isLiveProcessing && live?.processing?.length ? live.processing : undefined}
-                        fallbackWarning={isFallbackNotes
-                          ? `Generated using ${m.enhancedNotesEngine}. Connect Gemini, Claude Code, Codex, or Local AI for richer notes.`
-                          : null}
-                        onSwitchEngine={onOpenAISettings}
-                      />
-                      {hasNotes && (
-                        <div className="md-note-attr">
-                          <span className="md-note-attr-eng">
-                            Generated with {noteEngineLabel ?? "Built-in Local Engine"}
-                          </span>
-                          <AIStatusPill compact task="meetings" onOpenSettings={onOpenAISettings} />
-                          {m.transcript && (
-                            <button
-                              type="button"
-                              className="btn g sm"
-                              disabled={regenerating}
-                              onClick={() => void regenerateNotes()}
-                            >
-                              {regenerating ? "Regenerating…" : "Regenerate"}
-                            </button>
-                          )}
-                        </div>
+                      {enhancing && (
+                        <AIActivityBanner
+                          active
+                          title={isLiveProcessing
+                            ? (live?.status ?? "Finishing transcript & meeting notes…")
+                            : regenerating
+                              ? "Regenerating meeting notes…"
+                              : "Enhancing meeting notes…"}
+                          engineLabel={isLiveProcessing ? (live?.aiEngineLabel ?? aiStatus?.resolvedMeetings?.label) : aiStatus?.resolvedMeetings?.label}
+                          engineId={isLiveProcessing ? (live?.aiEngineId ?? aiStatus?.resolvedMeetings?.engineId) : aiStatus?.resolvedMeetings?.engineId}
+                          phases={isLiveProcessing && live?.processing?.length ? live.processing : undefined}
+                          fallbackWarning={null}
+                          onSwitchEngine={onOpenAISettings}
+                        />
                       )}
                       {!hasNotes && !enhancing && !isLiveRecording && (
                         <div className="empty">No notes for this meeting yet.{m.transcript ? " The transcript is under Transcript." : ""}</div>
@@ -1206,16 +1531,16 @@ export function MeetingDetailScreen({
                     </>
                   );
                 })()}
-                {m.summary && (
+                {m.summary && !enhancedHasOverview && (
                   <section className="md-sec">
                     <h2 className="md-h">Summary</h2>
-                    <Markdown text={m.summary} />
+                    <Markdown text={m.summary} onStamp={turns.length ? showAt : undefined} ledeFirst />
                   </section>
                 )}
                 {m.enhancedNotes && (
                   <section className="md-sec">
                     {!/^\s*#/.test(m.enhancedNotes) && <h2 className="md-h">Notes</h2>}
-                    <Markdown text={m.enhancedNotes} />
+                    <Markdown text={m.enhancedNotes} onStamp={turns.length ? showAt : undefined} />
                   </section>
                 )}
                 {m.actionItems.length > 0 && (
@@ -1238,7 +1563,7 @@ export function MeetingDetailScreen({
                             <span className="md-todo-t">{a.text}</span>
                             {(a.owner || a.due) && <small>{[a.owner, a.due && `due ${a.due}`].filter(Boolean).join(" · ")}</small>}
                           </span>
-                          {a.seconds != null && <button className="md-ts" type="button" onClick={() => showAt(a.seconds!)} title="Show in the transcript" aria-label={`${stamp(a.seconds)}, show in transcript`}>{stamp(a.seconds)}</button>}
+                          {a.seconds != null && <button className="md-ts md-stamp" type="button" onClick={() => showAt(a.seconds!)} data-tip="Show in the transcript" aria-label={`${stamp(a.seconds)}, show in transcript`}>{stamp(a.seconds)}</button>}
                         </li>
                       ))}
                     </ul>
@@ -1292,8 +1617,8 @@ export function MeetingDetailScreen({
                     </div>
                   ) : (
                     <>
-                      {m.userNotes && <Markdown text={m.userNotes} />}
-                      {m.postMeetingNotes && <Markdown text={m.postMeetingNotes} />}
+                      {m.userNotes && <Markdown text={m.userNotes} onStamp={turns.length ? showAt : undefined} />}
+                      {m.postMeetingNotes && <Markdown text={m.postMeetingNotes} onStamp={turns.length ? showAt : undefined} />}
                       {!m.userNotes && !m.postMeetingNotes && (
                         <small className="ins-stat-sub">No personal notes yet.</small>
                       )}
@@ -1304,48 +1629,185 @@ export function MeetingDetailScreen({
                   <section className="md-sec">
                     <h2 className="md-h">Bookmarks</h2>
                     <ul className="md-marks">
-                      {m.bookmarks.map((b, i) => <li key={i}>{turns.length ? <button className="md-ts" type="button" onClick={() => showAt(b.seconds)} title="Show in the transcript" aria-label={`${stamp(b.seconds)}, show in transcript`}>{stamp(b.seconds)}</button> : <span className="md-ts">{stamp(b.seconds)}</span>}{b.label}</li>)}
+                      {m.bookmarks.map((b, i) => <li key={i}>{turns.length ? <button className="md-ts md-stamp" type="button" onClick={() => showAt(b.seconds)} data-tip="Show in the transcript" aria-label={`${stamp(b.seconds)}, show in transcript`}>{stamp(b.seconds)}</button> : <span className="md-ts md-stamp">{stamp(b.seconds)}</span>}{b.label}</li>)}
                     </ul>
                   </section>
                 )}
               </Tabs.Panel>
 
               <Tabs.Panel value="transcript" className="md-panel">
-                {speakerChips.length > 0 && (
-                  <div className="md-spks" aria-label="Speakers (click to rename)">
-                    {speakerChips.map((sp) => (
-                      renamingSpeaker?.key === sp.key ? (
-                        <form
+                {speakerRoster.length > 0 && (
+                  <div className="md-spks" ref={spksRef} aria-label="Speakers">
+                    <span className="md-spks-lbl">Speakers</span>
+                    {speakerRoster.map((sp) => {
+                      const isRenaming = renamingSpeaker?.key === sp.key;
+                      const isOpen = isRenaming || hoveredSpeaker === sp.key || pinnedSpeaker === sp.key;
+                      const cardName = sp.displayName ?? sp.label;
+                      const suggestedName = sp.displayName ?? sp.label;
+                      const personKey = sp.email?.toLowerCase() ?? (sp.displayName ? sp.displayName.toLowerCase() : null);
+                      const statusLine = sp.state === "confirmed"
+                        ? (sp.voiceKnown ? "Voice remembered" : "Confirmed")
+                        : sp.state === "suggested"
+                          ? (sp.confidence != null
+                              ? `Voice match · ${Math.round(sp.confidence * 100)}%`
+                              : sp.reason
+                                ? `From ${sp.reason.toLowerCase()}`
+                                : "Suggested match")
+                          : "Unidentified speaker";
+                      return (
+                        <div
                           key={sp.key}
-                          className="md-spk-edit"
-                          onSubmit={(e) => { e.preventDefault(); void submitSpeakerRename(); }}
+                          className="md-spk-wrap"
+                          onMouseEnter={() => setHoveredSpeaker(sp.key)}
+                          onMouseLeave={() => setHoveredSpeaker((cur) => (cur === sp.key ? null : cur))}
                         >
-                          <input
-                            className="ai-input narrow"
-                            autoFocus
-                            value={speakerDraft}
-                            onChange={(e) => setSpeakerDraft(e.target.value)}
-                            placeholder="Speaker name"
-                            aria-label={`Rename ${sp.label}`}
-                          />
-                          <button type="submit" className="btn p sm" disabled={busyAction}>Save</button>
-                          <button type="button" className="btn g sm" onClick={() => setRenamingSpeaker(null)}>Cancel</button>
-                        </form>
-                      ) : (
-                        <button
-                          key={sp.key}
-                          type="button"
-                          className="md-spk-chip"
-                          title={`Rename speaker "${sp.label}"`}
-                          onClick={() => {
-                            setRenamingSpeaker(sp);
-                            setSpeakerDraft(sp.label);
-                          }}
-                        >
-                          {sp.label}
-                        </button>
-                      )
-                    ))}
+                          <button
+                            type="button"
+                            className={"md-spk-chip is-" + sp.state}
+                            aria-expanded={isOpen}
+                            onClick={() => {
+                              setPinnedSpeaker((cur) => (cur === sp.key ? null : sp.key));
+                              setRenamingSpeaker(null);
+                            }}
+                          >
+                            <span>{sp.state === "suggested" ? `${cardName}?` : cardName}</span>
+                            {sp.state === "confirmed" && <Icons.check />}
+                          </button>
+
+                          {isOpen && (
+                            <div className="md-spk-pop">
+                              <div className="md-spk-card" role="dialog" aria-label={`Speaker ${cardName}`}>
+                                <div className="md-spk-card-head">
+                                  <PersonFace className="face md-spk-face" name={cardName} email={sp.email} letters={2} />
+                                  <div className="md-spk-card-meta">
+                                    <strong>{cardName}</strong>
+                                    {sp.email && <small className="md-spk-email">{sp.email}</small>}
+                                    <span className="md-spk-status">{statusLine}</span>
+                                  </div>
+                                </div>
+
+                                {isRenaming ? (
+                                  <form
+                                    className="md-spk-form"
+                                    onSubmit={(e) => { e.preventDefault(); void submitSpeakerRename(); }}
+                                  >
+                                    <input
+                                      className="ai-input"
+                                      autoFocus
+                                      value={speakerDraft}
+                                      onChange={(e) => setSpeakerDraft(e.target.value)}
+                                      placeholder="Speaker name"
+                                      aria-label={`Rename ${sp.label}`}
+                                    />
+                                    {m.voiceIdEnabled !== false && (
+                                      <small className="md-spk-hint">Resonant will remember this voice</small>
+                                    )}
+                                    <div className="md-spk-form-acts">
+                                      <button type="submit" className="btn p sm" disabled={busyAction}>Save</button>
+                                      <button type="button" className="btn g sm" onClick={() => setRenamingSpeaker(null)}>Cancel</button>
+                                    </div>
+                                  </form>
+                                ) : sp.state === "suggested" ? (
+                                  <div className="md-spk-acts">
+                                    <button
+                                      type="button"
+                                      className="btn p sm"
+                                      disabled={busyAction}
+                                      onClick={() => void confirmSpeaker(sp.key, suggestedName)}
+                                    >
+                                      <Icons.check />
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn g sm"
+                                      onClick={() => {
+                                        setPinnedSpeaker(sp.key);
+                                        setRenamingSpeaker({ key: sp.key, label: sp.label });
+                                        setSpeakerDraft(suggestedName);
+                                      }}
+                                    >
+                                      Rename…
+                                    </button>
+                                  </div>
+                                ) : sp.state === "confirmed" ? (
+                                  <div className="md-spk-acts">
+                                    {personKey && (
+                                      <button
+                                        type="button"
+                                        className="btn g sm"
+                                        onClick={() => {
+                                          setPinnedSpeaker(null);
+                                          setHoveredSpeaker(null);
+                                          onOpenPerson(personKey);
+                                        }}
+                                      >
+                                        View profile
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="btn g sm"
+                                      onClick={() => {
+                                        setPinnedSpeaker(sp.key);
+                                        setRenamingSpeaker({ key: sp.key, label: sp.label });
+                                        setSpeakerDraft(cardName);
+                                      }}
+                                    >
+                                      Rename…
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    {unmatchedPeople.length > 0 && (
+                                      <div className="md-spk-picks">
+                                        {unmatchedPeople.map((p, idx) => {
+                                          const candidateLabel = p.name ?? p.email!;
+                                          return (
+                                            <button
+                                              key={p.email ?? candidateLabel ?? idx}
+                                              type="button"
+                                              className="md-spk-pick"
+                                              disabled={busyAction}
+                                              onClick={() => void confirmSpeaker(sp.key, candidateLabel)}
+                                            >
+                                              {candidateLabel}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                    <div className="md-spk-acts">
+                                      <button
+                                        type="button"
+                                        className="btn g sm"
+                                        onClick={() => {
+                                          setPinnedSpeaker(sp.key);
+                                          setRenamingSpeaker({ key: sp.key, label: sp.label });
+                                          setSpeakerDraft("");
+                                        }}
+                                      >
+                                        Rename…
+                                      </button>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {onOpenSettings && (
+                      <button
+                        type="button"
+                        className="md-vid-btn"
+                        data-tip="Manage voice recognition in Settings"
+                        onClick={onOpenSettings}
+                      >
+                        {m.voiceIdEnabled !== false ? "Voice ID on" : "Voice ID off"}
+                      </button>
+                    )}
                   </div>
                 )}
                 {!m.transcript && <div className="empty">No transcript was saved for this meeting.</div>}
@@ -1353,6 +1815,10 @@ export function MeetingDetailScreen({
                 <ol className="md-turns">
                   {shownTurns.map((t, i) => {
                     const same = !q && i > 0 && shownTurns[i - 1]!.speaker === t.speaker;
+                    const resolvedKey = t.speakerKey
+                      ?? speakerChips.find((ch) => ch.label === t.speaker)?.key
+                      ?? null;
+                    const spItem = resolvedKey ? speakerByKey.get(resolvedKey) : undefined;
                     return (
                       <li
                         key={i}
@@ -1367,7 +1833,21 @@ export function MeetingDetailScreen({
                         data-speaker={speakers.indexOf(t.speaker) % 6}
                       >
                         <span className="md-ts">{t.time}</span>
-                        <b className="md-who">{same ? "" : t.speaker}</b>
+                        {!same && t.speaker && spItem ? (
+                          <button
+                            type="button"
+                            className={"md-who" + (spItem.state === "suggested" ? " is-suggested" : "")}
+                            onClick={() => {
+                              setPinnedSpeaker(spItem.key);
+                              setRenamingSpeaker(null);
+                              scroller.current?.scrollTo?.({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" });
+                            }}
+                          >
+                            {t.speaker}
+                          </button>
+                        ) : (
+                          <b className="md-who">{same ? "" : t.speaker}</b>
+                        )}
                         <p>{q ? highlight(t.text, q) : t.text}</p>
                       </li>
                     );
@@ -1379,22 +1859,18 @@ export function MeetingDetailScreen({
         </div>
       </div>
 
-      {m && m.id === id && m.transcript && (
-        <div className="md-chat-dock">
-          <div className="md-chat-inner">
-            <MeetingAsk
-              key={m.id}
-              id={m.id}
-              recipes={askRecipes}
-              onRecipesChange={setAskRecipes}
-              resolvedEngineLabel={aiStatus?.resolvedMeetings.label}
-              resolvedEngineId={aiStatus?.resolvedMeetings.engineId}
-              onOpenAISettings={onOpenAISettings}
-              copied={copied}
-              onCopy={copy}
-              onCite={showAt}
-            />
-          </div>
+      {hasDock && m && (
+        <div className="md-float-dock">
+          <MeetingAsk
+            key={m.id}
+            id={m.id}
+            recipes={askRecipes}
+            onRecipesChange={setAskRecipes}
+            onOpenAISettings={onOpenAISettings}
+            copied={copied}
+            onCopy={copy}
+            onCite={showAt}
+          />
         </div>
       )}
     </section>
@@ -1405,7 +1881,7 @@ function safeHost(url: string): string | null {
   try { return new URL(url).host; } catch { return null; }
 }
 
-// ── ask about this meeting ───────────────────────────────────────────────
+// ── ask about this meeting (minified floating pill) ──────────────────────
 
 /** One-tap asks for a saved meeting (matching WebUIBridge.askRecipes in Swift). */
 const ASK_RECIPES: AskRecipe[] = [
@@ -1417,15 +1893,13 @@ const ASK_RECIPES: AskRecipe[] = [
 
 type AskRequest = { params: { question?: string; recipe?: string }; label: string };
 
-/** Grounded Q&A over this meeting's transcript and notes, as a chat pinned to
- *  the bottom of the page: answers read oldest to newest above the field, and
- *  every [m:ss] jumps to that turn in the transcript. */
+/** Grounded Q&A over this meeting's transcript and notes, inside a slim 40px
+ *  floating pill whose reply drawer unfolds on hover/click of the reply chip
+ *  or focus in the follow-up field. */
 function MeetingAsk({
   id,
   recipes,
   onRecipesChange,
-  resolvedEngineLabel,
-  resolvedEngineId,
   onOpenAISettings,
   onCite,
   onCopy,
@@ -1434,8 +1908,6 @@ function MeetingAsk({
   id: string;
   recipes: AskRecipe[];
   onRecipesChange: (next: AskRecipe[]) => void;
-  resolvedEngineLabel?: string | null;
-  resolvedEngineId?: string | null;
   onOpenAISettings?: () => void;
   onCite: (seconds: number) => void;
   onCopy: (what: string, text: string) => void;
@@ -1446,14 +1918,24 @@ function MeetingAsk({
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [empty, setEmpty] = useState(false);
-  const [open, setOpen] = useState(true);
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const [focusOpen, setFocusOpen] = useState(false);
+  const [promptsOpen, setPromptsOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const seq = useRef(0);
   const last = useRef<AskRequest | null>(null);
+  const pillRef = useRef<HTMLElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const thread = useRef<HTMLDivElement>(null);
   const uid = useId();
   const threadId = `${uid}-thread`, hintId = `${uid}-hint`, headId = `${uid}-h`;
+
+  const collapse = useCallback(() => {
+    setPinnedOpen(false);
+    setHoverOpen(false);
+    setFocusOpen(false);
+  }, []);
 
   // Another meeting: invalidate in-flight Ask requests and start fresh.
   useEffect(() => {
@@ -1464,9 +1946,16 @@ function MeetingAsk({
     setError(null);
     setPending(null);
     setEmpty(false);
-    setOpen(true);
+    setPinnedOpen(false);
+    setHoverOpen(false);
+    setFocusOpen(false);
+    setPromptsOpen(false);
+    setTemplatesOpen(false);
     return () => { seq.current += 1; };
   }, [id]);
+
+  const active = answers.length > 0 || pending !== null || error !== null;
+  const drawerOpen = active && (pinnedOpen || hoverOpen || focusOpen);
 
   useEffect(() => {
     const onAskMoment = (ev: Event) => {
@@ -1475,11 +1964,13 @@ function MeetingAsk({
       const snippet = detail.text ? `"${detail.text.slice(0, 120)}"` : "";
       const who = detail.speaker ? `${detail.speaker}${detail.time ? ` (${detail.time})` : ""}: ` : "";
       setQ(`About ${who}${snippet} — `);
-      setOpen(true);
+      setPromptsOpen(false);
+      setTemplatesOpen(false);
+      setPinnedOpen(true);
       requestAnimationFrame(() => input.current?.focus());
     };
     const onFocusAsk = () => {
-      setOpen(true);
+      setPinnedOpen(true);
       requestAnimationFrame(() => input.current?.focus());
     };
     window.addEventListener("resonant:ask-moment", onAskMoment);
@@ -1490,22 +1981,33 @@ function MeetingAsk({
     };
   }, [id]);
 
-  const active = answers.length > 0 || pending !== null || error !== null;
+  useEffect(() => {
+    if (!drawerOpen && !promptsOpen && !templatesOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (pillRef.current && !pillRef.current.contains(e.target as Node)) {
+        collapse();
+        setPromptsOpen(false);
+        setTemplatesOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [drawerOpen, promptsOpen, templatesOpen, collapse]);
 
-  // Keep the newest exchange in view: its start when it's taller than the
-  // thread, otherwise the very bottom.
+  // Keep the newest exchange in view when the reply drawer unfolds.
   useEffect(() => {
     const el = thread.current;
-    if (!el || !open || !active) return;
+    if (!el || !drawerOpen) return;
     const newest = el.lastElementChild as HTMLElement | null;
     const top = newest ? Math.min(newest.offsetTop - 12, el.scrollHeight - el.clientHeight) : el.scrollHeight;
-    el.scrollTo({ top, behavior: reducedMotion() ? "auto" : "smooth" });
-  }, [answers.length, pending, error, open, active]);
+    el.scrollTo?.({ top, behavior: reducedMotion() ? "auto" : "smooth" });
+  }, [answers.length, pending, error, drawerOpen]);
 
   const ask = async (req: AskRequest) => {
     const n = ++seq.current;
     last.current = req;
-    setPending(req.label); setError(null); setEmpty(false); setOpen(true);
+    setPending(req.label); setError(null); setEmpty(false);
+    setPromptsOpen(false); setTemplatesOpen(false); setPinnedOpen(true);
     try {
       const a = await call("meetings.ask", { meetingId: id, ...req.params });
       if (n !== seq.current) return;
@@ -1520,39 +2022,118 @@ function MeetingAsk({
   const clear = () => {
     seq.current += 1;
     last.current = null;
-    setAnswers([]); setPending(null); setError(null); setEmpty(false); setOpen(true);
+    setAnswers([]); setPending(null); setError(null); setEmpty(false);
+    collapse();
     input.current?.focus();
   };
 
   const count = answers.length;
+  const countLabel = `${count} ${replies.select(count) === "one" ? "reply" : "replies"}`;
   const status = pending
     ? "Reading the transcript…"
     : error && count === 0
       ? "Couldn’t answer"
-      : `${count} ${replies.select(count) === "one" ? "reply" : "replies"}`;
+      : countLabel;
   const newest = answers[answers.length - 1];
 
   return (
-    <section className="md-ask" aria-labelledby={headId}>
+    <section
+      ref={pillRef}
+      className={"md-float-pill" + (drawerOpen ? " open" : "")}
+      aria-labelledby={headId}
+      onMouseLeave={() => setHoverOpen(false)}
+      onBlur={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (next && pillRef.current?.contains(next)) return;
+        setFocusOpen(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || e.defaultPrevented) return;
+        if (templatesOpen) {
+          e.stopPropagation();
+          setTemplatesOpen(false);
+        } else if (promptsOpen) {
+          e.stopPropagation();
+          setPromptsOpen(false);
+        } else if (drawerOpen) {
+          e.stopPropagation();
+          collapse();
+        }
+      }}
+    >
       <h2 className="sr-only" id={headId}>Ask about this meeting</h2>
-      {/* One stable region for screen readers: what's happening, then what arrived. */}
       <p className="sr-only" role="status">{pending ? `Asking: ${pending}. Reading the transcript…` : error ? "" : newest ? `Answer ready: ${newest.question}` : ""}</p>
 
-      {active && (
-        <div
-          className={"md-chat-panel" + (open ? " open" : "")}
-          onKeyDown={(e) => { if (e.key === "Escape" && open && !e.defaultPrevented) { e.stopPropagation(); setOpen(false); input.current?.focus(); } }}
-        >
-          <div className="md-chat-bar">
-            <p className="md-chat-h">
-              {open ? <>Ask<span className="md-chat-n"> · {status}</span></> : <span className="md-chat-n">{status}</span>}
-            </p>
-            {open && (count > 0 || error !== null) && <button type="button" className="btn g sm" onClick={clear}>Clear</button>}
-            <button type="button" className="btn g sm md-chat-toggle" aria-expanded={open} aria-controls={threadId} onClick={() => setOpen((o) => !o)}>
-              {open ? "Hide" : "Show"}<Icons.chevDown />
+      {promptsOpen && !templatesOpen && (
+        <div className="md-prompts-pop" role="menu" aria-label="Quick prompts">
+          {recipes.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              role="menuitem"
+              className="md-prompts-item"
+              onClick={() => {
+                setPromptsOpen(false);
+                void ask({ params: { recipe: r.id }, label: r.title });
+              }}
+            >
+              <span>{r.title}</span>
+            </button>
+          ))}
+          <div className="msep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="md-prompts-item"
+            onClick={() => {
+              setPromptsOpen(false);
+              setTemplatesOpen(true);
+            }}
+          >
+            <Icons.pen />
+            <span>Manage prompts…</span>
+          </button>
+        </div>
+      )}
+
+      {templatesOpen && (
+        <div className="md-prompts-sheet" role="dialog" aria-label="Manage prompts">
+          <div className="md-prompts-sheet-h">
+            <span className="eyebrow">Prompts</span>
+            <button type="button" className="btn g sm" onClick={() => setTemplatesOpen(false)}>Done</button>
+          </div>
+          <AskTemplatesManager
+            recipes={recipes}
+            onRecipesChange={onRecipesChange}
+            onRunRecipe={(r) => {
+              setTemplatesOpen(false);
+              input.current?.focus();
+              void ask({ params: { recipe: r.id }, label: r.title });
+            }}
+          />
+        </div>
+      )}
+
+      {drawerOpen && (
+        <>
+          <div className="md-thread-head">
+            <span className="md-thread-status">{status}</span>
+            <AIStatusPill compact task="meetings" onOpenSettings={onOpenAISettings} className="md-eng" />
+            {(count > 0 || error !== null) && (
+              <button type="button" className="md-thread-btn" onClick={clear}>Clear</button>
+            )}
+            <button
+              type="button"
+              className="md-ia md-thread-close"
+              aria-label="Hide replies"
+              data-tip="Hide replies"
+              onClick={collapse}
+            >
+              <Icons.chevDown />
             </button>
           </div>
-          <div className="md-chat-thread" id={threadId} ref={thread} hidden={!open} tabIndex={0} role="region" aria-label="Answers">
+
+          <div className="md-chat-thread" id={threadId} ref={thread} tabIndex={0} role="region" aria-label="Answers">
             {answers.map((a) => (
               <article key={a.key} className="md-ans">
                 <h3 className="md-q">{a.question}</h3>
@@ -1563,7 +2144,7 @@ function MeetingAsk({
                     <ol>
                       {a.citations.map((c, j) => (
                         <li key={j}>
-                          <button type="button" className="md-ts md-cite" onClick={() => onCite(c.seconds)} aria-label={`${stamp(c.seconds)}, show in transcript`}>{stamp(c.seconds)}</button>
+                          <button type="button" className="md-ts md-stamp" onClick={() => onCite(c.seconds)} aria-label={`${stamp(c.seconds)}, show in transcript`}>{stamp(c.seconds)}</button>
                           <b>{c.speaker}</b>
                           <q>{c.excerpt}</q>
                         </li>
@@ -1572,7 +2153,6 @@ function MeetingAsk({
                   </div>
                 )}
                 <footer className="md-ans-f">
-                  {a.engine && <span className="md-engine" title={`Answered by ${a.engine}`}><span className="sr-only">Answered by </span>{a.engine}</span>}
                   <IconAction label={copied === `ask-${a.key}` ? "Copied" : "Copy answer"} onClick={() => onCopy(`ask-${a.key}`, a.answer)}>
                     {copied === `ask-${a.key}` ? <Icons.check /> : <Icons.copy />}
                   </IconAction>
@@ -1607,61 +2187,8 @@ function MeetingAsk({
               </div>
             )}
           </div>
-        </div>
+        </>
       )}
-
-      {pending && (
-        <AIActivityBanner
-          active
-          title={`Thinking: ${pending}`}
-          engineLabel={resolvedEngineLabel}
-          engineId={resolvedEngineId}
-          onSwitchEngine={onOpenAISettings}
-        />
-      )}
-
-      <div className="md-ask-head">
-        <AIStatusPill compact task="meetings" onOpenSettings={onOpenAISettings} />
-        <div className="md-ask-head-tools">
-          <button
-            type="button"
-            className="btn g sm"
-            aria-expanded={templatesOpen}
-            onClick={() => setTemplatesOpen((v) => !v)}
-          >
-            {templatesOpen ? "Done editing" : "Templates"}
-          </button>
-        </div>
-      </div>
-
-      {templatesOpen && (
-        <AskTemplatesManager
-          recipes={recipes}
-          onRecipesChange={onRecipesChange}
-          onRunRecipe={(r) => {
-            setTemplatesOpen(false);
-            input.current?.focus();
-            void ask({ params: { recipe: r.id }, label: r.title });
-          }}
-        />
-      )}
-
-      {!active && (
-        <div className="md-ask-chips" role="group" aria-label="Quick asks">
-          {recipes.map((r) => (
-            <button
-              key={r.id}
-              type="button"
-              className="md-ask-chip"
-              onClick={() => { input.current?.focus(); void ask({ params: { recipe: r.id }, label: r.title }); }}
-            >
-              {r.title}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {empty && <p className="field-err md-ask-hint" id={hintId}>{active ? "Type a question first." : "Type a question, or pick one above."}</p>}
 
       <form
         className="md-compose"
@@ -1674,26 +2201,69 @@ function MeetingAsk({
           void ask({ params: { question: text }, label: text });
         }}
       >
+        {active && (
+          <button
+            type="button"
+            className="md-pill-replies"
+            aria-expanded={drawerOpen}
+            aria-controls={threadId}
+            onMouseEnter={() => { if (active) setHoverOpen(true); }}
+            onClick={() => {
+              if (pinnedOpen || focusOpen) collapse();
+              else setPinnedOpen(true);
+            }}
+          >
+            {pending ? <><span className="md-ans-dot" aria-hidden="true" /><span>Thinking…</span></>
+              : error && count === 0 ? <span>Error</span>
+              : <span>{countLabel}</span>}
+            <Icons.chevDown />
+          </button>
+        )}
         <input
           ref={input}
           value={q}
           name="question"
-          onChange={(e) => { setQ(e.target.value); if (empty) setEmpty(false); }}
+          onFocus={() => { if (active) setFocusOpen(true); }}
+          onChange={(e) => {
+            const val = e.target.value;
+            if (val === "/" && q === "") {
+              setPromptsOpen(true);
+              setTemplatesOpen(false);
+              setQ("");
+              return;
+            }
+            setQ(val);
+            if (empty) setEmpty(false);
+          }}
           onKeyDown={(e) => {
             if (e.key !== "Escape") return;
             if (q) { e.preventDefault(); e.stopPropagation(); setQ(""); setEmpty(false); }
-            else if (active && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); }
+            else if (drawerOpen) { e.preventDefault(); e.stopPropagation(); collapse(); }
           }}
-          placeholder="Ask about this meeting…"
+          placeholder={active ? "Ask a follow-up…" : "Ask about this meeting…"}
           aria-label="Ask about this meeting"
           aria-invalid={empty || undefined}
           aria-describedby={empty ? hintId : undefined}
           autoComplete="off"
         />
+        <button
+          type="button"
+          className={"md-ia md-pill-slash" + (promptsOpen || templatesOpen ? " active" : "")}
+          aria-label="Prompts"
+          aria-expanded={promptsOpen || templatesOpen}
+          data-tip="Prompts (/)"
+          onClick={() => {
+            if (templatesOpen) { setTemplatesOpen(false); setPromptsOpen(false); }
+            else setPromptsOpen((v) => !v);
+          }}
+        >
+          <Icons.slash />
+        </button>
         <button className="md-send" type="submit" disabled={pending !== null} aria-label="Ask">
           <Icons.arrowUp />
         </button>
       </form>
+      {empty && <p className="md-float-hint" id={hintId}>{active ? "Type a follow-up first." : "Type a question, or pick a prompt."}</p>}
     </section>
   );
 }

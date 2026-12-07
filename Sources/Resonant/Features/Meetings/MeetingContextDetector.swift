@@ -175,6 +175,7 @@ final class MeetingContextDetector {
     private var pendingBrowserEventTask: Task<Void, Never>?
     private var audioSignalTask: Task<Void, Never>?
     private var audioProcessSignalTask: Task<Void, Never>?
+    private var audioOutputProcessSignalTask: Task<Void, Never>?
     private var cameraSignalTask: Task<Void, Never>?
     private var pendingDetectionTask: Task<Void, Never>?
     private var pendingAudioDetectionTask: Task<Void, Never>?
@@ -193,6 +194,18 @@ final class MeetingContextDetector {
     private(set) var isCameraActive = false
     private var isMicrophoneDetectionReady = false
     private var activeMicProcessBundleIDs: [String] = []
+    private var activeOutputProcessBundleIDs: [String] = []
+    private var observedLifecycleAudioCanonicalBundleIDs: Set<String> = []
+
+    /// Call apps whose CoreAudio output runs inside an out-of-process system helper
+    /// (e.g. `com.apple.WebKit.GPU` or `com.apple.avconferenced`), so absence from
+    /// the app's own bundle ID output list must not trigger app-audio drop stops.
+    private nonisolated static let unattributablePerProcessAudioBundleIDs: Set<String> = [
+        "com.apple.safari",
+        "com.kagi.kagimacos",
+        "com.duckduckgo.macos.browser",
+        "com.apple.facetime",
+    ]
 
     private static let settleDelay: UInt64 = 900_000_000
     private static let browserEventSettleDelay: UInt64 = 150_000_000
@@ -262,6 +275,7 @@ final class MeetingContextDetector {
 
         isMicrophoneActive = audioSignalSource.currentValue()
         activeMicProcessBundleIDs = audioSignalSource.currentActiveProcessBundleIDs()
+        activeOutputProcessBundleIDs = audioSignalSource.currentActiveOutputProcessBundleIDs()
         isMicrophoneDetectionReady = false
         audioSignalTask = Task { [weak self, audioSignalSource] in
             guard let self else { return }
@@ -282,6 +296,17 @@ final class MeetingContextDetector {
             for await bundleIDs in audioSignalSource.activeProcessBundleIDSignals {
                 guard !Task.isCancelled else { break }
                 await self.handleActiveMicProcessesChanged(bundleIDs)
+            }
+        }
+
+        audioOutputProcessSignalTask = Task { [weak self, audioSignalSource] in
+            guard let self else { return }
+            for await bundleIDs in audioSignalSource.activeOutputProcessBundleIDSignals {
+                guard !Task.isCancelled else { break }
+                self.activeOutputProcessBundleIDs = bundleIDs
+                self.observedLifecycleAudioCanonicalBundleIDs.formUnion(
+                    Self.canonicalCallAppBundleIDs(from: bundleIDs)
+                )
             }
         }
 
@@ -315,6 +340,8 @@ final class MeetingContextDetector {
         audioSignalTask = nil
         audioProcessSignalTask?.cancel()
         audioProcessSignalTask = nil
+        audioOutputProcessSignalTask?.cancel()
+        audioOutputProcessSignalTask = nil
         cameraSignalTask?.cancel()
         cameraSignalTask = nil
         pendingDetectionTask?.cancel()
@@ -327,6 +354,8 @@ final class MeetingContextDetector {
         isCameraActive = false
         isMicrophoneDetectionReady = false
         activeMicProcessBundleIDs = []
+        activeOutputProcessBundleIDs = []
+        observedLifecycleAudioCanonicalBundleIDs = []
 
         if let appSwitchObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(appSwitchObserver)
@@ -386,6 +415,9 @@ final class MeetingContextDetector {
 
     func beginLifecycleTracking(for meeting: DetectedMeeting) {
         lifecycleGeneration &+= 1
+        observedLifecycleAudioCanonicalBundleIDs =
+            Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs)
+            .union(Self.canonicalCallAppBundleIDs(from: activeOutputProcessBundleIDs))
         lifecycleTrackingState = LifecycleTrackingState(meeting: meeting)
         ensureLifecyclePolling()
     }
@@ -395,6 +427,7 @@ final class MeetingContextDetector {
         lifecyclePollingTask = nil
         lifecycleGeneration &+= 1
         lifecycleTrackingState = nil
+        observedLifecycleAudioCanonicalBundleIDs = []
     }
 
     func refreshLifecycleTracking() async {
@@ -406,6 +439,59 @@ final class MeetingContextDetector {
             bundleID,
             activeMicProcessBundleIDs: activeMicProcessBundleIDs
         )
+    }
+
+    var supportsPerProcessAudioInspection: Bool {
+        if let audioSignalSource {
+            return audioSignalSource.supportsPerProcessAudioInspection
+        }
+        if let injectedAudioSignalSource {
+            return injectedAudioSignalSource.supportsPerProcessAudioInspection
+        }
+        if #available(macOS 14.2, *) { return true }
+        return false
+    }
+
+    func isBundleIDProducingAudioOutput(_ bundleID: String) -> Bool {
+        Self.isBundleIDInActiveAudioProcesses(
+            bundleID,
+            activeBundleIDs: activeOutputProcessBundleIDs
+        )
+    }
+
+    func trackedAppOutputState(for bundleID: String) -> Bool? {
+        observedLifecycleAudioCanonicalBundleIDs.formUnion(
+            Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs)
+        )
+        observedLifecycleAudioCanonicalBundleIDs.formUnion(
+            Self.canonicalCallAppBundleIDs(from: activeOutputProcessBundleIDs)
+        )
+        return Self.trackedAppOutputState(
+            for: bundleID,
+            supportsInspection: supportsPerProcessAudioInspection,
+            activeOutputBundleIDs: activeOutputProcessBundleIDs,
+            observedCanonicalAudioBundleIDs: observedLifecycleAudioCanonicalBundleIDs
+        )
+    }
+
+    nonisolated static func trackedAppOutputState(
+        for bundleID: String,
+        supportsInspection: Bool,
+        activeOutputBundleIDs: [String],
+        observedCanonicalAudioBundleIDs: Set<String>
+    ) -> Bool? {
+        guard supportsInspection else { return nil }
+        let target = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !target.isEmpty, !unattributablePerProcessAudioBundleIDs.contains(target) else {
+            return nil
+        }
+        if isBundleIDInActiveAudioProcesses(target, activeBundleIDs: activeOutputBundleIDs) {
+            return true
+        }
+        guard observedCanonicalAudioBundleIDs.contains(target) else {
+            return nil
+        }
+        return false
     }
 
     func detectActiveMeetingForLazyAttachment() async -> DetectedMeeting? {
@@ -571,6 +657,7 @@ final class MeetingContextDetector {
         let previousCallApps = Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs)
         let newCallApps = Self.canonicalCallAppBundleIDs(from: bundleIDs)
         activeMicProcessBundleIDs = bundleIDs
+        observedLifecycleAudioCanonicalBundleIDs.formUnion(newCallApps)
 
         if newCallApps.isEmpty {
             await clearMicOnlyCurrentMeetingIfNeeded()
@@ -1319,9 +1406,16 @@ final class MeetingContextDetector {
         _ bundleID: String,
         activeMicProcessBundleIDs: [String]
     ) -> Bool {
+        isBundleIDInActiveAudioProcesses(bundleID, activeBundleIDs: activeMicProcessBundleIDs)
+    }
+
+    nonisolated static func isBundleIDInActiveAudioProcesses(
+        _ bundleID: String,
+        activeBundleIDs: [String]
+    ) -> Bool {
         let target = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !target.isEmpty else { return false }
-        return canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs).contains(target)
+        return canonicalCallAppBundleIDs(from: activeBundleIDs).contains(target)
     }
 
     /// Fallback detection when an eligible call app or browser holds the microphone but window/tab

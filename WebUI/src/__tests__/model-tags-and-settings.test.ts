@@ -143,7 +143,7 @@ describe("Model state pill tags (Best fit / Beta / mismatch)", () => {
       expect(winLabsHtml).not.toContain('aria-label="Additional indicators"');
       expect(winLabsHtml).not.toContain('aria-label="Clear glass pill"');
       expect(winLabsHtml).not.toContain('aria-label="Type live into the text field"');
-      expect(winLabsHtml).toContain("No beta flags on Windows right now");
+      expect(winLabsHtml).toContain('aria-label="Smart meeting auto-stop"');
     } finally {
       document.documentElement.classList.remove("platform-win");
     }

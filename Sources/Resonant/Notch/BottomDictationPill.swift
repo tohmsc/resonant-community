@@ -1,11 +1,26 @@
 import AppKit
 import CoreText
 import Observation
+import QuartzCore
 import SwiftUI
 
 final class NonActivatingPillPanel: NSPanel {
+    var allowsUnconstrainedFrame = false
+    var onSendEvent: ((NSEvent) -> Bool)?
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        allowsUnconstrainedFrame ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if onSendEvent?(event) == true {
+            return
+        }
+        super.sendEvent(event)
+    }
 }
 
 private final class PillTrackingContainerView: NSView {
@@ -105,37 +120,6 @@ private final class PillTrackingContainerView: NSView {
 
 typealias BottomPillModelDownloadState = IndicatorModelTransferState
 
-enum GlassPillMeetingState: Equatable, Sendable {
-    case starting(title: String?)
-    case recording(
-        title: String?,
-        isPaused: Bool,
-        healthWarning: String?,
-        healthSubtype: NotchOverlayState.ErrorSubtype?
-    )
-    case saving(title: String?)
-    case saved(title: String?, wordCount: Int, alreadyOpened: Bool = false)
-    case error(
-        message: String,
-        subtype: NotchOverlayState.ErrorSubtype?,
-        canRetry: Bool
-    )
-
-    var isCapturing: Bool {
-        switch self {
-        case .starting, .recording: true
-        case .saving, .saved, .error: false
-        }
-    }
-
-    var showsTrailingStop: Bool {
-        switch self {
-        case .starting: true
-        case .recording, .saving, .saved, .error: false
-        }
-    }
-}
-
 @MainActor
 @Observable
 final class BottomPillPresentationModel {
@@ -144,11 +128,18 @@ final class BottomPillPresentationModel {
     var renderedLearningPrompt: WordLearningPrompt?
     var renderedLearningCountdown: WordLearningCountdown?
     var renderedLearningHovered = false
+    /// The whisper the Glass pill is still taking back in (its drop's
+    /// return, then the pulse), once the prompt itself is gone.
+    var renderedWhisperAbsorption: NotchCoordinator.LearningWhisperAbsorption?
     var modelDownloadState: BottomPillModelDownloadState? = nil
     var meetingState: GlassPillMeetingState? = nil
     /// Glass layout: which hover menu is out. Lives here so the controller,
     /// which tracks the pointer for the whole panel, can keep it open.
     let glassHover = GlassPillHoverModel()
+    var isDragging = false
+    var menuDirection: GlassPillGooShape.DropEdge = .above
+    var availableLeftOverhang: CGFloat? = nil
+    var availableRightOverhang: CGFloat? = nil
 }
 
 /// Dictation at the bottom centre of the screen, for people who'd rather look
@@ -157,26 +148,61 @@ final class BottomPillPresentationModel {
 /// fix. Settings › "Show dictation at the bottom of the screen".
 @MainActor
 final class BottomDictationPillController {
+    struct ScreenTopologyEntry: Equatable, Sendable {
+        let displayID: CGDirectDisplayID
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
+    static func currentScreenTopology() -> [ScreenTopologyEntry] {
+        NSScreen.screens.map { screen in
+            ScreenTopologyEntry(
+                displayID: screen.displayID,
+                frame: screen.frame,
+                visibleFrame: screen.visibleFrame
+            )
+        }
+    }
+
+    private struct PillDrag {
+        let startMouse: CGPoint
+        let startPanelOrigin: CGPoint
+        let startPillOrigin: CGPoint
+        let pillSize: CGSize
+        var moved = false
+    }
+
     private let coordinator: NotchCoordinator
     private unowned let appState: AppState
     private let presentation = BottomPillPresentationModel()
     private let targetScreenCache: NotchScreenCache<Int?, NSScreen?>
+    private let screenTopologyCache: NotchScreenCache<Bool, [ScreenTopologyEntry]>
 
     private var panel: NonActivatingPillPanel?
     private var containerView: PillTrackingContainerView?
     private var pillFrameInHost: CGRect = .zero
+    private var pillBodyFrameInHost: CGRect = .zero
+    private var pillClampSizeInHost: CGSize = .zero
+    private var isAnimatingPanelFrame = false
+    private var panelAnimationToken = 0
     private var orderOutTask: Task<Void, Never>?
     private var globalEntryMonitor: Any?
     private var localEntryMonitor: Any?
     private var isActive = false
     private var isObservingScreenCache = false
+    private var isObservingEnvironment = false
     private var lastPinnedDisplayId: Int?
     private var lastScreenDisplayID: CGDirectDisplayID?
+    private var lastAppliedPosition: CGPoint?
+    private var lastAppliedLayout: BottomPillLayout?
     private var preferPointerTarget = false
+    private var preferredPointerDisplayID: CGDirectDisplayID?
     private let spaceObserver = IndicatorSpaceTransitionObserver()
     private var isExternallyDriven = false
     private var externallyActiveForSelection = true
     private var externallyProvidedModelTransfer: IndicatorModelTransferState?
+    private var pillDrag: PillDrag?
+    private var isDispatchingSyntheticCancel = false
     /// Where the pointer is on screen. Tests put it where they need it.
     var pointerLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
 
@@ -190,13 +216,25 @@ final class BottomDictationPillController {
     nonisolated static let insertionOffsetY: CGFloat = 2
     nonisolated static let panelSize = CGSize(width: 600, height: 210)
 
-    init(coordinator: NotchCoordinator, appState: AppState) {
+    init(
+        coordinator: NotchCoordinator,
+        appState: AppState,
+        screenTopologyProvider: @escaping () -> [ScreenTopologyEntry] = BottomDictationPillController.currentScreenTopology
+    ) {
         self.coordinator = coordinator
         self.appState = appState
         self.targetScreenCache = NotchScreenCache(
             invalidatingOn: NotchWindowManager.targetScreenInvalidationTriggers
         ) { pinnedDisplayId in
             Self.resolveTargetScreen(pinnedDisplayId: pinnedDisplayId, preferPointer: false)
+        }
+        self.screenTopologyCache = NotchScreenCache(
+            invalidatingOn: [
+                (NotificationCenter.default, NSApplication.didChangeScreenParametersNotification),
+                (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+            ]
+        ) { _ in
+            screenTopologyProvider()
         }
     }
 
@@ -346,6 +384,10 @@ final class BottomDictationPillController {
         panel.tabbingMode = .disallowed
         panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
         panel.sharingType = .none // like the notch: never in screen shares
+        panel.allowsUnconstrainedFrame = true
+        panel.onSendEvent = { [weak self] event in
+            self?.handlePanelEvent(event) ?? false
+        }
 
         let container = PillTrackingContainerView(frame: NSRect(origin: .zero, size: Self.panelSize))
         container.autoresizingMask = [.width, .height]
@@ -363,6 +405,12 @@ final class BottomDictationPillController {
             appState: appState,
             onPillFrameChange: { [weak self] frame in
                 self?.handlePillFrameChange(frame)
+            },
+            onPillBodyFrameChange: { [weak self] frame in
+                self?.handlePillBodyFrameChange(frame)
+            },
+            onPillClampSizeChange: { [weak self] size in
+                self?.handlePillClampSizeChange(size)
             }
         )
 
@@ -376,6 +424,11 @@ final class BottomDictationPillController {
         self.containerView = container
         self.panel = panel
 
+        if !isObservingScreenCache {
+            targetScreenCache.startObserving()
+            screenTopologyCache.startObserving()
+            isObservingScreenCache = true
+        }
         update()
         if !externallyDriven {
             observe()
@@ -390,13 +443,17 @@ final class BottomDictationPillController {
         presentation: BottomPillPresentationModel,
         appState: AppState,
         alwaysShow: Bool = false,
-        onPillFrameChange: @escaping (CGRect) -> Void = { _ in }
+        onPillFrameChange: @escaping (CGRect) -> Void = { _ in },
+        onPillBodyFrameChange: @escaping (CGRect) -> Void = { _ in },
+        onPillClampSizeChange: @escaping (CGSize) -> Void = { _ in }
     ) -> some View {
         BottomDictationPill(
             coordinator: coordinator,
             alwaysShow: alwaysShow,
             presentation: presentation,
-            onPillFrameChange: onPillFrameChange
+            onPillFrameChange: onPillFrameChange,
+            onPillBodyFrameChange: onPillBodyFrameChange,
+            onPillClampSizeChange: onPillClampSizeChange
         )
         .environment(appState)
     }
@@ -406,18 +463,34 @@ final class BottomDictationPillController {
         isExternallyDriven = false
         externallyActiveForSelection = true
         externallyProvidedModelTransfer = nil
+        if pillDrag?.moved == true {
+            NSCursor.arrow.set()
+        }
+        pillDrag = nil
+        isDispatchingSyntheticCancel = false
+        panelAnimationToken &+= 1
+        isAnimatingPanelFrame = false
         orderOutTask?.cancel()
         orderOutTask = nil
+        isObservingEnvironment = false
         spaceObserver.stop()
         if isObservingScreenCache {
             targetScreenCache.stopObserving()
+            screenTopologyCache.stopObserving()
             isObservingScreenCache = false
         }
         lastPinnedDisplayId = nil
         lastScreenDisplayID = nil
+        lastAppliedPosition = nil
+        lastAppliedLayout = nil
         preferPointerTarget = false
+        preferredPointerDisplayID = nil
         FloatingTooltipPresenter.shared.hideAll()
         presentation.isPresented = false
+        presentation.isDragging = false
+        presentation.menuDirection = .above
+        presentation.availableLeftOverhang = nil
+        presentation.availableRightOverhang = nil
         presentation.renderedLearningPrompt = nil
         presentation.renderedLearningCountdown = nil
         presentation.renderedLearningHovered = false
@@ -427,10 +500,13 @@ final class BottomDictationPillController {
         containerView?.setTrackingRect(.zero)
         setIgnoresMouseEvents(true)
         setEntryMonitorsInstalled(false)
+        panel?.onSendEvent = nil
         panel?.close()
         panel = nil
         containerView = nil
         pillFrameInHost = .zero
+        pillBodyFrameInHost = .zero
+        pillClampSizeInHost = .zero
     }
 
     func render(snapshot: IndicatorVisualizationSnapshot, isActiveForSelection: Bool) {
@@ -441,7 +517,9 @@ final class BottomDictationPillController {
 
     func repositionForDisplayChange() {
         preferPointerTarget = false
+        preferredPointerDisplayID = nil
         targetScreenCache.invalidate()
+        screenTopologyCache.invalidate()
         syncVisiblePanelScreenAndZOrder()
     }
 
@@ -568,13 +646,15 @@ final class BottomDictationPillController {
         showsLearningPrompt: Bool,
         isOverlayReadyForPresentation: Bool,
         hasModelDownloadState: Bool = false,
-        hasActiveMeeting: Bool = false
+        hasActiveMeeting: Bool = false,
+        hasModelStatus: Bool = false
     ) -> Bool {
         guard style == .bottomPill, (isOverlayReadyForPresentation || hasActiveMeeting) else { return false }
         return NotchCoordinator.isDictationFlowState(state)
             || showsLearningPrompt
             || hasModelDownloadState
             || hasActiveMeeting
+            || hasModelStatus
     }
 
     var isPanelVisibleForTesting: Bool {
@@ -584,6 +664,9 @@ final class BottomDictationPillController {
     var panelForTesting: NSPanel? { panel }
     var glassHoverForTesting: GlassPillHoverModel { presentation.glassHover }
     var pillFrameInHostForTesting: CGRect { pillFrameInHost }
+    var pillBodyFrameInHostForTesting: CGRect { pillBodyFrameInHost }
+    var menuDirectionForTesting: GlassPillGooShape.DropEdge { presentation.menuDirection }
+    var isDraggingForTesting: Bool { presentation.isDragging }
 
     private func observe() {
         guard isActive else { return }
@@ -592,6 +675,7 @@ final class BottomDictationPillController {
             let style = appState.settingsManager.dictationIndicatorStyle
             if style == .bottomPill {
                 _ = appState.settingsManager.bottomPillLayout
+                _ = appState.settingsManager.bottomPillPosition
                 _ = appState.settingsManager.meetingIndicatorStyle
                 _ = appState.settingsManager.notchHidden
                 _ = appState.meetingCompanionState.phase
@@ -626,6 +710,9 @@ final class BottomDictationPillController {
                 _ = coordinator.learningPromptSurface
                 _ = coordinator.learningPromptCountdown
                 _ = coordinator.isLearningPromptHovered
+                _ = coordinator.learningWhisperAbsorption
+                _ = coordinator.activePasteRecovery
+                _ = coordinator.activeModelStatus
                 _ = appState.settingsManager.onboardingCompleted
                 _ = appState.modelRegistry.preparationState
                 _ = appState.modelRegistry.isDownloading
@@ -687,13 +774,16 @@ final class BottomDictationPillController {
         let showsLearning = (effectiveStyle == .bottomPill)
             && isStyleAllowed
             && coordinator.showsLearningPromptInBottomPill
+        // The Glass pill stays a moment longer for the whisper's return.
+        let whisperAbsorption = (effectiveStyle == .bottomPill && isStyleAllowed) ? glassWhisperAbsorption : nil
         let shouldShow = isStyleAllowed && Self.shouldPresent(
             style: effectiveStyle,
             state: coordinator.state,
-            showsLearningPrompt: showsLearning,
+            showsLearningPrompt: showsLearning || whisperAbsorption != nil,
             isOverlayReadyForPresentation: isOverlayReady,
             hasModelDownloadState: downloadState != nil,
-            hasActiveMeeting: nextMeetingState != nil
+            hasActiveMeeting: nextMeetingState != nil,
+            hasModelStatus: coordinator.activeModelStatus != nil
         )
         if shouldShow {
             orderOutTask?.cancel()
@@ -702,6 +792,7 @@ final class BottomDictationPillController {
             let wasVisible = panel.isVisible && presentation.isPresented
             if !isObservingScreenCache {
                 targetScreenCache.startObserving()
+                screenTopologyCache.startObserving()
                 isObservingScreenCache = true
             }
             if !isExternallyDriven {
@@ -721,20 +812,41 @@ final class BottomDictationPillController {
                 presentation.renderedLearningCountdown = nil
                 presentation.renderedLearningHovered = false
             }
+            if presentation.renderedWhisperAbsorption != whisperAbsorption {
+                presentation.renderedWhisperAbsorption = whisperAbsorption
+            }
 
             let pinnedDisplayId = appState.settingsManager.pinnedDisplayId
+            let position = appState.settingsManager.bottomPillPosition
+            let layout = appState.settingsManager.bottomPillLayout
             let pinnedChanged = (lastPinnedDisplayId != pinnedDisplayId)
-            if pinnedChanged {
+            let positionChanged = (lastAppliedPosition != position)
+            let layoutChanged = (lastAppliedLayout != layout)
+            if pinnedChanged || (positionChanged && BottomPillGeometry.isDefaultPosition(position)) {
                 preferPointerTarget = false
+                preferredPointerDisplayID = nil
                 targetScreenCache.invalidate()
             }
-            let resolvedScreen = currentTargetScreen(pinnedDisplayId: pinnedDisplayId)
-            if !wasVisible
+            let resolvedTarget = targetScreenGeometry(pinnedDisplayId: pinnedDisplayId)
+            if pillDrag == nil,
+               !wasVisible
                 || pinnedChanged
-                || targetScreenCache.currentValue == nil
-                || resolvedScreen?.displayID != lastScreenDisplayID {
+                || positionChanged
+                || layoutChanged
+                || resolvedTarget?.displayID != lastScreenDisplayID {
                 lastPinnedDisplayId = pinnedDisplayId
-                repositionPanel(panel, pinnedDisplayId: pinnedDisplayId)
+                lastAppliedPosition = position
+                lastAppliedLayout = layout
+                if let resolvedTarget {
+                    if let displayID = resolvedTarget.displayID {
+                        lastScreenDisplayID = displayID
+                    }
+                    repositionPanel(
+                        panel,
+                        visibleFrame: resolvedTarget.visibleFrame,
+                        animated: wasVisible && positionChanged && !pinnedChanged
+                    )
+                }
             }
 
             panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
@@ -762,10 +874,12 @@ final class BottomDictationPillController {
                               Self.shouldPresent(
                                   style: currentStyle,
                                   state: self.coordinator.state,
-                                  showsLearningPrompt: self.coordinator.showsLearningPromptInBottomPill,
+                                  showsLearningPrompt: self.coordinator.showsLearningPromptInBottomPill
+                                      || self.glassWhisperAbsorption != nil,
                                   isOverlayReadyForPresentation: self.appState.isOverlayReadyForPresentation,
                                   hasModelDownloadState: self.presentation.modelDownloadState != nil,
-                                  hasActiveMeeting: self.presentation.meetingState != nil
+                                  hasActiveMeeting: self.presentation.meetingState != nil,
+                                  hasModelStatus: self.coordinator.activeModelStatus != nil
                               )
                         else { return }
                         self.presentation.isPresented = true
@@ -774,12 +888,20 @@ final class BottomDictationPillController {
                 }
             }
         } else {
-            spaceObserver.stop()
-            preferPointerTarget = false
-            if isObservingScreenCache {
-                targetScreenCache.stopObserving()
-                isObservingScreenCache = false
+            if let drag = pillDrag {
+                pillDrag = nil
+                if drag.moved {
+                    finishPillDrag(drag, animated: false, restorePointerTracking: false)
+                } else {
+                    presentation.isDragging = false
+                }
             }
+            if isObservingEnvironment {
+                isObservingEnvironment = false
+                spaceObserver.stop()
+            }
+            preferPointerTarget = false
+            preferredPointerDisplayID = nil
             if coordinator.isLearningPromptHovered && coordinator.learningPromptSurface == .bottomPill {
                 coordinator.setLearningPromptHovered(false)
             }
@@ -796,6 +918,7 @@ final class BottomDictationPillController {
                 presentation.renderedLearningPrompt = nil
                 presentation.renderedLearningCountdown = nil
                 presentation.renderedLearningHovered = false
+                presentation.renderedWhisperAbsorption = nil
                 return
             }
             if orderOutTask == nil {
@@ -807,15 +930,19 @@ final class BottomDictationPillController {
                     guard !self.presentation.isPresented else { return }
                     self.panel?.orderOut(nil)
                     self.pillFrameInHost = .zero
+                    self.pillBodyFrameInHost = .zero
                     self.presentation.renderedLearningPrompt = nil
                     self.presentation.renderedLearningCountdown = nil
                     self.presentation.renderedLearningHovered = false
+                    self.presentation.renderedWhisperAbsorption = nil
                 }
             }
         }
     }
 
     private func installEnvironmentObserversIfNeeded() {
+        guard !isObservingEnvironment else { return }
+        isObservingEnvironment = true
         spaceObserver.start(
             onTransition: { [weak self] in
                 self?.repositionForDisplayChange()
@@ -828,62 +955,245 @@ final class BottomDictationPillController {
 
     private func syncVisiblePanelScreenAndZOrder() {
         guard isActive, let panel, panel.isVisible || presentation.isPresented else { return }
-        let pinnedDisplayId = appState.settingsManager.pinnedDisplayId
-        repositionPanel(panel, pinnedDisplayId: pinnedDisplayId)
+        if pillDrag == nil {
+            let pinnedDisplayId = appState.settingsManager.pinnedDisplayId
+            repositionPanel(panel, pinnedDisplayId: pinnedDisplayId)
+        }
         panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
         panel.level = Self.panelWindowLevel
         panel.orderFrontRegardless()
     }
 
-    private func currentTargetScreen(pinnedDisplayId: Int?) -> NSScreen? {
-        if preferPointerTarget && pinnedDisplayId == nil {
-            return Self.resolveTargetScreen(pinnedDisplayId: nil, preferPointer: true)
+    private func hasConnectedPinnedDisplay(_ pinnedDisplayId: Int?) -> Bool {
+        guard let pinnedDisplayId else { return false }
+        let cgId = CGDirectDisplayID(pinnedDisplayId)
+        return screenTopologyCache.value(for: true).contains { $0.displayID == cgId }
+    }
+
+    private func targetScreenGeometry(pinnedDisplayId: Int?) -> (displayID: CGDirectDisplayID?, visibleFrame: CGRect)? {
+        if preferPointerTarget && !hasConnectedPinnedDisplay(pinnedDisplayId) {
+            let screens = screenTopologyCache.value(for: true)
+            if let preferredPointerDisplayID,
+               let match = screens.first(where: { $0.displayID == preferredPointerDisplayID }) {
+                return (match.displayID, match.visibleFrame)
+            }
+            let mouseLocation = pointerLocationProvider()
+            if let match = screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) {
+                preferredPointerDisplayID = match.displayID
+                return (match.displayID, match.visibleFrame)
+            }
+            if let fallback = Self.resolveTargetScreen(pinnedDisplayId: nil, preferPointer: true) {
+                return (fallback.displayID, fallback.visibleFrame)
+            }
+            return nil
         }
-        return targetScreenCache.value(for: pinnedDisplayId)
+        guard let screen = targetScreenCache.value(for: pinnedDisplayId) else { return nil }
+        return (screen.displayID, screen.visibleFrame)
+    }
+
+    private func referencePillSize() -> CGSize {
+        let metrics = BottomDictationPill.metrics(for: appState.settingsManager.bottomPillLayout)
+        return CGSize(width: metrics.steadyWidth, height: metrics.steadyHeight)
+    }
+
+    private func effectiveClampSize(fallback: CGSize? = nil) -> CGSize? {
+        let bodySize = !pillBodyFrameInHost.isEmpty ? pillBodyFrameInHost.size : (fallback ?? .zero)
+        let width = max(bodySize.width, pillClampSizeInHost.width)
+        let height = max(bodySize.height, pillClampSizeInHost.height)
+        guard width > 0, height > 0 else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    private func currentPanelVisibleFrame() -> CGRect? {
+        if let lastScreenDisplayID,
+           let match = screenTopologyCache.value(for: true).first(where: { $0.displayID == lastScreenDisplayID }) {
+            return match.visibleFrame
+        }
+        return targetScreenGeometry(pinnedDisplayId: appState.settingsManager.pinnedDisplayId)?.visibleFrame
     }
 
     private func repositionPanel(_ panel: NonActivatingPillPanel, pinnedDisplayId: Int?) {
-        let screen = currentTargetScreen(pinnedDisplayId: pinnedDisplayId)
-        if let screen {
-            lastScreenDisplayID = screen.displayID
+        guard let target = targetScreenGeometry(pinnedDisplayId: pinnedDisplayId) else { return }
+        if let displayID = target.displayID {
+            lastScreenDisplayID = displayID
         }
-        guard let visibleFrame = screen?.visibleFrame else { return }
-        let origin = Self.panelOrigin(for: visibleFrame, panelSize: Self.panelSize)
-        if abs(panel.frame.origin.x - origin.x) > 0.5 || abs(panel.frame.origin.y - origin.y) > 0.5 {
-            panel.setFrameOrigin(origin)
-            containerView?.refreshTrackingArea()
+        repositionPanel(panel, visibleFrame: target.visibleFrame)
+    }
+
+    private func repositionPanel(
+        _ panel: NonActivatingPillPanel,
+        visibleFrame: CGRect,
+        animated: Bool = false
+    ) {
+        let placement = BottomPillGeometry.resolvePlacement(
+            normalized: appState.settingsManager.bottomPillPosition,
+            referencePillSize: referencePillSize(),
+            actualPillSize: effectiveClampSize(),
+            panelSize: Self.panelSize,
+            visibleFrame: visibleFrame
+        )
+        applyResolvedPlacement(
+            placement,
+            to: panel,
+            currentPillRectForFlip: currentVisiblePillRect(in: panel),
+            animated: animated
+        )
+    }
+
+    private func currentVisiblePillRect(in panel: NonActivatingPillPanel) -> CGRect? {
+        guard panel.isVisible, let containerView, !pillBodyFrameInHost.isEmpty else { return nil }
+        let local = Self.pillRectInAppKitView(
+            pillFrameInTopLeftHost: pillBodyFrameInHost,
+            containerHeight: containerView.bounds.height
+        )
+        guard !local.isEmpty else { return nil }
+        return local.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY)
+    }
+
+    private func cancelInFlightPanelAnimation(
+        on panel: NonActivatingPillPanel,
+        origin: CGPoint? = nil
+    ) {
+        panelAnimationToken &+= 1
+        let targetOrigin = origin ?? panel.frame.origin
+        if isAnimatingPanelFrame {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().setFrame(NSRect(origin: targetOrigin, size: Self.panelSize), display: true)
+            }
+            isAnimatingPanelFrame = false
+        } else if origin != nil {
+            panel.setFrameOrigin(targetOrigin)
         }
     }
 
-    /// The pill on screen (or where it appears, at the bottom centre of its
-    /// screen), so recovery hints come out of it, not the pointer.
-    func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
-        if let panel, let containerView, panel.isVisible, !pillFrameInHost.isEmpty {
-            let local = Self.pillRectInAppKitView(
-                pillFrameInTopLeftHost: pillFrameInHost,
-                containerHeight: containerView.bounds.height
-            )
-            return (local.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY), .above)
+    private func applyResolvedPlacement(
+        _ placement: BottomPillGeometry.ResolvedPlacement,
+        to panel: NonActivatingPillPanel,
+        currentPillRectForFlip: CGRect?,
+        animated: Bool
+    ) {
+        if presentation.availableLeftOverhang != placement.availableLeftOverhang {
+            presentation.availableLeftOverhang = placement.availableLeftOverhang
         }
-        let screen = currentTargetScreen(pinnedDisplayId: appState.settingsManager.pinnedDisplayId)
-        guard let visibleFrame = screen?.visibleFrame else { return nil }
-        let origin = Self.panelOrigin(for: visibleFrame)
-        let layout = appState.settingsManager.bottomPillLayout
-        let metrics = BottomDictationPill.metrics(for: layout)
+        if presentation.availableRightOverhang != placement.availableRightOverhang {
+            presentation.availableRightOverhang = placement.availableRightOverhang
+        }
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let didFlipDirection = presentation.menuDirection != placement.menuDirection
+        if didFlipDirection {
+            let preFlipOrigin: CGPoint = if animated && !reduceMotion, let currentPillRectForFlip {
+                BottomPillGeometry.panelOrigin(
+                    forPillRect: currentPillRectForFlip,
+                    panelSize: Self.panelSize,
+                    menuDirection: placement.menuDirection
+                )
+            } else {
+                placement.panelOrigin
+            }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                presentation.menuDirection = placement.menuDirection
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            cancelInFlightPanelAnimation(on: panel, origin: preFlipOrigin)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+        }
+
+        let didMove = abs(panel.frame.origin.x - placement.panelOrigin.x) > 0.5
+            || abs(panel.frame.origin.y - placement.panelOrigin.y) > 0.5
+        if didMove {
+            if animated && !reduceMotion {
+                panelAnimationToken &+= 1
+                let expectedToken = panelAnimationToken
+                isAnimatingPanelFrame = true
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.2
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+                    panel.animator().setFrame(NSRect(origin: placement.panelOrigin, size: Self.panelSize), display: true)
+                } completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.isActive,
+                              self.pillDrag == nil,
+                              self.panelAnimationToken == expectedToken else { return }
+                        self.isAnimatingPanelFrame = false
+                        self.containerView?.refreshTrackingArea()
+                        self.handlePointerMoved()
+                    }
+                }
+            } else {
+                cancelInFlightPanelAnimation(on: panel, origin: placement.panelOrigin)
+                containerView?.refreshTrackingArea()
+            }
+        } else {
+            if isAnimatingPanelFrame {
+                cancelInFlightPanelAnimation(on: panel, origin: placement.panelOrigin)
+            }
+            if didFlipDirection {
+                containerView?.refreshTrackingArea()
+            }
+        }
+    }
+
+    /// The pill on screen (or where it appears), so recovery hints come out of it, not the pointer.
+    func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
+        let edge: FloatingTooltipEdge = presentation.menuDirection == .below ? .below : .above
+        if let panel, let containerView, panel.isVisible {
+            let hostFrame = !pillBodyFrameInHost.isEmpty ? pillBodyFrameInHost : pillFrameInHost
+            if !hostFrame.isEmpty {
+                let local = Self.pillRectInAppKitView(
+                    pillFrameInTopLeftHost: hostFrame,
+                    containerHeight: containerView.bounds.height
+                )
+                return (local.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY), edge)
+            }
+        }
+        guard let visibleFrame = targetScreenGeometry(pinnedDisplayId: appState.settingsManager.pinnedDisplayId)?.visibleFrame else {
+            return nil
+        }
+        let placement = BottomPillGeometry.resolvePlacement(
+            normalized: appState.settingsManager.bottomPillPosition,
+            referencePillSize: referencePillSize(),
+            panelSize: Self.panelSize,
+            visibleFrame: visibleFrame
+        )
         return (
-            CGRect(
-                x: visibleFrame.midX - metrics.steadyWidth / 2,
-                y: origin.y + Self.shadowBottomPadding,
-                width: metrics.steadyWidth,
-                height: metrics.steadyHeight
-            ),
-            .above
+            placement.pillRect,
+            placement.menuDirection == .below ? .below : .above
         )
     }
 
     private func handlePillFrameChange(_ frame: CGRect) {
         pillFrameInHost = frame
         updateTrackingRect()
+    }
+
+    private func handlePillBodyFrameChange(_ frame: CGRect) {
+        let sizeChanged = abs(pillBodyFrameInHost.width - frame.width) > 0.5
+            || abs(pillBodyFrameInHost.height - frame.height) > 0.5
+        pillBodyFrameInHost = frame
+        guard sizeChanged, pillDrag == nil, let panel, panel.isVisible, !frame.isEmpty,
+              let visibleFrame = currentPanelVisibleFrame() else {
+            return
+        }
+        repositionPanel(panel, visibleFrame: visibleFrame, animated: false)
+    }
+
+    private func handlePillClampSizeChange(_ size: CGSize) {
+        let sizeChanged = abs(pillClampSizeInHost.width - size.width) > 0.5
+            || abs(pillClampSizeInHost.height - size.height) > 0.5
+        pillClampSizeInHost = size
+        guard sizeChanged, pillDrag == nil, let panel, panel.isVisible,
+              size.width > 0, size.height > 0,
+              let visibleFrame = currentPanelVisibleFrame() else {
+            return
+        }
+        repositionPanel(panel, visibleFrame: visibleFrame, animated: false)
     }
 
     private func updateTrackingRect() {
@@ -937,20 +1247,23 @@ final class BottomDictationPillController {
     /// The pointer moved, anywhere on screen. Decides whether the panel
     /// takes the mouse, and tells the Glass layout where the pointer is.
     func handlePointerMoved() {
+        guard pillDrag == nil else { return }
         guard let panel, let containerView, let window = containerView.window else { return }
         let mouseLocation = pointerLocationProvider()
+        let screens = screenTopologyCache.value(for: true)
         let hasConnectedPinnedDisplay = appState.settingsManager.pinnedDisplayId.map { id in
             let cgId = CGDirectDisplayID(id)
-            return NSScreen.screens.contains { $0.displayID == cgId }
+            return screens.contains { $0.displayID == cgId }
         } ?? false
         if !hasConnectedPinnedDisplay {
-            let pointerScreen = NSScreen.screens.first(where: {
+            let pointerScreen = screens.first(where: {
                 NSMouseInRect(mouseLocation, $0.frame, false)
             })
             if let pointerScreen, pointerScreen.displayID != lastScreenDisplayID {
                 preferPointerTarget = true
-                targetScreenCache.invalidate()
-                repositionPanel(panel, pinnedDisplayId: nil)
+                preferredPointerDisplayID = pointerScreen.displayID
+                lastScreenDisplayID = pointerScreen.displayID
+                repositionPanel(panel, visibleFrame: pointerScreen.visibleFrame)
                 panel.level = Self.panelWindowLevel
                 panel.orderFrontRegardless()
             }
@@ -982,7 +1295,7 @@ final class BottomDictationPillController {
         presentation.glassHover.pointerMoved(
             to: panel.isVisible && presentation.isPresented
                 ? Self.canvasPoint(
-                    mouseInScreen: pointerLocationProvider(),
+                    mouseInScreen: mouseLocation,
                     panelFrame: panel.frame,
                     containerHeight: containerView.bounds.height
                 )
@@ -994,17 +1307,46 @@ final class BottomDictationPillController {
         forcesInteractiveForError || coordinator.showsLearningPromptInBottomPill
     }
 
+    /// The whisper the Glass layout is still taking back in. The classic
+    /// card has no drop to return and no mark to pulse.
+    private var glassWhisperAbsorption: NotchCoordinator.LearningWhisperAbsorption? {
+        guard appState.settingsManager.bottomPillLayout == .glass else { return nil }
+        return coordinator.learningWhisperAbsorptionForBottomPill
+    }
+
     private var forcesInteractiveForError: Bool {
+        if coordinator.activeModelStatus != nil {
+            return true
+        }
+        if presentation.modelDownloadState != nil,
+           appState.meetingBackendDownloader.activeKind == nil,
+           appState.fallbackDictationModelOption() != nil {
+            return true
+        }
         if case .error(let message, let subtype) = coordinator.state {
+            if subtype == .paste {
+                return true
+            }
             if subtype == .model, presentation.modelDownloadState != nil {
-                return false
+                return appState.fallbackDictationModelOption() != nil
             }
             let issue = notchIssuePresentation(
                 message: message,
                 subtype: subtype,
                 offersRetry: appState.canRetryLastFailedDictation
             )
-            return issue.actionLabel != nil
+            if issue.actionLabel != nil {
+                return true
+            }
+            if let glassIssue = GlassPillMenuProvider.issue(
+                appState: appState,
+                state: coordinator.state,
+                downloadState: presentation.modelDownloadState,
+                meetingState: presentation.meetingState
+            ) {
+                return glassIssue.hasButtonRow
+            }
+            return false
         }
         guard !NotchCoordinator.isDictationFlowState(coordinator.state) else { return false }
         switch presentation.meetingState {
@@ -1018,6 +1360,7 @@ final class BottomDictationPillController {
     }
 
     private func syncIgnoresMouseEvents(pointerInside: Bool) {
+        guard pillDrag == nil else { return }
         setIgnoresMouseEvents(!(pointerInside || forcesInteractive))
     }
 
@@ -1027,6 +1370,236 @@ final class BottomDictationPillController {
         }
         guard let panel, panel.ignoresMouseEvents != ignores else { return }
         panel.ignoresMouseEvents = ignores
+    }
+
+    // MARK: - Dragging
+
+    private func resolveDragScreen(at point: CGPoint, fallbackRect: CGRect? = nil) -> ScreenTopologyEntry? {
+        let screens = screenTopologyCache.value(for: true)
+        if let pinnedDisplayId = appState.settingsManager.pinnedDisplayId {
+            let cgId = CGDirectDisplayID(pinnedDisplayId)
+            if let pinned = screens.first(where: { $0.displayID == cgId }) {
+                return pinned
+            }
+        }
+        if let hovered = screens.first(where: { NSMouseInRect(point, $0.frame, false) }) {
+            return hovered
+        }
+        if let fallbackRect {
+            let center = CGPoint(x: fallbackRect.midX, y: fallbackRect.midY)
+            if let matched = screens.first(where: { NSMouseInRect(center, $0.frame, false) }) {
+                return matched
+            }
+        }
+        if let lastScreenDisplayID,
+           let matched = screens.first(where: { $0.displayID == lastScreenDisplayID }) {
+            return matched
+        }
+        return screens.first
+    }
+
+    private func eventScreenLocation(_ event: NSEvent, in panel: NonActivatingPillPanel) -> CGPoint {
+        CGPoint(
+            x: panel.frame.minX + event.locationInWindow.x,
+            y: panel.frame.minY + event.locationInWindow.y
+        )
+    }
+
+    private func handlePanelEvent(_ event: NSEvent) -> Bool {
+        if isDispatchingSyntheticCancel {
+            return false
+        }
+
+        switch event.type {
+        case .leftMouseDown:
+            if pillDrag != nil {
+                pillDrag = nil
+                presentation.isDragging = false
+                NSCursor.arrow.set()
+            }
+            guard let panel, let containerView,
+                  panel.isVisible, presentation.isPresented else {
+                return false
+            }
+            let bodyRect: CGRect = if !pillBodyFrameInHost.isEmpty {
+                Self.pillRectInAppKitView(
+                    pillFrameInTopLeftHost: pillBodyFrameInHost,
+                    containerHeight: containerView.bounds.height
+                )
+            } else if !presentation.glassHover.isOpen {
+                Self.pillRectInAppKitView(
+                    pillFrameInTopLeftHost: pillFrameInHost,
+                    containerHeight: containerView.bounds.height
+                )
+            } else {
+                .zero
+            }
+            guard !bodyRect.isEmpty, bodyRect.contains(event.locationInWindow) else {
+                return false
+            }
+            pillDrag = PillDrag(
+                startMouse: eventScreenLocation(event, in: panel),
+                startPanelOrigin: panel.frame.origin,
+                startPillOrigin: CGPoint(
+                    x: panel.frame.minX + bodyRect.minX,
+                    y: panel.frame.minY + bodyRect.minY
+                ),
+                pillSize: bodyRect.size
+            )
+            return false
+
+        case .leftMouseDragged:
+            guard var drag = pillDrag, let panel else { return false }
+            let liveMouse = pointerLocationProvider()
+            if !drag.moved {
+                let eventMouse = eventScreenLocation(event, in: panel)
+                let distance = max(
+                    hypot(eventMouse.x - drag.startMouse.x, eventMouse.y - drag.startMouse.y),
+                    hypot(liveMouse.x - drag.startMouse.x, liveMouse.y - drag.startMouse.y)
+                )
+                guard distance >= BottomPillGeometry.clickSlop else { return false }
+                drag.moved = true
+                pillDrag = drag
+                cancelInFlightPanelAnimation(on: panel)
+                cancelPendingPressedControl(on: panel)
+                presentation.isDragging = true
+                presentation.glassHover.close(immediately: true)
+                FloatingTooltipPresenter.shared.hideAll()
+                NSCursor.closedHand.set()
+            }
+
+            let dx = liveMouse.x - drag.startMouse.x
+            let dy = liveMouse.y - drag.startMouse.y
+            let desiredPillOrigin = CGPoint(
+                x: drag.startPillOrigin.x + dx,
+                y: drag.startPillOrigin.y + dy
+            )
+            let desiredPillRect = CGRect(origin: desiredPillOrigin, size: drag.pillSize)
+            if let dragScreen = resolveDragScreen(at: liveMouse, fallbackRect: desiredPillRect) {
+                let clampedPillOrigin = BottomPillGeometry.clampedDragPillOrigin(
+                    desiredPillOrigin,
+                    pillSize: drag.pillSize,
+                    visibleFrame: dragScreen.visibleFrame
+                )
+                let newPanelOrigin = CGPoint(
+                    x: drag.startPanelOrigin.x + (clampedPillOrigin.x - drag.startPillOrigin.x),
+                    y: drag.startPanelOrigin.y + (clampedPillOrigin.y - drag.startPillOrigin.y)
+                )
+                panel.setFrameOrigin(newPanelOrigin)
+            } else {
+                panel.setFrameOrigin(CGPoint(
+                    x: round(drag.startPanelOrigin.x + dx),
+                    y: round(drag.startPanelOrigin.y + dy)
+                ))
+            }
+            NSCursor.closedHand.set()
+            return true
+
+        case .leftMouseUp:
+            guard let drag = pillDrag else { return false }
+            pillDrag = nil
+            guard drag.moved else {
+                return false
+            }
+            finishPillDrag(drag, animated: true)
+            return true
+
+        default:
+            return false
+        }
+    }
+
+    private func cancelPendingPressedControl(on panel: NonActivatingPillPanel) {
+        isDispatchingSyntheticCancel = true
+        defer { isDispatchingSyntheticCancel = false }
+        let offBounds = NSPoint(x: -10_000, y: -10_000)
+        for type in [NSEvent.EventType.leftMouseDragged, .leftMouseUp] {
+            if let synthetic = NSEvent.mouseEvent(
+                with: type,
+                location: offBounds,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: type == .leftMouseDragged ? 1 : 0
+            ) {
+                panel.sendEvent(synthetic)
+            }
+        }
+    }
+
+    private func finishPillDrag(
+        _ drag: PillDrag,
+        animated: Bool,
+        restorePointerTracking: Bool = true
+    ) {
+        presentation.isDragging = false
+        NSCursor.arrow.set()
+        guard let panel else { return }
+
+        let fallbackOrigin = CGPoint(
+            x: panel.frame.origin.x - drag.startPanelOrigin.x + drag.startPillOrigin.x,
+            y: panel.frame.origin.y - drag.startPanelOrigin.y + drag.startPillOrigin.y
+        )
+        let currentPillRect = currentVisiblePillRect(in: panel)
+            ?? CGRect(origin: fallbackOrigin, size: drag.pillSize)
+        let currentPillCenter = CGPoint(x: currentPillRect.midX, y: currentPillRect.midY)
+
+        guard let dropScreen = resolveDragScreen(at: currentPillCenter, fallbackRect: currentPillRect) else {
+            if restorePointerTracking {
+                containerView?.refreshTrackingArea()
+                handlePointerMoved()
+            }
+            return
+        }
+
+        lastScreenDisplayID = dropScreen.displayID
+        if !hasConnectedPinnedDisplay(appState.settingsManager.pinnedDisplayId) {
+            preferPointerTarget = true
+            preferredPointerDisplayID = dropScreen.displayID
+        }
+
+        let refSize = referencePillSize()
+        let refOrigin = BottomPillGeometry.referenceOrigin(
+            forActualPillRect: currentPillRect,
+            referencePillSize: refSize,
+            visibleFrame: dropScreen.visibleFrame
+        )
+        let travel = BottomPillGeometry.travelRect(
+            pillSize: refSize,
+            visibleFrame: dropScreen.visibleFrame
+        )
+        let raw = BottomPillGeometry.normalized(
+            pillOrigin: refOrigin,
+            pillSize: refSize,
+            visibleFrame: dropScreen.visibleFrame
+        )
+        let snapped = BottomPillGeometry.snapped(raw, travelSize: travel.size)
+
+        lastAppliedPosition = snapped
+        lastAppliedLayout = appState.settingsManager.bottomPillLayout
+        appState.settingsManager.bottomPillPosition = snapped
+
+        let placement = BottomPillGeometry.resolvePlacement(
+            normalized: snapped,
+            referencePillSize: refSize,
+            actualPillSize: effectiveClampSize(fallback: currentPillRect.size),
+            panelSize: Self.panelSize,
+            visibleFrame: dropScreen.visibleFrame
+        )
+        applyResolvedPlacement(
+            placement,
+            to: panel,
+            currentPillRectForFlip: currentPillRect,
+            animated: animated
+        )
+
+        if restorePointerTracking {
+            containerView?.refreshTrackingArea()
+            handlePointerMoved()
+        }
     }
 }
 
@@ -1050,6 +1623,39 @@ private struct BottomPillResolvedFrameKey: PreferenceKey {
         let next = nextValue()
         if !next.isEmpty {
             value = value.isEmpty ? next : value.union(next)
+        }
+    }
+}
+
+private struct BottomPillBodyFramePreferenceKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if !next.isEmpty {
+            value = value.isEmpty ? next : value.union(next)
+        }
+    }
+}
+
+private struct BottomPillResolvedBodyFrameKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if !next.isEmpty {
+            value = value.isEmpty ? next : value.union(next)
+        }
+    }
+}
+
+private struct BottomPillResolvedClampSizeKey: PreferenceKey {
+    static let defaultValue: CGSize = .zero
+
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0, next.height > 0 {
+            value = CGSize(width: max(value.width, next.width), height: max(value.height, next.height))
         }
     }
 }
@@ -1199,14 +1805,25 @@ struct BottomDictationPill: View {
     var alwaysShow = false
     var presentation: BottomPillPresentationModel? = nil
     var onPillFrameChange: (CGRect) -> Void = { _ in }
+    var onPillBodyFrameChange: (CGRect) -> Void = { _ in }
+    var onPillClampSizeChange: (CGSize) -> Void = { _ in }
 
     /// Glass layout: which hover menu is out, and a mic picked from it.
     @State private var ownGlassHover = GlassPillHoverModel()
     @State private var glassPendingMicName: String?
+    @State private var modelAvailabilityCache = GlassPillModelAvailabilityCache()
+    @State private var modelMenuOpenToken = 0
+    @State private var collapsedGlassIssueKey: String?
+    /// The whisper whose spoken form has already resolved into the written
+    /// one (`MemoryWhisperTimeline.morphAt` after it came out).
+    @State private var whisperMorphedPromptID: UUID?
 
     /// The controller's when there is one: it tracks the pointer across the
     /// whole panel. Our own in previews and snapshots.
     private var glassHover: GlassPillHoverModel { presentation?.glassHover ?? ownGlassHover }
+    private var pillMenuDirection: GlassPillGooShape.DropEdge { presentation?.menuDirection ?? .above }
+    private var pillTooltipEdge: FloatingTooltipEdge { pillMenuDirection == .below ? .below : .above }
+    private var isDraggingPill: Bool { presentation?.isDragging ?? false }
 
     static func renderedState(for state: NotchOverlayState) -> NotchOverlayState {
         switch state {
@@ -1214,8 +1831,6 @@ struct BottomDictationPill: View {
             return .recording(mode: mode, level: 0, elapsed: 0)
         case .command(.listening):
             return .command(stage: .listening(level: 0, elapsed: 0))
-        case .command(.awaitingFollowUp(_, _, let status)):
-            return .command(stage: .awaitingFollowUp(level: 0, elapsed: 0, status: status))
         case .processing(_, let stage):
             return .processing(progress: 0, stage: stage)
         case .idle, .done, .notice, .error, .hotMic, .command(.thinking), .command(.result):
@@ -1281,9 +1896,29 @@ struct BottomDictationPill: View {
             ? presentation?.meetingState
             : currentUnpresentedMeetingState
         let isGlass = appState.settingsManager.bottomPillLayout == .glass
+        // Glass shows a learning prompt as a whisper: its own row, with the
+        // prompt on a drop above it, and stays for the drop's return.
+        let whisperAbsorption: NotchCoordinator.LearningWhisperAbsorption? = isGlass
+            ? (presentation != nil
+                ? presentation?.renderedWhisperAbsorption
+                : coordinator.learningWhisperAbsorptionForBottomPill)
+            : nil
+        let glassWhisperPrompt: WordLearningPrompt? = (isGlass && !NotchCoordinator.isDictationFlowState(activeState))
+            ? (activeLearningPrompt ?? whisperAbsorption?.prompt)
+            : nil
+        let showsGlassWhisper = glassWhisperPrompt != nil
+        let glassWhisper: GlassPillWhisper? = glassWhisperPrompt.map { prompt in
+            GlassPillWhisper(
+                prompt.whisper,
+                isMorphed: reduceMotion || activeLearningPrompt == nil || whisperMorphedPromptID == prompt.id,
+                isHovered: activeLearningPrompt != nil && activeLearningHovered
+            )
+        }
+        // What takes the pill over as a card: never a prompt on Glass.
+        let cardLearningPrompt: WordLearningPrompt? = isGlass ? nil : activeLearningPrompt
         let displayedMeetingState: GlassPillMeetingState? = (isGlass
             && !NotchCoordinator.isDictationFlowState(activeState)
-            && activeLearningPrompt == nil
+            && !showsGlassWhisper
             && activeDownloadState == nil)
             ? activeMeetingState
             : nil
@@ -1297,18 +1932,29 @@ struct BottomDictationPill: View {
             settingAllows
                 && (NotchCoordinator.isDictationFlowState(coordinator.state)
                     || coordinator.showsLearningPromptInBottomPill
+                    || showsGlassWhisper
                     || activeDownloadState != nil
-                    || displayedMeetingState != nil)
+                    || displayedMeetingState != nil
+                    || coordinator.activeModelStatus != nil)
         }
+        let menuDirection = pillMenuDirection
+        let isBelow = menuDirection == .below
+        let tooltipEdge = pillTooltipEdge
+        let isDragging = isDraggingPill
+        let transitionAnchor: UnitPoint = isBelow ? .top : .bottom
+        let insertionOffset: CGFloat = isBelow
+            ? -(isGlass ? 6 : BottomDictationPillController.insertionOffsetY)
+            : (isGlass ? 6 : BottomDictationPillController.insertionOffsetY)
+        let removalOffset: CGFloat = isBelow ? -(isGlass ? 4 : 0) : (isGlass ? 4 : 0)
         let pillTransition: AnyTransition = reduceMotion
             ? .opacity
             : .asymmetric(
                 insertion: .opacity
-                    .combined(with: .scale(scale: isGlass ? 0.84 : 0.90, anchor: .bottom))
-                    .combined(with: .offset(y: isGlass ? 6 : BottomDictationPillController.insertionOffsetY)),
+                    .combined(with: .scale(scale: isGlass ? 0.84 : 0.90, anchor: transitionAnchor))
+                    .combined(with: .offset(y: insertionOffset)),
                 removal: .opacity
-                    .combined(with: .scale(scale: isGlass ? 0.86 : 0.92, anchor: .bottom))
-                    .combined(with: .offset(y: isGlass ? 4 : 0))
+                    .combined(with: .scale(scale: isGlass ? 0.86 : 0.92, anchor: transitionAnchor))
+                    .combined(with: .offset(y: removalOffset))
             )
         let visibilityAnimation: Animation = isVisible
             ? (reduceMotion ? .easeOut(duration: 0.10) : .spring(response: isGlass ? 0.22 : 0.20, dampingFraction: isGlass ? 0.66 : 0.72, blendDuration: 0))
@@ -1323,7 +1969,7 @@ struct BottomDictationPill: View {
         )
         let isCard = isCardSurface(
             for: activeState,
-            learningPrompt: activeLearningPrompt,
+            learningPrompt: cardLearningPrompt,
             downloadState: activeDownloadState
         )
         let leadingPadding: CGFloat = isCard ? 12 : metrics.leadingPadding
@@ -1337,23 +1983,32 @@ struct BottomDictationPill: View {
             layout: appState.settingsManager.bottomPillLayout,
             state: activeState,
             activity: coordinator.commandAgentActivity,
-            meetingState: displayedMeetingState
+            meetingState: displayedMeetingState,
+            hasModelStatus: coordinator.activeModelStatus != nil && activeDownloadState == nil && activeLearningPrompt == nil,
+            hasWhisper: showsGlassWhisper
         ) ? GlassPillFeatureFlag.surfaceStyle(settings: appState.settingsManager) : .dark
         let glassPalette = GlassPillPalette.resolve(surfaceStyle: glassSurfaceStyle, colorScheme: systemColorScheme)
 
         GeometryReader { canvasProxy in
             let canvasSize = canvasProxy.size
+            let activeGlassMenu: GlassPillMenuContent? = isGlass
+                ? glassMenuContent(for: activeState, meetingState: displayedMeetingState, whisper: glassWhisper)
+                : nil
             VStack(spacing: 0) {
-                Spacer(minLength: 0)
+                if !isBelow {
+                    Spacer(minLength: 0)
+                }
                 if isVisible {
                     VStack(spacing: 8) {
-                        if case .command(.thinking) = activeState,
+                        if !isBelow,
+                           case .command(.thinking) = activeState,
                            appState.settingsManager.bottomPillLayout.hidesCommandThinkingDetail,
                            case .thinking(let agentName, _, let note, let stepCount, _) = coordinator.commandAgentActivity {
                             CommandMinimalThinkingChip(
                                 agentName: agentName,
                                 note: note,
                                 stepCount: stepCount,
+                                tooltipEdge: tooltipEdge,
                                 onCancel: { coordinator.onCancelCommandRun?() }
                             )
                             // Drawn for a dark surface whatever the pill is on.
@@ -1373,7 +2028,9 @@ struct BottomDictationPill: View {
                                 isLearningHovered: activeLearningHovered,
                                 downloadState: activeDownloadState,
                                 activeMeetingState: activeMeetingState,
-                                displayedMeetingState: displayedMeetingState
+                                displayedMeetingState: displayedMeetingState,
+                                showsGlassWhisper: showsGlassWhisper,
+                                whisperPulseStartsAt: activeLearningPrompt == nil ? whisperAbsorption?.pulseStartsAt : nil
                             )
                             .frame(minHeight: (useSteady || isCard) ? nil : metrics.orbSize)
                             .padding(.leading, leadingPadding)
@@ -1420,10 +2077,9 @@ struct BottomDictationPill: View {
                         }
                         .background {
                             if isGlass {
-                                let menu = glassMenuContent(for: activeState, meetingState: displayedMeetingState)
                                 GeometryReader { proxy in
                                     let placement = glassMenuGeometry(
-                                        menu,
+                                        activeGlassMenu,
                                         pillSize: proxy.size,
                                         meetingState: displayedMeetingState
                                     ).map(GlassPillMenuPlacement.init)
@@ -1434,7 +2090,9 @@ struct BottomDictationPill: View {
                                             blob: placement.map {
                                                 glassHover.frame(toward: $0, at: context.date.timeIntervalSinceReferenceDate).blob
                                             },
-                                            style: glassSurfaceStyle
+                                            style: glassSurfaceStyle,
+                                            margins: menuDirection == .below ? .pillBelow : .pill,
+                                            edge: menuDirection
                                         )
                                     }
                                 }
@@ -1456,8 +2114,16 @@ struct BottomDictationPill: View {
                             }
                         }
                         .overlay {
-                            if isGlass, let menu = glassMenuContent(for: activeState, meetingState: displayedMeetingState) {
+                            if isGlass, let menu = activeGlassMenu {
                                 glassMenuOverlay(menu, state: activeState, meetingState: displayedMeetingState)
+                            }
+                        }
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: BottomPillBodyFramePreferenceKey.self,
+                                    value: proxy.frame(in: .named(Self.pillLocalSpace))
+                                )
                             }
                         }
                         .background {
@@ -1470,6 +2136,21 @@ struct BottomDictationPill: View {
                                 }
                             }
                         }
+
+                        if isBelow,
+                           case .command(.thinking) = activeState,
+                           appState.settingsManager.bottomPillLayout.hidesCommandThinkingDetail,
+                           case .thinking(let agentName, _, let note, let stepCount, _) = coordinator.commandAgentActivity {
+                            CommandMinimalThinkingChip(
+                                agentName: agentName,
+                                note: note,
+                                stepCount: stepCount,
+                                tooltipEdge: tooltipEdge,
+                                onCancel: { coordinator.onCancelCommandRun?() }
+                            )
+                            // Drawn for a dark surface whatever the pill is on.
+                            .environment(\.colorScheme, .dark)
+                        }
                     }
                     .coordinateSpace(.named(Self.pillLocalSpace))
                     .backgroundPreferenceValue(GlassPillPointerMapKey.self) { localMap in
@@ -1479,7 +2160,11 @@ struct BottomDictationPill: View {
                                 guard canvasSize.width > 0, canvasSize.height > 0, boxSize.width > 0, boxSize.height > 0 else {
                                     return GlassPillPointerMap()
                                 }
-                                let origin = Self.restingPillOrigin(canvasSize: canvasSize, boxSize: boxSize)
+                                let origin = Self.restingPillOrigin(
+                                    canvasSize: canvasSize,
+                                    boxSize: boxSize,
+                                    menuDirection: menuDirection
+                                )
                                 return localMap.offsetBy(dx: origin.x, dy: origin.y)
                             }()
                             Color.clear.preference(key: BottomPillResolvedPointerMapKey.self, value: resolved)
@@ -1492,7 +2177,11 @@ struct BottomDictationPill: View {
                                 guard canvasSize.width > 0, canvasSize.height > 0, boxSize.width > 0, boxSize.height > 0 else {
                                     return .zero
                                 }
-                                let origin = Self.restingPillOrigin(canvasSize: canvasSize, boxSize: boxSize)
+                                let origin = Self.restingPillOrigin(
+                                    canvasSize: canvasSize,
+                                    boxSize: boxSize,
+                                    menuDirection: menuDirection
+                                )
                                 let boxRect = CGRect(origin: .zero, size: boxSize)
                                 let combined = localFrame.isEmpty ? boxRect : boxRect.union(localFrame)
                                 return combined.offsetBy(dx: origin.x, dy: origin.y)
@@ -1500,15 +2189,41 @@ struct BottomDictationPill: View {
                             Color.clear.preference(key: BottomPillResolvedFrameKey.self, value: resolved)
                         }
                     }
+                    .backgroundPreferenceValue(BottomPillBodyFramePreferenceKey.self) { localBodyFrame in
+                        GeometryReader { boxProxy in
+                            let boxSize = boxProxy.size
+                            let resolved: CGRect = {
+                                guard canvasSize.width > 0, canvasSize.height > 0, boxSize.width > 0, boxSize.height > 0 else {
+                                    return .zero
+                                }
+                                let origin = Self.restingPillOrigin(
+                                    canvasSize: canvasSize,
+                                    boxSize: boxSize,
+                                    menuDirection: menuDirection
+                                )
+                                let target = localBodyFrame.isEmpty
+                                    ? CGRect(origin: .zero, size: boxSize)
+                                    : localBodyFrame
+                                return target.offsetBy(dx: origin.x, dy: origin.y)
+                            }()
+                            Color.clear.preference(key: BottomPillResolvedBodyFrameKey.self, value: resolved)
+                            Color.clear.preference(key: BottomPillResolvedClampSizeKey.self, value: boxSize)
+                        }
+                    }
+                    .scaleEffect(isDragging && !reduceMotion ? 1.03 : 1)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0), value: isDragging)
                     // Dark, as ever, unless the pill is on clear glass: then its
                     // glass and ink follow the system's appearance.
                     .environment(\.colorScheme, glassSurfaceStyle == .clear ? systemColorScheme : .dark)
                     .environment(\.glassPillPalette, glassPalette)
                     .transition(pillTransition)
                 }
+                if isBelow {
+                    Spacer(minLength: 0)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .padding(.bottom, BottomDictationPillController.shadowBottomPadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isBelow ? .top : .bottom)
+            .padding(isBelow ? .top : .bottom, BottomDictationPillController.shadowBottomPadding)
             .coordinateSpace(.named(Self.canvasSpace))
             .animation(visibilityAnimation, value: isVisible)
             .animation(
@@ -1523,6 +2238,12 @@ struct BottomDictationPill: View {
             .onPreferenceChange(BottomPillResolvedFrameKey.self) { frame in
                 onPillFrameChange(frame)
             }
+            .onPreferenceChange(BottomPillResolvedBodyFrameKey.self) { frame in
+                onPillBodyFrameChange(frame)
+            }
+            .onPreferenceChange(BottomPillResolvedClampSizeKey.self) { size in
+                onPillClampSizeChange(size)
+            }
             .onPreferenceChange(BottomPillResolvedPointerMapKey.self) { map in
                 glassHover.setPointerMap(map)
             }
@@ -1533,6 +2254,8 @@ struct BottomDictationPill: View {
             .onChange(of: isVisible) { _, visible in
                 if !visible {
                     onPillFrameChange(.zero)
+                    onPillBodyFrameChange(.zero)
+                    onPillClampSizeChange(.zero)
                     glassHover.close(immediately: true)
                 }
             }
@@ -1540,8 +2263,10 @@ struct BottomDictationPill: View {
                 of: Self.glassMenuScope(
                     for: activeState,
                     activity: coordinator.commandAgentActivity,
-                    showsCard: activeLearningPrompt != nil || activeDownloadState != nil,
-                    meetingState: displayedMeetingState
+                    showsCard: cardLearningPrompt != nil || activeDownloadState != nil,
+                    meetingState: displayedMeetingState,
+                    hasModelStatus: coordinator.activeModelStatus != nil,
+                    showsWhisper: showsGlassWhisper
                 )
             ) { _, scope in
                 // A menu belongs to the row it opened on: it goes when listening
@@ -1556,25 +2281,62 @@ struct BottomDictationPill: View {
                 if glassHover.zone == nil {
                     glassHover.setResting(glassRestingZone(
                         for: activeState,
-                        showsCard: activeLearningPrompt != nil || activeDownloadState != nil
+                        showsCard: cardLearningPrompt != nil || activeDownloadState != nil,
+                        isDragging: isDragging,
+                        showsWhisper: isGlass && activeLearningPrompt != nil
                     ))
                 }
             }
             .onChange(of: glassIssueKey(for: activeState, meetingState: displayedMeetingState)) { _, key in
                 // Each new problem brings its fix out once, by itself.
+                collapsedGlassIssueKey = nil
                 guard key != nil else { return }
                 glassHover.close(immediately: true)
                 openGlassIssueIfNeeded(for: activeState, meetingState: displayedMeetingState)
             }
-            .onChange(of: glassRestingZone(for: activeState, showsCard: activeLearningPrompt != nil || activeDownloadState != nil), initial: true) { _, zone in
+            .onChange(of: coordinator.activeModelStatus?.id) { _, newID in
+                guard newID != nil, isGlass else { return }
+                glassHover.reduceMotion = reduceMotion
+                if let kind = Self.glassRowKind(for: activeState, activity: coordinator.commandAgentActivity),
+                   kind == .listening || kind == .working {
+                    glassHover.open(.waveform)
+                } else if !NotchCoordinator.isDictationFlowState(activeState),
+                          activeLearningPrompt == nil,
+                          !showsGlassWhisper,
+                          activeDownloadState == nil,
+                          displayedMeetingState == nil {
+                    collapsedGlassIssueKey = nil
+                    glassHover.open(.mic)
+                }
+            }
+            .onChange(of: glassHover.zone) { oldZone, newZone in
+                if oldZone == .model, newZone != .model {
+                    modelMenuOpenToken &+= 1
+                }
+            }
+            .onChange(
+                of: glassRestingZone(
+                    for: activeState,
+                    showsCard: cardLearningPrompt != nil || activeDownloadState != nil,
+                    isDragging: isDragging,
+                    showsWhisper: isGlass && activeLearningPrompt != nil
+                ),
+                initial: true
+            ) { _, zone in
                 // "Show words as you speak": your words stream above the
                 // waveform by themselves while you talk, no hover needed.
                 glassHover.reduceMotion = reduceMotion
                 glassHover.setResting(zone)
             }
-            .onChange(of: glassWordsWidth(for: activeState)) { _, _ in
-                // The bubble widens with your words: ease it, don't jump.
+            .onChange(of: activeGlassMenu?.size) { _, _ in
+                // The bubble or drop widens smoothly as words arrive or Copy flips to Copied.
                 glassHover.resize()
+            }
+            .task(id: isGlass ? activeLearningPrompt?.id : nil) {
+                // A whisper comes out as what was heard, muted, and resolves
+                // into what is written a beat later.
+                guard isGlass, let promptID = activeLearningPrompt?.id else { return }
+                if await MemoryWhisperTimeline.waitForMorph() { whisperMorphedPromptID = promptID }
             }
         }
     }
@@ -1582,10 +2344,17 @@ struct BottomDictationPill: View {
     static let canvasSpace = "bottomPillCanvas"
     static let pillLocalSpace = "bottomPillLocal"
 
-    nonisolated static func restingPillOrigin(canvasSize: CGSize, boxSize: CGSize) -> CGPoint {
-        CGPoint(
+    nonisolated static func restingPillOrigin(
+        canvasSize: CGSize,
+        boxSize: CGSize,
+        menuDirection: GlassPillGooShape.DropEdge = .above
+    ) -> CGPoint {
+        let y: CGFloat = menuDirection == .below
+            ? BottomDictationPillController.shadowBottomPadding
+            : canvasSize.height - BottomDictationPillController.shadowBottomPadding - boxSize.height
+        return CGPoint(
             x: (canvasSize.width - boxSize.width) / 2,
-            y: canvasSize.height - BottomDictationPillController.shadowBottomPadding - boxSize.height
+            y: y
         )
     }
 
@@ -1601,6 +2370,8 @@ struct BottomDictationPill: View {
     enum GlassMenuScope: Equatable, Sendable {
         case row(GlassRowKind)
         case meeting(MeetingMenuScope)
+        /// A memory whisper has the pill, from its swell to its absorb.
+        case whisper
         case none
     }
 
@@ -1608,8 +2379,12 @@ struct BottomDictationPill: View {
         for state: NotchOverlayState,
         activity: CommandAgentActivity?,
         showsCard: Bool,
-        meetingState: GlassPillMeetingState? = nil
+        meetingState: GlassPillMeetingState? = nil,
+        hasModelStatus: Bool = false,
+        showsWhisper: Bool = false
     ) -> GlassMenuScope {
+        // A whisper keeps the pill to itself until its drop is back in.
+        if showsWhisper, !NotchCoordinator.isDictationFlowState(state) { return .whisper }
         // Word prompts and downloads take the pill outside a dictation flow.
         if showsCard, !NotchCoordinator.isDictationFlowState(state) { return .none }
         if let kind = glassRowKind(for: state, activity: activity) {
@@ -1628,6 +2403,9 @@ struct BottomDictationPill: View {
             case .error:
                 return .meeting(.error)
             }
+        }
+        if hasModelStatus {
+            return .row(.issue)
         }
         return .none
     }
@@ -1750,7 +2528,7 @@ struct BottomDictationPill: View {
         case .recording, .processing, .done, .command(stage: .listening):
             return true
         case .idle, .notice, .hotMic, .error,
-             .command(stage: .awaitingFollowUp), .command(stage: .thinking), .command(stage: .result):
+             .command(stage: .thinking), .command(stage: .result):
             return false
         }
     }
@@ -1906,7 +2684,7 @@ struct BottomDictationPill: View {
                     hotkey: hotkey,
                     micInfo: coordinator.recordingMicInfo,
                     isAudioSilent: coordinator.isAudioInputSilent,
-                    tooltipEdge: .above,
+                    tooltipEdge: pillTooltipEdge,
                     micDisplay: .name
                 )
                 .layoutValue(key: BottomPillFlexibleMetaRowKey.self, value: true)
@@ -1927,7 +2705,12 @@ struct BottomDictationPill: View {
                     } else if let selection {
                         selectionLabel(selection, lineLimit: 1)
                     } else {
-                        RecordingMetaLine(hold: holdLabel, hotkey: hotkey, expandsWidth: false)
+                        RecordingMetaLine(
+                            hold: holdLabel,
+                            hotkey: hotkey,
+                            tooltipEdge: pillTooltipEdge,
+                            expandsWidth: false
+                        )
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1936,7 +2719,7 @@ struct BottomDictationPill: View {
                     RecordingMicChip(
                         info: micInfo,
                         isAudioSilent: coordinator.isAudioInputSilent,
-                        tooltipEdge: .above,
+                        tooltipEdge: pillTooltipEdge,
                         display: .glyphUnlessProblem,
                         hasProblem: micInfo.isFallback || hint != nil
                     )
@@ -1956,7 +2739,7 @@ struct BottomDictationPill: View {
                     RecordingMicChip(
                         info: micInfo,
                         isAudioSilent: coordinator.isAudioInputSilent,
-                        tooltipEdge: .above,
+                        tooltipEdge: pillTooltipEdge,
                         display: .glyph
                     )
                     .fixedSize(horizontal: true, vertical: false)
@@ -2008,10 +2791,8 @@ struct BottomDictationPill: View {
     ) -> Color {
         if !NotchCoordinator.isDictationFlowState(state), let learningPrompt {
             switch learningPrompt.feedback {
-            case .confirmed:
-                return Color(red: 0.24, green: 0.84, blue: 0.56).opacity(0.34)
-            case .undone:
-                return Color(red: 0.96, green: 0.66, blue: 0.24).opacity(0.34)
+            case .confirmed, .undone:
+                return Color.white.opacity(0.24)
             case .active:
                 return Color.white.opacity(0.16)
             }
@@ -2036,7 +2817,8 @@ struct BottomDictationPill: View {
                 return "learning:\(learningPrompt.id):\(phase)"
             }
             if let downloadState {
-                return "download:\(downloadState.modelName):\(downloadState.isLoading)"
+                let hasFallback = appState.meetingBackendDownloader.activeKind == nil && appState.fallbackDictationModelOption() != nil
+                return "download:\(downloadState.modelName):\(downloadState.isLoading):\(hasFallback)"
             }
             if let meetingState {
                 switch meetingState {
@@ -2050,6 +2832,9 @@ struct BottomDictationPill: View {
                 case .error: return "meeting:error"
                 }
             }
+            if let modelStatus = coordinator.activeModelStatus {
+                return "idleModelStatus:\(modelStatus.id)"
+            }
         }
         if case .error(_, subtype: .model) = state, let downloadState {
             return "download:\(downloadState.modelName):\(downloadState.isLoading)"
@@ -2062,12 +2847,13 @@ struct BottomDictationPill: View {
         case .processing: return "processing"
         case .done: return "done"
         case .notice: return "notice"
-        case .error: return "error"
+        case .error(_, let subtype):
+            let hasPasteCopy = subtype == .paste && coordinator.activePasteRecovery != nil
+            return "error:\(subtype):\(hasPasteCopy)"
         case .hotMic: return "hotMic"
         case .command(let stage):
             switch stage {
             case .listening: return "command:listening"
-            case .awaitingFollowUp: return "command:awaitingFollowUp"
             case .thinking: return "command:thinking"
             case .result:
                 if case .reply(_, _, _, _, _, let isLong) = coordinator.commandAgentActivity {
@@ -2086,10 +2872,14 @@ struct BottomDictationPill: View {
         isLearningHovered: Bool,
         downloadState: BottomPillModelDownloadState?,
         activeMeetingState: GlassPillMeetingState? = nil,
-        displayedMeetingState: GlassPillMeetingState? = nil
+        displayedMeetingState: GlassPillMeetingState? = nil,
+        showsGlassWhisper: Bool = false,
+        whisperPulseStartsAt: Date? = nil
     ) -> some View {
         if !NotchCoordinator.isDictationFlowState(state) {
-            if let learningPrompt {
+            if showsGlassWhisper {
+                glassWhisperRow(pulseStartsAt: whisperPulseStartsAt)
+            } else if let learningPrompt {
                 WordLearningPromptCardView(
                     prompt: learningPrompt,
                     countdown: learningCountdown,
@@ -2106,6 +2896,12 @@ struct BottomDictationPill: View {
                 modelDownloadContent(downloadState, showWaitHint: false)
             } else if let displayedMeetingState {
                 glassMeetingContent(displayedMeetingState)
+            } else if let modelStatus = coordinator.activeModelStatus {
+                if appState.settingsManager.bottomPillLayout == .glass {
+                    glassIdleModelStatusContent()
+                } else {
+                    nonGlassModelStatusRow(modelStatus)
+                }
             } else {
                 EmptyView()
             }
@@ -2148,7 +2944,7 @@ struct BottomDictationPill: View {
                         if layout != .minimal, !appState.settingsManager.primedLanguages.isEmpty {
                             BottomPillLanguageChip(
                                 activeCode: appState.settingsManager.transcriptionLanguage,
-                                tooltipEdge: .above,
+                                tooltipEdge: pillTooltipEdge,
                                 compact: layout == .compact
                             ) {
                                 _ = appState.cyclePrimedLanguage()
@@ -2220,7 +3016,7 @@ struct BottomDictationPill: View {
         activity: CommandAgentActivity?
     ) -> GlassRowKind? {
         switch state {
-        case .recording, .command(.listening), .command(.awaitingFollowUp):
+        case .recording, .command(.listening):
             return .listening
         case .processing, .command(.thinking):
             return .working
@@ -2242,13 +3038,17 @@ struct BottomDictationPill: View {
         layout: BottomPillLayout,
         state: NotchOverlayState,
         activity: CommandAgentActivity?,
-        meetingState: GlassPillMeetingState? = nil
+        meetingState: GlassPillMeetingState? = nil,
+        hasModelStatus: Bool = false,
+        hasWhisper: Bool = false
     ) -> Bool {
         guard layout == .glass else { return false }
         if NotchCoordinator.isDictationFlowState(state) {
             return glassRowKind(for: state, activity: activity) != nil
         }
-        return meetingState != nil
+        // A whisper's row is a Glass row like any other: it is drawn in the
+        // palette's ink, so it sits on clear glass when that is on.
+        return meetingState != nil || hasModelStatus || hasWhisper
     }
 
     /// The colours of a Glass row. Only `glassContent` and what it calls
@@ -2308,6 +3108,10 @@ struct BottomDictationPill: View {
             // One disc across listening, working, done and a problem, so the
             // maker's logo can turn into the Resonant mark and back in place.
             let isProcessing = if case .processing = state { true } else { false }
+            let isPreparingModel = activeModel != nil
+                && !(activeModel?.isLoaded ?? true)
+                && appState.modelRegistry.preparationState.isPreparing
+                && !isProcessing
             let tailTransition: AnyTransition = reduceMotion
                 ? .opacity
                 : .asymmetric(
@@ -2319,6 +3123,7 @@ struct BottomDictationPill: View {
                     vendor: vendor,
                     label: modelTooltip,
                     isWorking: isProcessing,
+                    isPreparingModel: isPreparingModel,
                     showsMeetingBadge: showsMeetingBadge
                 )
 
@@ -2336,14 +3141,12 @@ struct BottomDictationPill: View {
                         }
                         .transition(tailTransition)
 
-                    case .command(.awaitingFollowUp(_, _, let status)):
-                        HStack(spacing: gap) {
-                            glassListeningRow(mode: .command, status: status, vendor: vendor)
-                        }
-                        .transition(tailTransition)
-
                     case .processing(_, let stage):
                         glassWorkingBars(accent: vendor.accent(for: glassRowPalette))
+                            .overlay {
+                                AlwaysActiveHoverOverlay { hovering, _ in glassHoverChanged(.waveform, hovering) }
+                            }
+                            .glassPillZone(.waveform, in: Self.pillLocalSpace)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(stage)
                             .transition(tailTransition)
@@ -2526,69 +3329,17 @@ struct BottomDictationPill: View {
 
     // MARK: Glass problems
 
-    private static let meetingAutoMicOptionID = "__resonant_meeting_auto__"
+    private static let meetingAutoMicOptionID = GlassPillMenuProvider.meetingAutoMicOptionID
 
     private func meetingMicOptions(
         includeAuto: Bool,
         maxRows: Int = GlassPillMenuGeometry.maxRows
     ) -> [MicSwitcherOption] {
-        let settings = appState.settingsManager
-        let usesSelected = settings.meetingUseSelectedMicrophone
-        let selectedUID = settings.inputDeviceUID
-        let devices = appState.audioInputDeviceManager.devices.filter {
-            !$0.name.trimmingCharacters(in: .whitespaces).isEmpty
-        }
-        var options: [MicSwitcherOption] = []
-        if includeAuto {
-            options.append(MicSwitcherOption(
-                id: Self.meetingAutoMicOptionID,
-                name: "Auto (Detected)",
-                isSelected: !usesSelected
-            ))
-        }
-        let maxDevices = max(1, maxRows - options.count)
-        var listed = Array(devices.prefix(maxDevices))
-        if usesSelected,
-           let selectedUID,
-           !listed.contains(where: { $0.id == selectedUID }),
-           let matched = devices.first(where: { $0.id == selectedUID }) {
-            listed[listed.count - 1] = matched
-        }
-        options.append(contentsOf: listed.map { device in
-            MicSwitcherOption(
-                id: device.id,
-                name: device.name,
-                isSelected: usesSelected && device.id == selectedUID
-            )
-        })
-        return options
+        GlassPillMenuProvider.meetingMicOptions(appState: appState, includeAuto: includeAuto, maxRows: maxRows)
     }
 
     private func meetingIssue(for meetingState: GlassPillMeetingState) -> GlassPillIssue? {
-        switch meetingState {
-        case .error(let message, let subtype, let canRetry):
-            return GlassPillIssue.make(
-                message: message,
-                subtype: subtype,
-                offersRetry: false,
-                offersMeetingRetry: canRetry,
-                showsDismiss: true,
-                download: nil,
-                mics: meetingMicOptions(includeAuto: false)
-            )
-        case .recording(_, _, let healthWarning?, let healthSubtype):
-            return GlassPillIssue.make(
-                message: healthWarning,
-                subtype: healthSubtype,
-                offersRetry: false,
-                offersMeetingRetry: false,
-                showsDismiss: true,
-                download: nil,
-                mics: meetingMicOptions(includeAuto: false)
-            )
-        case .starting, .recording(_, _, nil, _), .saving, .saved:
-            return nil
-        }
+        GlassPillMenuProvider.meetingIssue(appState: appState, meetingState: meetingState)
     }
 
     /// The problem as the Glass pill tells it, with its default fix.
@@ -2596,19 +3347,12 @@ struct BottomDictationPill: View {
         for state: NotchOverlayState,
         meetingState: GlassPillMeetingState? = nil
     ) -> GlassPillIssue? {
-        if case .error(let message, let subtype) = state {
-            return GlassPillIssue.make(
-                message: message,
-                subtype: subtype,
-                offersRetry: appState.canRetryLastFailedDictation,
-                download: currentDownloadState,
-                mics: MicSwitcherPopoverController.shared.optionsProvider?() ?? []
-            )
-        }
-        if let meetingState {
-            return meetingIssue(for: meetingState)
-        }
-        return nil
+        GlassPillMenuProvider.issue(
+            appState: appState,
+            state: state,
+            downloadState: currentDownloadState,
+            meetingState: meetingState
+        )
     }
 
     /// Changes whenever a new problem arrives in the Glass layout.
@@ -2630,6 +3374,10 @@ struct BottomDictationPill: View {
                 return nil
             }
         }
+        if !NotchCoordinator.isDictationFlowState(state),
+           let modelStatus = coordinator.activeModelStatus {
+            return "modelStatus|\(modelStatus.id.uuidString)"
+        }
         return nil
     }
 
@@ -2642,11 +3390,20 @@ struct BottomDictationPill: View {
         glassHover.open(.mic)
     }
 
-    private func toggleGlassIssue() {
+    private func toggleGlassIssue(
+        for state: NotchOverlayState? = nil,
+        meetingState: GlassPillMeetingState? = nil
+    ) {
         glassHover.reduceMotion = reduceMotion
+        let key = state.flatMap { glassIssueKey(for: $0, meetingState: meetingState) }
         if glassHover.isOpen, glassHover.zone == .mic {
+            if let key {
+                collapsedGlassIssueKey = key
+            }
+            glassHover.setResting(nil)
             glassHover.close()
         } else {
+            collapsedGlassIssueKey = nil
             glassHover.open(.mic)
         }
     }
@@ -2656,32 +3413,35 @@ struct BottomDictationPill: View {
         state: NotchOverlayState,
         meetingState: GlassPillMeetingState? = nil
     ) {
-        glassHover.close()
         switch solution.fix {
-        case .retry:
-            Task { await appState.retryLastFailedDictation() }
-        case .retryMeeting:
-            Task { await appState.retryLastFailedMeeting() }
-        case .standard:
-            if case .error(let message, let subtype) = state {
-                appState.performNotchIssueFix(message: message, subtype: subtype)
-            } else if let meetingState {
-                switch meetingState {
-                case .error(let message, let subtype, _):
-                    appState.performNotchIssueFix(message: message, subtype: subtype)
-                case .recording(_, _, let healthWarning?, let healthSubtype):
-                    appState.performNotchIssueFix(message: healthWarning, subtype: healthSubtype)
-                case .starting, .recording(_, _, nil, _), .saving, .saved:
-                    break
-                }
+        case .copyDictation:
+            GlassPillMenuProvider.performFix(
+                appState: appState,
+                coordinator: coordinator,
+                solution: solution,
+                state: state,
+                meetingState: meetingState
+            )
+        case .downloadModel, .switchModel:
+            GlassPillMenuProvider.performFix(
+                appState: appState,
+                coordinator: coordinator,
+                solution: solution,
+                state: state,
+                meetingState: meetingState
+            )
+            if coordinator.activeModelStatus == nil {
+                glassHover.close()
             }
-        case .useMic(let id):
-            if meetingState != nil, !NotchCoordinator.isDictationFlowState(state) {
-                let uid = id == Self.meetingAutoMicOptionID ? nil : id
-                appState.selectMeetingMicrophone(uid: uid)
-            } else if MicSwitcherPopoverController.shared.onSelect?(id) == true {
-                coordinator.dismissErrorImmediately()
-            }
+        default:
+            glassHover.close()
+            GlassPillMenuProvider.performFix(
+                appState: appState,
+                coordinator: coordinator,
+                solution: solution,
+                state: state,
+                meetingState: meetingState
+            )
         }
     }
 
@@ -2691,17 +3451,74 @@ struct BottomDictationPill: View {
     private func glassIssueRow(for state: NotchOverlayState) -> some View {
         let issue = glassIssue(for: state)
         GlassPillRestingBars()
-        GlassPillIssueSlot(
-            message: issue?.message ?? "Something went wrong",
-            onHover: { hovering in glassHoverChanged(.mic, hovering) },
-            onToggle: { toggleGlassIssue() }
-        )
+        if case .error(_, subtype: .paste) = state,
+           let recovery = coordinator.activePasteRecovery {
+            GlassPillCopyButton(copied: recovery.didUserExplicitlyCopy) {
+                appState.copyActivePasteRecovery()
+            }
+            .overlay {
+                InstantPillTooltip(
+                    title: recovery.didUserExplicitlyCopy ? "Copied to clipboard" : "Copy dictation",
+                    edge: pillTooltipEdge
+                )
+            }
+            GlassPillIssueSlot(
+                message: issue?.message ?? recovery.headline,
+                onHover: { hovering in glassHoverChanged(.mic, hovering) },
+                onToggle: { toggleGlassIssue(for: state) }
+            )
+            .glassPillZone(.mic, in: Self.pillLocalSpace)
+        } else {
+            GlassPillIssueSlot(
+                message: issue?.message ?? "Something went wrong",
+                onHover: { hovering in glassHoverChanged(.mic, hovering) },
+                onToggle: { toggleGlassIssue(for: state) }
+            )
+            .glassPillZone(.mic, in: Self.pillLocalSpace)
+        }
+    }
+
+    @ViewBuilder
+    private func glassIdleModelStatusContent() -> some View {
+        let activeModel = appState.modelRegistry.active
+        let vendor = SpeechModelVendor.resolve(modelID: activeModel?.id)
+        let modelTooltip = Self.glassModelTooltip(modelName: activeModel?.displayName, vendor: vendor)
+        let issue = GlassPillMenuProvider.modelStatusIssue(appState: appState)
+        let _ = glassHover.keepsOwnGlyph.remove(.model)
+
+        HStack(spacing: GlassPillMetrics.gap) {
+            glassModelDisc(vendor: vendor, label: modelTooltip)
+            GlassPillRestingBars()
+            GlassPillIssueSlot(
+                message: issue?.message ?? "Model update",
+                onHover: { hovering in glassHoverChanged(.mic, hovering) },
+                onToggle: { toggleGlassIssue(for: .idle) }
+            )
+            .glassPillZone(.mic, in: Self.pillLocalSpace)
+        }
+    }
+
+    /// The pill while a memory whisper is out: Resonant's own mark where
+    /// the model's logo usually is, and a still waveform. As wide as the
+    /// listening pill. Nothing on it opens a menu; the whisper is the drop.
+    private func glassWhisperRow(pulseStartsAt: Date?) -> some View {
+        HStack(spacing: GlassPillMetrics.gap) {
+            GlassPillModelDisc(
+                mark: .resonant(pulseStartsAt: pulseStartsAt),
+                label: "Resonant"
+            )
+            GlassPillRestingBars()
+            Color.clear
+                .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+                .accessibilityHidden(true)
+        }
     }
 
     private func glassModelDisc(
         vendor: SpeechModelVendor,
         label: String?,
         isWorking: Bool = false,
+        isPreparingModel: Bool = false,
         showsMeetingBadge: Bool = false
     ) -> some View {
         // Ticks only while the model menu is actively animating: its mark is then
@@ -2711,6 +3528,7 @@ struct BottomDictationPill: View {
                 mark: .vendor(vendor),
                 accent: vendor.accent(for: glassRowPalette),
                 isWorking: isWorking,
+                isPreparingModel: isPreparingModel,
                 showsMeetingBadge: showsMeetingBadge,
                 label: label,
                 markOpacity: glassHover.sourceOpacity(for: .model),
@@ -2722,22 +3540,70 @@ struct BottomDictationPill: View {
 
     /// The menu that stays out by itself right now, if any (see
     /// `GlassPillHoverModel.setResting`).
-    private func glassRestingZone(for state: NotchOverlayState, showsCard: Bool) -> GlassPillZone? {
-        Self.glassRestingZone(
+    private func glassRestingZone(
+        for state: NotchOverlayState,
+        showsCard: Bool,
+        isDragging: Bool = false,
+        showsWhisper: Bool = false
+    ) -> GlassPillZone? {
+        let rowKind = Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity)
+        if Self.glassWhisperRests(
+            isGlass: appState.settingsManager.bottomPillLayout == .glass,
+            showsWhisper: showsWhisper,
+            isDictationFlow: NotchCoordinator.isDictationFlowState(state),
+            isDragging: isDragging
+        ) {
+            return .waveform
+        }
+        if appState.settingsManager.bottomPillLayout == .glass, !isDragging, !showsCard {
+            if rowKind == .issue,
+               glassIssue(for: state)?.staysOpen == true,
+               collapsedGlassIssueKey != glassIssueKey(for: state) {
+                return .mic
+            }
+            if (rowKind == .listening || rowKind == .working),
+               coordinator.activeModelStatus != nil {
+                return .waveform
+            }
+            if rowKind == nil,
+               !NotchCoordinator.isDictationFlowState(state),
+               coordinator.activeModelStatus != nil,
+               collapsedGlassIssueKey != glassIssueKey(for: state) {
+                return .mic
+            }
+        }
+        return Self.glassRestingZone(
             isGlass: appState.settingsManager.bottomPillLayout == .glass,
             liveTranscriptPreviewEnabled: appState.settingsManager.liveTranscriptPreviewEnabled,
-            rowKind: Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity),
+            rowKind: rowKind,
             showsCard: showsCard,
-            liveText: coordinator.recordingLiveText
+            liveText: coordinator.recordingLiveText,
+            isDragging: isDragging
         )
     }
 
     /// The live words bubble's width, while it is the menu that is out.
-    private func glassWordsWidth(for state: NotchOverlayState) -> CGFloat {
-        guard glassHover.zone == .waveform,
-              case .words(let text, _)? = glassMenuContent(for: state)
+    private func glassWordsWidth(
+        from menu: GlassPillMenuContent?,
+        hasMeetingState: Bool
+    ) -> CGFloat {
+        guard !hasMeetingState,
+              glassHover.zone == .waveform,
+              case .words(let text, _)? = menu
         else { return 0 }
         return GlassPillMenuContent.wordsSize(text).width
+    }
+
+    /// A memory whisper comes out by itself, above the middle of the pill,
+    /// for as long as its prompt is active. Once the prompt is gone nothing
+    /// rests there, so the drop flows back in.
+    nonisolated static func glassWhisperRests(
+        isGlass: Bool,
+        showsWhisper: Bool,
+        isDictationFlow: Bool,
+        isDragging: Bool = false
+    ) -> Bool {
+        isGlass && showsWhisper && !isDictationFlow && !isDragging
     }
 
     /// Your words stream above the waveform by themselves when the glass
@@ -2748,9 +3614,10 @@ struct BottomDictationPill: View {
         liveTranscriptPreviewEnabled: Bool,
         rowKind: GlassRowKind?,
         showsCard: Bool = false,
-        liveText: String?
+        liveText: String?,
+        isDragging: Bool = false
     ) -> GlassPillZone? {
-        guard isGlass, liveTranscriptPreviewEnabled, !showsCard, rowKind == .listening,
+        guard isGlass, !isDragging, liveTranscriptPreviewEnabled, !showsCard, rowKind == .listening,
               let liveText, !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
         return .waveform
@@ -2802,18 +3669,21 @@ struct BottomDictationPill: View {
     /// waveform, what you've said; the mic, which mic.
     private func glassMenuContent(
         for state: NotchOverlayState,
-        meetingState: GlassPillMeetingState? = nil
+        meetingState: GlassPillMeetingState? = nil,
+        whisper: GlassPillWhisper? = nil
     ) -> GlassPillMenuContent? {
         guard appState.settingsManager.bottomPillLayout == .glass,
               let zone = glassHover.zone else { return nil }
+        // A whisper is the only thing the pill says while it is out.
+        if let whisper, !NotchCoordinator.isDictationFlowState(state) {
+            return .whisper(whisper)
+        }
         if let kind = Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity) {
             switch zone {
             case .model:
-                let registry = appState.modelRegistry
-                let options = GlassPillModelOption.listed(
-                    registry.all.map { (id: $0.id, name: $0.displayName, isDownloaded: $0.isDownloaded || !$0.requiresDownload) },
-                    activeID: registry.active?.id,
-                    vendor: { SpeechModelVendor.resolve(modelID: $0) }
+                let options = modelAvailabilityCache.options(
+                    for: appState.modelRegistry,
+                    openToken: modelMenuOpenToken
                 )
                 return options.isEmpty ? nil : .models(options)
 
@@ -2824,6 +3694,10 @@ struct BottomDictationPill: View {
                 return options.isEmpty ? nil : .mics(options, pendingName: glassPendingMicName)
 
             case .waveform:
+                if kind == .listening || kind == .working,
+                   let modelIssue = GlassPillMenuProvider.modelStatusIssue(appState: appState) {
+                    return .issue(modelIssue)
+                }
                 guard kind == .listening else { return nil }
                 // Your words only when "Show words as you speak" is on; off,
                 // the waveform keeps to how to stop.
@@ -2870,25 +3744,23 @@ struct BottomDictationPill: View {
                 return Self.trimmedNonEmpty(activeStage).map { .words($0, isHint: true) }
             }
         }
+        if !NotchCoordinator.isDictationFlowState(state), coordinator.activeModelStatus != nil {
+            switch zone {
+            case .model:
+                let options = modelAvailabilityCache.options(
+                    for: appState.modelRegistry,
+                    openToken: modelMenuOpenToken
+                )
+                return options.isEmpty ? nil : .models(options)
+            case .mic, .waveform:
+                return GlassPillMenuProvider.modelStatusIssue(appState: appState).map { .issue($0) }
+            }
+        }
         return nil
     }
 
     private func currentMeetingListeningFrom(meetingState: GlassPillMeetingState) -> GlassPillListeningFrom {
-        let manager = appState.meetingRecorderManager
-        var healthSubtype: NotchOverlayState.ErrorSubtype?
-        var hasHealthWarning = false
-        if case .recording(_, _, let warning, let subtype) = meetingState {
-            healthSubtype = subtype
-            hasHealthWarning = warning != nil
-        }
-        return GlassPillListeningFrom.resolve(
-            micName: manager?.activeMicrophoneName,
-            captureMode: manager?.captureMode ?? .onlineCall,
-            systemDeviceName: manager?.activeSystemAudioDeviceName,
-            detectedAppName: manager?.activeSession?.detectedApp?.name ?? appState.notchCoordinator.meetingDetectedApp,
-            healthSubtype: healthSubtype,
-            hasHealthWarning: hasHealthWarning
-        )
+        GlassPillMenuProvider.listeningFrom(appState: appState, meetingState: meetingState)
     }
 
     private func glassMenuGeometry(
@@ -2897,8 +3769,10 @@ struct BottomDictationPill: View {
         meetingState: GlassPillMeetingState? = nil
     ) -> GlassPillMenuGeometry? {
         guard let content, let zone = glassHover.zone else { return nil }
-        var centred = false
-        if case .issue = content { centred = true }
+        let centred: Bool = switch content {
+        case .issue, .words, .whisper: true
+        case .models, .meetingQuickBar, .mics, .meetingMics: false
+        }
         let trailingOffset: CGFloat = (!centred && meetingState?.showsTrailingStop == true)
             ? (GlassPillMetrics.disc + GlassPillMetrics.gap)
             : 0
@@ -2907,7 +3781,10 @@ struct BottomDictationPill: View {
             pillSize: pillSize,
             menuSize: content.size,
             centred: centred,
-            trailingOffset: trailingOffset
+            trailingOffset: trailingOffset,
+            availableLeftOverhang: presentation?.availableLeftOverhang,
+            availableRightOverhang: presentation?.availableRightOverhang,
+            menuCentred: content.prefersCentredMenu
         )
     }
 
@@ -2927,7 +3804,12 @@ struct BottomDictationPill: View {
                     // The menu the drop is sliding away from dissolves out
                     // under the one it is sliding to.
                     if let outgoing = glassHover.outgoing, frame.outgoingOpacity > 0.001 {
-                        GlassPillMenuHost(blob: frame.blob, opacity: frame.outgoingOpacity) {
+                        GlassPillMenuHost(
+                            blob: frame.blob,
+                            opacity: frame.outgoingOpacity,
+                            edge: pillMenuDirection,
+                            pillHeight: proxy.size.height
+                        ) {
                             GlassPillMenuView(
                                 content: outgoing,
                                 liveAudioMeter: appState.meetingRecorderManager?.liveAudioMeter
@@ -2936,30 +3818,35 @@ struct BottomDictationPill: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                     }
-                    GlassPillMenuHost(blob: frame.blob, opacity: frame.contentOpacity, carriesSource: carriesSource) {
+                    GlassPillMenuHost(
+                        blob: frame.blob,
+                        opacity: frame.contentOpacity,
+                        carriesSource: carriesSource,
+                        edge: pillMenuDirection,
+                        pillHeight: proxy.size.height
+                    ) {
                         GlassPillMenuView(
                             content: content,
                             liveAudioMeter: appState.meetingRecorderManager?.liveAudioMeter,
                             onPickModel: { option in
-                                // Picked: the menu flows back into the pill.
-                                if option.isActive {
-                                    glassHover.close()
-                                    return
+                                // Picked: the menu flows back into the pill unless a prompt needs confirmation.
+                                if GlassPillMenuProvider.pickModel(appState: appState, option: option) {
+                                    if coordinator.activeModelStatus != nil {
+                                        glassHover.reduceMotion = reduceMotion
+                                        if let kind = Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity),
+                                           kind == .listening || kind == .working {
+                                            glassHover.open(.waveform)
+                                        } else {
+                                            glassHover.open(.mic)
+                                        }
+                                    } else {
+                                        glassHover.close()
+                                    }
                                 }
-                                guard !appState.modelRegistry.isDownloading else { return }
-                                appState.modelRegistry.select(id: option.id, persistSelection: true)
-                                glassHover.close()
                             },
                             onMeetingAction: { action in
                                 glassHover.close()
-                                switch action {
-                                case .togglePause:
-                                    appState.toggleMeetingPause()
-                                case .stop:
-                                    Task { @MainActor in await appState.stopMeetingRecording() }
-                                case .toggleNotes:
-                                    appState.toggleMeetingFloatingNotes()
-                                }
+                                GlassPillMenuProvider.performMeetingQuickAction(appState: appState, action: action)
                             },
                             onPickMic: { option in
                                 let micOptions: [MicSwitcherOption]
@@ -2971,32 +3858,37 @@ struct BottomDictationPill: View {
                                 default:
                                     return
                                 }
-                                if option.isSelected {
-                                    glassHover.close()
-                                    return
-                                }
-                                if meetingState != nil, !NotchCoordinator.isDictationFlowState(state) {
-                                    let uid = option.id == Self.meetingAutoMicOptionID ? nil : option.id
-                                    appState.selectMeetingMicrophone(uid: uid)
-                                    glassHover.close()
-                                    return
-                                }
-                                guard MicSwitcherPopoverController.shared.onSelect?(option.id) == true else { return }
-                                glassPendingMicName = MicSwitcherPolicy.pendingName(
-                                    picking: option,
+                                let result = GlassPillMenuProvider.pickMic(
+                                    appState: appState,
+                                    coordinator: coordinator,
+                                    option: option,
                                     options: micOptions,
-                                    recordingName: coordinator.recordingMicInfo?.name
+                                    meetingState: meetingState,
+                                    state: state,
+                                    requireSwitcherHookForDictation: true
                                 )
+                                guard result.accepted else { return }
+                                if !option.isSelected && (meetingState == nil || NotchCoordinator.isDictationFlowState(state)) {
+                                    glassPendingMicName = result.pendingName
+                                }
                                 glassHover.close()
                             },
                             onFix: { solution in performGlassFix(solution, state: state, meetingState: meetingState) },
                             onDismissIssue: {
                                 glassHover.close()
-                                if meetingState != nil, !NotchCoordinator.isDictationFlowState(state) {
-                                    appState.dismissMeetingErrorOrPrompt()
-                                } else {
-                                    coordinator.dismissErrorImmediately()
-                                }
+                                GlassPillMenuProvider.dismissIssue(
+                                    appState: appState,
+                                    coordinator: coordinator,
+                                    state: state,
+                                    meetingState: meetingState
+                                )
+                            },
+                            onWhisperAction: { action in
+                                guard case .whisper(let whisper) = content else { return }
+                                coordinator.triggerLearningPromptAction(
+                                    action.promptAction,
+                                    for: whisper.whisper.promptID
+                                )
                             }
                         )
                     }
@@ -3006,10 +3898,17 @@ struct BottomDictationPill: View {
                 // Where the menu rests: what counts as "over the menu", for
                 // keeping it open and for the panel's own pointer tracking.
                 let rect = geometry.menuRect
+                let displayedMinY = pillMenuDirection == .below ? (proxy.size.height - rect.maxY) : rect.minY
                 Color.clear
                     .frame(width: rect.width, height: rect.height + GlassPillMenuGeometry.gap)
                     .overlay {
-                        AlwaysActiveHoverOverlay { hovering, _ in glassHover.hoverMenu(hovering) }
+                        AlwaysActiveHoverOverlay { hovering, _ in
+                            glassHover.hoverMenu(hovering)
+                            // Resting on a whisper holds it, and brings out Undo.
+                            if case .whisper = content, coordinator.showsLearningPromptInBottomPill {
+                                coordinator.setLearningPromptHovered(hovering)
+                            }
+                        }
                     }
                     .background {
                         GeometryReader { menuProxy in
@@ -3019,7 +3918,10 @@ struct BottomDictationPill: View {
                                 .preference(key: GlassPillPointerMapKey.self, value: GlassPillPointerMap(menu: frame))
                         }
                     }
-                    .offset(x: rect.minX, y: rect.minY)
+                    .offset(
+                        x: rect.minX,
+                        y: pillMenuDirection == .below ? displayedMinY - GlassPillMenuGeometry.gap : displayedMinY
+                    )
                     .allowsHitTesting(false)
             }
         }
@@ -3146,20 +4048,25 @@ struct BottomDictationPill: View {
                             hotkey: hotkey,
                             micInfo: coordinator.recordingMicInfo,
                             isAudioSilent: coordinator.isAudioInputSilent,
-                            tooltipEdge: .above,
+                            tooltipEdge: pillTooltipEdge,
                             micDisplay: .name
                         )
                         .layoutValue(key: BottomPillFlexibleMetaRowKey.self, value: true)
                     }
                 case .compact:
                     HStack(alignment: .center, spacing: metrics.detailSpacing) {
-                        RecordingMetaLine(hold: holdLabel, hotkey: hotkey, expandsWidth: false)
+                        RecordingMetaLine(
+                            hold: holdLabel,
+                            hotkey: hotkey,
+                            tooltipEdge: pillTooltipEdge,
+                            expandsWidth: false
+                        )
                             .fixedSize(horizontal: true, vertical: false)
                         if let micInfo = coordinator.recordingMicInfo {
                             RecordingMicChip(
                                 info: micInfo,
                                 isAudioSilent: coordinator.isAudioInputSilent,
-                                tooltipEdge: .above,
+                                tooltipEdge: pillTooltipEdge,
                                 display: .glyphUnlessProblem,
                                 hasProblem: micInfo.isFallback
                             )
@@ -3171,60 +4078,8 @@ struct BottomDictationPill: View {
                         RecordingMicChip(
                             info: micInfo,
                             isAudioSilent: coordinator.isAudioInputSilent,
-                            tooltipEdge: .above,
+                            tooltipEdge: pillTooltipEdge,
                             display: .glyph
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-            }
-
-        case .awaitingFollowUp(_, _, let status):
-            HStack(alignment: .center, spacing: metrics.rowSpacing) {
-                BottomPillOrbView(
-                    coordinator: coordinator,
-                    mode: "command",
-                    customHue: appState.settingsManager.dictationOrbHue,
-                    isLocked: false,
-                    reactive: true,
-                    size: metrics.orbSize
-                )
-                .fixedSize()
-                switch layout {
-                case .classic:
-                    BottomPillTextColumnLayout(spacing: 5, maxWidth: metrics.liveTextMaxWidth) {
-                        Text(status)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.88))
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        RecordingMetaLine(
-                            hold: "Command · listening",
-                            hotkey: hotkey,
-                            micInfo: coordinator.recordingMicInfo,
-                            isAudioSilent: coordinator.isAudioInputSilent,
-                            tooltipEdge: .above
-                        )
-                        .layoutValue(key: BottomPillFlexibleMetaRowKey.self, value: true)
-                    }
-                case .compact, .minimal, .glass:
-                    // The follow-up question is the point, so it stays in
-                    // every layout; on one row.
-                    BottomPillMaxWidthLayout(maxWidth: metrics.liveTextMaxWidth) {
-                        Text(status)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.88))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let micInfo = coordinator.recordingMicInfo {
-                        RecordingMicChip(
-                            info: micInfo,
-                            isAudioSilent: coordinator.isAudioInputSilent,
-                            tooltipEdge: .above,
-                            display: layout == .compact ? .glyphUnlessProblem : .glyph,
-                            hasProblem: micInfo.isFallback
                         )
                         .fixedSize(horizontal: true, vertical: false)
                     }
@@ -3287,7 +4142,7 @@ struct BottomDictationPill: View {
                             }
                             .buttonStyle(.plain)
                             .overlay {
-                                InstantPillTooltip(title: "Cancel command run", edge: .above)
+                                InstantPillTooltip(title: "Cancel command run", edge: pillTooltipEdge)
                             }
                         }
                     }
@@ -3320,6 +4175,7 @@ struct BottomDictationPill: View {
                     replyText: replyText,
                     success: replySuccess,
                     isLong: isLong,
+                    tooltipEdge: pillTooltipEdge,
                     onCopy: { coordinator.onCopyCommandReply?() },
                     onPaste: { coordinator.onPasteCommandReply?() },
                     onOpen: { coordinator.onOpenCommandReply?(itemId) },
@@ -3353,33 +4209,47 @@ struct BottomDictationPill: View {
     ) -> some View {
         let metrics = Self.metrics(for: appState.settingsManager.bottomPillLayout)
         let caption = showWaitHint ? "Wait for setup to finish to dictate" : download.detailText
+        let fallback = (!showWaitHint && appState.meetingBackendDownloader.activeKind == nil)
+            ? appState.fallbackDictationModelOption()
+            : nil
         return HStack(alignment: .center, spacing: metrics.rowSpacing) {
-            BottomPillTransferRing(progress: download.progress, size: metrics.orbSize)
-                .fixedSize()
-            BottomPillMaxWidthLayout(maxWidth: metrics.liveTextMaxWidth) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(download.statusText)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let caption {
-                        Text(caption)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.60))
+            HStack(alignment: .center, spacing: metrics.rowSpacing) {
+                BottomPillTransferRing(progress: download.progress, size: metrics.orbSize)
+                    .fixedSize()
+                BottomPillMaxWidthLayout(maxWidth: metrics.liveTextMaxWidth) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(download.statusText)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let caption {
+                            Text(caption)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.60))
+                                .lineLimit(1)
+                        }
                     }
                 }
+                if let progress = download.progress {
+                    Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.60))
+                        // Wide enough for "100%", so the pill keeps its width as digits change.
+                        .frame(minWidth: 30, alignment: .trailing)
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: progress)
+                }
             }
-            if let progress = download.progress {
-                Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
-                    .font(.system(size: 11, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.60))
-                    // Wide enough for "100%", so the pill keeps its width as digits change.
-                    .frame(minWidth: 30, alignment: .trailing)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: progress)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(download.statusText)
+            .accessibilityValue(Self.modelDownloadAccessibilityValue(progress: download.progress, caption: caption))
+
+            if let fallback {
+                pillRowActionButton(label: "Use \(fallback.name)") {
+                    appState.useFallbackModelFromIndicator(id: fallback.id, retryPendingAudio: false)
+                }
             }
         }
         // Hugs its content; in Classic it still starts at the pill's leading edge.
@@ -3387,9 +4257,6 @@ struct BottomDictationPill: View {
             minWidth: max(0, metrics.minWidth - metrics.leadingPadding - metrics.trailingPadding),
             alignment: .leading
         )
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(download.statusText)
-        .accessibilityValue(Self.modelDownloadAccessibilityValue(progress: download.progress, caption: caption))
     }
 
     nonisolated static func modelDownloadAccessibilityValue(progress: Double?, caption: String?) -> String {
@@ -3397,15 +4264,30 @@ struct BottomDictationPill: View {
         return [percent, caption].compactMap { $0 }.joined(separator: ", ")
     }
 
-    private func errorRow(_ issue: NotchIssuePresentation, state: NotchOverlayState) -> some View {
+    @ViewBuilder
+    private func nonGlassModelStatusRow(_ status: PillModelStatus) -> some View {
+        let issue = GlassPillIssue.makeModelStatus(status)
+        let metrics = Self.metrics(for: appState.settingsManager.bottomPillLayout)
         HStack(spacing: 10) {
-            Image(systemName: issue.icon)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(issue.tint)
-                .fixedSize()
-            BottomPillMaxWidthLayout(maxWidth: 340) {
+            Group {
+                switch status.kind {
+                case .warmingWhileListening, .bufferingAtStop, .downloadingForNext:
+                    BottomPillTransferRing(progress: issue.progress, size: metrics.orbSize)
+                case .needsDownload:
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                case .unavailable:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+            }
+            .fixedSize()
+
+            BottomPillMaxWidthLayout(maxWidth: 300) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(issue.title)
+                    Text(issue.message)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -3419,32 +4301,165 @@ struct BottomDictationPill: View {
                     }
                 }
             }
-            if let action = issue.actionLabel {
-                Button(action) {
-                    if issue.performsRetry {
-                        Task { await appState.retryLastFailedDictation() }
-                    } else if case .error(let message, let subtype) = state {
-                        appState.performNotchIssueFix(message: message, subtype: subtype)
+
+            if let progress = issue.progress {
+                Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.60))
+                    .frame(minWidth: 30, alignment: .trailing)
+            }
+
+            HStack(spacing: 6) {
+                if let primary = issue.solution {
+                    pillRowActionButton(label: primary.label, icon: primary.icon) {
+                        GlassPillMenuProvider.performFix(
+                            appState: appState,
+                            coordinator: coordinator,
+                            solution: primary,
+                            state: coordinator.state
+                        )
                     }
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.white.opacity(0.14))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5)
-                )
-                .fixedSize()
-                .clickableCursor()
+                if let secondary = issue.secondarySolution {
+                    pillRowActionButton(label: secondary.label, icon: secondary.icon) {
+                        GlassPillMenuProvider.performFix(
+                            appState: appState,
+                            coordinator: coordinator,
+                            solution: secondary,
+                            state: coordinator.state
+                        )
+                    }
+                }
+                if issue.showsDismiss {
+                    pillRowDismissButton {
+                        coordinator.clearModelStatus()
+                    }
+                }
             }
         }
+    }
+
+    private func errorRow(_ issue: NotchIssuePresentation, state: NotchOverlayState) -> some View {
+        let pasteRecovery: PasteRecoveryContext? = if case .error(_, subtype: .paste) = state {
+            coordinator.activePasteRecovery
+        } else {
+            nil
+        }
+        let fallbackModel: ModelSwitchFallbackOption? = if case .error(_, subtype: .model) = state {
+            appState.fallbackDictationModelOption()
+        } else {
+            nil
+        }
+        let titleText = pasteRecovery?.headline ?? issue.title
+        let detailText = pasteRecovery?.detailLine ?? issue.detail
+
+        return HStack(spacing: 10) {
+            Image(systemName: issue.icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(issue.tint)
+                .fixedSize()
+            BottomPillMaxWidthLayout(maxWidth: 340) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(titleText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let detailText {
+                        Text(detailText)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.66))
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                if let pasteRecovery {
+                    pillRowActionButton(
+                        label: pasteRecovery.didUserExplicitlyCopy ? "Copied" : "Copy",
+                        icon: pasteRecovery.didUserExplicitlyCopy ? "checkmark" : "doc.on.clipboard"
+                    ) {
+                        appState.copyActivePasteRecovery()
+                    }
+                } else if let fallbackModel {
+                    pillRowActionButton(label: "Use \(fallbackModel.name)") {
+                        appState.useFallbackModelFromIndicator(
+                            id: fallbackModel.id,
+                            retryPendingAudio: appState.canRetryLastFailedDictation
+                        )
+                    }
+                }
+                if let action = issue.actionLabel {
+                    pillRowActionButton(label: action) {
+                        if issue.performsRetry {
+                            Task { await appState.retryLastFailedDictation() }
+                        } else if case .error(let message, let subtype) = state {
+                            appState.performNotchIssueFix(message: message, subtype: subtype)
+                        }
+                    }
+                }
+                if pasteRecovery != nil {
+                    pillRowDismissButton {
+                        appState.dismissPasteRecovery()
+                    }
+                } else if fallbackModel != nil {
+                    pillRowDismissButton {
+                        coordinator.dismissErrorImmediately()
+                    }
+                }
+            }
+        }
+    }
+
+    private func pillRowActionButton(
+        label: String,
+        icon: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                Text(label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(0.14))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .clickableCursor()
+    }
+
+    private func pillRowDismissButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.82))
+                .frame(width: 24, height: 24)
+                .contentShape(Circle())
+                .background(Circle().fill(Color.white.opacity(0.12)))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .clickableCursor()
+        .accessibilityLabel("Dismiss")
     }
 }
 
@@ -3660,6 +4675,7 @@ private struct CommandMinimalThinkingChip: View {
     let agentName: String
     let note: String
     let stepCount: Int
+    var tooltipEdge: FloatingTooltipEdge = .above
     let onCancel: () -> Void
 
     var body: some View {
@@ -3684,7 +4700,7 @@ private struct CommandMinimalThinkingChip: View {
             }
             .buttonStyle(.plain)
             .overlay {
-                InstantPillTooltip(title: "Cancel agent run", edge: .above)
+                InstantPillTooltip(title: "Cancel agent run", edge: tooltipEdge)
             }
         }
         .padding(.horizontal, 9)
@@ -3703,11 +4719,12 @@ private struct CommandMinimalThinkingChip: View {
     }
 }
 
-private struct CommandReplyPillCard: View {
+struct CommandReplyPillCard: View {
     let agentName: String
     let replyText: String
     let success: Bool
     let isLong: Bool
+    var tooltipEdge: FloatingTooltipEdge = .above
     let onCopy: () -> Void
     let onPaste: () -> Void
     let onOpen: () -> Void
@@ -3739,7 +4756,7 @@ private struct CommandReplyPillCard: View {
                 }
                 .buttonStyle(.plain)
                 .overlay {
-                    InstantPillTooltip(title: "Dismiss", edge: .above)
+                    InstantPillTooltip(title: "Dismiss", edge: tooltipEdge)
                 }
             }
 

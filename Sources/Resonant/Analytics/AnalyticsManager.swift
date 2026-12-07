@@ -114,6 +114,18 @@ final class AnalyticsManager {
 
     private init() {}
 
+    var isPostHogConfigured: Bool {
+        isConfigured
+    }
+
+    static var hasConfiguredAPIKey: Bool {
+        configuredAPIKey != nil
+    }
+
+    static var effectiveHost: String {
+        configuredHost
+    }
+
     var distinctId: String? {
         guard isConfigured else { return nil }
         let value = PostHogSDK.shared.getDistinctId()
@@ -240,7 +252,10 @@ final class AnalyticsManager {
     }
 
     func capture(_ event: String, properties: [String: Any] = [:], allowWhenDisabled: Bool = false) {
-        guard isConfigured, (allowWhenDisabled && !settings.hipaaMode) || isTelemetryAllowed else { return }
+        let willSendRemotely = isConfigured && ((allowWhenDisabled && !settings.hipaaMode) || isTelemetryAllowed)
+        let willMirrorLocally = LocalTelemetryMirror.shared.isEnabledForCurrentRuntime(hipaaMode: settings.hipaaMode)
+        guard willSendRemotely || willMirrorLocally else { return }
+
         let eventProperties = AnalyticsEventSanitizer.sanitizedProperties(
             enriched(properties),
             eventName: event
@@ -248,13 +263,25 @@ final class AnalyticsManager {
         guard !AnalyticsEventSanitizer.shouldDropCapturedEvent(eventName: event, properties: eventProperties) else {
             return
         }
+        if willMirrorLocally {
+            LocalTelemetryMirror.shared.record(
+                channel: "posthog",
+                name: event,
+                environment: AppRuntime.appEnvironment,
+                deliveredRemotely: willSendRemotely,
+                properties: eventProperties
+            )
+        }
+        guard willSendRemotely else { return }
         captureQueue.async {
             PostHogSDK.shared.capture(event, properties: eventProperties)
         }
     }
 
     func captureExtended(_ event: String, properties: [String: Any] = [:]) {
-        guard isConfigured, isExtendedTelemetryAllowed else { return }
+        guard isExtendedTelemetryAllowed else { return }
+        let hasSink = isConfigured || LocalTelemetryMirror.shared.isEnabledForCurrentRuntime(hipaaMode: settings.hipaaMode)
+        guard hasSink else { return }
         capture(event, properties: properties)
     }
 
@@ -456,9 +483,13 @@ final class AnalyticsManager {
     private static let labsExtendedSuperPropertyKeys = [
         "labs_all_indicators",
         "labs_clear_glass_pill",
+        "labs_glass_circle",
         "labs_live_field_streaming",
+        "labs_meeting_tags",
+        "labs_smart_auto_stop",
         "dictation_indicator_style",
         "bottom_pill_layout",
+        "glass_pill_form",
         "meeting_indicator_style",
     ]
 
@@ -474,9 +505,13 @@ final class AnalyticsManager {
             PostHogSDK.shared.register([
                 "labs_all_indicators": settings.labsAllIndicatorsEnabled,
                 "labs_clear_glass_pill": settings.glassPillClearGlass,
+                "labs_glass_circle": settings.glassCircleEnabled,
                 "labs_live_field_streaming": settings.liveFieldStreamingEnabled,
+                "labs_meeting_tags": settings.labsMeetingTagsEnabled,
+                "labs_smart_auto_stop": settings.labsSmartAutoStopEnabled,
                 "dictation_indicator_style": settings.dictationIndicatorStyle.rawValue,
                 "bottom_pill_layout": settings.bottomPillLayout.rawValue,
+                "glass_pill_form": settings.glassPillForm.rawValue,
                 "meeting_indicator_style": settings.meetingIndicatorStyle.rawValue,
             ])
         } else {
@@ -499,9 +534,13 @@ final class AnalyticsManager {
             "trigger": trigger,
             "labs_all_indicators": settings.labsAllIndicatorsEnabled,
             "labs_clear_glass_pill": settings.glassPillClearGlass,
+            "labs_glass_circle": settings.glassCircleEnabled,
             "labs_live_field_streaming": settings.liveFieldStreamingEnabled,
+            "labs_meeting_tags": settings.labsMeetingTagsEnabled,
+            "labs_smart_auto_stop": settings.labsSmartAutoStopEnabled,
             "dictation_indicator_style": settings.dictationIndicatorStyle.rawValue,
             "bottom_pill_layout": settings.bottomPillLayout.rawValue,
+            "glass_pill_form": settings.glassPillForm.rawValue,
             "meeting_indicator_style": settings.meetingIndicatorStyle.rawValue,
             "live_transcript_preview_enabled": settings.liveTranscriptPreviewEnabled,
         ]
@@ -554,6 +593,30 @@ final class AnalyticsManager {
         )
     }
 
+    func recordGlassCircleMoved(snapTarget: String, displayChanged: Bool) {
+        captureExtended(
+            "labs_glass_circle_moved",
+            properties: [
+                "snap_target": snapTarget,
+                "display_changed": displayChanged,
+            ]
+        )
+    }
+
+    func recordGlassCircleReset(source: String) {
+        captureExtended(
+            "labs_glass_circle_reset",
+            properties: ["source": source]
+        )
+    }
+
+    func recordGlassCircleClickDictate(action: String) {
+        captureExtended(
+            "labs_glass_circle_click_dictate",
+            properties: ["action": action]
+        )
+    }
+
     func syncOptState() {
         guard isConfigured else { return }
         if isTelemetryAllowed {
@@ -574,6 +637,7 @@ final class AnalyticsManager {
         guard isConfigured else { return }
         PostHogSDK.shared.register([
             "analytics_source": "resonant_swift",
+            "app_environment": AppRuntime.appEnvironment.rawValue,
             "platform": "macOS",
             "platform_family": "macOS",
             "app_version": currentAppVersion,
@@ -609,6 +673,7 @@ final class AnalyticsManager {
     private var baseProperties: [String: Any] {
         var properties: [String: Any] = [
             "analytics_source": "resonant_swift",
+            "app_environment": AppRuntime.appEnvironment.rawValue,
             "app_version": currentAppVersion,
             "build_number": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown",
             "platform": "macOS",
@@ -681,6 +746,7 @@ enum AnalyticsEventSanitizer {
 
     private static let preservedPropertyKeys = [
         "analytics_source",
+        "app_environment",
         "platform",
         "platform_family",
         "$lib",
@@ -771,6 +837,7 @@ enum AnalyticsEventSanitizer {
     /// general redaction blocklist to anticipate every possible text key.
     private static let vocabularyBoostDecisionPropertyKeys: Set<String> = [
         "analytics_source",
+        "app_environment",
         "platform",
         "platform_family",
         "$lib",
@@ -800,6 +867,7 @@ enum AnalyticsEventSanitizer {
     /// event payload must not contain an additional raw identifier.
     private static let aggregateEventBasePropertyKeys: Set<String> = [
         "analytics_source",
+        "app_environment",
         "platform",
         "platform_family",
         "$lib",

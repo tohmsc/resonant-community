@@ -495,7 +495,7 @@ final class DeliveryPersonalizationRouterTests: XCTestCase {
         let hotMic = try methodSlice(
             source,
             from: "private func handleHotMicPaste",
-            to: "// MARK: - Dispatch"
+            to: "// MARK: - Command shortcut and MCP write tools"
         )
         assertRouteAfterDelivery(hotMic, before: "let delivered =")
 

@@ -389,20 +389,33 @@
   #medge .more { display: none; flex-direction: column; gap: 4px; }
   #medge:hover .more, #medge:focus-within .more { display: flex; }
 
-  /* ── Word Learning Card + Paste Hint Toast ─────────────────────────── */
+  /* ── Memory Whisper (word learning) + Paste Hint Toast ─────────────── */
   #learn, #hint { bottom: 14px; left: 50%; transform: translate(-50%, 8px); }
   #learn.on, #hint.on { transform: translate(-50%, 0); }
+  /* One monochrome row: what was heard, what is written from now on.
+     Nothing to press on a passive learn until the pointer is over it. */
   #learn .card {
-    width: min(390px, calc(100vw - 20px)); border-radius: var(--r-ovl); padding: 12px 16px;
-    display: grid; gap: 8px; background: var(--glass-hi); position: relative; overflow: hidden;
+    height: 34px; max-width: min(390px, calc(100vw - 20px)); border-radius: 999px; padding: 0 13px;
+    display: flex; align-items: center; background: var(--glass-hi); position: relative; overflow: hidden;
   }
-  #learn .q { font-size: 12.5px; color: var(--ink-2); font-weight: 600; }
-  #learn .pair { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; min-width: 0; }
-  #learn .pair s { color: var(--ink-3); text-decoration-thickness: 1px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #learn .q, #learn .meta { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #learn .pair { display: flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; min-width: 0; }
+  #learn .pair s { color: var(--ink-3); text-decoration: none; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #learn .pair b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+  #learn .pair .ask { color: var(--ink); margin-left: -5px; }
   #learn .pair svg { flex: none; color: var(--ink-3); }
-  #learn .meta { font-size: 12px; color: var(--ink-3); }
-  #learn .acts { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
+  #learn .acts {
+    display: flex; flex: none; align-items: center; gap: 5px; margin: 0 -6.5px 0 8px;
+    transition: margin .19s var(--ease);
+  }
+  #learn .acts .btn { height: 21px; padding: 0 8px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
+  #learn .acts .reveal {
+    max-width: 0; padding: 0; margin-left: -5px; opacity: 0; overflow: hidden;
+    transition: max-width .19s var(--ease), padding .19s var(--ease), margin .19s var(--ease), opacity .12s linear;
+  }
+  #learn .card:hover .reveal, #learn .card:focus-within .reveal { max-width: 96px; padding: 0 8px; margin-left: 0; opacity: 1; }
+  #learn .card.passive:not(:hover):not(:focus-within) .acts { margin: 0; }
+  #learn .countdown-bar { display: none; }
   .btn { all: unset; height: 28px; padding: 0 12px; border-radius: var(--r-ctl); font-weight: 600; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
   .btn.p { background: var(--ink); color: #111318; }
   .btn.p:hover { background: #ffffff; }
@@ -443,6 +456,7 @@
     .surface { transition: opacity .1s linear; }
     .spinner, .dot { animation: none !important; }
     .transfer-fill { transition: none; }
+    #learn .acts, #learn .acts .reveal { transition: opacity .1s linear; }
   }
 
   /* Windows High Contrast: keep the transfer row legible with system colors. */
@@ -568,20 +582,21 @@
 </div>
 
 <!-- word learning + paste hint -->
-<div id="learn" class="surface interactive" role="dialog" aria-label="Learn a word">
+<div id="learn" class="surface interactive" role="dialog" aria-labelledby="learn-title" aria-describedby="learn-meta">
   <div class="card glass">
     <div class="q" id="learn-title">Always write it this way?</div>
     <div class="pair">
       <s class="spoken"></s>
-      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7h10M8 3l4 4-4 4"/></svg>
+      <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7h10M8 3l4 4-4 4"/></svg>
       <b class="written"></b>
+      <span class="ask" id="learn-ask" aria-hidden="true">?</span>
     </div>
-    <div class="meta"></div>
+    <div class="meta" id="learn-meta"></div>
     <div class="acts" id="learn-acts">
-      <button class="btn g" type="button" data-action="wordLearn.suppress" id="learn-suppress">Don’t learn</button>
-      <button class="btn g" type="button" data-action="wordLearn.dismiss" id="learn-dismiss">Not now</button>
-      <button class="btn p" type="button" data-action="wordLearn.save" id="learn-save">Save word</button>
-      <button class="btn g" type="button" data-action="wordLearn.undo" id="learn-undo" hidden>Undo</button>
+      <button class="btn p" type="button" data-action="wordLearn.save" id="learn-save">Keep</button>
+      <button class="btn g" type="button" data-action="wordLearn.dismiss" id="learn-dismiss">Skip</button>
+      <button class="btn g reveal" type="button" data-action="wordLearn.suppress" id="learn-suppress" aria-label="Never learn this word">Never</button>
+      <button class="btn g reveal" type="button" data-action="wordLearn.undo" id="learn-undo" hidden>Undo</button>
     </div>
     <div class="countdown-bar" id="learn-bar"></div>
   </div>
@@ -1339,13 +1354,18 @@
     el.querySelector(".meta").textContent = autoLearned
       ? "Resonant auto-learned this spelling from your edit."
       : n > 1 ? `You’ve corrected this ${n} times.` : "Resonant will use your spelling from now on.";
+    // Confirm: "spoken → written?" with Keep and Skip standing, Never under
+    // the pointer. Auto-learned: the pair alone, Undo under the pointer.
+    el.querySelector(".card").classList.toggle("passive", autoLearned);
+    $("learn-ask").hidden = autoLearned;
     $("learn-save").hidden = autoLearned;
+    $("learn-dismiss").hidden = autoLearned;
     $("learn-suppress").hidden = autoLearned;
-    $("learn-dismiss").textContent = autoLearned ? "Done" : "Not now";
     $("learn-undo").hidden = !autoLearned;
     live = false; targetLevel = 0;
     show(["learn"]);
-    startCountdown($("learn-bar"), Number(s.wordLearnDurationMs) || 6500, el);
+    // The whisper draws no countdown; the host times it (wordLearnDurationMs).
+    startCountdown($("learn-bar"), 0, el);
   }
 
   function renderPasteHint(s) {
@@ -1548,6 +1568,10 @@
   for (const id of ["medge"]) {
     $(id).addEventListener("mouseenter", () => queueRegions(true));
     $(id).addEventListener("mouseleave", () => queueRegions(true));
+  }
+  // The whisper widens under the pointer (or focus) to show its quiet action.
+  for (const type of ["mouseenter", "mouseleave", "focusin", "focusout", "transitionend"]) {
+    $("learn").addEventListener(type, () => queueRegions(true));
   }
 
   // ── 60fps animation loop ──────────────────────────────────────────────

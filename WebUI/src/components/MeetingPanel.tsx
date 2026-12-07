@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
 import type { AskAnswer, AskRecipe } from "../bridge";
 import { call, onPush } from "../bridge";
-import { autoStopLeft, clock, eventStatus, liveElapsed, notesDraft, relative, useMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, clock, eventStatus, liveElapsed, notesDraft, relative, useMeetings } from "../meetings";
 import { isWindowsPlatform } from "../platform";
 import { AIActivityBanner, AIStatusPill } from "./AIStatusPill";
 import { BrandMark } from "./AppLogo";
@@ -262,7 +262,7 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
 
         {recording && autoStopLeft(live, now) != null && (
           <div className="mp-alert mp-autostop" role="status">
-            <span>The call window closed. Recording stops in <b className="mp-count">{autoStopLeft(live, now)}s</b> unless you rejoin.</span>
+            <span>{autoStopHeadline(live)}. Recording stops in <b className="mp-count">{autoStopLeft(live, now)}s</b>.</span>
             <button className="btn s sm" onClick={keepRecording} disabled={busy}>Keep recording</button>
           </div>
         )}

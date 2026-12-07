@@ -101,7 +101,6 @@ final class AppState {
     let cursorPasteHint      = CursorPasteHintController()
     let audioCuePlayer       = AudioCuePlayer()
     let activityStreamWriter: ActivityStreamWriter
-    let commandRouter        = CommandRouter()
     let commandDispatcher    = CommandDispatcher()
     let commandPairingCoordinator = CommandPairingCoordinator()
     @ObservationIgnored private var activeCommandTask: Task<Void, Never>?
@@ -109,9 +108,6 @@ final class AppState {
     @ObservationIgnored private var activeCommandStepCount: Int = 0
     @ObservationIgnored private var lastCommandReply: (itemId: String, text: String)?
     @ObservationIgnored private var lastCommandTargetApplication: NSRunningApplication?
-    let dispatchLearningStore = DispatchLearningStore()
-    let dispatchTrialStore   = DispatchTrialStore()
-    let patternInferenceEngine = PatternInferenceEngine()
     let archiveWriter: ArchiveWriter
     let recoveryStore: RecoveryStore
     let meetingPromptNotifier = MeetingPromptNotifier()
@@ -133,6 +129,8 @@ final class AppState {
     let modelDownloadNotifier = ModelDownloadNotifier()
     @ObservationIgnored private var pendingModelReadyNotificationModelID: String?
     @ObservationIgnored private var modelPreparationNotificationGeneration: UInt64 = 0
+    @ObservationIgnored private var modelWaitStatusRevealTask: Task<Void, Never>?
+    @ObservationIgnored private var modelWaitStatusProgressTask: Task<Void, Never>?
     let meetingCompanionState = MeetingCompanionState()
     let meetingScratchpadWindowController = MeetingScratchpadWindowController()
     let meetingFloatingNotesController = MeetingFloatingNotesWindowController()
@@ -238,6 +236,8 @@ final class AppState {
     @ObservationIgnored private var activeSelectionFollowUpTask: Task<Void, Never>?
     @ObservationIgnored private var notchTargetContextRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var preloadedHotContextTask: Task<ContextExtractor.HotContext, Never>?
+    @ObservationIgnored private var preloadedColdContextTask: Task<ContextExtractor.ColdContext, Never>?
+    @ObservationIgnored let memoryWhispers = MemoryWhisperWiring()
     @ObservationIgnored private var activeRecipientContextTask: (
         id: UUID,
         task: Task<ActiveRecipientContext?, Never>
@@ -257,9 +257,6 @@ final class AppState {
     @ObservationIgnored private var lastCaptureStartGapMs: Int?
     @ObservationIgnored private var earlyMicrophoneWarmTask: Task<Void, Never>?
     @ObservationIgnored private var captureStartPresentationTask: Task<Void, Never>?
-    /// The follow-up window scheduled after a command; it clears its own
-    /// handle once it runs (never a newer one's).
-    @ObservationIgnored private var commandFollowUpTask: (id: UUID, task: Task<Void, Never>)?
     private var dictationSession: DictationSession?
     private var activeDictationID: String?
     /// The signed-in session the active dictation was recorded under; its
@@ -375,22 +372,6 @@ final class AppState {
     }
 
     var isClearingWorkspaceForTesting: Bool { isClearingWorkspace }
-
-    func scheduleCommandFollowUpForTesting(parentCommand: String) {
-        scheduleCommandFollowUp(parentCommand: parentCommand, parentContext: nil)
-    }
-
-    var hasCommandFollowUpTaskForTesting: Bool { commandFollowUpTask != nil }
-    @ObservationIgnored var commandFollowUpDelayForTesting: Duration?
-
-    private func cancelPendingCommandFollowUp() {
-        commandFollowUpTask?.task.cancel()
-        commandFollowUpTask = nil
-    }
-
-    func startCommandFollowUpWindowForTesting(parentCommand: String) async {
-        await startCommandFollowUpWindow(parentCommand: parentCommand, parentContext: nil)
-    }
 
     /// No new capture can be admitted right after a start check: something
     /// else (a retry, another capture, command mode) took over meanwhile.
@@ -608,6 +589,11 @@ final class AppState {
     @ObservationIgnored private var continuationBaselineRevision: [UUID: (updatedAt: Date, sourceDeviceID: String?)] = [:]
     @ObservationIgnored private var activeSessionStartDeletionEpoch: [UUID: UInt64] = [:]
     @ObservationIgnored private var lastAutoStoppedMeetingID: UUID?
+    @ObservationIgnored private var lastAutoStoppedAt: Date?
+    @ObservationIgnored private var lastAutoStoppedReason: MeetingAutoStopEvaluator.StopReason?
+    @ObservationIgnored private var lastAutoStoppedAppName: String?
+    @ObservationIgnored private var autoStopShadowTracker = MeetingAutoStopShadowTracker()
+    @ObservationIgnored private var lastTrackedLifecycleSignal: MeetingContextDetector.LifecycleSignal?
     @ObservationIgnored private let journalGenerationDebouncer = KeyedTaskDebouncer<Date>()
     @ObservationIgnored private let memoDistillationDebouncer = KeyedTaskDebouncer<UUID>()
     @ObservationIgnored private let memoTitleDebouncer = KeyedTaskDebouncer<UUID>()
@@ -617,7 +603,7 @@ final class AppState {
     @ObservationIgnored private var isSystemSleeping = false
     @ObservationIgnored private var isShuttingDown = false
     private var currentCaptureUsesPersistentPresentation = false
-    private var capturedInputDeviceUID: String?
+    private(set) var capturedInputDeviceUID: String?
     private var recordingMicrophoneUnavailable = false
     private(set) var activeInputDeviceName: String?
     private(set) var inputRoutingMessage: String?
@@ -637,12 +623,15 @@ final class AppState {
             let deadline = pendingMeetingAutoStop.map {
                 $0.startedAt.addingTimeInterval(MeetingAutoStopEvaluator.grace(for: $0.reason))
             }
+            let reason = pendingMeetingAutoStop?.reason
             if meetingAutoStopDeadline != deadline { meetingAutoStopDeadline = deadline }
+            if meetingAutoStopReason != reason { meetingAutoStopReason = reason }
         }
     }
     /// When the recording stops on its own because the meeting closed; nil
     /// when no stop is pending. Going back into the meeting clears it.
     private(set) var meetingAutoStopDeadline: Date?
+    private(set) var meetingAutoStopReason: MeetingAutoStopEvaluator.StopReason?
     /// "Keep recording" on a closing meeting: no auto-stop for it until it's
     /// seen live again.
     @ObservationIgnored private var autoStopWaivedMeeting: MeetingContextDetector.DetectedMeeting?
@@ -680,9 +669,6 @@ final class AppState {
     var selectedMemoID: UUID?
     var selectedFeedItemID: UUID?
     var selectedJournalReviewDate: Date?
-    private(set) var workspaceCloudUploadState: WorkspaceCloudUploadState = .idle(
-        lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt]
-    )
     var proWalkthroughFeature: ProFeature = .cloudCleanup
     var proWalkthroughPresentationToken = 0
     var availableUpdate: AvailableUpdateInfo?
@@ -848,7 +834,8 @@ final class AppState {
             surfaceProvider: { [settingsManager] in
                 LearningPromptSurfaceRouter.resolve(
                     style: settingsManager.dictationIndicatorStyle,
-                    notchHidden: settingsManager.notchHidden
+                    notchHidden: settingsManager.notchHidden,
+                    glassCircleEnabled: settingsManager.glassCircleEnabled && settingsManager.bottomPillLayout == .glass
                 )
             },
             onSuggestionPresented: { [analyticsManager] pair, surface in
@@ -890,7 +877,7 @@ final class AppState {
             },
             onDismiss: { [analyticsManager] prompt, reason, surface in
                 analyticsManager.capture("dictionary_learn_prompt_dismissed", properties: [
-                    "kind": prompt.isSuggestion ? "suggestion" : "auto_learned",
+                    "kind": prompt.analyticsKind,
                     "reason": reason.rawValue,
                     "surface": surface.analyticsName,
                 ])
@@ -983,12 +970,8 @@ final class AppState {
             memoManager: memoManager,
             feedManager: feedManager,
             journalManager: journalManager,
-            archiveWriter: archiveWriter,
-            convexClient: convexClient
+            archiveWriter: archiveWriter
         )
-        workspaceSyncEngine.onCloudUploadStateChange = { [weak self] state in
-            self?.workspaceCloudUploadState = state
-        }
 
         if #available(macOS 14.2, *) {
             meetingRecorderManager = MeetingRecorderManager()
@@ -1138,7 +1121,7 @@ final class AppState {
         KeyboardShortcuts.onKeyUp(for: .pasteLastDictation) { [weak self] in
             Task { @MainActor in await self?.pasteLastDictationForRecovery() }
         }
-        setupDispatch()
+        setupCommandShortcutAndWriteTools()
         warnIfFnTriggerCapturedByOS()
         await audioInputDeviceManager.refresh()
         guard !isShuttingDown, !Task.isCancelled else { return }
@@ -1235,6 +1218,7 @@ final class AppState {
             }
         }
 
+        observeFirstVoiceprint()
         observeDefault(DictionaryStore.didAutoLearnWordNotification) { [weak self] notification in
             let spoken = notification.userInfo?["spoken"] as? String
             let written = notification.userInfo?["written"] as? String
@@ -1242,12 +1226,7 @@ final class AppState {
                 self?.analyticsManager.capture("dictionary_word_auto_learned", properties: [
                     "written_length": written?.count ?? 0
                 ])
-                if let written {
-                    self?.wordLearningPromptCoordinator.enqueueAutoLearned(
-                        spoken: spoken,
-                        written: written
-                    )
-                }
+                self?.whisperAutoLearned(spoken: spoken, written: written)
             }
         }
 
@@ -1970,6 +1949,32 @@ final class AppState {
         settingsManager.dictationIndicatorStyle == .bottomPill
             && settingsManager.bottomPillLayout == .glass
             && settingsManager.meetingIndicatorStyle.resolved(notchHidden: settingsManager.notchHidden) == .screenEdge
+    }
+
+    var hostsDetectedMeetingInGlassCircle: Bool {
+        hostsMeetingIndicatorInBottomPill && settingsManager.glassCircleEnabled
+    }
+
+    func acceptDetectedMeetingFromIndicator() {
+        if let start = meetingScratchpadWindowController.pendingStartDetected {
+            start()
+            return
+        }
+        if let detected = currentDetectedMeeting {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.startMeetingRecording(
+                    detectedApp: detected.app,
+                    lifecycleMeeting: detected,
+                    recordingOriginOverride: .promptAccepted,
+                    startOrigin: .prompt
+                )
+            }
+        }
+    }
+
+    func dismissDetectedMeetingFromIndicator() {
+        dismissMeetingErrorOrPrompt()
     }
 
     func selectMeetingMicrophone(uid: String?) {
@@ -4426,6 +4431,10 @@ final class AppState {
             self.cancelPendingMeetingAutoStop()
             self.autoStopWaivedMeeting = nil
             self.activeMeetingLifecycleContext = updatedMeeting
+            self.lastTrackedLifecycleSignal = .active(updatedMeeting)
+            if !self.settingsManager.labsSmartAutoStopEnabled {
+                self.autoStopShadowTracker.noteActiveLifecycle()
+            }
         }
 
         meetingContextDetector.shouldEndTrackedMeeting = { [weak self] candidate in
@@ -4467,10 +4476,25 @@ final class AppState {
                     cameraActive: approvedCandidate?.isCameraActive
                 )
             )
-            self.lastAutoStoppedMeetingID = manager.activeSession?.id
+            self.recordAutoStopContext(
+                sessionID: manager.activeSession?.id,
+                reason: reason,
+                appName: detectedMeeting.app.name
+            )
             self.meetingContextDetector.clearPromptCooldown()
             await self.stopMeetingRecording(isAutoStop: true)
         }
+    }
+
+    private func recordAutoStopContext(
+        sessionID: UUID?,
+        reason: MeetingAutoStopEvaluator.StopReason,
+        appName: String?
+    ) {
+        lastAutoStoppedMeetingID = sessionID
+        lastAutoStoppedAt = Date()
+        lastAutoStoppedReason = reason
+        lastAutoStoppedAppName = appName
     }
 
     private func shouldAutoStopMeeting(
@@ -4499,6 +4523,7 @@ final class AppState {
         // the call live again cancels it.
         let closedEarlier = pending?.reason == .strongLifecycleEnd
         let signal: MeetingContextDetector.LifecycleSignal = closedEarlier ? .strongEndSignal : candidate.lifecycleSignal
+        lastTrackedLifecycleSignal = signal
         // A close gets the full rejoin buffer, not what's left of an earlier
         // inactivity countdown.
         let pendingStartedAt: Date? = {
@@ -4508,20 +4533,43 @@ final class AppState {
         }()
         let silenceWaived = manager.activeSession.map { $0.id == silenceFailsafeWaivedForSessionID } ?? false
         let continuousSilence = silenceWaived ? nil : meetingContinuousSilenceSeconds(manager: manager, now: now)
+        let sustainedSilence = silenceWaived ? nil : manager.secondsOfSustainedSilence(now: now)
+        let sustainedMicSilence = silenceWaived ? nil : manager.secondsOfSustainedMicSilence(now: now)
         let trackedAppHoldingMic = meetingContextDetector.isBundleIDHoldingMicrophone(candidate.meeting.app.bundleID)
+        let trackedAppProducingOutput = meetingContextDetector.trackedAppOutputState(for: candidate.meeting.app.bundleID)
+        let isRoomMode = manager.captureMode == .room
+        let smartAutoStopEnabled = settingsManager.labsSmartAutoStopEnabled
         let snapshot = MeetingAutoStopEvaluator.Snapshot(
             lifecycleSignal: signal,
             cameraActive: candidate.isCameraActive,
             systemAudioSilent: manager.isSystemAudioQuietOrSilent,
             secondsSinceLastUtterance: manager.secondsSinceLastUtterance(now: now),
+            secondsSinceLastMicUtterance: manager.secondsSinceLastMicUtterance(now: now),
             recordingDuration: manager.effectiveRecordingElapsed(now: now),
             calendarPastEndGrace: MeetingContextDetector.calendarSuggestsMeetingEnded(candidate.meeting, now: now),
             pendingStopStartedAt: pendingStartedAt,
             now: now,
             isPaused: manager.isPaused,
             trackedAppHoldingMic: trackedAppHoldingMic,
-            continuousSilenceSeconds: continuousSilence
+            trackedAppProducingOutput: trackedAppProducingOutput,
+            continuousSilenceSeconds: continuousSilence,
+            sustainedSilenceSeconds: sustainedSilence,
+            sustainedMicSilenceSeconds: sustainedMicSilence,
+            isRoomMode: isRoomMode,
+            smartAutoStopEnabled: smartAutoStopEnabled
         )
+
+        if !smartAutoStopEnabled {
+            autoStopShadowTracker.recordSpeechActivity(
+                micUtteranceAt: manager.lastMicUtteranceAt,
+                anyUtteranceAt: manager.lastUtteranceAt
+            )
+            autoStopShadowTracker.evaluate(
+                snapshot: snapshot,
+                appName: candidate.meeting.app.name,
+                now: now
+            )
+        }
 
         switch MeetingAutoStopEvaluator.evaluate(snapshot) {
         case .keepRecording:
@@ -4631,11 +4679,19 @@ final class AppState {
            manager.isRecording,
            !manager.isFinalizing {
             activeMeetingLifecycleContext = attached
+            lastTrackedLifecycleSignal = .active(attached)
             meetingContextDetector.beginLifecycleTracking(for: attached)
             await meetingContextDetector.refreshLifecycleTracking()
         }
 
         guard manager.isRecording, !manager.isFinalizing else { return }
+        let smartAutoStopEnabled = settingsManager.labsSmartAutoStopEnabled
+        if !smartAutoStopEnabled {
+            autoStopShadowTracker.recordSpeechActivity(
+                micUtteranceAt: manager.lastMicUtteranceAt,
+                anyUtteranceAt: manager.lastUtteranceAt
+            )
+        }
         if let sessionID = manager.activeSession?.id,
            silenceFailsafeWaivedForSessionID == sessionID {
             return
@@ -4644,30 +4700,53 @@ final class AppState {
             return
         }
 
-        guard let continuousSilence = meetingContinuousSilenceSeconds(manager: manager, now: now) else {
+        let continuousSilence = meetingContinuousSilenceSeconds(manager: manager, now: now)
+        let sustainedSilence = manager.secondsOfSustainedSilence(now: now)
+        let sustainedMicSilence = manager.secondsOfSustainedMicSilence(now: now)
+        guard continuousSilence != nil || (smartAutoStopEnabled && (sustainedSilence != nil || sustainedMicSilence != nil)) else {
             if pendingMeetingAutoStop?.reason == .continuousSilence {
                 cancelPendingMeetingAutoStop()
             }
             return
         }
 
-        let lifecycleSignal: MeetingContextDetector.LifecycleSignal =
+        let failsafeLifecycleSignal: MeetingContextDetector.LifecycleSignal =
             activeMeetingLifecycleContext.map { .active($0) } ?? .ambiguous
+        let trackedAppHoldingMic = activeMeetingLifecycleContext.map {
+            meetingContextDetector.isBundleIDHoldingMicrophone($0.app.bundleID)
+        } ?? false
+        let trackedAppProducingOutput = activeMeetingLifecycleContext.flatMap {
+            meetingContextDetector.trackedAppOutputState(for: $0.app.bundleID)
+        }
+        let isRoomMode = manager.captureMode == .room
         let snapshot = MeetingAutoStopEvaluator.Snapshot(
-            lifecycleSignal: lifecycleSignal,
+            lifecycleSignal: failsafeLifecycleSignal,
             cameraActive: meetingContextDetector.isCameraActive,
             systemAudioSilent: manager.isSystemAudioQuietOrSilent,
             secondsSinceLastUtterance: manager.secondsSinceLastUtterance(now: now),
+            secondsSinceLastMicUtterance: manager.secondsSinceLastMicUtterance(now: now),
             recordingDuration: manager.effectiveRecordingElapsed(now: now),
             calendarPastEndGrace: false,
             pendingStopStartedAt: pendingMeetingAutoStop?.reason == .continuousSilence ? pendingMeetingAutoStop?.startedAt : nil,
             now: now,
             isPaused: manager.isPaused,
-            trackedAppHoldingMic: activeMeetingLifecycleContext.map {
-                meetingContextDetector.isBundleIDHoldingMicrophone($0.app.bundleID)
-            } ?? false,
-            continuousSilenceSeconds: continuousSilence
+            trackedAppHoldingMic: trackedAppHoldingMic,
+            trackedAppProducingOutput: trackedAppProducingOutput,
+            continuousSilenceSeconds: continuousSilence,
+            sustainedSilenceSeconds: sustainedSilence,
+            sustainedMicSilenceSeconds: sustainedMicSilence,
+            isRoomMode: isRoomMode,
+            smartAutoStopEnabled: smartAutoStopEnabled
         )
+
+        if !smartAutoStopEnabled {
+            autoStopShadowTracker.evaluate(
+                snapshot: snapshot,
+                appName: activeMeetingLifecycleContext?.app.name,
+                now: now,
+                failsafeOnly: true
+            )
+        }
 
         switch MeetingAutoStopEvaluator.evaluate(snapshot) {
         case .keepRecording:
@@ -4682,16 +4761,32 @@ final class AppState {
             )
         case .stop(let reason) where reason == .continuousSilence:
             cancelPendingMeetingAutoStop()
+            let isolatedCallReleased = smartAutoStopEnabled
+                && !isRoomMode
+                && trackedAppProducingOutput == false
+                && !trackedAppHoldingMic
+            let silenceForMetric: Int
+            if isolatedCallReleased {
+                silenceForMetric = Int(sustainedMicSilence ?? sustainedSilence ?? continuousSilence ?? 0)
+            } else {
+                silenceForMetric = Int(smartAutoStopEnabled ? (sustainedSilence ?? continuousSilence ?? 0) : (continuousSilence ?? 0))
+            }
+            let appName = activeMeetingLifecycleContext?.app.name ?? "unknown"
             self.analyticsManager.capture(
                 "meeting_auto_stopped",
                 properties: [
-                    "app_name": activeMeetingLifecycleContext?.app.name ?? "unknown",
+                    "app_name": appName,
                     "reason": reason.rawValue,
-                    "lifecycle_signal": MeetingAutoStopEvaluator.lifecycleSignalName(lifecycleSignal),
-                    "continuous_silence_seconds": Int(continuousSilence),
+                    "lifecycle_signal": MeetingAutoStopEvaluator.lifecycleSignalName(failsafeLifecycleSignal),
+                    "continuous_silence_seconds": silenceForMetric,
+                    "smart_auto_stop_enabled": smartAutoStopEnabled,
                 ]
             )
-            self.lastAutoStoppedMeetingID = manager.activeSession?.id
+            self.recordAutoStopContext(
+                sessionID: manager.activeSession?.id,
+                reason: reason,
+                appName: appName
+            )
             self.meetingContextDetector.clearPromptCooldown()
             await stopMeetingRecording(isAutoStop: true)
         default:
@@ -4734,13 +4829,39 @@ final class AppState {
                 cameraActive: nil
             )
         )
-        self.lastAutoStoppedMeetingID = manager.activeSession?.id
+        self.recordAutoStopContext(
+            sessionID: manager.activeSession?.id,
+            reason: .strongLifecycleEnd,
+            appName: pendingMeeting.app.name
+        )
         self.meetingContextDetector.clearPromptCooldown()
         await stopMeetingRecording(isAutoStop: true)
     }
 
     /// "Keep recording" on the closing-meeting notice: forget this close.
     func keepRecordingClosedMeeting() {
+        if let pending = pendingMeetingAutoStop {
+            let remaining = max(
+                0,
+                Int(ceil(
+                    pending.startedAt
+                        .addingTimeInterval(MeetingAutoStopEvaluator.grace(for: pending.reason))
+                        .timeIntervalSince(Date())
+                ))
+            )
+            let appName = pending.meeting?.app.name
+                ?? activeMeetingLifecycleContext?.app.name
+                ?? "unknown"
+            analyticsManager.capture(
+                "meeting_auto_stop_kept",
+                properties: [
+                    "app_name": appName,
+                    "reason": pending.reason.rawValue,
+                    "smart_auto_stop_enabled": settingsManager.labsSmartAutoStopEnabled,
+                    "seconds_remaining": remaining,
+                ]
+            )
+        }
         if let meeting = pendingMeetingAutoStop?.meeting ?? activeMeetingLifecycleContext {
             autoStopWaivedMeeting = meeting
         }
@@ -4748,6 +4869,7 @@ final class AppState {
            let sessionID = meetingRecorderManager?.activeSession?.id {
             silenceFailsafeWaivedForSessionID = sessionID
         }
+        lastTrackedLifecycleSignal = nil
         cancelPendingMeetingAutoStop()
     }
 
@@ -4783,8 +4905,12 @@ final class AppState {
             "reason": reason.rawValue,
             "lifecycle_signal": MeetingAutoStopEvaluator.lifecycleSignalName(lifecycleSignal),
             "system_audio_silent": manager.isSystemAudioSilent,
-            "calendar_past_end": MeetingContextDetector.calendarSuggestsMeetingEnded(detectedMeeting, now: now)
+            "calendar_past_end": MeetingContextDetector.calendarSuggestsMeetingEnded(detectedMeeting, now: now),
+            "smart_auto_stop_enabled": settingsManager.labsSmartAutoStopEnabled,
         ]
+        if let trackedAppOutput = meetingContextDetector.trackedAppOutputState(for: detectedMeeting.app.bundleID) {
+            properties["tracked_app_output_active"] = trackedAppOutput
+        }
         if let secondsSinceLastUtterance = manager.secondsSinceLastUtterance(now: now) {
             properties["seconds_since_last_utterance"] = Int(secondsSinceLastUtterance)
         }
@@ -5493,7 +5619,27 @@ final class AppState {
             return
         }
 
+        if activeContinuationSeed != nil,
+           targetSessionID == lastAutoStoppedMeetingID,
+           let stoppedAt = lastAutoStoppedAt {
+            let secondsSinceAutoStop = Date().timeIntervalSince(stoppedAt)
+            if secondsSinceAutoStop <= MeetingContinuationMatcher.autoStopStrongRejoinWindowSeconds {
+                analyticsManager.capture(
+                    "meeting_resumed_after_auto_stop",
+                    properties: [
+                        "seconds_since_auto_stop": max(0, Int(round(secondsSinceAutoStop))),
+                        "prior_reason": lastAutoStoppedReason?.rawValue ?? "unknown",
+                        "app_name": lastAutoStoppedAppName ?? resolvedDetectedApp?.name ?? "unknown",
+                        "smart_auto_stop_enabled": settingsManager.labsSmartAutoStopEnabled,
+                        "start_origin": resolvedStartOrigin.rawValue,
+                    ]
+                )
+            }
+        }
         lastAutoStoppedMeetingID = nil
+        lastAutoStoppedAt = nil
+        lastAutoStoppedReason = nil
+        lastAutoStoppedAppName = nil
         if activeContinuationSeed != nil {
             InterruptedMeetingMarkerStore.clearIfMatching(meetingID: targetSessionID)
         }
@@ -5501,6 +5647,11 @@ final class AppState {
 
         notchCoordinator.meetingElapsed = manager.effectiveRecordingElapsed()
         activeMeetingLifecycleContext = resolvedLifecycleMeeting
+        lastTrackedLifecycleSignal = resolvedLifecycleMeeting.map { .active($0) }
+        autoStopShadowTracker.reset(
+            sessionID: targetSessionID,
+            isRoomMode: manager.captureMode == .room
+        )
         silenceFailsafeWaivedForSessionID = nil
         if settingsManager.meetingAutoStopEnabled {
             if let resolvedLifecycleMeeting {
@@ -5518,16 +5669,37 @@ final class AppState {
 
     func stopMeetingRecording(isAutoStop: Bool = false) async {
         guard let manager = meetingRecorderManager, !manager.isFinalizing else { return }
+        let stoppingSession = manager.activeSession
+        if !settingsManager.labsSmartAutoStopEnabled,
+           manager.isRecording,
+           settingsManager.meetingAutoStopEnabled,
+           stoppingSession?.captureContext?.recordingOrigin != .importedAudio {
+            let stopNow = Date()
+            autoStopShadowTracker.recordSpeechActivity(
+                micUtteranceAt: manager.lastMicUtteranceAt,
+                anyUtteranceAt: manager.lastUtteranceAt
+            )
+            let shadowSummary = autoStopShadowTracker.finalize(
+                stoppedAt: stopNow,
+                recordingDuration: manager.effectiveRecordingElapsed(now: stopNow),
+                fallbackAppName: activeMeetingLifecycleContext?.app.name ?? stoppingSession?.detectedApp?.name,
+                actualStopWasAuto: isAutoStop
+            )
+            analyticsManager.captureExtended(
+                "meeting_auto_stop_shadow",
+                properties: shadowSummary.analyticsProperties()
+            )
+        }
         cancelPendingMeetingAutoStop()
         stopMeetingAutoStopMonitor()
         silenceFailsafeWaivedForSessionID = nil
         activeMeetingStartRequest = nil
         meetingPromptNotifier.clearPrompt()
         activeMeetingLifecycleContext = nil
+        lastTrackedLifecycleSignal = nil
         currentMeetingSystemTransport = nil
         hasWarnedBluetoothThisSession = false
         meetingContextDetector.stopLifecycleTracking()
-        let stoppingSession = manager.activeSession
         lastSavedMeetingAutoOpened = false
         if manager.isRecording {
             activeProcessingMeetingID = stoppingSession?.id
@@ -8047,9 +8219,9 @@ final class AppState {
         isShuttingDown = true
         clearSpeculativeTriggerOverlayTracking()
         launchCoordinator.cancelAll()
+        endModelWaitStatusObservation()
         postOnboardingAIWarmupTask?.cancel()
         postOnboardingAIWarmupTask = nil
-        cancelPendingCommandFollowUp()
         commandPairingCoordinator.stop()
         activeCommandTask?.cancel()
         activeCommandTask = nil
@@ -8119,6 +8291,7 @@ final class AppState {
         localMeetingSyncManager.stop()
         microphoneLidObserver.stop()
         wordLearningPromptCoordinator.teardown()
+        memoryWhispers.caretPresenter.unbind()
         wordLearningPromptPopover?.teardown()
         wordLearningPromptPopover = nil
         indicatorRouter?.teardown()
@@ -8148,6 +8321,7 @@ final class AppState {
     func prepareForApplicationTermination(timeout: Duration = .seconds(8)) async -> TerminationReadiness {
         isShuttingDown = true
         launchCoordinator.cancelAll()
+        endModelWaitStatusObservation()
         postOnboardingAIWarmupTask?.cancel()
         postOnboardingAIWarmupTask = nil
         cancelAllMeetingSummaryTasks()
@@ -8249,7 +8423,7 @@ final class AppState {
     /// `notificationObservers` so `shutdown()` removes it. Use instead of a bare
     /// `NotificationCenter.default.addObserver` whose token would be discarded.
     @discardableResult
-    private func observeDefault(
+    func observeDefault(
         _ name: Notification.Name,
         using block: @escaping @Sendable (Notification) -> Void
     ) -> NSObjectProtocol {
@@ -8272,6 +8446,10 @@ final class AppState {
         cursorPasteHint.indicatorAnchorProvider = { [weak self] in
             self?.dictationIndicatorAnchor()
         }
+        cursorPasteHint.surfaceStyleProvider = { [weak self] in
+            guard let self else { return .dark }
+            return GlassPillFeatureFlag.surfaceStyle(settings: self.settingsManager)
+        }
         let promptPopover = WordLearningPromptPopoverController(
             coordinator: notchCoordinator,
             appState: self,
@@ -8281,6 +8459,7 @@ final class AppState {
         )
         promptPopover.setup()
         wordLearningPromptPopover = promptPopover
+        configureMemoryWhispers()
         wordLearningPromptCoordinator.start()
     }
 
@@ -9242,6 +9421,11 @@ final class AppState {
                   DictationModelDownloadGuidance.isWaitingMessage(lastIssue.message) {
             notchCoordinator.clearLastIssue()
         }
+        if completion.succeeded,
+           case .warmingWhileListening(let modelID, _) = notchCoordinator.activeModelStatus?.kind,
+           modelID == completion.modelID {
+            notchCoordinator.clearModelStatus()
+        }
 
         let decision = ModelDownloadNotificationPolicy.decide(
             completion: completion,
@@ -9511,6 +9695,14 @@ final class AppState {
         entry.deliveryRecoveryDismissed = !shouldPaste
         guard await dataStore.save(entry) else {
             let copied = pasteManager.copy(text: deliveryText)
+            notchCoordinator.setPasteRecovery(
+                makePasteRecoveryContext(
+                    text: deliveryText,
+                    entryID: entry.id,
+                    reason: .couldNotPaste,
+                    copiedToClipboard: copied
+                )
+            )
             notchCoordinator.showError(copied ? "Could not save history. Transcript copied — ⌘V to paste." : "Could not save history or copy the transcript.", subtype: .paste)
             return
         }
@@ -9576,7 +9768,7 @@ final class AppState {
         ])
 
         if deliveryOutcome.verification == .unverified {
-            presentUnconfirmedDelivery(deliveryOutcome)
+            presentUnconfirmedDelivery(deliveryOutcome, text: deliveryText, entryID: entry.id)
         } else if delivered {
             playAudioCue(.success)
             if shouldPaste {
@@ -9585,59 +9777,44 @@ final class AppState {
                 notchCoordinator.showHotMicDone(shouldCopy ? "Copied!" : "Saved")
             }
         } else if shouldSend && deliveryOutcome.delivered {
-            presentPastedButNotSent(copiedFallback: copiedFallback)
+            presentPastedButNotSent(copiedFallback: copiedFallback, text: deliveryText, entryID: entry.id)
         } else {
-            handlePasteFailurePresentation(copiedFallback: copiedFallback)
+            handlePasteFailurePresentation(copiedFallback: copiedFallback, text: deliveryText, entryID: entry.id)
         }
     }
 
-    // MARK: - Dispatch (voice command mode)
+    // MARK: - Command shortcut and MCP write tools
 
-    func setupDispatch() {
-        commandRouter.configure(
-            pasteManager: pasteManager,
-            dataStore: dataStore,
-            convexClient: convexClient,
-            learningStore: dispatchLearningStore,
-            cloudFallbackEnabled: settingsManager.dispatchCloudFallbackEnabled
-        )
-        commandRouter.voiceFeedback.enabled = settingsManager.dispatchTTSEnabled
-
-        Task {
-            await commandRouter.voiceFeedback.initialize()
-        }
-
-        // Wire MCP write tools to the action executor
+    func setupCommandShortcutAndWriteTools() {
         WorkspaceTools.onWriteToolCall = { [weak self] tool, args in
             guard let self else {
-                return WorkspaceToolCallResult(toolName: tool, payload: .object(["message": .string("App not ready")]), isError: true)
+                return WorkspaceToolCallResult(toolName: tool.rawValue, payload: .object(["message": .string("App not ready")]), isError: true)
             }
-            return await self.handleMCPWriteTool(tool: tool, args: args)
+            return await self.handleWriteTool(tool, args: args)
         }
 
-        if settingsManager.isVoiceCommandShortcutAvailable {
-            registerCommandShortcut()
-            patternInferenceEngine.startObserving()
-        }
-
-        observeDefault(.dispatchEnabledChanged) { [weak self] _ in
-            Task { @MainActor in self?.updateCommandShortcutAvailability() }
-        }
+        updateCommandShortcutAvailability()
         observeDefault(.aiCommandsChanged) { [weak self] _ in
             Task { @MainActor in self?.updateCommandShortcutAvailability() }
         }
+    }
 
-        Defaults.observe(.dispatchTTSEnabled) { [weak self] change in
-            Task { @MainActor in
-                self?.commandRouter.voiceFeedback.enabled = change.newValue
-            }
-        }.tieToLifetime(of: self)
+    private func handleWriteTool(_ tool: WorkspaceWriteTool, args: [String: JSONValue]) async -> WorkspaceToolCallResult {
+        await WorkspaceWriteToolHandler(
+            executor: DesktopActionExecutor(pasteManager: pasteManager, dataStore: dataStore),
+            notchCoordinator: notchCoordinator,
+            ambientContextCollector: ambientContextCollector
+        ).handle(tool, args: args)
+    }
 
-        Defaults.observe(.dispatchCloudFallbackEnabled) { [weak self] change in
-            Task { @MainActor in
-                self?.commandRouter.cloudFallbackEnabled = change.newValue
-            }
-        }.tieToLifetime(of: self)
+    private func updateCommandShortcutAvailability() {
+        if settingsManager.aiCommandsEnabled {
+            registerCommandShortcut()
+        } else {
+            hotkeyManager.onCommandToggle = nil
+            hotkeyManager.onCommandStart = nil
+            hotkeyManager.onCommandEnd = nil
+        }
     }
 
     private func registerCommandShortcut() {
@@ -9650,22 +9827,6 @@ final class AppState {
         hotkeyManager.onCommandEnd = { [weak self] in
             guard let self else { return }
             await self.endCommandMode()
-        }
-    }
-
-    private func unregisterCommandShortcut() {
-        hotkeyManager.onCommandToggle = nil
-        hotkeyManager.onCommandStart = nil
-        hotkeyManager.onCommandEnd = nil
-    }
-
-    private func updateCommandShortcutAvailability() {
-        if settingsManager.isVoiceCommandShortcutAvailable {
-            registerCommandShortcut()
-            patternInferenceEngine.startObserving()
-        } else {
-            unregisterCommandShortcut()
-            patternInferenceEngine.stopObserving()
         }
     }
 
@@ -10111,11 +10272,6 @@ final class AppState {
         guard !isRecording, !isStartingRecording, !isFinishingCapture, !isRetryingDictation,
               activeStartPreflight == nil else {
             Self.log.info("startCommandMode busy isRecording=\(self.isRecording, privacy: .public) isStarting=\(self.isStartingRecording, privacy: .public) isFinishing=\(self.isFinishingCapture, privacy: .public) hotkeySource=\(self.hotkeyManager.lastTriggerSource, privacy: .public)")
-            dispatchTrialStore.recordSystemFailure(
-                label: .commandBusy,
-                message: "Command mode could not start because Resonant was busy.",
-                targetApplicationName: activeTargetApplication()?.localizedName
-            )
             playAudioCue(.error)
             notchCoordinator.showError("Resonant is busy — try again in a sec.", subtype: .generic)
             cancelSpeculativeTriggerOverlayIfNeeded()
@@ -10136,11 +10292,6 @@ final class AppState {
         }
         guard commandModelIsReady else {
             await abortStartAfterPreflight(preflightID: preflightID)
-            dispatchTrialStore.recordSystemFailure(
-                label: .modelNotReady,
-                message: "Command mode could not start because the active model was not ready.",
-                targetApplicationName: activeTargetApplication()?.localizedName
-            )
             showModelNotReadyForUser()
             return
         }
@@ -10208,11 +10359,6 @@ final class AppState {
             return
         } catch {
             guard finishRecordingStartAttempt(startAttemptID) else { return }
-            dispatchTrialStore.recordSystemFailure(
-                label: .micStartFailed,
-                message: "Command mode failed to start: \(error.localizedDescription)",
-                targetApplicationName: recordingTargetApplication?.localizedName
-            )
             isStartingRecording = false
             isInCommandMode = false
             currentMode = .dictation
@@ -10295,11 +10441,6 @@ final class AppState {
                 contextPacket: result.contextPacket
             ).text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !commandText.isEmpty else {
-                dispatchTrialStore.recordSystemFailure(
-                    label: .emptyTranscript,
-                    message: "No command transcript was produced.",
-                    targetApplicationName: recordingTargetApplication?.localizedName
-                )
                 notchCoordinator.setState(.command(stage: .result(text: "No command heard.", success: false)))
                 playAudioCue(.warning)
                 await resumeHotMicAfterDictation()
@@ -10313,227 +10454,113 @@ final class AppState {
                 return
             }
 
-            if settingsManager.isCommandShortcutAvailable,
-               let trialOutcome = DispatchTrialStore.outcome(fromSpokenCommand: commandText) {
-                if let record = dispatchTrialStore.markOutcome(outcome: trialOutcome) {
-                    notchCoordinator.setState(.command(stage: .result(
-                        text: "Marked trial \(trialOutcome.displayName.lowercased()).",
-                        success: trialOutcome == .worked
-                    )))
-                    analyticsManager.capture("dispatch_trial_outcome", properties: [
-                        "outcome": trialOutcome.rawValue,
-                        "scenario_id": record.scenarioID ?? "ad_hoc"
-                    ])
-                } else {
-                    notchCoordinator.setState(.command(stage: .result(
-                        text: "No Dispatch trial to mark.",
-                        success: false
-                    )))
-                }
-                playAudioCue(trialOutcome == .worked ? .agentSuccess : .agentFailure)
-                await resumeHotMicAfterDictation()
-                scheduleReturnToIdle()
-                return
-            }
-
-            if settingsManager.aiCommandsEnabled, !settingsManager.isCommandShortcutAvailable {
-                let duration = recordingStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
-                let activeFolder = activeCommandFolder(from: result.contextPacket)
-                let commandContext = CommandExecutionContext(
-                    folderPath: activeFolder,
-                    appName: result.targetApp ?? recordingTargetApplication?.localizedName,
-                    bundleId: result.targetBundleId ?? recordingTargetApplication?.bundleIdentifier,
-                    windowTitle: result.windowTitle,
-                    selectedText: result.selectedText
-                )
-                let route = settingsManager.resolveCommandRoute(
-                    prompt: commandText,
-                    explicitFolderPath: activeFolder
-                )
-                if let webhook = route.matchedWebhook {
-                    lastCommandTargetApplication = recordingTargetApplication
-                    let initialIsLocal = CommandWebhookDestination.validateURL(webhook.url)?.isLocalhost == true
-                    notchCoordinator.setCommandThinking(
-                        agentName: webhook.name,
-                        preset: webhook.preset.rawValue,
-                        note: "Sending to \(webhook.name)…",
-                        stepCount: 0,
-                        runId: ""
-                    )
-                    await resumeHotMicAfterDictation()
-                    activeCommandTask?.cancel()
-                    activeCommandTask = Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        let outcome = await self.runAICommand(
-                            prompt: commandText,
-                            folderPath: activeFolder,
-                            duration: duration,
-                            context: commandContext,
-                            showOverlay: true
-                        )
-                        guard !Task.isCancelled,
-                              !self.isRecording, !self.isStartingRecording,
-                              !self.isFinishingCapture, !self.isInCommandMode else {
-                            return
-                        }
-                        if outcome.opened {
-                            if let reply = outcome.replyText, !reply.isEmpty {
-                                self.presentCommandReplyOverlay(
-                                    agentName: outcome.clientName,
-                                    preset: webhook.preset.rawValue,
-                                    text: reply,
-                                    itemId: outcome.itemId ?? "",
-                                    success: true
-                                )
-                                self.playAudioCue(.agentSuccess)
-                            } else if outcome.method == "webhook-async" && initialIsLocal {
-                                self.playAudioCue(.agentSuccess)
-                            } else {
-                                self.notchCoordinator.clearCommandActivity()
-                                self.notchCoordinator.setState(.command(stage: .result(
-                                    text: outcome.message ?? "Sent to \(outcome.clientName).",
-                                    success: true
-                                )))
-                                self.playAudioCue(.agentSuccess)
-                                self.scheduleReturnToIdle()
-                            }
-                        } else {
-                            let msg = outcome.message ?? "Failed sending to \(outcome.clientName)."
-                            if msg.lowercased().contains("cancelled") {
-                                self.notchCoordinator.setState(.idle)
-                            } else {
-                                self.notchCoordinator.clearCommandActivity()
-                                self.notchCoordinator.setState(.command(stage: .result(
-                                    text: msg,
-                                    success: false
-                                )))
-                                self.playAudioCue(.agentFailure)
-                                self.scheduleReturnToIdle()
-                            }
-                        }
-                    }
-                    return
-                }
-
-                let outcome = await runAICommand(
-                    prompt: commandText,
-                    folderPath: activeFolder,
-                    duration: duration,
-                    context: commandContext
-                )
-                let succeeded = outcome.opened || outcome.copiedToClipboard
-                notchCoordinator.setState(.command(stage: .result(
-                    text: outcome.message ?? "Sent to \(outcome.clientName).",
-                    success: succeeded
-                )))
-                playAudioCue(succeeded ? .agentSuccess : .agentFailure)
-                await resumeHotMicAfterDictation()
-                scheduleReturnToIdle()
-                return
-            }
-
-            let trialID = dispatchTrialStore.startCommandTrace(
-                transcript: commandText,
-                contextPacket: result.contextPacket,
-                targetApplicationName: recordingTargetApplication?.localizedName,
-                recordingStartedAt: recordingStartedAt
-            )
-            let commandProcessingStartedAt = Date()
-
-            analyticsManager.capture("dispatch_command", properties: [
-                "command_length": commandText.count,
-                "target_app": recordingTargetApplication?.localizedName ?? "unknown"
-            ])
-
-            var commandPresentation = DispatchCommandPresentationState(heardText: commandText)
-            let updateCommandProgress: DispatchCommandProgressHandler = { [weak self] progress in
-                guard let self, self.activeCommandID == commandID, self.currentMode == .command else { return }
-                self.dispatchTrialStore.recordProgress(progress, trialID: trialID)
-                self.notchCoordinator.setState(.command(stage: .thinking(
-                    status: commandPresentation.status(after: progress)
-                )))
-            }
-
-            notchCoordinator.setState(.command(stage: .thinking(status: commandPresentation.initialStatus())))
-            playAudioCue(.agentStart)
-
-            let commandResult = await commandRouter.processCommand(
-                transcribedText: commandText,
-                contextPacket: result.contextPacket,
-                onProgress: updateCommandProgress
-            )
-
-            // Check again after cloud round-trip — cancel may have fired during processCommand.
-            guard activeCommandID == commandID else {
-                await resumeHotMicAfterDictation()
-                return
-            }
-
-            let success = commandResult.actionResult?.success ?? false
-            dispatchTrialStore.finishCommandTrace(
-                trialID: trialID,
-                result: commandResult,
-                totalLatencyMs: max(0, Int(Date().timeIntervalSince(commandProcessingStartedAt) * 1000))
-            )
-            scheduleDispatchTrialVerification(trialID: trialID)
-            let handledCorrection = DispatchLearningStore.correctionKind(for: commandText) != nil
-            notchCoordinator.setState(.command(stage: .result(
-                text: commandPresentation.resultStatus(commandResult.feedback),
-                success: success
-            )))
-
-            if success {
-                playAudioCue(.agentSuccess)
-            } else {
+            // AI Commands were turned off while the chord was held.
+            guard settingsManager.aiCommandsEnabled else {
+                notchCoordinator.setState(.command(stage: .result(text: "AI Commands are off.", success: false)))
                 playAudioCue(.agentFailure)
+                await resumeHotMicAfterDictation()
+                scheduleReturnToIdle()
+                return
             }
 
-            if !success, commandResult.recovery != nil {
-                if settingsManager.dispatchTTSEnabled {
-                    commandRouter.speakResult(commandResult) { [weak self] in
-                        Task { @MainActor in
-                            self?.scheduleCommandFollowUp(
-                                parentCommand: commandText,
-                                parentContext: result.contextPacket
+            let duration = recordingStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+            let activeFolder = activeCommandFolder(from: result.contextPacket)
+            let commandContext = CommandExecutionContext(
+                folderPath: activeFolder,
+                appName: result.targetApp ?? recordingTargetApplication?.localizedName,
+                bundleId: result.targetBundleId ?? recordingTargetApplication?.bundleIdentifier,
+                windowTitle: result.windowTitle,
+                selectedText: result.selectedText
+            )
+            let route = settingsManager.resolveCommandRoute(
+                prompt: commandText,
+                explicitFolderPath: activeFolder
+            )
+            if let webhook = route.matchedWebhook {
+                lastCommandTargetApplication = recordingTargetApplication
+                let initialIsLocal = CommandWebhookDestination.validateURL(webhook.url)?.isLocalhost == true
+                notchCoordinator.setCommandThinking(
+                    agentName: webhook.name,
+                    preset: webhook.preset.rawValue,
+                    note: "Sending to \(webhook.name)…",
+                    stepCount: 0,
+                    runId: ""
+                )
+                await resumeHotMicAfterDictation()
+                activeCommandTask?.cancel()
+                activeCommandTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let outcome = await self.runAICommand(
+                        prompt: commandText,
+                        folderPath: activeFolder,
+                        duration: duration,
+                        context: commandContext,
+                        showOverlay: true
+                    )
+                    guard !Task.isCancelled,
+                          !self.isRecording, !self.isStartingRecording,
+                          !self.isFinishingCapture, !self.isInCommandMode else {
+                        return
+                    }
+                    if outcome.opened {
+                        if let reply = outcome.replyText, !reply.isEmpty {
+                            self.presentCommandReplyOverlay(
+                                agentName: outcome.clientName,
+                                preset: webhook.preset.rawValue,
+                                text: reply,
+                                itemId: outcome.itemId ?? "",
+                                success: true
                             )
+                            self.playAudioCue(.agentSuccess)
+                        } else if outcome.method == "webhook-async" && initialIsLocal {
+                            self.playAudioCue(.agentSuccess)
+                        } else {
+                            self.notchCoordinator.clearCommandActivity()
+                            self.notchCoordinator.setState(.command(stage: .result(
+                                text: outcome.message ?? "Sent to \(outcome.clientName).",
+                                success: true
+                            )))
+                            self.playAudioCue(.agentSuccess)
+                            self.scheduleReturnToIdle()
+                        }
+                    } else {
+                        let msg = outcome.message ?? "Failed sending to \(outcome.clientName)."
+                        if msg.lowercased().contains("cancelled") {
+                            self.notchCoordinator.setState(.idle)
+                        } else {
+                            self.notchCoordinator.clearCommandActivity()
+                            self.notchCoordinator.setState(.command(stage: .result(
+                                text: msg,
+                                success: false
+                            )))
+                            self.playAudioCue(.agentFailure)
+                            self.scheduleReturnToIdle()
                         }
                     }
-                } else {
-                    scheduleCommandFollowUp(parentCommand: commandText, parentContext: result.contextPacket)
                 }
-            } else if success, settingsManager.dispatchTTSEnabled {
-                commandRouter.speakResult(commandResult) { [weak self] in
-                    Task { @MainActor in
-                        await self?.resumeHotMicAfterDictation()
-                    }
-                }
-            } else if success {
-                await resumeHotMicAfterDictation()
-            } else if settingsManager.dispatchTTSEnabled {
-                commandRouter.speakResult(commandResult) { [weak self] in
-                    Task { @MainActor in
-                        await self?.resumeHotMicAfterDictation()
-                    }
-                }
-            } else {
-                await resumeHotMicAfterDictation()
+                return
             }
 
-            if success || (!success && commandResult.recovery == nil) || handledCorrection {
-                scheduleReturnToIdle()
-            }
-
+            let outcome = await runAICommand(
+                prompt: commandText,
+                folderPath: activeFolder,
+                duration: duration,
+                context: commandContext
+            )
+            let succeeded = outcome.opened || outcome.copiedToClipboard
+            notchCoordinator.setState(.command(stage: .result(
+                text: outcome.message ?? "Sent to \(outcome.clientName).",
+                success: succeeded
+            )))
+            playAudioCue(succeeded ? .agentSuccess : .agentFailure)
+            await resumeHotMicAfterDictation()
+            scheduleReturnToIdle()
         } catch DictationError.emptyTranscription {
             guard activeCommandID == commandID else {
                 resumeMediaAfterRecording()
                 await resumeHotMicAfterDictation()
                 return
             }
-            dispatchTrialStore.recordSystemFailure(
-                label: .emptyTranscript,
-                message: "No command transcript was produced.",
-                targetApplicationName: recordingTargetApplication?.localizedName
-            )
             notchCoordinator.setState(.command(stage: .result(text: "No command heard.", success: false)))
             playAudioCue(.warning)
             resumeMediaAfterRecording()
@@ -10545,11 +10572,6 @@ final class AppState {
                 await resumeHotMicAfterDictation()
                 return
             }
-            dispatchTrialStore.recordSystemFailure(
-                label: .transcriptionFailed,
-                message: "Command transcription or processing failed: \(error.localizedDescription)",
-                targetApplicationName: recordingTargetApplication?.localizedName
-            )
             notchCoordinator.setState(.command(stage: .result(text: "Command failed.", success: false)))
             playAudioCue(.agentFailure)
             resumeMediaAfterRecording()
@@ -10565,594 +10587,6 @@ final class AppState {
                 notchCoordinator.setState(.idle)
             }
         }
-    }
-
-    private func scheduleDispatchTrialVerification(trialID: UUID) {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(900))
-            _ = self?.dispatchTrialStore.recordAutomaticVerification(trialID: trialID)
-        }
-    }
-
-    private func scheduleCommandFollowUp(parentCommand: String, parentContext: ContextPacket?) {
-        commandFollowUpTask?.task.cancel()
-        let taskID = UUID()
-        let delay = commandFollowUpDelayForTesting ?? .milliseconds(160)
-        let task = Task { @MainActor [weak self] in
-            defer {
-                if self?.commandFollowUpTask?.id == taskID {
-                    self?.commandFollowUpTask = nil
-                }
-            }
-            try? await Task.sleep(for: delay)
-            guard let self, !Task.isCancelled else { return }
-            // Running now: no longer pending.
-            if self.commandFollowUpTask?.id == taskID {
-                self.commandFollowUpTask = nil
-            }
-            await self.startCommandFollowUpWindow(
-                parentCommand: parentCommand,
-                parentContext: parentContext
-            )
-        }
-        commandFollowUpTask = (id: taskID, task: task)
-    }
-
-    private func startCommandFollowUpWindow(parentCommand: String, parentContext: ContextPacket?) async {
-        guard allowsLocalAudioCapture else {
-            await resumeHotMicAfterDictation()
-            scheduleReturnToIdle()
-            return
-        }
-        // Another capture (or a start still in its check, or a retry) owns
-        // the mic.
-        guard !isRecording, !isStartingRecording, !isFinishingCapture, !isInCommandMode,
-              !isRetryingDictation, activeStartPreflight == nil else {
-            await resumeHotMicAfterDictation()
-            scheduleReturnToIdle()
-            return
-        }
-        guard commandModelIsReady else {
-            await resumeHotMicAfterDictation()
-            scheduleReturnToIdle()
-            return
-        }
-
-        screenContextBiasSession.begin()
-        isInCommandMode = true
-        currentMode = .command
-        let startAttemptID = beginRecordingStartAttempt()
-        let commandID = UUID()
-        activeCommandID = commandID
-        recordingStartedAt = Date()
-        recordingTargetApplication = activeTargetApplication()
-
-        var followUpWindow = DispatchFollowUpWindowState(
-            openedAt: Date(),
-            openWindow: dispatchLearningStore.followUpOpenWindow,
-            trailingSilence: dispatchLearningStore.recommendedFollowUpTrailingSilence
-        )
-
-        notchCoordinator.setState(.command(stage: .awaitingFollowUp(
-            level: 0,
-            elapsed: 0,
-            status: "Opening microphone..."
-        )))
-
-        setMeetingMicMutedForDictation(true)
-        let followUpRecordingOverride = startCommandRecordingOverrideForTesting
-        if followUpRecordingOverride == nil {
-            pauseMediaForRecordingIfNeeded()
-            await pauseHotMicForDictation()
-        }
-        guard recordingStartOwnership.owns(startAttemptID) else {
-            setMeetingMicMutedForDictation(false)
-            return
-        }
-
-        audioRecorder.onLevelUpdate = { [weak self] level in
-            guard let self,
-                  self.activeCommandID == commandID,
-                  self.isInCommandMode,
-                  self.currentMode == .command,
-                  !followUpWindow.hasRequestedFinish else {
-                return
-            }
-
-            let update = followUpWindow.observe(level: level, at: Date())
-            self.notchCoordinator.setState(.command(stage: .awaitingFollowUp(
-                level: update.level,
-                elapsed: update.elapsed,
-                status: update.status
-            )))
-
-            if update.shouldFinish {
-                Task { @MainActor [weak self] in
-                    await self?.finishCommandFollowUpWindow(
-                        commandID: commandID,
-                        parentCommand: parentCommand,
-                        parentContext: parentContext,
-                        observation: update.observation
-                    )
-                }
-            }
-        }
-
-        do {
-            if let followUpRecordingOverride {
-                try await followUpRecordingOverride(startAttemptID)
-            } else {
-                try await startRecordingWithFallback(startAttemptID: startAttemptID)
-            }
-            guard finishRecordingStartAttempt(startAttemptID),
-                  activeCommandID == commandID,
-                  isStartingRecording else {
-                setMeetingMicMutedForDictation(false)
-                return
-            }
-            isStartingRecording = false
-            isRecording = true
-            recordingStartedAt = Date()
-            followUpWindow = DispatchFollowUpWindowState(
-                openedAt: Date(),
-                openWindow: dispatchLearningStore.followUpOpenWindow,
-                trailingSilence: dispatchLearningStore.recommendedFollowUpTrailingSilence
-            )
-            notchCoordinator.setState(.command(stage: .awaitingFollowUp(
-                level: 0,
-                elapsed: 0,
-                status: followUpWindow.currentStatus
-            )))
-        } catch is CancellationError {
-            guard finishRecordingStartAttempt(startAttemptID) else { return }
-            if isStartingRecording {
-                await cancelRecording(reason: "start_cancelled", shouldTrackCancellation: false)
-            }
-            return
-        } catch {
-            guard finishRecordingStartAttempt(startAttemptID) else { return }
-            liveAudioLevel = 0
-            audioRecorder.onLevelUpdate = nil
-            isStartingRecording = false
-            isRecording = false
-            isInCommandMode = false
-            currentMode = .dictation
-            activeCommandID = nil
-            recordingStartedAt = nil
-            recordingTargetApplication = nil
-            resumeMediaAfterRecording()
-            await resumeHotMicAfterDictation()
-            scheduleReturnToIdle()
-            rewarmAfterFailedRecordingStartIfNeeded()
-        }
-    }
-
-    private func finishCommandFollowUpWindow(
-        commandID: UUID,
-        parentCommand: String,
-        parentContext: ContextPacket?,
-        observation: DispatchFollowUpWindowState.Observation
-    ) async {
-        guard activeCommandID == commandID,
-              isInCommandMode,
-              currentMode == .command,
-              !isFinishingCapture else { return }
-
-        disarmStartingRecordingWatchdog()
-        isRecording = false
-        isStartingRecording = false
-        isFinishingCapture = true
-        let finalizationRetirement = beginCaptureFinalizationRetirement()
-        liveAudioLevel = 0
-        audioRecorder.onLevelUpdate = nil
-
-        defer {
-            if captureCancellationQuiescenceID == nil {
-                isFinishingCapture = false
-                rewarmIfLowLatency()
-            }
-            isInCommandMode = false
-            currentMode = .dictation
-            recordingStartedAt = nil
-            recordingTargetApplication = nil
-            activeCommandID = nil
-            completeCaptureFinalizationRetirement(finalizationRetirement)
-        }
-
-        guard observation.heardSpeech else {
-            await dictationManager.cancel()
-            notchCoordinator.setState(.idle)
-            resumeMediaAfterRecording()
-            await resumeHotMicAfterDictation()
-            return
-        }
-
-        notchCoordinator.setState(.command(stage: .thinking(status: "Transcribing follow-up...")))
-
-        do {
-            await recordUnsupportedVocabularyBoostAdapterAttemptIfNeeded()
-            let result = try await dictationManager.stopAndTranscribe(
-                targetApplication: recordingTargetApplication,
-                preloadedHotContext: nil,
-                fallbackSelectedText: nil,
-                fallbackSelectedRange: nil,
-                latencyLogger: nil,
-                onCaptureStopped: { [weak self] in
-                    self?.playAudioCue(.stop)
-                    self?.resumeMediaAfterRecording()
-                },
-                recordingRetention: .ephemeral
-            )
-
-            let followUpText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !followUpText.isEmpty else {
-                notchCoordinator.setState(.command(stage: .result(text: "No follow-up heard.", success: false)))
-                await resumeHotMicAfterDictation()
-                scheduleReturnToIdle()
-                return
-            }
-
-            if let speechTurn = observation.speechTurn(completedAt: Date()) {
-                dispatchLearningStore.recordSpeechTurn(
-                    utteranceDuration: speechTurn.utteranceDuration,
-                    trailingSilence: speechTurn.trailingSilence
-                )
-            }
-
-            analyticsManager.capture("dispatch_follow_up", properties: [
-                "command_length": followUpText.count,
-                "parent_command_length": parentCommand.count
-            ])
-
-            let routedCommand = DispatchCommandPresentationState.followUpCommandText(
-                parentCommand: parentCommand,
-                followUpText: followUpText
-            )
-            await processFollowUpDispatchCommand(
-                displayText: followUpText,
-                routedCommand: routedCommand,
-                contextPacket: result.contextPacket ?? parentContext
-            )
-        } catch {
-            notchCoordinator.setState(.command(stage: .result(text: "Follow-up failed.", success: false)))
-            playAudioCue(.agentFailure)
-            resumeMediaAfterRecording()
-            await resumeHotMicAfterDictation()
-            scheduleReturnToIdle()
-        }
-    }
-
-    private func processFollowUpDispatchCommand(
-        displayText: String,
-        routedCommand: String,
-        contextPacket: ContextPacket?
-    ) async {
-        let trialID = dispatchTrialStore.startCommandTrace(
-            transcript: displayText,
-            routedCommand: routedCommand,
-            contextPacket: contextPacket,
-            targetApplicationName: recordingTargetApplication?.localizedName,
-            recordingStartedAt: nil
-        )
-        let commandProcessingStartedAt = Date()
-        var commandPresentation = DispatchCommandPresentationState(heardText: displayText)
-        let updateCommandProgress: DispatchCommandProgressHandler = { [weak self] progress in
-            guard let self, self.activeCommandID != nil, self.currentMode == .command else { return }
-            self.dispatchTrialStore.recordProgress(progress, trialID: trialID)
-            self.notchCoordinator.setState(.command(stage: .thinking(
-                status: commandPresentation.status(after: progress)
-            )))
-        }
-
-        notchCoordinator.setState(.command(stage: .thinking(status: commandPresentation.initialStatus())))
-        playAudioCue(.agentStart)
-
-        let commandResult = await commandRouter.processCommand(
-            transcribedText: routedCommand,
-            contextPacket: contextPacket,
-            onProgress: updateCommandProgress
-        )
-
-        guard activeCommandID != nil, currentMode == .command else {
-            await resumeHotMicAfterDictation()
-            return
-        }
-
-        let success = commandResult.actionResult?.success ?? false
-        dispatchTrialStore.finishCommandTrace(
-            trialID: trialID,
-            result: commandResult,
-            totalLatencyMs: max(0, Int(Date().timeIntervalSince(commandProcessingStartedAt) * 1000))
-        )
-        scheduleDispatchTrialVerification(trialID: trialID)
-        let handledCorrection = DispatchLearningStore.correctionKind(for: displayText) != nil
-        notchCoordinator.setState(.command(stage: .result(
-            text: commandPresentation.resultStatus(commandResult.feedback),
-            success: success
-        )))
-
-        if success {
-            playAudioCue(.agentSuccess)
-            if handledCorrection, settingsManager.dispatchTTSEnabled {
-                commandRouter.speakResult(commandResult) { [weak self] in
-                    Task { @MainActor in
-                        await self?.resumeHotMicAfterDictation()
-                    }
-                }
-                scheduleReturnToIdle()
-            } else if handledCorrection {
-                await resumeHotMicAfterDictation()
-                scheduleReturnToIdle()
-            } else if settingsManager.dispatchTTSEnabled {
-                commandRouter.speakResult(commandResult) { [weak self] in
-                    Task { @MainActor in
-                        await self?.resumeHotMicAfterDictation()
-                    }
-                }
-                scheduleReturnToIdle()
-            } else {
-                await resumeHotMicAfterDictation()
-                scheduleReturnToIdle()
-            }
-        } else if commandResult.recovery != nil {
-            playAudioCue(.agentFailure)
-            if settingsManager.dispatchTTSEnabled {
-                commandRouter.speakResult(commandResult) { [weak self] in
-                    Task { @MainActor in
-                        self?.scheduleCommandFollowUp(
-                            parentCommand: routedCommand,
-                            parentContext: contextPacket
-                        )
-                    }
-                }
-            } else {
-                scheduleCommandFollowUp(parentCommand: routedCommand, parentContext: contextPacket)
-            }
-        } else {
-            playAudioCue(.agentFailure)
-            if settingsManager.dispatchTTSEnabled {
-                commandRouter.speakResult(commandResult) { [weak self] in
-                    Task { @MainActor in
-                        await self?.resumeHotMicAfterDictation()
-                    }
-                }
-            } else {
-                await resumeHotMicAfterDictation()
-            }
-            scheduleReturnToIdle()
-        }
-    }
-
-    // MARK: - MCP write tool handler
-
-    private func handleMCPWriteTool(tool: String, args: [String: JSONValue]) async -> WorkspaceToolCallResult {
-        let executor = ActionExecutor(
-            pasteManager: pasteManager,
-            dataStore: dataStore,
-            voiceFeedback: commandRouter.voiceFeedback
-        )
-
-        let action: CommandAction
-        switch tool {
-        case "type_text":
-            let text = args["text"]?.stringValue ?? ""
-            let appHint = args["app_hint"]?.stringValue
-            action = .typeText(text: text, appHint: appHint)
-
-        case "open_url":
-            let url = args["url"]?.stringValue ?? ""
-            action = .openURL(url: url)
-
-        case "open_app":
-            let name = args["name"]?.stringValue ?? ""
-            action = .openApp(name: name)
-
-        case "notify_user":
-            let message = args["message"]?.stringValue ?? ""
-            let speak = args["speak"]?.boolValue ?? false
-            notchCoordinator.showNotice(.init(title: message))
-            if speak && settingsManager.dispatchTTSEnabled {
-                commandRouter.voiceFeedback.speak(message)
-            }
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: .object(["status": .string("notified"), "message": .string(message)]),
-                isError: false
-            )
-
-        case "record_notification_hint":
-            guard let appName = args["app_name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !appName.isEmpty else {
-                return WorkspaceToolCallResult(
-                    toolName: tool,
-                    payload: .object(["message": .string("Missing required parameter: app_name")]),
-                    isError: true
-                )
-            }
-            let title = args["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let body = args["body"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard title?.isEmpty == false || body?.isEmpty == false else {
-                return WorkspaceToolCallResult(
-                    toolName: tool,
-                    payload: .object(["message": .string("Provide at least one of title or body")]),
-                    isError: true
-                )
-            }
-            let receivedAt = args["received_at"]?.stringValue.flatMap(WorkspaceQueryEngine.parseDate) ?? Date()
-            ambientContextCollector.recordNotificationHint(
-                AmbientContextCollector.NotificationHint(
-                    appName: appName,
-                    bundleId: args["bundle_id"]?.stringValue,
-                    title: title?.isEmpty == false ? title : nil,
-                    body: body?.isEmpty == false ? body : nil,
-                    url: args["url"]?.stringValue,
-                    receivedAt: receivedAt
-                )
-            )
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: .object([
-                    "status": .string("recorded"),
-                    "app": .string(appName)
-                ]),
-                isError: false
-            )
-
-        case "run_command":
-            let command = args["command"]?.stringValue ?? ""
-            let result = await commandRouter.processCommand(transcribedText: command, contextPacket: nil)
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: .object([
-                    "status": .string(result.actionResult?.success == true ? "success" : "failed"),
-                    "feedback": .string(result.feedback)
-                ]),
-                isError: !(result.actionResult?.success ?? false)
-            )
-
-        case "dispatch_test_run":
-            return await DispatchTestRunner.run(
-                args: args,
-                commandRouter: commandRouter,
-                learningStore: dispatchLearningStore,
-                defaultCloudFallbackEnabled: settingsManager.dispatchCloudFallbackEnabled
-            )
-
-        case "dispatch_trial_next":
-            let privacy: DispatchDiagnosticPrivacy = args["include_sensitive"]?.boolValue == true ? .raw : .redacted
-            let record: DispatchTrialRecord
-            if let scenarioID = args["scenario_id"]?.stringValue,
-               let scenarioRecord = dispatchTrialStore.beginScenario(id: scenarioID) {
-                record = scenarioRecord
-            } else {
-                record = dispatchTrialStore.beginNextScenario()
-            }
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: .object([
-                    "trial": DispatchTrialStore.payloadForTool(record, privacy: privacy),
-                    "say": .string(record.prompt),
-                    "log_path": .string(privacy.isRedacted ? "[redacted]" : dispatchTrialStore.logURL.path)
-                ]),
-                isError: false
-            )
-
-        case "dispatch_trial_outcome":
-            guard let rawOutcome = args["outcome"]?.stringValue,
-                  let outcome = DispatchTrialOutcome(rawValue: rawOutcome) else {
-                return WorkspaceToolCallResult(
-                    toolName: tool,
-                    payload: .object(["message": .string("Missing or invalid outcome.")]),
-                    isError: true
-                )
-            }
-            let trialID = args["trial_id"]?.stringValue.flatMap(UUID.init(uuidString:))
-            guard let record = dispatchTrialStore.markOutcome(
-                trialID: trialID,
-                outcome: outcome,
-                notes: args["notes"]?.stringValue
-            ) else {
-                return WorkspaceToolCallResult(
-                    toolName: tool,
-                    payload: .object(["message": .string("No Dispatch trial available to mark.")]),
-                    isError: true
-                )
-            }
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: .object([
-                    "status": .string("recorded"),
-                    "trial": DispatchTrialStore.payloadForTool(
-                        record,
-                        privacy: args["include_sensitive"]?.boolValue == true ? .raw : .redacted
-                    )
-                ]),
-                isError: false
-            )
-
-        case "dispatch_trials":
-            let privacy: DispatchDiagnosticPrivacy = args["include_sensitive"]?.boolValue == true ? .raw : .redacted
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: dispatchTrialStore.payload(
-                    limit: args["limit"]?.intValue ?? 20,
-                    includeScenarios: args["include_scenarios"]?.boolValue ?? true,
-                    privacy: privacy
-                ),
-                isError: false
-            )
-
-        case "dispatch_traces":
-            let limit = args["limit"]?.intValue ?? 50
-            let privacy: DispatchDiagnosticPrivacy = args["include_sensitive"]?.boolValue == true ? .raw : .redacted
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: DispatchTraceInspector.payload(
-                    store: DispatchTraceStore(),
-                    limit: limit,
-                    privacy: privacy
-                ),
-                isError: false
-            )
-
-        case "dispatch_log":
-            let limit = args["limit"]?.intValue ?? 20
-            let privacy: DispatchDiagnosticPrivacy = args["include_sensitive"]?.boolValue == true ? .raw : .redacted
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: DispatchLearningInspector.logPayload(
-                    store: dispatchLearningStore,
-                    limit: limit,
-                    privacy: privacy
-                ),
-                isError: false
-            )
-
-        case "dispatch_bindings":
-            let limit = args["limit"]?.intValue ?? 20
-            let privacy: DispatchDiagnosticPrivacy = args["include_sensitive"]?.boolValue == true ? .raw : .redacted
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: DispatchLearningInspector.bindingsPayload(
-                    store: dispatchLearningStore,
-                    limit: limit,
-                    privacy: privacy
-                ),
-                isError: false
-            )
-
-        case "dispatch_replay_fixtures":
-            let limit = args["limit"]?.intValue ?? 20
-            let failuresOnly = args["failures_only"]?.boolValue ?? true
-            let privacy: DispatchDiagnosticPrivacy = args["include_sensitive"]?.boolValue == true ? .raw : .redacted
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: DispatchRouteReplayFixtureBuilder.payload(
-                    from: dispatchLearningStore.recentLogs(limit: min(max(limit, 1), 100)),
-                    failuresOnly: failuresOnly,
-                    privacy: privacy
-                ),
-                isError: false
-            )
-
-        default:
-            return WorkspaceToolCallResult(
-                toolName: tool,
-                payload: .object(["message": .string("Unknown write tool: \(tool)")]),
-                isError: true
-            )
-        }
-
-        let result = await executor.execute(action)
-        return WorkspaceToolCallResult(
-            toolName: tool,
-            payload: .object([
-                "status": .string(result.success ? "success" : "failed"),
-                "summary": .string(result.summary),
-                "detail": result.detail.map { .string($0) } ?? .null
-            ]),
-            isError: !result.success
-        )
     }
 
     func requestRuntimePermissions() {
@@ -11244,6 +10678,11 @@ final class AppState {
             appState: self,
             route: WebNavigationRoute(screen: "settings", section: "labs")
         )
+    }
+
+    func resetBottomPillPosition() {
+        settingsManager.bottomPillPosition = BottomPillGeometry.defaultPosition
+        indicatorRouter?.syncNow()
     }
 
     /// Selection half of `showSettingsFromCommand()`: keeps an open Settings
@@ -11961,24 +11400,91 @@ final class AppState {
         refreshPendingDeliveryRecovery()
     }
 
-    private func presentUnconfirmedDelivery(_ outcome: PasteManager.DeliveryOutcome) {
-        notchCoordinator.showNotice(.init(
-            title: "Dictation saved",
-            detail: outcome.copiedToClipboard
-                ? "Paste unconfirmed · \(recoveryPasteKeys()) if needed."
-                : "Paste unconfirmed · Open History to copy.",
-            icon: "doc.on.clipboard"
-        ), timeout: .seconds(6))
+    private func makePasteRecoveryContext(
+        text: String?,
+        entryID: UUID?,
+        reason: PasteRecoveryContext.Reason,
+        copiedToClipboard: Bool
+    ) -> PasteRecoveryContext? {
+        let resolvedText: String? = {
+            if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
+            }
+            if let entryID, let entry = dataStore.dictationEntry(id: entryID) {
+                let candidate = entry.deliveredText ?? entry.text
+                if !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return candidate
+                }
+            }
+            if let pendingID = pendingDeliveryRecoveryID, let entry = dataStore.dictationEntry(id: pendingID) {
+                let candidate = entry.deliveredText ?? entry.text
+                if !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return candidate
+                }
+            }
+            return latestReusableDictation?.text
+        }()
+        guard let resolvedText, !resolvedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let holdDeadline: Date? = pasteManager.recoveryClipboardHoldRemaining.map { remaining in
+            let seconds = Double(remaining.components.seconds)
+                + Double(remaining.components.attoseconds) / 1e18
+            return Date().addingTimeInterval(max(0, seconds))
+        }
+        let onClipboard = copiedToClipboard && pasteManager.recoveryCopyIsOnClipboard
+        return PasteRecoveryContext(
+            id: UUID(),
+            text: resolvedText,
+            entryID: entryID ?? pendingDeliveryRecoveryID,
+            reason: reason,
+            clipboardHoldDeadline: onClipboard ? holdDeadline : nil,
+            isCopiedToClipboard: onClipboard,
+            didUserExplicitlyCopy: false
+        )
+    }
+
+    private func presentUnconfirmedDelivery(
+        _ outcome: PasteManager.DeliveryOutcome,
+        text: String? = nil,
+        entryID: UUID? = nil
+    ) {
+        notchCoordinator.setPasteRecovery(
+            makePasteRecoveryContext(
+                text: text,
+                entryID: entryID,
+                reason: .unconfirmed,
+                copiedToClipboard: outcome.copiedToClipboard
+            )
+        )
+        notchCoordinator.showError(
+            outcome.copiedToClipboard
+                ? "Paste unconfirmed. Copied to clipboard — \(recoveryPasteKeys()) to paste."
+                : "Paste unconfirmed. Your dictation is saved.",
+            subtype: .paste
+        )
         if outcome.copiedToClipboard { showRecoveryPasteHint() }
     }
 
-    private func presentPastedButNotSent(copiedFallback: Bool) {
+    private func presentPastedButNotSent(
+        copiedFallback: Bool,
+        text: String? = nil,
+        entryID: UUID? = nil
+    ) {
+        notchCoordinator.setPasteRecovery(
+            makePasteRecoveryContext(
+                text: text,
+                entryID: entryID,
+                reason: .pastedNotSent,
+                copiedToClipboard: copiedFallback
+            )
+        )
         playAudioCue(.warning)
         notchCoordinator.showError(
             copiedFallback
                 ? "Text was pasted but not sent. \(recoveryPasteKeys()) pastes it again."
                 : "Text was pasted but not sent.",
-            subtype: .generic
+            subtype: .paste
         )
         if copiedFallback { showRecoveryPasteHint() }
     }
@@ -12004,11 +11510,56 @@ final class AppState {
     private func showRecoveryPasteHint() {
         if let remaining = pasteManager.recoveryClipboardHoldRemaining {
             cursorPasteHint.showClipboardHold(remaining: remaining) { [weak self] in
-                self?.pasteManager.recoveryClipboardWasPasted()
+                self?.handleRecoveryPastedFromKeyboard()
             }
         } else if pasteManager.recoveryCopyIsOnClipboard {
-            cursorPasteHint.show()
+            cursorPasteHint.show(timeout: .seconds(10)) { [weak self] in
+                self?.handleRecoveryPastedFromKeyboard()
+            }
         }
+    }
+
+    /// Permanently copies the active unconfirmed or failed dictation to the
+    /// clipboard and updates the pill in-place so the user can paste at leisure.
+    func copyActivePasteRecovery() {
+        let resolvedText: String? = {
+            if let text = notchCoordinator.activePasteRecovery?.text,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
+            }
+            if let id = pendingDeliveryRecoveryID,
+               let entry = dataStore.dictationEntry(id: id) {
+                let text = entry.deliveredText ?? entry.text
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return text
+                }
+            }
+            return latestReusableDictation?.text
+        }()
+        guard let resolvedText,
+              !resolvedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        guard pasteManager.copy(text: resolvedText) else { return }
+        notchCoordinator.markPasteRecoveryCopied()
+        playAudioCue(.success)
+        cursorPasteHint.show(timeout: .seconds(12)) { [weak self] in
+            self?.handleRecoveryPastedFromKeyboard()
+        }
+    }
+
+    func handleRecoveryPastedFromKeyboard() {
+        pasteManager.recoveryClipboardWasPasted()
+        if case .error(_, subtype: .paste) = notchCoordinator.state {
+            notchCoordinator.dismissErrorImmediately()
+        }
+        dismissPendingDictationRecovery()
+    }
+
+    func dismissPasteRecovery() {
+        cursorPasteHint.hide(animated: true)
+        notchCoordinator.dismissErrorImmediately()
+        dismissPendingDictationRecovery()
     }
 
     /// Explicit recovery always pastes once and never posts Return, regardless
@@ -12036,9 +11587,10 @@ final class AppState {
         guard let item = latestReusableDictation,
               finishingDictationStartedAt.map({ item.date >= $0 }) ?? true else { return }
         let entry = dataStore.dictationEntry(id: item.id)
+        let recoveredText = entry?.deliveredText ?? item.text
         let target = pasteManager.captureDeliveryTarget()
         let outcome = await pasteManager.deliverWithOutcome(
-            text: entry?.deliveredText ?? item.text,
+            text: recoveredText,
             copyToClipboard: settingsManager.copyToClipboardEnabled,
             autoPaste: true, autoSend: false, captureReceipt: false,
             targetApplication: target.application,
@@ -12074,9 +11626,13 @@ final class AppState {
         if outcome.verification.completesRecoveryPaste {
             notchCoordinator.showDone("Pasted again")
         } else if outcome.verification == .unverified {
-            presentUnconfirmedDelivery(outcome)
+            presentUnconfirmedDelivery(outcome, text: recoveredText, entryID: item.id)
         } else {
-            handlePasteFailurePresentation(copiedFallback: outcome.copiedToClipboard)
+            handlePasteFailurePresentation(
+                copiedFallback: outcome.copiedToClipboard,
+                text: recoveredText,
+                entryID: item.id
+            )
         }
     }
 
@@ -12215,9 +11771,6 @@ final class AppState {
     // MARK: - Dictation flow
 
     private func beginStartPreflight(mode: DictationMode, lockRequested: Bool = false) -> UUID {
-        // A reserved start owns the next capture: no command follow-up may
-        // open the mic under it.
-        cancelPendingCommandFollowUp()
         let id = UUID()
         activeStartPreflight = PendingStartPreflight(id: id, mode: mode, lockRequested: lockRequested)
         return id
@@ -12286,10 +11839,9 @@ final class AppState {
             onWarmSessionTeardownForTesting?()
         }
         syncHotkeyManagerAfterPreflightAbort()
-        // The start paused nothing it keeps: give the hot mic back (a command
-        // follow-up the start cancelled would otherwise have resumed it).
+        // The start paused nothing it keeps: give the hot mic back.
         if !isRecording, !isStartingRecording, !isFinishingCapture, !isRetryingDictation,
-           !isInCommandMode, commandFollowUpTask == nil, activeStartPreflight == nil {
+           !isInCommandMode, activeStartPreflight == nil {
             await resumeHotMicAfterDictation()
         }
     }
@@ -12313,6 +11865,20 @@ final class AppState {
 
     func startDictation(triggerUptime: TimeInterval? = nil) async {
         guard let reservation = reserveDictationStart(triggerUptime: triggerUptime) else { return }
+        await continueDictationStartAfterPreflightReservation(
+            preflightID: reservation.preflightID,
+            captureRequestedUptime: reservation.captureRequestedUptime
+        )
+    }
+
+    /// Starts hands-free (locked) dictation from an indicator click, or locks
+    /// an active hold-mode dictation capture already in flight.
+    func startHandsFreeDictationFromIndicator() async {
+        if isRecording || isStartingRecording || activeStartPreflight != nil {
+            await lockCurrentRecording()
+            return
+        }
+        guard let reservation = reserveDictationStart(triggerUptime: nil, lockRequested: true) else { return }
         await continueDictationStartAfterPreflightReservation(
             preflightID: reservation.preflightID,
             captureRequestedUptime: reservation.captureRequestedUptime
@@ -12349,7 +11915,8 @@ final class AppState {
     /// the start-check reservation. Nil when the start is rejected (already
     /// reported to the hotkey).
     private func reserveDictationStart(
-        triggerUptime: TimeInterval?
+        triggerUptime: TimeInterval?,
+        lockRequested: Bool = false
     ) -> (preflightID: UUID, captureRequestedUptime: TimeInterval)? {
         dismissNonBlockingErrorOnTriggerPress()
         unlockOverlayForUserTrigger()
@@ -12406,7 +11973,7 @@ final class AppState {
             syncHotkeyManagerForRejectedStart()
             return nil
         }
-        return (beginStartPreflight(mode: .dictation), captureRequestedUptime)
+        return (beginStartPreflight(mode: .dictation, lockRequested: lockRequested), captureRequestedUptime)
     }
 
     private func continueDictationStartAfterPreflightReservation(
@@ -12496,6 +12063,8 @@ final class AppState {
         notchTargetContextRefreshTask = nil
         preloadedHotContextTask?.cancel()
         preloadedHotContextTask = nil
+        preloadedColdContextTask?.cancel()
+        preloadedColdContextTask = nil
         cancelActiveRecipientExtraction()
         resetRecordingAudioFeedback()
         notchCoordinator.setTargetContext(
@@ -12668,6 +12237,8 @@ final class AppState {
             hotkeyManager.syncRecordingState(isActive: false, isLocked: false)
             preloadedHotContextTask?.cancel()
             preloadedHotContextTask = nil
+            preloadedColdContextTask?.cancel()
+            preloadedColdContextTask = nil
             notchTargetContextRefreshTask?.cancel()
             notchTargetContextRefreshTask = nil
             cancelActiveRecipientExtraction()
@@ -12700,6 +12271,8 @@ final class AppState {
 
         notchTargetContextRefreshTask?.cancel()
         preloadedHotContextTask?.cancel()
+        preloadedColdContextTask?.cancel()
+        preloadedColdContextTask = nil
         cancelActiveRecipientExtraction()
 
         // Preload the hot context once. The stop path awaits this same handle,
@@ -12774,21 +12347,42 @@ final class AppState {
             // that now, during speech, instead of on the stop→paste path.
             prewarmVocabularyBoostEngine()
 
-            // Recipient AX is a separately cancellable sibling of the hot
-            // preload. It is useful only for dictation and only when context
-            // metadata is enabled; memo and privacy-disabled captures never
-            // enter the focused-ancestor walk.
-            guard currentMode == .dictation,
-                  settingsManager.contextMetadataEnabled,
-                  let targetFingerprint = hot.targetFingerprint,
-                  let recipientTask = extractor.makeActiveRecipientExtractionTask(
-                      from: targetApplication,
-                      hot: hot
-                  ) else {
+            guard !Task.isCancelled, isRecording, currentMode == .dictation else {
                 return
             }
+
+            // Recipient AX runs first so the optional cold pane sweep does not
+            // contend on the same app's AX tree during speech.
+            let targetFingerprint = hot.targetFingerprint
+            let recipientTask = targetFingerprint != nil
+                ? extractor.makeActiveRecipientExtractionTask(
+                    from: targetApplication,
+                    hot: hot,
+                    knownFirstNames: contactNameStore.knownFirstNames
+                )
+                : nil
             let recipientTaskID = UUID()
-            activeRecipientContextTask = (recipientTaskID, recipientTask)
+            if let recipientTask {
+                activeRecipientContextTask = (recipientTaskID, recipientTask)
+            }
+
+            let hotSnapshot = hot
+            preloadedColdContextTask = Task.detached(priority: .utility) {
+                if let recipientTask {
+                    _ = await recipientTask.value
+                }
+                guard !Task.isCancelled else { return ContextExtractor.ColdContext() }
+                return await extractor.extractCold(
+                    from: targetApplication,
+                    bundleId: hotSnapshot.bundleId,
+                    windowTitle: hotSnapshot.windowTitle,
+                    browserURL: hotSnapshot.browserURL
+                )
+            }
+
+            guard let targetFingerprint, let recipientTask else {
+                return
+            }
             let recipient = await recipientTask.value
             if activeRecipientContextTask?.id == recipientTaskID {
                 activeRecipientContextTask = nil
@@ -12910,6 +12504,8 @@ final class AppState {
             activeLatencyLogger = latencyLogger
             let preloadHandle = preloadedHotContextTask
             preloadedHotContextTask = nil
+            let preloadColdHandle = preloadedColdContextTask
+            preloadedColdContextTask = nil
             // A late-resolving refresh must not repopulate screen terms after
             // the post-decode clear below.
             cancelActiveRecipientExtraction()
@@ -12920,6 +12516,7 @@ final class AppState {
             let result = try await dictationManager.stopAndTranscribe(
                 targetApplication: recordingTargetApplication,
                 preloadedHotContext: preloadHandle,
+                preloadedColdContext: preloadColdHandle,
                 activeRecipientContext: activeRecipientContext,
                 fallbackSelectedText: preselected,
                 fallbackSelectedRange: preselectedRange,
@@ -12940,12 +12537,14 @@ final class AppState {
                     self.notchCoordinator.setState(
                         .processing(progress: 0.05, stage: self.modelWaitStageLabel())
                     )
+                    self.beginModelWaitStatusObservation()
                 },
                 onModelWaitEnded: { [weak self] in
                     guard let self,
                           !self.isRecording,
                           !self.isStartingRecording,
                           (dictationID == nil || self.activeDictationID == dictationID) else { return }
+                    self.endModelWaitStatusObservation()
                     self.notchCoordinator.setState(
                         .processing(progress: 0.15, stage: "Transcribing…")
                     )
@@ -13012,6 +12611,7 @@ final class AppState {
             }
             presentCaptureDropoutNoticeIfNeeded()
         } catch is CancellationError {
+            endModelWaitStatusObservation()
             liveFieldStreaming.cancelSession(dictationID: activeDictationID)
             session?.transition(to: .cancelled)
             if screenContextBiasSession.end(ifGeneration: screenBiasGeneration) {
@@ -13027,6 +12627,7 @@ final class AppState {
             activeDictationID = nil
             activeDictationAuthSessionID = nil
         } catch {
+            endModelWaitStatusObservation()
             liveFieldStreaming.cancelSession(dictationID: activeDictationID)
             session?.transition(to: .failed)
             if screenContextBiasSession.end(ifGeneration: screenBiasGeneration) {
@@ -13330,9 +12931,11 @@ final class AppState {
                     self.notchCoordinator.setState(
                         .processing(progress: 0.05, stage: self.modelWaitStageLabel())
                     )
+                    self.beginModelWaitStatusObservation()
                 },
                 onModelWaitEnded: { [weak self] in
                     guard let self, !self.isRecording, !self.isStartingRecording else { return }
+                    self.endModelWaitStatusObservation()
                     self.notchCoordinator.setState(
                         .processing(progress: 0.15, stage: "Transcribing…")
                     )
@@ -13366,10 +12969,12 @@ final class AppState {
                 deliveryTarget: deliveryTarget
             )
         } catch is CancellationError {
+            endModelWaitStatusObservation()
             _ = activeLatencyLogger?.finish(outcome: "cancelled")
             activeLatencyLogger = nil
             notchCoordinator.setState(.idle)
         } catch {
+            endModelWaitStatusObservation()
             if Self.isAuthSessionSuperseded(
                 startingSessionID: capture.authSessionID,
                 currentSessionID: authManager.activeSessionID
@@ -13543,6 +13148,8 @@ final class AppState {
         notchTargetContextRefreshTask = nil
         preloadedHotContextTask?.cancel()
         preloadedHotContextTask = nil
+        preloadedColdContextTask?.cancel()
+        preloadedColdContextTask = nil
         cancelActiveRecipientExtraction()
 
         currentMode = .memo
@@ -13645,6 +13252,8 @@ final class AppState {
             hotkeyManager.syncRecordingState(isActive: false, isLocked: false)
             preloadedHotContextTask?.cancel()
             preloadedHotContextTask = nil
+            preloadedColdContextTask?.cancel()
+            preloadedColdContextTask = nil
             notchTargetContextRefreshTask?.cancel()
             notchTargetContextRefreshTask = nil
             cancelActiveRecipientExtraction()
@@ -13715,6 +13324,8 @@ final class AppState {
             )
             let preloadHandle = preloadedHotContextTask
             preloadedHotContextTask = nil
+            preloadedColdContextTask?.cancel()
+            preloadedColdContextTask = nil
             cancelActiveRecipientExtraction()
             notchTargetContextRefreshTask?.cancel()
             notchTargetContextRefreshTask = nil
@@ -14083,11 +13694,7 @@ final class AppState {
             isInCommandMode
             || currentMode == .command
             || activeCommandID != nil
-            || commandRouter.isProcessing
             || isCommandPresentationVisible
-
-        commandRouter.cancelCurrentCommand()
-        cancelPendingCommandFollowUp()
 
         activeCommandID = nil
 
@@ -14160,8 +13767,6 @@ final class AppState {
         if !settingsManager.lowLatencyMode {
             audioRecorder.teardownWarmSession()
         }
-        commandRouter.cancelCurrentCommand()
-        cancelPendingCommandFollowUp()
         invalidateSelectionTransformFollowUps(hideCursorHint: true)
         guard isRecording || isStartingRecording || isFinishingCapture else {
             cancelSpeculativeTriggerOverlayIfNeeded(ignoringActivePreflight: true)
@@ -14250,6 +13855,8 @@ final class AppState {
         notchTargetContextRefreshTask = nil
         preloadedHotContextTask?.cancel()
         preloadedHotContextTask = nil
+        preloadedColdContextTask?.cancel()
+        preloadedColdContextTask = nil
         cancelActiveRecipientExtraction()
         screenContextBiasSession.begin()
         prewarmVocabularyBoostEngine()
@@ -15019,6 +14626,14 @@ final class AppState {
                     return
                 }
                 let copied = pasteManager.copy(text: deliveryText)
+                notchCoordinator.setPasteRecovery(
+                    makePasteRecoveryContext(
+                        text: deliveryText,
+                        entryID: entry.id,
+                        reason: .couldNotPaste,
+                        copiedToClipboard: copied
+                    )
+                )
                 notchCoordinator.showError(copied
                     ? "Could not save history. Transcript copied — ⌘V to paste."
                     : "Could not save history or copy the transcript.", subtype: .paste)
@@ -15285,6 +14900,7 @@ final class AppState {
             recordingURL: result.recordingURL,
             audioRetentionAllowed: shouldPersistAudio
         )
+        whisperRecipientMatchIfRepaired(rawTranscript: result.rawTranscript, finalText: finalText, context: result.contextPacket)
 
         let progressEvents = statsTracker.record(wordCount: wordCount)
         streakTracker.recordDictation()
@@ -15353,7 +14969,7 @@ final class AppState {
         }
 
         if deliveryOutcome.verification == .unverified {
-            presentUnconfirmedDelivery(deliveryOutcome)
+            presentUnconfirmedDelivery(deliveryOutcome, text: deliveryText, entryID: entry.id)
         } else if delivered {
             let completionMessage: String
             if shouldPaste {
@@ -15433,9 +15049,9 @@ final class AppState {
                 properties: properties
             )
             if shouldSend && textWasDelivered && !textWasSent {
-                presentPastedButNotSent(copiedFallback: copiedFallback)
+                presentPastedButNotSent(copiedFallback: copiedFallback, text: deliveryText, entryID: entry.id)
             } else {
-                handlePasteFailurePresentation(copiedFallback: copiedFallback)
+                handlePasteFailurePresentation(copiedFallback: copiedFallback, text: deliveryText, entryID: entry.id)
             }
         }
 
@@ -15963,7 +15579,6 @@ final class AppState {
         // stops at its next step (cancelled first, so a start waiting on it
         // wakes at once).
         _ = cancelStartPreflightIfPending()
-        cancelPendingCommandFollowUp()
         activeInterruptedCaptureRecoveryTask?.task.cancel()
         if isRecording || isStartingRecording || isFinishingCapture {
             await cancelRecording(reason: "workspace_clear", shouldTrackCancellation: false)
@@ -16038,37 +15653,6 @@ final class AppState {
             activeCaptureRecoveryID = nil
             activeCaptureShouldPersistAudio = nil
             hasUnreadableActiveCaptureRecovery = true
-        }
-    }
-
-    func uploadWorkspaceToCloud(enableBackgroundSync: Bool = true) async {
-        guard AppFeatureVisibility.cloudSync else {
-            settingsManager.workspaceCloudUploadEnabled = false
-            workspaceCloudUploadState = .idle(lastSyncedAt: Defaults[.workspaceCloudTextLastSyncedAt])
-            return
-        }
-        guard subscriptionAccess.snapshot.hasUnlimitedAccess else {
-            workspaceCloudUploadState = .failed("Workspace cloud sync requires Pro or an active trial.")
-            return
-        }
-        await workspaceSyncEngine.uploadWorkspaceTextToCloud(enableBackgroundSync: enableBackgroundSync)
-    }
-
-    func deleteWorkspaceCloudData() async {
-        let wasCloudUploadEnabled = settingsManager.workspaceCloudUploadEnabled
-        settingsManager.workspaceCloudUploadEnabled = false
-        workspaceCloudUploadState = .deleting
-        let result = await convexClient.deleteWorkspaceCloudData()
-        switch result {
-        case .success(let deleted):
-            Defaults[.workspaceCloudTextLastSyncedAt] = nil
-            workspaceCloudUploadState = .deleted(
-                deletedCount: deleted.dictations + deleted.memos + deleted.meetings,
-                deletedAt: Date()
-            )
-        case .failure(let error):
-            settingsManager.workspaceCloudUploadEnabled = wasCloudUploadEnabled
-            workspaceCloudUploadState = .failed(error.localizedDescription)
         }
     }
 
@@ -18294,7 +17878,7 @@ final class AppState {
                 cursorPasteHint.showConfirmation("Pasted")
             }
         } else {
-            handlePasteFailurePresentation(copiedFallback: outcome.copiedToClipboard)
+            handlePasteFailurePresentation(copiedFallback: outcome.copiedToClipboard, text: text, entryID: nil)
         }
     }
 
@@ -18353,36 +17937,45 @@ final class AppState {
         return pasteManager.copy(text: text)
     }
 
-    private func handlePasteFailurePresentation(copiedFallback: Bool) {
+    private func handlePasteFailurePresentation(
+        copiedFallback: Bool,
+        text: String? = nil,
+        entryID: UUID? = nil
+    ) {
+        let reason: PasteRecoveryContext.Reason = switch pasteManager.lastDeliveryFailure {
+        case .accessibilityPermissionStale: .accessibilityExpired
+        case .accessibilityPermissionRequired: .accessibilityNeeded
+        case .partialDelivery: .partialDelivery
+        default: .couldNotPaste
+        }
+        notchCoordinator.setPasteRecovery(
+            makePasteRecoveryContext(
+                text: text,
+                entryID: entryID,
+                reason: reason,
+                copiedToClipboard: copiedFallback
+            )
+        )
         if pasteManager.lastDeliveryFailure == .partialDelivery {
-            notchCoordinator.showNotice(.init(
-                title: "Dictation saved",
-                detail: copiedFallback
+            playAudioCue(.warning)
+            notchCoordinator.showError(
+                copiedFallback
                     ? "Part may already be pasted. Check before pasting the clipboard copy."
                     : "Part may already be pasted. Full text is in History.",
-                icon: "doc.on.clipboard"
-            ), timeout: .seconds(8))
+                subtype: .paste
+            )
             return
         }
-        // The copy may already be gone (hold expired or the user copied), so
-        // only offer ⌘V while it is actually on the clipboard.
-        let copyStillOnClipboard = copiedFallback && pasteManager.recoveryCopyIsOnClipboard
         switch DictationDeliveryFailurePolicy.presentation(
             copiedFallback: copiedFallback,
             recoverableIssueNoticesEnabled: settingsManager.recoverableDictationIssueNoticesEnabled,
             failureNeedsUserAction: pasteManager.lastDeliveryFailure?.needsUserAction ?? false
         ) {
         case .copiedFallbackNotice:
-            notchCoordinator.showNotice(
-                NotchOverlayState.Notice(
-                    title: copyStillOnClipboard && pasteManager.recoveryClipboardHoldRemaining == nil
-                        ? "Copied to clipboard" : "Dictation saved",
-                    detail: copyStillOnClipboard
-                        ? "Press \(recoveryPasteKeys()) to paste."
-                        : "Press \(historyPasteKeys()) to paste it, or find it in History.",
-                    icon: "doc.on.clipboard"
-                ),
-                timeout: .seconds(6)
+            playAudioCue(.warning)
+            notchCoordinator.showError(
+                copiedFallbackPasteFailureMessage(),
+                subtype: .paste
             )
             showRecoveryPasteHint()
 
@@ -18397,6 +17990,283 @@ final class AppState {
         case .blockingIssue:
             playAudioCue(.error)
             notchCoordinator.showError(pasteFailureMessage(), subtype: .paste)
+        }
+    }
+
+    // MARK: - Smart model switching & buffering status
+
+    func fallbackDictationModelOption(excluding targetID: String? = nil) -> ModelSwitchFallbackOption? {
+        let excluded = targetID ?? modelRegistry.active?.id ?? ""
+        if let captureFallback = dictationManager.currentFallbackModelOption,
+           captureFallback.id != excluded {
+            return captureFallback
+        }
+        return modelRegistry.bestFallbackModel(
+            excluding: excluded,
+            preferredID: dictationManager.currentCaptureModelID
+        )
+    }
+
+    func activeModelDownloadTarget() -> (id: String, name: String, isDownloaded: Bool, sizeLabel: String)? {
+        guard let active = modelRegistry.active else { return nil }
+        return (
+            id: active.id,
+            name: ModelSwitchPolicy.cleanName(active.displayName),
+            isDownloaded: active.isDownloaded || !active.requiresDownload,
+            sizeLabel: ModelSwitchPolicy.formattedSize(bytes: active.downloadSizeBytes)
+        )
+    }
+
+    @discardableResult
+    func switchModelFromIndicator(to id: String) -> Bool {
+        let previousCaptureID = dictationManager.currentCaptureModelID ?? modelRegistry.active?.id
+        let assessment = modelRegistry.assessSwitch(to: id, preferredFallbackID: previousCaptureID)
+        let recordingActive = isRecording || isStartingRecording
+
+        switch assessment {
+        case .alreadyActiveReady:
+            if !recordingActive {
+                if case .error(_, subtype: .model) = notchCoordinator.state {
+                    notchCoordinator.dismissErrorImmediately()
+                } else {
+                    notchCoordinator.clearModelStatus()
+                }
+            }
+            return true
+
+        case .instantReady(let targetID, _):
+            if recordingActive, let model = modelRegistry.all.first(where: { $0.id == targetID }) {
+                dictationManager.switchCaptureModelIfRecording(to: model)
+            } else if dictationManager.isWaitingForModelAtStop {
+                dictationManager.requestFallbackTranscriber(id: targetID)
+            }
+            modelRegistry.select(id: targetID, persistSelection: true, cancellingDownload: true)
+            if case .error(_, subtype: .model) = notchCoordinator.state {
+                notchCoordinator.dismissErrorImmediately()
+                if canRetryLastFailedDictation {
+                    Task { await self.retryLastFailedDictation() }
+                }
+            } else {
+                notchCoordinator.clearModelStatus()
+            }
+            return true
+
+        case .needsWarmLoad(let targetID, let targetName, _):
+            if recordingActive {
+                if let model = modelRegistry.all.first(where: { $0.id == targetID }) {
+                    dictationManager.switchCaptureModelIfRecording(to: model)
+                }
+                modelRegistry.select(id: targetID, persistSelection: true, cancellingDownload: true)
+                notchCoordinator.setModelStatus(
+                    PillModelStatus(
+                        id: UUID(),
+                        kind: .warmingWhileListening(modelID: targetID, modelName: targetName)
+                    ),
+                    autoDismissAfter: .seconds(3.5)
+                )
+            } else {
+                if dictationManager.isWaitingForModelAtStop {
+                    dictationManager.requestFallbackTranscriber(id: targetID)
+                }
+                modelRegistry.select(id: targetID, persistSelection: true, cancellingDownload: true)
+                if case .error(_, subtype: .model) = notchCoordinator.state {
+                    notchCoordinator.dismissErrorImmediately()
+                    if canRetryLastFailedDictation {
+                        Task { await self.retryLastFailedDictation() }
+                    }
+                }
+            }
+            return true
+
+        case .needsDownload(let targetID, let targetName, _, let sizeLabel, let fallback):
+            if !recordingActive, case .error(_, subtype: .model) = notchCoordinator.state {
+                notchCoordinator.dismissErrorImmediately()
+            }
+            notchCoordinator.setModelStatus(
+                PillModelStatus(
+                    id: UUID(),
+                    kind: .needsDownload(
+                        modelID: targetID,
+                        modelName: targetName,
+                        sizeLabel: sizeLabel,
+                        duringRecording: recordingActive,
+                        fallback: fallback
+                    )
+                )
+            )
+            return true
+
+        case .insufficientDiskSpace(_, let targetName, let message, let fallback):
+            if !recordingActive, case .error(_, subtype: .model) = notchCoordinator.state {
+                notchCoordinator.dismissErrorImmediately()
+            }
+            notchCoordinator.setModelStatus(
+                PillModelStatus(
+                    id: UUID(),
+                    kind: .unavailable(
+                        modelName: targetName,
+                        detail: message,
+                        fallback: fallback
+                    )
+                )
+            )
+            return true
+
+        case .alreadyPreparing(let targetID, let targetName, let isDownloading, let progress):
+            if !recordingActive, case .error(_, subtype: .model) = notchCoordinator.state {
+                notchCoordinator.dismissErrorImmediately()
+            }
+            if dictationManager.isWaitingForModelAtStop || isDownloading {
+                let fallback = fallbackDictationModelOption(excluding: targetID)
+                notchCoordinator.setModelStatus(
+                    PillModelStatus(
+                        id: UUID(),
+                        kind: .bufferingAtStop(
+                            modelID: targetID,
+                            modelName: targetName,
+                            isDownloading: isDownloading,
+                            progress: progress,
+                            fallback: fallback
+                        )
+                    )
+                )
+            } else if recordingActive {
+                notchCoordinator.setModelStatus(
+                    PillModelStatus(
+                        id: UUID(),
+                        kind: .warmingWhileListening(modelID: targetID, modelName: targetName)
+                    ),
+                    autoDismissAfter: .seconds(3.5)
+                )
+            }
+            return true
+
+        case .unknown:
+            return false
+        }
+    }
+
+    func confirmModelDownloadFromIndicator(id: String) {
+        let previousCaptureID = dictationManager.currentCaptureModelID ?? modelRegistry.active?.id
+        let assessment = modelRegistry.assessSwitch(to: id, preferredFallbackID: previousCaptureID)
+        if case .insufficientDiskSpace(_, let name, let msg, let fallback) = assessment {
+            notchCoordinator.setModelStatus(
+                PillModelStatus(
+                    id: UUID(),
+                    kind: .unavailable(modelName: name, detail: msg, fallback: fallback)
+                )
+            )
+            return
+        }
+        guard let model = modelRegistry.all.first(where: { $0.id == id }) else { return }
+        let cleanName = ModelSwitchPolicy.cleanName(model.displayName)
+        if isRecording || isStartingRecording {
+            // Keep capture pinned on the current warm model while the new model downloads.
+            let currentName = dictationManager.currentCaptureModelID
+                .flatMap { cid in modelRegistry.all.first(where: { $0.id == cid }) }
+                .map { ModelSwitchPolicy.cleanName($0.displayName) }
+                ?? modelRegistry.active.map { ModelSwitchPolicy.cleanName($0.displayName) }
+            modelRegistry.select(id: id, persistSelection: true, cancellingDownload: true)
+            Task { [weak self] in
+                try? await self?.modelRegistry.prepareActive(source: .settings)
+            }
+            notchCoordinator.setModelStatus(
+                PillModelStatus(
+                    id: UUID(),
+                    kind: .downloadingForNext(
+                        modelID: id,
+                        modelName: cleanName,
+                        progress: nil,
+                        currentModelName: currentName
+                    )
+                ),
+                autoDismissAfter: .seconds(3.5)
+            )
+        } else {
+            modelRegistry.select(id: id, persistSelection: true, cancellingDownload: true)
+            if case .error(_, subtype: .model) = notchCoordinator.state {
+                notchCoordinator.dismissErrorImmediately()
+            }
+            notchCoordinator.clearModelStatus()
+            Task { [weak self] in
+                try? await self?.modelRegistry.prepareActive(source: .settings)
+            }
+        }
+    }
+
+    func useFallbackModelFromIndicator(id: String, retryPendingAudio: Bool) {
+        endModelWaitStatusObservation()
+        notchCoordinator.clearModelStatus()
+        if dictationManager.isWaitingForModelAtStop {
+            dictationManager.requestFallbackTranscriber(id: id)
+            modelRegistry.select(id: id, persistSelection: true, cancellingDownload: true)
+            return
+        }
+        modelRegistry.select(id: id, persistSelection: true, cancellingDownload: true)
+        if case .error(_, subtype: .model) = notchCoordinator.state {
+            notchCoordinator.dismissErrorImmediately()
+        }
+        if retryPendingAudio && canRetryLastFailedDictation {
+            Task { await self.retryLastFailedDictation() }
+        }
+    }
+
+    private func beginModelWaitStatusObservation() {
+        modelWaitStatusRevealTask?.cancel()
+        modelWaitStatusRevealTask = nil
+        modelWaitStatusProgressTask?.cancel()
+        modelWaitStatusProgressTask = nil
+
+        modelWaitStatusRevealTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self,
+                  !Task.isCancelled,
+                  self.dictationManager.isWaitingForModelAtStop else {
+                return
+            }
+            let statusID = UUID()
+            let publish: @MainActor () -> Void = { [weak self] in
+                guard let self,
+                      self.dictationManager.isWaitingForModelAtStop,
+                      let activeModel = self.modelRegistry.active else {
+                    return
+                }
+                let isDownloading = self.modelRegistry.isActivelyDownloadingFiles
+                let progress: Double? = isDownloading ? self.modelRegistry.downloadProgress : nil
+                let fallback = self.fallbackDictationModelOption(excluding: activeModel.id)
+                self.notchCoordinator.setModelStatus(
+                    PillModelStatus(
+                        id: statusID,
+                        kind: .bufferingAtStop(
+                            modelID: activeModel.id,
+                            modelName: ModelSwitchPolicy.cleanName(activeModel.displayName),
+                            isDownloading: isDownloading,
+                            progress: progress,
+                            fallback: fallback
+                        )
+                    )
+                )
+            }
+            publish()
+            self.modelWaitStatusProgressTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let self, !Task.isCancelled, self.dictationManager.isWaitingForModelAtStop else {
+                        return
+                    }
+                    publish()
+                }
+            }
+        }
+    }
+
+    private func endModelWaitStatusObservation() {
+        modelWaitStatusRevealTask?.cancel()
+        modelWaitStatusRevealTask = nil
+        modelWaitStatusProgressTask?.cancel()
+        modelWaitStatusProgressTask = nil
+        if case .bufferingAtStop = notchCoordinator.activeModelStatus?.kind {
+            notchCoordinator.clearModelStatus()
         }
     }
 
@@ -18487,6 +18357,7 @@ final class AppState {
         pipeline.polishSettings = settingsManager.dictationPolishSettings
         pipeline.language = settingsManager.transcriptionLanguage
         pipeline.dictionaryTerms = dictionaryStore.knownWrittenForms()
+        pipeline.aiDictionaryTerms = dictionaryStore.cloudDictionaryTerms(limit: 50)
         pipeline.finishingBudget = settingsManager.dictationFinishingMode.budget
         pipeline.expectedSessionID = expectedSessionID
         if settingsManager.aiDictationCleanupEnabled && aiMode != .offline {

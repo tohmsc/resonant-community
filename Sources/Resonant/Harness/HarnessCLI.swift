@@ -81,7 +81,6 @@ enum HarnessCLI {
             DictationE2EHarnessSuite(),
             MeetingsHarnessSuite(),
             WorkspaceFeaturesHarnessSuite(),
-            DispatchHarnessSuite(),
             APIMCPWebUIHarnessSuite(),
         ]
     }
@@ -98,6 +97,8 @@ enum HarnessCLI {
                 return try await runSuites(args: Array(subArgs.dropFirst()))
             case "probe":
                 return try await runProbe(args: Array(subArgs.dropFirst()))
+            case "telemetry-check":
+                return try await runTelemetryCheck(args: Array(subArgs.dropFirst()))
             default:
                 fputs("Unknown --test-harness subcommand: \(subcommand)\n", stderr)
                 return 2
@@ -338,6 +339,91 @@ enum HarnessCLI {
             autoPunctuation: punctuation
         )
         try writeJSONToStdout(result)
+        return 0
+    }
+
+    private struct TelemetryCheckReport: Encodable {
+        let appEnvironment: String
+        let bundleIdentifier: String
+        let appVersion: String
+        let buildNumber: String
+        let installId: String
+        let postHogKeyPresent: Bool
+        let postHogConfigured: Bool
+        let postHogHost: String
+        let sentryDSNPresent: Bool
+        let sentryConfigured: Bool
+        let sentryEnvironment: String
+        let sentryProject: String?
+        let analyticsEnabled: Bool
+        let extendedTelemetryEnabled: Bool
+        let crashDiagnosticsEnabled: Bool
+        let hipaaMode: Bool
+        let localTelemetryMirrorEnabled: Bool
+        let localTelemetryDirectory: String
+        let dictationLatencyLoggingEnabled: Bool
+        let selfTestSent: Bool
+        let localMirrorVerified: Bool
+    }
+
+    private static func runTelemetryCheck(args: [String]) async throws -> Int32 {
+        let shouldSend = args.contains("--send")
+        let environment = AppRuntime.appEnvironment
+        if shouldSend && environment != .development {
+            fputs("Error: --send is only permitted in development builds.\n", stderr)
+            return 2
+        }
+
+        let settings = SettingsManager.shared
+        let analytics = AnalyticsManager.shared
+        let sentry = SentryManager.shared
+        let mirror = LocalTelemetryMirror.shared
+
+        var selfTestSent = false
+        var localMirrorVerified = false
+
+        if shouldSend {
+            sentry.syncConfiguration(userId: settings.userId, email: nil)
+            analytics.setup()
+            analytics.capture("dev_telemetry_self_test", properties: [
+                "self_test": true,
+                "source": "HarnessCLI",
+            ])
+            analytics.flush()
+            let sentrySent = sentry.captureDevSelfTestEvent()
+            mirror.flush()
+            selfTestSent = analytics.isPostHogConfigured || sentrySent
+
+            let mirrorFileURL = mirror.currentLogFileURL(environment: environment)
+            if let content = try? String(contentsOf: mirrorFileURL, encoding: .utf8) {
+                localMirrorVerified = content.contains("\"dev_telemetry_self_test\"")
+            }
+        }
+
+        let report = TelemetryCheckReport(
+            appEnvironment: environment.rawValue,
+            bundleIdentifier: AppRuntime.bundleIdentifier,
+            appVersion: AppRuntime.appVersion,
+            buildNumber: AppRuntime.buildNumber,
+            installId: AnalyticsIdentity.installID(),
+            postHogKeyPresent: AnalyticsManager.hasConfiguredAPIKey,
+            postHogConfigured: analytics.isPostHogConfigured,
+            postHogHost: AnalyticsManager.effectiveHost,
+            sentryDSNPresent: SentryManager.hasConfiguredDSN,
+            sentryConfigured: sentry.isSentryConfigured,
+            sentryEnvironment: environment.sentryEnvironmentName,
+            sentryProject: SentryManager.configuredProject,
+            analyticsEnabled: settings.analyticsEnabled,
+            extendedTelemetryEnabled: settings.effectiveExtendedTelemetryEnabled,
+            crashDiagnosticsEnabled: settings.crashDiagnosticsEnabled,
+            hipaaMode: settings.hipaaMode,
+            localTelemetryMirrorEnabled: mirror.isEnabledForCurrentRuntime(hipaaMode: settings.hipaaMode),
+            localTelemetryDirectory: mirror.directoryURL.path,
+            dictationLatencyLoggingEnabled: DictationLatencyLogger.isLoggingEnabled,
+            selfTestSent: selfTestSent,
+            localMirrorVerified: localMirrorVerified
+        )
+        try writeJSONToStdout(report)
         return 0
     }
 

@@ -31,7 +31,7 @@ enum ScreenNameSpellingRepair {
     /// counts as crowded and only direct names stay writable.
     private static let maxBackgroundPeople = 6
     private static let directSources: Set<EvidenceSource> = [
-        .focusedField, .selectedText, .windowTitle,
+        .focusedField, .selectedText, .windowTitle, .activePane,
     ]
 
     static func repair(
@@ -44,31 +44,42 @@ enum ScreenNameSpellingRepair {
         let words = screenNameWords(from: packet)
         guard !words.targets.isEmpty else { return (text, 0) }
 
+        let merged = repairMergedSplitNames(
+            text,
+            targetWords: words.targets,
+            allParts: words.all,
+            targetNames: words.targetNames,
+            maxReplacements: maxReplacements,
+            protectedValues: protectedValues
+        )
+        let working = merged.text
+        let remainingBudget = maxReplacements - merged.count
+        guard remainingBudget > 0 else { return (working, merged.count) }
+
         // Every visible name word vetoes and disambiguates, but only target
         // words may be written: a crowded screen's background names can block
         // a swap, never cause one.
         let targetSet = Set(words.targets.map(folded))
-        let partKeys = words.all.map { (part: $0, folded: folded($0), key: soundKey($0)) }
+        let partKeys = words.all.map {
+            (part: $0, folded: folded($0), key: soundKey($0))
+        }
         let foldedParts = Set(partKeys.map(\.folded))
-        let fullRange = NSRange(text.startIndex..., in: text)
-        let protectedRanges = protectedRanges(in: text, values: protectedValues)
+        let fullRange = NSRange(working.startIndex..., in: working)
+        let protectedRanges = protectedRanges(in: working, values: protectedValues)
         var replacements: [(range: Range<String.Index>, value: String)] = []
 
-        for match in titleCaseTokenRegex.matches(in: text, range: fullRange) {
-            guard replacements.count < maxReplacements else { break }
+        for match in titleCaseTokenRegex.matches(in: working, range: fullRange) {
+            guard replacements.count < remainingBudget else { break }
             guard !protectedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else {
                 continue
             }
-            guard let range = Range(match.range, in: text) else { continue }
-            let token = String(text[range])
+            guard let range = Range(match.range, in: working) else { continue }
+            let token = String(working[range])
             let foldedToken = folded(token)
             guard !foldedParts.contains(foldedToken) else { continue }
 
-            let key = soundKey(token)
             var candidates: [String] = []
-            for entry in partKeys where entry.key == key {
-                guard CorrectionDiffEngine.levenshtein(foldedToken, entry.folded) <= maxEditDistance
-                else { continue }
+            for entry in partKeys where phoneticallyMatches(token, entry.part) {
                 if !candidates.contains(where: { folded($0) == entry.folded }) {
                     candidates.append(entry.part)
                 }
@@ -76,15 +87,80 @@ enum ScreenNameSpellingRepair {
             guard candidates.count == 1, let replacement = candidates.first,
                   targetSet.contains(folded(replacement)) else { continue }
             guard followingNameIsOnScreen(
-                after: range, in: text, replacement: replacement, targetNames: words.targetNames
+                after: range, in: working, replacement: replacement, targetNames: words.targetNames
             ) else {
                 continue
             }
-            if isSentenceInitial(range, in: text),
-               !hasSentenceInitialNameEvidence(token: token, range: range, in: text) {
+            if isSentenceInitial(range, in: working),
+               !hasSentenceInitialNameEvidence(token: token, range: range, in: working) {
                 continue
             }
             replacements.append((range, replacement))
+        }
+
+        guard !replacements.isEmpty else { return (working, merged.count) }
+        var result = working
+        for replacement in replacements.reversed() {
+            result.replaceSubrange(replacement.range, with: replacement.value)
+        }
+        return (result, merged.count + replacements.count)
+    }
+
+    /// Repairs 2-token Title-Cased ASR splits like "Kai Lee" -> "Kylie" when
+    /// the joined name phonetically matches an unambiguous screen target.
+    private static func repairMergedSplitNames(
+        _ text: String,
+        targetWords: [String],
+        allParts: [String],
+        targetNames: [[String]],
+        maxReplacements: Int,
+        protectedValues: [String]
+    ) -> (text: String, count: Int) {
+        guard maxReplacements > 0, !targetWords.isEmpty, !text.isEmpty else { return (text, 0) }
+        let fullRange = NSRange(text.startIndex..., in: text)
+        let matches = splitNamePairRegex.matches(in: text, range: fullRange)
+        guard !matches.isEmpty else { return (text, 0) }
+
+        let protectedRanges = protectedRanges(in: text, values: protectedValues)
+        let foldedAll = Set(allParts.map(folded))
+        var replacements: [(range: Range<String.Index>, value: String)] = []
+
+        for match in matches {
+            guard replacements.count < maxReplacements else { break }
+            guard !protectedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
+                  let full = Range(match.range, in: text),
+                  let firstRange = Range(match.range(at: 1), in: text),
+                  let secondRange = Range(match.range(at: 2), in: text) else {
+                continue
+            }
+            let first = String(text[firstRange])
+            let second = String(text[secondRange])
+            // If both tokens already belong to a real multi-word screen name, keep them.
+            if foldedAll.contains(folded(first)) && foldedAll.contains(folded(second)) {
+                continue
+            }
+            if ContextEntityExtractor.isCommonDictionaryWord(first),
+               !ContextEntityExtractor.isFramedPersonalName(first) {
+                continue
+            }
+            let merged = first + second
+
+            let candidates = targetWords.filter { target in
+                target.count >= 4 && phoneticallyMatches(merged, target)
+            }
+            let unique = Set(candidates.map(folded))
+            guard unique.count == 1,
+                  let replacement = candidates.first,
+                  !SpellCheckSerialization.isSpelledCorrectly(replacement.lowercased(), language: "en"),
+                  followingNameIsOnScreen(
+                    after: full,
+                    in: text,
+                    replacement: replacement,
+                    targetNames: targetNames
+                  ) else {
+                continue
+            }
+            replacements.append((full, replacement))
         }
 
         guard !replacements.isEmpty else { return (text, 0) }
@@ -233,6 +309,70 @@ enum ScreenNameSpellingRepair {
         return key
     }
 
+    static func phoneticallyMatches(_ spoken: String, _ target: String) -> Bool {
+        let fSpoken = folded(spoken).filter(\.isLetter)
+        let fTarget = folded(target).filter(\.isLetter)
+        guard fSpoken.count >= 2, fTarget.count >= 2 else { return false }
+        let distance = CorrectionDiffEngine.levenshtein(fSpoken, fTarget)
+        if soundKey(spoken) == soundKey(target), distance <= maxEditDistance {
+            return true
+        }
+        guard fSpoken.count >= 4, fTarget.count >= 4,
+              distance <= 4,
+              initialSoundClass(fSpoken) == initialSoundClass(fTarget) else {
+            return false
+        }
+        if ContextEntityExtractor.isCommonDictionaryWord(fSpoken),
+           !ContextEntityExtractor.isFramedPersonalName(spoken) {
+            return false
+        }
+        return extendedPhoneticKey(fSpoken) == extendedPhoneticKey(fTarget)
+    }
+
+    static func initialSoundClass(_ foldedWord: String) -> Character {
+        if foldedWord.hasPrefix("kn") || foldedWord.hasPrefix("gn") { return "n" }
+        if foldedWord.hasPrefix("wr") { return "r" }
+        if foldedWord.hasPrefix("ph") { return "f" }
+        if foldedWord.hasPrefix("ps") { return "s" }
+        if foldedWord.hasPrefix("ge") || foldedWord.hasPrefix("gi") || foldedWord.hasPrefix("gy") || foldedWord.hasPrefix("j") {
+            return "j"
+        }
+        if foldedWord.hasPrefix("ch") && !foldedWord.hasPrefix("chr") { return "c" }
+        if foldedWord.hasPrefix("ce") || foldedWord.hasPrefix("ci") || foldedWord.hasPrefix("cy") || foldedWord.hasPrefix("s") || foldedWord.hasPrefix("z") {
+            return "s"
+        }
+        if foldedWord.hasPrefix("c") || foldedWord.hasPrefix("k") || foldedWord.hasPrefix("q") {
+            return "k"
+        }
+        if foldedWord.hasPrefix("v") || foldedWord.hasPrefix("f") { return "f" }
+        return foldedWord.first ?? " "
+    }
+
+    static func extendedPhoneticKey(_ word: String) -> String {
+        var text = folded(word).filter(\.isLetter)
+        if text == "sean" { return "shon" }
+        if text == "shawn" || text == "shaun" { return "shon" }
+        if text == "siobhan" || text == "shavon" || text == "shavonne" { return "shavon" }
+        if text.hasPrefix("geoff") { text = "jeff" + text.dropFirst(5) }
+        if text.hasPrefix("cait") || text.hasPrefix("kait") || text.hasPrefix("kate") {
+            text = "kait" + text.dropFirst(4)
+        } else if text.hasPrefix("chloe") || text.hasPrefix("khloe") || text.hasPrefix("kloe") {
+            text = "kloi" + text.dropFirst(text.hasPrefix("kloe") ? 4 : 5)
+        }
+        if text.hasPrefix("kn") || text.hasPrefix("gn") || text.hasPrefix("wr") {
+            text = String(text.dropFirst())
+        }
+        for (cluster, replacement) in [
+            ("kyleigh", "kaili"), ("kailee", "kaili"), ("kylee", "kaili"), ("kylie", "kaili"),
+            ("sch", "sh"), ("chr", "kr"), ("ph", "f"), ("ck", "k"), ("qu", "kw"),
+            ("gh", ""), ("ee", "i"), ("ea", "i"), ("ey", "i"), ("ie", "i"), ("ei", "i"),
+            ("ou", "u"), ("oo", "u"), ("lyn", "lin"),
+        ] {
+            text = text.replacingOccurrences(of: cluster, with: replacement)
+        }
+        return soundKey(text)
+    }
+
     private static func folded(_ value: String) -> String {
         value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
             .lowercased()
@@ -316,5 +456,9 @@ enum ScreenNameSpellingRepair {
 
     private static let followingTitleCaseWordRegex = try! NSRegularExpression(
         pattern: #"^[ \t]+(\p{Lu}[\p{Ll}\p{M}]+)(?![\p{L}\p{M}\p{N}\-])"#
+    )
+
+    private static let splitNamePairRegex = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{M}\p{N}'’\-])(\p{Lu}[\p{Ll}\p{M}]{1,19})[ \t]+(\p{Lu}[\p{Ll}\p{M}]{1,19})(?![\p{L}\p{M}\p{N}\-])"#
     )
 }

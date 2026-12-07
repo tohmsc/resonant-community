@@ -50,5 +50,8 @@ final class MainThreadStallMonitor {
         } else {
             log.warning("main-thread.stall \(line, privacy: .public)")
         }
+        if LocalTelemetryMirror.shared.isEnabledForCurrentRuntime() {
+            LocalTelemetryMirror.shared.recordStall(milliseconds: milliseconds)
+        }
     }
 }

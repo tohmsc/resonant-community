@@ -1226,6 +1226,136 @@ final class DirectAICleanupGuardTests: XCTestCase {
         XCTAssertTrue(prompt.contains("never answer questions"))
         XCTAssertTrue(prompt.contains("perspective"))
         XCTAssertTrue(prompt.contains("preamble"))
+        XCTAssertTrue(prompt.contains("never insert links"))
+    }
+
+    func testDirectAICleanupFiltersPromptInputsRejectsLeaksAndPreservesNik() async {
+        let hot = ContextExtractor.HotContext(
+            appName: "Brave Browser",
+            bundleId: "com.brave.browser",
+            windowTitle: "Sarah Chen — web.whatsapp.com/chat/123",
+            browserURL: "https://web.whatsapp.com/chat/123",
+            targetFingerprint: ContextTargetFingerprint(role: "AXTextArea", isSensitiveInput: false),
+            activeRecipient: ActiveRecipientContext(fullName: "Nik", firstName: "Nik", confidence: 0.96)
+        )
+        let cold = ContextExtractor.ColdContext(
+            visibleTextSnippets: ["Sarah Chen", "@support", "src/app/page.tsx"],
+            activePaneSnippets: ["Nik"]
+        )
+        let raw = "Hey Nick, I checked in general about tomorrow's meeting."
+        let packet = ContextPacketBuilder.build(transcript: raw, hot: hot, cold: cold)
+        let result = TranscriptionResult(
+            text: raw,
+            rawTranscript: raw,
+            duration: 4.0,
+            captureDiagnostics: nil,
+            recordingURL: nil,
+            selectedText: nil,
+            selectedRange: nil,
+            targetApp: hot.appName,
+            targetBundleId: hot.bundleId,
+            windowTitle: hot.windowTitle,
+            browserURL: hot.browserURL,
+            codeFileName: nil,
+            slackRecipient: nil,
+            focusedFieldContent: nil,
+            visibleTextSnippets: nil,
+            contextPacket: packet
+        )
+        let unrelatedDict = (0..<45).map { "CustomDictTerm\($0)" }
+        let inputs = DictationCleanupPipeline.directAICleanupInputs(
+            transcript: raw,
+            result: result,
+            confirmedDictionaryTerms: unrelatedDict
+        )
+
+        XCTAssertEqual(inputs.contextHint, "Brave Browser (chat)")
+        XCTAssertFalse(inputs.contextHint?.contains("whatsapp") ?? false)
+        XCTAssertFalse(inputs.contextHint?.contains("Sarah") ?? false)
+        XCTAssertEqual(inputs.preferredTerms.first, "Nik")
+        XCTAssertFalse(inputs.preferredTerms.contains(where: { $0.contains("web.whatsapp.com") || $0.contains("Sarah") || $0.contains("page.tsx") || $0.contains("@support") }))
+        XCTAssertTrue(inputs.forbiddenContextTerms.contains("Sarah Chen"))
+
+        // If AI hallucinates a URL or unspoken context entity, pipeline rejects and falls back.
+        var leakPipeline = makePipeline()
+        leakPipeline.dictionaryTerms = unrelatedDict
+        leakPipeline.directAICleanupProvider = { _, _, _ in
+            (text: "Hey Nick, I checked in general about tomorrow's meeting at web.whatsapp.com/chat/123.", engineLabel: "Apple Intelligence (On-device)")
+        }
+        let leakOutcome = await leakPipeline.resolve(transcript: raw, result: result, emailMode: .nonEmail)
+        XCTAssertEqual(leakOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(leakOutcome.cleanup.sanitizerRejectReason, "url-inserted")
+
+        var entityLeakPipeline = makePipeline()
+        entityLeakPipeline.dictionaryTerms = unrelatedDict
+        entityLeakPipeline.directAICleanupProvider = { _, _, _ in
+            (text: "Hey Nick, I checked with Sarah Chen in general about tomorrow's meeting.", engineLabel: "Apple Intelligence (On-device)")
+        }
+        let entityLeakOutcome = await entityLeakPipeline.resolve(transcript: raw, result: result, emailMode: .nonEmail)
+        XCTAssertEqual(entityLeakOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(entityLeakOutcome.cleanup.sanitizerRejectReason, "context-entity-inserted")
+
+        // If AI reverts "Nik" -> "Nick", post-AI repair restores "Nik".
+        var revertPipeline = makePipeline()
+        revertPipeline.directAICleanupProvider = { _, _, _ in
+            (text: "Hey Nick, are you free for tomorrow's meeting?", engineLabel: "Apple Intelligence (On-device)")
+        }
+        let revertOutcome = await revertPipeline.resolve(
+            transcript: "Hey Nik, are you free for tomorrow's meeting?",
+            result: result,
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(revertOutcome.cleanup.status, .accepted)
+        XCTAssertTrue(revertOutcome.text.hasPrefix("Hey Nik,"))
+
+        // Confirmed dictionary terms are never placed into forbiddenContextTerms.
+        let dictPacket = ContextPacketBuilder.build(
+            transcript: "Let's review tomorrow.",
+            hot: hot,
+            cold: ContextExtractor.ColdContext(visibleTextSnippets: ["Sarah Chen", "Priya Nadkarni"])
+        )
+        let dictResult = TranscriptionResult(
+            text: "Let's review tomorrow.",
+            rawTranscript: "Let's review tomorrow.",
+            duration: 4.0,
+            captureDiagnostics: nil,
+            recordingURL: nil,
+            selectedText: nil,
+            selectedRange: nil,
+            targetApp: hot.appName,
+            targetBundleId: hot.bundleId,
+            windowTitle: hot.windowTitle,
+            browserURL: hot.browserURL,
+            codeFileName: nil,
+            slackRecipient: nil,
+            focusedFieldContent: nil,
+            visibleTextSnippets: nil,
+            contextPacket: dictPacket
+        )
+        let dictInputs = DictationCleanupPipeline.directAICleanupInputs(
+            transcript: "Let's review tomorrow.",
+            result: dictResult,
+            confirmedDictionaryTerms: ["Priya Nadkarni"]
+        )
+        XCTAssertFalse(dictInputs.forbiddenContextTerms.contains("Priya Nadkarni"))
+        XCTAssertTrue(dictInputs.forbiddenContextTerms.contains("Sarah Chen"))
+
+        // Hosted cloud path filters bias terms and enforces forbidden context terms.
+        let matcher = DictationCleanupPipeline.TranscriptTokenMatcher(transcript: raw)
+        let hostedFiltered = DictationCleanupPipeline.filterHostedBiasTerms(
+            ["web.whatsapp.com", "Sarah Chen", "Priya Nadkarni", "Nik"],
+            confirmedDictionaryTerms: ["Priya Nadkarni"],
+            matcher: matcher
+        )
+        XCTAssertEqual(Set(hostedFiltered), Set(["Priya Nadkarni", "Nik"]))
+        let hostedSanitized = ConvexClient.sanitizeDictationCleanupResponse(
+            original: raw,
+            result: "Hey Nick, I checked in general about tomorrow's meeting at web.whatsapp.com/chat/123.",
+            profile: .message,
+            forbiddenContextTerms: inputs.forbiddenContextTerms
+        )
+        XCTAssertFalse(hostedSanitized.accepted)
+        XCTAssertEqual(hostedSanitized.reason, "url-inserted")
     }
 
     // MARK: - Helpers

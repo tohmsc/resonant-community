@@ -70,16 +70,4 @@ final class SettingsTabVisibilityTests: XCTestCase {
         XCTAssertEqual(SettingsTab.apiCli.webRoute, WebNavigationRoute(screen: "settings", section: "privacy"))
         XCTAssertEqual(SettingsTab.personalization.webRoute, WebNavigationRoute(screen: "settings", section: "writing", anchor: "personalization"))
     }
-
-    func testDispatchSettingsAreHiddenWhenFeatureIsNotVisible() {
-        XCTAssertFalse(AppFeatureVisibility.dispatch)
-        XCTAssertFalse(SettingsTab.dispatchDebug.isAvailable)
-        XCTAssertFalse(SettingsTab.settingsSections.flatMap(\.tabs).contains(.dispatchDebug))
-    }
-
-    func testCloudSyncSettingsAreHiddenWhenFeatureIsNotVisible() {
-        XCTAssertFalse(AppFeatureVisibility.cloudSync)
-        XCTAssertFalse(ProFeature.all.map(\.id).contains("cloud_sync"))
-    }
-
 }

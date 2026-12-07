@@ -25,7 +25,7 @@ final class MenuBarMicroGlyphView: NSView {
                 case .memo: return .memo
                 case .command: return .command
                 }
-            case .command(.listening), .command(.awaitingFollowUp):
+            case .command(.listening):
                 return .command
             case .processing, .command(.thinking):
                 return .processing

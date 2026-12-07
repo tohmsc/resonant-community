@@ -59,9 +59,11 @@ enum MeetingIntelligenceService {
         if let directAIEnhancer {
             let promptInput = buildCloudEnhancementTranscript(context: context, template: template, localBaseline: localBaseline)
             let instructions = """
-            You write crisp, structured meeting notes.
+            You write crisp, scannable meeting notes.
             Output ONLY raw Markdown starting immediately with the first '##' heading; never add conversational preambles or closing follow-up questions.
-            Never invent facts, people, decisions, or timestamps absent from the notes or transcript.
+            Use strictly '##' level-2 headings (never '#' or '###').
+            Start bullet points with a 1-4 word **bold lead-in:** followed by concise detail, with at most one nested sub-bullet level.
+            Cite real [MM:SS] timestamps from the transcript on key bullets; never invent facts, people, decisions, or timestamps absent from the notes or transcript.
             """
             if let enhanced = await directAIEnhancer(instructions, promptInput),
                let validated = validatedRefinedNotes(
@@ -304,7 +306,11 @@ enum MeetingIntelligenceService {
         if !humanAnchors.isEmpty || !transcriptLines.isEmpty {
             guard !substantiveLines.isEmpty else { return nil }
         }
-        guard !humanAnchors.isEmpty else { return trimmed }
+        guard !humanAnchors.isEmpty else {
+            return transcriptLines.isEmpty
+                ? trimmed
+                : sanitizeOutOfRangeTimestamps(in: trimmed, transcriptLines: transcriptLines)
+        }
 
         let candidateLines = substantiveLines.map { line -> (lower: String, tokens: Set<String>, details: Set<String>) in
             (line.lowercased(), LocalMeetingNoteSynthesizer.normalizedTokens(line), detailWordSet(in: line))
@@ -333,7 +339,58 @@ enum MeetingIntelligenceService {
                 return nil
             }
         }
-        return trimmed
+        return transcriptLines.isEmpty
+            ? trimmed
+            : sanitizeOutOfRangeTimestamps(in: trimmed, transcriptLines: transcriptLines)
+    }
+
+    static func sanitizeOutOfRangeTimestamps(
+        in markdown: String,
+        transcriptLines: [MeetingTranscriptLine]
+    ) -> String {
+        guard !transcriptLines.isEmpty else { return markdown }
+        let maxSeconds = (transcriptLines.map(\.offsetSeconds).max() ?? 0) + 15
+        guard let regex = try? NSRegularExpression(
+            pattern: #"[ \t]*\[(\d{1,3}:\d{2}(?::\d{2})?)\]"#
+        ) else {
+            return markdown
+        }
+
+        let lines = markdown.components(separatedBy: "\n")
+        let sanitizedLines = lines.map { line -> String in
+            let nsLine = line as NSString
+            let matches = regex.matches(in: line, range: NSRange(location: 0, length: nsLine.length))
+            guard !matches.isEmpty else { return line }
+            var mutable = line
+            for match in matches.reversed() where match.numberOfRanges >= 2 {
+                let rawStamp = nsLine.substring(with: match.range(at: 1))
+                let isValid: Bool
+                if let seconds = parsedCitationSeconds(rawStamp), seconds <= maxSeconds {
+                    isValid = true
+                } else {
+                    isValid = false
+                }
+                if !isValid, let swiftRange = Range(match.range, in: mutable) {
+                    mutable.removeSubrange(swiftRange)
+                }
+            }
+            return mutable
+        }
+        return sanitizedLines.joined(separator: "\n")
+    }
+
+    private static func parsedCitationSeconds(_ value: String) -> TimeInterval? {
+        let parts = value.split(separator: ":").compactMap { Int($0) }
+        switch parts.count {
+        case 2:
+            guard parts[1] < 60 else { return nil }
+            return TimeInterval(parts[0] * 60 + parts[1])
+        case 3:
+            guard parts[1] < 60, parts[2] < 60 else { return nil }
+            return TimeInterval(parts[0] * 3600 + parts[1] * 60 + parts[2])
+        default:
+            return nil
+        }
     }
 
     private static func isStandaloneTimeMeridiemAnchor(_ anchor: String) -> Bool {
@@ -615,6 +672,11 @@ enum MeetingIntelligenceService {
         Rules:
         - Preserve human-written jottings as primary bold anchors and cite [MM:SS] timestamps.
         - Include every decision, update, blocker, question, and action item from Human notes directly inside the matching template section; never omit them.
+        - When the template starts with an Overview/Summary section, write 2-3 concise sentences (max ~60 words, no bullets).
+        - Make bulleted sections easy to scan: open each top-level bullet with a 1-4 word **bold lead-in:** followed by concise detail (<= 22 words), with at most one nested sub-bullet level (`  - `) for brief context.
+        - Cite at most one real `[MM:SS]` timestamp at the end of key bullets and action items, using only timestamps present in the transcript.
+        - Format action items concisely as `- [ ] Owner — task [MM:SS]` (or `- [ ] task [MM:SS]` if owner is unknown).
+        - Use strictly `## ` level-2 headings (never `#` or `###`).
         \(template.promptHeadingRule)
         - Never write dangling cross-references to omitted or unrendered sections (such as "covered above" or "anchored notes above"). Every section must be self-contained.
         Sections:

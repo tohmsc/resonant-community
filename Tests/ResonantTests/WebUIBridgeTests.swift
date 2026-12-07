@@ -600,7 +600,14 @@ final class WebUIBridgeTrustTests: XCTestCase {
         let trackedKeys = [
             "labsAllIndicatorsEnabled",
             "glassPillClearGlass",
+            "glassCircleEnabled",
+            "glassCircleHideWhenIdle",
+            "glassCirclePositionX",
+            "glassCirclePositionY",
+            "glassCircleDisplayID",
             "liveFieldStreamingEnabled",
+            "labsMeetingTagsEnabled",
+            "labsSmartAutoStopEnabled",
             "extendedTelemetryEnabled",
             "analyticsEnabled",
             "hipaaMode",
@@ -651,6 +658,8 @@ final class WebUIBridgeTrustTests: XCTestCase {
 
         let initial = try fullDict()
         XCTAssertEqual(initial["labsAllIndicatorsEnabled"] as? Bool, false)
+        XCTAssertEqual(initial["labsMeetingTagsEnabled"] as? Bool, false)
+        XCTAssertEqual(initial["labsSmartAutoStopEnabled"] as? Bool, false)
         XCTAssertEqual(initial["glassOnlyIndicators"] as? Bool, true)
         XCTAssertEqual(initial["extendedTelemetryEnabled"] as? Bool, false)
 
@@ -672,6 +681,46 @@ final class WebUIBridgeTrustTests: XCTestCase {
         WebUIBridge.applySettingsPatch(["extendedTelemetryEnabled": false], to: settings)
         XCTAssertFalse(settings.extendedTelemetryEnabled)
         XCTAssertTrue(settings.labsAllIndicatorsEnabled)
+
+        // Enabling Meeting tags updates settings, JSON serialization, and couples extended telemetry.
+        WebUIBridge.applySettingsPatch(["labsMeetingTagsEnabled": true], to: settings)
+        XCTAssertTrue(settings.labsMeetingTagsEnabled)
+        XCTAssertTrue(settings.extendedTelemetryEnabled)
+        let withMeetingTags = try fullDict()
+        XCTAssertEqual(withMeetingTags["labsMeetingTagsEnabled"] as? Bool, true)
+        WebUIBridge.applySettingsPatch(["labsMeetingTagsEnabled": false, "extendedTelemetryEnabled": false], to: settings)
+        XCTAssertFalse(settings.labsMeetingTagsEnabled)
+
+        // Turning on Glass Circle updates settings, JSON serialization, couples extended telemetry, and reset restores home.
+        WebUIBridge.applySettingsPatch(["analyticsEnabled": true], to: settings)
+        settings.hipaaMode = false
+        WebUIBridge.applySettingsPatch(["extendedTelemetryEnabled": false], to: settings)
+        WebUIBridge.applySettingsPatch([
+            "glassCircleEnabled": true,
+            "glassCircleHideWhenIdle": true,
+        ], to: settings)
+        XCTAssertTrue(settings.glassCircleEnabled)
+        XCTAssertTrue(settings.glassCircleHideWhenIdle)
+        XCTAssertTrue(settings.extendedTelemetryEnabled)
+        let withCircle = try fullDict()
+        XCTAssertEqual(withCircle["glassCircleEnabled"] as? Bool, true)
+        XCTAssertEqual(withCircle["glassCircleHideWhenIdle"] as? Bool, true)
+        settings.glassCirclePosition = CGPoint(x: 0.85, y: 0.72)
+        settings.glassCircleDisplayID = 42
+        XCTAssertFalse(settings.isGlassCircleAtHome)
+        WebUIBridge.applySettingsPatch(["resetGlassCirclePosition": true], to: settings)
+        XCTAssertTrue(settings.isGlassCircleAtHome)
+        XCTAssertNil(settings.glassCircleDisplayID)
+
+        // Enabling Smart meeting auto-stop updates settings, JSON serialization, and couples extended telemetry.
+        WebUIBridge.applySettingsPatch(["extendedTelemetryEnabled": false], to: settings)
+        WebUIBridge.applySettingsPatch(["labsSmartAutoStopEnabled": true], to: settings)
+        XCTAssertTrue(settings.labsSmartAutoStopEnabled)
+        XCTAssertTrue(settings.extendedTelemetryEnabled)
+        let withSmartAutoStop = try fullDict()
+        XCTAssertEqual(withSmartAutoStop["labsSmartAutoStopEnabled"] as? Bool, true)
+        WebUIBridge.applySettingsPatch(["labsSmartAutoStopEnabled": false, "extendedTelemetryEnabled": false], to: settings)
+        XCTAssertFalse(settings.labsSmartAutoStopEnabled)
 
         // Turning off Additional indicators reverts indicator choices back to Glass Pill / Glass Tab.
         WebUIBridge.applySettingsPatch(["labsAllIndicatorsEnabled": false], to: settings)
@@ -746,7 +795,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertTrue(settings.hotkeyDoubleTapLockEnabled)
         XCTAssertTrue(settings.dictationIndicatorAtBottom)
         XCTAssertEqual(full.hotkeyDoubleTapLockEnabled, true)
-        XCTAssertEqual(full.commandShortcutEnabled, false)
+        XCTAssertEqual(full.commandShortcutEnabled, settings.aiCommandsEnabled)
         XCTAssertEqual(full.dictationAtBottom, true)
         XCTAssertEqual(full.hasHardwareNotch, true)
         XCTAssertEqual(full.memoLiveTranscriptPreviewEnabled, false)
@@ -760,7 +809,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         let encoded = try WebUIBridge.json(full)
         let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any])
         XCTAssertEqual(dict["hotkeyDoubleTapLockEnabled"] as? Bool, true)
-        XCTAssertEqual(dict["commandShortcutEnabled"] as? Bool, false)
+        XCTAssertEqual(dict["commandShortcutEnabled"] as? Bool, settings.aiCommandsEnabled)
         XCTAssertEqual(dict["dictationAtBottom"] as? Bool, true)
         XCTAssertEqual(dict["hasHardwareNotch"] as? Bool, true)
         XCTAssertEqual(dict["memoLiveTranscriptPreviewEnabled"] as? Bool, false)
@@ -864,24 +913,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertTrue(screen.contains(topDetect))
     }
 
-    func testShortcutsLegendGatingMatchesSettingsAndMode() {
-        let settings = SettingsManager(
-            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
-            keychainAccess: .init(
-                readAuthSession: { nil },
-                saveAuthSession: { _ in true },
-                readValue: { _ in nil },
-                saveValue: { _, _ in true },
-                deleteValue: { _ in true }
-            )
-        )
-        let prevDispatchEnabled = settings.dispatchEnabled
-        defer { settings.dispatchEnabled = prevDispatchEnabled }
-
-        settings.dispatchEnabled = true
-        XCTAssertFalse(AppFeatureVisibility.dispatch)
-        XCTAssertFalse(settings.isCommandShortcutAvailable)
-
+    func testShortcutsLegendGatingMatchesMode() {
         let holdWithoutCommand = HotkeyShortcutsLegend.shortcutRows(
             mode: .hold,
             triggerKeycap: "fn",
@@ -1069,6 +1101,41 @@ final class WebUIBridgeTrustTests: XCTestCase {
         let failedQwenRow = try XCTUnwrap(withError.meeting.first(where: { $0.id == "qwen3" }))
         XCTAssertNil(activeParakeetRow.error)
         XCTAssertEqual(failedQwenRow.error, "Network timed out")
+    }
+
+    func testMakeModelsSnapshotAllowsSwitchingWhileActiveModelIsOnlyLoading() throws {
+        let parakeet = StubBridgeTranscriber(id: "parakeet-tdt-0.6b-v3", isDownloaded: true, isLoaded: true)
+        let bark = StubBridgeTranscriber(id: "bark-3.0-clean", isDownloaded: true, isLoaded: false)
+        let registry = ModelRegistry(adapters: [parakeet, bark])
+        registry.select(id: bark.id, persistSelection: false)
+        registry.isDownloading = true
+        registry.preparationState = .loading
+        registry.downloadProgress = 1
+
+        let snap = WebUIBridge.makeModelsSnapshot(
+            registry: registry,
+            activeMeetingBackend: .parakeet,
+            isMeetingRecording: false,
+            meetingDownloadingKind: nil,
+            meetingDownloadProgress: 0,
+            meetingDownloadError: nil,
+            roomSpeakerDownloaded: false,
+            roomSpeakerDownloading: false,
+            roomSpeakerProgress: 0,
+            roomSpeakerError: nil,
+            recordingSpeakerDownloaded: false,
+            recordingSpeakerDownloading: false,
+            recordingSpeakerProgress: 0,
+            recordingSpeakerError: nil,
+            meetingDownloadedLookup: { $0 == .parakeet }
+        )
+        XCTAssertFalse(snap.isDictationBusy)
+        XCTAssertFalse(snap.isMeetingDownloading)
+        let barkRow = try XCTUnwrap(snap.dictation.first(where: { $0.id == bark.id }))
+        XCTAssertTrue(barkRow.isDownloading)
+        XCTAssertEqual(barkRow.statusText, "Loading local model…")
+        let parakeetRow = try XCTUnwrap(snap.dictation.first(where: { $0.id == parakeet.id }))
+        XCTAssertFalse(parakeetRow.isDownloading)
     }
 
     func testFeatureUsageDescriptorCoversUserActionsAndExcludesPolledReads() {

@@ -1,6 +1,6 @@
 {
   "frameDelayCs": 3,
-  "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+  "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
   "sourceFiles": [
     "Sources/Resonant/Notch/BottomDictationPill.swift",
     "Sources/Resonant/Notch/GlassDictationPill.swift",
@@ -27,7 +27,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 300,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "idle.dark.png",
@@ -54,7 +54,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 3600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "listening.dark.png",
@@ -87,7 +87,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 3300,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "hands-free.dark.png",
@@ -120,7 +120,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 3700,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "live-words.dark.png",
@@ -153,7 +153,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 3000,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "hover-models.dark.png",
@@ -186,7 +186,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 3000,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "hover-mode.dark.png",
@@ -219,7 +219,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 3600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "working.dark.png",
@@ -252,7 +252,7 @@
       "width": 360,
       "height": 200,
       "durationMs": 3600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "error-fix.dark.png",
@@ -285,24 +285,24 @@
       "width": 360,
       "height": 200,
       "durationMs": 3000,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "meeting.dark.png",
-          "posterBytes": 4642,
+          "posterBytes": 4629,
           "pixelWidth": 720,
           "pixelHeight": 400,
           "gif": "meeting.dark.gif",
-          "gifBytes": 47825,
+          "gifBytes": 46311,
           "frames": 100
         },
         "light": {
           "poster": "meeting.light.png",
-          "posterBytes": 4777,
+          "posterBytes": 4786,
           "pixelWidth": 720,
           "pixelHeight": 400,
           "gif": "meeting.light.gif",
-          "gifBytes": 57683,
+          "gifBytes": 55673,
           "frames": 100
         }
       }
@@ -318,24 +318,24 @@
       "width": 360,
       "height": 200,
       "durationMs": 3000,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "meeting-hover.dark.png",
-          "posterBytes": 7017,
+          "posterBytes": 7013,
           "pixelWidth": 720,
           "pixelHeight": 400,
           "gif": "meeting-hover.dark.gif",
-          "gifBytes": 78314,
+          "gifBytes": 73394,
           "frames": 100
         },
         "light": {
           "poster": "meeting-hover.light.png",
-          "posterBytes": 7235,
+          "posterBytes": 7225,
           "pixelWidth": 720,
           "pixelHeight": 400,
           "gif": "meeting-hover.light.gif",
-          "gifBytes": 80687,
+          "gifBytes": 70287,
           "frames": 100
         }
       }
@@ -351,7 +351,7 @@
       "width": 360,
       "height": 96,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "clear-glass.dark.png",
@@ -384,7 +384,7 @@
       "width": 600,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "notch.dark.png",
@@ -417,7 +417,7 @@
       "width": 240,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "glassOrb.dark.png",
@@ -450,7 +450,7 @@
       "width": 240,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "caretDot.dark.png",
@@ -483,7 +483,7 @@
       "width": 240,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "bezelSlit.dark.png",
@@ -516,7 +516,7 @@
       "width": 240,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "menuBarGlyph.dark.png",
@@ -549,7 +549,7 @@
       "width": 240,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "leftMarginSliver.dark.png",
@@ -582,7 +582,7 @@
       "width": 240,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "cornerChamfer.dark.png",
@@ -615,7 +615,7 @@
       "width": 240,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "windowCornerPip.dark.png",
@@ -648,7 +648,7 @@
       "width": 440,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "bottomPill-classic.dark.png",
@@ -681,7 +681,7 @@
       "width": 600,
       "height": 120,
       "durationMs": 2600,
-      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "sourceHash": "19d4f50c3b64bedaefabc66f3220f7bb6f2c7e6ca0f2d53feedb3937705a5150",
       "themes": {
         "dark": {
           "poster": "meeting-notch.dark.png",

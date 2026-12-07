@@ -2,7 +2,7 @@
 ; Built via Windows/scripts/package_windows.ps1
 
 #ifndef AppVersion
-  #define AppVersion "0.1.109"
+  #define AppVersion "0.1.110"
 #endif
 
 #ifndef DistDir
@@ -68,6 +68,7 @@ Source: "{#DistDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\msvcp140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DistDir}\transcribe\*"; DestDir: "{app}\transcribe"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#DistDir}\assets\*"; DestDir: "{app}\assets"; Excludes: "app.manifest"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

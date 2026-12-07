@@ -493,6 +493,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
             _ = appState.meetingCalendarDataVersion
             _ = appState.activeMeetingRefinementIDs
             _ = appState.meetingAutoStopDeadline
+            _ = appState.meetingAutoStopReason
             // Read the manager every time, even when nil. AppState sets it
             // once at launch and doesn't publish it (@ObservationIgnored), so
             // if it is still nil here, the next companion phase change

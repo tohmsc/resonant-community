@@ -163,12 +163,13 @@ final class PersonalizationMemoryStore {
     /// settings is an explicit override until another suppression event fires.
     var dictionaryCasingSuppressionProvider: ((_ preferredValue: String) -> Bool)?
     var onRecognitionBiasTermsChanged: RecognitionBiasTermsObserver?
+    var onFormatHabitActivated: (@MainActor (FormatHabitActivation) -> Void)?
     private var dataStore: DataStore?
     private var entitiesByKey: [String: EntityRecord] = [:] {
         didSet { onRecognitionBiasTermsChanged?() }
     }
-    private var stylesByKey: [String: StyleRecord] = [:]
-    private var formatPreferencesByKey: [String: FormatPreferenceRecord] = [:]
+    private(set) var stylesByKey: [String: StyleRecord] = [:]
+    private(set) var formatPreferencesByKey: [String: FormatPreferenceRecord] = [:]
     /// Newest-first ring of exemplar-eligible edits, seeded from the persisted
     /// correction-event log at setup.
     private var recentEditExemplars: [EditExemplarRecord] = []
@@ -202,7 +203,7 @@ final class PersonalizationMemoryStore {
     /// Evidence sources that count as "the user saw this on screen" for
     /// sighting promotion. Deliberately excludes app metadata and URLs.
     private static let screenSightingSources: Set<EvidenceSource> = [
-        .selectedText, .focusedField, .windowTitle, .visibleSnippet, .openFile,
+        .selectedText, .focusedField, .windowTitle, .visibleSnippet, .openFile, .activePane,
     ]
     private static let maxScreenSightingsPerEvent = 4
     private static let screenSightingConfidenceStep = 0.08
@@ -752,6 +753,7 @@ final class PersonalizationMemoryStore {
     func recordScreenEntityUsage(
         pastedText: String,
         editedText: String,
+        rawTranscript: String? = nil,
         corrections: [StoredCorrectionPair] = [],
         context: CorrectionObservationContext,
         boostInsertedTerms: Set<String> = [],
@@ -785,6 +787,15 @@ final class PersonalizationMemoryStore {
                 // count as a sighting. Deleting one still decays below: that
                 // is a genuine rejection.
                 guard !boostInsertedTerms.contains(value.lowercased()) else { continue }
+                // Similarly, if the user didn't edit the paste and the term
+                // wasn't in the raw ASR transcript (meaning AI cleanup or
+                // contextual repair introduced it), never self-promote it.
+                if let rawTranscript,
+                   !textWasEdited,
+                   !Self.containsWholeTerm(value, in: rawTranscript),
+                   Self.containsWholeTerm(value, in: pastedText) {
+                    continue
+                }
                 guard sightings < Self.maxScreenSightingsPerEvent else { continue }
                 guard Self.isPlausibleSightingTerm(value) else { continue }
                 if recordScreenSighting(of: entity, value: value, surface: surface, now: now) {
@@ -807,6 +818,7 @@ final class PersonalizationMemoryStore {
     func recordScreenEntityUsage(
         pastedText: String,
         editedText: String,
+        rawTranscript: String? = nil,
         corrections: [StoredCorrectionPair] = [],
         context: CorrectionObservationContext,
         boostInsertedTerms: Set<String> = [],
@@ -815,6 +827,7 @@ final class PersonalizationMemoryStore {
         await recordScreenEntityUsage(
             pastedText: pastedText,
             editedText: editedText,
+            rawTranscript: rawTranscript,
             corrections: corrections,
             context: context,
             boostInsertedTerms: boostInsertedTerms,
@@ -1083,6 +1096,7 @@ final class PersonalizationMemoryStore {
         }
         record.lastSeenAt = Date()
 
+        noteStylePolicyChange(to: record, forKey: key, surface: surface)
         stylesByKey[key] = record
         dirtyStyleIDs.insert(record.id)
         scheduleSave()
@@ -1148,7 +1162,7 @@ final class PersonalizationMemoryStore {
         .email, .chat, .social, .docs, .task, .browser, .form,
     ]
 
-    private nonisolated static func blankStyleRecord(
+    nonisolated static func blankStyleRecord(
         key: String,
         surface: SurfaceDescriptor
     ) -> StyleRecord {
@@ -1402,18 +1416,16 @@ final class PersonalizationMemoryStore {
         let signals = FormatCorrectionClassifier.classify(pasted: pasted, edited: edited)
         guard !signals.isEmpty else { return }
 
-        var changed = false
+        var activated: [FormatHabitActivation] = []
         for signal in signals {
             let scopeKey = Self.formatScopeKey(for: signal, surface: surface)
-            reinforceFormatPreference(signal: signal, scopeKey: scopeKey)
-            decayConflictingFormatPreferences(signal: signal, scopeKey: scopeKey)
-            changed = true
+            if let habit = applyFormatSignal(signal, scopeKey: scopeKey) { activated.append(habit) }
         }
 
-        guard changed else { return }
         pruneFormatPreferencesIfNeeded()
         scheduleSave()
         log.debug("Recorded \(signals.count) format preference signal(s)")
+        activated.forEach { onFormatHabitActivated?($0) }
     }
 
     /// Source-compatible fail-closed adapter for callers missing permissions.
@@ -1430,7 +1442,7 @@ final class PersonalizationMemoryStore {
         )
     }
 
-    private func reinforceFormatPreference(signal: FormatCorrectionSignal, scopeKey: String) {
+    func reinforceFormatPreference(signal: FormatCorrectionSignal, scopeKey: String) {
         let category = signal.category
         let key = Self.formatPreferenceKey(category: category, scopeKey: scopeKey, preferredValue: signal.observedValue)
         formatPreferenceTouchCounter += 1
@@ -1467,7 +1479,7 @@ final class PersonalizationMemoryStore {
 
     /// A signal contradicts a sibling preference in the same (category, scope)
     /// that expressed a *different* preferred value — decay it.
-    private func decayConflictingFormatPreferences(signal: FormatCorrectionSignal, scopeKey: String) {
+    func decayConflictingFormatPreferences(signal: FormatCorrectionSignal, scopeKey: String) {
         for (key, var record) in formatPreferencesByKey {
             guard record.category == signal.category, record.scopeKey == scopeKey else { continue }
             guard record.preferredValue.caseInsensitiveCompare(signal.observedValue) != .orderedSame else { continue }
@@ -1559,7 +1571,7 @@ final class PersonalizationMemoryStore {
         }
     }
 
-    private nonisolated static func formatPreferenceKey(
+    nonisolated static func formatPreferenceKey(
         category: FormatCorrectionCategory,
         scopeKey: String,
         preferredValue: String
@@ -2074,7 +2086,7 @@ final class PersonalizationMemoryStore {
         )
     }
 
-    private nonisolated static func stylePolicy(from record: StyleRecord) -> StylePolicy {
+    nonisolated static func stylePolicy(from record: StyleRecord) -> StylePolicy {
         StylePolicy.resolve(evidence: stylePolicyEvidence(from: record))
     }
 

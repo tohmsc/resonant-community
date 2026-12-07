@@ -38,11 +38,12 @@ use crate::db::{
 };
 use crate::importers::AudioFormat;
 use crate::meetings::{
-    detect_running_meeting, parse_transcript_markdown, AskCitation, AskResult, CalendarProvider,
-    CompanionMode, CompanionState, ExtractedActionItem, LocalMeetingNoteSynthesizer,
-    LocalMeetingQAEngine, MeetingAskRecipe, MeetingAskTemplateStore, MeetingPhase, MeetingQAContext,
-    MeetingRecorderState, MeetingSummaryStyle, MeetingTemplate, MeetingTemplateStore,
-    MeetingTranscriptLine, MicSummary, SynthesizedNotes, WebhookDispatcher,
+    detect_running_meeting, inspect_tracked_app_audio_activity, parse_transcript_markdown,
+    AskCitation, AskResult, CalendarProvider, CompanionMode, CompanionState, ExtractedActionItem,
+    LocalMeetingNoteSynthesizer, LocalMeetingQAEngine, MeetingAskRecipe, MeetingAskTemplateStore,
+    MeetingPhase, MeetingQAContext, MeetingRecorderState, MeetingSummaryStyle, MeetingTemplate,
+    MeetingTemplateStore, MeetingTranscriptLine, MicSummary, SynthesizedNotes,
+    TrackedAppAudioActivity, WebhookDispatcher,
 };
 use crate::memory::{MemoryIndexManager, MemoryStatusDTO};
 use crate::models::{
@@ -838,6 +839,7 @@ pub struct AppState {
     pub dictation: Mutex<DictationRuntimeState>,
     pub meeting: Mutex<MeetingRecorderState>,
     pub meeting_loopback: Mutex<Option<MeetingLoopbackSession>>,
+    pub auto_stop_shadow: Mutex<WindowsAutoStopShadowTracker>,
     pub companion: Mutex<CompanionState>,
     pub onboarding: Mutex<OnboardingRuntimeState>,
     pub downloads: Mutex<DownloadTrackingState>,
@@ -873,10 +875,31 @@ struct FinalizableMeetingJob {
     room_mode: bool,
 }
 
+pub const WINDOWS_EXTENDED_SILENCE_SECS: f64 = 900.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsAutoStopSource {
     WindowGone,
+    TrackedAppAudioEnded,
     ExtendedSilence,
+}
+
+impl WindowsAutoStopSource {
+    pub fn reason_str(self) -> &'static str {
+        match self {
+            Self::WindowGone => "window_gone",
+            Self::TrackedAppAudioEnded => "tracked_app_audio_ended",
+            Self::ExtendedSilence => "extended_silence",
+        }
+    }
+
+    pub fn countdown_secs(self) -> i64 {
+        match self {
+            Self::WindowGone => 15,
+            Self::TrackedAppAudioEnded => 30,
+            Self::ExtendedSilence => 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,8 +907,121 @@ pub enum WindowsAutoStopDecision {
     NoChange,
     ClearPending,
     ArmWindowGone,
+    ArmTrackedAppAudioEnded,
     ArmExtendedSilence,
     TriggerStop,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindowsAutoStopInput {
+    pub auto_stop_enabled: bool,
+    pub is_paused: bool,
+    pub suppress_auto_stop: bool,
+    pub room_mode: bool,
+    pub smart_auto_stop_enabled: bool,
+    pub has_tracked_app: bool,
+    pub app_detected: bool,
+    pub tracked_app_mic_active: Option<bool>,
+    pub tracked_app_output_active: Option<bool>,
+    pub pending_deadline_reached: bool,
+    pub pending_source: Option<WindowsAutoStopSource>,
+    pub system_silent_secs: f64,
+    pub mic_silent_secs: f64,
+    pub any_audio_silent_secs: f64,
+    pub elapsed_secs: f64,
+}
+
+pub fn evaluate_windows_auto_stop_v2(input: WindowsAutoStopInput) -> WindowsAutoStopDecision {
+    if !input.auto_stop_enabled || input.is_paused || input.suppress_auto_stop {
+        return if input.pending_source.is_some() {
+            WindowsAutoStopDecision::ClearPending
+        } else {
+            WindowsAutoStopDecision::NoChange
+        };
+    }
+
+    if input.room_mode {
+        if let Some(src) = input.pending_source {
+            if src != WindowsAutoStopSource::ExtendedSilence || input.any_audio_silent_secs < 5.0 {
+                return WindowsAutoStopDecision::ClearPending;
+            }
+            if input.pending_deadline_reached {
+                return WindowsAutoStopDecision::TriggerStop;
+            }
+            return WindowsAutoStopDecision::NoChange;
+        }
+        if input.elapsed_secs >= WINDOWS_EXTENDED_SILENCE_SECS
+            && input.any_audio_silent_secs >= WINDOWS_EXTENDED_SILENCE_SECS
+        {
+            return WindowsAutoStopDecision::ArmExtendedSilence;
+        }
+        return WindowsAutoStopDecision::NoChange;
+    }
+
+    if let Some(src) = input.pending_source {
+        let active_audio_resumed = match src {
+            WindowsAutoStopSource::WindowGone => {
+                input.app_detected
+                    || input.any_audio_silent_secs < 5.0
+                    || (input.smart_auto_stop_enabled && input.tracked_app_mic_active == Some(true))
+            }
+            WindowsAutoStopSource::TrackedAppAudioEnded => {
+                input.app_detected
+                    || input.tracked_app_mic_active == Some(true)
+                    || input.tracked_app_output_active == Some(true)
+                    || input.mic_silent_secs < 5.0
+            }
+            WindowsAutoStopSource::ExtendedSilence => {
+                if input.smart_auto_stop_enabled
+                    && input.has_tracked_app
+                    && input.tracked_app_mic_active == Some(false)
+                    && input.tracked_app_output_active == Some(false)
+                {
+                    input.mic_silent_secs < 5.0
+                } else {
+                    input.any_audio_silent_secs < 5.0
+                }
+            }
+        };
+        if active_audio_resumed {
+            return WindowsAutoStopDecision::ClearPending;
+        }
+        if input.pending_deadline_reached {
+            return WindowsAutoStopDecision::TriggerStop;
+        }
+        return WindowsAutoStopDecision::NoChange;
+    }
+
+    if input.smart_auto_stop_enabled
+        && input.has_tracked_app
+        && !input.app_detected
+        && input.tracked_app_mic_active == Some(false)
+        && input.tracked_app_output_active == Some(false)
+        && input.mic_silent_secs >= 30.0
+    {
+        return WindowsAutoStopDecision::ArmTrackedAppAudioEnded;
+    }
+
+    if input.has_tracked_app
+        && !input.app_detected
+        && input.any_audio_silent_secs >= 20.0
+        && (!input.smart_auto_stop_enabled || input.tracked_app_mic_active != Some(true))
+    {
+        return WindowsAutoStopDecision::ArmWindowGone;
+    }
+
+    let extended_silence_triggered = input.elapsed_secs >= WINDOWS_EXTENDED_SILENCE_SECS
+        && (input.any_audio_silent_secs >= WINDOWS_EXTENDED_SILENCE_SECS
+            || (input.smart_auto_stop_enabled
+                && input.has_tracked_app
+                && input.tracked_app_mic_active == Some(false)
+                && input.tracked_app_output_active == Some(false)
+                && input.mic_silent_secs >= WINDOWS_EXTENDED_SILENCE_SECS));
+    if extended_silence_triggered {
+        return WindowsAutoStopDecision::ArmExtendedSilence;
+    }
+
+    WindowsAutoStopDecision::NoChange
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,33 +1037,201 @@ pub fn evaluate_windows_auto_stop(
     any_audio_silent_secs: f64,
     elapsed_secs: f64,
 ) -> WindowsAutoStopDecision {
-    if !auto_stop_enabled || is_paused || suppress_auto_stop {
-        return if pending_source.is_some() {
-            WindowsAutoStopDecision::ClearPending
-        } else {
-            WindowsAutoStopDecision::NoChange
+    evaluate_windows_auto_stop_v2(WindowsAutoStopInput {
+        auto_stop_enabled,
+        is_paused,
+        suppress_auto_stop,
+        room_mode: false,
+        smart_auto_stop_enabled: false,
+        has_tracked_app,
+        app_detected,
+        tracked_app_mic_active: None,
+        tracked_app_output_active: None,
+        pending_deadline_reached,
+        pending_source,
+        system_silent_secs,
+        mic_silent_secs: any_audio_silent_secs,
+        any_audio_silent_secs,
+        elapsed_secs,
+    })
+}
+
+/// Runs Smart Auto-Stop v2 silently while `labs_smart_auto_stop_enabled` is false
+/// so shadow telemetry measures lead time and speech after a hypothetical stop.
+#[derive(Debug, Default)]
+pub struct WindowsAutoStopShadowTracker {
+    room_mode: bool,
+    pending_source: Option<WindowsAutoStopSource>,
+    pending_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    first_would_stop_at: Option<Instant>,
+    first_would_stop_reason: Option<WindowsAutoStopSource>,
+    first_app_name: Option<String>,
+    first_mic_active: Option<bool>,
+    first_output_active: Option<bool>,
+    speech_after_would_stop: bool,
+    speech_events_after_would_stop: u32,
+    last_speech_age_secs: Option<f64>,
+}
+
+impl WindowsAutoStopShadowTracker {
+    pub fn reset(&mut self, room_mode: bool) {
+        *self = Self {
+            room_mode,
+            ..Self::default()
         };
     }
-    if let Some(src) = pending_source {
-        let active_audio_resumed = match src {
-            WindowsAutoStopSource::WindowGone => app_detected || system_silent_secs < 5.0,
-            WindowsAutoStopSource::ExtendedSilence => any_audio_silent_secs < 5.0,
-        };
-        if active_audio_resumed {
-            return WindowsAutoStopDecision::ClearPending;
+
+    pub fn evaluate(
+        &mut self,
+        input: WindowsAutoStopInput,
+        app_name: Option<&str>,
+    ) {
+        self.evaluate_at(input, app_name, Instant::now(), Utc::now());
+    }
+
+    pub fn evaluate_at(
+        &mut self,
+        mut input: WindowsAutoStopInput,
+        app_name: Option<&str>,
+        now_instant: Instant,
+        now_utc: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Some(stopped_at) = self.first_would_stop_at {
+            let since_would_stop = now_instant
+                .saturating_duration_since(stopped_at)
+                .as_secs_f64();
+            let audible_age = if input.has_tracked_app
+                && !self.room_mode
+                && input.tracked_app_mic_active == Some(false)
+                && input.tracked_app_output_active == Some(false)
+            {
+                input.mic_silent_secs
+            } else {
+                input.any_audio_silent_secs
+            };
+            if since_would_stop >= 2.0 && audible_age + 2.0 < since_would_stop {
+                let is_new_event = self
+                    .last_speech_age_secs
+                    .map(|prev| audible_age + 1.0 < prev)
+                    .unwrap_or(true);
+                if is_new_event {
+                    self.speech_after_would_stop = true;
+                    self.speech_events_after_would_stop =
+                        self.speech_events_after_would_stop.saturating_add(1);
+                }
+                self.last_speech_age_secs = Some(audible_age);
+            } else if since_would_stop >= 2.0 {
+                self.last_speech_age_secs = Some(audible_age);
+            }
+            return;
         }
-        if pending_deadline_reached {
-            return WindowsAutoStopDecision::TriggerStop;
+
+        input.smart_auto_stop_enabled = true;
+        input.room_mode = self.room_mode;
+        input.pending_source = self.pending_source;
+        input.pending_deadline_reached = self.pending_deadline.is_some_and(|d| now_utc >= d);
+
+        match evaluate_windows_auto_stop_v2(input) {
+            WindowsAutoStopDecision::ClearPending => {
+                self.pending_source = None;
+                self.pending_deadline = None;
+            }
+            WindowsAutoStopDecision::ArmWindowGone => {
+                self.pending_source = Some(WindowsAutoStopSource::WindowGone);
+                self.pending_deadline = Some(
+                    now_utc + chrono::Duration::seconds(WindowsAutoStopSource::WindowGone.countdown_secs()),
+                );
+            }
+            WindowsAutoStopDecision::ArmTrackedAppAudioEnded => {
+                self.pending_source = Some(WindowsAutoStopSource::TrackedAppAudioEnded);
+                self.pending_deadline = Some(
+                    now_utc
+                        + chrono::Duration::seconds(
+                            WindowsAutoStopSource::TrackedAppAudioEnded.countdown_secs(),
+                        ),
+                );
+            }
+            WindowsAutoStopDecision::ArmExtendedSilence => {
+                self.pending_source = Some(WindowsAutoStopSource::ExtendedSilence);
+                self.pending_deadline = Some(
+                    now_utc
+                        + chrono::Duration::seconds(
+                            WindowsAutoStopSource::ExtendedSilence.countdown_secs(),
+                        ),
+                );
+            }
+            WindowsAutoStopDecision::TriggerStop => {
+                self.first_would_stop_at = Some(now_instant);
+                self.first_would_stop_reason = self.pending_source;
+                self.first_app_name = app_name.map(String::from);
+                self.first_mic_active = input.tracked_app_mic_active;
+                self.first_output_active = input.tracked_app_output_active;
+                self.pending_source = None;
+                self.pending_deadline = None;
+            }
+            WindowsAutoStopDecision::NoChange => {}
         }
-        return WindowsAutoStopDecision::NoChange;
     }
-    if has_tracked_app && !app_detected && system_silent_secs >= 15.0 {
-        return WindowsAutoStopDecision::ArmWindowGone;
+
+    pub fn finalize_props(
+        &self,
+        stopped_at: Instant,
+        duration_secs: f64,
+        fallback_app_name: Option<&str>,
+        actual_stop_was_auto: bool,
+    ) -> serde_json::Map<String, Value> {
+        let resolved_app = self
+            .first_app_name
+            .as_deref()
+            .or(fallback_app_name)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+
+        let mut props = serde_json::Map::new();
+        props.insert("schema_version".to_string(), json!(1));
+        props.insert(
+            "would_have_stopped".to_string(),
+            json!(self.first_would_stop_at.is_some()),
+        );
+        props.insert(
+            "would_stop_reason".to_string(),
+            json!(
+                self.first_would_stop_reason
+                    .map(|r| r.reason_str())
+                    .unwrap_or("none")
+            ),
+        );
+        props.insert("actual_stop_was_auto".to_string(), json!(actual_stop_was_auto));
+        props.insert("app_name".to_string(), json!(resolved_app));
+        props.insert("is_room_mode".to_string(), json!(self.room_mode));
+        props.insert(
+            "speech_after_would_stop".to_string(),
+            json!(self.speech_after_would_stop),
+        );
+        props.insert(
+            "speech_events_after_would_stop".to_string(),
+            json!(self.speech_events_after_would_stop),
+        );
+        props.insert(
+            "recording_duration_seconds".to_string(),
+            json!(duration_secs.max(0.0).round() as u64),
+        );
+        if let Some(would_at) = self.first_would_stop_at {
+            let lead = stopped_at
+                .saturating_duration_since(would_at)
+                .as_secs_f64()
+                .round() as u64;
+            props.insert("lead_time_seconds".to_string(), json!(lead));
+        }
+        if let Some(mic_active) = self.first_mic_active {
+            props.insert("tracked_app_mic_active".to_string(), json!(mic_active));
+        }
+        if let Some(output_active) = self.first_output_active {
+            props.insert("tracked_app_output_active".to_string(), json!(output_active));
+        }
+        props
     }
-    if elapsed_secs >= 180.0 && any_audio_silent_secs >= 180.0 {
-        return WindowsAutoStopDecision::ArmExtendedSilence;
-    }
-    WindowsAutoStopDecision::NoChange
 }
 
 #[derive(Default)]
@@ -1014,6 +1318,7 @@ impl AppState {
             dictation: Mutex::new(DictationRuntimeState::default()),
             meeting: Mutex::new(MeetingRecorderState::default()),
             meeting_loopback: Mutex::new(None),
+            auto_stop_shadow: Mutex::new(WindowsAutoStopShadowTracker::default()),
             companion: Mutex::new(CompanionState::default()),
             onboarding: Mutex::new(OnboardingRuntimeState::default()),
             downloads: Mutex::new(DownloadTrackingState::default()),
@@ -3765,8 +4070,13 @@ impl AppState {
                 let wait_guard = SttWaitGuard(&self.dictation_waiting_stt);
                 let _lock = self.stt_lock.lock().expect("stt lock poisoned");
                 drop(wait_guard);
-                self.stt
-                    .transcribe_samples(&model_id, &capture.samples_16k, lang)?
+                self.stt.transcribe_samples_with_options(
+                    &model_id,
+                    &capture.samples_16k,
+                    lang,
+                    &s.primed_languages,
+                    crate::models::transcribe_ffi::TranscriptStyle::Clean,
+                )?
             };
             let transcription_ms = stt_started.elapsed().as_millis() as u64;
             self.mark_local_model_loaded();
@@ -4424,7 +4734,13 @@ impl AppState {
         } else {
             Some(s.transcription_language.as_str())
         };
-        let out = self.stt.transcribe_wav_file(&target_model, wav_path, lang)?;
+        let out = self.stt.transcribe_wav_file_with_options(
+            &target_model,
+            wav_path,
+            lang,
+            &s.primed_languages,
+            crate::models::transcribe_ffi::TranscriptStyle::Clean,
+        )?;
         let timings: Vec<TranscriptTokenTiming> = out
             .tokens
             .iter()
@@ -4561,6 +4877,7 @@ impl AppState {
                     active_mic_uid: None,
                     detect_url: det.conferencing_url,
                     auto_stop_at: None,
+                    auto_stop_reason: None,
                     saved_meeting_id: None,
                     saved_folder_id: None,
                     saved_folder_name: None,
@@ -4642,6 +4959,8 @@ impl AppState {
                 }
             });
         let app_name = detected.as_ref().map(|d| d.app_name.clone());
+        let resumed_app_name = app_name.clone();
+        let process_hint = detected.as_ref().map(|d| d.process_hint.clone());
         let detect_url = cal_ev
             .as_ref()
             .and_then(|e| e.url.clone())
@@ -4656,7 +4975,7 @@ impl AppState {
         let is_calendar_backed = cal_ev.is_some();
         let capture_mode = if room_mode { "room" } else { "meeting" };
 
-        let session_id = {
+        let (session_id, prior_auto_stop) = {
             let mut m = self.meeting.lock().expect("meeting lock poisoned");
             if m.is_active_or_starting() {
                 drop(m);
@@ -4677,9 +4996,30 @@ impl AppState {
                 detect_url,
                 room_mode,
             );
+            m.tracked_process_hint = process_hint;
             m.phase = Some(MeetingPhase::Starting);
-            sid
+            let prior_auto_stop = m.last_auto_stopped.take();
+            (sid, prior_auto_stop)
         };
+        if let Some((stopped_at, prior_reason, prior_app)) = prior_auto_stop {
+            if stopped_at.elapsed().as_secs_f64() <= 300.0
+                && (prior_app == "unknown" || resumed_app_name.as_deref().is_none_or(|a| a == prior_app))
+            {
+                self.analytics.capture(
+                    "meeting_resumed_after_auto_stop",
+                    build_props([
+                        ("seconds_since_auto_stop", json!(stopped_at.elapsed().as_secs())),
+                        ("prior_reason", json!(prior_reason)),
+                        ("app_name", json!(prior_app)),
+                        ("smart_auto_stop_enabled", json!(s.labs_smart_auto_stop_enabled)),
+                        ("start_origin", json!(if room_mode { "room" } else { "manual" })),
+                    ]),
+                );
+            }
+        }
+        if let Ok(mut sh) = self.auto_stop_shadow.lock() {
+            sh.reset(room_mode);
+        }
 
         let wav_path = if s.meeting_save_audio && !s.hipaa_mode {
             Some(self.paths.audio_dir.join(format!("meeting_{session_id}.wav")))
@@ -4726,7 +5066,7 @@ impl AppState {
             Err(err) => {
                 if let Ok(mut m) = self.meeting.lock() {
                     if m.session_id.as_deref() == Some(&session_id) {
-                        *m = MeetingRecorderState::default();
+                        m.reset_to_idle();
                     }
                 }
                 if paused_media {
@@ -4785,7 +5125,7 @@ impl AppState {
             let emit_idle = if owned {
                 let mut m = self.meeting.lock().expect("meeting lock poisoned");
                 if m.session_id.as_deref() == Some(&session_id) {
-                    *m = MeetingRecorderState::default();
+                    m.reset_to_idle();
                     true
                 } else {
                     false
@@ -4861,9 +5201,25 @@ impl AppState {
         mixed: &[f32],
     ) -> Result<crate::models::TranscriptionOutput> {
         const CHUNK_SAMPLES: usize = 30 * 16_000;
+        let s = self.settings.snapshot();
+        let is_cohere2 = model_id.starts_with("cohere-transcribe-2");
+        let lang = if is_cohere2
+            && s.transcription_language != "auto"
+            && !s.transcription_language.trim().is_empty()
+        {
+            Some(s.transcription_language.as_str())
+        } else {
+            None
+        };
         if mixed.len() <= CHUNK_SAMPLES {
             let _lock = self.stt_lock.lock().expect("stt lock poisoned");
-            return self.stt.transcribe_samples(model_id, mixed, None);
+            return self.stt.transcribe_samples_with_options(
+                model_id,
+                mixed,
+                lang,
+                &s.primed_languages,
+                crate::models::transcribe_ffi::TranscriptStyle::Verbatim,
+            );
         }
         let mut texts = Vec::new();
         let mut tokens = Vec::new();
@@ -4878,7 +5234,13 @@ impl AppState {
             let chunk_offset_secs = offset as f32 / 16_000.0;
             let out = {
                 let _lock = self.stt_lock.lock().expect("stt lock poisoned");
-                self.stt.transcribe_samples(model_id, &mixed[offset..end], None)?
+                self.stt.transcribe_samples_with_options(
+                    model_id,
+                    &mixed[offset..end],
+                    lang,
+                    &s.primed_languages,
+                    crate::models::transcribe_ffi::TranscriptStyle::Verbatim,
+                )?
             };
             backend = out.backend;
             execution_backend = out.execution_backend;
@@ -4893,8 +5255,13 @@ impl AppState {
             }
             offset = end;
         }
+        let joined = if is_cohere2 {
+            crate::models::transcribe_ffi::join_chunk_texts(&texts)
+        } else {
+            texts.join(" ")
+        };
         Ok(crate::models::TranscriptionOutput {
-            text: texts.join(" "),
+            text: joined,
             tokens,
             duration_seconds: mixed.len() as f64 / 16_000.0,
             backend,
@@ -4915,6 +5282,7 @@ impl AppState {
                 m.set_processing_stage(0);
                 m.error_message = None;
                 m.auto_stop_at = None;
+                m.auto_stop_reason = None;
                 m.paused = false;
                 m.pending_retry.take()
             } else {
@@ -4960,6 +5328,7 @@ impl AppState {
                     m.set_processing_stage(0);
                     m.error_message = None;
                     m.auto_stop_at = None;
+                    m.auto_stop_reason = None;
                     let pm = std::mem::take(&mut m.paused_media);
                     let snap = (
                         m.session_id
@@ -4999,6 +5368,21 @@ impl AppState {
                 snapshot.expect("recording snapshot");
             if paused_media {
                 let _ = toggle_media_play_pause();
+            }
+            if !s.labs_smart_auto_stop_enabled
+                && s.meeting_auto_stop_enabled
+                && self.analytics.is_extended_telemetry_allowed()
+            {
+                if let Ok(sh) = self.auto_stop_shadow.lock() {
+                    let props = sh.finalize_props(
+                        Instant::now(),
+                        fallback_secs,
+                        app_name.as_deref(),
+                        auto_stopped,
+                    );
+                    drop(sh);
+                    self.analytics.capture("meeting_auto_stop_shadow", props);
+                }
             }
             FinalizableMeetingJob {
                 id,
@@ -5557,7 +5941,7 @@ impl AppState {
         }
         let residual_paused_media = if let Ok(mut m) = self.meeting.lock() {
             let pm = std::mem::take(&mut m.paused_media);
-            *m = MeetingRecorderState::default();
+            m.reset_to_idle();
             pm
         } else {
             false
@@ -5726,9 +6110,25 @@ impl AppState {
             return Err(anyhow!("Currently WAV files are natively decoded for meeting audio import."));
         };
 
+        let s = self.settings.snapshot();
+        let is_cohere2 = model_id.starts_with("cohere-transcribe-2");
+        let lang = if is_cohere2
+            && s.transcription_language != "auto"
+            && !s.transcription_language.trim().is_empty()
+        {
+            Some(s.transcription_language.as_str())
+        } else {
+            None
+        };
         let samples_16k =
             crate::importers::resample_mono(&decoded.samples_mono, decoded.sample_rate, 16_000);
-        let stt_out = self.stt.transcribe_samples(&model_id, &samples_16k, None)?;
+        let stt_out = self.stt.transcribe_samples_with_options(
+            &model_id,
+            &samples_16k,
+            lang,
+            &s.primed_languages,
+            crate::models::transcribe_ffi::TranscriptStyle::Verbatim,
+        )?;
         self.mark_local_model_loaded();
         let title = path
             .file_stem()
@@ -5742,7 +6142,6 @@ impl AppState {
             text: self.run_post_processing(&stt_out.text, &[], None, None).text,
             offset_seconds: 0.0,
         };
-        let s = self.settings.snapshot();
         let tpl = self
             .template_store
             .read()
@@ -6039,34 +6438,61 @@ impl AppState {
                     .ok()
                     .flatten();
 
-                let (mut is_active, is_recording, mut has_app_name, paused, suppress_auto_stop, auto_stop_at, elapsed_secs) =
-                    meet_state
-                        .meeting
-                        .lock()
-                        .map(|m| {
-                            (
-                                m.is_active_or_starting() || m.phase == Some(MeetingPhase::Error),
-                                m.is_recording(),
-                                m.app_name.is_some(),
-                                m.paused,
-                                m.suppress_auto_stop,
-                                m.auto_stop_at,
-                                m.active_seconds(),
-                            )
-                        })
-                        .unwrap_or((false, false, false, false, false, None, 0.0));
+                let (
+                    mut is_active,
+                    is_recording,
+                    mut has_app_name,
+                    mut tracked_hint,
+                    mut tracked_app_name,
+                    mut observed_app_audio,
+                    room_mode,
+                    paused,
+                    suppress_auto_stop,
+                    auto_stop_at,
+                    elapsed_secs,
+                ) = meet_state
+                    .meeting
+                    .lock()
+                    .map(|m| {
+                        (
+                            m.is_active_or_starting() || m.phase == Some(MeetingPhase::Error),
+                            m.is_recording(),
+                            m.app_name.is_some(),
+                            m.tracked_process_hint.clone().or_else(|| m.app_name.clone()),
+                            m.app_name.clone(),
+                            m.observed_tracked_app_audio,
+                            !m.system_audio_enabled,
+                            m.paused,
+                            m.suppress_auto_stop,
+                            m.auto_stop_at,
+                            m.active_seconds(),
+                        )
+                    })
+                    .unwrap_or((
+                        false, false, false, None, None, false, false, false, false, None, 0.0,
+                    ));
 
                 if let Some(ref det) = detected {
                     if is_recording {
                         // Lazy lifecycle attachment for manually started calls.
-                        if !has_app_name {
+                        if !has_app_name || tracked_hint.is_none() {
+                            let mut changed = false;
                             if let Ok(mut m) = meet_state.meeting.lock() {
                                 if m.app_name.is_none() {
                                     m.app_name = Some(det.app_name.clone());
                                     has_app_name = true;
+                                    tracked_app_name = Some(det.app_name.clone());
+                                    changed = true;
+                                }
+                                if m.tracked_process_hint.is_none() {
+                                    m.tracked_process_hint = Some(det.process_hint.clone());
+                                    tracked_hint = Some(det.process_hint.clone());
+                                    changed = true;
                                 }
                             }
-                            meet_state.push("meeting.changed", Value::Null);
+                            if changed {
+                                meet_state.push("meeting.changed", Value::Null);
+                            }
                         }
                     } else if !is_active {
                         is_active = false;
@@ -6122,7 +6548,7 @@ impl AppState {
                 }
 
                 if is_recording {
-                    let (sys_silent_secs, any_audio_silent_secs) = meet_state
+                    let (sys_silent_secs, mic_silent_secs, any_audio_silent_secs) = meet_state
                         .meeting_loopback
                         .lock()
                         .ok()
@@ -6130,11 +6556,37 @@ impl AppState {
                             lb.as_ref().map(|sess| {
                                 (
                                     sess.seconds_since_system_audible(),
+                                    sess.seconds_since_mic_audible(),
                                     sess.seconds_since_last_audible(),
                                 )
                             })
                         })
-                        .unwrap_or((0.0, 0.0));
+                        .unwrap_or((0.0, 0.0, 0.0));
+                    let app_audio = if let Some(hint) =
+                        tracked_hint.clone().filter(|_| has_app_name && !room_mode)
+                    {
+                        tokio::task::spawn_blocking(move || inspect_tracked_app_audio_activity(&hint))
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        TrackedAppAudioActivity::default()
+                    };
+                    if (app_audio.mic_active == Some(true) || app_audio.output_active == Some(true))
+                        && !observed_app_audio
+                    {
+                        observed_app_audio = true;
+                        if let Ok(mut m) = meet_state.meeting.lock() {
+                            m.observed_tracked_app_audio = true;
+                        }
+                    }
+                    let (effective_mic_active, effective_output_active) = if observed_app_audio {
+                        (app_audio.mic_active, app_audio.output_active)
+                    } else {
+                        (
+                            app_audio.mic_active.filter(|&v| v),
+                            app_audio.output_active.filter(|&v| v),
+                        )
+                    };
                     let pending_src = if auto_stop_at.is_some() {
                         Some(pending_auto_stop_source.unwrap_or(WindowsAutoStopSource::WindowGone))
                     } else {
@@ -6142,44 +6594,106 @@ impl AppState {
                         None
                     };
                     let deadline_reached = auto_stop_at.is_some_and(|d| Utc::now() >= d);
-                    match evaluate_windows_auto_stop(
-                        s.meeting_auto_stop_enabled,
-                        paused,
+                    let input = WindowsAutoStopInput {
+                        auto_stop_enabled: s.meeting_auto_stop_enabled,
+                        is_paused: paused,
                         suppress_auto_stop,
-                        has_app_name,
-                        detected.is_some(),
-                        deadline_reached,
-                        pending_src,
-                        sys_silent_secs,
+                        room_mode,
+                        smart_auto_stop_enabled: s.labs_smart_auto_stop_enabled,
+                        has_tracked_app: has_app_name,
+                        app_detected: detected.is_some(),
+                        tracked_app_mic_active: effective_mic_active,
+                        tracked_app_output_active: effective_output_active,
+                        pending_deadline_reached: deadline_reached,
+                        pending_source: pending_src,
+                        system_silent_secs: sys_silent_secs,
+                        mic_silent_secs,
                         any_audio_silent_secs,
                         elapsed_secs,
-                    ) {
+                    };
+                    if !s.labs_smart_auto_stop_enabled && s.meeting_auto_stop_enabled {
+                        if let Ok(mut sh) = meet_state.auto_stop_shadow.lock() {
+                            sh.evaluate(input, tracked_app_name.as_deref());
+                        }
+                    }
+                    match evaluate_windows_auto_stop_v2(input) {
                         WindowsAutoStopDecision::ClearPending => {
                             pending_auto_stop_source = None;
                             if let Ok(mut m) = meet_state.meeting.lock() {
                                 m.auto_stop_at = None;
+                                m.auto_stop_reason = None;
                             }
                             meet_state.push("meeting.changed", Value::Null);
                         }
                         WindowsAutoStopDecision::ArmWindowGone => {
-                            pending_auto_stop_source = Some(WindowsAutoStopSource::WindowGone);
+                            let src = WindowsAutoStopSource::WindowGone;
+                            pending_auto_stop_source = Some(src);
                             if let Ok(mut m) = meet_state.meeting.lock() {
-                                m.auto_stop_at = Some(Utc::now() + chrono::Duration::seconds(15));
+                                m.auto_stop_at =
+                                    Some(Utc::now() + chrono::Duration::seconds(src.countdown_secs()));
+                                m.auto_stop_reason = Some(src.reason_str().to_string());
+                            }
+                            meet_state.push("meeting.changed", Value::Null);
+                        }
+                        WindowsAutoStopDecision::ArmTrackedAppAudioEnded => {
+                            let src = WindowsAutoStopSource::TrackedAppAudioEnded;
+                            pending_auto_stop_source = Some(src);
+                            if let Ok(mut m) = meet_state.meeting.lock() {
+                                m.auto_stop_at =
+                                    Some(Utc::now() + chrono::Duration::seconds(src.countdown_secs()));
+                                m.auto_stop_reason = Some(src.reason_str().to_string());
                             }
                             meet_state.push("meeting.changed", Value::Null);
                         }
                         WindowsAutoStopDecision::ArmExtendedSilence => {
-                            pending_auto_stop_source = Some(WindowsAutoStopSource::ExtendedSilence);
+                            let src = WindowsAutoStopSource::ExtendedSilence;
+                            pending_auto_stop_source = Some(src);
                             if let Ok(mut m) = meet_state.meeting.lock() {
-                                m.auto_stop_at = Some(Utc::now() + chrono::Duration::seconds(30));
+                                m.auto_stop_at =
+                                    Some(Utc::now() + chrono::Duration::seconds(src.countdown_secs()));
+                                m.auto_stop_reason = Some(src.reason_str().to_string());
                             }
                             meet_state.push("meeting.changed", Value::Null);
                         }
                         WindowsAutoStopDecision::TriggerStop => {
+                            let trigger_reason = pending_src
+                                .map(|p| p.reason_str())
+                                .unwrap_or("unknown");
                             pending_auto_stop_source = None;
                             if let Ok(mut m) = meet_state.meeting.lock() {
                                 m.auto_stop_at = None;
+                                m.auto_stop_reason = None;
+                                m.last_auto_stopped = Some((
+                                    Instant::now(),
+                                    trigger_reason.to_string(),
+                                    tracked_app_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                                ));
                             }
+                            let mut stop_props = build_props([
+                                (
+                                    "app_name",
+                                    json!(tracked_app_name.as_deref().unwrap_or("unknown")),
+                                ),
+                                ("reason", json!(trigger_reason)),
+                                (
+                                    "smart_auto_stop_enabled",
+                                    json!(s.labs_smart_auto_stop_enabled),
+                                ),
+                                ("system_audio_silent", json!(sys_silent_secs >= 15.0)),
+                            ]);
+                            if let Some(mic_active) = effective_mic_active {
+                                stop_props
+                                    .insert("tracked_app_mic_active".to_string(), json!(mic_active));
+                            }
+                            if let Some(output_active) = effective_output_active {
+                                stop_props.insert(
+                                    "tracked_app_output_active".to_string(),
+                                    json!(output_active),
+                                );
+                            }
+                            meet_state
+                                .analytics
+                                .capture("meeting_auto_stopped", stop_props);
                             let st = Arc::clone(&meet_state);
                             tokio::task::spawn_blocking(move || {
                                 let _ = st.stop_meeting_with_reason(true);
@@ -7238,6 +7752,11 @@ mod tests {
             evaluate_windows_auto_stop(true, false, false, true, false, false, None, 2.0, 2.0, 120.0),
             WindowsAutoStopDecision::NoChange
         );
+        // Presenter talking in another tab while others listen quietly keeps recording even after 20s system silence.
+        assert_eq!(
+            evaluate_windows_auto_stop(true, false, false, true, false, false, None, 25.0, 1.0, 120.0),
+            WindowsAutoStopDecision::NoChange
+        );
         // Active audio clears an existing WindowGone countdown even if window is hidden.
         assert_eq!(
             evaluate_windows_auto_stop(
@@ -7254,9 +7773,9 @@ mod tests {
             ),
             WindowsAutoStopDecision::ClearPending
         );
-        // Window gone + 15s system audio silence arms WindowGone countdown.
+        // Window gone + 20s both-channel silence arms WindowGone countdown.
         assert_eq!(
-            evaluate_windows_auto_stop(true, false, false, true, false, false, None, 15.0, 15.0, 120.0),
+            evaluate_windows_auto_stop(true, false, false, true, false, false, None, 20.0, 20.0, 120.0),
             WindowsAutoStopDecision::ArmWindowGone
         );
         // Deadline reached while still silent triggers stop.
@@ -7269,15 +7788,31 @@ mod tests {
                 false,
                 true,
                 Some(WindowsAutoStopSource::WindowGone),
-                30.0,
-                30.0,
+                35.0,
+                35.0,
                 135.0
             ),
             WindowsAutoStopDecision::TriggerStop
         );
-        // Manual recording without tracked app stops after 3 min continuous silence failsafe.
+        // 4-minute waiting room silence does NOT trip the 15-minute silence failsafe.
         assert_eq!(
-            evaluate_windows_auto_stop(true, false, false, false, false, false, None, 180.0, 180.0, 185.0),
+            evaluate_windows_auto_stop(true, false, false, false, false, false, None, 240.0, 240.0, 245.0),
+            WindowsAutoStopDecision::NoChange
+        );
+        // Manual recording without tracked app stops after 15 min (900s) continuous silence failsafe.
+        assert_eq!(
+            evaluate_windows_auto_stop(
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                WINDOWS_EXTENDED_SILENCE_SECS,
+                WINDOWS_EXTENDED_SILENCE_SECS,
+                WINDOWS_EXTENDED_SILENCE_SECS + 5.0
+            ),
             WindowsAutoStopDecision::ArmExtendedSilence
         );
         // Speech cancels ExtendedSilence countdown even if window is still open.
@@ -7290,9 +7825,9 @@ mod tests {
                 true,
                 false,
                 Some(WindowsAutoStopSource::ExtendedSilence),
-                190.0,
+                910.0,
                 1.0,
-                195.0
+                915.0
             ),
             WindowsAutoStopDecision::ClearPending
         );
@@ -7312,6 +7847,113 @@ mod tests {
             ),
             WindowsAutoStopDecision::ClearPending
         );
+    }
+
+    #[test]
+    fn windows_smart_auto_stop_isolates_app_audio_and_tracks_shadow() {
+        let base_input = WindowsAutoStopInput {
+            auto_stop_enabled: true,
+            is_paused: false,
+            suppress_auto_stop: false,
+            room_mode: false,
+            smart_auto_stop_enabled: true,
+            has_tracked_app: true,
+            app_detected: false,
+            tracked_app_mic_active: Some(false),
+            tracked_app_output_active: Some(false),
+            pending_deadline_reached: false,
+            pending_source: None,
+            // Spotify playing loudly on global loopback while tracked meeting app ended:
+            system_silent_secs: 0.5,
+            mic_silent_secs: 35.0,
+            any_audio_silent_secs: 0.5,
+            elapsed_secs: 300.0,
+        };
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(base_input),
+            WindowsAutoStopDecision::ArmTrackedAppAudioEnded
+        );
+
+        // If the tracked app still holds the mic, never arm WindowGone even when hidden.
+        let mut mic_held = base_input;
+        mic_held.tracked_app_mic_active = Some(true);
+        mic_held.system_silent_secs = 30.0;
+        mic_held.any_audio_silent_secs = 30.0;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(mic_held),
+            WindowsAutoStopDecision::NoChange
+        );
+
+        // Resuming tracked app output cancels TrackedAppAudioEnded countdown.
+        let mut resumed = base_input;
+        resumed.pending_source = Some(WindowsAutoStopSource::TrackedAppAudioEnded);
+        resumed.tracked_app_output_active = Some(true);
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(resumed),
+            WindowsAutoStopDecision::ClearPending
+        );
+
+        // Visibly open call window / waiting room keeps recording even without app audio or speech,
+        // and clears any pending TrackedAppAudioEnded countdown if the window returns.
+        let mut open_window = base_input;
+        open_window.app_detected = true;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(open_window),
+            WindowsAutoStopDecision::NoChange
+        );
+        open_window.pending_source = Some(WindowsAutoStopSource::TrackedAppAudioEnded);
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(open_window),
+            WindowsAutoStopDecision::ClearPending
+        );
+
+        // Room mode ignores app audio and only uses 15m ExtendedSilence.
+        let mut room = base_input;
+        room.room_mode = true;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(room),
+            WindowsAutoStopDecision::NoChange
+        );
+        room.elapsed_secs = WINDOWS_EXTENDED_SILENCE_SECS + 10.0;
+        room.any_audio_silent_secs = WINDOWS_EXTENDED_SILENCE_SECS;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(room),
+            WindowsAutoStopDecision::ArmExtendedSilence
+        );
+
+        // Shadow tracker captures hypothetical stop and flags post-stop speech as false positive.
+        let mut shadow = WindowsAutoStopShadowTracker::default();
+        shadow.reset(false);
+        let t0_inst = Instant::now();
+        let t0_utc = Utc::now();
+        shadow.evaluate_at(base_input, Some("Zoom"), t0_inst, t0_utc);
+        shadow.evaluate_at(
+            base_input,
+            Some("Zoom"),
+            t0_inst + Duration::from_secs(31),
+            t0_utc + chrono::Duration::seconds(31),
+        );
+        let mut spoke_after = base_input;
+        spoke_after.mic_silent_secs = 1.0;
+        shadow.evaluate_at(
+            spoke_after,
+            Some("Zoom"),
+            t0_inst + Duration::from_secs(45),
+            t0_utc + chrono::Duration::seconds(45),
+        );
+        let props = shadow.finalize_props(
+            t0_inst + Duration::from_secs(90),
+            390.0,
+            Some("Zoom"),
+            false,
+        );
+        assert_eq!(props.get("would_have_stopped"), Some(&json!(true)));
+        assert_eq!(
+            props.get("would_stop_reason"),
+            Some(&json!("tracked_app_audio_ended"))
+        );
+        assert_eq!(props.get("speech_after_would_stop"), Some(&json!(true)));
+        assert_eq!(props.get("lead_time_seconds"), Some(&json!(59)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

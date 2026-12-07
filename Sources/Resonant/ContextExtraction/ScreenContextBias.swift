@@ -30,6 +30,11 @@ enum ScreenContextBiasTerms {
         let value = entity.value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard value.count >= ParakeetVocabularyBoostEngine.minimumTermLength,
               value.count <= 80 else { return nil }
+        if !value.contains(" "),
+           (entity.type == .personName || value == value.lowercased()),
+           ContextEntityExtractor.isCommonDictionaryWord(value) {
+            return nil
+        }
         return value
     }
 

@@ -280,10 +280,8 @@ extension ConvexClient {
         return MeetingCompletionEmailResult(deliveredTo: response.deliveredTo)
     }
 
-    nonisolated static func meetingRecapShareURL(
-        forToken token: String,
-        baseURL: URL = AppEnvironment.productionAuthBaseURL
-    ) -> URL? {
+    nonisolated static func meetingRecapShareURL(forToken token: String) -> URL? {
+        let baseURL = AppEnvironment.productionAuthBaseURL
         var components = URLComponents(
             url: baseURL.appending(path: "recap").appending(path: token),
             resolvingAgainstBaseURL: false

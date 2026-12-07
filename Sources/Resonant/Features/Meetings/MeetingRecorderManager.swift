@@ -152,9 +152,51 @@ final class MeetingRecorderManager {
         return max(0, now.timeIntervalSince(lastActivity))
     }
 
+    /// Seconds elapsed since the last recognized utterance or >=2s of sustained mic/system audio.
+    /// Single-frame notification dings do not advance `lastSustainedSpeechOrAudioAt`.
+    func secondsOfSustainedSilence(now: Date = Date()) -> TimeInterval? {
+        guard isRecording, !isPaused else { return nil }
+        let latestActivity: Date?
+        switch (lastSustainedSpeechOrAudioAt, lastUtteranceAt) {
+        case let (audio?, utterance?):
+            latestActivity = max(audio, utterance)
+        case let (audio?, nil):
+            latestActivity = audio
+        case let (nil, utterance?):
+            latestActivity = utterance
+        case (nil, nil):
+            latestActivity = nil
+        }
+        guard let latestActivity else { return nil }
+        return max(0, now.timeIntervalSince(latestActivity))
+    }
+
+    /// Seconds elapsed since the user's microphone last had a recognized `.you` utterance or >=2s of sustained mic audio.
+    func secondsOfSustainedMicSilence(now: Date = Date()) -> TimeInterval? {
+        guard isRecording, !isPaused else { return nil }
+        let latestActivity: Date?
+        switch (lastSustainedMicAudioAt, lastMicUtteranceAt) {
+        case let (audio?, utterance?):
+            latestActivity = max(audio, utterance)
+        case let (audio?, nil):
+            latestActivity = audio
+        case let (nil, utterance?):
+            latestActivity = utterance
+        case (nil, nil):
+            latestActivity = nil
+        }
+        guard let latestActivity else { return nil }
+        return max(0, now.timeIntervalSince(latestActivity))
+    }
+
     func secondsSinceLastUtterance(now: Date = Date()) -> TimeInterval? {
         guard let lastUtteranceAt else { return nil }
         return max(0, now.timeIntervalSince(lastUtteranceAt))
+    }
+
+    func secondsSinceLastMicUtterance(now: Date = Date()) -> TimeInterval? {
+        guard let lastMicUtteranceAt else { return nil }
+        return max(0, now.timeIntervalSince(lastMicUtteranceAt))
     }
 
     // MARK: - Private
@@ -176,8 +218,13 @@ final class MeetingRecorderManager {
     private var pauseStartedUptime: TimeInterval?
     private var startupCompletedPauseIntervals: [(start: TimeInterval, end: TimeInterval)] = []
     private var isMicMutedForDictation = false
+    private(set) var lastMicUtteranceAt: Date?
     private var lastSystemAudibleAt: Date?
     private var lastContinuousAudioActivityAt: Date?
+    private var lastSustainedSpeechOrAudioAt: Date?
+    private var lastSustainedMicAudioAt: Date?
+    private var consecutiveSystemActiveTicks = 0
+    private var consecutiveMicActiveTicks = 0
     private var engineHasStarted = false
     private var sessionRecordsSavedAudio = false
     private var activeSpeakerObserver: MeetingActiveSpeakerObserver?
@@ -490,7 +537,12 @@ final class MeetingRecorderManager {
         activeSystemAudioDeviceName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
+        lastMicUtteranceAt = nil
         systemAudioSilentSince = nil
+        lastSustainedSpeechOrAudioAt = nil
+        lastSustainedMicAudioAt = nil
+        consecutiveSystemActiveTicks = 0
+        consecutiveMicActiveTicks = 0
         captureMode = resolvedCaptureMode
         systemAudioStatus = resolvedCaptureMode == .room ? "Room audio" : "System audio"
         isPaused = false
@@ -522,7 +574,13 @@ final class MeetingRecorderManager {
                     self.liveEchoFilter.recordSystemUtterance(utterance)
                 }
             }
-            self.lastUtteranceAt = Date()
+            let utteranceAt = Date()
+            self.lastUtteranceAt = utteranceAt
+            self.lastSustainedSpeechOrAudioAt = utteranceAt
+            if utterance.speaker == .you {
+                self.lastMicUtteranceAt = utteranceAt
+                self.lastSustainedMicAudioAt = utteranceAt
+            }
             self.liveUtterances.append(utterance)
             self.log.info("Live meeting utterance appended speaker=\(utterance.speaker.storageKey, privacy: .public) words=\(utterance.text.split(separator: " ").count, privacy: .public) live_count=\(self.liveUtterances.count, privacy: .public)")
             let limit = Self.liveUtteranceLimit
@@ -630,6 +688,7 @@ final class MeetingRecorderManager {
             activeSystemAudioDeviceName = nil
             activeMicrophoneUsesSystemDefault = true
             lastUtteranceAt = nil
+            lastMicUtteranceAt = nil
             systemAudioSilentSince = nil
             systemAudioStatus = "System audio"
             captureMode = .onlineCall
@@ -637,6 +696,10 @@ final class MeetingRecorderManager {
             isMicMutedForDictation = false
             lastSystemAudibleAt = nil
             lastContinuousAudioActivityAt = nil
+            lastSustainedSpeechOrAudioAt = nil
+            lastSustainedMicAudioAt = nil
+            consecutiveSystemActiveTicks = 0
+            consecutiveMicActiveTicks = 0
             pausedDurationSeconds = 0
             pauseStartedAt = nil
             pauseStartedUptime = nil
@@ -698,8 +761,13 @@ final class MeetingRecorderManager {
         }
 
         // Elapsed timer for live pill & companion header
-        lastSystemAudibleAt = Date()
-        lastContinuousAudioActivityAt = Date()
+        let initialActivityNow = Date()
+        lastSystemAudibleAt = initialActivityNow
+        lastContinuousAudioActivityAt = initialActivityNow
+        lastSustainedSpeechOrAudioAt = initialActivityNow
+        lastSustainedMicAudioAt = initialActivityNow
+        consecutiveSystemActiveTicks = 0
+        consecutiveMicActiveTicks = 0
         elapsedTimerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -715,10 +783,29 @@ final class MeetingRecorderManager {
                         if engine.micLevel > 0.01 {
                             self.lastContinuousAudioActivityAt = tickNow
                         }
+                        if engine.systemLevel > 0.008 {
+                            self.consecutiveSystemActiveTicks += 1
+                            if self.consecutiveSystemActiveTicks >= 2 {
+                                self.lastSustainedSpeechOrAudioAt = tickNow
+                            }
+                        } else {
+                            self.consecutiveSystemActiveTicks = 0
+                        }
+                        if engine.micLevel > 0.015 {
+                            self.consecutiveMicActiveTicks += 1
+                            if self.consecutiveMicActiveTicks >= 2 {
+                                self.lastSustainedSpeechOrAudioAt = tickNow
+                                self.lastSustainedMicAudioAt = tickNow
+                            }
+                        } else {
+                            self.consecutiveMicActiveTicks = 0
+                        }
                     }
                     await self.checkSilentMicrophoneAutoReRouteIfNeeded()
                 } else {
                     self.micSilenceStartedAt = nil
+                    self.consecutiveSystemActiveTicks = 0
+                    self.consecutiveMicActiveTicks = 0
                 }
             }
         }
@@ -734,6 +821,8 @@ final class MeetingRecorderManager {
         isPaused = true
         pauseStartedAt = Date()
         pauseStartedUptime = nowUptime
+        consecutiveSystemActiveTicks = 0
+        consecutiveMicActiveTicks = 0
         displayedElapsedSeconds = effectiveRecordingElapsed()
         engine?.setPaused(true)
         activeSpeakerObserver?.setPaused(true, uptime: nowUptime)
@@ -756,6 +845,10 @@ final class MeetingRecorderManager {
         let resumedNow = Date()
         lastSystemAudibleAt = resumedNow
         lastContinuousAudioActivityAt = resumedNow
+        lastSustainedSpeechOrAudioAt = resumedNow
+        lastSustainedMicAudioAt = resumedNow
+        consecutiveSystemActiveTicks = 0
+        consecutiveMicActiveTicks = 0
         displayedElapsedSeconds = effectiveRecordingElapsed(now: resumedNow)
         engine?.setPaused(false)
         activeSpeakerObserver?.setPaused(false, uptime: nowUptime)
@@ -1004,6 +1097,7 @@ final class MeetingRecorderManager {
         activeSystemAudioDeviceName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
+        lastMicUtteranceAt = nil
         systemAudioSilentSince = nil
         systemAudioStatus = "System audio"
         captureMode = .onlineCall
@@ -1011,6 +1105,10 @@ final class MeetingRecorderManager {
         isMicMutedForDictation = false
         lastSystemAudibleAt = nil
         lastContinuousAudioActivityAt = nil
+        lastSustainedSpeechOrAudioAt = nil
+        lastSustainedMicAudioAt = nil
+        consecutiveSystemActiveTicks = 0
+        consecutiveMicActiveTicks = 0
         pausedDurationSeconds = 0
         pauseStartedAt = nil
         pauseStartedUptime = nil
@@ -1086,6 +1184,7 @@ final class MeetingRecorderManager {
         activeSystemAudioDeviceName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
+        lastMicUtteranceAt = nil
         systemAudioSilentSince = nil
         systemAudioStatus = "System audio"
         captureMode = .onlineCall
@@ -1093,6 +1192,10 @@ final class MeetingRecorderManager {
         isMicMutedForDictation = false
         lastSystemAudibleAt = nil
         lastContinuousAudioActivityAt = nil
+        lastSustainedSpeechOrAudioAt = nil
+        lastSustainedMicAudioAt = nil
+        consecutiveSystemActiveTicks = 0
+        consecutiveMicActiveTicks = 0
         pausedDurationSeconds = 0
         pauseStartedAt = nil
         pauseStartedUptime = nil
@@ -1181,7 +1284,7 @@ final class MeetingRecorderManager {
         let configuredBackend = SettingsManager.shared.meetingTranscriptionBackend
         let backendKindAtStart: MeetingBackendKind
         if localOnly && configuredBackend == .deepgram {
-            let localCandidates: [MeetingBackendKind] = [.parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere]
+            let localCandidates: [MeetingBackendKind] = [.parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere2Nano, .cohere2, .cohere]
             guard let fallbackLocal = localCandidates.first(where: { $0.isAvailable && MeetingBackendDownloader.isDownloaded($0) }) else {
                 onError?("Download a local speech model in Settings › Speech Models to transcribe iPhone recordings offline.")
                 lifecycle.finishImport()

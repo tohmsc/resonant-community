@@ -158,8 +158,11 @@ final class ITNProcessorTests: XCTestCase {
         let outputs = [
             ITNProcessor().process("look at this dot com to see more"),
             ITNProcessor().process("let us look at that dot org website together"),
+            ITNProcessor().process("staring at polka dot in the fabric"),
+            ITNProcessor().process("meet at home dot live tomorrow"),
         ]
         for output in outputs {
+            XCTAssertFalse(output.contains("@"), output)
             XCTAssertFalse(output.contains("this.com"), output)
             XCTAssertFalse(output.contains("that.org"), output)
         }

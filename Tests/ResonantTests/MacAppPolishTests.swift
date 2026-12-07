@@ -15,6 +15,9 @@ final class MacAppPolishTests: XCTestCase {
         @objc func openSupport() {}
         @objc func exportDiagnosticReport() {}
         @objc func closeToMenuBar(_ sender: Any?) {}
+        @objc func togglePinCirclePosition() {}
+        @objc func resetCirclePosition() {}
+        @objc func resetPillPosition() {}
     }
 
     func testMainMenuBuilderCreatesStandardMacOSMenusAndShortcuts() {
@@ -27,7 +30,10 @@ final class MacAppPolishTests: XCTestCase {
                 openSupport: #selector(DummyMenuTarget.openSupport),
                 exportDiagnosticReport: #selector(DummyMenuTarget.exportDiagnosticReport),
                 closeToMenuBar: #selector(DummyMenuTarget.closeToMenuBar(_:)),
-                target: target
+                target: target,
+                togglePinCirclePosition: #selector(DummyMenuTarget.togglePinCirclePosition),
+                resetCirclePosition: #selector(DummyMenuTarget.resetCirclePosition),
+                resetPillPosition: #selector(DummyMenuTarget.resetPillPosition)
             )
         )
 
@@ -88,8 +94,21 @@ final class MacAppPolishTests: XCTestCase {
             $0.title == "Zoom" && $0.action == #selector(NSWindow.performZoom(_:))
         })
         XCTAssertTrue(built.windowsMenu.items.contains {
+            $0.title == "Pin Circle Position"
+                && $0.action == #selector(DummyMenuTarget.togglePinCirclePosition)
+                && $0.target === target
+        })
+        XCTAssertTrue(built.windowsMenu.items.contains {
+            $0.title == "Reset Circle Position"
+                && $0.action == #selector(DummyMenuTarget.resetCirclePosition)
+                && $0.target === target
+        })
+        XCTAssertTrue(built.windowsMenu.items.contains {
             $0.title == "Bring All to Front" && $0.action == #selector(NSApplication.arrangeInFront(_:))
         })
+        let resetWindowItem = try! XCTUnwrap(built.windowsMenu.items.first { $0.title == "Reset Pill Position" })
+        XCTAssertEqual(resetWindowItem.action, #selector(DummyMenuTarget.resetPillPosition))
+        XCTAssertTrue(resetWindowItem.target === target)
 
         XCTAssertIdentical(built.helpMenu, built.mainMenu.items[4].submenu)
         XCTAssertTrue(built.helpMenu.items.contains {
@@ -454,7 +473,6 @@ final class MacAppPolishTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let sources = [
-            "Sources/Resonant/Features/Dispatch/CommandRouter.swift",
             "Sources/Resonant/Features/Meetings/MeetingRecorderManager.swift",
             "Sources/Resonant/Features/Meetings/Audio/MeetingMicrophoneCaptureSource.swift",
             "Sources/Resonant/Features/Meetings/Audio/SystemAudioCapture.swift",
@@ -541,5 +559,61 @@ final class MacAppPolishTests: XCTestCase {
         XCTAssertEqual(SettingsTab.account.webRoute, WebNavigationRoute(screen: "settings", section: "backup"))
         XCTAssertEqual(SettingsTab.support.webRoute, WebNavigationRoute(screen: "settings", section: "backup"))
         XCTAssertEqual(SettingsTab.appearance.webRoute, WebNavigationRoute(screen: "settings", section: "general"))
+    }
+
+    func testResetPillPositionMenuItemAndAppStateReset() {
+        let target = DummyMenuTarget()
+        XCTAssertNil(
+            AppDelegate.makeResetPillPositionMenuItem(
+                style: .notch,
+                position: CGPoint(x: 0.2, y: 0.8),
+                target: target,
+                action: #selector(DummyMenuTarget.resetPillPosition)
+            )
+        )
+        XCTAssertNil(
+            AppDelegate.makeResetPillPositionMenuItem(
+                style: .glassOrb,
+                position: CGPoint(x: 0.2, y: 0.8),
+                target: target,
+                action: #selector(DummyMenuTarget.resetPillPosition)
+            )
+        )
+        XCTAssertNil(
+            AppDelegate.makeResetPillPositionMenuItem(
+                style: .bottomPill,
+                glassPillForm: .circle,
+                position: CGPoint(x: 0.2, y: 0.8),
+                target: target,
+                action: #selector(DummyMenuTarget.resetPillPosition)
+            )
+        )
+
+        let atDefault = AppDelegate.makeResetPillPositionMenuItem(
+            style: .bottomPill,
+            position: BottomPillGeometry.defaultPosition,
+            target: target,
+            action: #selector(DummyMenuTarget.resetPillPosition)
+        )
+        XCTAssertEqual(atDefault?.title, "Reset Pill Position")
+        XCTAssertEqual(atDefault?.isEnabled, false)
+
+        let moved = AppDelegate.makeResetPillPositionMenuItem(
+            style: .bottomPill,
+            position: CGPoint(x: 0.2, y: 0.8),
+            target: target,
+            action: #selector(DummyMenuTarget.resetPillPosition)
+        )
+        XCTAssertEqual(moved?.title, "Reset Pill Position")
+        XCTAssertEqual(moved?.isEnabled, true)
+
+        let settings = SettingsManager.shared
+        let savedPosition = settings.bottomPillPosition
+        defer { settings.bottomPillPosition = savedPosition }
+
+        let state = makeAppState()
+        settings.bottomPillPosition = CGPoint(x: 0.15, y: 0.9)
+        state.resetBottomPillPosition()
+        XCTAssertEqual(settings.bottomPillPosition, BottomPillGeometry.defaultPosition)
     }
 }

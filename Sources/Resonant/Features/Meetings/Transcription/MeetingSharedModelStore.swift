@@ -66,6 +66,15 @@ actor MeetingSharedResourceSlot<Value: Sendable> {
             cachedValue = externalValue
         }
     }
+
+    func invalidateCurrentIf(_ shouldInvalidate: (Value) -> Bool) {
+        if let ext = externalValue, shouldInvalidate(ext) {
+            externalValue = nil
+        }
+        if let cached = cachedValue, shouldInvalidate(cached) {
+            cachedValue = nil
+        }
+    }
 }
 
 /// Owns shared heavy CoreML meeting models across concurrent channels and callers.
@@ -90,6 +99,8 @@ actor MeetingSharedModelStore {
     private let parakeetSlot: MeetingSharedResourceSlot<AsrModels>
     private let parakeetUltraSlot: MeetingSharedResourceSlot<AsrModels>
     private let vadSlot: MeetingSharedResourceSlot<VadManager>
+    private let cohere2NanoSlot: MeetingSharedResourceSlot<CohereTranscribe2Handle>
+    private let cohere2LargeSlot: MeetingSharedResourceSlot<CohereTranscribe2Handle>
 
     // Stored via Any? so macOS 14 deployment target compiles without @available on actor.
     private var qwen3Storage: Any?
@@ -119,11 +130,19 @@ actor MeetingSharedModelStore {
             try await Task.detached(priority: .userInitiated) {
                 try await VadManager()
             }.value
+        },
+        cohere2NanoLoader: @escaping @Sendable () async throws -> CohereTranscribe2Handle = {
+            try await MeetingSharedModelStore.loadCohere2Handle(variant: .nano)
+        },
+        cohere2LargeLoader: @escaping @Sendable () async throws -> CohereTranscribe2Handle = {
+            try await MeetingSharedModelStore.loadCohere2Handle(variant: .large)
         }
     ) {
         self.parakeetSlot = MeetingSharedResourceSlot(loader: parakeetLoader)
         self.parakeetUltraSlot = MeetingSharedResourceSlot(loader: parakeetUltraLoader)
         self.vadSlot = MeetingSharedResourceSlot(loader: vadLoader)
+        self.cohere2NanoSlot = MeetingSharedResourceSlot(loader: cohere2NanoLoader)
+        self.cohere2LargeSlot = MeetingSharedResourceSlot(loader: cohere2LargeLoader)
     }
 
     var activeReferenceCounts: (parakeet: Int, vad: Int, qwen3: Int, cohere: Int) {
@@ -301,5 +320,41 @@ actor MeetingSharedModelStore {
         if nemotron35LiteRefs == 0 {
             nemotron35LiteStorage = nil
         }
+    }
+
+    // MARK: Cohere Transcribe 2
+
+    func acquireCohere2(variant: CohereTranscribe2Adapter.Variant) async throws -> CohereTranscribe2Handle {
+        let slot: MeetingSharedResourceSlot<CohereTranscribe2Handle> = switch variant {
+        case .nano: cohere2NanoSlot
+        case .large: cohere2LargeSlot
+        }
+        let first = try await slot.acquire()
+        if first.isUsable {
+            return first
+        }
+        // Discard a terminally failed or closed handle across all waiters before retrying.
+        await slot.invalidateCurrentIf { !$0.isUsable }
+        await slot.release()
+        let retry = try await slot.acquire()
+        guard retry.isUsable else {
+            await slot.invalidateCurrentIf { !$0.isUsable }
+            await slot.release()
+            throw TranscriberError.notLoaded
+        }
+        return retry
+    }
+
+    func releaseCohere2(variant: CohereTranscribe2Adapter.Variant) async {
+        switch variant {
+        case .nano: await cohere2NanoSlot.release()
+        case .large: await cohere2LargeSlot.release()
+        }
+    }
+
+    private static func loadCohere2Handle(
+        variant: CohereTranscribe2Adapter.Variant
+    ) async throws -> CohereTranscribe2Handle {
+        try await CohereTranscribe2Adapter.loadHandle(variant: variant, warmUp: true)
     }
 }

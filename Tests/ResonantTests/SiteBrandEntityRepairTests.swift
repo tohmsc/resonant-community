@@ -165,4 +165,46 @@ final class SiteBrandEntityRepairTests: XCTestCase {
         XCTAssertFalse(repaired.text.contains("https://"))
         XCTAssertFalse(repaired.text.contains("]("))
     }
+
+    func testDomainWithPathNeverExpandsBareHostIntoFullPageLink() {
+        let context = browserContext(
+            windowTitle: "Fix Bug #123 · org/repo",
+            url: "https://github.com/org/repo/pull/123"
+        )
+        let packet = ContextPacketBuilder.build(
+            transcript: "go to github dot com",
+            context: context
+        )
+
+        XCTAssertFalse(
+            packet.entities.contains { $0.type == .siteDomain && $0.value.contains("/") },
+            "siteDomain entities must remain host-only"
+        )
+
+        let repaired = ContextualEntityRepair.repair("go to github dot com", using: packet)
+        XCTAssertEqual(repaired.text, "go to github.com")
+    }
+
+    func testSubdomainBrandCasingUsesRegistrableDomainLabel() {
+        XCTAssertNil(
+            ContextEntityExtractor.brandCasingCandidate(
+                host: "api.stripe.com",
+                windowTitle: "Stripe API Docs"
+            )
+        )
+        XCTAssertEqual(
+            ContextEntityExtractor.brandCasingCandidate(
+                host: "web.whatsapp.com",
+                windowTitle: "WhatsApp"
+            )?.value,
+            "WhatsApp"
+        )
+        XCTAssertEqual(
+            ContextEntityExtractor.brandCasingCandidate(
+                host: "app.posthog.com",
+                windowTitle: nil
+            )?.value,
+            "PostHog"
+        )
+    }
 }

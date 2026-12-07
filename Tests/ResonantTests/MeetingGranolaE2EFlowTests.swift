@@ -18,7 +18,6 @@ final class MeetingGranolaE2EFlowTests: XCTestCase {
 
         let archiveWriter = ArchiveWriter(appSupportRoot: root)
         let templateStore = MeetingTemplateStore(storageURL: root.appendingPathComponent("templates.json"))
-        let folderStore = MeetingFolderStore(storageURL: root.appendingPathComponent("folders.json"))
 
         // 1. User creates pre-meeting prep note linked to calendar event
         let prepID = UUID()
@@ -176,18 +175,7 @@ final class MeetingGranolaE2EFlowTests: XCTestCase {
         )
         XCTAssertTrue(qa.answer.contains("Subject:"))
 
-        // 8. Search & Rich Export
-        let doc = MeetingSearchIndex.Document(entry: prepEntry, transcriptText: session.transcriptText)
-        let matches = MeetingSearchIndex.search(
-            documents: [doc],
-            filter: MeetingSearchIndex.Filter(
-                query: "November hiring",
-                folderID: folderStore.folder(for: "engineering")?.id,
-                pinnedOnly: true
-            )
-        )
-        XCTAssertEqual(matches.map(\.id), [prepID])
-
+        // 8. Rich Export
         let exportPayload = MeetingRichExportBuilder.Payload(
             title: prepEntry.displayTitle,
             startedAt: start,

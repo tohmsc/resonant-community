@@ -385,6 +385,31 @@ final class SelectionIntentTests: XCTestCase {
             .ask(reason: "open_phrasing")
         )
     }
+
+    func testPassivelySelectedURLBypassesSelectionTransformOnOpenPhrasing() {
+        let selectedURL = "https://example.com/article"
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionIntent(
+                transcript: "Let's meet tomorrow afternoon.",
+                selectedText: selectedURL
+            ),
+            .replace(reason: "url_selection_open_phrasing")
+        )
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionIntent(
+                transcript: "Let's meet tomorrow afternoon.",
+                selectedText: "example.com/article"
+            ),
+            .replace(reason: "url_selection_open_phrasing")
+        )
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionIntent(
+                transcript: "make this shorter",
+                selectedText: selectedURL
+            ),
+            .edit(reason: "style_fragment")
+        )
+    }
 }
 
 final class SelectionTransformStructuredReplyTests: XCTestCase {

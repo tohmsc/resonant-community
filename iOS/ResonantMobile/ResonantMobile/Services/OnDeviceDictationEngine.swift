@@ -42,15 +42,47 @@ protocol MobileDictationEngine: AnyObject {
     func cancel() async
 }
 
-/// Factory selecting the best documented on-device Apple Speech backend for the host iOS version.
+/// User-selectable on-device speech model for `ResonantMobile`.
+enum MobileDictationEnginePreference: String, CaseIterable, Sendable {
+    case cohere2Nano
+    case appleSpeech
+
+    var title: String {
+        switch self {
+        case .cohere2Nano: "Cohere Transcribe 2 Nano"
+        case .appleSpeech: "Apple On-Device Speech"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .cohere2Nano: "14 languages · auto-detect · ~530 MB"
+        case .appleSpeech: "Built into iOS · 0 MB"
+        }
+    }
+}
+
+/// Factory selecting the best documented on-device speech backend for the host iOS version.
 enum MobileDictationEngineFactory {
     @MainActor
     static func makeDefault(locale: Locale = .current) -> any MobileDictationEngine {
+        make(preference: .appleSpeech, locale: locale, modelStore: nil)
+    }
+
+    @MainActor
+    static func make(
+        preference: MobileDictationEnginePreference,
+        locale: Locale = .current,
+        modelStore: CohereTranscribe2NanoModelStore?
+    ) -> any MobileDictationEngine {
+        if preference == .cohere2Nano,
+           let modelStore,
+           modelStore.isDownloaded
+        {
+            return CohereTranscribe2NanoMobileEngine(modelStore: modelStore)
+        }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            // Ready for iOS 26 SpeechAnalyzer / SpeechTranscriber; currently delegates
-            // through AppleSpeechDictationEngine with requiresOnDeviceRecognition = true
-            // until iOS 26 SpeechAnalyzer assets are configured in the app bundle.
             return AppleSpeechDictationEngine(
                 locale: locale,
                 preferredLabel: "On-Device Speech (iOS 26)"

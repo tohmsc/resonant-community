@@ -147,7 +147,7 @@ pub async fn handle(
                 if m.phase == Some(crate::meetings::MeetingPhase::Error) {
                     m.clear_error();
                 } else if m.phase == Some(crate::meetings::MeetingPhase::Saved) {
-                    *m = crate::meetings::MeetingRecorderState::default();
+                    m.reset_to_idle();
                     close_companion = true;
                 }
             }
@@ -204,20 +204,42 @@ pub async fn handle(
             Ok(state.meetings_today_dto())
         }
         "meetings.keepRecording" => {
-            let mut cleared_auto_stop = false;
+            let mut cleared_auto_stop_meta: Option<(String, String, i64)> = None;
             let has_retry = state
                 .meeting
                 .lock()
                 .map(|mut m| {
-                    if m.auto_stop_at.is_some() {
-                        m.auto_stop_at = None;
+                    if let Some(deadline) = m.auto_stop_at.take() {
+                        let remaining = (deadline - Utc::now()).num_seconds().max(0);
+                        let reason = m
+                            .auto_stop_reason
+                            .take()
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let app_name = m
+                            .app_name
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
+                        cleared_auto_stop_meta = Some((app_name, reason, remaining));
                         m.suppress_auto_stop = true;
-                        cleared_auto_stop = true;
+                    } else {
+                        m.auto_stop_reason = None;
                     }
                     m.phase == Some(crate::meetings::MeetingPhase::Error)
                         && m.pending_retry.is_some()
                 })
                 .unwrap_or(false);
+            if let Some((app_name, reason, remaining)) = cleared_auto_stop_meta {
+                let s = state.settings.snapshot();
+                state.analytics.capture(
+                    "meeting_auto_stop_kept",
+                    crate::analytics::build_props([
+                        ("app_name", json!(app_name)),
+                        ("reason", json!(reason)),
+                        ("smart_auto_stop_enabled", json!(s.labs_smart_auto_stop_enabled)),
+                        ("seconds_remaining", json!(remaining)),
+                    ]),
+                );
+            }
             if has_retry {
                 let st = Arc::clone(&state);
                 let res = tokio::task::spawn_blocking(move || st.stop_meeting())
@@ -226,11 +248,7 @@ pub async fn handle(
                     .map_err(|e| BridgeError::new(e.to_string()))?;
                 return Ok(res);
             }
-            if cleared_auto_stop {
-                state.push("meeting.changed", Value::Null);
-            } else {
-                state.push("meeting.changed", Value::Null);
-            }
+            state.push("meeting.changed", Value::Null);
             Ok(state.meetings_today_dto())
         }
         "meetings.bookmark" => {

@@ -7,7 +7,10 @@ pub mod templates;
 pub mod webhooks;
 
 pub use calendar::{CalendarAccountInfo, CalendarEvent, CalendarProvider, CalendarState};
-pub use detector::{detect_running_meeting, DetectedMeetingApp};
+pub use detector::{
+    detect_running_meeting, inspect_tracked_app_audio_activity, DetectedMeetingApp,
+    TrackedAppAudioActivity,
+};
 pub use qa::{
     AskCitation, AskResult, LocalMeetingQAEngine, MeetingAskRecipe, MeetingAskTemplate,
     MeetingAskTemplateStore, MeetingQAContext,

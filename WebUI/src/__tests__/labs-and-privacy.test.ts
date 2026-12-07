@@ -60,6 +60,11 @@ function baseSettings(over: Partial<FullSettings> = {}): FullSettings {
     userDisplayName: "User",
     labsAllIndicatorsEnabled: false,
     glassPillClearGlass: false,
+    glassCircleEnabled: false,
+    glassCircleHideWhenIdle: false,
+    isGlassCircleAtHome: true,
+    labsMeetingTagsEnabled: false,
+    labsSmartAutoStopEnabled: false,
     glassOnlyIndicators: true,
     hipaaMode: false,
     crashDiagnosticsEnabled: true,
@@ -89,7 +94,7 @@ describe("Labs section and Privacy telemetry controls", () => {
     host.remove();
   });
 
-  it("renders the three beta flags and a one-line telemetry status linking to Privacy › Telemetry", async () => {
+  it("renders the beta flags on macOS and Windows Smart meeting auto-stop with telemetry link", async () => {
     const onUpdate = vi.fn().mockResolvedValue(undefined);
     const onNavigate = vi.fn();
 
@@ -105,7 +110,14 @@ describe("Labs section and Privacy telemetry controls", () => {
     await settle();
 
     expect(host.querySelector("#sec-labs")).not.toBeNull();
-    for (const label of ["Additional indicators", "Clear glass pill", "Type live into the text field"]) {
+    for (const label of [
+      "Additional indicators",
+      "Clear glass pill",
+      "Glass Circle",
+      "Type live into the text field",
+      "Meeting tags",
+      "Smart meeting auto-stop",
+    ]) {
       expect(host.querySelector(`[aria-label="${label}"]`)).not.toBeNull();
     }
     expect(host.textContent).toContain("Labs telemetry is on");
@@ -114,10 +126,34 @@ describe("Labs section and Privacy telemetry controls", () => {
     act(() => flag.click());
     expect(onUpdate).toHaveBeenCalledWith({ glassPillClearGlass: true });
 
+    const circleFlag = host.querySelector<HTMLElement>('[aria-label="Glass Circle"]')!;
+    act(() => circleFlag.click());
+    expect(onUpdate).toHaveBeenCalledWith({ glassCircleEnabled: true });
+
+    const tagsFlag = host.querySelector<HTMLElement>('[aria-label="Meeting tags"]')!;
+    act(() => tagsFlag.click());
+    expect(onUpdate).toHaveBeenCalledWith({ labsMeetingTagsEnabled: true });
+
+    const smartAutoStopFlag = host.querySelector<HTMLElement>('[aria-label="Smart meeting auto-stop"]')!;
+    act(() => smartAutoStopFlag.click());
+    expect(onUpdate).toHaveBeenCalledWith({ labsSmartAutoStopEnabled: true });
+
     const privacyBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Privacy"));
     expect(privacyBtn).toBeDefined();
     act(() => privacyBtn!.click());
     expect(onNavigate).toHaveBeenCalledWith("privacy", "sec-telemetry");
+
+    document.documentElement.classList.add("platform-win");
+    try {
+      act(() => {
+        root.render(createElement(LabsSection, { s: baseSettings(), onUpdate, onNavigate }));
+      });
+      await settle();
+      expect(host.querySelector('[aria-label="Smart meeting auto-stop"]')).not.toBeNull();
+      expect(host.querySelector('[aria-label="Additional indicators"]')).toBeNull();
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+    }
   });
 
   it("reflects HIPAA mode and analytics-off states in the Labs telemetry line", async () => {

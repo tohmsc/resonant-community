@@ -110,7 +110,6 @@ final class NotchRecordingMetaTests: XCTestCase {
         XCTAssertTrue(NotchCoordinator.isDictationFlowState(.recording(mode: .memo, level: 0, elapsed: 0)))
         XCTAssertTrue(NotchCoordinator.isDictationFlowState(.recording(mode: .command, level: 0, elapsed: 0)))
         XCTAssertTrue(NotchCoordinator.isDictationFlowState(.command(stage: .listening(level: 0.2, elapsed: 1))))
-        XCTAssertTrue(NotchCoordinator.isDictationFlowState(.command(stage: .awaitingFollowUp(level: 0.1, elapsed: 2, status: "Listening for follow-up…"))))
         XCTAssertTrue(NotchCoordinator.isDictationFlowState(.command(stage: .thinking(status: "Running agent command..."))))
         XCTAssertTrue(NotchCoordinator.isDictationFlowState(.command(stage: .result(text: "Done", success: true))))
         XCTAssertTrue(NotchCoordinator.isDictationFlowState(.processing(progress: 0.5, stage: "Transcribing…")))

@@ -7,17 +7,18 @@ import Observation
 final class WordLearningPromptCoordinator {
     private let notchCoordinator: NotchCoordinator
     private let surfaceProvider: @MainActor () -> LearningPromptSurface
-    private let promptDuration: TimeInterval
+    let promptDuration: TimeInterval
     private let feedbackDuration: TimeInterval
-    private let now: () -> Date
+    let now: () -> Date
 
-    private let onSuggestionPresented: (@MainActor (WordLearningPair, LearningPromptSurface) -> Void)?
+    let onSuggestionPresented: (@MainActor (WordLearningPair, LearningPromptSurface) -> Void)?
     private let onConfirm: (@MainActor (WordLearningPair, LearningPromptSurface) -> Void)?
     private let onDeny: (@MainActor (WordLearningPair, LearningPromptSurface) -> Void)?
-    private let onUndo: (@MainActor ([WordLearningPair], LearningPromptSurface) -> Void)?
+    let onUndo: (@MainActor ([WordLearningPair], LearningPromptSurface) -> Void)?
     private let onDismiss: (@MainActor (WordLearningPrompt, WordLearningPrompt.DismissReason, LearningPromptSurface) -> Void)?
+    var whispers: MemoryWhisperHooks
 
-    private var queue = WordLearningPromptQueue()
+    var queue = WordLearningPromptQueue()
     private(set) var activePrompt: WordLearningPrompt?
     private(set) var activeSurface: LearningPromptSurface?
     private var countdown: WordLearningCountdown?
@@ -39,7 +40,8 @@ final class WordLearningPromptCoordinator {
         onConfirm: (@MainActor (WordLearningPair, LearningPromptSurface) -> Void)? = nil,
         onDeny: (@MainActor (WordLearningPair, LearningPromptSurface) -> Void)? = nil,
         onUndo: (@MainActor ([WordLearningPair], LearningPromptSurface) -> Void)? = nil,
-        onDismiss: (@MainActor (WordLearningPrompt, WordLearningPrompt.DismissReason, LearningPromptSurface) -> Void)? = nil
+        onDismiss: (@MainActor (WordLearningPrompt, WordLearningPrompt.DismissReason, LearningPromptSurface) -> Void)? = nil,
+        whispers: MemoryWhisperHooks = MemoryWhisperHooks()
     ) {
         self.notchCoordinator = notchCoordinator
         self.surfaceProvider = surfaceProvider
@@ -51,6 +53,7 @@ final class WordLearningPromptCoordinator {
         self.onDeny = onDeny
         self.onUndo = onUndo
         self.onDismiss = onDismiss
+        self.whispers = whispers
     }
 
     var pendingCountForTesting: Int {
@@ -137,7 +140,7 @@ final class WordLearningPromptCoordinator {
             feedbackTask?.cancel()
             feedbackTask = nil
             let shouldNotifyDismiss = currentPrompt.feedback.isActive
-            clearActiveState()
+            clearActiveState(exit: currentPrompt.exitWhenDismissed(for: reason))
             if shouldNotifyDismiss {
                 onDismiss?(currentPrompt, reason, currentSurface)
             }
@@ -169,13 +172,12 @@ final class WordLearningPromptCoordinator {
             autoDismissTask = nil
             feedbackTask?.cancel()
             feedbackTask = nil
-            clearActiveState()
+            clearActiveState(exit: .recede)
             onDeny?(pair, currentSurface)
             flushIfPossible()
 
         case .undo:
-            guard currentPrompt.feedback.isActive,
-                  case .autoLearned(let pairs) = currentPrompt.kind else {
+            guard currentPrompt.feedback.isActive, currentPrompt.isUndoable else {
                 return
             }
             autoDismissTask?.cancel()
@@ -185,7 +187,7 @@ final class WordLearningPromptCoordinator {
             updated.feedback = .undone(label: "Undone")
             activePrompt = updated
             notchCoordinator.updateLearningPrompt(updated, countdown: nil)
-            onUndo?(pairs, currentSurface)
+            notifyUndone(currentPrompt, on: currentSurface)
             scheduleFeedbackDismiss(for: currentPrompt.id)
         }
     }
@@ -221,7 +223,7 @@ final class WordLearningPromptCoordinator {
             && !notchCoordinator.showsHome
     }
 
-    private func ensureObservingNotchStateIfNeeded() {
+    func ensureObservingNotchStateIfNeeded() {
         guard isStarted, !isObservingNotchState else { return }
         guard activePrompt != nil || !queue.pending.isEmpty else { return }
         isObservingNotchState = true
@@ -254,7 +256,7 @@ final class WordLearningPromptCoordinator {
         handleAction(.dismiss(reason: .preempted), promptID: activePrompt.id)
     }
 
-    private func flushIfPossible() {
+    func flushIfPossible() {
         guard isStarted else { return }
         guard isNotchReadyForPrompt else {
             preemptActivePromptIfNeeded()
@@ -263,7 +265,7 @@ final class WordLearningPromptCoordinator {
         guard activePrompt == nil else { return }
 
         let currentNow = now()
-        guard let next = queue.dequeueNext(now: currentNow) else {
+        guard var next = queue.dequeueNext(now: currentNow) else {
             scheduleBurstRetryIfNeeded(now: currentNow)
             return
         }
@@ -271,7 +273,7 @@ final class WordLearningPromptCoordinator {
         burstRetryTask?.cancel()
         burstRetryTask = nil
 
-        let surface = surfaceProvider()
+        let surface = whispers.place(&next, on: surfaceProvider())
         let initialCountdown = WordLearningCountdown(duration: next.duration, now: currentNow)
         activePrompt = next
         activeSurface = surface
@@ -279,11 +281,9 @@ final class WordLearningPromptCoordinator {
 
         if case .confirmSuggestion(let pair) = next.kind {
             queue.markSuggestionPresented(spoken: pair.spoken, now: currentNow)
-            notchCoordinator.presentLearningPrompt(next, on: surface, countdown: initialCountdown)
-            onSuggestionPresented?(pair, surface)
-        } else {
-            notchCoordinator.presentLearningPrompt(next, on: surface, countdown: initialCountdown)
         }
+        notchCoordinator.presentLearningPrompt(next, on: surface, countdown: initialCountdown)
+        notePresented(next, on: surface, at: currentNow)
 
         scheduleAutoDismiss(for: next.id, after: next.duration)
     }
@@ -315,8 +315,8 @@ final class WordLearningPromptCoordinator {
     }
 
     private func finishFeedback(for promptID: UUID) {
-        guard activePrompt?.id == promptID else { return }
-        clearActiveState()
+        guard let finished = activePrompt, finished.id == promptID else { return }
+        clearActiveState(exit: finished.exitAfterFeedback)
         flushIfPossible()
     }
 
@@ -344,10 +344,10 @@ final class WordLearningPromptCoordinator {
         burstRetryTask = nil
     }
 
-    private func clearActiveState() {
+    private func clearActiveState(exit: LearningPromptExit = .cut) {
         activePrompt = nil
         activeSurface = nil
         countdown = nil
-        notchCoordinator.clearLearningPrompt()
+        notchCoordinator.clearLearningPrompt(exit: exit)
     }
 }

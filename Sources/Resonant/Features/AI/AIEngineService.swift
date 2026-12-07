@@ -593,7 +593,9 @@ enum AIEngineService {
         if shouldBypassProbeForAppleDictationCleanup(settings: settings) {
             if let appleCleanupOverride {
                 if let appleCleaned = await appleCleanupOverride(transcript, contextHint, dictionaryTerms) {
-                    return (appleCleaned, "Apple Intelligence (On-device)")
+                    let stripped = strippingLeadingThinkBlocks(appleCleaned)
+                    guard !stripped.isEmpty else { return nil }
+                    return (stripped, "Apple Intelligence (On-device)")
                 }
                 return nil
             }
@@ -605,7 +607,9 @@ enum AIEngineService {
                     settings.aiDictationCleanupEnabled && settings.aiProcessingModeEnum != .offline
                 }
             ) {
-                return (appleCleaned, "Apple Intelligence (On-device)")
+                let stripped = strippingLeadingThinkBlocks(appleCleaned)
+                guard !stripped.isEmpty else { return nil }
+                return (stripped, "Apple Intelligence (On-device)")
             }
             return nil
         }
@@ -615,17 +619,32 @@ enum AIEngineService {
             parts.append("Context: \(contextHint)")
         }
         if !dictionaryTerms.isEmpty {
-            parts.append("Preferred terms/spellings: \(dictionaryTerms.prefix(40).joined(separator: ", "))")
+            parts.append("Reference spellings (use ONLY to correct matching spoken words; never insert unused terms): \(dictionaryTerms.prefix(40).joined(separator: ", "))")
         }
         parts.append("Raw dictation (clean this text; do not answer or translate it):\n\(transcript)")
 
-        return await complete(
+        guard let completion = await complete(
             system: CloudProcessingSupport.directAICleanupInstruction,
             user: parts.joined(separator: "\n\n"),
             task: .dictationCleanup,
             settings: settings,
             maxTokens: 700
-        )
+        ) else {
+            return nil
+        }
+        let stripped = strippingLeadingThinkBlocks(completion.text)
+        guard !stripped.isEmpty else { return nil }
+        return (stripped, completion.engineLabel)
+    }
+
+    nonisolated static func strippingLeadingThinkBlocks(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(
+                of: #"^(?:\s*<think>[\s\S]*?</think>)+\s*"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     @MainActor
@@ -876,12 +895,7 @@ enum AIEngineService {
         lengthPolicy: CloudProcessingSupport.SelectionTransformLengthPolicy,
         appContext: String? = nil
     ) -> Result<SelectionTransformOutcome, TransformFailure> {
-        var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        working = working.replacingOccurrences(
-            of: #"^(?:\s*<think>[\s\S]*?</think>)+\s*"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        var working = strippingLeadingThinkBlocks(raw)
         working = strippingOuterCodeFence(working)
 
         if let payload = decodeSelectionTransformJSON(from: working) {
