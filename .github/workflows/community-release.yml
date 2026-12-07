@@ -290,7 +290,7 @@ jobs:
           @(
             'import os, sys, zipfile'
             'src, dst = sys.argv[1], sys.argv[2]'
-            'with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:'
+            'with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as zf:'
             '    for root, dirs, files in os.walk(src):'
             '        dirs.sort()'
             '        for name in sorted(files):'

@@ -6,13 +6,21 @@ EXPLICIT_RESONANT_RELEASE_BUILD="${RESONANT_RELEASE_BUILD+x}"
 EXPLICIT_RESONANT_BUNDLE_IDENTIFIER="${RESONANT_BUNDLE_IDENTIFIER+x}"
 EXPLICIT_RESONANT_APP_ENV="${RESONANT_APP_ENV+x}"
 EXPLICIT_RESONANT_CALLBACK_SCHEME="${RESONANT_CALLBACK_SCHEME+x}"
+EXPLICIT_RESONANT_DISTRIBUTION="${RESONANT_DISTRIBUTION+x}"
 PRESERVED_RESONANT_RELEASE_BUILD="${RESONANT_RELEASE_BUILD:-}"
 PRESERVED_RESONANT_BUNDLE_IDENTIFIER="${RESONANT_BUNDLE_IDENTIFIER:-}"
 PRESERVED_RESONANT_APP_ENV="${RESONANT_APP_ENV:-}"
 PRESERVED_RESONANT_CALLBACK_SCHEME="${RESONANT_CALLBACK_SCHEME:-}"
+PRESERVED_RESONANT_DISTRIBUTION="${RESONANT_DISTRIBUTION:-}"
 
-# Source local environment variables (Sentry, Apple credentials, etc.)
-if [[ -f "$ROOT_DIR/.env.local" ]]; then
+# Source operator configuration for official builds. An explicit Community
+# build is a clean-room request and must not inherit hosted endpoints or
+# telemetry keys from a maintainer's ignored release environment.
+SOURCE_LOCAL_ENV=1
+if [[ -n "$EXPLICIT_RESONANT_DISTRIBUTION" && "${(L)PRESERVED_RESONANT_DISTRIBUTION}" == "community" ]]; then
+    SOURCE_LOCAL_ENV=0
+fi
+if [[ "$SOURCE_LOCAL_ENV" == "1" && -f "$ROOT_DIR/.env.local" ]]; then
     set -a
     source "$ROOT_DIR/.env.local"
     set +a
@@ -29,8 +37,22 @@ fi
 if [[ -n "$EXPLICIT_RESONANT_CALLBACK_SCHEME" ]]; then
     export RESONANT_CALLBACK_SCHEME="$PRESERVED_RESONANT_CALLBACK_SCHEME"
 fi
+if [[ -n "$EXPLICIT_RESONANT_DISTRIBUTION" ]]; then
+    export RESONANT_DISTRIBUTION="$PRESERVED_RESONANT_DISTRIBUTION"
+fi
 
 source "$ROOT_DIR/scripts/version_metadata.sh"
+
+# A clean Community build must not inherit production operator configuration
+# from the calling shell. Downstream operators may opt in deliberately and
+# provide their own complete configuration.
+if [[ -n "$EXPLICIT_RESONANT_DISTRIBUTION" && "${(L)PRESERVED_RESONANT_DISTRIBUTION}" == "community" \
+      && "${RESONANT_ALLOW_COMMUNITY_REMOTE_CONFIG:-0}" != "1" ]]; then
+    unset RESONANT_CONVEX_CLOUD_URL RESONANT_DEV_CONVEX_CLOUD_URL RESONANT_AUTH_BASE_URL
+    unset RESONANT_SENTRY_DSN SENTRY_DSN RESONANT_SENTRY_PROJECT SENTRY_PROJECT
+    unset RESONANT_POSTHOG_API_KEY POSTHOG_API_KEY RESONANT_POSTHOG_HOST POSTHOG_HOST
+    unset RESONANT_SPARKLE_FEED_URL RESONANT_SPARKLE_PUBLIC_ED_KEY
+fi
 CONFIGURATION_INPUT="${1:-${CONFIGURATION:-debug}}"
 CONFIGURATION="${(L)CONFIGURATION_INPUT}"
 
@@ -52,13 +74,22 @@ case "$CONFIGURATION" in
 esac
 
 RELEASE_BUILD="${RESONANT_RELEASE_BUILD:-0}"
-MAIN_BUNDLE_IDENTIFIER="$(resonant_effective_bundle_identifier "$RELEASE_BUILD")"
+INFO_PLIST_PATH="$ROOT_DIR/Sources/Resonant/Info.plist"
+DISTRIBUTION="$(resonant_effective_distribution "$INFO_PLIST_PATH")"
+MAIN_BUNDLE_IDENTIFIER="$(resonant_effective_bundle_identifier "$RELEASE_BUILD" "$DISTRIBUTION")"
 
 upload_sentry_dsyms() {
     [[ "$RELEASE_BUILD" == "1" ]] || return 0
     [[ "${RESONANT_SKIP_SENTRY_UPLOAD:-0}" == "1" ]] && return 0
 
-    local require_upload="${RESONANT_REQUIRE_SENTRY_UPLOAD:-1}"
+    local require_upload="${RESONANT_REQUIRE_SENTRY_UPLOAD:-}"
+    if [[ -z "$require_upload" ]]; then
+        if [[ "${DISTRIBUTION:-community}" == "official" ]]; then
+            require_upload=1
+        else
+            require_upload=0
+        fi
+    fi
     local sentry_cli="${SENTRY_CLI_PATH:-$(command -v sentry-cli 2>/dev/null || true)}"
     local -a required_vars=(SENTRY_AUTH_TOKEN SENTRY_ORG SENTRY_PROJECT)
     local -a missing=()
@@ -210,13 +241,17 @@ STAGE_DIR=""
 BACKUP_DIR=""
 PACKAGED_INFO_PLIST=""
 APP_DIR=""
+APP_BUNDLE_NAME="Resonant.app"
+if [[ "$DISTRIBUTION" == "community" ]]; then
+    APP_BUNDLE_NAME="Resonant Community.app"
+fi
 
 cleanup_package_artifacts() {
     if [[ -n "${PACKAGED_INFO_PLIST:-}" ]]; then
         /bin/rm -f "$PACKAGED_INFO_PLIST"
     fi
-    if [[ -n "${BACKUP_DIR:-}" && -d "${BACKUP_DIR}/Resonant.app" && -n "${APP_DIR:-}" && ! -e "$APP_DIR" ]]; then
-        /bin/mv "${BACKUP_DIR}/Resonant.app" "$APP_DIR" >/dev/null 2>&1 || true
+    if [[ -n "${BACKUP_DIR:-}" && -d "${BACKUP_DIR}/${APP_BUNDLE_NAME}" && -n "${APP_DIR:-}" && ! -e "$APP_DIR" ]]; then
+        /bin/mv "${BACKUP_DIR}/${APP_BUNDLE_NAME}" "$APP_DIR" >/dev/null 2>&1 || true
     fi
     if [[ -n "${BACKUP_DIR:-}" && -d "$BACKUP_DIR" ]]; then
         /bin/rm -rf "$BACKUP_DIR"
@@ -285,15 +320,14 @@ if (( ${#stale_package_dirs[@]} > 0 )); then
     /bin/rm -rf "${stale_package_dirs[@]}"
 fi
 
-APP_DIR="$APP_PARENT_DIR/Resonant.app"
+APP_DIR="$APP_PARENT_DIR/$APP_BUNDLE_NAME"
 STAGE_DIR="$(mktemp -d "$APP_PARENT_DIR/.Resonant.app.staging.XXXXXX")"
-STAGED_APP_DIR="$STAGE_DIR/Resonant.app"
+STAGED_APP_DIR="$STAGE_DIR/$APP_BUNDLE_NAME"
 CONTENTS_DIR="$STAGED_APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 EXECUTABLE_PATH="$SOURCE_PRODUCTS_DIR/Resonant"
-INFO_PLIST_PATH="$ROOT_DIR/Sources/Resonant/Info.plist"
 PACKAGED_INFO_PLIST="$(mktemp "${TMPDIR:-/tmp}/resonant-info.XXXXXX")"
 
 APP_VERSION="$(resonant_effective_app_version "$INFO_PLIST_PATH")"
@@ -314,7 +348,7 @@ if [[ -z "$SIGNING_IDENTITY" && -n "${EXPANDED_CODE_SIGN_IDENTITY_NAME:-}" ]]; t
     SIGNING_IDENTITY="$EXPANDED_CODE_SIGN_IDENTITY_NAME"
 fi
 if [[ -z "$SIGNING_IDENTITY" ]]; then
-    if [[ "$RELEASE_BUILD" == "1" ]]; then
+    if [[ "$RELEASE_BUILD" == "1" && "$DISTRIBUTION" == "official" ]]; then
         # Release builds require Developer ID for notarization
         SIGNING_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/{print $2; exit}')"
     else
@@ -325,18 +359,23 @@ if [[ -z "$SIGNING_IDENTITY" ]]; then
     fi
 fi
 if [[ -z "$SIGNING_IDENTITY" ]]; then
-    if [[ "$RELEASE_BUILD" == "1" ]]; then
+    if [[ "$RELEASE_BUILD" == "1" && "$DISTRIBUTION" == "official" ]]; then
         echo "Error: Developer ID Application certificate not found (required for release builds)" >&2
         exit 1
     fi
     SIGNING_IDENTITY="-"
 fi
 
-if [[ "$RELEASE_BUILD" == "1" ]]; then
+if [[ "$RELEASE_BUILD" == "1" && "$DISTRIBUTION" == "official" ]]; then
     # Fail fast (seconds, not after a full build) if this machine would emit
     # signatures without a team identifier.
     resonant_assert_clean_apple_trust_settings
     resonant_assert_signing_identity_healthy "$SIGNING_IDENTITY"
+fi
+
+REAL_RELEASE_SIGNATURE=0
+if [[ "$RELEASE_BUILD" == "1" && "$SIGNING_IDENTITY" != "-" ]]; then
+    REAL_RELEASE_SIGNATURE=1
 fi
 
 mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
@@ -447,6 +486,39 @@ if [[ -f "$ICON_SRC" ]]; then
     cp "$ICON_SRC" "$RESOURCES_DIR/AppIcon.icns"
 fi
 
+for public_document in LICENSE NOTICE; do
+    if [[ -f "$ROOT_DIR/$public_document" ]]; then
+        cp "$ROOT_DIR/$public_document" "$RESOURCES_DIR/$public_document"
+    fi
+done
+if [[ -f "$ROOT_DIR/docs/models.md" ]]; then
+    cp "$ROOT_DIR/docs/models.md" "$RESOURCES_DIR/MODEL-LICENSES.md"
+fi
+
+THIRD_PARTY_LICENSES_DIR="$RESOURCES_DIR/ThirdPartyLicenses"
+mkdir -p "$THIRD_PARTY_LICENSES_DIR"
+license_specs=(
+    "$ROOT_DIR/.build/checkouts/Defaults/license|Defaults-MIT.txt"
+    "$ROOT_DIR/.build/checkouts/FluidAudio/LICENSE|FluidAudio-Apache-2.0.txt"
+    "$ROOT_DIR/Vendor/KeyboardShortcuts/license|KeyboardShortcuts-MIT.txt"
+    "$ROOT_DIR/.build/checkouts/LaunchAtLogin/license|LaunchAtLogin-MIT.txt"
+    "$ROOT_DIR/.build/checkouts/swift-syntax/LICENSE.txt|swift-syntax-Apache-2.0.txt"
+    "$ROOT_DIR/.build/checkouts/posthog-ios/LICENSE|PostHog-MIT.txt"
+    "$ROOT_DIR/.build/checkouts/sentry-cocoa/LICENSE.md|Sentry-MIT.txt"
+    "$ROOT_DIR/.build/checkouts/Sparkle/LICENSE|Sparkle.txt"
+    "$ROOT_DIR/Vendor/LICENSE-text-processing-rs|text-processing-rs-Apache-2.0.txt"
+    "$ROOT_DIR/Vendor/LICENSE-lazy_static-MIT|lazy_static-MIT.txt"
+)
+for license_spec in "${license_specs[@]}"; do
+    license_source="${license_spec%%|*}"
+    license_name="${license_spec##*|}"
+    if [[ ! -f "$license_source" ]]; then
+        echo "Error: required third-party license is missing: $license_source" >&2
+        exit 1
+    fi
+    cp "$license_source" "$THIRD_PARTY_LICENSES_DIR/$license_name"
+done
+
 for bundle_path in "$SOURCE_PRODUCTS_DIR"/*.bundle(N); do
     ditto "$bundle_path" "$RESOURCES_DIR/$(basename "$bundle_path")"
 done
@@ -473,7 +545,7 @@ if [[ -d "$RESOURCES_DIR/LaunchAtLogin_LaunchAtLogin.bundle" ]]; then
         "$LAUNCH_AT_LOGIN_HELPER_APP/Contents/Info.plist" >/dev/null
 
     LAUNCH_AT_LOGIN_ENTITLEMENTS="$LAUNCH_AT_LOGIN_BUNDLE/LaunchAtLogin.entitlements"
-    if [[ "$RELEASE_BUILD" == "1" ]]; then
+    if [[ "$REAL_RELEASE_SIGNATURE" == "1" ]]; then
         codesign --force --sign "$SIGNING_IDENTITY" --timestamp --deep --options runtime \
             --entitlements "$LAUNCH_AT_LOGIN_ENTITLEMENTS" \
             "$LAUNCH_AT_LOGIN_HELPER_APP"
@@ -488,7 +560,7 @@ if [[ -d "$RESOURCES_DIR/LaunchAtLogin_LaunchAtLogin.bundle" ]]; then
 fi
 
 if [[ -d "$FRAMEWORKS_DIR/Sparkle.framework" ]]; then
-    if [[ "$RELEASE_BUILD" == "1" ]]; then
+    if [[ "$REAL_RELEASE_SIGNATURE" == "1" ]]; then
         # Sign Sparkle inside-out (required for notarization — --deep is unreliable)
         SPARKLE_FW="$FRAMEWORKS_DIR/Sparkle.framework"
         codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime \
@@ -507,7 +579,7 @@ if [[ -d "$FRAMEWORKS_DIR/Sparkle.framework" ]]; then
 fi
 
 if [[ -d "$FRAMEWORKS_DIR/CTranscribe.framework" ]]; then
-    if [[ "$RELEASE_BUILD" == "1" ]]; then
+    if [[ "$REAL_RELEASE_SIGNATURE" == "1" ]]; then
         codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime \
             "$FRAMEWORKS_DIR/CTranscribe.framework"
     else
@@ -515,7 +587,7 @@ if [[ -d "$FRAMEWORKS_DIR/CTranscribe.framework" ]]; then
     fi
 fi
 
-if [[ "$RELEASE_BUILD" == "1" ]]; then
+if [[ "$REAL_RELEASE_SIGNATURE" == "1" ]]; then
     codesign_args=(
         --force
         --sign "$SIGNING_IDENTITY"
@@ -539,7 +611,7 @@ fi
 
 codesign "${codesign_args[@]}" "$STAGED_APP_DIR"
 
-if [[ "$RELEASE_BUILD" == "1" ]]; then
+if [[ "$RELEASE_BUILD" == "1" && "$DISTRIBUTION" == "official" ]]; then
     resonant_assert_team_signature "$STAGED_APP_DIR" "packaged app"
     if [[ -d "$FRAMEWORKS_DIR/Sparkle.framework" ]]; then
         resonant_assert_team_signature \
@@ -557,7 +629,7 @@ upload_sentry_dsyms
 
 if [[ -e "$APP_DIR" ]]; then
     BACKUP_DIR="$(mktemp -d "$APP_PARENT_DIR/.Resonant.app.previous.XXXXXX")"
-    /bin/mv "$APP_DIR" "$BACKUP_DIR/Resonant.app"
+    /bin/mv "$APP_DIR" "$BACKUP_DIR/$APP_BUNDLE_NAME"
 fi
 /bin/mv "$STAGED_APP_DIR" "$APP_DIR"
 if [[ -n "$BACKUP_DIR" ]]; then

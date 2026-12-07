@@ -108,4 +108,4 @@ jobs:
           test -f "$RESONANT_APP_OUTPUT_DIR/Resonant Community.app/Contents/Resources/LICENSE"
           test -f "$RESONANT_APP_OUTPUT_DIR/Resonant Community.app/Contents/Resources/NOTICE"
           test -f "$RESONANT_APP_OUTPUT_DIR/Resonant Community.app/Contents/Resources/MODEL-LICENSES.md"
-          test "$(find "$RESONANT_APP_OUTPUT_DIR/Resonant Community.app/Contents/Resources/ThirdPartyLicenses" -type f | wc -l | tr -d ' ')" -eq 10
+          test "$(find "$RESONANT_APP_OUTPUT_DIR/Resonant Community.app/Contents/Resources/ThirdPartyLicenses" -type f | wc -l | tr -d ' ')" -eq 14
