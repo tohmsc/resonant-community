@@ -82,7 +82,7 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         }
         cancelDragSnap()
         modeMachine.applyShow(mode: mode)
-        applyFrame(animated: false)
+        applyFrame(animated: false, preferCurrentScreen: false)
         isTabSuppressed = shouldSuppressTab
         if isTabSuppressed {
             panel?.orderOut(nil)
@@ -100,9 +100,19 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     func setMode(_ mode: Mode, animated: Bool = true) {
         cancelDragSnap()
         modeMachine.applySetMode(mode)
-        applyFrame(animated: animated)
+        applyFrame(animated: animated, preferCurrentScreen: true)
         pushMode()
         refreshTabVisibility()
+    }
+
+    func repositionForDisplayChange() {
+        guard panel != nil,
+              modeMachine.phase == .visible,
+              !isTabSuppressed,
+              dragSnapWorkItem == nil,
+              NSEvent.pressedMouseButtons & 1 == 0
+        else { return }
+        applyFrame(animated: false, preferCurrentScreen: false)
     }
 
     /// Orders the edge tab out while the notch carries a recording meeting,
@@ -135,6 +145,16 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     /// of the two is on screen.
     private var shouldSuppressTab: Bool {
         guard modeMachine.mode.isTab, let appState else { return false }
+        if appState.hostsMeetingIndicatorInBottomPill {
+            let phase = appState.meetingCompanionState.phase
+            if phase == .starting
+                || phase == .recording
+                || phase == .error
+                || appState.meetingRecorderManager?.isRecording == true
+                || appState.meetingRecorderManager?.isStartingSession == true {
+                return true
+            }
+        }
         // Hide the tab only while the notch ears are actually up, so the tab
         // returns the moment Stop takes them down (during the write-up too).
         return appState.notchCoordinator.isMeetingRecording
@@ -182,10 +202,23 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         return phase == .recording || phase == .starting || appState.meetingRecorderManager?.isRecording == true
     }
 
-    private func applyFrame(animated: Bool) {
+    private var hasConnectedPinnedDisplay: Bool {
+        guard let pinnedDisplayId = appState?.settingsManager.pinnedDisplayId else { return false }
+        let cgId = CGDirectDisplayID(pinnedDisplayId)
+        return NSScreen.screens.contains { $0.displayID == cgId }
+    }
+
+    private func resolvedTargetScreen() -> NSScreen? {
+        IndicatorOverlayWindowSupport.resolveTargetScreen(pinnedDisplayId: appState?.settingsManager.pinnedDisplayId)
+    }
+
+    private func applyFrame(animated: Bool, preferCurrentScreen: Bool = false) {
         guard let panel else { return }
         isSettingFrame = true
-        panel.setFrame(frame(for: modeMachine.mode, screen: panel.screen ?? NSScreen.main), display: true, animate: animated)
+        let targetScreen = hasConnectedPinnedDisplay
+            ? resolvedTargetScreen()
+            : (preferCurrentScreen ? (panel.screen ?? resolvedTargetScreen()) : resolvedTargetScreen())
+        panel.setFrame(frame(for: modeMachine.mode, screen: targetScreen), display: true, animate: animated)
         isSettingFrame = false
     }
 
@@ -217,10 +250,10 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
             return
         }
-        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        let visible = (hasConnectedPinnedDisplay ? resolvedTargetScreen() : (panel.screen ?? resolvedTargetScreen()))?.visibleFrame ?? .zero
         let fraction = WebCompanionModeStateMachine.clampedDockFraction(minY: panel.frame.minY, height: panel.frame.height, visibleFrame: visible)
         AppDefaults.suite.set(fraction, forKey: WebMeetingCompanion.dockYDefaultsKey)
-        applyFrame(animated: true)
+        applyFrame(animated: true, preferCurrentScreen: true)
     }
 
     private func cancelDragSnap() {
@@ -260,8 +293,11 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         webView.navigationDelegate = bridge
         bridge.webView = webView
 
+        let targetScreen = IndicatorOverlayWindowSupport.resolveTargetScreen(
+            pinnedDisplayId: appState.settingsManager.pinnedDisplayId
+        )
         let panel = CompanionPanel(
-            contentRect: frame(for: mode, screen: NSScreen.main),
+            contentRect: frame(for: mode, screen: targetScreen),
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false

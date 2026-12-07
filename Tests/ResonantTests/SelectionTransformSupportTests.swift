@@ -515,6 +515,466 @@ final class SelectionTransformSupportTests: XCTestCase {
         )
     }
 
+    func testAIEngineServiceTransformSelectionRejectsAttachmentOnlySelectionAndPreservesUncertainRetry() async {
+        let settings = SettingsManager.shared
+        let policy = CloudProcessingSupport.selectionTransformLengthPolicy(
+            command: "How do people get the app?",
+            selectedText: "\u{FFFC}",
+            hasUnlimitedAccess: true
+        )
+        var called = false
+        let emptyResult = await AIEngineService.transformSelection(
+            command: "How do people get the app?",
+            selectedText: "\u{FFFC}",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: policy,
+            settings: settings
+        ) { _, _, _ in
+            called = true
+            return (text: #"{"intent":"edit","text":"Should never run"}"#, engineLabel: "Mock")
+        }
+        XCTAssertFalse(called)
+        XCTAssertEqual(emptyResult, .failure(.emptyInput))
+
+        // On an .uncertain retry after a prompt-markup leak, do NOT escalate to forceEdit:
+        // the model must still be allowed to return "replace" or "unclear".
+        let realSelection = "Quarterly forecast notes."
+        let uncertainPolicy = CloudProcessingSupport.selectionTransformLengthPolicy(
+            command: "How do people get the application on their iPhone?",
+            selectedText: realSelection,
+            hasUnlimitedAccess: true
+        )
+        var capturedSystems: [String] = []
+        var capturedUsers: [String] = []
+        let uncertainResult = await AIEngineService.transformSelection(
+            command: "How do people get the application on their iPhone?",
+            selectedText: realSelection,
+            appKey: "T3 Code",
+            windowTitle: "parakeet-swift",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy,
+            settings: settings
+        ) { system, user, _ in
+            capturedSystems.append(system)
+            capturedUsers.append(user)
+            if capturedSystems.count == 1 {
+                return (
+                    text: #"{"intent":"edit","text":"How do people get the application on their iPhone? <app>T3 Code | parakeet-swift</app>"}"#,
+                    engineLabel: "Mock"
+                )
+            }
+            return (text: #"{"intent":"replace","text":""}"#, engineLabel: "Mock")
+        }
+
+        XCTAssertEqual(capturedSystems.count, 2)
+        XCTAssertFalse(
+            capturedSystems[1].contains(#"Always return {"intent":"edit""#),
+            "Uncertain sanitizer retry must not force edit intent"
+        )
+        XCTAssertTrue(
+            capturedUsers[1].contains(#"Respond ONLY with a single valid JSON object matching {"intent":"edit"|"replace"|"unclear","text":"..."}"#),
+            "Uncertain sanitizer retry prompt must match the JSON parser contract"
+        )
+        XCTAssertFalse(
+            capturedUsers[1].contains("Return only the replacement text for the selected text."),
+            "Uncertain sanitizer retry prompt must not ask for raw replacement text"
+        )
+        XCTAssertEqual(
+            uncertainResult,
+            .success(.init(outcome: .replace, engineLabel: "Mock"))
+        )
+
+        // When an uncertain model reply echoes the spoken command as intent="edit"
+        // (including after a sanitizer retry), promote it to .replace so normal
+        // dictation cleanup capitalizes and punctuates it.
+        var echoAttempts = 0
+        let echoedRetryResult = await AIEngineService.transformSelection(
+            command: "how do people get the app",
+            selectedText: realSelection,
+            appKey: "T3 Code",
+            windowTitle: "parakeet-swift",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy,
+            settings: settings
+        ) { _, _, _ in
+            echoAttempts += 1
+            if echoAttempts == 1 {
+                return (
+                    text: #"{"intent":"edit","text":"how do people get the app <app>T3 Code | parakeet-swift</app>"}"#,
+                    engineLabel: "Mock"
+                )
+            }
+            return (
+                text: #"{"intent":"edit","text":"how do people get the app"}"#,
+                engineLabel: "Mock"
+            )
+        }
+        XCTAssertEqual(echoAttempts, 2)
+        XCTAssertEqual(
+            echoedRetryResult,
+            .success(.init(outcome: .replace, engineLabel: "Mock"))
+        )
+
+        // Sub-4-word uncertain edits that echo the spoken command ("see you tomorrow", "yes")
+        // also promote to .replace so normal dictation cleanup runs.
+        let shortEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"see you tomorrow"}"#,
+            selectedText: realSelection,
+            command: "see you tomorrow",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(shortEcho, .success(.replace))
+
+        let oneWordEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"yes"}"#,
+            selectedText: realSelection,
+            command: "yes",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(oneWordEcho, .success(.replace))
+
+        let chatterPrefixedEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Sure, how do people get the app"}"#,
+            selectedText: realSelection,
+            command: "how do people get the app",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(chatterPrefixedEcho, .success(.replace))
+
+        let resultLabelPrefixedEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Here's the result: how do people get the app"}"#,
+            selectedText: realSelection,
+            command: "how do people get the app",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(resultLabelPrefixedEcho, .success(.replace))
+
+        let emDashChatterEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Sure—how do people get the app"}"#,
+            selectedText: realSelection,
+            command: "how do people get the app",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(emDashChatterEcho, .success(.replace))
+
+        let hereYouGoEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Here you go: how do people get the app"}"#,
+            selectedText: realSelection,
+            command: "how do people get the app",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(hereYouGoEcho, .success(.replace))
+
+        let sureThingEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Sure thing, how do people get the app"}"#,
+            selectedText: realSelection,
+            command: "how do people get the app",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(sureThingEcho, .success(.replace))
+
+        let absolutelyEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Absolutely, how do people get the app"}"#,
+            selectedText: realSelection,
+            command: "how do people get the app",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(absolutelyEcho, .success(.replace))
+
+        let definitelyDashEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Definitely — how do people get the app"}"#,
+            selectedText: realSelection,
+            command: "how do people get the app",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(definitelyDashEcho, .success(.replace))
+
+        // Spoken lead-ins ("so", "well", "actually") stripped by the model still promote
+        // echoed dictation to .replace rather than bypassing normal dictation cleanup.
+        let spokenLeadInEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"see you tomorrow"}"#,
+            selectedText: realSelection,
+            command: "so see you tomorrow",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(spokenLeadInEcho, .success(.replace))
+
+        // A long "write: ..." imperative whose leading verb was cleanly stripped by the
+        // model stays .edited rather than being promoted to .replace (which would paste "Write:").
+        let writeImperativeEdit = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"the quick brown fox jumps over the lazy dog"}"#,
+            selectedText: "Draft",
+            command: "write: the quick brown fox jumps over the lazy dog",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(
+            writeImperativeEdit,
+            .success(.edited("the quick brown fox jumps over the lazy dog"))
+        )
+
+        let politeWriteImperativeEdit = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"the quick brown fox jumps over the lazy dog and then runs home through the quiet green forest"}"#,
+            selectedText: "Draft",
+            command: "please write: the quick brown fox jumps over the lazy dog and then runs home through the quiet green forest",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(
+            politeWriteImperativeEdit,
+            .success(.edited("the quick brown fox jumps over the lazy dog and then runs home through the quiet green forest"))
+        )
+
+        // Explicit `write:` payload that itself starts with `write` stays `.edited`.
+        let repeatedVerbImperativeEdit = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"write me back when you can because I need it soon"}"#,
+            selectedText: "Draft",
+            command: "write: write me back when you can because I need it soon",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(
+            repeatedVerbImperativeEdit,
+            .success(.edited("write me back when you can because I need it soon"))
+        )
+
+        // Unpunctuated spoken speech-content imperatives (`type ...`) also stay `.edited`
+        // when the model cleanly executes them and strips the leading verb.
+        let unpunctuatedTypeImperativeEdit = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"the quick brown fox jumps over the lazy dog"}"#,
+            selectedText: "Draft",
+            command: "type the quick brown fox jumps over the lazy dog",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(
+            unpunctuatedTypeImperativeEdit,
+            .success(.edited("the quick brown fox jumps over the lazy dog"))
+        )
+
+        // An edit-verb instruction without an explicit payload delimiter (e.g. `add ...`)
+        // whose leading verb was stripped is still caught as an instruction echo.
+        let strippedEditVerbEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"a comma after hello and before the closing sentence"}"#,
+            selectedText: "Hello there, thanks for reaching out.",
+            command: "add a comma after hello and before the closing sentence",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(strippedEditVerbEcho, .failure(.outputRejected("command-echo")))
+
+        let shortStrippedEditVerbEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"a comma"}"#,
+            selectedText: "Hello there, thanks for reaching out.",
+            command: "add a comma",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(shortStrippedEditVerbEcho, .failure(.outputRejected("command-echo")))
+
+        let punctuatedAddEditVerbEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"a comma"}"#,
+            selectedText: "Hello there, thanks for reaching out.",
+            command: "add, a comma",
+            intentMode: .likelyEdit,
+            forceEdit: true,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(punctuatedAddEditVerbEcho, .failure(.outputRejected("command-echo")))
+
+        // 4–9 word structural edit instructions whose leading verb was stripped are also
+        // caught as command-echo rather than overwriting the selection.
+        let midLengthStrippedEditVerbEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"the second paragraph"}"#,
+            selectedText: "First paragraph.\n\nSecond paragraph.",
+            command: "delete the second paragraph",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(midLengthStrippedEditVerbEcho, .failure(.outputRejected("command-echo")))
+
+        let translateStrippedVerbEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"this into German"}"#,
+            selectedText: "Hello world",
+            command: "translate this into German",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(translateStrippedVerbEcho, .failure(.outputRejected("command-echo")))
+
+        // Structural write/say commands routed as edits ("write it as...", "say it in...")
+        // are NOT exempt as literal speech-content payloads when echoed without their verb.
+        let structuralWriteStrippedEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"it as a formal email"}"#,
+            selectedText: "Hi team, I wanted to follow up.",
+            command: "write it as a formal email",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(structuralWriteStrippedEcho, .failure(.outputRejected("command-echo")))
+
+        let structuralSayStrippedEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"it in simpler words"}"#,
+            selectedText: "Hi team, I wanted to follow up.",
+            command: "say it in simpler words",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(structuralSayStrippedEcho, .failure(.outputRejected("command-echo")))
+
+        // Compound edit lead phrases ("give me ...", "spell check ...") stripped by the
+        // model are also caught as command-echo.
+        let compoundGiveMeStrippedEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"a subject line for this"}"#,
+            selectedText: "Hi team, the rollout starts Monday.",
+            command: "give me a subject line for this",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(compoundGiveMeStrippedEcho, .failure(.outputRejected("command-echo")))
+
+        // When the user explicitly forces an edit (forceEdit: true), unpunctuated
+        // write/say/type commands are NOT exempted as literal speech-content payloads.
+        let forceEditWriteStrippedEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"it better"}"#,
+            selectedText: "Our onboarding email is long and confusing.",
+            command: "write it better",
+            intentMode: .uncertain,
+            forceEdit: true,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(forceEditWriteStrippedEcho, .failure(.outputRejected("command-echo")))
+
+        // In likely-edit mode, echoing the spoken instruction as an "edit" is
+        // rejected as command-echo rather than overwriting the selection — in both
+        // structured JSON replies and non-JSON fallback replies (including stripped lead-ins).
+        let likelyEditCommandEcho = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"make this shorter"}"#,
+            selectedText: realSelection,
+            command: "make this shorter",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(likelyEditCommandEcho, .failure(.outputRejected("command-echo")))
+
+        let nonJSONLeadInEcho = AIEngineService.parseSelectionTransformResponse(
+            "make this shorter",
+            selectedText: realSelection,
+            command: "Can you make this shorter?",
+            intentMode: .likelyEdit,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(nonJSONLeadInEcho, .failure(.outputRejected("command-echo")))
+
+        // Reordering edits whose output shares the same words in a different order
+        // are real edits, NOT echoed dictation.
+        let reorderedWordsEdit = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"alphabetically\narrange\nthese\nwords"}"#,
+            selectedText: "words\nalphabetically\nthese\narrange",
+            command: "arrange these words alphabetically",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(
+            reorderedWordsEdit,
+            .success(.edited("alphabetically\narrange\nthese\nwords"))
+        )
+
+        let genuineShortEdit = AIEngineService.parseSelectionTransformResponse(
+            #"{"intent":"edit","text":"Thanks!"}"#,
+            selectedText: "Thank you very much.",
+            command: "say thanks",
+            intentMode: .uncertain,
+            forceEdit: false,
+            lengthPolicy: uncertainPolicy
+        )
+        XCTAssertEqual(genuineShortEdit, .success(.edited("Thanks!")))
+    }
+
+    func testResolvedSelectionIgnoresAttachmentAndInvisibleOnlyText() {
+        let attachmentOnly = DictationManager.resolvedSelection(
+            liveText: "\u{FFFC}",
+            liveRange: SelectionRange(location: 0, length: 1),
+            fallbackText: " \u{FFFC}\u{200B} ",
+            fallbackRange: SelectionRange(location: 0, length: 2)
+        )
+        XCTAssertNil(attachmentOnly.selectedText)
+        XCTAssertNil(attachmentOnly.selectedRange)
+
+        let liveAttachmentFallsBackToReal = DictationManager.resolvedSelection(
+            liveText: "\u{FFFC}",
+            liveRange: SelectionRange(location: 0, length: 1),
+            fallbackText: "Real selected text",
+            fallbackRange: SelectionRange(location: 4, length: 18)
+        )
+        XCTAssertEqual(liveAttachmentFallsBackToReal.selectedText, "Real selected text")
+        XCTAssertEqual(liveAttachmentFallsBackToReal.selectedRange, SelectionRange(location: 4, length: 18))
+
+        XCTAssertNil(SelectionTransformSupport.applyLocalFastPath(command: "all caps", selectedText: "\u{FFFC}"))
+        XCTAssertFalse(SelectionTransformSupport.matchesMechanicalFastPathCommand("all caps", selectedText: "\u{FFFC}"))
+
+        // Mixed attachment + prose selections strip U+FFFC without leaving double spaces
+        // across fast-path and all prompt sections (including before/after selection).
+        XCTAssertEqual(
+            SelectionTransformSupport.applyLocalFastPath(command: "all caps", selectedText: "\u{FFFC}Keep this sentence."),
+            .init(text: "KEEP THIS SENTENCE.", kind: "case")
+        )
+        XCTAssertEqual(
+            SelectionTransformSupport.applyLocalFastPath(command: "all caps", selectedText: "Hello \u{FFFC} world"),
+            .init(text: "HELLO WORLD", kind: "case")
+        )
+        XCTAssertEqual(
+            SelectionTransformSupport.applyLocalFastPath(command: "all caps", selectedText: "Hello \u{FFFC} \u{FFFC} world"),
+            .init(text: "HELLO WORLD", kind: "case")
+        )
+        let prompt = AIEngineService.selectionTransformUserPrompt(
+            command: "make shorter",
+            selectedText: "\u{FFFC}Keep this sentence.",
+            surroundingBefore: "Before \u{FFFC} context",
+            surroundingAfter: "After \u{FFFC} context"
+        )
+        XCTAssertFalse(prompt.contains("\u{FFFC}"))
+        XCTAssertTrue(prompt.contains("Before context"))
+        XCTAssertTrue(prompt.contains("After context"))
+    }
+
     // MARK: - Notch selection badge lifecycle & precedence
 
     func testNotchSelectionBadgeLifecycleAndPrecedence() {

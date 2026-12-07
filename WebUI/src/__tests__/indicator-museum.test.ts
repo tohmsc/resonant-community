@@ -54,7 +54,7 @@ describe("exhibits", () => {
   });
 
   it("lives in its own Settings page", () => {
-    expect(SETTINGS_PAGES.find((p) => p.id === "indicators")).toMatchObject({ label: "Indicators" });
+    expect(SETTINGS_PAGES.find((p) => p.id === "indicators")).toMatchObject({ label: "Indicator" });
     expect(SETTINGS_PAGES.find((p) => p.id === "indicators")?.hidden).toBeFalsy();
   });
 });
@@ -200,6 +200,8 @@ describe("IndicatorsScreen", () => {
   };
   const q = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel);
   const title = () => q(".mu-placard h2")?.textContent;
+  const clip = () => q("img.mu-clip")?.getAttribute("data-clip") ?? null;
+  const chips = () => [...host.querySelectorAll(".mu-state")].map((b) => b.textContent);
   const press = (key: string, target: Element = q(".mu-case")!) =>
     act(() => { target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })); });
 
@@ -221,42 +223,61 @@ describe("IndicatorsScreen", () => {
     vi.unstubAllGlobals();
   });
 
-  it("offers only the Glass pill and its meeting tab when the others are parked", async () => {
+  it("offers only the Glass pill and its meeting tab when the others are parked, and links to Labs", async () => {
+    const onOpenLabs = vi.fn();
     await mock("settings.update", { patch: { glassOnlyIndicators: true, bottomPillLayout: "glass" } });
-    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "dictation-caretDot" })));
+    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "dictation-caretDot", onOpenLabs })));
     await settle();
     expect(title()).toBe("Glass Pill");
-    expect(q(".mu-pill-glass")).not.toBeNull();
+    expect(clip()).toBe("listening");
     expect(q(".mu-use")).toBeNull();
     expect(q(".mu-arrow")).toBeNull();
     expect(q(".mu-thumb")).toBeNull();
-    expect(q(".set-seg-btn[aria-pressed]")?.textContent).toBe("Working"); // no layout picker, only the mic preview
+    expect(q(".mu-controls")).toBeNull(); // no layout picker
+    expect(chips()).toEqual(["Listening", "Hands-free", "Words", "Working", "Error", "Meeting", "Menus"]);
+    const labsBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Open Labs"));
+    expect(labsBtn).toBeDefined();
+    act(() => labsBtn!.click());
+    expect(onOpenLabs).toHaveBeenCalledTimes(1);
     press("ArrowRight");
     expect(title()).toBe("Glass Pill");
     const meetings = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Meetings"))!;
     act(() => meetings.click());
-    expect(title()).toBe("Glass Tab");
-    expect(q(".mu-gtab")).not.toBeNull();
+    expect(title()).toBe("Glass Pill");
+    expect(clip()).toBe("meeting");
+    expect(q('.mu-state[aria-pressed="true"]')?.textContent).toBe("Meeting");
+
+    // Turning Additional indicators on in Labs unlocks all 9 exhibits and removes the Labs prompt.
+    await mock("settings.update", { patch: { labsAllIndicatorsEnabled: true } });
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => root.render(createElement(IndicatorsScreen, { onOpenLabs })));
+    await settle();
+    expect(host.querySelectorAll(".mu-thumb")).toHaveLength(9);
+    expect([...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Open Labs"))).toBeUndefined();
   });
 
-  it("draws the Glass pill on clear glass only while the beta is on", async () => {
+  it("plays one filmed state of the Glass pill at a time, with its caption", async () => {
     await mock("settings.update", { patch: { glassOnlyIndicators: true, bottomPillLayout: "glass", glassPillClearGlass: false } });
     act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "bottomPill" })));
     await settle();
-    expect(q(".mu-pill-glass")).not.toBeNull();
-    expect(q(".mu-pill-glass.clear")).toBeNull();
+    expect(host.querySelectorAll("img.mu-clip")).toHaveLength(1);
+    // Reduce Motion is on in these tests, so the stage holds the still poster, in the dark theme.
+    expect(q<HTMLImageElement>("img.mu-clip")?.getAttribute("src")).toBe("./indicators/listening.dark.png");
+    const error = [...host.querySelectorAll<HTMLButtonElement>(".mu-state")].find((b) => b.textContent === "Error")!;
+    act(() => error.click());
+    expect(clip()).toBe("error-fix");
+    expect(host.querySelectorAll("img.mu-clip")).toHaveLength(1);
+    expect(q(".mu-caption")?.textContent).toMatch(/fix comes out with it/);
+    expect(q<HTMLImageElement>("img.mu-clip")?.alt).toBeTruthy();
     act(() => root.unmount());
 
+    // Clear glass (beta): talking shows the pill on clear glass.
     await mock("settings.update", { patch: { glassPillClearGlass: true } });
     root = createRoot(host);
     act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "bottomPill" })));
     await settle();
-    expect(q(".mu-pill-glass.clear")).not.toBeNull();
-    // The meeting tab keeps dark glass: the beta is for the dictation pill.
-    const meetings = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Meetings"))!;
-    act(() => meetings.click());
-    expect(q(".mu-gtab")).not.toBeNull();
-    expect(q(".mu-gtab.clear")).toBeNull();
+    expect(clip()).toBe("clear-glass");
     await mock("settings.update", { patch: { glassPillClearGlass: false } });
   });
 
@@ -269,7 +290,9 @@ describe("IndicatorsScreen", () => {
     expect(q(".mu-use")?.textContent).toContain("In use");
     expect(q(".mu-thumb[aria-current]")?.getAttribute("aria-label")).toBe("Caret Dot, in use");
     expect(host.querySelectorAll(".mu-thumb")).toHaveLength(9);
-    expect(q(".mu-dot")).not.toBeNull();
+    expect(clip()).toBe("caretDot");
+    expect(q(".mu-desk")?.getAttribute("data-placement")).toBe("center");
+    expect(q(".mu-chips")).toBeNull(); // state chips belong to the Glass pill
   });
 
   it("walks with the arrows, the keys and the rail, and announces each exhibit", async () => {
@@ -307,7 +330,7 @@ describe("IndicatorsScreen", () => {
     expect(title()).toBe("Bottom Pill");
     expect(q('[aria-label="Glass Orb options"]')).toBeNull();
     expect(q('[aria-label="Bottom Pill options"]')).not.toBeNull();
-    expect(q(".mu-pill-classic")).not.toBeNull();
+    expect(clip()).toBe("bottomPill-classic");
     act(() => q<HTMLButtonElement>(".mu-arrow.prev")!.click());
     expect(q(".mu-controls")).toBeNull();
   });
@@ -337,9 +360,12 @@ describe("IndicatorsScreen", () => {
     expect(title()).toBe("Screen Edge");
     expect(host.querySelectorAll(".mu-thumb")).toHaveLength(2);
     expect(q(".mu-use")?.getAttribute("aria-pressed")).toBe("true");
-    expect(q(".mu-edge")).not.toBeNull();
+    // The classic screen edge is a web view, not filmed: the stage draws its wireframe.
+    expect(clip()).toBeNull();
+    expect(q(".mu-wire .di-art")).not.toBeNull();
     press("ArrowRight");
-    expect(q(".mu-ears")).not.toBeNull();
+    expect(clip()).toBe("meeting-notch");
+    expect(q(".mu-desk")?.getAttribute("data-placement")).toBe("topCenter");
     expect(q(".mu-note")?.textContent).toMatch(/screen edge until you turn it back on/);
     act(() => q<HTMLButtonElement>(".mu-use")!.click());
     await settle();
@@ -349,17 +375,71 @@ describe("IndicatorsScreen", () => {
     expect(q(".mu-thumb[aria-current]")).not.toBeNull();
   });
 
-  it("previews the mic rule: hover by default, inside or pinned for a fallback mic", async () => {
-    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "notch" })));
+  it("films the Labs exhibits, and draws the layouts that have no clip", async () => {
+    await mock("settings.update", { patch: { bottomPillLayout: "compact" } });
+    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "bottomPill" })));
     await settle();
-    expect(q(".mu-chip-name")).toBeNull(); // notch: glyph only, name on hover
-    expect(q(".mu-hud[data-pinned]")).toBeNull();
-    const fallback = [...host.querySelectorAll<HTMLButtonElement>(".mu-preview-row .set-seg-btn")][1];
-    act(() => fallback.click());
-    expect(q(".mu-chip-name")?.textContent).toBeTruthy(); // named inside for a problem
-    act(() => q<HTMLButtonElement>(".mu-arrow.next")!.click());
-    expect(q(".mu-chip-name")).not.toBeNull(); // the pill always names it
-    act(() => q<HTMLButtonElement>(".mu-arrow.next")!.click());
-    expect(q(".mu-hud[data-pinned]")).not.toBeNull(); // the orb pins it beside itself
+    expect(clip()).toBeNull();
+    expect(q(".mu-wire .di-art")).not.toBeNull();
+    for (const [anchor, id] of [["notch", "notch"], ["glassOrb", "glassOrb"], ["menuBarGlyph", "menuBarGlyph"], ["leftMarginSliver", "leftMarginSliver"]]) {
+      act(() => root.unmount());
+      root = createRoot(host);
+      act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: anchor })));
+      await settle();
+      expect(clip()).toBe(id);
+    }
+  });
+
+  it("lets users pin or unpin the indicator display in both Glass-only and full museum modes", async () => {
+    const pickDisplay = async (value: string) => {
+      const sel = q<HTMLSelectElement>('select[aria-label="Indicator display"]')!;
+      await act(async () => {
+        sel.value = value;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await settle();
+    };
+
+    // Glass-only mode shows the Display section and round-trips pinnedDisplayId.
+    await mock("settings.update", { patch: { glassOnlyIndicators: true, bottomPillLayout: "glass", pinnedDisplayId: null } });
+    act(() => root.render(createElement(IndicatorsScreen, {})));
+    await settle();
+    const glassSelect = q<HTMLSelectElement>('select[aria-label="Indicator display"]');
+    expect(glassSelect).not.toBeNull();
+    expect(glassSelect?.value).toBe("__follow__");
+    expect([...glassSelect!.options].map((o) => o.textContent)).toEqual([
+      "Follow active screen",
+      "Built-in Retina Display (Primary)",
+      "Studio Display",
+    ]);
+
+    await pickDisplay("2");
+    expect(((await mock("settings.full", undefined)) as FullSettings).pinnedDisplayId).toBe(2);
+    expect(q("#sec-display .set small")?.textContent).toContain("Pinned to Studio Display");
+
+    await pickDisplay("__follow__");
+    expect(((await mock("settings.full", undefined)) as FullSettings).pinnedDisplayId).toBeNull();
+    expect(q("#sec-display .set small")?.textContent).toContain("Follows your active app");
+    act(() => root.unmount());
+
+    // Full museum mode + disconnected pinned display + Refresh button.
+    await mock("settings.update", { patch: { glassOnlyIndicators: false, labsAllIndicatorsEnabled: true, pinnedDisplayId: 999 } });
+    root = createRoot(host);
+    act(() => root.render(createElement(IndicatorsScreen, {})));
+    await settle();
+    const fullSelect = q<HTMLSelectElement>('select[aria-label="Indicator display"]')!;
+    expect(fullSelect.value).toBe("999");
+    expect([...fullSelect.options].map((o) => o.textContent)).toContain("Disconnected display");
+    expect(q("#sec-display .set small")?.textContent).toContain("isn’t connected right now");
+
+    const meetings = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Meetings"))!;
+    act(() => meetings.click());
+    expect(q('select[aria-label="Indicator display"]')).not.toBeNull();
+
+    await mock("settings.update", { patch: { pinnedDisplayId: 1 } });
+    const refreshBtn = [...q("#sec-display")!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Refresh")!;
+    await act(async () => { refreshBtn.click(); });
+    await settle();
+    expect(q<HTMLSelectElement>('select[aria-label="Indicator display"]')?.value).toBe("1");
   });
 });

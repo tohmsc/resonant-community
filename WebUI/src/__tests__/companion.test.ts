@@ -265,4 +265,69 @@ describe("Floating Companion redesign & Main App handoff", () => {
     expect(host.textContent).toContain("Enhancing notes");
     expect(host.textContent).not.toContain("No notes for this meeting yet.");
   });
+
+  it("retries or dismisses cleanly from an error state without docking into an empty flag", async () => {
+    resetURL("/?view=companion&mode=dock");
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "error",
+        title: "Google Meet",
+        appName: "Google Meet",
+        startedAt: null,
+        error: "Microphone isn't responding",
+      },
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+
+    expect(host.querySelector(".comp-detect.is-err")).not.toBeNull();
+    const retryBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Retry") as HTMLButtonElement;
+    expect(retryBtn).toBeDefined();
+    await act(async () => { retryBtn.click(); });
+    await flush();
+    expect(calls.some((c) => c.method === "meetings.keepRecording")).toBe(true);
+
+    calls = [];
+    const dismissBtn = host.querySelector('button[aria-label="Dismiss"]') as HTMLButtonElement;
+    expect(dismissBtn).not.toBeNull();
+    await act(async () => { dismissBtn.click(); });
+    await flush();
+
+    expect(calls.some((c) => c.method === "meetings.dismiss")).toBe(true);
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close")).toBe(true);
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "dock")).toBe(false);
+  });
+
+  it("closes the detect card with companion.mode close when a detected prompt clears", async () => {
+    resetURL("/?view=companion&mode=dock");
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "detecting",
+        title: "Google Meet",
+        appName: "Google Meet",
+        startedAt: null,
+      },
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "detect")).toBe(true);
+
+    calls = [];
+    todayState = { calendarAccess: true, events: [], live: null };
+    await act(async () => {
+      window.__resonantPush?.("meeting.changed", null);
+    });
+    await flush();
+
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close")).toBe(true);
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "dock")).toBe(false);
+  });
 });

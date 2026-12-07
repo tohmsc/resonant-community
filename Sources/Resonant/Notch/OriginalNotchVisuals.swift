@@ -592,7 +592,10 @@ private func baseNotchIssuePresentation(
     }
 
     if subtype == .microphone || lowered.contains("permission") || lowered.contains("privacy") {
-        if lowered.contains("enable") || lowered.contains("permission") || lowered.contains("privacy") {
+        if lowered.contains("enable")
+            || lowered.contains("permission")
+            || lowered.contains("privacy")
+            || lowered.contains("microphone access") {
             return NotchIssuePresentation(
                 icon: "lock.shield.fill",
                 title: "Microphone access needed",
@@ -615,9 +618,9 @@ private func baseNotchIssuePresentation(
         return NotchIssuePresentation(
             icon: "speaker.slash.fill",
             title: message,
-            detail: "Check system audio capture permissions.",
-            actionLabel: "Settings",
-            tint: .red.opacity(0.88)
+            detail: "Allow System Audio Recording in System Settings.",
+            actionLabel: "Open Settings",
+            tint: .orange.opacity(0.95)
         )
     }
 
@@ -2803,19 +2806,38 @@ extension AppState {
         // must not be matched by the keyword checks below.
         if errorSubtype == .microphone,
            DictationMicrophoneGuidance.opensMicrophonePicker(errorMessage) {
-            showPrimaryWindow(selectedTab: .dictation)
+            let inMeetingContext = meetingRecorderManager?.isRecording == true
+                || meetingCompanionState.phase == .error
+            showPrimaryWindow(selectedTab: inMeetingContext ? .meetingSettings : .dictation)
             return
         }
 
         // System Settings deep links
-        if msg.contains("input monitoring") {
+        if errorSubtype == .meetingSystemAudio
+            || msg.contains("screen & system audio")
+            || msg.contains("system audio recording") {
+            let candidates = [
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            ]
+            if let url = candidates.compactMap(URL.init(string:)).first(where: { NSWorkspace.shared.open($0) }) {
+                _ = url
+            } else {
+                showPrimaryWindow(selectedTab: .meetingSettings)
+            }
+        } else if msg.contains("input monitoring") {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
         } else if msg.contains("accessibility") {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-        } else if msg.contains("permission") || msg.contains("privacy") || msg.contains("enable microphone") {
+        } else if msg.contains("permission")
+                    || msg.contains("privacy")
+                    || msg.contains("enable microphone")
+                    || msg.contains("microphone access") {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
         } else if errorSubtype == .microphone || msg.contains("microphone") {
-            showPrimaryWindow(selectedTab: .dictation)
+            let inMeetingContext = meetingRecorderManager?.isRecording == true
+                || meetingCompanionState.phase == .error
+            showPrimaryWindow(selectedTab: inMeetingContext ? .meetingSettings : .dictation)
         } else if errorSubtype == .transcription && msg.contains("no speech") {
             // "No speech detected from X" → open Resonant mic settings
             showPrimaryWindow(selectedTab: .dictation)

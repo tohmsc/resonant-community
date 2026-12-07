@@ -14,6 +14,8 @@ final class IndicatorVisualizationRouter {
     private var observationGeneration: UInt64 = 0
     private var isStarted = false
     private let spaceObserver = IndicatorSpaceTransitionObserver()
+    private var lastPinnedDisplayId: Int?
+    private var hasObservedPinnedDisplayId = false
 
     init(
         appState: AppState,
@@ -87,6 +89,8 @@ final class IndicatorVisualizationRouter {
         guard isStarted else { return }
         isStarted = false
         observationGeneration &+= 1
+        lastPinnedDisplayId = nil
+        hasObservedPinnedDisplayId = false
         spaceObserver.stop()
         for style in DictationIndicatorStyle.allCases {
             adapters[style]?.teardown()
@@ -139,6 +143,15 @@ final class IndicatorVisualizationRouter {
             adapters[style]?.render(snapshot: snapshot, isActiveForSelection: false)
         }
         adapters[activeStyle]?.render(snapshot: snapshot, isActiveForSelection: true)
+
+        let currentPinned = appState.settingsManager.pinnedDisplayId
+        if hasObservedPinnedDisplayId && lastPinnedDisplayId != currentPinned {
+            lastPinnedDisplayId = currentPinned
+            repositionActiveVisualization()
+        } else {
+            lastPinnedDisplayId = currentPinned
+            hasObservedPinnedDisplayId = true
+        }
     }
 
     func activeIndicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
@@ -158,6 +171,7 @@ final class IndicatorVisualizationRouter {
         if activeStyle != .notch {
             adapters[.notch]?.repositionForDisplayChange()
         }
+        appState.meetingScratchpadWindowController.repositionForDisplayChange()
     }
 
     @discardableResult
@@ -229,6 +243,14 @@ final class IndicatorVisualizationRouter {
             _ = coordinator.isLearningPromptHovered
             _ = coordinator.isMeetingRecording
             _ = coordinator.isHotMicActive
+            _ = appState.meetingCompanionState.phase
+            _ = appState.meetingCompanionState.errorMessage
+            _ = appState.meetingCompanionState.audioHealthMessage
+            if let meetingRecorder = appState.meetingRecorderManager {
+                _ = meetingRecorder.isRecording
+                _ = meetingRecorder.isStartingSession
+                _ = meetingRecorder.isPaused
+            }
             _ = MicSwitcherPopoverController.shared.isPresented
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in

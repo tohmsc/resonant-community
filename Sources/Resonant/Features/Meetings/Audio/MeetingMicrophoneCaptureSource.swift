@@ -3,12 +3,19 @@ import CoreMedia
 import Foundation
 import os
 
+struct MeetingMicCaptureHealthState: Equatable, Sendable {
+    var receivedBufferCount: Int = 0
+    var hasEverReceivedNonZeroAudio: Bool = false
+    var digitalSilenceStartedAt: Date? = nil
+}
+
 struct MeetingMicrophoneCaptureContext: Sendable {
     let continuation: AsyncStream<AVAudioPCMBuffer>.Continuation
     let pauseGate: MeetingAudioPauseGate?
     let levelRef: OSAllocatedUnfairLock<Float>
     let bufferTimestamp: OSAllocatedUnfairLock<Date>
     let micMutedForDictation: OSAllocatedUnfairLock<Bool>?
+    let healthState: OSAllocatedUnfairLock<MeetingMicCaptureHealthState>?
     let log: Logger
 
     init(
@@ -17,6 +24,7 @@ struct MeetingMicrophoneCaptureContext: Sendable {
         levelRef: OSAllocatedUnfairLock<Float>,
         bufferTimestamp: OSAllocatedUnfairLock<Date>,
         micMutedForDictation: OSAllocatedUnfairLock<Bool>? = nil,
+        healthState: OSAllocatedUnfairLock<MeetingMicCaptureHealthState>? = nil,
         log: Logger
     ) {
         self.continuation = continuation
@@ -24,6 +32,7 @@ struct MeetingMicrophoneCaptureContext: Sendable {
         self.levelRef = levelRef
         self.bufferTimestamp = bufferTimestamp
         self.micMutedForDictation = micMutedForDictation
+        self.healthState = healthState
         self.log = log
     }
 }
@@ -277,6 +286,7 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
         if let gate = context.pauseGate, gate.isPaused {
             context.bufferTimestamp.withLock { $0 = Date() }
             context.levelRef.withLock { $0 = 0 }
+            context.healthState?.withLock { $0.digitalSilenceStartedAt = nil }
             return
         }
 
@@ -285,10 +295,15 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
             return
         }
 
+        // Measure raw hardware RMS before dictation muting zeroes the buffer so
+        // mid-meeting dictation never looks like a dead microphone.
+        let rawRMS = MeetingMicrophoneAudioMeter.normalizedRMS(from: buffer)
+        let isMutedForDictation = context.micMutedForDictation?.withLock({ $0 }) == true
+
         // Mute only the meeting's mic track while a dictation/memo capture is active:
         // keep yielding identically sized zeroed buffers so dual-channel WAV/transcript
         // alignment stays intact while speech is captured cleanly by dictation only.
-        if context.micMutedForDictation?.withLock({ $0 }) == true {
+        if isMutedForDictation {
             Self.zeroOutPCMBuffer(buffer)
         }
 
@@ -296,20 +311,33 @@ private final class MeetingCaptureSessionMicrophoneSource: NSObject, MeetingMicr
         // read, which builds its channel-pointer table without a lock; done
         // after the yield, it raced the transcriber's read of the same buffer,
         // which then copied from a NULL channel (APPLE-IOS-XB).
-        let level = min(MeetingMicrophoneAudioMeter.normalizedRMS(from: buffer) * 5, 1)
+        let level: Float = isMutedForDictation ? 0 : min(rawRMS * 5, 1)
         if let gate = context.pauseGate {
             let outcome = gate.yieldBuffer(buffer, captureUptime: captureUptime)
             if case .droppedWhilePaused = outcome {
                 context.bufferTimestamp.withLock { $0 = Date() }
                 context.levelRef.withLock { $0 = 0 }
+                context.healthState?.withLock { $0.digitalSilenceStartedAt = nil }
                 return
             }
             dropCounter.record(outcome)
         } else {
             dropCounter.record(context.continuation.yield(buffer))
         }
-        context.bufferTimestamp.withLock { $0 = Date() }
+        let now = Date()
+        context.bufferTimestamp.withLock { $0 = now }
         context.levelRef.withLock { $0 = level }
+        context.healthState?.withLock { state in
+            state.receivedBufferCount += 1
+            if isMutedForDictation {
+                state.digitalSilenceStartedAt = nil
+            } else if rawRMS > MeetingAudioHealthPolicy.nonZeroAudioFloor {
+                state.hasEverReceivedNonZeroAudio = true
+                state.digitalSilenceStartedAt = nil
+            } else if !state.hasEverReceivedNonZeroAudio && state.digitalSilenceStartedAt == nil {
+                state.digitalSilenceStartedAt = now
+            }
+        }
 
         let shouldLog = didLogFirstBuffer.withLock { didLog -> Bool in
             guard !didLog else { return false }

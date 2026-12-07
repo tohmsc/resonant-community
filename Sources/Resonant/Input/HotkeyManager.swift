@@ -1683,6 +1683,16 @@ final class HotkeyManager {
                 )
             )
         }
+        if subKey == 63, keyAggregator.activeSources(for: .trigger).contains(.system) {
+            transitions.append(
+                contentsOf: keyAggregator.setLevel(
+                    .trigger,
+                    source: .system,
+                    isDown: false,
+                    timestamp: timestamp
+                )
+            )
+        }
         if keyAggregator.activeSources(for: .trigger) == [.poll] {
             transitions.append(
                 contentsOf: keyAggregator.setLevel(
@@ -2449,7 +2459,7 @@ final class HotkeyManager {
                 try? await self.releaseConfirmationSleep(GestureStateMachine.holdTriggerReleaseConfirmationDelay)
                 guard !Task.isCancelled, self.timerTasks[slot]?.id == id else { return }
                 self.clearTimerIfMatching(slot: slot, id: id)
-                let physicallyPressed = self.isTriggerPressedInCurrentState()
+                let physicallyPressed = self.isTriggerPressedForReleaseConfirmation()
                 self.dispatch(.timerExpired(slot, isTriggerPhysicallyPressed: physicallyPressed))
 
             case .lockChordGrace:
@@ -2594,6 +2604,31 @@ final class HotkeyManager {
         return (shouldObserveFnTrigger && isFnPressedInCurrentState())
             || (shouldObserveRightOptionTrigger && isRightOptionPressedInCurrentState())
             || customPressed
+    }
+
+    /// Avoids rescuing an authoritative HID Fn release via a lagging `CGEventSource.keyState(63)` snapshot.
+    private func isTriggerPressedForReleaseConfirmation() -> Bool {
+        let fnPressed: Bool
+        if shouldObserveFnTrigger {
+            let authoritativeHIDReleaseCoversPending =
+                hasObservedHIDFn
+                && !keyAggregator.isSubKeyDown(.trigger, source: .hid, subKey: 63)
+                && !keyAggregator.isSubKeyDown(.trigger, source: .flags, subKey: 63)
+                && !keyAggregator.isSubKeyDown(.trigger, source: .keyEvent, subKey: 63)
+                && (lastAuthoritativeHIDReleaseUptime[63].map { releaseUptime in
+                    guard let pendingAt = gestureState.pendingReleaseUptime else { return true }
+                    return releaseUptime >= pendingAt - 0.001
+                } ?? false)
+            fnPressed = authoritativeHIDReleaseCoversPending ? false : isFnPressedInCurrentState()
+        } else {
+            fnPressed = false
+        }
+
+        let rightOptionPressed = shouldObserveRightOptionTrigger && isRightOptionPressedInCurrentState()
+        let customPressed = customKeyCodes.contains { keyCode in
+            currentKeyState(CGKeyCode(keyCode))
+        }
+        return fnPressed || rightOptionPressed || customPressed
     }
 
     func clearObservedTriggerState() {

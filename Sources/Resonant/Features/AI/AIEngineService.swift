@@ -644,8 +644,8 @@ enum AIEngineService {
     ) async -> Result<SelectionTransformDirectResult, TransformFailure>? {
         guard !Task.isCancelled else { return nil }
         let normalizedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedSelected = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedCommand.isEmpty, !normalizedSelected.isEmpty else {
+        guard !normalizedCommand.isEmpty,
+              SelectionTransformSupport.hasTransformableSelectedText(selectedText) else {
             return .failure(.emptyInput)
         }
 
@@ -679,6 +679,7 @@ enum AIEngineService {
         }
 
         let maxTokens = max(256, min(4_096, lengthPolicy.approximateMaxOutputTokens))
+        let appDetails = selectionTransformAppDetails(appKey: appKey, windowTitle: windowTitle)
         let system = selectionTransformSystemPrompt(
             intentMode: intentMode,
             forceEdit: forceEdit,
@@ -719,26 +720,37 @@ enum AIEngineService {
             command: normalizedCommand,
             intentMode: intentMode,
             forceEdit: forceEdit,
-            lengthPolicy: lengthPolicy
+            lengthPolicy: lengthPolicy,
+            appContext: appDetails
         )
         switch firstParsed {
         case .success(let outcome):
             return .success(SelectionTransformDirectResult(outcome: outcome, engineLabel: firstReply.engineLabel))
         case .failure(.outputRejected(let reason))
             where ConvexClient.shouldRetrySelectionTransformSanitizerFailure(reason) || reason == "invalid-format":
-            let retryForceEdit = reason == "invalid-format" ? forceEdit : true
+            let retryForceEdit = forceEdit || (reason != "invalid-format" && intentMode == .likelyEdit)
             let retrySystem = selectionTransformSystemPrompt(
                 intentMode: intentMode,
                 forceEdit: retryForceEdit,
                 lengthPolicy: lengthPolicy
             )
-            let retryInstruction = reason == "invalid-format"
-                ? "\(normalizedCommand)\n\nRespond ONLY with a single valid JSON object matching {\"intent\":\"edit\"|\"replace\"|\"unclear\",\"text\":\"...\"}."
-                : ConvexClient.strictSelectionTransformRetryCommand(
+            let retryInstruction: String
+            if reason == "invalid-format" {
+                retryInstruction = "\(normalizedCommand)\n\nRespond ONLY with a single valid JSON object matching {\"intent\":\"edit\"|\"replace\"|\"unclear\",\"text\":\"...\"}."
+            } else if retryForceEdit {
+                retryInstruction = ConvexClient.strictSelectionTransformRetryCommand(
                     command: normalizedCommand,
                     reason: reason,
                     maxOutputCharacters: lengthPolicy.maxOutputCharacters
                 )
+            } else {
+                retryInstruction = ConvexClient.uncertainSelectionTransformRetryCommand(
+                    command: normalizedCommand,
+                    reason: reason,
+                    maxOutputCharacters: lengthPolicy.maxOutputCharacters,
+                    includeJSONEnvelopeReminder: true
+                )
+            }
             let retryUser = selectionTransformUserPrompt(
                 command: retryInstruction,
                 selectedText: selectedText,
@@ -756,7 +768,8 @@ enum AIEngineService {
                 command: normalizedCommand,
                 intentMode: intentMode,
                 forceEdit: retryForceEdit,
-                lengthPolicy: lengthPolicy
+                lengthPolicy: lengthPolicy,
+                appContext: appDetails
             )
             switch retryParsed {
             case .success(let outcome):
@@ -783,7 +796,7 @@ enum AIEngineService {
         } else {
             let hintLine = intentMode == .likelyEdit
                 ? "The spoken utterance is very likely an edit instruction for <selected_text>, unless it is unmistakably new unrelated dictation meant to replace it."
-                : "Decide from <selected_text> and <spoken_command> whether the speaker is giving an instruction about <selected_text> (\"edit\"), dictating new wording to replace <selected_text> (\"replace\"), or if it is genuinely ambiguous (\"unclear\"). When unsure between overwriting the user's text and asking, prefer \"unclear\"."
+                : "Decide from <selected_text> and <spoken_command> whether the speaker is giving an instruction about <selected_text> (\"edit\"), dictating new wording unrelated to editing <selected_text> (\"replace\"), or if it is genuinely ambiguous (\"unclear\"). Never splice <selected_text> onto unrelated new dictation; when unsure between overwriting the user's text and asking, prefer \"unclear\"."
             intentInstructions = """
             \(hintLine)
             JSON values:
@@ -804,8 +817,19 @@ enum AIEngineService {
         - Preserve existing formatting, markdown, language, and casing unless asked to change them.
         - When asked for bullet points or a list, return clean markdown bullets starting with "- ".
         - Keep "text" under \(lengthPolicy.maxOutputCharacters) characters unless the selected text itself requires that space.
-        - Never wrap plain prose in quotes or code blocks, and never emit labels or explanations ("Here is...", "Rewritten text:", etc.).
+        - Never wrap plain prose in quotes or code blocks, never emit labels or explanations ("Here is...", "Rewritten text:", etc.), and never echo prompt XML tags (<app>, <selected_text>, <before_selection>, <after_selection>, <spoken_command>).
         """
+    }
+
+    nonisolated static func selectionTransformAppDetails(
+        appKey: String? = nil,
+        windowTitle: String? = nil
+    ) -> String? {
+        let details = [appKey, windowTitle]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "other" }
+            .joined(separator: " | ")
+        return details.isEmpty ? nil : details
     }
 
     nonisolated static func selectionTransformUserPrompt(
@@ -817,19 +841,22 @@ enum AIEngineService {
         windowTitle: String? = nil
     ) -> String {
         var sections: [String] = []
-        let appDetails = [appKey, windowTitle]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0 != "other" }
-            .joined(separator: " | ")
-        if !appDetails.isEmpty {
+        if let appDetails = selectionTransformAppDetails(appKey: appKey, windowTitle: windowTitle) {
             sections.append("<app>\(appDetails)</app>")
         }
-        if let surroundingBefore, !surroundingBefore.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sections.append("<before_selection>\n\(surroundingBefore)\n</before_selection>")
+        if let surroundingBefore {
+            let cleanedBefore = SelectionTransformSupport.strippingAttachmentPlaceholders(surroundingBefore)
+            if !cleanedBefore.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sections.append("<before_selection>\n\(cleanedBefore)\n</before_selection>")
+            }
         }
-        sections.append("<selected_text>\n\(selectedText)\n</selected_text>")
-        if let surroundingAfter, !surroundingAfter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sections.append("<after_selection>\n\(surroundingAfter)\n</after_selection>")
+        let promptSelectedText = SelectionTransformSupport.strippingAttachmentPlaceholders(selectedText)
+        sections.append("<selected_text>\n\(promptSelectedText)\n</selected_text>")
+        if let surroundingAfter {
+            let cleanedAfter = SelectionTransformSupport.strippingAttachmentPlaceholders(surroundingAfter)
+            if !cleanedAfter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sections.append("<after_selection>\n\(cleanedAfter)\n</after_selection>")
+            }
         }
         sections.append("<spoken_command>\n\(command)\n</spoken_command>")
         return sections.joined(separator: "\n\n")
@@ -846,7 +873,8 @@ enum AIEngineService {
         command: String,
         intentMode: SelectionTransformIntentMode,
         forceEdit: Bool,
-        lengthPolicy: CloudProcessingSupport.SelectionTransformLengthPolicy
+        lengthPolicy: CloudProcessingSupport.SelectionTransformLengthPolicy,
+        appContext: String? = nil
     ) -> Result<SelectionTransformOutcome, TransformFailure> {
         var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         working = working.replacingOccurrences(
@@ -881,9 +909,24 @@ enum AIEngineService {
                 result: payload.text,
                 command: command,
                 lengthPolicy: lengthPolicy,
-                structuredReply: true
+                structuredReply: true,
+                appContext: appContext
             )
             if sanitized.accepted {
+                if CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                    output: sanitized.text,
+                    command: command,
+                    forceEdit: forceEdit
+                ), !CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                    output: selectedText,
+                    command: command,
+                    forceEdit: forceEdit
+                ) {
+                    if intentMode == .uncertain && !forceEdit {
+                        return .success(.replace)
+                    }
+                    return .failure(.outputRejected("command-echo"))
+                }
                 return .success(.edited(sanitized.text))
             }
             return .failure(.outputRejected(sanitized.reason ?? "unknown"))
@@ -902,9 +945,21 @@ enum AIEngineService {
             result: working,
             command: command,
             lengthPolicy: lengthPolicy,
-            structuredReply: false
+            structuredReply: false,
+            appContext: appContext
         )
         if sanitized.accepted {
+            if CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                output: sanitized.text,
+                command: command,
+                forceEdit: forceEdit
+            ) && !CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                output: selectedText,
+                command: command,
+                forceEdit: forceEdit
+            ) {
+                return .failure(.outputRejected("command-echo"))
+            }
             return .success(.edited(sanitized.text))
         }
         return .failure(.outputRejected(sanitized.reason ?? "unknown"))

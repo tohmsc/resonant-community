@@ -493,4 +493,76 @@ final class FastFnDoubleTapTests: XCTestCase {
 
         XCTAssertEqual(events, ["start", "cancel", "start", "end"])
     }
+
+    func testLongHIDFnHoldEndsEvenWhenCGKeyStateLagsTrueAtReleaseConfirmation() async {
+        let clock = ManualClock(startAt: 900.0)
+        let manager = HotkeyManager(
+            doubleTapGapSleep: { try await clock.sleep(for: $0) },
+            releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+            now: { clock.now() }
+        )
+        var events: [String] = []
+
+        manager.debugConfigure(trigger: .fn, mode: .hold, doubleTapLockEnabled: true)
+        manager.debugSetCurrentKeyState(true, for: 63)
+        manager.debugSetCurrentKeyState(false, for: 0xB3)
+        manager.onDictationStart = {
+            events.append("start")
+            manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+        }
+        manager.onDictationEnd = {
+            events.append("end")
+            manager.syncRecordingState(isActive: false, isLocked: false)
+        }
+
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 1, eventUptime: 900.000)
+        await flushCallbacks()
+        XCTAssertEqual(events, ["start"])
+
+        await clock.advance(by: 2.0)
+        // Authoritative HID release arrives while macOS CGEventSource.keyState(63) still lags true.
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 0, eventUptime: 902.000)
+        await flushCallbacks()
+        await clock.advance(by: 0.07)
+        await flushCallbacks()
+
+        XCTAssertEqual(events, ["start", "end"])
+        XCTAssertFalse(manager.isRecordingLocked)
+    }
+
+    func testLongHIDFnHoldReleaseClearsOrphanedSystemDefinedFnDown() async {
+        let clock = ManualClock(startAt: 950.0)
+        let manager = HotkeyManager(
+            doubleTapGapSleep: { try await clock.sleep(for: $0) },
+            releaseConfirmationSleep: { try await clock.sleep(for: $0) },
+            now: { clock.now() }
+        )
+        var events: [String] = []
+
+        manager.debugConfigure(trigger: .fn, mode: .hold, doubleTapLockEnabled: true)
+        manager.debugSetCurrentKeyState(false, for: 63)
+        manager.debugSetCurrentKeyState(false, for: 0xB3)
+        manager.onDictationStart = {
+            events.append("start")
+            manager.syncRecordingState(isActive: true, isLocked: manager.isRecordingLocked)
+        }
+        manager.onDictationEnd = {
+            events.append("end")
+            manager.syncRecordingState(isActive: false, isLocked: false)
+        }
+
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 1, eventUptime: 950.000)
+        manager.handleSystemDefinedFnEvent(isDown: true)
+        await flushCallbacks()
+        XCTAssertEqual(events, ["start"])
+
+        await clock.advance(by: 2.0)
+        manager.handleHIDValue(usagePage: 0xFF, usage: 0x03, intValue: 0, eventUptime: 952.000)
+        await flushCallbacks()
+        await clock.advance(by: 0.07)
+        await flushCallbacks()
+
+        XCTAssertEqual(events, ["start", "end"])
+        XCTAssertFalse(manager.keyAggregator.isDown(.trigger))
+    }
 }

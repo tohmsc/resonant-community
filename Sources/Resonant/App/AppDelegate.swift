@@ -164,6 +164,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         }
 
+        NotificationCenter.default.addObserver(
+            forName: .labsFeatureFlagsChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.rebuildMenu()
+            }
+        }
+
         setupStatusItem()
         devHarnessSupervisor.onStateChange = { [weak self] in
             self?.rebuildMenu()
@@ -378,12 +388,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 menu.addItem(pauseItem)
 
                 let bookmarkItem = NSMenuItem(
-                    title: "Bookmark Moment",
+                    title: "Flag Moment",
                     action: #selector(addMeetingBookmarkFromMenuBar),
                     keyEquivalent: ""
                 )
                 bookmarkItem.target = self
-                bookmarkItem.image = NSImage(systemSymbolName: "bookmark.fill", accessibilityDescription: nil)
+                bookmarkItem.image = NSImage(systemSymbolName: "flag.fill", accessibilityDescription: nil)
                 bookmarkItem.image?.size = NSSize(width: 13, height: 13)
                 menu.addItem(bookmarkItem)
 
@@ -445,7 +455,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let indicatorItem = NSMenuItem(title: "Microphone Indicator", action: nil, keyEquivalent: "")
         indicatorItem.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "Microphone Indicator")
         indicatorItem.image?.size = NSSize(width: 14, height: 14)
-        indicatorItem.badge = NSMenuItemBadge(string: appState.settingsManager.dictationIndicatorStyle.shortName)
+        indicatorItem.badge = NSMenuItemBadge(
+            string: appState.settingsManager.isGlassOnlyIndicators
+                ? "Glass Pill"
+                : appState.settingsManager.dictationIndicatorStyle.shortName
+        )
         indicatorItem.submenu = buildDictationIndicatorMenu()
         menu.addItem(indicatorItem)
 
@@ -653,13 +667,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func selectDictationIndicatorStyle(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let style = DictationIndicatorStyle(rawValue: raw) else { return }
+        let previous = appState.settingsManager.dictationIndicatorStyle
         appState.settingsManager.dictationIndicatorStyle = style
+        let next = appState.settingsManager.dictationIndicatorStyle
+        if next != previous {
+            appState.analyticsManager.recordIndicatorSelection(
+                wing: "dictation",
+                style: next.rawValue,
+                layout: next == .bottomPill ? appState.settingsManager.bottomPillLayout.rawValue : nil,
+                previousStyle: previous.rawValue,
+                source: "menu_bar"
+            )
+            appState.analyticsManager.syncLabsTelemetryProperties()
+        }
         rebuildMenu()
+    }
+
+    @objc private func openLabsSettings() {
+        appState.openLabsSettings()
     }
 
     private func buildDictationIndicatorMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        if appState.settingsManager.isGlassOnlyIndicators {
+            let glassItem = NSMenuItem(title: "Glass Pill", action: nil, keyEquivalent: "")
+            glassItem.state = .on
+            glassItem.isEnabled = false
+            menu.addItem(glassItem)
+            menu.addItem(.separator())
+            let labsItem = NSMenuItem(
+                title: "More indicators in Labs…",
+                action: #selector(openLabsSettings),
+                keyEquivalent: ""
+            )
+            labsItem.target = self
+            labsItem.image = NSImage(systemSymbolName: "flask", accessibilityDescription: "Labs")
+            labsItem.image?.size = NSSize(width: 14, height: 14)
+            menu.addItem(labsItem)
+            return menu
+        }
         let current = appState.settingsManager.dictationIndicatorStyle
         let hasNotchScreen = NSScreen.screens.contains { $0.safeAreaInsets.top > 0 }
 

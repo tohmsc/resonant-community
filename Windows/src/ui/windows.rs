@@ -21,8 +21,9 @@ use crate::ui::bridge::{extract_params, is_allowed_origin};
 use crate::ui::tray::{TrayAction, TrayController, TrayMenuContext};
 use crate::win32::shell::open_url;
 use crate::win32::window_chrome::{
-    apply_window_chrome, is_windows_11, is_windows_dark_mode, monitor_work_area_for_active_context,
-    monitor_work_area_for_hwnd, install_frameless_window_chrome, restore_or_focus_hwnd,
+    apply_window_chrome, is_windows_11, is_windows_dark_mode,
+    monitor_work_area_for_display_or_active_context, monitor_work_area_for_hwnd,
+    install_frameless_window_chrome, restore_or_focus_hwnd,
     set_exclude_from_capture, set_topmost_noactivate, set_window_click_through,
     show_hwnd_noactivate, show_window_system_menu, subclass_webview_children_for_nchittest,
     supports_system_backdrop, theme_background_rgba, update_maximize_button_rect,
@@ -877,9 +878,34 @@ pub fn position_indicator_window(
     window: &Window,
     webview: &WebView,
     vis: &mut IndicatorVisualState,
+    pinned_display_id: Option<i64>,
 ) {
     let (mx, my, sw, sh, work_x_phys, work_y_phys, scale) =
-        if let Some(wa) = monitor_work_area_for_active_context(window.hwnd()) {
+        if let Some((wa, is_pinned)) =
+            monitor_work_area_for_display_or_active_context(pinned_display_id, window.hwnd())
+        {
+            if is_pinned {
+                let mon_left = wa.monitor_x_phys;
+                let mon_top = wa.monitor_y_phys;
+                let mon_right = mon_left + wa.monitor_w_phys;
+                let mon_bottom = mon_top + wa.monitor_h_phys;
+                if let Some(ref c) = vis.caret {
+                    if c.x < mon_left || c.x >= mon_right || c.y < mon_top || c.y >= mon_bottom {
+                        vis.caret = None;
+                    }
+                }
+                if let Some(ref r) = vis.window_rect {
+                    let r_right = r.x + r.width.max(1);
+                    let r_bottom = r.y + r.height.max(1);
+                    let intersects = r.x < mon_right
+                        && r_right > mon_left
+                        && r.y < mon_bottom
+                        && r_bottom > mon_top;
+                    if !intersects {
+                        vis.window_rect = None;
+                    }
+                }
+            }
             (
                 wa.work_x,
                 wa.work_y,
@@ -926,7 +952,7 @@ fn companion_corner_style(_mode: CompanionMode) -> WindowCornerStyle {
 }
 
 pub fn position_companion_window(window: &Window, webview: &WebView, mode: CompanionMode) {
-    position_companion_window_at(window, webview, mode, 0.62, true);
+    position_companion_window_at(window, webview, mode, 0.62, true, None);
 }
 
 pub fn position_companion_window_at(
@@ -935,6 +961,7 @@ pub fn position_companion_window_at(
     mode: CompanionMode,
     dock_fraction: f64,
     dock_is_right: bool,
+    pinned_display_id: Option<i64>,
 ) {
     let (w_u, h_u) = mode.size_dip();
     let w = w_u as f64;
@@ -946,7 +973,10 @@ pub fn position_companion_window_at(
         size: wry::dpi::PhysicalSize::new(phys.width, phys.height).into(),
     });
 
-    let area = monitor_work_area_for_hwnd(window.hwnd()).or_else(|| {
+    let area = monitor_work_area_for_display_or_active_context(pinned_display_id, window.hwnd())
+        .map(|(wa, _)| wa)
+        .or_else(|| monitor_work_area_for_hwnd(window.hwnd()))
+        .or_else(|| {
         let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
         let scale = monitor.scale_factor().max(1.0);
         let m_size = monitor.size();
@@ -1517,6 +1547,26 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                 }
                 HostEvent::RefreshIndicator => {
                     state.refresh_active_indicator();
+                    let pinned_display_id = state.settings.snapshot().pinned_display_id;
+                    if let Some(sw) = windows_map.get(&Surface::Companion) {
+                        if sw.window.is_visible() {
+                            let (mode, dock_fraction, dock_is_right) = state
+                                .companion
+                                .lock()
+                                .map(|c| (c.mode, c.dock_fraction, c.dock_is_right))
+                                .unwrap_or((CompanionMode::Dock, 0.62, true));
+                            if mode != CompanionMode::Closed {
+                                position_companion_window_at(
+                                    &sw.window,
+                                    &sw.webview,
+                                    mode,
+                                    dock_fraction,
+                                    dock_is_right,
+                                    pinned_display_id,
+                                );
+                            }
+                        }
+                    }
                 }
                 HostEvent::SetSkipTaskbar(skip) => {
                     if let Some(sw) = windows_map.get(&Surface::Main) {
@@ -1559,7 +1609,13 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                 vis.model_transfer.is_some(),
                             );
                         if should_show {
-                            position_indicator_window(&ind.window, &ind.webview, &mut vis);
+                            let pinned_display_id = state.settings.snapshot().pinned_display_id;
+                            position_indicator_window(
+                                &ind.window,
+                                &ind.webview,
+                                &mut vis,
+                                pinned_display_id,
+                            );
                             if !ind.visible {
                                 ind.window.set_visible(true);
                                 set_topmost_noactivate(ind.window.hwnd());
@@ -1739,6 +1795,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                             .lock()
                             .map(|c| (c.dock_fraction, c.dock_is_right))
                             .unwrap_or((0.62, true));
+                        let pinned_display_id = state.settings.snapshot().pinned_display_id;
                         if let Some(sw) = windows_map.get(&Surface::Companion) {
                             position_companion_window_at(
                                 &sw.window,
@@ -1746,6 +1803,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                 mode,
                                 dock_fraction,
                                 dock_is_right,
+                                pinned_display_id,
                             );
                             sw.window.set_visible(true);
                             set_topmost_noactivate(sw.window.hwnd());

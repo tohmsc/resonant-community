@@ -533,15 +533,23 @@ final class WebUIBridgeTrustTests: XCTestCase {
     func testClearGlassPillSettingRoundTripsThroughTheBridge() throws {
         let suite = AppDefaults.suite
         let key = "glassPillClearGlass"
+        let extendedKey = "extendedTelemetryEnabled"
         let savedObject = suite.persistentDomain(forName: AppRuntime.defaultsSuiteName)?[key]
+        let savedExtended = suite.persistentDomain(forName: AppRuntime.defaultsSuiteName)?[extendedKey]
         defer {
             if let savedObject {
                 suite.set(savedObject, forKey: key)
             } else {
                 suite.removeObject(forKey: key)
             }
+            if let savedExtended {
+                suite.set(savedExtended, forKey: extendedKey)
+            } else {
+                suite.removeObject(forKey: extendedKey)
+            }
         }
         suite.removeObject(forKey: key)
+        suite.removeObject(forKey: extendedKey)
         let settings = SettingsManager(
             launchAtLoginAccess: .init(read: { false }, write: { _ in }),
             keychainAccess: .init(
@@ -585,6 +593,109 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertFalse(full().glassPillClearGlass)
         XCTAssertEqual(suite.object(forKey: key) as? Bool, false)
         XCTAssertTrue(settings.hasExplicitGlassPillClearGlassPreference, "turned off is a choice too")
+    }
+
+    func testLabsFlagsAndExtendedTelemetryRoundTripAndCoupleThroughBridge() throws {
+        let suite = AppDefaults.suite
+        let trackedKeys = [
+            "labsAllIndicatorsEnabled",
+            "glassPillClearGlass",
+            "liveFieldStreamingEnabled",
+            "extendedTelemetryEnabled",
+            "analyticsEnabled",
+            "hipaaMode",
+            "dictationIndicatorStyle",
+            "dictationIndicatorAtBottom",
+            "bottomPillLayout",
+            "meetingIndicatorStyle",
+        ]
+        let domain = suite.persistentDomain(forName: AppRuntime.defaultsSuiteName) ?? [:]
+        let wasGlassOnly = IndicatorOffering.glassOnly
+        defer {
+            IndicatorOffering.glassOnly = wasGlassOnly
+            for k in trackedKeys {
+                if let val = domain[k] {
+                    suite.set(val, forKey: k)
+                } else {
+                    suite.removeObject(forKey: k)
+                }
+            }
+        }
+        for k in trackedKeys {
+            suite.removeObject(forKey: k)
+        }
+        IndicatorOffering.glassOnly = true
+
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+
+        func fullDict() throws -> [String: Any] {
+            let full = WebUIBridge.makeFullSettings(
+                settings: settings,
+                mics: [],
+                templates: [],
+                calendarAuthorized: false,
+                isLoggedIn: false,
+                hasHardwareNotch: true
+            )
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try WebUIBridge.json(full).utf8)) as? [String: Any])
+        }
+
+        let initial = try fullDict()
+        XCTAssertEqual(initial["labsAllIndicatorsEnabled"] as? Bool, false)
+        XCTAssertEqual(initial["glassOnlyIndicators"] as? Bool, true)
+        XCTAssertEqual(initial["extendedTelemetryEnabled"] as? Bool, false)
+
+        // Enabling a Labs flag unlocks indicators and auto-enables extended telemetry.
+        WebUIBridge.applySettingsPatch([
+            "labsAllIndicatorsEnabled": true,
+            "dictationIndicatorStyle": "caretDot",
+        ], to: settings)
+        XCTAssertTrue(settings.labsAllIndicatorsEnabled)
+        XCTAssertFalse(settings.isGlassOnlyIndicators)
+        XCTAssertEqual(settings.dictationIndicatorStyle, .caretDot)
+        XCTAssertTrue(settings.extendedTelemetryEnabled)
+        let unlocked = try fullDict()
+        XCTAssertEqual(unlocked["labsAllIndicatorsEnabled"] as? Bool, true)
+        XCTAssertEqual(unlocked["glassOnlyIndicators"] as? Bool, false)
+        XCTAssertEqual(unlocked["extendedTelemetryEnabled"] as? Bool, true)
+
+        // Turning off extendedTelemetryEnabled in Privacy leaves Labs flags enabled.
+        WebUIBridge.applySettingsPatch(["extendedTelemetryEnabled": false], to: settings)
+        XCTAssertFalse(settings.extendedTelemetryEnabled)
+        XCTAssertTrue(settings.labsAllIndicatorsEnabled)
+
+        // Turning off Additional indicators reverts indicator choices back to Glass Pill / Glass Tab.
+        WebUIBridge.applySettingsPatch(["labsAllIndicatorsEnabled": false], to: settings)
+        XCTAssertTrue(settings.isGlassOnlyIndicators)
+        XCTAssertEqual(settings.dictationIndicatorStyle, .bottomPill)
+        XCTAssertEqual(settings.bottomPillLayout, .glass)
+        XCTAssertEqual(settings.meetingIndicatorStyle, .screenEdge)
+
+        // Turning analyticsEnabled off revokes extended telemetry and blocks Labs auto-enable.
+        WebUIBridge.applySettingsPatch(["extendedTelemetryEnabled": true], to: settings)
+        XCTAssertTrue(settings.extendedTelemetryEnabled)
+        WebUIBridge.applySettingsPatch(["analyticsEnabled": false], to: settings)
+        XCTAssertFalse(settings.analyticsEnabled)
+        XCTAssertFalse(settings.extendedTelemetryEnabled)
+        WebUIBridge.applySettingsPatch(["glassPillClearGlass": true], to: settings)
+        XCTAssertTrue(settings.glassPillClearGlass)
+        XCTAssertFalse(settings.extendedTelemetryEnabled)
+
+        // Turning analytics back on + HIPAA Mode active keeps extended telemetry off.
+        WebUIBridge.applySettingsPatch(["analyticsEnabled": true], to: settings)
+        settings.hipaaMode = true
+        WebUIBridge.applySettingsPatch(["liveFieldStreamingEnabled": true], to: settings)
+        XCTAssertTrue(settings.liveFieldStreamingEnabled)
+        XCTAssertFalse(settings.extendedTelemetryEnabled)
     }
 
     func testFullSettingsBuildAndPatch() throws {

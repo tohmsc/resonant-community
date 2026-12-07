@@ -580,7 +580,7 @@ export function Companion() {
       !meetingAvailable
     ) {
       pageOpenedDetect.current = false;
-      void setMode("dock");
+      void setMode("close");
     }
   }, [isPreview, mode, shouldShowDetect, data, recording, processing, live?.phase, meetingAvailable, setMode]);
 
@@ -594,9 +594,8 @@ export function Companion() {
     });
     if (live?.phase === "detecting" || live?.phase === "error") {
       await dismiss();
-    } else {
-      await setMode("close");
     }
+    await setMode("close");
   }, [promptKey, live?.phase, dismiss, setMode]);
 
   // Never linger on processing or saved phases; those happen in the main app.

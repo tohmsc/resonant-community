@@ -91,4 +91,6 @@ export const Icons = {
   speaker: () => <Icon size={14}><path d="M2.8 6.2h2.1L8 3.6v8.8L4.9 9.8H2.8a.4.4 0 0 1-.4-.4V6.6a.4.4 0 0 1 .4-.4Z" /><path d="M10.6 5.8a3.2 3.2 0 0 1 0 4.4M12.4 4.2a5.6 5.6 0 0 1 0 7.6" /></Icon>,
   notes: () => <Icon size={14}><rect x="3" y="2.2" width="10" height="11.6" rx="1.6" /><path d="M5.6 5.4h4.8M5.6 8h4.8M5.6 10.6h2.8" /></Icon>,
   route: () => <Icon size={14}><circle cx="3.8" cy="4" r="1.6" /><circle cx="12.2" cy="12" r="1.6" /><path d="M5.4 4h4.1a2.5 2.5 0 0 1 0 5h-3a2.5 2.5 0 0 0 0 5h4.1" /></Icon>,
+  /** Labs: an Erlenmeyer flask. */
+  labs: () => <Icon><path d="M6.2 2.5h3.6M6.8 2.5v3.3L3.3 12a1 1 0 0 0 .9 1.5h7.6a1 1 0 0 0 .9-1.5L9.2 5.8V2.5" /><path d="M4.8 9.5h6.4" /></Icon>,
 };

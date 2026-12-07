@@ -115,26 +115,35 @@ describe("Model state pill tags (Best fit / Beta / mismatch)", () => {
     expect(meetingsHtml).toContain("meeting starts");
   });
 
-  it("hides the live field streaming toggle on Windows while keeping it on macOS", () => {
-    const macHtml = renderToStaticMarkup(
-      createElement(SettingsScreen, {
-        page: "dictation",
-        onOpenImport: () => {},
-      }),
-    );
-    expect(macHtml).toContain("Type live into the text field (Beta)");
-    expect(macHtml).toContain("Clear glass pill (Beta)");
+  it("keeps beta flags in General › Advanced › Labs on macOS and hides macOS-only beta toggles on Windows", () => {
+    const macDictationHtml = renderToStaticMarkup(createElement(SettingsScreen, { page: "dictation", onOpenImport: () => {} }));
+    // No circular "Open Labs" link from Dictation any more; the flags live in one place.
+    expect(macDictationHtml).not.toContain("Open Labs");
+    expect(macDictationHtml).not.toContain('aria-label="Type live into the text field"');
+    expect(macDictationHtml).not.toContain('aria-label="Clear glass pill"');
+
+    // The older "labs" id opens General, whose Advanced section holds Labs.
+    const macLabsHtml = renderToStaticMarkup(createElement(SettingsScreen, { page: "labs", onOpenImport: () => {} }));
+    const adv = macLabsHtml.indexOf('class="sl-adv"');
+    expect(adv).toBeGreaterThan(0);
+    expect(macLabsHtml.indexOf('id="sec-labs"')).toBeGreaterThan(adv);
+    expect(macLabsHtml).toContain('aria-label="Additional indicators"');
+    expect(macLabsHtml).toContain('aria-label="Clear glass pill"');
+    expect(macLabsHtml).toContain('aria-label="Type live into the text field"');
+    expect(macLabsHtml).toContain("Labs telemetry");
 
     document.documentElement.classList.add("platform-win");
     try {
-      const winHtml = renderToStaticMarkup(
-        createElement(SettingsScreen, {
-          page: "dictation",
-          onOpenImport: () => {},
-        }),
-      );
-      expect(winHtml).not.toContain("Type live into the text field (Beta)");
-      expect(winHtml).not.toContain("Clear glass pill (Beta)");
+      const winDictationHtml = renderToStaticMarkup(createElement(SettingsScreen, { page: "dictation", onOpenImport: () => {} }));
+      expect(winDictationHtml).not.toContain("Open Labs");
+      expect(winDictationHtml).not.toContain('aria-label="Type live into the text field"');
+      expect(winDictationHtml).not.toContain('aria-label="Clear glass pill"');
+
+      const winLabsHtml = renderToStaticMarkup(createElement(SettingsScreen, { page: "labs", onOpenImport: () => {} }));
+      expect(winLabsHtml).not.toContain('aria-label="Additional indicators"');
+      expect(winLabsHtml).not.toContain('aria-label="Clear glass pill"');
+      expect(winLabsHtml).not.toContain('aria-label="Type live into the text field"');
+      expect(winLabsHtml).toContain("No beta flags on Windows right now");
     } finally {
       document.documentElement.classList.remove("platform-win");
     }

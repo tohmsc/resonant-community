@@ -444,13 +444,16 @@ final class GlassPillPointerTests: XCTestCase {
         let savedModel = settings.selectedModelId
         let savedStyle = settings.dictationIndicatorStyle
         let savedLayout = settings.bottomPillLayout
+        let savedLivePreview = settings.liveTranscriptPreviewEnabled
         defer {
             settings.selectedModelId = savedModel
             settings.dictationIndicatorStyle = savedStyle
             settings.bottomPillLayout = savedLayout
+            settings.liveTranscriptPreviewEnabled = savedLivePreview
         }
         settings.dictationIndicatorStyle = .bottomPill
         settings.bottomPillLayout = .glass
+        settings.liveTranscriptPreviewEnabled = false
         try XCTSkipUnless(settings.bottomPillLayout == .glass, "the Glass layout is not offered")
         try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to put the panel on")
 

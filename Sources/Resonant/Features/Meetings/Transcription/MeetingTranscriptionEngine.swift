@@ -7,6 +7,9 @@ import os
 @available(macOS 14.2, *)
 protocol MeetingSystemCaptureControlling: AnyObject, Sendable {
     var audioLevel: Float { get }
+    var receivedBufferCount: Int { get }
+    var hasReceivedNonZeroAudio: Bool { get }
+    var outputDeviceName: String? { get }
     func bufferStream(scope: SystemAudioCapture.CaptureScope) async throws -> SystemAudioCapture.CaptureStreams
     func bufferEventStream(
         scope: SystemAudioCapture.CaptureScope,
@@ -19,6 +22,10 @@ protocol MeetingSystemCaptureControlling: AnyObject, Sendable {
 
 @available(macOS 14.2, *)
 extension MeetingSystemCaptureControlling {
+    var receivedBufferCount: Int { 0 }
+    var hasReceivedNonZeroAudio: Bool { false }
+    var outputDeviceName: String? { nil }
+
     func bufferEventStream(
         scope: SystemAudioCapture.CaptureScope,
         pauseGate: MeetingAudioPauseGate,
@@ -73,6 +80,15 @@ final class MeetingTranscriptionEngine {
     /// Called when the mic route is chosen or changed by fallback: `(deviceUID, displayName, usesSystemDefault)`.
     var onMicrophoneInputChanged: ((String?, String, Bool) -> Void)?
 
+    /// Called when the resolved system audio output device name changes (`nil` when unavailable/stopped).
+    var onSystemAudioSourceChanged: ((String?) -> Void)?
+
+    /// Called when the active microphone keeps delivering exact-zero audio past the silence grace window.
+    var onMicrophoneSilent: ((String) -> Void)?
+
+    /// Called when non-zero audio returns on the microphone after a silent-mic warning.
+    var onMicrophoneRecovered: (() -> Void)?
+
     /// The meeting's Nemotron 3 timeline, completed by `teardown()`.
     struct FinishedSpeakerTimeline {
         let channel: MeetingAudioRecorder.Channel
@@ -97,6 +113,7 @@ final class MeetingTranscriptionEngine {
     /// Resolved audio transport of the current system-audio output device.
     /// Populated in `start()` after `SystemAudioCapture.bufferStream()` succeeds.
     private(set) var systemTransport: MeetingAudioTransport?
+    private(set) var systemOutputDeviceName: String?
     private var systemOutputIsHeadphones = false
 
     struct TranscriberDrainResult: Equatable, Sendable {
@@ -140,8 +157,7 @@ final class MeetingTranscriptionEngine {
     private var levelPollingTask: Task<Void, Never>?
     private var attachedLiveAudioMeter: MeetingLiveAudioMeter?
     private var systemSilenceWatchdogTask: Task<Void, Never>?
-    private var systemSilenceStart: Date?
-    private var systemSilenceWatchdogTripped = false
+    private var systemSilenceTracker = MeetingAudioHealthPolicy.SystemSilenceTracker()
     private var micBackend: (any MeetingTranscriptionBackend)?
     private var systemBackend: (any MeetingTranscriptionBackend)?
     private var heldSharedVad = false
@@ -179,6 +195,11 @@ final class MeetingTranscriptionEngine {
 
     /// Shared state for mic audio health monitoring.
     private var micBufferTimestamp = OSAllocatedUnfairLock(initialState: Date())
+    private let micHealthState = OSAllocatedUnfairLock(initialState: MeetingMicCaptureHealthState())
+    private var micSessionStartedAt = Date()
+    private var micStallRestartCount = 0
+    private var micDigitalSilenceRestartCount = 0
+    private var didWarnSilentMic = false
     private var healthWatchdogTask: Task<Void, Never>?
     private var configChangeObserver: NSObjectProtocol?
 
@@ -213,30 +234,20 @@ final class MeetingTranscriptionEngine {
 
     func setMicMutedForDictation(_ muted: Bool) {
         micMutedForDictation.withLock { $0 = muted }
+        if muted {
+            micHealthState.withLock { $0.digitalSilenceStartedAt = nil }
+        } else {
+            micBufferTimestamp.withLock { $0 = Date() }
+            micHealthState.withLock { $0.digitalSilenceStartedAt = nil }
+        }
     }
 
-    /// Maximum seconds without a mic buffer before we attempt a restart.
-    private static let healthTimeoutSeconds: TimeInterval = 10
-
     /// Maximum consecutive restart attempts before giving up.
-    private static let maxRestartAttempts = 3
+    private static let maxRestartAttempts = MeetingAudioHealthPolicy.maxMicRestartAttempts
 
     /// Cooldown window after an engine start during which configuration-change
     /// notifications are ignored as start-up noise rather than real device changes.
     private static let configChangeCooldownSeconds: TimeInterval = 3
-
-    /// Seconds of continuous system-audio silence (with the mic actively picking up the
-    /// user) before the watchdog trips. Covers Bluetooth-silent-tap, device-switch,
-    /// TCC-gated-but-succeeded-creation, and attenuation failure modes with one signal.
-    private static let systemSilenceTripSeconds: TimeInterval = 20
-
-    /// Mic RMS level above which we consider the user "actively present". Below this
-    /// we do not trip the watchdog — the user might simply be listening during a pause.
-    private static let systemSilenceMicGate: Float = 0.01
-
-    /// Grace window after engine start during which the watchdog ignores silence.
-    /// The CoreAudio IO proc can take ~1-2s to start delivering buffers.
-    private static let systemSilenceStartGraceSeconds: TimeInterval = 5
 
     // MARK: - Lifecycle
 
@@ -287,6 +298,20 @@ final class MeetingTranscriptionEngine {
             liveAudioMeter?.setPaused(true)
         }
         channelTimelineTracker = timelineTracker
+        micHealthState.withLock { $0 = MeetingMicCaptureHealthState() }
+        micStallRestartCount = 0
+        micDigitalSilenceRestartCount = 0
+        didWarnSilentMic = false
+        systemSilenceTracker = MeetingAudioHealthPolicy.SystemSilenceTracker()
+
+        // Preflight microphone permission before loading heavy speech/VAD models.
+        guard await MeetingMicrophoneCapturePermission.ensureMicrophoneAccess() else {
+            log.error("Meeting start blocked: microphone permission is not authorized")
+            throw MeetingAudioCaptureError.microphonePermissionDenied
+        }
+        guard !isTornDown, !Task.isCancelled, lifecycleGeneration == startGeneration else {
+            throw CancellationError()
+        }
 
         // Online calls use separate ASR instances for mic and system audio.
         // Room mode is mic-only mixed-room audio, so it avoids grabbing system
@@ -398,6 +423,7 @@ final class MeetingTranscriptionEngine {
             stopMicCaptureSource()
             throw CancellationError()
         }
+        micSessionStartedAt = Date()
         lastMicEngineStartAt = Date()
         micBufferTimestamp.withLock { $0 = Date() }
 
@@ -468,6 +494,8 @@ final class MeetingTranscriptionEngine {
             }
             systemCapture = nil
             systemTransport = nil
+            systemOutputDeviceName = nil
+            onSystemAudioSourceChanged?(nil)
             systemOutputIsHeadphones = false
             usingProcessScope = false
             processScopeBringUpTask?.cancel()
@@ -476,6 +504,7 @@ final class MeetingTranscriptionEngine {
             if let sys = systemBackend { await sys.tearDown() }
             systemBackend = nil
             onWarning?(error.localizedDescription)
+            onSystemAudioSilent?()
             return
         }
         guard !isTornDown, !Task.isCancelled, lifecycleGeneration == startGeneration else {
@@ -492,6 +521,8 @@ final class MeetingTranscriptionEngine {
         let syncedStartGeneration = timelineTracker.currentPauseGeneration
         systemPauseGate.setPaused(isPaused, generation: syncedStartGeneration)
         systemTransport = captureStreams.resolvedDeviceTransport
+        systemOutputDeviceName = capture.outputDeviceName
+        onSystemAudioSourceChanged?(systemOutputDeviceName)
         systemOutputIsHeadphones = MeetingAudioTransportInfo.defaultOutputIsHeadphones()
         usingProcessScope = !captureStreams.isDeviceScoped
 
@@ -583,19 +614,26 @@ final class MeetingTranscriptionEngine {
         isPaused = paused
         let generation = channelTimelineTracker?.setPaused(paused, uptime: nowUptime) ?? 0
         if paused {
-            systemSilenceStart = nil
             storedMicPauseGate?.setPaused(true, generation: generation)
             storedSystemPauseGate?.setPaused(true, generation: generation)
             storedAudioRecorder?.setPaused(true, uptime: nowUptime)
             attachedLiveAudioMeter?.setPaused(true)
             micLevel = 0
             systemLevel = 0
+            micHealthState.withLock { $0.digitalSilenceStartedAt = nil }
         } else {
             storedMicPauseGate?.setPaused(false, generation: generation)
             storedSystemPauseGate?.setPaused(false, generation: generation)
             storedAudioRecorder?.setPaused(false, uptime: nowUptime)
             attachedLiveAudioMeter?.setPaused(false)
             micBufferTimestamp.withLock { $0 = Date() }
+            let hasReceivedAnyBuffer = micHealthState.withLock { state in
+                state.digitalSilenceStartedAt = nil
+                return state.receivedBufferCount > 0
+            }
+            if !hasReceivedAnyBuffer {
+                micSessionStartedAt = Date()
+            }
         }
     }
 
@@ -755,8 +793,7 @@ final class MeetingTranscriptionEngine {
     // MARK: - System-Audio Silence Watchdog
 
     private func startSystemSilenceWatchdog() {
-        systemSilenceStart = nil
-        systemSilenceWatchdogTripped = false
+        systemSilenceTracker = MeetingAudioHealthPolicy.SystemSilenceTracker()
 
         systemSilenceWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -768,42 +805,38 @@ final class MeetingTranscriptionEngine {
     }
 
     private func tickSystemSilenceWatchdog() {
-        guard !isPaused else {
-            systemSilenceStart = nil
-            return
+        let receivedBuffers: Int
+        if #available(macOS 14.2, *),
+           let capture = systemCapture as? any MeetingSystemCaptureControlling {
+            receivedBuffers = capture.receivedBufferCount
+        } else {
+            receivedBuffers = 0
         }
-        guard let sessionStart = transcriptionReferenceDate else { return }
-        guard Date().timeIntervalSince(sessionStart) > Self.systemSilenceStartGraceSeconds else { return }
 
-        let micActive = micLevel > Self.systemSilenceMicGate
-        let systemSilent = systemLevel == 0
-
-        if !systemSilent, systemSilenceWatchdogTripped {
-            systemSilenceWatchdogTripped = false
-            systemSilenceStart = nil
+        switch systemSilenceTracker.tick(
+            dt: 1.0,
+            isPaused: isPaused,
+            micLevel: micLevel,
+            systemLevel: systemLevel,
+            receivedBufferCount: receivedBuffers
+        ) {
+        case .healthy:
+            break
+        case .restartStalledTap:
+            log.warning("System audio tap delivered 0 buffers — restarting tap")
+            if #available(macOS 14.2, *) {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    await self.restartSystemCapture(scope: self.resolveInitialCaptureScope())
+                }
+            }
+        case .tripSilentSystem:
+            log.warning("System audio silent past threshold with active mic — tripping watchdog")
+            onSystemAudioSilent?()
+        case .recovered:
             log.info("System audio recovered after silence trip")
             onSystemAudioRecovered?()
-            return
         }
-
-        guard micActive, systemSilent else {
-            systemSilenceStart = nil
-            return
-        }
-
-        if systemSilenceStart == nil {
-            systemSilenceStart = Date()
-            return
-        }
-
-        guard let silenceStart = systemSilenceStart,
-              !systemSilenceWatchdogTripped,
-              Date().timeIntervalSince(silenceStart) >= Self.systemSilenceTripSeconds
-        else { return }
-
-        systemSilenceWatchdogTripped = true
-        log.warning("System audio silent for \(Int(Self.systemSilenceTripSeconds))s with active mic — tripping watchdog")
-        onSystemAudioSilent?()
     }
 
     // MARK: - System Audio Device-Switch Handling
@@ -1130,6 +1163,8 @@ final class MeetingTranscriptionEngine {
         systemPauseGate.setPaused(isPaused, generation: syncedGeneration)
 
         systemTransport = newStreams.resolvedDeviceTransport
+        systemOutputDeviceName = newCapture.outputDeviceName
+        onSystemAudioSourceChanged?(systemOutputDeviceName)
         systemOutputIsHeadphones = MeetingAudioTransportInfo.defaultOutputIsHeadphones()
         usingProcessScope = !newStreams.isDeviceScoped
 
@@ -1170,8 +1205,7 @@ final class MeetingTranscriptionEngine {
             await systemTranscriber.run(eventStream: newStreams.systemAudio)
         }
 
-        systemSilenceStart = nil
-        systemSilenceWatchdogTripped = false
+        systemSilenceTracker.resetForTapRestart()
 
         if newStreams.isDeviceScoped,
            let boundUID = newStreams.boundDeviceUID,
@@ -1189,9 +1223,18 @@ final class MeetingTranscriptionEngine {
     // MARK: - Audio Configuration Change Handling
 
     func switchMicrophoneInput(to inputDeviceUID: String?) {
+        let hadSilentMicWarning = didWarnSilentMic
         storedInputDeviceUID = inputDeviceUID
         failedMicrophoneUIDs.removeAll()
         retriedMicWithSystemDefault = false
+        micStallRestartCount = 0
+        micDigitalSilenceRestartCount = 0
+        didWarnSilentMic = false
+        micHealthState.withLock { $0 = MeetingMicCaptureHealthState() }
+        micSessionStartedAt = Date()
+        if hadSilentMicWarning {
+            onMicrophoneRecovered?()
+        }
         let routeLabel = inputDeviceUID == nil ? "system default" : "selected input"
         log.notice("Switching meeting microphone route to \(routeLabel, privacy: .public)")
         restartMicEngine()
@@ -1239,6 +1282,8 @@ final class MeetingTranscriptionEngine {
             return
         }
 
+        let previousDeviceName = micCaptureSource?.displayName
+
         // Remove old observer before tearing down
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -1268,6 +1313,8 @@ final class MeetingTranscriptionEngine {
                     self.isRestarting.withLock { $0 = false }
                     return
                 }
+                self.micHealthState.withLock { $0 = MeetingMicCaptureHealthState() }
+                self.micSessionStartedAt = Date()
                 self.lastMicEngineStartAt = Date()
                 self.observeAudioConfigurationChanges()
                 self.micBufferTimestamp.withLock { $0 = Date() }
@@ -1278,14 +1325,14 @@ final class MeetingTranscriptionEngine {
                 self.log.error("Mic engine restart failed (attempt \(attempt)): \(error.localizedDescription)")
 
                 if attempt < Self.maxRestartAttempts, !self.isTornDown {
-                    // Exponential backoff: 1s, 2s, 4s
-                    let delay = Double(1 << (attempt - 1))
+                    let delay = 0.5 * Double(attempt)
                     try? await Task.sleep(for: .seconds(delay))
                     guard !Task.isCancelled, !self.isTornDown else { return }
                     self.restartMicEngine(attempt: attempt + 1)
                 } else if !self.isTornDown {
-                    self.log.error("Mic engine restart exhausted \(Self.maxRestartAttempts) attempts — recording may be degraded")
-                    self.onFatalError?("Microphone stopped responding. Try stopping and restarting the recording.")
+                    let deviceName = previousDeviceName ?? "your microphone"
+                    self.log.error("Mic engine restart exhausted \(Self.maxRestartAttempts) attempts — recording cannot continue")
+                    self.onFatalError?("Not receiving audio from \(deviceName). Check your microphone and try again.")
                 }
             }
         }
@@ -1293,36 +1340,90 @@ final class MeetingTranscriptionEngine {
 
     // MARK: - Health Watchdog
 
-    /// Periodically checks that mic buffers are still flowing. If no buffer arrives
-    /// for `healthTimeoutSeconds`, triggers a mic engine restart.
+    /// Periodically checks that mic buffers are still flowing and carrying non-zero audio.
+    /// Restarts or falls back if the mic stalls or delivers extended digital silence.
     private func startHealthWatchdog() {
         healthWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard let self, !Task.isCancelled else { break }
-                if self.isPaused {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled, !self.isTornDown else { break }
+
+                let paused = self.isPaused
+                let muted = self.micMutedForDictation.withLock { $0 }
+                let restarting = self.isRestarting.withLock { $0 }
+                if paused || muted {
                     self.micBufferTimestamp.withLock { $0 = Date() }
+                    self.micHealthState.withLock { $0.digitalSilenceStartedAt = nil }
                     continue
                 }
 
-                let lastBuffer = self.micBufferTimestamp.withLock { $0 }
-                let elapsed = Date().timeIntervalSince(lastBuffer)
+                let now = Date()
+                let snapshot = self.micHealthState.withLock { $0 }
+                if self.didWarnSilentMic, snapshot.hasEverReceivedNonZeroAudio {
+                    self.didWarnSilentMic = false
+                    self.log.info("Microphone audio recovered from digital silence")
+                    self.onMicrophoneRecovered?()
+                }
 
-                if elapsed > Self.healthTimeoutSeconds && !self.isRestarting.withLock({ $0 }) {
-                    if let failedUID = self.storedInputDeviceUID,
-                       !self.retriedMicWithSystemDefault {
-                        self.failedMicrophoneUIDs.insert(failedUID)
-                        self.retriedMicWithSystemDefault = true
-                        self.storedInputDeviceUID = nil
-                        self.log.error("No mic buffer for \(Int(elapsed))s from selected input — retrying with system default microphone")
-                        self.onWarning?("Selected microphone is not delivering audio. Retrying with the system default microphone.")
-                    } else {
-                        self.log.error("No mic buffer for \(Int(elapsed))s — attempting restart")
-                    }
-                    self.restartMicEngine()
+                let lastBuffer = self.micBufferTimestamp.withLock { $0 }
+                let secondsSinceEngineStart = now.timeIntervalSince(self.micSessionStartedAt)
+                let secondsSinceLastBuffer = snapshot.receivedBufferCount > 0
+                    ? now.timeIntervalSince(lastBuffer)
+                    : nil
+                let secondsOfDigitalSilence = snapshot.digitalSilenceStartedAt.map {
+                    now.timeIntervalSince($0)
+                }
+
+                let decision = MeetingAudioHealthPolicy.evaluateMicHealth(
+                    secondsSinceEngineStart: secondsSinceEngineStart,
+                    hasReceivedAnyBuffer: snapshot.receivedBufferCount > 0,
+                    secondsSinceLastBuffer: secondsSinceLastBuffer,
+                    hasEverReceivedNonZeroAudio: snapshot.hasEverReceivedNonZeroAudio,
+                    secondsOfDigitalSilence: secondsOfDigitalSilence,
+                    isPaused: paused,
+                    isMutedForDictation: muted,
+                    isRestarting: restarting,
+                    stallRestartsSoFar: self.micStallRestartCount,
+                    digitalSilenceRestartsSoFar: self.micDigitalSilenceRestartCount,
+                    didWarnSilentMic: self.didWarnSilentMic
+                )
+
+                switch decision {
+                case .healthy:
+                    break
+                case .restartStalled:
+                    self.micStallRestartCount += 1
+                    self.fallbackOrRestartStalledMic(reason: "stalled")
+                case .restartDigitalSilence:
+                    self.micDigitalSilenceRestartCount += 1
+                    self.fallbackOrRestartStalledMic(reason: "digital silence")
+                case .warnSilentMic:
+                    self.didWarnSilentMic = true
+                    let deviceName = self.micCaptureSource?.displayName ?? "your microphone"
+                    let message = DictationMicrophoneGuidance.silentMicrophoneMessage(deviceName: deviceName)
+                    self.log.warning("Microphone delivering digital silence: \(deviceName, privacy: .public)")
+                    self.onMicrophoneSilent?(message)
+                case .fatalUnresponsive:
+                    let deviceName = self.micCaptureSource?.displayName ?? "your microphone"
+                    self.log.error("Microphone unresponsive after restarts: \(deviceName, privacy: .public)")
+                    self.onFatalError?("Not receiving audio from \(deviceName). Check your microphone and try again.")
+                    return
                 }
             }
         }
+    }
+
+    private func fallbackOrRestartStalledMic(reason: String) {
+        if let failedUID = storedInputDeviceUID, !retriedMicWithSystemDefault {
+            failedMicrophoneUIDs.insert(failedUID)
+            retriedMicWithSystemDefault = true
+            storedInputDeviceUID = nil
+            log.error("Mic \(reason, privacy: .public) on selected input — retrying with system default microphone")
+            onWarning?("Selected microphone is not delivering audio. Retrying with the system default microphone.")
+        } else {
+            log.error("Mic \(reason, privacy: .public) — attempting restart")
+        }
+        restartMicEngine()
     }
 
     // MARK: - Teardown
@@ -1502,11 +1603,16 @@ final class MeetingTranscriptionEngine {
 
         micLevel = 0
         micMutedForDictation.withLock { $0 = false }
+        micHealthState.withLock { $0 = MeetingMicCaptureHealthState() }
+        micStallRestartCount = 0
+        micDigitalSilenceRestartCount = 0
+        didWarnSilentMic = false
         systemLevel = 0
         systemTransport = nil
+        systemOutputDeviceName = nil
+        onSystemAudioSourceChanged?(nil)
         systemOutputIsHeadphones = false
-        systemSilenceStart = nil
-        systemSilenceWatchdogTripped = false
+        systemSilenceTracker = MeetingAudioHealthPolicy.SystemSilenceTracker()
         acousticEchoGate.reset()
         sessionStartedUptime = 0
         baseMediaOffsetSeconds = 0
@@ -1622,6 +1728,7 @@ final class MeetingTranscriptionEngine {
             levelRef: levelRef,
             bufferTimestamp: micBufferTimestamp,
             micMutedForDictation: micMutedForDictation,
+            healthState: micHealthState,
             log: log
         )
         let selection: MicrophoneSelection

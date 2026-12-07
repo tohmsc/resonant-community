@@ -139,11 +139,16 @@ final class AnalyticsManager {
         settings.analyticsEnabled && !settings.hipaaMode
     }
 
+    var isExtendedTelemetryAllowed: Bool {
+        isTelemetryAllowed && settings.effectiveExtendedTelemetryEnabled
+    }
+
     func setup() {
         guard !isConfigured else {
             ensureStableAnalyticsProperties()
             registerCoreSuperProperties()
             syncOptState()
+            syncLabsTelemetryProperties()
             return
         }
 
@@ -181,6 +186,7 @@ final class AnalyticsManager {
         // Ensure the beta_tester person property is synced on every launch so
         // PostHog can evaluate feature flags correctly from the first request.
         syncBetaTesterProperty()
+        syncLabsTelemetryProperties()
     }
 
     func beginLaunchSession(now: Date = Date()) -> LaunchSessionContext {
@@ -247,6 +253,11 @@ final class AnalyticsManager {
         }
     }
 
+    func captureExtended(_ event: String, properties: [String: Any] = [:]) {
+        guard isConfigured, isExtendedTelemetryAllowed else { return }
+        capture(event, properties: properties)
+    }
+
     func identify(userId: String, email: String?) {
         guard isConfigured, isTelemetryAllowed else { return }
 
@@ -271,6 +282,9 @@ final class AnalyticsManager {
     func setAnalyticsEnabled(_ enabled: Bool) {
         let previous = settings.analyticsEnabled
         settings.analyticsEnabled = enabled
+        if !enabled {
+            settings.extendedTelemetryEnabled = false
+        }
         guard isConfigured else { return }
         if settings.hipaaMode {
             drainCaptureQueue()
@@ -279,18 +293,33 @@ final class AnalyticsManager {
         }
         guard enabled != previous else {
             syncOptState()
+            syncLabsTelemetryProperties()
             return
         }
 
         if enabled {
             PostHogSDK.shared.optIn()
+            syncLabsTelemetryProperties()
             capture("analytics_preference_changed", properties: ["enabled": true], allowWhenDisabled: true)
         } else {
+            syncLabsTelemetryProperties()
             capture("analytics_preference_changed", properties: ["enabled": false], allowWhenDisabled: true)
             drainCaptureQueue()
             PostHogSDK.shared.flush()
             PostHogSDK.shared.optOut()
         }
+    }
+
+    func setExtendedTelemetryEnabled(_ enabled: Bool, source: String) {
+        let previous = settings.extendedTelemetryEnabled
+        let effectiveTarget = enabled && settings.analyticsEnabled && !settings.hipaaMode
+        settings.extendedTelemetryEnabled = effectiveTarget
+        syncLabsTelemetryProperties()
+        guard isConfigured, isTelemetryAllowed, effectiveTarget != previous else { return }
+        capture("extended_telemetry_preference_changed", properties: [
+            "enabled": effectiveTarget,
+            "source": source,
+        ])
     }
 
     func syncHIPAAModeState() {
@@ -422,6 +451,107 @@ final class AnalyticsManager {
             }
         }
         reloadFeatureFlags()
+    }
+
+    private static let labsExtendedSuperPropertyKeys = [
+        "labs_all_indicators",
+        "labs_clear_glass_pill",
+        "labs_live_field_streaming",
+        "dictation_indicator_style",
+        "bottom_pill_layout",
+        "meeting_indicator_style",
+    ]
+
+    func syncLabsTelemetryProperties() {
+        guard isConfigured else { return }
+        let extendedActive = settings.effectiveExtendedTelemetryEnabled
+        let anyLabsEnabled = settings.hasAnyLabsFeatureEnabled
+        PostHogSDK.shared.register([
+            "extended_telemetry_enabled": extendedActive,
+            "labs_any_enabled": anyLabsEnabled,
+        ])
+        if extendedActive {
+            PostHogSDK.shared.register([
+                "labs_all_indicators": settings.labsAllIndicatorsEnabled,
+                "labs_clear_glass_pill": settings.glassPillClearGlass,
+                "labs_live_field_streaming": settings.liveFieldStreamingEnabled,
+                "dictation_indicator_style": settings.dictationIndicatorStyle.rawValue,
+                "bottom_pill_layout": settings.bottomPillLayout.rawValue,
+                "meeting_indicator_style": settings.meetingIndicatorStyle.rawValue,
+            ])
+        } else {
+            for key in Self.labsExtendedSuperPropertyKeys {
+                PostHogSDK.shared.unregister(key)
+            }
+        }
+        if isTelemetryAllowed {
+            captureQueue.async {
+                PostHogSDK.shared.capture("$set", properties: [:], userProperties: [
+                    "extended_telemetry": extendedActive,
+                    "labs_any_enabled": anyLabsEnabled,
+                ])
+            }
+        }
+    }
+
+    static func labsSessionSnapshotProperties(settings: SettingsManager, trigger: String) -> [String: Any] {
+        var props: [String: Any] = [
+            "trigger": trigger,
+            "labs_all_indicators": settings.labsAllIndicatorsEnabled,
+            "labs_clear_glass_pill": settings.glassPillClearGlass,
+            "labs_live_field_streaming": settings.liveFieldStreamingEnabled,
+            "dictation_indicator_style": settings.dictationIndicatorStyle.rawValue,
+            "bottom_pill_layout": settings.bottomPillLayout.rawValue,
+            "meeting_indicator_style": settings.meetingIndicatorStyle.rawValue,
+            "live_transcript_preview_enabled": settings.liveTranscriptPreviewEnabled,
+        ]
+        if settings.dictationIndicatorStyle == .glassOrb {
+            props["glass_orb_size"] = settings.glassOrbSize.rawValue
+            props["glass_orb_tint"] = settings.glassOrbTint.rawValue
+        }
+        return props
+    }
+
+    func recordLabsFeatureFlagChanged(
+        flag: String,
+        enabled: Bool,
+        autoEnabledExtendedTelemetry: Bool
+    ) {
+        syncLabsTelemetryProperties()
+        capture("labs_feature_flag_changed", properties: [
+            "flag": flag,
+            "enabled": enabled,
+            "extended_telemetry_enabled": settings.effectiveExtendedTelemetryEnabled,
+            "auto_enabled_extended_telemetry": autoEnabledExtendedTelemetry,
+        ])
+    }
+
+    func recordIndicatorSelection(
+        wing: String,
+        style: String,
+        layout: String?,
+        previousStyle: String,
+        source: String = "settings"
+    ) {
+        syncLabsTelemetryProperties()
+        var props: [String: Any] = [
+            "wing": wing,
+            "style": style,
+            "previous_style": previousStyle,
+            "source": source,
+            "labs_all_indicators": settings.labsAllIndicatorsEnabled,
+        ]
+        if let layout, !layout.isEmpty {
+            props["layout"] = layout
+        }
+        captureExtended("labs_indicator_selected", properties: props)
+    }
+
+    func recordLabsSessionSnapshot(trigger: String) {
+        captureExtended(
+            "labs_session_snapshot",
+            properties: Self.labsSessionSnapshotProperties(settings: settings, trigger: trigger)
+        )
     }
 
     func syncOptState() {

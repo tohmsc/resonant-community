@@ -23,6 +23,49 @@ enum SelectionTransformSupport {
 
     private static let fillerRemover = FillerRemover()
 
+    // MARK: - Selection text eligibility
+
+    /// True when `selectedText` contains at least one visible non-attachment
+    /// character (not solely whitespace, control, Unicode format/zero-width,
+    /// or `U+FFFC` object-replacement attachment placeholders).
+    static func hasTransformableSelectedText(_ selectedText: String) -> Bool {
+        selectedText.unicodeScalars.contains { scalar in
+            !isNonTransformableSelectionScalar(scalar)
+        }
+    }
+
+    static func normalizedTransformableSelectedText(_ selectedText: String?) -> String? {
+        guard let selectedText else { return nil }
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, hasTransformableSelectedText(trimmed) else { return nil }
+        return trimmed
+    }
+
+    /// Removes `U+FFFC` object-replacement placeholders without leaving doubled
+    /// horizontal spaces behind (e.g. `"Hello \u{FFFC} world"` and
+    /// `"Hello \u{FFFC} \u{FFFC} world"` -> `"Hello world"`).
+    static func strippingAttachmentPlaceholders(_ text: String) -> String {
+        guard text.contains("\u{FFFC}") else { return text }
+        return text
+            .replacingOccurrences(of: "[ \\t]+(?:\u{FFFC}+[ \\t]+)+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+    }
+
+    private static func isNonTransformableSelectionScalar(_ scalar: UnicodeScalar) -> Bool {
+        if scalar.value == 0xFFFC || scalar.value == 0x2800 { return true }
+        if scalar.properties.isDefaultIgnorableCodePoint || scalar.properties.isNoncharacterCodePoint {
+            return true
+        }
+        if CharacterSet.whitespacesAndNewlines.contains(scalar) { return true }
+        if CharacterSet.controlCharacters.contains(scalar) { return true }
+        let category = scalar.properties.generalCategory
+        return category == .format
+            || category == .control
+            || category == .spaceSeparator
+            || category == .lineSeparator
+            || category == .paragraphSeparator
+    }
+
     // MARK: - Command-safe transcript
 
     /// Extracts a command-safe transcript from raw ASR text so spoken layout
@@ -502,6 +545,9 @@ enum SelectionTransformSupport {
         _ command: String,
         selectedText: String
     ) -> Bool {
+        guard hasTransformableSelectedText(selectedText) else {
+            return false
+        }
         let normalized = normalizeFastPathCommand(command)
         guard !normalized.isEmpty,
               !matches(chainedCommandMarkerRegex, in: normalized) else {
@@ -531,9 +577,10 @@ enum SelectionTransformSupport {
     }
 
     static func applyLocalFastPath(command: String, selectedText: String) -> FastPathResult? {
-        guard !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard hasTransformableSelectedText(selectedText) else {
             return nil
         }
+        let selectedText = strippingAttachmentPlaceholders(selectedText)
 
         let normalized = normalizeFastPathCommand(command)
         guard !normalized.isEmpty else { return nil }

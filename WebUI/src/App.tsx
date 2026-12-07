@@ -2,15 +2,14 @@ import { cloneElement, useCallback, useEffect, useMemo, useRef, useState } from 
 import { Tabs } from "@base-ui/react/tabs";
 import { Menu } from "@base-ui/react/menu";
 import { ImportDialog } from "./components/Import";
-import { COMMANDS_HIDDEN, isSettingsPage, SettingsScreen, sidebarPageFor, type SettingsPage } from "./screens/Settings";
-import { SettingsOverview, SettingsSearchField, SettingsSidebarNav, SettingsTopBar, firstSettingsMatch, useSlashToFocus } from "./components/SettingsLayout";
-import { primedSummary } from "./components/LanguagePriming";
+import { COMMANDS_HIDDEN, SettingsScreen, sidebarPageFor, type SettingsPage } from "./screens/Settings";
+import { SettingsSearchField, SettingsSidebarNav, SettingsSubviewHeader, firstSettingsMatch, useSlashToFocus } from "./components/SettingsLayout";
+import { resolveSettingsRoute, revealAnchor, settingsRouteFromNav, settingsRouteFromSearch, type SettingsView } from "./settingsNav";
 import { languageLabel, normalizePrimedLanguages } from "./modelRecommend";
 import { VaultScreen } from "./screens/Vault";
 import { InsightsScreen } from "./screens/Insights";
-import { AIAppsScreen } from "./screens/AIApps";
 import { SpeechModelsScreen } from "./screens/SpeechModels";
-import { CommandsScreen } from "./screens/Commands";
+import { VocabularyScreen } from "./screens/Vocabulary";
 import { AIProcessingScreen } from "./screens/AIProcessing";
 import { IndicatorsScreen } from "./screens/IndicatorMuseum";
 import { indicatorsRedirect } from "./indicatorMuseum";
@@ -506,15 +505,10 @@ export function App() {
     if (p.has("unfiled")) return "unfiled";
     return "feed";
   });
-  // ?settings=dictation opens that page; ?vocabulary and ?mcp are Settings pages.
-  const [settingsPage, setSettingsPage] = useState<SettingsPage>(() => {
-    const p = new URLSearchParams(location.search);
-    if (p.has("vocabulary")) return "vocabulary";
-    if (p.has("mcp")) return "mcp";
-    const page = p.get("settings");
-    if (page === "dictionary") return "vocabulary";
-    return isSettingsPage(page) ? page : "general";
-  });
+  // ?settings=dictation opens that page; older ids (?settings=labs, ?settings=mcp…)
+  // land through LEGACY_SETTINGS_ROUTES; ?vocabulary and ?mcp still work too.
+  const initialSettingsRoute = useMemo(() => settingsRouteFromSearch(location.search) ?? resolveSettingsRoute("general"), []);
+  const [settingsPage, setSettingsPage] = useState<SettingsView>(initialSettingsRoute.page);
   const [scope, setScopeState] = useState<Scope>(() => {
     const p = new URLSearchParams(location.search);
     if (p.get("folder")) return { type: "folder", id: p.get("folder")! };
@@ -557,7 +551,7 @@ export function App() {
       // ⌘⇧N (Ctrl+Shift+N on Windows): new project dialog.
       if (modOnly && e.shiftKey && !e.altKey && key === "n") { e.preventDefault(); setNewFolderFor("sidebar"); }
       // ⌘, (Ctrl+, on Windows): open Settings.
-      if (modOnly && !e.shiftKey && !e.altKey && key === ",") { e.preventDefault(); openSettings("overview"); }
+      if (modOnly && !e.shiftKey && !e.altKey && key === ",") { e.preventDefault(); openSettings("general"); }
       if (e.key === "Escape") {
         // Let open dialogs, menus, ⌘K, or components that handled Escape dismiss first.
         const overlay = document.querySelector("[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox']");
@@ -584,27 +578,32 @@ export function App() {
   }, []);
   // Settings takes over the sidebar. From the sidebar itself the drawer stays
   // open, so you see it switch and can pick a page; from anywhere else it closes.
-  const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
+  // The section to reveal once the page renders it; `n` re-runs the reveal when the
+  // same anchor is asked for again (a second search for the same thing).
+  const [settingsAnchor, setSettingsAnchor] = useState<{ id: string | null; n: number }>(() => ({ id: initialSettingsRoute.anchor, n: 0 }));
   const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
-  const openSettings = (page: SettingsPage = "general", { keepDrawer = false, anchor = null }: { keepDrawer?: boolean; anchor?: string | null } = {}) => {
-    // The indicator pickers moved out of Dictation and Meetings into Indicators;
+  /** Open Settings on any page id, current or older (see LEGACY_SETTINGS_ROUTES), and an optional anchor. */
+  const openSettings = (page: SettingsPage | SettingsView | string = "general", { keepDrawer = false, anchor = null }: { keepDrawer?: boolean; anchor?: string | null } = {}) => {
+    // The indicator pickers moved out of Dictation and Meetings into Indicator;
     // links to them (e.g. #microphone-indicator, #glassOrb) land there.
     const moved = indicatorsRedirect(page, anchor);
-    setSettingsAnchor(moved ? moved.anchor : anchor);
-    setSettingsPage(moved ? moved.page : page);
+    const route = moved ? { page: moved.page, anchor: moved.anchor } : resolveSettingsRoute(page, anchor);
+    setSettingsAnchor((prev) => ({ id: route.anchor, n: prev.n + 1 }));
+    setSettingsPage(route.page);
     setView("settings");
     if (!keepDrawer) setDrawerOpen(false);
     mainScroll.current?.scrollTo({ top: 0 });
   };
-  // Land on a section ("Search settings…" hits, deep links) once its page has rendered it.
+  // Land on a section ("Search settings…" hits, deep links) once its page has rendered it,
+  // opening any collapsed Advanced section around it.
   useEffect(() => {
-    if (view !== "settings" || !settingsAnchor) return;
+    const id = settingsAnchor.id;
+    if (view !== "settings" || !id) return;
     let frame = 0;
     let tries = 0;
     const seek = () => {
-      const el = document.getElementById(settingsAnchor);
-      if (el) { el.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
-      if (++tries < 60) frame = requestAnimationFrame(seek);
+      if (revealAnchor(id)) return;
+      if (++tries < 120) frame = requestAnimationFrame(seek);
     };
     frame = requestAnimationFrame(seek);
     return () => cancelAnimationFrame(frame);
@@ -936,24 +935,9 @@ export function App() {
       setView("insights");
       return;
     }
-    if (route.screen === "vocabulary") {
-      openSettings("vocabulary", { anchor: route.anchor ?? null });
-      return;
-    }
-    if (route.screen === "ai-apps") {
-      openSettings("mcp", { anchor: route.anchor ?? null });
-      return;
-    }
-    if (route.screen === "settings") {
-      const sec = route.section ?? "general";
-      const mapped = sec === "backup" || sec === "support" ? "account"
-        : sec === "models" || sec === "speech" ? "speech-models"
-        : sec === "dictionary" ? "vocabulary"
-        : sec === "indicator" || sec === "dictation-indicator" || sec === "meeting-indicator" ? "indicators"
-        : sec;
-      const targetPage: SettingsPage = isSettingsPage(mapped) ? mapped : "general";
-      openSettings(targetPage, { anchor: route.anchor ?? null });
-    }
+    // Every Settings destination Swift and Windows send goes through LEGACY_SETTINGS_ROUTES.
+    const settingsRoute = settingsRouteFromNav(route);
+    if (settingsRoute) openSettings(settingsRoute.page, { anchor: settingsRoute.anchor });
   }, []);
   useEffect(() => {
     load().then(() => call("app.ready"));
@@ -2107,20 +2091,21 @@ export function App() {
       { id: "new-folder", group: "Actions", label: "New project", icon: <Icons.plus />, shortcut: byPlatform("⌘⇧N", "Ctrl+Shift+N"), keywords: "create organize project folder", run: () => setNewFolderFor("sidebar") },
       { id: "import", group: "Actions", label: "Import from…", icon: <Icons.download />, keywords: "granola otter fireflies", run: () => setImportOpen(true) },
       { id: "sidebar", group: "Actions", label: sidebarInline || drawerOpen ? "Hide sidebar" : "Show sidebar", icon: <Icons.sidebar />, shortcut: sidebarKey, run: toggleSidebar },
-      { id: "settings", group: "Actions", label: "Settings", icon: <Icons.gear />, keywords: "preferences all overview", run: () => openSettings("overview") },
+      { id: "settings", group: "Actions", label: "Settings", icon: <Icons.gear />, keywords: "preferences all overview", run: () => openSettings("general") },
       { id: "settings:general", group: "Actions", label: "General settings", icon: <Icons.gear />, keywords: "preferences general dock login beta updates", run: () => openSettings("general") },
       { id: "settings:dictation", group: "Actions", label: "Dictation settings", icon: <Icons.dictation />, keywords: "preferences hotkey trigger microphone", run: () => openSettings("dictation") },
       ...languageCommands,
       { id: "settings:speech-models", group: "Actions", label: "Speech models", icon: <Icons.speech />, keywords: "settings models parakeet nemotron qwen cohere language recommend download transcription", run: () => openSettings("speech-models") },
       ...(!COMMANDS_HIDDEN
-        ? [{ id: "settings:commands", group: "Actions" as const, label: "Command settings", icon: <Icons.command />, keywords: "voice commands agent bot webhook grokbot openclaw claude code cursor folder routing", run: () => openSettings("commands") }]
+        ? [{ id: "settings:commands", group: "Actions" as const, label: "Command settings", icon: <Icons.command />, keywords: "voice commands agent bot webhook grokbot openclaw claude code cursor folder routing", run: () => openSettings("ai", { anchor: "sec-voice-commands" }) }]
         : []),
-      { id: "settings:memos", group: "Actions", label: "Memo settings", icon: <Icons.memo />, keywords: "preferences", run: () => openSettings("memos") },
-      { id: "settings:indicators", group: "Actions", label: "Indicators", icon: <Icons.indicator />, keywords: "settings microphone recording indicator notch pill glass orb caret dot bezel menu bar sliver chamfer pip screen edge look", run: () => openSettings("indicators") },
+      { id: "settings:memos", group: "Actions", label: "Memo settings", icon: <Icons.memo />, keywords: "preferences memo shortcut", run: () => openSettings("dictation", { anchor: "sec-memos" }) },
+      { id: "settings:indicators", group: "Actions", label: "Indicator", icon: <Icons.indicator />, keywords: "settings microphone recording indicator notch pill glass orb caret dot bezel menu bar sliver chamfer pip screen edge look", run: () => openSettings("indicators") },
       { id: "settings:meetings", group: "Actions", label: "Meeting settings", icon: <Icons.meeting />, keywords: "preferences calendar detect", run: () => openSettings("meetings") },
-      { id: "settings:ai", group: "Actions", label: "AI & Notes", icon: <Icons.cpu />, keywords: "settings ai model engine apple intelligence ollama lm studio local byok api key claude codex cli cleanup ask", run: () => openSettings("ai") },
-      { id: "settings:diagnostics", group: "Actions", label: "Diagnostics", icon: <Icons.pulse />, keywords: "settings logs report bug test mic paste", run: () => openSettings("account", { anchor: "diagnostics" }) },
-      { id: "help", group: "Actions", label: "Help & support", icon: <Icons.support />, keywords: "support contact feedback bug feature question", run: () => openSettings("account") },
+      { id: "settings:ai", group: "Actions", label: "AI settings", icon: <Icons.cpu />, keywords: "settings ai notes model engine apple intelligence ollama lm studio local byok api key claude codex cli cleanup ask", run: () => openSettings("ai") },
+      { id: "settings:diagnostics", group: "Actions", label: "Diagnostic report", icon: <Icons.pulse />, keywords: "settings diagnostics logs report bug", run: () => openSettings("diagnostics") },
+      { id: "settings:check-setup", group: "Actions", label: "Check my setup", icon: <Icons.pulse />, keywords: "settings test mic paste microphone", run: () => openSettings("general", { anchor: "sec-check-my-setup" }) },
+      { id: "help", group: "Actions", label: "Help & support", icon: <Icons.support />, keywords: "support contact feedback bug feature question", run: () => openSettings("general", { anchor: "sec-help" }) },
       { id: "diagnostics", group: "Actions", label: "Export diagnostic report", icon: <Icons.download />, keywords: "logs bug", run: () => call("app.exportDiagnostics") },
     );
     nav.forEach(([key, label, Icon]) => commands.push({ id: `nav:${key}`, group: "Go to", label, icon: <Icon />, run: () => goTo({ type: "all" }, key) }));
@@ -2135,13 +2120,13 @@ export function App() {
       { id: "ai-apps", group: "Go to", label: "AI apps (MCP)", icon: <Icons.mcpLogo />, keywords: "settings mcp claude codex cursor connect local ai", run: openAIApps },
       { id: "insights", group: "Go to", label: "Insights", icon: <Icons.insights />, keywords: "stats apps speaking time words", run: openInsights },
       { id: "vault", group: "Go to", label: "Vault", icon: <Icons.vault />, keywords: "transcripts archive", run: openVault },
-      { id: "writing", group: "Go to", label: "Dictation › Writing", icon: <Icons.pen />, keywords: "polish smart links personalization style writing", run: () => openSettings("writing") },
-      { id: "privacy", group: "Go to", label: "Privacy", icon: <Icons.shield />, keywords: "retention excluded apps hipaa local api personalization memory share correction examples reset learned memory", run: () => openSettings("privacy") },
-      { id: "privacy:share-correction-examples", group: "Go to", label: "Share correction examples", icon: <Icons.shield />, keywords: "personalization privacy cloud correction examples snippets redaction hipaa", run: () => openSettings("privacy", { anchor: "personalization" }) },
-      { id: "privacy:reset-learned-memory", group: "Go to", label: "Reset learned memory", icon: <Icons.shield />, keywords: "personalization clear reset memory habits formatting privacy", run: () => openSettings("privacy", { anchor: "personalization" }) },
+      { id: "writing", group: "Go to", label: "Dictation › Writing style", icon: <Icons.pen />, keywords: "polish smart links personalization style writing verbatim clean", run: () => openSettings("writing") },
+      { id: "privacy", group: "Go to", label: "Privacy", icon: <Icons.shield />, keywords: "retention excluded apps hipaa local api audio recordings analytics telemetry", run: () => openSettings("privacy") },
+      { id: "privacy:share-correction-examples", group: "Go to", label: "Share correction examples", icon: <Icons.shield />, keywords: "personalization privacy cloud correction examples snippets redaction hipaa", run: () => openSettings("dictation", { anchor: "personalization" }) },
+      { id: "privacy:reset-learned-memory", group: "Go to", label: "Reset learned memory", icon: <Icons.shield />, keywords: "personalization clear reset memory habits formatting privacy", run: () => openSettings("dictation", { anchor: "personalization" }) },
       { id: "vocabulary", group: "Go to", label: "Dictation › Vocabulary", icon: <Icons.words />, keywords: "settings dictionary words vocabulary auto-learn learned terms suppress restore", run: () => openSettings("vocabulary") },
       { id: "vocabulary:learned-terms", group: "Go to", label: "Learned terms", icon: <Icons.words />, keywords: "personalization dictionary vocabulary learned from your use suppress turn off restore", run: () => openSettings("vocabulary", { anchor: "learned-terms" }) },
-      { id: "account", group: "Go to", label: "Support & Backup", icon: <Icons.support />, keywords: "backup vault export import support offline diagnostics", run: () => openSettings("account") },
+      { id: "account", group: "Go to", label: "Back up & import", icon: <Icons.support />, keywords: "backup vault export import support offline", run: () => openSettings("general", { anchor: "sec-backup-import" }) },
     );
   }
   const mcpActive = Boolean(mcpStatus?.active);
@@ -2188,14 +2173,6 @@ export function App() {
                 }}
               />
               <div className={"side-scroll side-mode" + (sideAnim ? ` in-${sideAnim}` : "")} key="settings">
-                <button
-                  type="button"
-                  className="sl-side-head"
-                  aria-current={settingsPage === "overview" ? "page" : undefined}
-                  onClick={() => openSettings("overview")}
-                >
-                  <span className="eyebrow" id="side-settings-h">All settings</span>
-                </button>
                 <SettingsSidebarNav
                   query={settingsQuery}
                   current={sidebarPageFor(settingsPage)}
@@ -2331,9 +2308,9 @@ export function App() {
           <div className="side-tools" role="toolbar" aria-label="Insights, Vault, Support, Discord and Settings">
             <SideTool label="Insights" current={view === "insights"} onClick={openInsights}><Icons.insights /></SideTool>
             <SideTool label="Vault" current={view === "vault"} onClick={openVault}><Icons.vault /></SideTool>
-            <SideTool label="Support" current={view === "settings" && sidebarPageFor(settingsPage) === "account"} onClick={() => openSettings("account", { keepDrawer: true })}><Icons.support /></SideTool>
+            <SideTool label="Support" onClick={() => openSettings("general", { keepDrawer: true, anchor: "sec-help" })}><Icons.support /></SideTool>
             <SideTool label="Discord community" onClick={() => void call("app.openCommunity")}><Icons.discord /></SideTool>
-            <SideTool label="Settings" current={view === "settings" && sidebarPageFor(settingsPage) !== "account"} onClick={() => openSettings(view === "settings" ? settingsPage : "overview", { keepDrawer: true })}><Icons.gear /></SideTool>
+            <SideTool label="Settings" current={view === "settings"} onClick={() => openSettings(view === "settings" ? settingsPage : "general", { keepDrawer: true })}><Icons.gear /></SideTool>
           </div>
           {appUpdate?.available && (
             <div className="side-upd" role="status">
@@ -2366,9 +2343,9 @@ export function App() {
                   <Menu.Popup className="menu">
                     <TriggerKeyItem onOpen={() => openSettings("dictation")} />
                     <div className="msep" />
-                    <Menu.Item className="mi" onClick={() => openSettings("overview")}><Icons.gear />Settings…</Menu.Item>
+                    <Menu.Item className="mi" onClick={() => openSettings("general")}><Icons.gear />Settings…</Menu.Item>
                     <Menu.Item className="mi" onClick={() => setImportOpen(true)}><Icons.download />Import from…</Menu.Item>
-                    <Menu.Item className="mi" onClick={() => openSettings("account")}><Icons.support />Support &amp; Backup</Menu.Item>
+                    <Menu.Item className="mi" onClick={() => openSettings("general", { anchor: "sec-help" })}><Icons.support />Support &amp; Backup</Menu.Item>
                     <Menu.Item className="mi" onClick={() => call("vault.reveal")}><Icons.folder />Reveal Local Vault</Menu.Item>
                     <div className="msep" />
                     <Menu.Item className="mi" onClick={() => call("app.exportDiagnostics")}>Export diagnostic report</Menu.Item>
@@ -2399,7 +2376,7 @@ export function App() {
             <span className="tb-right">
               <button
                 className={"mcp-pill" + (mcpActive ? " active" : "")}
-                aria-current={view === "settings" && settingsPage === "mcp" ? "page" : undefined}
+                aria-current={view === "settings" && settingsPage === "ai" && settingsAnchor.id === "sec-ai-apps" ? "page" : undefined}
                 onClick={() => openAIApps()}
                 aria-label={`AI apps (MCP): ${mcpTip}`}
                 data-tip={mcpTip}
@@ -2428,25 +2405,20 @@ export function App() {
             >
               {view === "settings" ? (
                 <div className="sl-shell">
-                <SettingsTopBar page={settingsPage} onOverview={() => openSettings("overview")} />
-                {settingsPage === "overview" ? (
-                  <SettingsOverview
-                    onOpen={(pg, anchor) => openSettings(pg, { anchor: anchor ?? null })}
-                    meta={langSettings ? { dictation: primedSummary(langSettings) } : undefined}
-                  />
-                )
-                : settingsPage === "mcp" ? <AIAppsScreen onBack={sidebarInline ? undefined : goHome} />
-                : settingsPage === "speech-models" ? <SpeechModelsScreen onBack={sidebarInline ? undefined : goHome} />
-                : settingsPage === "commands" ? <CommandsScreen onBack={sidebarInline ? undefined : goHome} />
-                : settingsPage === "ai" ? <AIProcessingScreen onBack={sidebarInline ? undefined : goHome} onOpenMCP={() => openAIApps()} />
-                : settingsPage === "indicators" ? <IndicatorsScreen onBack={sidebarInline ? undefined : goHome} initialAnchor={settingsAnchor} />
+                {(settingsPage === "speech-models" || settingsPage === "vocabulary") && (
+                  <SettingsSubviewHeader parentLabel="Dictation" onBack={() => openSettings("dictation")} />
+                )}
+                {settingsPage === "speech-models" ? <SpeechModelsScreen onOpenLanguages={() => openSettings("dictation", { anchor: "sec-languages" })} />
+                : settingsPage === "vocabulary" ? <VocabularyScreen />
+                : settingsPage === "ai" ? <AIProcessingScreen onBack={sidebarInline ? undefined : goHome} />
+                : settingsPage === "indicators" ? <IndicatorsScreen onBack={sidebarInline ? undefined : goHome} initialAnchor={settingsAnchor.id} onOpenLabs={() => openSettings("labs")} />
                 : (
                   <SettingsScreen
+                    key={settingsPage}
                     page={settingsPage}
                     onBack={sidebarInline ? undefined : goHome}
                     onOpenImport={() => setImportOpen(true)}
-                    onNavigate={(pg) => openSettings(pg)}
-                    initialAnchor={settingsAnchor}
+                    onNavigate={(pg, anchor) => openSettings(pg, { anchor: anchor ?? null })}
                     onClearedWorkspace={() => {
                       setScope({ type: "all" });
                       setFilter("all");

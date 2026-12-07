@@ -813,10 +813,13 @@ enum CloudProcessingSupport {
         result: String?,
         command: String,
         lengthPolicy: SelectionTransformLengthPolicy = .default,
-        structuredReply: Bool = false
+        structuredReply: Bool = false,
+        appContext: String? = nil
     ) -> (accepted: Bool, text: String, reason: String?) {
         let original = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw = result?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        guard let raw = result?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              SelectionTransformSupport.hasTransformableSelectedText(raw) else {
             return (false, original, "empty-output")
         }
 
@@ -825,6 +828,22 @@ enum CloudProcessingSupport {
         // reject legitimate edits such as a reply that starts "Yes, I'd be
         // happy to…" or a casual rewrite that starts "Yeah,".
         if structuredReply {
+            if containsLeakedSelectionTransformPromptMarkup(
+                result: raw,
+                original: original,
+                command: command,
+                appContext: appContext
+            ) {
+                return (false, original, "prompt-markup-leak")
+            }
+            if !selectionTransformEditRepeatsSpeech(output: raw, command: command),
+               selectionTransformHasStructuredCommandPrefixEcho(
+                   command: command,
+                   output: raw,
+                   original: original
+               ) {
+                return (false, original, "command-echo")
+            }
             if looksLikeSelectionTransformExplanation(result: raw, original: original) {
                 return (false, original, "transform-explanation")
             }
@@ -844,10 +863,19 @@ enum CloudProcessingSupport {
             command: command,
             output: cleaned
         )
-        guard !cleaned.isEmpty else {
+        guard !cleaned.isEmpty,
+              SelectionTransformSupport.hasTransformableSelectedText(cleaned) else {
             return (false, original, "empty-output")
         }
 
+        if containsLeakedSelectionTransformPromptMarkup(
+            result: cleaned,
+            original: original,
+            command: command,
+            appContext: appContext
+        ) {
+            return (false, original, "prompt-markup-leak")
+        }
         let validation = validateOutput(
             original: original,
             result: cleaned,
@@ -868,6 +896,556 @@ enum CloudProcessingSupport {
             return (false, original, "too-long")
         }
         return (true, cleaned, nil)
+    }
+
+    private static let selectionTransformPromptMarkupRegex = try! NSRegularExpression(
+        pattern: #"(?:<[ \t]*(app|selected_text|before_selection|after_selection|spoken_command|think)(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*[ \t]*=[ \t]*(?:"[^"\n]*"|'[^'\n]*'|[^\s"'=<>`]+))*[ \t]*/?>|<[ \t]*/[ \t]*(app|selected_text|before_selection|after_selection|spoken_command|think)[ \t]*(?:>|(?=\r|\n|$))|<[ \t]*(app|selected_text|before_selection|after_selection|spoken_command|think)[ \t]*(?=\r|\n|$))"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let truncatedSelectionTransformPromptWrapperRegex = try! NSRegularExpression(
+        pattern: #"<[ \t]*/?[ \t]*(?:(selected(?:_(?:t(?:e(?:x(?:t)?)?)?)?)?)|(before(?:_(?:s(?:e(?:l(?:e(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?)?)?)?)|(after(?:_(?:s(?:e(?:l(?:e(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?)?)?)?)|(spoken(?:_(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?))[ \t]*$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let speechWordRegex = try! NSRegularExpression(
+        pattern: #"[\p{L}\p{N}]+"#,
+        options: []
+    )
+
+    private static let echoedSpeechLeadingChatterRegex = try! NSRegularExpression(
+        pattern: #"^(?:(?:sure(?:\s+thing)?|ok|okay|certainly|absolutely|definitely|great|of\s+course|alright|all\s+right|no\s+problem|happy\s+to\s+help|here\s+you\s+go|(?:you\s+)?got\s+it|yep)[!,.:\-–—\s]+|here(?:'s| is)\s+(?:the\s+|your\s+)?(?:(?:edited|rewritten|updated|final|cleaned|revised)\s+)?(?:text|response|output|version|result|replacement|rewrite|edit)?[:\-–—\s]+)+"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let explicitImperativePayloadRegex = try! NSRegularExpression(
+        pattern: #"^(?:write|say|type|reply|answer)(?:\s*[:,—–-]\s*|\s+["'“‘])(.+?)(?:["'”’])?\s*$"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
+
+    private static let speechContentImperativeVerbs: Set<String> = [
+        "write", "say", "type", "reply", "answer",
+    ]
+
+    /// Structural edit/derived-text forms using `write`/`say`/`reply`/`answer`
+    /// that `CloudProcessingSupport.selectionIntent` routes as edit instructions
+    /// rather than literal speech-content dictation payloads.
+    private static let structuralSpeechCommandRegex = try! NSRegularExpression(
+        pattern: #"^(?:(?:reply|answer)\s+(?:to\s+)?(?:this|it|that|them|the\s+(?:email|message|question|comment|post))\b|write\s+(?:it|this|that|them)\b|write\s+(?:a|an|the)\s+[\p{L}\s-]{1,30}?\s*(?:for|to|of|from|version\s+of)\s+(?:this|it|that)\b|say\s+(?:it|this|that)\b|(?:write|say)\b.{1,60}\binstead\s+of\b)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let compoundEditLeadPhrases: Set<[String]> = [
+        ["give", "me"],
+        ["spell", "check"],
+        ["title", "case"],
+        ["lower", "case"],
+        ["upper", "case"],
+        ["sentence", "case"],
+    ]
+
+    private static let editLeadParticles: Set<String> = [
+        "up", "out", "down", "on", "off", "in", "over",
+    ]
+
+    private static let nonDictationEditLeadVerbs: Set<String> = [
+        "rewrite", "reword", "rephrase", "edit", "polish", "proofread",
+        "fix", "correct", "improve", "shorten", "condense", "summarize", "summarise",
+        "expand", "elaborate", "simplify", "clarify", "translate", "convert",
+        "clean", "tighten", "trim", "cut", "remove", "delete", "drop", "strip",
+        "add", "insert", "append", "prepend", "replace", "swap", "switch",
+        "change", "rename", "sort", "alphabetize", "alphabetise", "number",
+        "split", "merge", "combine", "join", "reorder", "restructure",
+        "reorganize", "reorganise", "bold", "italicize", "italicise",
+        "underline", "soften", "strengthen", "capitalize", "capitalise",
+        "lowercase", "uppercase", "bullet", "bulletize", "bulletise",
+        "make", "turn", "format", "reformat", "put", "use", "keep",
+        "lead", "open", "end", "close", "respond", "draft", "suggest",
+    ]
+
+    /// True when an `"edit"` result in uncertain mode is just the spoken
+    /// command written out (exact word match for 1–3 words, or >= 90% ordered
+    /// word overlap in both directions for 4+ words), including when wrapped
+    /// with a brief assistant chatter prefix ("Sure, ..."). Mirrors and extends
+    /// the server's `editRepeatsSpeech` guard so direct AI and Convex retries
+    /// promote echoed dictation to `.replace`.
+    static func selectionTransformEditRepeatsSpeech(
+        output: String,
+        command: String,
+        forceEdit: Bool = false
+    ) -> Bool {
+        let strippedCommand = strippingSpokenCommandLeadIn(command)
+        let originalSpokenWords = selectionTransformSpeechWords(in: command)
+        let strippedSpokenWords = strippedCommand.isEmpty || strippedCommand == command
+            ? originalSpokenWords
+            : selectionTransformSpeechWords(in: strippedCommand)
+        let candidateWordLists = strippedSpokenWords == originalSpokenWords
+            ? [originalSpokenWords]
+            : [originalSpokenWords, strippedSpokenWords]
+
+        let isStructuralSpeechCommand: Bool = [strippedCommand, command].contains { text in
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ns = trimmed as NSString
+            return structuralSpeechCommandRegex.firstMatch(
+                in: trimmed,
+                range: NSRange(location: 0, length: ns.length)
+            ) != nil
+        }
+
+        func wordsMatchClosely(_ lhs: [String], _ rhs: [String], allowStrippedEditVerb: Bool = false) -> Bool {
+            guard !lhs.isEmpty, !rhs.isEmpty else { return false }
+            if allowStrippedEditVerb {
+                if lhs.count >= 3,
+                   compoundEditLeadPhrases.contains(Array(lhs.prefix(2))),
+                   wordsMatchClosely(Array(lhs.dropFirst(2)), rhs, allowStrippedEditVerb: false) {
+                    return true
+                }
+                if lhs.count >= 2,
+                   let first = lhs.first,
+                   nonDictationEditLeadVerbs.contains(first)
+                       || ((isStructuralSpeechCommand || forceEdit) && speechContentImperativeVerbs.contains(first)) {
+                    if wordsMatchClosely(Array(lhs.dropFirst()), rhs, allowStrippedEditVerb: false) {
+                        return true
+                    }
+                    if lhs.count >= 3,
+                       editLeadParticles.contains(lhs[1]),
+                       wordsMatchClosely(Array(lhs.dropFirst(2)), rhs, allowStrippedEditVerb: false) {
+                        return true
+                    }
+                }
+            }
+            if lhs.count < 4 {
+                return rhs == lhs
+            }
+            let maxCount = max(lhs.count, rhs.count)
+            let minRequired = (9 * maxCount + 9) / 10
+            return orderedWordOverlap(lhs, rhs, minRequired: minRequired) >= minRequired
+        }
+
+        func extractExplicitImperativePayloadWords(from text: String) -> [String]? {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ns = trimmed as NSString
+            guard let match = explicitImperativePayloadRegex.firstMatch(
+                in: trimmed,
+                range: NSRange(location: 0, length: ns.length)
+            ), match.range(at: 1).location != NSNotFound,
+                  let range = Range(match.range(at: 1), in: trimmed) else {
+                return nil
+            }
+            let words = selectionTransformSpeechWords(in: String(trimmed[range]))
+            return words.isEmpty ? nil : words
+        }
+
+        let explicitPayloadWords: [String]? = {
+            if let explicit = extractExplicitImperativePayloadWords(from: strippedCommand)
+                ?? extractExplicitImperativePayloadWords(from: command) {
+                return explicit
+            }
+            guard !isStructuralSpeechCommand, !forceEdit else { return nil }
+            // Spoken ASR transcripts rarely insert punctuation after speech-content
+            // imperatives ("type the quick brown fox...", "write me back..."), so
+            // treat the tail after a leading write/say/type/reply/answer verb as
+            // the intended payload when the model strips that leading verb.
+            for spokenWords in [strippedSpokenWords, originalSpokenWords] {
+                if spokenWords.count >= 2,
+                   let first = spokenWords.first,
+                   speechContentImperativeVerbs.contains(first) {
+                    return Array(spokenWords.dropFirst())
+                }
+            }
+            return nil
+        }()
+
+        func executedLeadingImperative(_ candidateOutput: String, _ outputWords: [String]) -> Bool {
+            // If the speaker gave a speech-content imperative ("type ...", "write: ...",
+            // "please write: ...", `say "..."`) and the model returned that payload
+            // without echoing the leading verb/delimiter, it executed the command.
+            guard let payloadWords = explicitPayloadWords else { return false }
+            guard extractExplicitImperativePayloadWords(from: candidateOutput) == nil else {
+                return false
+            }
+            guard outputWords != originalSpokenWords, outputWords != strippedSpokenWords else {
+                return false
+            }
+            return wordsMatchClosely(payloadWords, outputWords)
+        }
+
+        func matches(_ candidateOutput: String) -> Bool {
+            let outputWords = selectionTransformSpeechWords(in: candidateOutput)
+            guard !outputWords.isEmpty, !executedLeadingImperative(candidateOutput, outputWords) else {
+                return false
+            }
+            return candidateWordLists.contains { spokenWords in
+                wordsMatchClosely(spokenWords, outputWords, allowStrippedEditVerb: true)
+            }
+        }
+
+        if matches(output) {
+            return true
+        }
+
+        if let stripped = strippingEchoedSpeechLeadingChatter(output), matches(stripped) {
+            return true
+        }
+        return false
+    }
+
+    private static func strippingEchoedSpeechLeadingChatter(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nsText = trimmed as NSString
+        guard let chatterMatch = echoedSpeechLeadingChatterRegex.firstMatch(
+            in: trimmed,
+            range: NSRange(location: 0, length: nsText.length)
+        ), chatterMatch.range.location == 0, chatterMatch.range.length > 0 else {
+            return nil
+        }
+        let stripped = nsText.substring(from: chatterMatch.range.length)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? nil : stripped
+    }
+
+    private static func selectionTransformSpeechWords(in text: String) -> [String] {
+        let lowered = text.lowercased()
+        let nsText = lowered as NSString
+        return speechWordRegex.matches(
+            in: lowered,
+            range: NSRange(location: 0, length: nsText.length)
+        ).compactMap { match in
+            Range(match.range, in: lowered).map { String(lowered[$0]) }
+        }
+    }
+
+    private static func orderedWordOverlap(_ a: [String], _ b: [String], minRequired: Int) -> Int {
+        let n = a.count
+        let m = b.count
+        let band = max(n, m) - minRequired
+        guard band >= 0, abs(n - m) <= band else { return 0 }
+        var prev = Array(repeating: 0, count: m + 1)
+        var curr = Array(repeating: 0, count: m + 1)
+        for i in 1...n {
+            let jMin = max(1, i - band)
+            let jMax = min(m, i + band)
+            if jMin > 1 {
+                curr[jMin - 1] = 0
+            }
+            for j in jMin...jMax {
+                if a[i - 1] == b[j - 1] {
+                    curr[j] = prev[j - 1] + 1
+                } else {
+                    let fromPrev = j <= i - 1 + band ? prev[j] : 0
+                    let fromLeft = j - 1 >= jMin ? curr[j - 1] : 0
+                    curr[j] = max(fromPrev, fromLeft)
+                }
+            }
+            swap(&prev, &curr)
+        }
+        return prev[m]
+    }
+
+    private struct PromptMarkupTagOccurrence {
+        let lowercasedName: String
+        let rawName: String
+        let isClosing: Bool
+        let isUnclosedOpening: Bool
+    }
+
+    private static let htmlSourceTagNameRegex = try! NSRegularExpression(
+        pattern: #"<([A-Za-z][A-Za-z0-9_-]*)(?:\s[^>\n]*)?/?>"#,
+        options: []
+    )
+
+    private static let unclosedAngleTokenRegex = try! NSRegularExpression(
+        pattern: #"<([A-Za-z][A-Za-z0-9._-]*)[ \t]*(?=\r|\n|$)"#,
+        options: []
+    )
+
+    private static func selectionTransformPromptMarkupOccurrences(in text: String) -> [PromptMarkupTagOccurrence] {
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        var occurrences: [PromptMarkupTagOccurrence] = []
+        var matchedRanges: [NSRange] = []
+
+        for match in selectionTransformPromptMarkupRegex.matches(in: text, range: fullRange) {
+            guard let fullMatchRange = Range(match.range, in: text) else { continue }
+            let fullMatchText = String(text[fullMatchRange])
+            // Skip spaced chained comparisons like Python `if x < app > z:` where
+            // `< app >` has spaces on both sides inside the angle brackets and
+            // is flanked by comparison operands.
+            if match.range(at: 1).location != NSNotFound,
+               fullMatchText.matches(#"^<[ \t]+[A-Za-z_]+[ \t]+>$"#) {
+                let prefixText = String(text[..<fullMatchRange.lowerBound])
+                let suffixText = String(text[fullMatchRange.upperBound...])
+                if prefixText.matches(#"[A-Za-z0-9_\)\]][ \t]+$"#)
+                    && suffixText.matches(#"^[ \t]+[A-Za-z0-9_\(\[]"#) {
+                    continue
+                }
+            }
+            matchedRanges.append(match.range)
+            let isClosing = text[fullMatchRange].dropFirst().drop(while: \.isWhitespace).first == "/"
+            for group in 1...3 {
+                let nsRange = match.range(at: group)
+                if nsRange.location != NSNotFound, let range = Range(nsRange, in: text) {
+                    let rawName = String(text[range])
+                    occurrences.append(PromptMarkupTagOccurrence(
+                        lowercasedName: rawName.lowercased(),
+                        rawName: rawName,
+                        isClosing: isClosing,
+                        isUnclosedOpening: group == 3
+                    ))
+                    break
+                }
+            }
+        }
+
+        if let truncated = truncatedSelectionTransformPromptWrapperRegex.firstMatch(in: text, range: fullRange),
+           !matchedRanges.contains(where: { NSIntersectionRange($0, truncated.range).length > 0 }),
+           let fullMatchRange = Range(truncated.range, in: text) {
+            let isClosing = text[fullMatchRange].dropFirst().drop(while: \.isWhitespace).first == "/"
+            let canonicalByGroup = [(1, "selected_text"), (2, "before_selection"), (3, "after_selection"), (4, "spoken_command")]
+            for (group, canonical) in canonicalByGroup where truncated.range(at: group).location != NSNotFound {
+                let rawName = Range(truncated.range(at: group), in: text).map { String(text[$0]) } ?? canonical
+                occurrences.append(PromptMarkupTagOccurrence(
+                    lowercasedName: canonical,
+                    rawName: rawName,
+                    isClosing: isClosing,
+                    isUnclosedOpening: !isClosing
+                ))
+            }
+        }
+        return occurrences
+    }
+
+    private static func selectionTransformPromptMarkupTags(in text: String) -> Set<String> {
+        Set(selectionTransformPromptMarkupOccurrences(in: text).map(\.lowercasedName))
+    }
+
+    private static func htmlTagOpeningCounts(in text: String) -> [String: Int] {
+        let nsText = text as NSString
+        var counts: [String: Int] = [:]
+        for match in htmlSourceTagNameRegex.matches(
+            in: text,
+            range: NSRange(location: 0, length: nsText.length)
+        ) {
+            let groupRange = match.range(at: 1)
+            if groupRange.location != NSNotFound, let range = Range(groupRange, in: text) {
+                let name = String(text[range]).lowercased()
+                counts[name, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    private static func htmlTagNames(in text: String) -> Set<String> {
+        Set(htmlTagOpeningCounts(in: text).keys)
+    }
+
+    private static func commandRenamesSourceTag(_ sourceTag: String, to targetTag: String, in command: String) -> Bool {
+        let spokenTag = targetTag
+            .split(separator: "_")
+            .map { NSRegularExpression.escapedPattern(for: String($0)) }
+            .joined(separator: #"[\s_]"#)
+        let escapedSource = NSRegularExpression.escapedPattern(for: sourceTag)
+        let renamePattern = #"\b(?:change|rename|replace|convert|turn|switch|swap)\s+(?:the\s+|all\s+(?:the\s+)?)?\#(escapedSource)\s+(?:(?:tags?|elements?|components?|wrappers?|nodes?)\s+)?(?:to|into|with|for)\s+(?:an?\s+)?\#(spokenTag)\b"#
+        let insteadPattern = #"\b(?:use|put|substitute|write)\s+(?:an?\s+|the\s+)?\#(spokenTag)\s+(?:(?:tags?|elements?|components?|wrappers?|nodes?)\s+)?(?:instead\s+of|in\s+place\s+of|for)\s+(?:the\s+|all\s+(?:the\s+)?)?\#(escapedSource)\b"#
+        return command.matches(renamePattern, options: [.caseInsensitive])
+            || command.matches(insteadPattern, options: [.caseInsensitive])
+    }
+
+    private static func commandRequestsMarkupTag(_ tag: String, in command: String, original: String) -> Bool {
+        let spokenTag = tag
+            .split(separator: "_")
+            .map { NSRegularExpression.escapedPattern(for: String($0)) }
+            .joined(separator: #"[\s_]"#)
+        let escapedLiteralTag = NSRegularExpression.escapedPattern(for: tag)
+        let originalHasHTML = !htmlTagNames(in: original).isEmpty
+        // Plain prose ("add an app component to the roadmap", "format the selected text elements")
+        // refers to product/UI concepts, not XML tags. Require explicit tag/wrapper/XML/HTML
+        // wording for underscore prompt tags and whenever `original` has no HTML/XML markup.
+        let markupNoun = (!tag.contains("_") && originalHasHTML)
+            ? #"(?:xml\s+|html\s+)?(?:tags?|elements?|components?|wrappers?|nodes?)"#
+            : #"(?:(?:xml|html)\s+(?:tags?|elements?|components?|wrappers?|nodes?)|tags?|wrappers?)"#
+        let patterns = [
+            // "wrap this in app tags", "put this inside a think tag", "surround this with an app element"
+            #"\b(?:wrap|enclose|surround|put)\b[^.!?\n]{0,28}\b(?:in|inside|with)\s+(?:an?\s+|the\s+)?\#(spokenTag)\s+(?:as\s+(?:the\s+|an?\s+)?)?\#(markupNoun)\b"#,
+            // "wrap this in selected_text" / "enclose this in think"
+            #"\b(?:wrap|enclose|surround)\b[^.!?\n]{0,24}\b(?:in|with)\s+(?:an?\s+|the\s+)?\#(spokenTag)\b"#,
+            // "change the div to an app element", "turn this into an app component", "set this as an app tag"
+            #"\b(?:change|rename|replace|convert|turn|switch|swap|make|set)\b[^.!?\n]{0,36}\b(?:to|into|as)\s+(?:an?\s+|the\s+)?\#(spokenTag)\s+(?:as\s+(?:the\s+|an?\s+)?)?\#(markupNoun)\b"#,
+            // "make this an app tag", "use selected text as the XML wrapper", "add an app tag"
+            #"\b(?:(?:use|add)\s+(?:an?\s+|the\s+)?|make\s+(?:this|it|that)\s+(?:an?\s+|the\s+))\#(spokenTag)\s+(?:as\s+(?:the\s+|an?\s+)?)?\#(markupNoun)\b"#,
+            // "change the tag name to app", "rename the element to app", "add a wrapper called app"
+            #"\b(?:change|rename|replace|convert|turn|switch|swap|use|add|make|set)\b[^.!?\n]{0,32}\b\#(markupNoun)\s+(?:named|called|name\s+(?:to(?:\s+an?)?|is)|to(?:\s+an?)?)\s+\#(spokenTag)\b"#,
+            // Explicit underscore name with any markup noun ("change ... to selected_text element")
+            #"\b(?:wrap|enclose|surround|put|change|rename|replace|convert|turn|switch|swap|use|add|make|set)\b[^.!?\n]{0,36}\b(?:(?:in|inside|with|to|into|as)\s+(?:an?\s+|the\s+)?\#(escapedLiteralTag)\s+(?:as\s+(?:the\s+|an?\s+)?)?(?:xml\s+|html\s+)?(?:tags?|elements?|components?|wrappers?|nodes?)|(?:tags?|elements?|components?|wrappers?|nodes?)\s+(?:named|called|name\s+(?:to(?:\s+an?)?|is)|to(?:\s+an?)?)\s+\#(escapedLiteralTag))\b"#,
+        ]
+        if patterns.contains(where: { command.matches($0, options: [.caseInsensitive]) }) {
+            return true
+        }
+        // Allow concrete tag-renaming commands when the source HTML/XML/generic token is
+        // present in `original` (e.g. "change the div into an app", "use app instead of limit").
+        for sourceTag in htmlTagNames(in: original) where sourceTag != tag {
+            if commandRenamesSourceTag(sourceTag, to: tag, in: command) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func unclosedAngleTokenCounts(in text: String) -> [String: Int] {
+        let nsText = text as NSString
+        var counts: [String: Int] = [:]
+        for match in unclosedAngleTokenRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
+            let groupRange = match.range(at: 1)
+            if groupRange.location != NSNotFound, let range = Range(groupRange, in: text) {
+                let token = String(text[range]).lowercased()
+                counts[token, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    private static func commandRenamesUnclosedAngleToken(
+        occurrences: [PromptMarkupTagOccurrence],
+        in command: String,
+        original: String
+    ) -> Bool {
+        guard !occurrences.isEmpty, occurrences.allSatisfy(\.isUnclosedOpening) else { return false }
+        let originalTokens = unclosedAngleTokenCounts(in: original)
+        guard !originalTokens.isEmpty else { return false }
+        let targetRawNames = Set(occurrences.map { $0.rawName.lowercased() })
+        var matchingSourceCount = 0
+        for targetName in targetRawNames {
+            let escapedTarget = NSRegularExpression.escapedPattern(for: targetName)
+            var matchedAnySourceForTarget = false
+            for (sourceToken, count) in originalTokens where sourceToken != targetName {
+                let escapedSource = NSRegularExpression.escapedPattern(for: sourceToken)
+                let renamePattern = #"\b(?:change|rename|replace|convert|turn|switch|swap)\s+(?:the\s+|all\s+(?:the\s+)?)?\#(escapedSource)\s+(?:to|into|with|for)\s+(?:an?\s+)?\#(escapedTarget)\b"#
+                let insteadPattern = #"\b(?:use|put|substitute|write)\s+(?:an?\s+|the\s+)?\#(escapedTarget)\s+(?:instead\s+of|in\s+place\s+of|for)\s+(?:the\s+|all\s+(?:the\s+)?)?\#(escapedSource)\b"#
+                if command.matches(renamePattern, options: [.caseInsensitive])
+                    || command.matches(insteadPattern, options: [.caseInsensitive]) {
+                    matchedAnySourceForTarget = true
+                    matchingSourceCount += count
+                }
+            }
+            if !matchedAnySourceForTarget {
+                return false
+            }
+        }
+        return occurrences.count <= matchingSourceCount
+    }
+
+    private static let commandAllowsTagDuplicationRegex = try! NSRegularExpression(
+        pattern: #"(?:(?:^|[,;.]\s*|\band\s+)(?:duplicate|repeat)(?:\s+(?:this|it|that|them|once|twice|\d+\s+times))?(?:\s*[.!?]?$)|\b(?:duplicate|repeat|copy)\s+(?:this|it|that|them|the\s+(?:selection|selected\s+text|tag|tags|element|elements|component|components|block|blocks|line|lines|item|items|node|nodes|app|selected_text|before_selection|after_selection|spoken_command|think))\b|\bmake\s+(?:a\s+)?(?:second|another|two|\d+)\s+(?:cop(?:y|ies)|tags?|elements?|components?|blocks?|items?|ones?)\b|\b(?:add|insert)\s+(?:another|a\s+second|a\s+new|more)\s+(?:<\s*)?(?:app|selected_text|before_selection|after_selection|spoken_command|think|tags?|elements?|components?|blocks?|items?|one)\b)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let commandRequestsLowercaseRegex = try! NSRegularExpression(
+        pattern: #"\b(?:lower\s*case|all\s+lower)\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func regexMatchCount(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> Int {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return 0 }
+        let nsText = text as NSString
+        return regex.numberOfMatches(in: text, range: NSRange(location: 0, length: nsText.length))
+    }
+
+    private static func containsLeakedSelectionTransformPromptMarkup(
+        result: String,
+        original: String,
+        command: String,
+        appContext: String? = nil
+    ) -> Bool {
+        // Plain-text replacement can never preserve inline attachment attributes;
+        // reject any leaked U+FFFC object-replacement placeholder in output.
+        if result.unicodeScalars.contains(where: { $0.value == 0xFFFC }) {
+            return true
+        }
+
+        // Always reject any newly introduced/duplicated injected <app>context</app>
+        // header (allowing arbitrary whitespace/newlines after <app>, even if the
+        // original selection already contained <App> or one copy of the same string).
+        if let appContext = appContext?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !appContext.isEmpty {
+            let escapedContext = NSRegularExpression.escapedPattern(for: appContext)
+            let injectedPattern = #"<\s*app(?:\s[^>\n]*)?>\s*\#(escapedContext)"#
+            let resultInjectedCount = regexMatchCount(injectedPattern, in: result, options: [.caseInsensitive])
+            let originalInjectedCount = regexMatchCount(injectedPattern, in: original, options: [.caseInsensitive])
+            if resultInjectedCount > originalInjectedCount {
+                return true
+            }
+        }
+
+        let resultOccurrences = selectionTransformPromptMarkupOccurrences(in: result)
+        guard !resultOccurrences.isEmpty else { return false }
+
+        let originalOccurrences = selectionTransformPromptMarkupOccurrences(in: original)
+        let originalTags = Set(originalOccurrences.map(\.lowercasedName))
+        let commandLiteralTags = selectionTransformPromptMarkupTags(in: command)
+
+        let resultTags = Set(resultOccurrences.map(\.lowercasedName))
+        for tag in resultTags {
+            let origForTag = originalOccurrences.filter { $0.lowercasedName == tag }
+            let resForTag = resultOccurrences.filter { $0.lowercasedName == tag }
+
+            // Even when a tag is explicitly requested or present in `original`,
+            // reject newly unbalanced stray closing tags (e.g. "Hello world </app>").
+            let origExtraClosings = max(0, origForTag.filter(\.isClosing).count - origForTag.filter { !$0.isClosing }.count)
+            let resExtraClosings = max(0, resForTag.filter(\.isClosing).count - resForTag.filter { !$0.isClosing }.count)
+            if resExtraClosings > origExtraClosings {
+                return true
+            }
+
+            let commandAllowsDuplication = commandAllowsTagDuplicationRegex.firstMatch(
+                in: command,
+                range: NSRange(command.startIndex..., in: command)
+            ) != nil
+            let origOpenings = origForTag.filter { !$0.isClosing }.count
+            let resOpenings = resForTag.filter { !$0.isClosing }.count
+
+            let explicitlyRequested = commandLiteralTags.contains(tag)
+                || commandRequestsMarkupTag(tag, in: command, original: original)
+            if explicitlyRequested {
+                let allowsMultiple = commandAllowsDuplication
+                    || command.matches(#"\b(?:each|every|all)\b"#, options: [.caseInsensitive])
+                if !allowsMultiple {
+                    let renamedSourceOpenings = htmlTagOpeningCounts(in: original)
+                        .filter { $0.key != tag && commandRenamesSourceTag($0.key, to: tag, in: command) }
+                        .values.reduce(0, +)
+                    let maxAllowedOpenings = max(1, origOpenings + renamedSourceOpenings)
+                    if resOpenings > maxAllowedOpenings {
+                        return true
+                    }
+                }
+                continue
+            }
+            if !originalTags.contains(tag) {
+                if commandRenamesUnclosedAngleToken(occurrences: resForTag, in: command, original: original) {
+                    continue
+                }
+                return true
+            }
+
+            // Tag existed in `original` only: reject lowercase prompt-tag casing
+            // when `original` only used different casing like <App> (unless the
+            // user explicitly asked to lowercase), and reject extra duplicated
+            // tag pairs when the command did not ask to duplicate.
+            let origRawSpellings = Set(origForTag.map(\.rawName))
+            let commandRequestsLowercase = commandRequestsLowercaseRegex.firstMatch(
+                in: command,
+                range: NSRange(command.startIndex..., in: command)
+            ) != nil
+            if !commandRequestsLowercase,
+               resForTag.contains(where: { $0.rawName == tag && !origRawSpellings.contains(tag) }) {
+                return true
+            }
+
+            if !commandAllowsDuplication && resOpenings > origOpenings {
+                return true
+            }
+        }
+
+        return false
     }
 
     struct SelectionTransformLengthPolicy: Equatable, Sendable {
@@ -1264,6 +1842,44 @@ enum CloudProcessingSupport {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         return normalizedOutput.hasPrefix(normalizedCommand)
+    }
+
+    /// Detects an echoed command prefix followed by separator/body text inside a
+    /// structured reply (e.g. `"make this shorter: This needs work."` or
+    /// `"make this shorter\n\nRetry because..."`), without touching full-string
+    /// echoed dictation (which callers promote to `.replace` in uncertain mode).
+    private static func selectionTransformHasStructuredCommandPrefixEcho(
+        command: String,
+        output: String,
+        original: String
+    ) -> Bool {
+        let stripped = strippingSpokenCommandLeadIn(command)
+        let candidates = stripped.isEmpty || stripped == command ? [command] : [command, stripped]
+        let trimmedOutput = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outputCandidates = [trimmedOutput] + (strippingEchoedSpeechLeadingChatter(trimmedOutput).map { [$0] } ?? [])
+        let trimmedOriginal = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalCandidates = [trimmedOriginal] + (strippingEchoedSpeechLeadingChatter(trimmedOriginal).map { [$0] } ?? [])
+        for candidate in candidates {
+            let normalizedCommand = candidate
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: #"[.!?;:,\s]+$"#, with: "", options: .regularExpression)
+            guard normalizedCommand.count >= 4 else { continue }
+            let escaped = NSRegularExpression.escapedPattern(for: normalizedCommand)
+            let patterns = [
+                #"(?is)^(?:command|instruction|request)\s*[:\-–—]\s*\#(escaped)(?:\b|$)"#,
+                #"(?is)^\#(escaped)\s*(?:[:\-–—]\s*|\r?\n+)\S"#,
+            ]
+            let outputMatches = outputCandidates.contains { text in
+                patterns.contains(where: { text.matches($0) })
+            }
+            let originalMatches = originalCandidates.contains { text in
+                patterns.contains(where: { text.matches($0) })
+            }
+            if outputMatches && !originalMatches {
+                return true
+            }
+        }
+        return false
     }
 
     private static func looksLikeSelectionTransformExplanation(result: String, original: String) -> Bool {

@@ -581,7 +581,7 @@ final class ContextExtractor {
         var selected: AnyObject?
         if AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selected) == .success,
            let text = selected as? String,
-           !text.isEmpty {
+           SelectionTransformSupport.hasTransformableSelectedText(text) {
             return (text, selRange)
         }
 
@@ -598,7 +598,7 @@ final class ContextExtractor {
                 &markerTextRef
             ) == .success,
                let markerText = markerTextRef as? String,
-               !markerText.isEmpty {
+               SelectionTransformSupport.hasTransformableSelectedText(markerText) {
                 return (markerText, selRange)
             }
         }
@@ -614,7 +614,7 @@ final class ContextExtractor {
                 let nsValue = value as NSString
                 if selRange.location + selRange.length <= nsValue.length {
                     let sliced = nsValue.substring(with: NSRange(location: selRange.location, length: selRange.length))
-                    if !sliced.isEmpty {
+                    if SelectionTransformSupport.hasTransformableSelectedText(sliced) {
                         return (sliced, selRange)
                     }
                 }

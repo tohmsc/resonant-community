@@ -706,6 +706,12 @@ export type GlassOrbTint = "clear" | "blue" | "violet" | "pink" | "amber" | "min
 /** Where a recording meeting shows itself: a tab on the right screen edge, or ears beside the notch. */
 export type MeetingIndicatorStyle = "screenEdge" | "notch";
 
+export interface DisplayOption {
+  id: number;
+  name: string;
+  isPrimary?: boolean;
+}
+
 export interface FullSettings {
   showInDock: boolean;
   launchAtLogin: boolean;
@@ -750,8 +756,14 @@ export interface FullSettings {
   bottomPillLayout?: BottomPillLayout;
   /** Beta, Mac only: the Glass pill on clear glass with ink that follows the appearance. Off by default. */
   glassPillClearGlass?: boolean;
+  /** Labs beta flag, Mac only: unlocks all dictation/meeting indicators and pill layouts. */
+  labsAllIndicatorsEnabled?: boolean;
   /** True when this version offers only the Glass pill (the other indicators are parked). */
   glassOnlyIndicators?: boolean;
+  /** Display ID to pin all indicators to, or null to follow the active screen. */
+  pinnedDisplayId?: number | null;
+  /** Connected displays available for indicator pinning. */
+  availableDisplays?: DisplayOption[];
   glassOrbSize?: GlassOrbSize;
   glassOrbTint?: GlassOrbTint;
   /** 0.35–1: the orb's resting opacity (full on hover). */
@@ -811,6 +823,7 @@ export interface FullSettings {
   meetingSummaryStyle?: string;
   meetingEnhancementMode?: string;
   meetingAutoOpenEnhancedNotes?: boolean;
+  meetingAutoOpenFloatingNotes?: boolean;
   meetingVoiceprintLearningEnabled?: boolean;
   meetingWebhookEnabled?: boolean;
   meetingWebhookURL?: string;
@@ -826,6 +839,7 @@ export interface FullSettings {
   hipaaMode?: boolean;
   crashDiagnosticsEnabled?: boolean;
   analyticsEnabled?: boolean;
+  extendedTelemetryEnabled?: boolean;
   localAPIEnabled?: boolean;
   localAPIPort?: number;
   localAPIRunning?: boolean;
@@ -1656,6 +1670,8 @@ export async function call<M extends keyof Methods>(
   if (!handler) {
     // Dead code in production builds, so the mocks are never bundled.
     if (import.meta.env.DEV) {
+      // The Playwright suite (e2e/settings.e2e.mjs) reads the requests the UI sends.
+      (window as { __resonantCallLog?: { method: string; params: unknown }[] }).__resonantCallLog?.push({ method, params: params[0] ?? null });
       const { mock } = await import("./mockBridge");
       return mock(method, params[0]) as Promise<Methods[M]["result"]>;
     }

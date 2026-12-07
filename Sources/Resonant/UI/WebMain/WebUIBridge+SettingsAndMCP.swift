@@ -65,6 +65,12 @@ extension WebUIBridge {
         let label: String
     }
 
+    struct DisplayOption: Encodable, Equatable {
+        let id: Int
+        let name: String
+        let isPrimary: Bool
+    }
+
     struct LevelColorDTO: Encodable, Equatable {
         let index: Int
         let name: String
@@ -127,6 +133,7 @@ extension WebUIBridge {
         var dictationIndicatorStyle: String = DictationIndicatorStyle.defaultStyle.rawValue
         var bottomPillLayout: String = BottomPillLayout.classic.rawValue
         var glassPillClearGlass: Bool = false
+        var labsAllIndicatorsEnabled: Bool = false
         var glassOrbSize: String = GlassOrbSize.medium.rawValue
         var glassOrbTint: String = GlassOrbTint.clear.rawValue
         var glassOrbOpacity: Double = 1
@@ -137,6 +144,8 @@ extension WebUIBridge {
         /// True when this version offers only the glass indicators, so the
         /// Indicators screen shows them without a choice.
         var glassOnlyIndicators: Bool = IndicatorOffering.glassOnly
+        var pinnedDisplayId: Int? = nil
+        var availableDisplays: [DisplayOption] = []
         var recoverableDictationIssueNoticesEnabled: Bool = true
         var dictationOrbHue: Double = 0.60
         var defaultOrbHue: Double = 0.60
@@ -188,6 +197,7 @@ extension WebUIBridge {
         var meetingSummaryStyle: String = "standard"
         var meetingEnhancementMode: String = "automatic"
         var meetingAutoOpenEnhancedNotes: Bool = false
+        var meetingAutoOpenFloatingNotes: Bool = false
         var meetingVoiceprintLearningEnabled: Bool = false
         var meetingWebhookEnabled: Bool = false
         var meetingWebhookURL: String = ""
@@ -203,6 +213,7 @@ extension WebUIBridge {
         var hipaaMode: Bool = false
         var crashDiagnosticsEnabled: Bool = true
         var analyticsEnabled: Bool = true
+        var extendedTelemetryEnabled: Bool = false
         var localAPIEnabled: Bool = false
         var localAPIPort: Int = Int(LocalAPIServer.defaultPort)
         var localAPIRunning: Bool = false
@@ -434,15 +445,96 @@ extension WebUIBridge {
 
         case "settings.update":
             let patch = (params["patch"] as? [String: Any]) ?? params
+            let settings = appState.settingsManager
+            let prevLabs = settings.currentLabsFlags
+            let prevDictationStyle = settings.dictationIndicatorStyle
+            let prevBottomPillLayout = settings.bottomPillLayout
+            let prevMeetingStyle = settings.meetingIndicatorStyle
+            let prevPinnedDisplayId = settings.pinnedDisplayId
+
             var remainingPatch = patch
             let requestedAnalyticsEnabled = remainingPatch.removeValue(forKey: "analyticsEnabled") as? Bool
             let requestedBetaUpdates = remainingPatch.removeValue(forKey: "betaUpdates") as? Bool
-            Self.applySettingsPatch(remainingPatch, to: appState.settingsManager)
+            let requestedExtendedTelemetry = remainingPatch.removeValue(forKey: "extendedTelemetryEnabled") as? Bool
+
             if let enabled = requestedAnalyticsEnabled {
                 appState.setAnalyticsEnabled(enabled)
             }
+            Self.applySettingsPatch(
+                remainingPatch,
+                to: settings,
+                autoEnableExtendedTelemetry: false
+            )
             if let enabled = requestedBetaUpdates {
                 appState.setBetaTesterEnabled(enabled)
+            }
+
+            let nextLabs = settings.currentLabsFlags
+            var didAutoEnableExtended = false
+            if let explicitExtended = requestedExtendedTelemetry {
+                appState.setExtendedTelemetryEnabled(explicitExtended, source: "privacy_settings")
+            } else if SettingsManager.shouldAutoEnableExtendedTelemetry(
+                previous: prevLabs,
+                next: nextLabs,
+                explicitExtendedTelemetryInPatch: false,
+                analyticsEnabled: settings.analyticsEnabled,
+                hipaaMode: settings.hipaaMode,
+                currentExtendedTelemetry: settings.extendedTelemetryEnabled
+            ) {
+                appState.setExtendedTelemetryEnabled(true, source: "labs_auto_enable")
+                didAutoEnableExtended = true
+            }
+
+            var anyLabsOrIndicatorChanged = false
+            if nextLabs.allIndicators != prevLabs.allIndicators {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordLabsFeatureFlagChanged(
+                    flag: "all_indicators",
+                    enabled: nextLabs.allIndicators,
+                    autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.allIndicators && nextLabs.allIndicators
+                )
+            }
+            if nextLabs.clearGlassPill != prevLabs.clearGlassPill {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordLabsFeatureFlagChanged(
+                    flag: "clear_glass_pill",
+                    enabled: nextLabs.clearGlassPill,
+                    autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.clearGlassPill && nextLabs.clearGlassPill
+                )
+            }
+            if nextLabs.liveFieldStreaming != prevLabs.liveFieldStreaming {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordLabsFeatureFlagChanged(
+                    flag: "live_field_streaming",
+                    enabled: nextLabs.liveFieldStreaming,
+                    autoEnabledExtendedTelemetry: didAutoEnableExtended && !prevLabs.liveFieldStreaming && nextLabs.liveFieldStreaming
+                )
+            }
+            let nextDictationStyle = settings.dictationIndicatorStyle
+            let nextBottomPillLayout = settings.bottomPillLayout
+            if nextDictationStyle != prevDictationStyle || nextBottomPillLayout != prevBottomPillLayout {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordIndicatorSelection(
+                    wing: "dictation",
+                    style: nextDictationStyle.rawValue,
+                    layout: nextDictationStyle == .bottomPill ? nextBottomPillLayout.rawValue : nil,
+                    previousStyle: prevDictationStyle.rawValue,
+                    source: "settings"
+                )
+            }
+            let nextMeetingStyle = settings.meetingIndicatorStyle
+            if nextMeetingStyle != prevMeetingStyle {
+                anyLabsOrIndicatorChanged = true
+                appState.analyticsManager.recordIndicatorSelection(
+                    wing: "meetings",
+                    style: nextMeetingStyle.rawValue,
+                    layout: nil,
+                    previousStyle: prevMeetingStyle.rawValue,
+                    source: "settings"
+                )
+            }
+            if anyLabsOrIndicatorChanged {
+                appState.analyticsManager.syncLabsTelemetryProperties()
             }
             let detected = await appState.calendarHintSource.currentUserEmails()
             if let rawSelfEmails = patch["selfEmails"] as? [String] {
@@ -491,6 +583,9 @@ extension WebUIBridge {
             }
             if patch.keys.contains("transcriptionLanguage") || patch.keys.contains("primedLanguages") {
                 appState.handleLanguageSettingsChanged()
+            }
+            if settings.pinnedDisplayId != prevPinnedDisplayId {
+                appState.repositionAllIndicatorsForDisplayChange()
             }
             return fullSettings(appState: appState, detectedSelfEmails: detected)
 
@@ -1085,6 +1180,37 @@ extension WebUIBridge {
         return ordered.map { TriggerOption(id: $0.rawValue, label: $0.displayName) }
     }
 
+    static func displayOptions(from raw: [(id: Int, name: String, isPrimary: Bool)]) -> [DisplayOption] {
+        let baseNames: [String] = raw.enumerated().map { index, item in
+            let trimmed = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Display \(index + 1)" : trimmed
+        }
+        var totalCounts: [String: Int] = [:]
+        for base in baseNames {
+            totalCounts[base.lowercased(), default: 0] += 1
+        }
+        var seenCounts: [String: Int] = [:]
+        return zip(raw, baseNames).map { item, base in
+            let key = base.lowercased()
+            let finalName: String
+            if (totalCounts[key] ?? 0) > 1 {
+                let occurrence = (seenCounts[key] ?? 0) + 1
+                seenCounts[key] = occurrence
+                finalName = "\(base) (\(occurrence))"
+            } else {
+                finalName = base
+            }
+            return DisplayOption(id: item.id, name: finalName, isPrimary: item.isPrimary)
+        }
+    }
+
+    static func currentDisplayOptions() -> [DisplayOption] {
+        let raw = NSScreen.screens.enumerated().map { index, screen in
+            (id: Int(screen.displayID), name: screen.localizedName, isPrimary: index == 0)
+        }
+        return displayOptions(from: raw)
+    }
+
     static func makeFullSettings(
         settings: SettingsManager,
         mics: [Mic],
@@ -1103,7 +1229,8 @@ extension WebUIBridge {
         localAPIPort: Int = Int(LocalAPIServer.defaultPort),
         localAPIRunning: Bool = false,
         selfEmails: [String] = [],
-        detectedSelfEmails: [String] = []
+        detectedSelfEmails: [String] = [],
+        availableDisplays: [DisplayOption] = []
     ) -> FullSettings {
         let resolvedCommand = commandShortcutEnabled ?? settings.isCommandShortcutAvailable
         let legendCommand = commandShortcutEnabled ?? settings.isVoiceCommandShortcutAvailable
@@ -1174,12 +1301,16 @@ extension WebUIBridge {
             dictationIndicatorStyle: settings.dictationIndicatorStyle.rawValue,
             bottomPillLayout: settings.bottomPillLayout.rawValue,
             glassPillClearGlass: settings.glassPillClearGlass,
+            labsAllIndicatorsEnabled: settings.labsAllIndicatorsEnabled,
             glassOrbSize: settings.glassOrbSize.rawValue,
             glassOrbTint: settings.glassOrbTint.rawValue,
             glassOrbOpacity: settings.glassOrbOpacity,
             glassOrbPositionX: Double(settings.glassOrbPosition.x),
             glassOrbPositionY: Double(settings.glassOrbPosition.y),
             meetingIndicatorStyle: settings.meetingIndicatorStyle.rawValue,
+            glassOnlyIndicators: settings.isGlassOnlyIndicators,
+            pinnedDisplayId: settings.pinnedDisplayId,
+            availableDisplays: availableDisplays,
             recoverableDictationIssueNoticesEnabled: settings.recoverableDictationIssueNoticesEnabled,
             dictationOrbHue: settings.dictationOrbHue,
             defaultOrbHue: 0.60,
@@ -1228,6 +1359,7 @@ extension WebUIBridge {
             meetingSummaryStyle: settings.meetingSummaryStyle.rawValue,
             meetingEnhancementMode: settings.meetingEnhancementMode.rawValue,
             meetingAutoOpenEnhancedNotes: settings.meetingAutoOpenEnhancedNotes,
+            meetingAutoOpenFloatingNotes: settings.meetingAutoOpenFloatingNotes,
             meetingVoiceprintLearningEnabled: settings.meetingVoiceprintLearningEnabled,
             meetingWebhookEnabled: settings.meetingWebhookEnabled,
             meetingWebhookURL: settings.meetingWebhookURL,
@@ -1242,6 +1374,7 @@ extension WebUIBridge {
             hipaaMode: settings.hipaaMode,
             crashDiagnosticsEnabled: settings.crashDiagnosticsEnabled,
             analyticsEnabled: settings.analyticsEnabled,
+            extendedTelemetryEnabled: settings.effectiveExtendedTelemetryEnabled,
             localAPIEnabled: settings.localAPIEnabled,
             localAPIPort: localAPIPort,
             localAPIRunning: localAPIRunning,
@@ -1289,13 +1422,29 @@ extension WebUIBridge {
             localAPIPort: localPort,
             localAPIRunning: appState.localAPIServer.isRunning,
             selfEmails: effectiveSelf,
-            detectedSelfEmails: detectedSelfEmails.sorted()
+            detectedSelfEmails: detectedSelfEmails.sorted(),
+            availableDisplays: Self.currentDisplayOptions()
         )
     }
 
     /// Bottom Pill layout and Glass Orb options. Unknown values are ignored;
     /// numbers are clamped to what the orb can draw.
     static func applyIndicatorCustomizationPatch(_ patch: [String: Any], to settings: SettingsManager) {
+        if patch.keys.contains("pinnedDisplayId") {
+            let raw = patch["pinnedDisplayId"]
+            if raw == nil || raw is NSNull {
+                settings.pinnedDisplayId = nil
+            } else if raw is Bool {
+                // Ignore booleans (ObjC bridges Bool to NSNumber).
+            } else if let intVal = raw as? Int, intVal > 0 {
+                settings.pinnedDisplayId = intVal
+            } else if let numVal = raw as? NSNumber {
+                let d = numVal.doubleValue
+                if d.isFinite, d > 0, d.rounded() == d, d <= Double(Int.max) {
+                    settings.pinnedDisplayId = Int(d)
+                }
+            }
+        }
         if let raw = patch["bottomPillLayout"] as? String, let layout = BottomPillLayout(rawValue: raw) {
             settings.bottomPillLayout = layout
         }
@@ -1319,7 +1468,19 @@ extension WebUIBridge {
         }
     }
 
-    static func applySettingsPatch(_ patch: [String: Any], to settings: SettingsManager) {
+    static func applySettingsPatch(
+        _ patch: [String: Any],
+        to settings: SettingsManager,
+        autoEnableExtendedTelemetry: Bool = true
+    ) {
+        let prevLabs = settings.currentLabsFlags
+        if let v = patch["analyticsEnabled"] as? Bool {
+            settings.analyticsEnabled = v
+            if !v { settings.extendedTelemetryEnabled = false }
+        }
+        if let v = patch["labsAllIndicatorsEnabled"] as? Bool {
+            settings.labsAllIndicatorsEnabled = v
+        }
         if let v = patch["showInDock"] as? Bool { settings.showInDock = v }
         if let v = patch["launchAtLogin"] as? Bool { settings.launchAtLogin = v }
         if let v = patch["betaUpdates"] as? Bool { settings.betaTesterEnabled = v }
@@ -1450,6 +1611,7 @@ extension WebUIBridge {
             settings.meetingEnhancementMode = mode
         }
         if let v = patch["meetingAutoOpenEnhancedNotes"] as? Bool { settings.meetingAutoOpenEnhancedNotes = v }
+        if let v = patch["meetingAutoOpenFloatingNotes"] as? Bool { settings.meetingAutoOpenFloatingNotes = v }
         if let v = patch["meetingVoiceprintLearningEnabled"] as? Bool { settings.meetingVoiceprintLearningEnabled = v }
         if let v = patch["meetingWebhookEnabled"] as? Bool { settings.meetingWebhookEnabled = v }
         if let v = patch["meetingWebhookURL"] as? String { settings.meetingWebhookURL = v }
@@ -1464,7 +1626,9 @@ extension WebUIBridge {
         if let v = patch["contextMetadataEnabled"] as? Bool { settings.contextMetadataEnabled = v }
         if let v = patch["ambientContextEnabled"] as? Bool { settings.ambientContextEnabled = v }
         if let v = patch["crashDiagnosticsEnabled"] as? Bool { settings.crashDiagnosticsEnabled = v }
-        if let v = patch["analyticsEnabled"] as? Bool { settings.analyticsEnabled = v }
+        if let v = patch["extendedTelemetryEnabled"] as? Bool {
+            settings.extendedTelemetryEnabled = v && settings.analyticsEnabled && !settings.hipaaMode
+        }
         if let v = patch["localAPIEnabled"] as? Bool { settings.localAPIEnabled = v }
         if let v = patch["autoLearnVocabularyEnabled"] as? Bool { settings.autoLearnVocabularyEnabled = v }
         if let v = patch["aiCommandsEnabled"] as? Bool { settings.aiCommandsEnabled = v }
@@ -1492,6 +1656,18 @@ extension WebUIBridge {
         }
         if let rawIDs = patch["welcomeCardsDismissed"] as? [String] {
             settings.welcomeCardsDismissed = normalizedWelcomeCardIDs(rawIDs)
+        }
+        let nextLabs = settings.currentLabsFlags
+        if autoEnableExtendedTelemetry,
+           SettingsManager.shouldAutoEnableExtendedTelemetry(
+               previous: prevLabs,
+               next: nextLabs,
+               explicitExtendedTelemetryInPatch: patch["extendedTelemetryEnabled"] is Bool,
+               analyticsEnabled: settings.analyticsEnabled,
+               hipaaMode: settings.hipaaMode,
+               currentExtendedTelemetry: settings.extendedTelemetryEnabled
+           ) {
+            settings.extendedTelemetryEnabled = true
         }
     }
 

@@ -10,7 +10,7 @@ enum DictationIntentClassifier {
         let normalizedTranscript = transcript
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let hasSelection = selectedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasSelection = SelectionTransformSupport.normalizedTransformableSelectedText(selectedText) != nil
         var evidence: [String] = []
 
         if hasSelection, containsAny(normalizedTranscript, rewriteCues) {

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDisplayName</key>
+	<string>Resonant Community</string>
 	<key>CFBundleExecutable</key>
 	<string>Resonant</string>
 	<key>CFBundleIconFile</key>
@@ -10,12 +12,10 @@
 	<string>org.resonant.community</string>
 	<key>CFBundleName</key>
 	<string>Resonant Community</string>
-	<key>CFBundleDisplayName</key>
-	<string>Resonant Community</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.108</string>
+	<string>0.1.109</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -35,16 +35,16 @@
 	<string>Resonant uses Apple Events to paste transcribed text into apps and back up your meeting notes to Apple Notes.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Resonant captures system audio to transcribe the other side of meetings.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_resonant-sync._tcp</string>
+	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Resonant reads your calendar to surface upcoming meetings, auto-detect calls, and prefill meeting titles.</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>Resonant optionally reads your calendar to improve meeting detection and prefill meeting titles.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Resonant reads contact names and photos (on this Mac only) so dictation recognizes people you talk about and displays attendee photos in People.</string>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_resonant-sync._tcp</string>
-	</array>
 	<key>NSInputMonitoringUsageDescription</key>
 	<string>Resonant monitors your trigger key so you can start and stop dictation from anywhere.</string>
 	<key>NSLocalNetworkUsageDescription</key>
@@ -55,12 +55,12 @@
 	<string>NSApplication</string>
 	<key>ResonantAppEnvironment</key>
 	<string>production</string>
-	<key>ResonantDistribution</key>
-	<string>community</string>
 	<key>ResonantAuthBaseURL</key>
 	<string></string>
 	<key>ResonantConvexCloudURL</key>
 	<string></string>
+	<key>ResonantDistribution</key>
+	<string>community</string>
 	<key>ResonantPostHogAPIKey</key>
 	<string></string>
 	<key>ResonantPostHogHost</key>

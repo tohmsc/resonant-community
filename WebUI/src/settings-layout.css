@@ -1,7 +1,8 @@
 /* Settings design system (components/SettingsLayout.tsx).
-   Breadcrumb + back link, a 22px page title with one muted line, then sections:
-   title and line ABOVE a bordered card of divider-separated rows. Monochrome,
-   4px grid, styles.css tokens only; light and dark through --bg / --line. */
+   A 22px page title with one muted line, then sections: title and line ABOVE a
+   bordered card of divider-separated rows, then one collapsed "Advanced"
+   disclosure. Subviews get a "← Dictation" link. Monochrome, 4px grid,
+   styles.css tokens only; light and dark through --bg / --line. */
 
 /* ── page column ───────────────────────────────────────────────────────── */
 .content.is-settings { grid-template-columns: minmax(0, var(--doc-max)); }
@@ -9,15 +10,8 @@
 .content.is-settings.is-wide { grid-template-columns: minmax(0, var(--col-max)); }
 .sl-shell { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
 
-/* ── breadcrumb and back link ─────────────────────────────────────────── */
-.sl-top { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-2); margin: var(--s-2) 0 var(--s-5); }
-.sl-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0; margin: 0; padding: 0; list-style: none; font-size: 12.5px; line-height: 20px; color: var(--ink-3); }
-.sl-crumbs li { display: inline-flex; align-items: center; min-width: 0; }
-.sl-crumbs li + li::before { content: "/"; margin: 0 var(--s-2); color: var(--line-2); color: color-mix(in oklch, var(--ink-3) 45%, transparent); }
-.sl-crumbs li[aria-current] { color: var(--ink); font-weight: 500; }
-.sl-crumb { all: unset; box-sizing: border-box; border-radius: 4px; color: var(--ink-3); cursor: pointer; }
-.sl-crumb:hover { color: var(--ink); }
-.sl-crumb:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+/* ── subview back link ─────────────────────────────────────────────────── */
+.sl-top { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-2); margin: var(--s-2) 0 var(--s-4); }
 .sl-back {
   all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1);
   height: 24px; padding: 0 var(--s-2) 0 var(--s-1); margin-left: calc(-1 * var(--s-1)); border-radius: 6px;
@@ -132,14 +126,40 @@
 .sl-search-x:hover { color: var(--ink); background: var(--line); }
 .sl-search-x:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 .sl-search-x .ico { width: 12px; height: 12px; }
-.sl-side-head { all: unset; box-sizing: border-box; display: flex; align-items: center; height: 36px; padding: var(--s-4) var(--s-2) 0; border-radius: 6px; cursor: pointer; }
-.sl-side-head:hover .eyebrow { color: var(--ink); }
-.sl-side-head[aria-current] .eyebrow { color: var(--ink); }
-.sl-side-head:focus-visible { outline: 1.5px solid var(--ink); outline-offset: -1.5px; }
+.sl-side-pages { padding-top: var(--s-2); }
 .sl-side-group .nav-h { padding-top: var(--s-3); height: 32px; }
 .sl-side-hits .c { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sl-side-hits .ico { color: var(--ink-3); }
 .sl-side-empty { margin: var(--s-3) var(--s-2) 0; font-size: 12px; line-height: 1.45; color: var(--ink-3); }
+
+/* ── advanced disclosure ─────────────────────────────────────────────────
+   One per page, last. Closed it is a quiet row; open, its sections follow
+   with the same rhythm as the page above. */
+.sl-adv { min-width: 0; scroll-margin-top: var(--s-4); border-top: 1px solid var(--line-2); padding-top: var(--s-2); }
+.sl-adv-sum {
+  list-style: none; display: flex; align-items: center; gap: var(--s-3); min-height: 48px;
+  padding: var(--s-2) var(--s-2); margin: 0 calc(-1 * var(--s-2)); border-radius: 10px; cursor: pointer;
+  transition: background-color .12s ease-out;
+}
+.sl-adv-sum::-webkit-details-marker { display: none; }
+.sl-adv-sum:hover { background: var(--bg-3); }
+.theme-dark .sl-adv-sum:hover { background: var(--line); }
+@media (prefers-color-scheme: dark) { :root:not(.theme-light) .sl-adv-sum:hover { background: var(--line); } }
+.sl-adv-sum:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+.sl-adv-w { flex: 1; min-width: 0; display: grid; }
+.sl-adv-title { font: 600 14px/20px var(--sans); letter-spacing: -.012em; color: var(--ink); }
+.sl-adv-sub { font-size: 12.5px; line-height: 18px; color: var(--ink-3); text-wrap: pretty; }
+.sl-adv-chev { flex: none; display: grid; place-items: center; color: var(--ink-3); transition: rotate .16s ease-out; }
+.sl-adv[open] > .sl-adv-sum .sl-adv-chev { rotate: 180deg; }
+.sl-adv-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-8); padding: var(--s-4) 0 var(--s-2); }
+@media (prefers-reduced-motion: reduce) { .sl-adv-chev, .sl-adv-sum { transition: none; } }
+
+/* "Custom": the merged control's stored values match no option. Pressed look, not clickable. */
+.set-seg .sl-seg-custom { display: inline-grid; place-items: center; cursor: default; color: var(--ink-2); font-style: normal; }
+
+/* A row's inline extras (mic level under the mic row, the support form under Help). */
+.sl-inline { padding: 0 0 var(--s-4); }
+.sl-inline .test-out { margin: 0; }
 
 /* ── languages card ───────────────────────────────────────────────────── */
 .lp-seg { flex-wrap: wrap; justify-content: flex-end; }
@@ -157,3 +177,4 @@
   .lp-slots, .lp-seg { justify-content: flex-start; }
   .sl-nav-meta { display: none; }
 }
+.mu > .sl-adv { margin-top: var(--s-8); }

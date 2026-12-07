@@ -28,7 +28,7 @@ struct ScreenPickerView: View {
                                 } else {
                                     appState.settingsManager.pinnedDisplayId = display.id
                                 }
-                                appState.notchWindowManager?.repositionToTargetScreen()
+                                appState.repositionAllIndicatorsForDisplayChange()
                             }
                         }
                     }
@@ -36,7 +36,7 @@ struct ScreenPickerView: View {
                 }
             }
 
-            Text(pinnedId == nil ? "Follows cursor" : "")
+            Text(pinnedId == nil ? "Follows active screen" : "")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.gray.opacity(0.6))
                 .frame(height: 12)

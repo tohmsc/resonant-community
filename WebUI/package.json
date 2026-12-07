@@ -6,7 +6,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:e2e": "node e2e/settings.e2e.mjs"
   },
   "dependencies": {
     "@base-ui/react": "1.9.0",

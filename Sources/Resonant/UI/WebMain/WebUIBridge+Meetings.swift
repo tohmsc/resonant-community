@@ -184,7 +184,11 @@ extension WebUIBridge {
             }
             return await meetingsToday(appState: appState)
         case .meetingsDismiss:
-            appState.meetingScratchpadWindowController.pendingDismissDetected?()
+            if let dismissDetected = appState.meetingScratchpadWindowController.pendingDismissDetected {
+                dismissDetected()
+            } else {
+                appState.dismissMeetingErrorOrPrompt()
+            }
             return await meetingsToday(appState: appState)
         case .meetingsStop:
             await appState.stopMeetingRecording()
@@ -204,7 +208,11 @@ extension WebUIBridge {
             start()
             return await meetingsToday(appState: appState)
         case .meetingsKeepRecording:
-            appState.keepRecordingClosedMeeting()
+            if appState.meetingCompanionState.phase == .error {
+                await appState.retryLastFailedMeeting()
+            } else {
+                appState.keepRecordingClosedMeeting()
+            }
             return await meetingsToday(appState: appState)
         case .meetingsPause:
             guard appState.meetingRecorderManager?.isRecording == true else { return await meetingsToday(appState: appState) }

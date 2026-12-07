@@ -51,6 +51,8 @@ final class MeetingRecorderManager {
     var onImportSessionEnded: ((CompletedMeetingSession) async -> Bool)?
     var onError: ((String) -> Void)?
     var onWarning: ((String) -> Void)?
+    var onMicrophoneSilent: ((String) -> Void)?
+    var onMicrophoneRecovered: (() -> Void)?
     var onSystemAudioSilent: (() -> Void)?
     var onSystemAudioRecovered: (() -> Void)?
     var onSystemAudioTransportDetected: ((MeetingAudioTransport) -> Void)?
@@ -64,10 +66,10 @@ final class MeetingRecorderManager {
     var debugOnStartSessionEntered: (@Sendable () async -> Void)?
 
     /// Places the lifecycle into a synthetic recording state for unit tests without touching audio hardware.
-    func debugBeginSyntheticRecordingForTesting(sessionID: UUID = UUID()) {
+    func debugBeginSyntheticRecordingForTesting(sessionID: UUID = UUID(), startedAt: Date = Date()) {
         let info = MeetingSessionInfo(
             id: sessionID,
-            startedAt: Date(),
+            startedAt: startedAt,
             detectedApp: nil,
             suggestedTitle: "Synthetic Test Meeting",
             captureContext: nil,
@@ -79,6 +81,11 @@ final class MeetingRecorderManager {
             selectedTemplateID: nil
         )
         lifecycle.markRecordingStarted(info)
+    }
+
+    /// Sets the elapsed time the pill and companion show, for captures and tests.
+    func debugSetDisplayedElapsedForTesting(_ seconds: TimeInterval) {
+        displayedElapsedSeconds = seconds
     }
     #endif
 
@@ -96,6 +103,7 @@ final class MeetingRecorderManager {
     private(set) var liveUtterances: [MeetingUtterance] = []
     private(set) var activeMicrophoneUID: String?
     private(set) var activeMicrophoneName: String?
+    private(set) var activeSystemAudioDeviceName: String?
     private(set) var activeMicrophoneUsesSystemDefault = true
     private(set) var lastUtteranceAt: Date?
     private(set) var systemAudioSilentSince: Date?
@@ -479,6 +487,7 @@ final class MeetingRecorderManager {
         liveUtterances = Array(initialPriorUtterances.suffix(Self.liveUtteranceLimit))
         activeMicrophoneUID = nil
         activeMicrophoneName = nil
+        activeSystemAudioDeviceName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
         systemAudioSilentSince = nil
@@ -535,8 +544,17 @@ final class MeetingRecorderManager {
             self?.systemAudioSilentSince = nil
             self?.onSystemAudioRecovered?()
         }
+        transcriptionEngine.onSystemAudioSourceChanged = { [weak self] name in
+            self?.activeSystemAudioDeviceName = name
+        }
         transcriptionEngine.onWarning = { [weak self] message in
             self?.onWarning?(message)
+        }
+        transcriptionEngine.onMicrophoneSilent = { [weak self] message in
+            self?.onMicrophoneSilent?(message)
+        }
+        transcriptionEngine.onMicrophoneRecovered = { [weak self] in
+            self?.onMicrophoneRecovered?()
         }
         transcriptionEngine.onMicrophoneInputChanged = { [weak self] uid, name, usesSystemDefault in
             guard let self else { return }
@@ -600,6 +618,7 @@ final class MeetingRecorderManager {
                 systemAudioStatus = transport.displayLabel
                 onSystemAudioTransportDetected?(transport)
             }
+            activeSystemAudioDeviceName = transcriptionEngine.systemOutputDeviceName
         } catch {
             let shouldReportFailure = shouldContinue() && !workspaceClearPrepared
             log.error("Failed to start transcription: \(error.localizedDescription)")
@@ -608,6 +627,7 @@ final class MeetingRecorderManager {
             stopMicrophoneAutoRoutingMonitor()
             activeMicrophoneUID = nil
             activeMicrophoneName = nil
+            activeSystemAudioDeviceName = nil
             activeMicrophoneUsesSystemDefault = true
             lastUtteranceAt = nil
             systemAudioSilentSince = nil
@@ -981,6 +1001,7 @@ final class MeetingRecorderManager {
         lifecycle.detachFinalizedSession()
         activeMicrophoneUID = nil
         activeMicrophoneName = nil
+        activeSystemAudioDeviceName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
         systemAudioSilentSince = nil
@@ -1062,6 +1083,7 @@ final class MeetingRecorderManager {
         liveUtterances = []
         activeMicrophoneUID = nil
         activeMicrophoneName = nil
+        activeSystemAudioDeviceName = nil
         activeMicrophoneUsesSystemDefault = true
         lastUtteranceAt = nil
         systemAudioSilentSince = nil

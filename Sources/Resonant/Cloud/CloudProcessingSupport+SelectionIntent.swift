@@ -41,6 +41,9 @@ extension CloudProcessingSupport {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         guard !normalized.isEmpty else { return .replace(reason: "empty") }
+        guard SelectionTransformSupport.hasTransformableSelectedText(selectedText) else {
+            return .replace(reason: "empty_selection")
+        }
 
         let command = strippingSpokenCommandLeadIn(normalized)
         if let reason = spokenEditInstructionReason(command, selectedText: selectedText) {

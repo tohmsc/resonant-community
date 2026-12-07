@@ -171,7 +171,11 @@ final class MeetingScratchpadWindowController {
         )
 
         guard let appState else { return }
-        let mode: WebMeetingCompanionController.Mode = state.phase == .detecting
+        if appState.hostsMeetingIndicatorInBottomPill && state.phase != .detecting {
+            hideFloatingWindowOnly()
+            return
+        }
+        let mode: WebMeetingCompanionController.Mode = (state.phase == .detecting || state.phase == .error)
             ? .detect
             : (state.userOverrideExpanded == true ? .panel : .dock)
         let webOnClose: () -> Void = { [weak self] in
@@ -209,14 +213,21 @@ final class MeetingScratchpadWindowController {
         } else {
             companionState?.isExpanded = expanded
         }
-        let detecting = companionState?.phase == .detecting
-        webCompanion.setMode(expanded ? .panel : (detecting ? .detect : .dock), animated: animated)
+        if appState?.hostsMeetingIndicatorInBottomPill == true && companionState?.phase != .detecting {
+            return
+        }
+        let showsDetectCard = companionState?.phase == .detecting || companionState?.phase == .error
+        webCompanion.setMode(expanded ? .panel : (showsDetectCard ? .detect : .dock), animated: animated)
     }
 
     /// Re-applies the meeting indicator style to the edge tab (hidden while
     /// the notch carries a recording meeting). The panel and detect card stay.
     func refreshEdgeTabVisibility() {
         webCompanion.refreshTabVisibility()
+    }
+
+    func repositionForDisplayChange() {
+        webCompanion.repositionForDisplayChange()
     }
 
     func hideFloatingWindowOnly() {

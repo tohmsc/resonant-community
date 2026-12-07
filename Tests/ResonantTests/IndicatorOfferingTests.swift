@@ -43,17 +43,80 @@ final class IndicatorOfferingTests: XCTestCase {
 
     func testSettingsRefuseAParkedIndicatorWhileGlassOnly() {
         let settings = SettingsManager.shared
-        let before = (settings.dictationIndicatorStyle, settings.bottomPillLayout, settings.meetingIndicatorStyle)
+        let before = (
+            settings.labsAllIndicatorsEnabled,
+            settings.dictationIndicatorStyle,
+            settings.bottomPillLayout,
+            settings.meetingIndicatorStyle
+        )
         defer {
             IndicatorOffering.glassOnly = false
-            settings.dictationIndicatorStyle = before.0
-            settings.bottomPillLayout = before.1
-            settings.meetingIndicatorStyle = before.2
+            settings.labsAllIndicatorsEnabled = before.0
+            settings.dictationIndicatorStyle = before.1
+            settings.bottomPillLayout = before.2
+            settings.meetingIndicatorStyle = before.3
         }
         IndicatorOffering.glassOnly = true
+        settings.labsAllIndicatorsEnabled = false
         settings.dictationIndicatorStyle = .caretDot
         settings.bottomPillLayout = .classic
         settings.meetingIndicatorStyle = .notch
+        XCTAssertTrue(settings.isGlassOnlyIndicators)
+        XCTAssertEqual(settings.dictationIndicatorStyle, .bottomPill)
+        XCTAssertEqual(settings.bottomPillLayout, .glass)
+        XCTAssertEqual(settings.meetingIndicatorStyle, .screenEdge)
+    }
+
+    func testLabsAllIndicatorsUnlocksEveryStyleAndRevertsWhenDisabled() {
+        let settings = SettingsManager.shared
+        let before = (
+            settings.labsAllIndicatorsEnabled,
+            settings.dictationIndicatorStyle,
+            settings.bottomPillLayout,
+            settings.meetingIndicatorStyle
+        )
+        defer {
+            IndicatorOffering.glassOnly = false
+            settings.labsAllIndicatorsEnabled = before.0
+            settings.dictationIndicatorStyle = before.1
+            settings.bottomPillLayout = before.2
+            settings.meetingIndicatorStyle = before.3
+        }
+
+        IndicatorOffering.glassOnly = true
+        settings.labsAllIndicatorsEnabled = true
+        XCTAssertFalse(settings.isGlassOnlyIndicators)
+        for style in DictationIndicatorStyle.allCases {
+            XCTAssertEqual(
+                IndicatorOffering.dictationStyle(style, labsAllIndicatorsEnabled: true),
+                style
+            )
+            settings.dictationIndicatorStyle = style
+            XCTAssertEqual(settings.dictationIndicatorStyle, style)
+        }
+        for layout in BottomPillLayout.allCases {
+            XCTAssertEqual(
+                IndicatorOffering.pillLayout(layout, labsAllIndicatorsEnabled: true),
+                layout
+            )
+            settings.bottomPillLayout = layout
+            XCTAssertEqual(settings.bottomPillLayout, layout)
+        }
+        for style in MeetingIndicatorStyle.allCases {
+            XCTAssertEqual(
+                IndicatorOffering.meetingStyle(style, labsAllIndicatorsEnabled: true),
+                style
+            )
+            settings.meetingIndicatorStyle = style
+            XCTAssertEqual(settings.meetingIndicatorStyle, style)
+        }
+
+        settings.dictationIndicatorStyle = .caretDot
+        settings.bottomPillLayout = .classic
+        settings.meetingIndicatorStyle = .notch
+
+        settings.labsAllIndicatorsEnabled = false
+        XCTAssertTrue(settings.isGlassOnlyIndicators)
         XCTAssertEqual(settings.dictationIndicatorStyle, .bottomPill)
         XCTAssertEqual(settings.bottomPillLayout, .glass)
         XCTAssertEqual(settings.meetingIndicatorStyle, .screenEdge)

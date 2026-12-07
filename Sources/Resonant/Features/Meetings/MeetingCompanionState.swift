@@ -91,7 +91,9 @@ final class MeetingCompanionState {
     var startedAt: Date?
     var statusDetail: String?
     var audioHealthMessage: String?
+    var audioHealthSubtype: NotchOverlayState.ErrorSubtype? = nil
     var errorMessage: String?
+    var errorSubtype: NotchOverlayState.ErrorSubtype? = nil
     var lastSavedWordCount: Int?
 
     var isVisible: Bool {
@@ -120,7 +122,9 @@ final class MeetingCompanionState {
         startedAt = nil
         statusDetail = continuableMeetingID != nil ? "Rejoined meeting detected" : "Possible meeting detected"
         audioHealthMessage = nil
+        audioHealthSubtype = nil
         errorMessage = nil
+        errorSubtype = nil
         lastSavedWordCount = nil
     }
 
@@ -145,7 +149,9 @@ final class MeetingCompanionState {
         startedAt = Date()
         statusDetail = "Preparing local transcription"
         audioHealthMessage = nil
+        audioHealthSubtype = nil
         errorMessage = nil
+        errorSubtype = nil
         lastSavedWordCount = nil
     }
 
@@ -171,6 +177,7 @@ final class MeetingCompanionState {
         startedAt = session.startedAt
         statusDetail = "Recording locally"
         errorMessage = nil
+        errorSubtype = nil
     }
 
     func markProcessing(title: String?) {
@@ -191,7 +198,9 @@ final class MeetingCompanionState {
         detectedContinuableMeetingTitle = nil
         statusDetail = "Wrapping up meeting"
         audioHealthMessage = nil
+        audioHealthSubtype = nil
         errorMessage = nil
+        errorSubtype = nil
     }
 
     func markSaved(wordCount: Int) {
@@ -206,10 +215,12 @@ final class MeetingCompanionState {
         statusDetail = "Meeting saved"
         lastSavedWordCount = wordCount
         audioHealthMessage = nil
+        audioHealthSubtype = nil
         errorMessage = nil
+        errorSubtype = nil
     }
 
-    func markError(_ message: String) {
+    func markError(_ message: String, subtype: NotchOverlayState.ErrorSubtype? = nil) {
         phase = .error
         if let userOverrideExpanded {
             isExpanded = userOverrideExpanded
@@ -225,11 +236,15 @@ final class MeetingCompanionState {
         statusDetail = "Meeting could not start"
         errorMessage = message.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? "Something went wrong."
+        errorSubtype = subtype
         audioHealthMessage = nil
+        audioHealthSubtype = nil
     }
 
-    func updateAudioHealth(_ message: String?) {
-        audioHealthMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    func updateAudioHealth(_ message: String?, subtype: NotchOverlayState.ErrorSubtype? = nil) {
+        let cleaned = message?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        audioHealthMessage = cleaned
+        audioHealthSubtype = cleaned == nil ? nil : subtype
     }
 
     func applyUserExpandedChoice(_ expanded: Bool) {
@@ -273,7 +288,9 @@ final class MeetingCompanionState {
         detectedContinuableMeetingTitle = nil
         statusDetail = nil
         audioHealthMessage = nil
+        audioHealthSubtype = nil
         errorMessage = nil
+        errorSubtype = nil
         lastSavedWordCount = nil
     }
 

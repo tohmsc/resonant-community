@@ -432,14 +432,18 @@ final class MicroDictationIndicatorController {
             let orbLayout: GlassOrbLayout? = style == .glassOrb
                 ? GlassOrbLayout(size: settings.glassOrbSize, position: settings.glassOrbPosition)
                 : nil
+            let pinnedChanged = (lastPinnedDisplayId != pinnedDisplayId)
             let needsReposition = !wasVisible
                 || styleChanged
-                || lastPinnedDisplayId != pinnedDisplayId
+                || pinnedChanged
                 || screenSnapshotsCache.currentValue == nil
                 || (orbLayout != nil && orbLayout != lastGlassOrbLayout)
             if needsReposition, orbDrag == nil {
                 lastPinnedDisplayId = pinnedDisplayId
                 lastGlassOrbLayout = orbLayout
+                if pinnedChanged && style.tracksDynamicAnchor {
+                    anchorTracker.invalidate()
+                }
                 repositionPanel(panel, style: style)
             }
 
@@ -579,6 +583,10 @@ final class MicroDictationIndicatorController {
         let screens = screenSnapshotsCache.value(for: true)
         let size = currentPanelSize
         let mouseLocation = NSEvent.mouseLocation
+        let pinnedScreen = MicroIndicatorAnchorResolver.resolvePinnedScreen(
+            pinnedDisplayId: settings.pinnedDisplayId,
+            screens: screens
+        )
         let targetScreen = MicroIndicatorAnchorResolver.resolveTargetScreen(
             pinnedDisplayId: settings.pinnedDisplayId,
             screens: screens,
@@ -593,14 +601,16 @@ final class MicroDictationIndicatorController {
                 pointer: mouseLocation,
                 panelSize: size,
                 screens: screens,
-                fallbackScreen: targetScreen
+                fallbackScreen: targetScreen,
+                pinnedScreen: pinnedScreen
             )?.origin
         case .windowCornerPip:
             origin = MicroIndicatorAnchorResolver.resolvedWindowCornerPipOrigin(
                 windowAppKitRect: read.windowRect,
                 panelSize: size,
                 screens: screens,
-                fallbackScreen: targetScreen
+                fallbackScreen: targetScreen,
+                pinnedScreen: pinnedScreen
             )
         case .notch, .bottomPill, .glassOrb, .bezelSlit, .menuBarGlyph, .leftMarginSliver, .cornerChamfer:
             origin = nil
@@ -954,7 +964,11 @@ final class MicroDictationIndicatorController {
         orbDrag = drag
 
         let screens = screenSnapshotsCache.value(for: true)
-        guard let visibleFrame = (screens.first(where: { $0.frame.contains(mouse) }) ?? screens.first)?.visibleFrame else { return }
+        guard let visibleFrame = MicroIndicatorAnchorResolver.resolveTargetScreen(
+            pinnedDisplayId: settings.pinnedDisplayId,
+            screens: screens,
+            mouseLocation: mouse
+        )?.visibleFrame else { return }
         let origin = GlassOrbGeometry.clampedDragOrigin(
             CGPoint(x: drag.startOrigin.x + dx, y: drag.startOrigin.y + dy),
             panelSize: panel.frame.size,
@@ -974,7 +988,11 @@ final class MicroDictationIndicatorController {
 
         let screens = screenSnapshotsCache.value(for: true)
         let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
-        guard let visibleFrame = (screens.first(where: { $0.frame.contains(center) }) ?? screens.first)?.visibleFrame else { return }
+        guard let visibleFrame = MicroIndicatorAnchorResolver.resolveTargetScreen(
+            pinnedDisplayId: settings.pinnedDisplayId,
+            screens: screens,
+            mouseLocation: center
+        )?.visibleFrame else { return }
         let size = panel.frame.size
         let travel = GlassOrbGeometry.travelRect(panelSize: size, visibleFrame: visibleFrame)
         let snapped = GlassOrbGeometry.snapped(

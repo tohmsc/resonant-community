@@ -1,27 +1,23 @@
 import { MCPSetupContent } from "../components/MCPModal";
-import { Icons } from "../components/Icons";
 import "../screens.css";
 import { thisDevice } from "../platform";
 
-/** Settings › AI apps (MCP): every AI app on this Mac that can search your
- *  Resonant history over MCP. */
-export function AIAppsScreen({ onBack }: { onBack?: () => void } = {}) {
+/** Settings › AI › Connect AI apps (MCP): every AI app on this device that can
+ *  search your Resonant history over MCP. `?settings=mcp`, `nav.open` "ai-apps"
+ *  and the MCP pill in the top bar land here (`#sec-ai-apps`). */
+export function AIAppsSection() {
   return (
-    <section className="col set-page mcp-screen">
-      {onBack && (
-        <button className="scr-back" type="button" onClick={onBack}>
-          <Icons.back />
-          Back to Home
-        </button>
-      )}
+    <section className="sl-sec mcp-screen" id="sec-ai-apps" aria-labelledby="sec-ai-apps-h">
       <MCPSetupContent
         active
         title={
-          <div className="mcp-title">
-            <h1>AI apps</h1>
-            <p className="scr-sub">
-              Let them search what you’ve said. Resonant connects locally on {thisDevice()}, but anything an app reads may be sent to its AI servers.
-            </p>
+          <div className="sl-sec-h">
+            <div className="sl-sec-hw">
+              <h2 className="sl-sec-title" id="sec-ai-apps-h">Connect AI apps</h2>
+              <p className="sl-sec-sub">
+                Let Claude, ChatGPT, Cursor and others search what you’ve said. Resonant connects locally on {thisDevice()}, but anything an app reads may be sent to its AI servers.
+              </p>
+            </div>
           </div>
         }
       />

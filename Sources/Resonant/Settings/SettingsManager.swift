@@ -90,6 +90,7 @@ extension Defaults.Keys {
     static let dictationOrbHue           = Key<Double>("dictationOrbHue",         default: 0.60, suite: AppDefaults.suite)
     static let bottomPillLayout          = Key<String>("bottomPillLayout",        default: BottomPillLayout.classic.rawValue, suite: AppDefaults.suite)
     static let glassPillClearGlass       = Key<Bool>("glassPillClearGlass",       default: false, suite: AppDefaults.suite)
+    static let labsAllIndicatorsEnabled  = Key<Bool>("labsAllIndicatorsEnabled",  default: false, suite: AppDefaults.suite)
     static let glassOrbSize              = Key<String>("glassOrbSize",            default: GlassOrbSize.medium.rawValue, suite: AppDefaults.suite)
     static let glassOrbTint              = Key<String>("glassOrbTint",            default: GlassOrbTint.clear.rawValue, suite: AppDefaults.suite)
     static let glassOrbOpacity           = Key<Double>("glassOrbOpacity",         default: 1.0, suite: AppDefaults.suite)
@@ -127,6 +128,7 @@ extension Defaults.Keys {
     static let meetingEnhancementMode    = Key<String>("meetingEnhancementMode",    default: MeetingEnhancementMode.automatic.rawValue, suite: AppDefaults.suite)
     static let meetingDefaultTemplateID  = Key<String>("meetingDefaultTemplateID",  default: MeetingTemplate.topicsTemplateID, suite: AppDefaults.suite)
     static let meetingAutoOpenEnhancedNotes = Key<Bool>("meetingAutoOpenEnhancedNotes", default: true, suite: AppDefaults.suite)
+    static let meetingAutoOpenFloatingNotes = Key<Bool>("meetingAutoOpenFloatingNotes", default: false, suite: AppDefaults.suite)
     // Where a recording meeting shows itself on this Mac's screen; never synced.
     static let meetingIndicatorStyle     = Key<String>("meetingIndicatorStyle",     default: MeetingIndicatorStyle.defaultStyle.rawValue, suite: AppDefaults.suite)
     static let meetingWebhookURL         = Key<String>("meetingWebhookURL",        default: "", suite: AppDefaults.suite)
@@ -196,6 +198,7 @@ extension Defaults.Keys {
     static let showInDock                = Key<Bool>("showInDock",                default: true,  suite: AppDefaults.suite)
     static let crashDiagnosticsEnabled   = Key<Bool>("crashDiagnosticsEnabled",   default: true, suite: AppDefaults.suite)
     static let analyticsEnabled          = Key<Bool>("analyticsEnabled",          default: true, suite: AppDefaults.suite)
+    static let extendedTelemetryEnabled  = Key<Bool>("extendedTelemetryEnabled",  default: false, suite: AppDefaults.suite)
     static let authToken                 = Key<String?>("authToken",              default: nil, suite: AppDefaults.suite)
     static let userId                    = Key<String?>("userId",                 default: nil, suite: AppDefaults.suite)
     static let userEmail                 = Key<String?>("userEmail",              default: nil, suite: AppDefaults.suite)
@@ -384,6 +387,7 @@ final class SettingsManager {
         "dictationOrbHue",
         "bottomPillLayout",
         "glassPillClearGlass",
+        "labsAllIndicatorsEnabled",
         "glassOrbSize",
         "glassOrbTint",
         "glassOrbOpacity",
@@ -420,6 +424,7 @@ final class SettingsManager {
         "showInDock",
         "crashDiagnosticsEnabled",
         "analyticsEnabled",
+        "extendedTelemetryEnabled",
         "userId",
         "userEmail",
         "userDisplayName",
@@ -450,6 +455,7 @@ final class SettingsManager {
         "meetingEnhancementMode",
         "meetingDefaultTemplateID",
         "meetingAutoOpenEnhancedNotes",
+        "meetingAutoOpenFloatingNotes",
         "meetingIndicatorStyle",
         "meetingWebhookURL",
         "meetingWebhookEnabled",
@@ -574,6 +580,7 @@ final class SettingsManager {
         didSet {
             Defaults[.liveFieldStreamingEnabled] = liveFieldStreamingEnabled
             NotificationCenter.default.post(name: .liveFieldStreamingChanged, object: nil)
+            NotificationCenter.default.post(name: .labsFeatureFlagsChanged, object: nil)
         }
     }
     /// Whether live recognition updates are shown while recording a memo.
@@ -747,7 +754,10 @@ final class SettingsManager {
     var dictationIndicatorStyle: DictationIndicatorStyle {
         didSet {
             // Only the offered indicator can be chosen, whoever asks.
-            let offered = IndicatorOffering.dictationStyle(dictationIndicatorStyle)
+            let offered = IndicatorOffering.dictationStyle(
+                dictationIndicatorStyle,
+                labsAllIndicatorsEnabled: labsAllIndicatorsEnabled
+            )
             guard dictationIndicatorStyle == offered else {
                 dictationIndicatorStyle = offered
                 return
@@ -766,8 +776,11 @@ final class SettingsManager {
     }
     /// Copies the indicator choices to `…BeforeGlass` keys the first time a
     /// glass-only build runs, before anything overwrites them.
-    private static func rememberIndicatorChoicesBeforeGlass(style: String) {
-        guard IndicatorOffering.glassOnly else { return }
+    private static func rememberIndicatorChoicesBeforeGlass(
+        style: String,
+        labsAllIndicatorsEnabled: Bool
+    ) {
+        guard IndicatorOffering.isGlassOnly(labsAllIndicatorsEnabled: labsAllIndicatorsEnabled) else { return }
         let suite = AppDefaults.suite
         guard suite.object(forKey: "indicatorChoicesBeforeGlassSaved") == nil else { return }
         suite.set(style, forKey: "dictationIndicatorStyleBeforeGlass")
@@ -809,7 +822,10 @@ final class SettingsManager {
     /// Bottom Pill sub-option: how much the pill shows while recording.
     var bottomPillLayout: BottomPillLayout {
         didSet {
-            let offered = IndicatorOffering.pillLayout(bottomPillLayout)
+            let offered = IndicatorOffering.pillLayout(
+                bottomPillLayout,
+                labsAllIndicatorsEnabled: labsAllIndicatorsEnabled
+            )
             guard bottomPillLayout == offered else {
                 bottomPillLayout = offered
                 return
@@ -822,7 +838,77 @@ final class SettingsManager {
     /// follows the system appearance, instead of dark glass. Kept on this
     /// Mac only. See `GlassPillFeatureFlag` for what else can turn it on.
     var glassPillClearGlass: Bool {
-        didSet { Defaults[.glassPillClearGlass] = glassPillClearGlass }
+        didSet {
+            Defaults[.glassPillClearGlass] = glassPillClearGlass
+            NotificationCenter.default.post(name: .labsFeatureFlagsChanged, object: nil)
+        }
+    }
+
+    /// Labs beta flag: unlocks all dictation/meeting indicators and pill layouts.
+    /// Off by default; device-local.
+    var labsAllIndicatorsEnabled: Bool {
+        didSet {
+            Defaults[.labsAllIndicatorsEnabled] = labsAllIndicatorsEnabled
+            if isGlassOnlyIndicators {
+                if dictationIndicatorStyle != .bottomPill {
+                    dictationIndicatorStyle = .bottomPill
+                }
+                if bottomPillLayout != .glass {
+                    bottomPillLayout = .glass
+                }
+                if meetingIndicatorStyle != .screenEdge {
+                    meetingIndicatorStyle = .screenEdge
+                }
+            }
+            NotificationCenter.default.post(name: .labsFeatureFlagsChanged, object: nil)
+            NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
+        }
+    }
+
+    var isGlassOnlyIndicators: Bool {
+        IndicatorOffering.isGlassOnly(labsAllIndicatorsEnabled: labsAllIndicatorsEnabled)
+    }
+
+    var hasAnyLabsFeatureEnabled: Bool {
+        labsAllIndicatorsEnabled || glassPillClearGlass || liveFieldStreamingEnabled
+    }
+
+    struct LabsFlagsSnapshot: Equatable, Sendable {
+        let allIndicators: Bool
+        let clearGlassPill: Bool
+        let liveFieldStreaming: Bool
+
+        var anyEnabled: Bool {
+            allIndicators || clearGlassPill || liveFieldStreaming
+        }
+    }
+
+    var currentLabsFlags: LabsFlagsSnapshot {
+        LabsFlagsSnapshot(
+            allIndicators: labsAllIndicatorsEnabled,
+            clearGlassPill: glassPillClearGlass,
+            liveFieldStreaming: liveFieldStreamingEnabled
+        )
+    }
+
+    nonisolated static func shouldAutoEnableExtendedTelemetry(
+        previous: LabsFlagsSnapshot,
+        next: LabsFlagsSnapshot,
+        explicitExtendedTelemetryInPatch: Bool,
+        analyticsEnabled: Bool,
+        hipaaMode: Bool,
+        currentExtendedTelemetry: Bool
+    ) -> Bool {
+        guard !explicitExtendedTelemetryInPatch,
+              !hipaaMode,
+              analyticsEnabled,
+              !currentExtendedTelemetry
+        else {
+            return false
+        }
+        return (!previous.allIndicators && next.allIndicators)
+            || (!previous.clearGlassPill && next.clearGlassPill)
+            || (!previous.liveFieldStreaming && next.liveFieldStreaming)
     }
 
     /// True once the toggle has been used on this Mac. Until then the key
@@ -1129,6 +1215,10 @@ final class SettingsManager {
             if hipaaMode {
                 cloudPersonalizationExamplesEnabled = false
                 Defaults[.cloudPersonalizationExamplesEnabled] = false
+                if extendedTelemetryEnabled {
+                    extendedTelemetryEnabled = false
+                }
+                Defaults[.extendedTelemetryEnabled] = false
             }
             NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
         }
@@ -1284,7 +1374,34 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
         }
     }
-    var analyticsEnabled: Bool           { didSet { Defaults[.analyticsEnabled]         = analyticsEnabled } }
+    var analyticsEnabled: Bool {
+        didSet {
+            Defaults[.analyticsEnabled] = analyticsEnabled
+            if !analyticsEnabled {
+                if extendedTelemetryEnabled {
+                    extendedTelemetryEnabled = false
+                }
+                Defaults[.extendedTelemetryEnabled] = false
+            }
+            NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
+        }
+    }
+    var extendedTelemetryEnabled: Bool {
+        didSet {
+            if hipaaMode || !analyticsEnabled {
+                if extendedTelemetryEnabled {
+                    extendedTelemetryEnabled = false
+                }
+                Defaults[.extendedTelemetryEnabled] = false
+                return
+            }
+            Defaults[.extendedTelemetryEnabled] = extendedTelemetryEnabled
+            NotificationCenter.default.post(name: .sentryDiagnosticsConfigurationChanged, object: nil)
+        }
+    }
+    var effectiveExtendedTelemetryEnabled: Bool {
+        extendedTelemetryEnabled && analyticsEnabled && !hipaaMode
+    }
     var authToken: String? {
         didSet {
             guard !isApplyingHydratedAuthSession else { return }
@@ -1416,11 +1533,20 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
         }
     }
+    var meetingAutoOpenFloatingNotes: Bool {
+        didSet {
+            Defaults[.meetingAutoOpenFloatingNotes] = meetingAutoOpenFloatingNotes
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
     /// Where a recording meeting shows itself: the right-edge tab or the notch.
     /// A display preference for this Mac, so it doesn't roam with the workspace.
     var meetingIndicatorStyle: MeetingIndicatorStyle {
         didSet {
-            let offered = IndicatorOffering.meetingStyle(meetingIndicatorStyle)
+            let offered = IndicatorOffering.meetingStyle(
+                meetingIndicatorStyle,
+                labsAllIndicatorsEnabled: labsAllIndicatorsEnabled
+            )
             guard meetingIndicatorStyle == offered else {
                 meetingIndicatorStyle = offered
                 return
@@ -1695,6 +1821,12 @@ final class SettingsManager {
         self.launchAtLoginAccess = launchAtLoginAccess
         self.keychainAccess = keychainAccess
         let initialHIPAAMode = Defaults[.hipaaMode]
+        let initialAnalyticsEnabled = Defaults[.analyticsEnabled]
+        let initialExtendedTelemetryEnabled = Defaults[.extendedTelemetryEnabled] && initialAnalyticsEnabled && !initialHIPAAMode
+        if Defaults[.extendedTelemetryEnabled] != initialExtendedTelemetryEnabled {
+            Defaults[.extendedTelemetryEnabled] = initialExtendedTelemetryEnabled
+        }
+        let initialLabsAllIndicatorsEnabled = Defaults[.labsAllIndicatorsEnabled]
         let initialCloudPersonalizationExamplesEnabled =
             Self.normalizeStoredCloudPersonalizationExamplesConsent()
         let initialHotkeyTrigger = Self.normalizedHotkeyPrimary(
@@ -1767,6 +1899,7 @@ final class SettingsManager {
 
         notchIdleVisible         = Defaults[.notchIdleVisible]
         notchHidden              = Defaults[.notchHidden]
+        labsAllIndicatorsEnabled = initialLabsAllIndicatorsEnabled
         let storedLegacyAtBottom = AppDefaults.suite.object(forKey: "dictationIndicatorAtBottom") as? Bool
         let storedIndicatorStyleRaw = Defaults[.dictationIndicatorStyle]
         let resolvedIndicatorStyle = Self.resolvedInitialDictationIndicatorStyle(
@@ -1776,14 +1909,21 @@ final class SettingsManager {
         // What you had picked before this version is kept aside, once, so it
         // can come back if the other indicators do.
         Self.rememberIndicatorChoicesBeforeGlass(
-            style: storedIndicatorStyleRaw.isEmpty ? resolvedIndicatorStyle.rawValue : storedIndicatorStyleRaw
+            style: storedIndicatorStyleRaw.isEmpty ? resolvedIndicatorStyle.rawValue : storedIndicatorStyleRaw,
+            labsAllIndicatorsEnabled: initialLabsAllIndicatorsEnabled
         )
-        let offeredIndicatorStyle = IndicatorOffering.dictationStyle(resolvedIndicatorStyle)
+        let offeredIndicatorStyle = IndicatorOffering.dictationStyle(
+            resolvedIndicatorStyle,
+            labsAllIndicatorsEnabled: initialLabsAllIndicatorsEnabled
+        )
         dictationIndicatorStyle = offeredIndicatorStyle
         dictationIndicatorAtBottom = (offeredIndicatorStyle == .bottomPill)
         recoverableDictationIssueNoticesEnabled = Defaults[.recoverableDictationIssueNoticesEnabled]
         dictationOrbHue          = Defaults[.dictationOrbHue]
-        bottomPillLayout         = IndicatorOffering.pillLayout(BottomPillLayout(rawValue: Defaults[.bottomPillLayout]) ?? .classic)
+        bottomPillLayout         = IndicatorOffering.pillLayout(
+            BottomPillLayout(rawValue: Defaults[.bottomPillLayout]) ?? .classic,
+            labsAllIndicatorsEnabled: initialLabsAllIndicatorsEnabled
+        )
         glassPillClearGlass      = Defaults[.glassPillClearGlass]
         glassOrbSize             = GlassOrbSize(rawValue: Defaults[.glassOrbSize]) ?? .medium
         glassOrbTint             = GlassOrbTint(rawValue: Defaults[.glassOrbTint]) ?? .clear
@@ -1832,7 +1972,8 @@ final class SettingsManager {
         launchAtLogin            = Defaults[.launchAtLogin]
         showInDock               = Defaults[.showInDock]
         crashDiagnosticsEnabled  = Defaults[.crashDiagnosticsEnabled]
-        analyticsEnabled         = Defaults[.analyticsEnabled]
+        analyticsEnabled         = initialAnalyticsEnabled
+        extendedTelemetryEnabled = initialExtendedTelemetryEnabled
         authToken                = nil
         cloudAuthToken           = nil
         refreshToken             = nil
@@ -1868,7 +2009,11 @@ final class SettingsManager {
         meetingEnhancementMode   = MeetingEnhancementMode(rawValue: Defaults[.meetingEnhancementMode]) ?? .automatic
         meetingDefaultTemplateID = Defaults[.meetingDefaultTemplateID]
         meetingAutoOpenEnhancedNotes = Defaults[.meetingAutoOpenEnhancedNotes]
-        meetingIndicatorStyle    = IndicatorOffering.meetingStyle(MeetingIndicatorStyle(rawValue: Defaults[.meetingIndicatorStyle]) ?? .defaultStyle)
+        meetingAutoOpenFloatingNotes = Defaults[.meetingAutoOpenFloatingNotes]
+        meetingIndicatorStyle    = IndicatorOffering.meetingStyle(
+            MeetingIndicatorStyle(rawValue: Defaults[.meetingIndicatorStyle]) ?? .defaultStyle,
+            labsAllIndicatorsEnabled: initialLabsAllIndicatorsEnabled
+        )
         meetingWebhookURL        = Defaults[.meetingWebhookURL]
         meetingWebhookEnabled    = Defaults[.meetingWebhookEnabled]
         meetingTranscriptEmailEnabled = Defaults[.meetingTranscriptEmailEnabled]
@@ -1971,6 +2116,7 @@ final class SettingsManager {
         if glassPillClearGlass || hasExplicitGlassPillClearGlassPreference {
             Defaults[.glassPillClearGlass] = glassPillClearGlass
         }
+        Defaults[.labsAllIndicatorsEnabled] = labsAllIndicatorsEnabled
         Defaults[.glassOrbSize] = glassOrbSize.rawValue
         Defaults[.glassOrbTint] = glassOrbTint.rawValue
         Defaults[.glassOrbOpacity] = glassOrbOpacity
@@ -2007,6 +2153,7 @@ final class SettingsManager {
         Defaults[.showInDock] = showInDock
         Defaults[.crashDiagnosticsEnabled] = crashDiagnosticsEnabled
         Defaults[.analyticsEnabled] = analyticsEnabled
+        Defaults[.extendedTelemetryEnabled] = extendedTelemetryEnabled
         Defaults[.userId] = userId
         Defaults[.userEmail] = userEmail
         Defaults[.userDisplayName] = userDisplayName?.trimmedNilIfEmpty
@@ -2038,6 +2185,7 @@ final class SettingsManager {
         Defaults[.meetingEnhancementMode] = meetingEnhancementMode.rawValue
         Defaults[.meetingDefaultTemplateID] = meetingDefaultTemplateID
         Defaults[.meetingAutoOpenEnhancedNotes] = meetingAutoOpenEnhancedNotes
+        Defaults[.meetingAutoOpenFloatingNotes] = meetingAutoOpenFloatingNotes
         Defaults[.meetingIndicatorStyle] = meetingIndicatorStyle.rawValue
         Defaults[.meetingWebhookURL] = meetingWebhookURL
         Defaults[.meetingWebhookEnabled] = meetingWebhookEnabled
@@ -2698,6 +2846,7 @@ private extension String {
 
 extension Notification.Name {
     static let betaTesterEnabledChanged = Notification.Name("betaTesterEnabledChanged")
+    static let labsFeatureFlagsChanged = Notification.Name("labsFeatureFlagsChanged")
     static let showInDockChanged = Notification.Name("showInDockChanged")
     static let hotMicEnabledChanged = Notification.Name("hotMicEnabledChanged")
     static let dispatchEnabledChanged = Notification.Name("dispatchEnabledChanged")

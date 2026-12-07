@@ -73,6 +73,12 @@ pub async fn handle(
             if prev.analytics_enabled != next.analytics_enabled {
                 state.analytics.set_analytics_enabled(next.analytics_enabled);
             }
+            if prev.extended_telemetry_enabled != next.extended_telemetry_enabled {
+                state.analytics.set_extended_telemetry_enabled(
+                    next.extended_telemetry_enabled,
+                    "privacy_settings",
+                );
+            }
             if prev.beta_updates != next.beta_updates {
                 state.analytics.set_beta_tester(next.beta_updates);
             }
@@ -94,6 +100,7 @@ pub async fn handle(
                 || prev.notch_idle_visible != next.notch_idle_visible
                 || (prev.dictation_orb_hue - next.dictation_orb_hue).abs() > 1e-6
                 || prev.meeting_indicator_style != next.meeting_indicator_style
+                || prev.pinned_display_id != next.pinned_display_id
                 || prev.microphone_selection != next.microphone_selection
                 || prev.input_device_uid != next.input_device_uid
                 || prev.follow_system_microphone != next.follow_system_microphone

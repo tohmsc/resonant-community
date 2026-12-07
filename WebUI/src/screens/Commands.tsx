@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Dialog } from "@base-ui/react/dialog";
 import { Switch } from "@base-ui/react/switch";
 import {
@@ -225,7 +226,14 @@ function BotSelect({ value, targets, onChange, label, auto }: {
   );
 }
 
-export function CommandsScreen({ onBack }: { onBack?: () => void }) {
+export function CommandsScreen({
+  onBack,
+  embedded,
+}: {
+  onBack?: () => void;
+  /** Inside Settings › AI: no page header; the less common parts render into `advancedSlot` (AI's Advanced section). */
+  embedded?: { advancedSlot: HTMLElement | null };
+}) {
   const [s, setS] = useState<FullSettings | null>(null);
   const [targets, setTargets] = useState<CommandTarget[]>([]);
   const [webhooks, setWebhooks] = useState<CommandWebhookDTO[]>([]);
@@ -272,9 +280,10 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
 
   const load = useCallback(() => {
     call("settings.full").then((r) => { setS(r); setError(null); }).catch((e) => setError(errorText(e)));
-    call("commands.targets").then(setTargets).catch(() => undefined);
+    call("commands.targets").then((t) => setTargets(Array.isArray(t) ? t : [])).catch(() => undefined);
     call("commands.webhooks.list")
-      .then((list) => {
+      .then((raw) => {
+        const list = Array.isArray(raw) ? raw : [];
         webhooksRef.current = list;
         setWebhooks(list);
       })
@@ -827,796 +836,600 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
       ? "Folder set"
       : null;
 
-  return (
-    <section className="col set-page cmd-page">
-      <SettingsHead
-        title="Commands"
-        count="Experimental"
-        sub="Trigger voice commands with your shortcut and route them to a connected webhook or local app."
-        onBack={onBack}
+  const modeRow = (
+    <div className="set">
+      <div className="cmd-set-lead">
+        <b>Command Mode</b>
+        <div className={"cmd-keys-inline" + (enabled ? "" : " off")}>
+          <Keys verb={hk.verb} keys={hk.commandKeys} size="inline" />
+        </div>
+      </div>
+      <Switch.Root
+        className="sw"
+        checked={enabled}
+        disabled={!s}
+        onCheckedChange={(v) => void update({ aiCommandsEnabled: v })}
+        aria-label="Command Mode"
+      >
+        <Switch.Thumb className="sw-th" />
+      </Switch.Root>
+    </div>
+  );
+  const targetRow = (
+    <div className="set">
+      <div>
+        <b>Default target</b>
+        <small>Used when no spoken prefix or folder rule matches.</small>
+      </div>
+      <BotSelect
+        value={defaultBot}
+        targets={orderedTargets}
+        onChange={(v) => void update({ aiCommandDefaultBotId: v })}
+        label="Default command target"
       />
+    </div>
+  );
+  const replyRow = (
+    <div className="set">
+      <div>
+        <b>When a reply arrives</b>
+        <small>Adaptive shows short replies in the floating pill and opens longer replies with one click.</small>
+      </div>
+      <span className="set-select-wrap">
+        <select
+          className="set-select"
+          aria-label="When a reply arrives"
+          value={s?.aiCommandReplyMode ?? "adaptive"}
+          disabled={!s}
+          onChange={(e) => void update({ aiCommandReplyMode: e.target.value as CommandReplyMode })}
+        >
+          {COMMAND_REPLY_MODE_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>{opt.label}</option>
+          ))}
+        </select>
+        <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+      </span>
+    </div>
+  );
+  const webhooksSection = (
+    <SettingsSection title={embedded ? "Command webhooks" : "Webhooks"} id={embedded ? "sec-command-webhooks" : undefined} action={<><button type="button" className="btn s sm" onClick={() => openNewWebhook("grokbot")}>
+          <Icons.plus />Add
+        </button></>}>
 
-      {error && (
-        <div className="scr-err" role="alert">
-          <span>{error}</span>
-          <button className="btn g sm" type="button" onClick={load}>Retry</button>
+      {pairingError && (
+        <div className="scr-err cmd-pair-err" role="alert">
+          <span>{pairingError}</span>
+          <button type="button" className="btn g sm" onClick={() => setPairingError(null)}>Dismiss</button>
         </div>
       )}
 
-      <div className="set-body">
-        <SettingsSection title="Command mode" description="Hold your shortcut, speak, and Resonant routes it to your agent.">
-          <div className="set">
-            <div className="cmd-set-lead">
-              <b>Command Mode</b>
-              <div className={"cmd-keys-inline" + (enabled ? "" : " off")}>
-                <Keys verb={hk.verb} keys={hk.commandKeys} size="inline" />
-              </div>
-            </div>
-            <Switch.Root
-              className="sw"
-              checked={enabled}
-              disabled={!s}
-              onCheckedChange={(v) => void update({ aiCommandsEnabled: v })}
-              aria-label="Command Mode"
-            >
-              <Switch.Thumb className="sw-th" />
-            </Switch.Root>
-          </div>
-
-          <div className="set">
-            <div>
-              <b>Default target</b>
-              <small>Used when no spoken prefix or folder rule matches.</small>
-            </div>
-            <BotSelect
-              value={defaultBot}
-              targets={orderedTargets}
-              onChange={(v) => void update({ aiCommandDefaultBotId: v })}
-              label="Default command target"
-            />
-          </div>
-
-          <div className="set">
-            <div>
-              <b>When a reply arrives</b>
-              <small>Adaptive shows short replies in the floating pill and opens longer replies with one click.</small>
-            </div>
-            <span className="set-select-wrap">
-              <select
-                className="set-select"
-                aria-label="When a reply arrives"
-                value={s?.aiCommandReplyMode ?? "adaptive"}
-                disabled={!s}
-                onChange={(e) => void update({ aiCommandReplyMode: e.target.value as CommandReplyMode })}
-              >
-                {COMMAND_REPLY_MODE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                ))}
-              </select>
-              <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+      {!editorOpen && (pairingStart || pendingPairing) && (
+        <div className="cmd-pair-banner" role="status">
+          <div className="cmd-pair-banner-text">
+            <span className="cmd-pair-dot" aria-hidden="true" />
+            <span>
+              {pendingPairing
+                ? `Connection received from ${pendingPairing.host ?? pendingPairing.name} — ready to confirm.`
+                : `Waiting for ${WEBHOOK_PRESETS.find((p) => p.id === pairingStart?.preset)?.label ?? "agent"} to finish pairing…`}
             </span>
           </div>
-        </SettingsSection>
+          <div className="wr-link-acts">
+            <button
+              type="button"
+              className="btn s sm"
+              onClick={() => {
+                if (pendingPairing) {
+                  applyPairingPayload(pendingPairing);
+                } else if (pairingStart) {
+                  openNewWebhook(pairingStart.preset);
+                }
+              }}
+            >
+              {pendingPairing ? "Review" : "Reopen"}
+            </button>
+            <button type="button" className="btn g sm" onClick={() => void cancelGuidedPairing()}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
-        <SettingsSection title="Webhooks" action={<><button type="button" className="btn s sm" onClick={() => openNewWebhook("grokbot")}>
-              <Icons.plus />Add
-            </button></>}>
-
-          {pairingError && (
-            <div className="scr-err cmd-pair-err" role="alert">
-              <span>{pairingError}</span>
-              <button type="button" className="btn g sm" onClick={() => setPairingError(null)}>Dismiss</button>
-            </div>
-          )}
-
-          {!editorOpen && (pairingStart || pendingPairing) && (
-            <div className="cmd-pair-banner" role="status">
-              <div className="cmd-pair-banner-text">
-                <span className="cmd-pair-dot" aria-hidden="true" />
-                <span>
-                  {pendingPairing
-                    ? `Connection received from ${pendingPairing.host ?? pendingPairing.name} — ready to confirm.`
-                    : `Waiting for ${WEBHOOK_PRESETS.find((p) => p.id === pairingStart?.preset)?.label ?? "agent"} to finish pairing…`}
+      {webhooks.length === 0 ? (
+        <ul className="cmd-list" aria-label="Connect a webhook">
+          {starters.map((p) => (
+            <li key={p.id} className="cmd-row">
+              <button
+                type="button"
+                className="cmd-starter"
+                onClick={() => openStarterConnect(p.id)}
+              >
+                <span className="cmd-bot-logo">
+                  <BotLogo id={p.id} name={p.label} preset={p.id} size={24} />
                 </span>
-              </div>
-              <div className="wr-link-acts">
-                <button
-                  type="button"
-                  className="btn s sm"
-                  onClick={() => {
-                    if (pendingPairing) {
-                      applyPairingPayload(pendingPairing);
-                    } else if (pairingStart) {
-                      openNewWebhook(pairingStart.preset);
-                    }
-                  }}
-                >
-                  {pendingPairing ? "Review" : "Reopen"}
-                </button>
-                <button type="button" className="btn g sm" onClick={() => void cancelGuidedPairing()}>
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          {webhooks.length === 0 ? (
-            <ul className="cmd-list" aria-label="Connect a webhook">
-              {starters.map((p) => (
-                <li key={p.id} className="cmd-row">
+                <span className="cmd-row-info">
+                  <b>{p.label}</b>
+                  <small>{p.tagline}</small>
+                </span>
+                <span className="btn g sm cmd-starter-cta" aria-hidden="true">Connect</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <ul className="cmd-list" role="radiogroup" aria-label="Connected webhooks">
+          {webhooks.map((w) => {
+            const isDefault = defaultBot === w.id;
+            const cardTest = cardTests[w.id];
+            const isTesting = testingCardId === w.id;
+            return (
+              <li key={w.id} className={"cmd-row" + (!w.enabled ? " disabled" : "")}>
+                <div className="cmd-row-main">
                   <button
                     type="button"
-                    className="cmd-starter"
-                    onClick={() => openStarterConnect(p.id)}
+                    role="radio"
+                    aria-checked={isDefault}
+                    className="cmd-row-select"
+                    onClick={() => void update({ aiCommandDefaultBotId: w.id })}
                   >
                     <span className="cmd-bot-logo">
-                      <BotLogo id={p.id} name={p.label} preset={p.id} size={24} />
+                      <BotLogo id={w.id} name={w.name} preset={w.preset} size={24} />
                     </span>
                     <span className="cmd-row-info">
-                      <b>{p.label}</b>
-                      <small>{p.tagline}</small>
+                      <span className="cmd-row-title">
+                        <b>{w.name}</b>
+                        {isDefault && <span className="set-badge on"><span className="set-dot" />Default</span>}
+                        {!w.enabled && <span className="set-badge">Paused</span>}
+                        {w.triggerPrefix && <span className="cmd-wh-pill">“{w.triggerPrefix}, …”</span>}
+                      </span>
+                      <small className="cmd-row-sub">
+                        {w.host || "Invalid URL"} · {AUTH_LABEL[w.authMode]} · {w.hasSecret ? "Key saved" : (w.authMode === "none" ? "URL token" : "Key missing")}
+                      </small>
                     </span>
-                    <span className="btn g sm cmd-starter-cta" aria-hidden="true">Connect</span>
                   </button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <ul className="cmd-list" role="radiogroup" aria-label="Connected webhooks">
-              {webhooks.map((w) => {
-                const isDefault = defaultBot === w.id;
-                const cardTest = cardTests[w.id];
-                const isTesting = testingCardId === w.id;
-                return (
-                  <li key={w.id} className={"cmd-row" + (!w.enabled ? " disabled" : "")}>
-                    <div className="cmd-row-main">
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={isDefault}
-                        className="cmd-row-select"
-                        onClick={() => void update({ aiCommandDefaultBotId: w.id })}
-                      >
-                        <span className="cmd-bot-logo">
-                          <BotLogo id={w.id} name={w.name} preset={w.preset} size={24} />
-                        </span>
-                        <span className="cmd-row-info">
-                          <span className="cmd-row-title">
-                            <b>{w.name}</b>
-                            {isDefault && <span className="set-badge on"><span className="set-dot" />Default</span>}
-                            {!w.enabled && <span className="set-badge">Paused</span>}
-                            {w.triggerPrefix && <span className="cmd-wh-pill">“{w.triggerPrefix}, …”</span>}
-                          </span>
-                          <small className="cmd-row-sub">
-                            {w.host || "Invalid URL"} · {AUTH_LABEL[w.authMode]} · {w.hasSecret ? "Key saved" : (w.authMode === "none" ? "URL token" : "Key missing")}
-                          </small>
-                        </span>
-                      </button>
-                      <div className="cmd-row-acts">
-                        <button
-                          type="button"
-                          className="btn g sm"
-                          disabled={Boolean(testingCardId)}
-                          onClick={() => void testSavedWebhook(w)}
-                        >
-                          {isTesting ? "Testing…" : "Test"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn g sm"
-                          onClick={() => openEditWebhook(w)}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          className="btn g sm icon cmd-rm"
-                          aria-label={`Delete ${w.name}`}
-                          onClick={() => void deleteWebhook(w)}
-                        >
-                          <Icons.trash />
-                        </button>
-                      </div>
-                    </div>
-                    {cardTest && (
-                      <div className={"cmd-wh-status " + (cardTest.ok ? "ok" : "err")} role="status">
-                        <span>{cardTest.ok ? "✓ " : ""}{cardTest.message} ({cardTest.latencyMs} ms)</span>
-                        {cardTest.responsePreview && <span className="cmd-wh-preview">{cardTest.responsePreview}</span>}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </SettingsSection>
-
-        <SettingsSection title="Advanced" description="Workspace folder, folder rules, and a test run." bare>
-        <details className="set-card cmd-more">
-          <summary className="cmd-more-sum">
-            <span>Workspace, folder rules &amp; test</span>
-            <span className="cmd-more-right">
-              {moreSummaryHint && <span className="cmd-more-hint">{moreSummaryHint}</span>}
-              <span className="cmd-more-chev" aria-hidden="true"><Icons.chevDown /></span>
-            </span>
-          </summary>
-
-          <div className="cmd-more-body">
-            <div className="set">
-              <div>
-                <b>Default folder</b>
-                <small>{defaultFolder ? folderDisplay(defaultFolder).short : "No default folder selected."}</small>
-              </div>
-              <div className="wr-link-acts">
-                <button type="button" className="btn s sm" disabled={!s} onClick={async () => { const p = await pick(); if (p) void update({ aiCommandDefaultFolder: p }); }}>
-                  Browse…
-                </button>
-                {defaultFolder && (
-                  <button type="button" className="btn g sm" onClick={() => void update({ aiCommandDefaultFolder: "" })}>Clear</button>
-                )}
-              </div>
-            </div>
-
-            <div className="cmd-sub">
-              <span className="eyebrow">Folder rules</span>
-              {bindings.length > 0 && (
-                <ul className="cmd-rules">
-                  {bindings.map((b) => (
-                    <li className="cmd-rule" key={b.id}>
-                      <button
-                        type="button"
-                        className="cmd-folder btn-like"
-                        aria-label={`Change folder ${folderDisplay(b.folderPath).short}`}
-                        onClick={async () => { const p = await pick(); if (p) void update({ aiCommandFolderBindings: updateBinding(bindings, b.id, { folderPath: p }) }); }}
-                      >
-                        <Icons.folder /><span>{folderDisplay(b.folderPath).short}</span>
-                      </button>
-                      <span className="cmd-arrow" aria-hidden="true"><Icons.chev /></span>
-                      <BotSelect
-                        label={`Target for ${folderDisplay(b.folderPath).name}`}
-                        value={b.botId}
-                        targets={orderedTargets}
-                        onChange={(v) => void update({ aiCommandFolderBindings: updateBinding(bindings, b.id, { botId: v }) })}
-                      />
-                      <button
-                        type="button"
-                        className="btn g sm icon cmd-rm"
-                        aria-label={`Remove rule for ${folderDisplay(b.folderPath).name}`}
-                        onClick={() => void update({ aiCommandFolderBindings: removeBinding(bindings, b.id) })}
-                      >
-                        <Icons.trash />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {newRuleFolder ? (
-                <div className="cmd-rule new">
-                  <span className="cmd-folder"><Icons.folder /><span>{folderDisplay(newRuleFolder).short}</span></span>
-                  <span className="cmd-arrow" aria-hidden="true"><Icons.chev /></span>
-                  <BotSelect label="Target for new rule" value={newRuleBot} targets={orderedTargets} onChange={setNewRuleBot} auto="Choose a target…" />
-                  <span className="cmd-rule-acts">
-                    <button
-                      type="button"
-                      className="btn p sm"
-                      disabled={!newRuleBot}
-                      onClick={() => {
-                        void update({ aiCommandFolderBindings: addBinding(bindings, newRuleFolder, newRuleBot) });
-                        setNewRuleFolder(null);
-                        setNewRuleBot("");
-                      }}
-                    >
-                      Add
-                    </button>
-                    <button type="button" className="btn g sm" onClick={() => { setNewRuleFolder(null); setNewRuleBot(""); }}>Cancel</button>
-                  </span>
-                </div>
-              ) : (
-                <div className="cmd-add">
-                  <button
-                    type="button"
-                    className="btn s sm"
-                    disabled={!s}
-                    onClick={async () => { const p = await pick(); if (p) { setNewRuleFolder(p); setNewRuleBot(defaultBot); } }}
-                  >
-                    <Icons.plus />Add folder rule…
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="cmd-sub">
-              <span className="eyebrow">Try a command</span>
-              <form className="cmd-test" onSubmit={(e) => { e.preventDefault(); void run(); }}>
-                <input
-                  className="ai-input cmd-test-in"
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder={webhooks.some((w) => w.triggerPrefix) ? `Try “${webhooks.find((w) => w.triggerPrefix)?.triggerPrefix}, summarize my inbox”` : "Summarize the uncommitted changes in this repo"}
-                  aria-label="Command to send"
-                />
-                <BotSelect label="Send to" value={testBot} targets={orderedTargets} onChange={setTestBot} auto="Auto" />
-                <button type="submit" className="btn p sm" disabled={!prompt.trim() || running}>
-                  {running ? "Sending…" : "Run"}
-                </button>
-              </form>
-              <div className="cmd-route" role="status">
-                {result ? (
-                  <span className={result.ok ? "cmd-ok" : "cmd-err"}>{result.ok && <Icons.check />}{result.text}</span>
-                ) : (
-                  <>
-                    Routes to{" "}
-                    <span className="cmd-route-bot">
-                      <BotLogo id={route.botId} name={nameOf(route.botId, targets)} preset={routeTarget?.preset} size={14} />
-                      <span>{nameOf(route.botId, targets)}</span>
-                    </span>
-                    {" "}({REASON_LABEL[route.reason]})
-                    {route.strippedPrompt !== undefined && <> · prompt: “{route.strippedPrompt}”</>}
-                  </>
-                )}
-              </div>
-              {result?.replyText && (
-                <div className="cmd-test-reply">
-                  <div className="cmd-test-reply-h">
-                    <span className="eyebrow">Reply</span>
+                  <div className="cmd-row-acts">
                     <button
                       type="button"
                       className="btn g sm"
-                      onClick={() => { void call("clipboard.write", { text: result.replyText! }); }}
+                      disabled={Boolean(testingCardId)}
+                      onClick={() => void testSavedWebhook(w)}
                     >
-                      <Icons.copy />Copy
+                      {isTesting ? "Testing…" : "Test"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn g sm"
+                      onClick={() => openEditWebhook(w)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn g sm icon cmd-rm"
+                      aria-label={`Delete ${w.name}`}
+                      onClick={() => void deleteWebhook(w)}
+                    >
+                      <Icons.trash />
                     </button>
                   </div>
-                  <p className="cmd-test-reply-body">{result.replyText}</p>
-                  {result.steps && result.steps.length > 0 && (
-                    <details className="cmd-test-steps">
-                      <summary>{result.steps.length} step{result.steps.length === 1 ? "" : "s"}</summary>
-                      <ul>
-                        {result.steps.map((st, idx) => <li key={idx}>{st}</li>)}
-                      </ul>
-                    </details>
-                  )}
                 </div>
-              )}
-            </div>
-          </div>
-        </details>
-        </SettingsSection>
+                {cardTest && (
+                  <div className={"cmd-wh-status " + (cardTest.ok ? "ok" : "err")} role="status">
+                    <span>{cardTest.ok ? "✓ " : ""}{cardTest.message} ({cardTest.latencyMs} ms)</span>
+                    {cardTest.responsePreview && <span className="cmd-wh-preview">{cardTest.responsePreview}</span>}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </SettingsSection>
+  );
+  const moreBody = (
+    <div className="cmd-more-body">
+      <div className="set">
+        <div>
+          <b>Default folder</b>
+          <small>{defaultFolder ? folderDisplay(defaultFolder).short : "No default folder selected."}</small>
+        </div>
+        <div className="wr-link-acts">
+          <button type="button" className="btn s sm" disabled={!s} onClick={async () => { const p = await pick(); if (p) void update({ aiCommandDefaultFolder: p }); }}>
+            Browse…
+          </button>
+          {defaultFolder && (
+            <button type="button" className="btn g sm" onClick={() => void update({ aiCommandDefaultFolder: "" })}>Clear</button>
+          )}
+        </div>
       </div>
 
-      <Dialog.Root open={editorOpen} onOpenChange={(open) => { if (!open) closeEditor(); }}>
-        <Dialog.Portal>
-          <Dialog.Backdrop className="scrim" />
-          <Dialog.Popup
-            className="mcp-dlg cmd-dlg"
-            ref={modalRef}
-            initialFocus={(type) => {
-              if (pendingPairing && !connectedSummary && !pendingPairing.hasSecret && draft?.authMode !== "none") {
-                return keyInputRef.current ?? modalRef.current;
-              }
-              return type === "keyboard" ? true : modalRef.current;
-            }}
-          >
-            <div className="mcp-head">
-              <div>
-                <Dialog.Title className="h2 sm">
-                  {connectedSummary
-                    ? `${connectedSummary.name} connected`
-                    : pendingPairing
-                      ? `${draft?.id ? "Update" : "Connect"} ${draft?.name || "agent"}`
-                      : draft?.id
-                        ? `Edit ${draft.name || "webhook"}`
-                        : "Connect an agent"}
-                </Dialog.Title>
-                {connectedSummary ? (
-                  <Dialog.Description className="mcp-sub">
-                    Verified and ready for voice commands.
-                  </Dialog.Description>
-                ) : pendingPairing ? (
-                  <Dialog.Description className="mcp-sub">
-                    {pendingPairing.hasSecret
-                      ? `Ready to verify ${pendingPairing.host ?? "your agent"} and finish setup.`
-                      : draft?.authMode === "none"
-                        ? `Verify ${pendingPairing.host ?? "your agent"} to finish setup.`
-                        : `Paste the Webhook key from ${draft?.name || "your agent"} to verify & connect.`}
-                  </Dialog.Description>
-                ) : activePresetInfo && (
-                  <Dialog.Description className="mcp-sub">{activePresetInfo.hint}</Dialog.Description>
-                )}
-              </div>
-              <Dialog.Close className="btn g sm icon" aria-label="Close">
-                <Icons.x />
-              </Dialog.Close>
-            </div>
-
-            {connectedSummary ? (
-              <div className="cmd-dlg-form">
-                <div className="cmd-connected" role="status">
-                  <div className="cmd-connected-head">
-                    <span className="cmd-connected-badge" aria-hidden="true"><Icons.check /></span>
-                    <BotLogo id={connectedSummary.preset} name={connectedSummary.name} preset={connectedSummary.preset} size={22} />
-                    <div className="cmd-connected-meta">
-                      <b>{connectedSummary.name} connected</b>
-                      <small className="mono">
-                        HTTP {connectedSummary.statusCode ?? 200} · {connectedSummary.latencyMs} ms
-                        {connectedSummary.host ? ` · ${connectedSummary.host}` : ""}
-                      </small>
-                    </div>
-                  </div>
-                  <p className="cmd-connected-note">
-                    We sent a test message to {connectedSummary.name} — check your chat to confirm it arrived.
-                    Hold {hk.commandKeys.join(" + ")} anywhere to dictate a command.
-                  </p>
-                  {connectedRetest && (
-                    <div className={"cmd-wh-status " + (connectedRetest.ok ? "ok" : "err")} role="status">
-                      <span>{connectedRetest.ok ? "✓ " : ""}{connectedRetest.message} ({connectedRetest.latencyMs} ms)</span>
-                      {connectedRetest.responsePreview && <span className="cmd-wh-preview">{connectedRetest.responsePreview}</span>}
-                    </div>
-                  )}
-                </div>
-
-                <div className="dlg-a cmd-dlg-foot">
-                  <button
-                    type="button"
-                    className="btn s sm"
-                    disabled={testingDraft || !connectedSummary.webhookId}
-                    onClick={() => void retestConnectedWebhook()}
-                  >
-                    {testingDraft ? "Sending…" : "Send test again"}
-                  </button>
-                  <button type="button" className="btn p sm" onClick={closeEditor}>
-                    Done
-                  </button>
-                </div>
-              </div>
-            ) : draft && (
-              <form
-                className="cmd-dlg-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (pendingPairing) {
-                    const needsKeyFromClipboard =
-                      !pendingPairing.hasSecret
-                      && draft.authMode !== "none"
-                      && !draft.secret.trim()
-                      && !(editingExisting?.hasSecret && !originChanged && !draft.clearSecret);
-                    if (needsKeyFromClipboard) {
-                      void pasteKeyAndConnect();
-                    } else {
-                      void verifyAndConnect();
-                    }
-                  } else {
-                    void saveWebhook(false);
-                  }
+      <div className="cmd-sub">
+        <span className="eyebrow">Folder rules</span>
+        {bindings.length > 0 && (
+          <ul className="cmd-rules">
+            {bindings.map((b) => (
+              <li className="cmd-rule" key={b.id}>
+                <button
+                  type="button"
+                  className="cmd-folder btn-like"
+                  aria-label={`Change folder ${folderDisplay(b.folderPath).short}`}
+                  onClick={async () => { const p = await pick(); if (p) void update({ aiCommandFolderBindings: updateBinding(bindings, b.id, { folderPath: p }) }); }}
+                >
+                  <Icons.folder /><span>{folderDisplay(b.folderPath).short}</span>
+                </button>
+                <span className="cmd-arrow" aria-hidden="true"><Icons.chev /></span>
+                <BotSelect
+                  label={`Target for ${folderDisplay(b.folderPath).name}`}
+                  value={b.botId}
+                  targets={orderedTargets}
+                  onChange={(v) => void update({ aiCommandFolderBindings: updateBinding(bindings, b.id, { botId: v }) })}
+                />
+                <button
+                  type="button"
+                  className="btn g sm icon cmd-rm"
+                  aria-label={`Remove rule for ${folderDisplay(b.folderPath).name}`}
+                  onClick={() => void update({ aiCommandFolderBindings: removeBinding(bindings, b.id) })}
+                >
+                  <Icons.trash />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {newRuleFolder ? (
+          <div className="cmd-rule new">
+            <span className="cmd-folder"><Icons.folder /><span>{folderDisplay(newRuleFolder).short}</span></span>
+            <span className="cmd-arrow" aria-hidden="true"><Icons.chev /></span>
+            <BotSelect label="Target for new rule" value={newRuleBot} targets={orderedTargets} onChange={setNewRuleBot} auto="Choose a target…" />
+            <span className="cmd-rule-acts">
+              <button
+                type="button"
+                className="btn p sm"
+                disabled={!newRuleBot}
+                onClick={() => {
+                  void update({ aiCommandFolderBindings: addBinding(bindings, newRuleFolder, newRuleBot) });
+                  setNewRuleFolder(null);
+                  setNewRuleBot("");
                 }}
               >
-                {modalError && (
-                  <div className="scr-err cmd-dlg-err" role="alert">
-                    <span>{modalError}</span>
+                Add
+              </button>
+              <button type="button" className="btn g sm" onClick={() => { setNewRuleFolder(null); setNewRuleBot(""); }}>Cancel</button>
+            </span>
+          </div>
+        ) : (
+          <div className="cmd-add">
+            <button
+              type="button"
+              className="btn s sm"
+              disabled={!s}
+              onClick={async () => { const p = await pick(); if (p) { setNewRuleFolder(p); setNewRuleBot(defaultBot); } }}
+            >
+              <Icons.plus />Add folder rule…
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="cmd-sub">
+        <span className="eyebrow">Try a command</span>
+        <form className="cmd-test" onSubmit={(e) => { e.preventDefault(); void run(); }}>
+          <input
+            className="ai-input cmd-test-in"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder={webhooks.some((w) => w.triggerPrefix) ? `Try “${webhooks.find((w) => w.triggerPrefix)?.triggerPrefix}, summarize my inbox”` : "Summarize the uncommitted changes in this repo"}
+            aria-label="Command to send"
+          />
+          <BotSelect label="Send to" value={testBot} targets={orderedTargets} onChange={setTestBot} auto="Auto" />
+          <button type="submit" className="btn p sm" disabled={!prompt.trim() || running}>
+            {running ? "Sending…" : "Run"}
+          </button>
+        </form>
+        <div className="cmd-route" role="status">
+          {result ? (
+            <span className={result.ok ? "cmd-ok" : "cmd-err"}>{result.ok && <Icons.check />}{result.text}</span>
+          ) : (
+            <>
+              Routes to{" "}
+              <span className="cmd-route-bot">
+                <BotLogo id={route.botId} name={nameOf(route.botId, targets)} preset={routeTarget?.preset} size={14} />
+                <span>{nameOf(route.botId, targets)}</span>
+              </span>
+              {" "}({REASON_LABEL[route.reason]})
+              {route.strippedPrompt !== undefined && <> · prompt: “{route.strippedPrompt}”</>}
+            </>
+          )}
+        </div>
+        {result?.replyText && (
+          <div className="cmd-test-reply">
+            <div className="cmd-test-reply-h">
+              <span className="eyebrow">Reply</span>
+              <button
+                type="button"
+                className="btn g sm"
+                onClick={() => { void call("clipboard.write", { text: result.replyText! }); }}
+              >
+                <Icons.copy />Copy
+              </button>
+            </div>
+            <p className="cmd-test-reply-body">{result.replyText}</p>
+            {result.steps && result.steps.length > 0 && (
+              <details className="cmd-test-steps">
+                <summary>{result.steps.length} step{result.steps.length === 1 ? "" : "s"}</summary>
+                <ul>
+                  {result.steps.map((st, idx) => <li key={idx}>{st}</li>)}
+                </ul>
+              </details>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+  const dialog = (
+    <Dialog.Root open={editorOpen} onOpenChange={(open) => { if (!open) closeEditor(); }}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup
+          className="mcp-dlg cmd-dlg"
+          ref={modalRef}
+          initialFocus={(type) => {
+            if (pendingPairing && !connectedSummary && !pendingPairing.hasSecret && draft?.authMode !== "none") {
+              return keyInputRef.current ?? modalRef.current;
+            }
+            return type === "keyboard" ? true : modalRef.current;
+          }}
+        >
+          <div className="mcp-head">
+            <div>
+              <Dialog.Title className="h2 sm">
+                {connectedSummary
+                  ? `${connectedSummary.name} connected`
+                  : pendingPairing
+                    ? `${draft?.id ? "Update" : "Connect"} ${draft?.name || "agent"}`
+                    : draft?.id
+                      ? `Edit ${draft.name || "webhook"}`
+                      : "Connect an agent"}
+              </Dialog.Title>
+              {connectedSummary ? (
+                <Dialog.Description className="mcp-sub">
+                  Verified and ready for voice commands.
+                </Dialog.Description>
+              ) : pendingPairing ? (
+                <Dialog.Description className="mcp-sub">
+                  {pendingPairing.hasSecret
+                    ? `Ready to verify ${pendingPairing.host ?? "your agent"} and finish setup.`
+                    : draft?.authMode === "none"
+                      ? `Verify ${pendingPairing.host ?? "your agent"} to finish setup.`
+                      : `Paste the Webhook key from ${draft?.name || "your agent"} to verify & connect.`}
+                </Dialog.Description>
+              ) : activePresetInfo && (
+                <Dialog.Description className="mcp-sub">{activePresetInfo.hint}</Dialog.Description>
+              )}
+            </div>
+            <Dialog.Close className="btn g sm icon" aria-label="Close">
+              <Icons.x />
+            </Dialog.Close>
+          </div>
+
+          {connectedSummary ? (
+            <div className="cmd-dlg-form">
+              <div className="cmd-connected" role="status">
+                <div className="cmd-connected-head">
+                  <span className="cmd-connected-badge" aria-hidden="true"><Icons.check /></span>
+                  <BotLogo id={connectedSummary.preset} name={connectedSummary.name} preset={connectedSummary.preset} size={22} />
+                  <div className="cmd-connected-meta">
+                    <b>{connectedSummary.name} connected</b>
+                    <small className="mono">
+                      HTTP {connectedSummary.statusCode ?? 200} · {connectedSummary.latencyMs} ms
+                      {connectedSummary.host ? ` · ${connectedSummary.host}` : ""}
+                    </small>
+                  </div>
+                </div>
+                <p className="cmd-connected-note">
+                  We sent a test message to {connectedSummary.name} — check your chat to confirm it arrived.
+                  Hold {hk.commandKeys.join(" + ")} anywhere to dictate a command.
+                </p>
+                {connectedRetest && (
+                  <div className={"cmd-wh-status " + (connectedRetest.ok ? "ok" : "err")} role="status">
+                    <span>{connectedRetest.ok ? "✓ " : ""}{connectedRetest.message} ({connectedRetest.latencyMs} ms)</span>
+                    {connectedRetest.responsePreview && <span className="cmd-wh-preview">{connectedRetest.responsePreview}</span>}
                   </div>
                 )}
+              </div>
 
-                {!pendingPairing && (
-                  <div className="cmd-presets-bar" role="group" aria-label="Webhook preset">
-                    {WEBHOOK_PRESETS.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className={"cmd-preset-pill" + (draft.preset === p.id ? " on" : "")}
-                        onClick={() => switchPreset(p.id)}
-                      >
-                        {(p.id === "grokbot" || p.id === "openclaw") && (
-                          <BotLogo id={p.id} name={p.label} preset={p.id} size={14} />
-                        )}
-                        <span>{p.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
+              <div className="dlg-a cmd-dlg-foot">
+                <button
+                  type="button"
+                  className="btn s sm"
+                  disabled={testingDraft || !connectedSummary.webhookId}
+                  onClick={() => void retestConnectedWebhook()}
+                >
+                  {testingDraft ? "Sending…" : "Send test again"}
+                </button>
+                <button type="button" className="btn p sm" onClick={closeEditor}>
+                  Done
+                </button>
+              </div>
+            </div>
+          ) : draft && (
+            <form
+              className="cmd-dlg-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (pendingPairing) {
+                  const needsKeyFromClipboard =
+                    !pendingPairing.hasSecret
+                    && draft.authMode !== "none"
+                    && !draft.secret.trim()
+                    && !(editingExisting?.hasSecret && !originChanged && !draft.clearSecret);
+                  if (needsKeyFromClipboard) {
+                    void pasteKeyAndConnect();
+                  } else {
+                    void verifyAndConnect();
+                  }
+                } else {
+                  void saveWebhook(false);
+                }
+              }}
+            >
+              {modalError && (
+                <div className="scr-err cmd-dlg-err" role="alert">
+                  <span>{modalError}</span>
+                </div>
+              )}
 
-                {pendingPairing && (
-                  <div className="cmd-pair-confirm">
-                    <div className="cmd-pair-confirm-row">
-                      <span className="cmd-pair-confirm-id">
-                        <BotLogo id={draft.preset} name={draft.name} preset={draft.preset} size={20} />
-                        <span className="cmd-pair-host mono">{pendingPairing.host ?? pendingPairing.url}</span>
-                      </span>
-                      <span className="cmd-wh-tag">
-                        {AUTH_LABEL[draft.authMode]} · {draft.payloadFormat}
-                        {pendingPairing.verifiedSession === false ? " · External link" : ""}
-                      </span>
-                    </div>
-                    <div className="cmd-pair-confirm-key">
-                      {pendingPairing.hasSecret ? (
-                        <span className="cmd-saved-hint">
-                          <Icons.check /> Key captured securely ({pendingPairing.secretHint ?? "saved in memory until connected"})
-                        </span>
-                      ) : draft.authMode === "none" ? (
-                        <span className="cmd-saved-hint">No authentication key needed.</span>
-                      ) : pendingPairing.verifiedSession === false ? (
-                        <span className="cmd-pair-caution">
-                          Opened from an external link — verify {pendingPairing.host ?? draft.url} belongs to {draft.name} before pasting your key.
-                        </span>
-                      ) : (
-                        <span className="cmd-field-hint">
-                          Copy your Webhook key in {draft.name}, then click Paste key &amp; Connect below (or paste it here).
-                        </span>
+              {!pendingPairing && (
+                <div className="cmd-presets-bar" role="group" aria-label="Webhook preset">
+                  {WEBHOOK_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={"cmd-preset-pill" + (draft.preset === p.id ? " on" : "")}
+                      onClick={() => switchPreset(p.id)}
+                    >
+                      {(p.id === "grokbot" || p.id === "openclaw") && (
+                        <BotLogo id={p.id} name={p.label} preset={p.id} size={14} />
                       )}
-                    </div>
-                  </div>
-                )}
+                      <span>{p.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
 
-                {!draft.id && !pendingPairing && (
-                  <div className="cmd-pair-guide">
-                    <div className="cmd-pair-acts">
-                      {(draft.preset === "grokbot" || draft.preset === "openclaw") ? (
-                        <>
-                          <button
-                            type="button"
-                            className="btn p sm"
-                            disabled={pairingStarting}
-                            onClick={() => void startGuidedPairing(draft.preset, "deeplink")}
-                          >
-                            {pairingStarting
-                              ? "Opening…"
-                              : pairingStart?.preset === draft.preset
-                                ? `Open ${activePresetInfo?.label ?? draft.name} again`
-                                : `Open in ${activePresetInfo?.label ?? draft.name}`}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn s sm"
-                            disabled={pairingStarting}
-                            onClick={() => void startGuidedPairing(draft.preset, "copy")}
-                          >
-                            <Icons.copy />Copy instructions
-                          </button>
-                        </>
-                      ) : (
+              {pendingPairing && (
+                <div className="cmd-pair-confirm">
+                  <div className="cmd-pair-confirm-row">
+                    <span className="cmd-pair-confirm-id">
+                      <BotLogo id={draft.preset} name={draft.name} preset={draft.preset} size={20} />
+                      <span className="cmd-pair-host mono">{pendingPairing.host ?? pendingPairing.url}</span>
+                    </span>
+                    <span className="cmd-wh-tag">
+                      {AUTH_LABEL[draft.authMode]} · {draft.payloadFormat}
+                      {pendingPairing.verifiedSession === false ? " · External link" : ""}
+                    </span>
+                  </div>
+                  <div className="cmd-pair-confirm-key">
+                    {pendingPairing.hasSecret ? (
+                      <span className="cmd-saved-hint">
+                        <Icons.check /> Key captured securely ({pendingPairing.secretHint ?? "saved in memory until connected"})
+                      </span>
+                    ) : draft.authMode === "none" ? (
+                      <span className="cmd-saved-hint">No authentication key needed.</span>
+                    ) : pendingPairing.verifiedSession === false ? (
+                      <span className="cmd-pair-caution">
+                        Opened from an external link — verify {pendingPairing.host ?? draft.url} belongs to {draft.name} before pasting your key.
+                      </span>
+                    ) : (
+                      <span className="cmd-field-hint">
+                        Copy your Webhook key in {draft.name}, then click Paste key &amp; Connect below (or paste it here).
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!draft.id && !pendingPairing && (
+                <div className="cmd-pair-guide">
+                  <div className="cmd-pair-acts">
+                    {(draft.preset === "grokbot" || draft.preset === "openclaw") ? (
+                      <>
                         <button
                           type="button"
                           className="btn p sm"
                           disabled={pairingStarting}
+                          onClick={() => void startGuidedPairing(draft.preset, "deeplink")}
+                        >
+                          {pairingStarting
+                            ? "Opening…"
+                            : pairingStart?.preset === draft.preset
+                              ? `Open ${activePresetInfo?.label ?? draft.name} again`
+                              : `Open in ${activePresetInfo?.label ?? draft.name}`}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn s sm"
+                          disabled={pairingStarting}
                           onClick={() => void startGuidedPairing(draft.preset, "copy")}
                         >
-                          <Icons.copy />{pairingStarting ? "Starting…" : "Copy setup instructions"}
+                          <Icons.copy />Copy instructions
                         </button>
-                      )}
-                    </div>
-
-                    {(pairNote || pairingStart) && (
-                      <div className="cmd-pair-wait" role="status">
-                        <span className="cmd-pair-dot" aria-hidden="true" />
-                        <span className="cmd-pair-wait-txt">
-                          {pairNote ?? `Waiting for ${activePresetInfo?.label ?? "agent"} to return setup details…`}
-                        </span>
-                        <button type="button" className="btn g sm" onClick={() => void cancelGuidedPairing()}>
-                          Cancel
-                        </button>
-                      </div>
-                    )}
-
-                    {pairingStart && (
-                      <details className="cmd-wh-adv">
-                        <summary>View setup instructions</summary>
-                        <div className="cmd-wh-adv-body">
-                          <pre className="cmd-pair-pre">{pairingStart.instructions}</pre>
-                        </div>
-                      </details>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn p sm"
+                        disabled={pairingStarting}
+                        onClick={() => void startGuidedPairing(draft.preset, "copy")}
+                      >
+                        <Icons.copy />{pairingStarting ? "Starting…" : "Copy setup instructions"}
+                      </button>
                     )}
                   </div>
-                )}
 
-                {pendingPairing && (
-                  <>
-                    {draft.authMode !== "none" && !pendingPairing.hasSecret && (
-                      <div className="cmd-field">
-                        <div className="cmd-field-label-row">
-                          <span>Webhook key</span>
-                          {editingExisting?.hasSecret && !draft.clearSecret && !originChanged && (
-                            <small className="cmd-saved-hint">
-                              Saved in {byPlatform("Keychain", "Windows Credential Store")}: {editingExisting.secretHint}
-                            </small>
-                          )}
-                        </div>
-                        <div className="wr-link-acts">
-                          <input
-                            ref={keyInputRef}
-                            className="ai-input mono cmd-secret-in"
-                            type={showSecret ? "text" : "password"}
-                            value={draft.secret}
-                            disabled={draft.clearSecret}
-                            onChange={(e) => {
-                              setDraft({ ...draft, secret: e.target.value, clearSecret: false });
-                              setModalError(null);
-                              setDraftTestResult(null);
-                            }}
-                            placeholder={
-                              editingExisting?.hasSecret && !originChanged
-                                ? "Leave blank to keep saved key, or paste a new one"
-                                : "Paste your webhook key"
-                            }
-                          />
-                          <button type="button" className="btn g sm" onClick={() => setShowSecret((v) => !v)}>
-                            {showSecret ? "Hide" : "Show"}
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                  {(pairNote || pairingStart) && (
+                    <div className="cmd-pair-wait" role="status">
+                      <span className="cmd-pair-dot" aria-hidden="true" />
+                      <span className="cmd-pair-wait-txt">
+                        {pairNote ?? `Waiting for ${activePresetInfo?.label ?? "agent"} to return setup details…`}
+                      </span>
+                      <button type="button" className="btn g sm" onClick={() => void cancelGuidedPairing()}>
+                        Cancel
+                      </button>
+                    </div>
+                  )}
 
-                    <details className="cmd-adv">
-                      <summary>Customize name, spoken prefix &amp; settings</summary>
-                      <div className="cmd-adv-body">
-                        <div className="cmd-wh-grid">
-                          <label className="cmd-field">
-                            <span>Name</span>
-                            <input
-                              className="ai-input"
-                              value={draft.name}
-                              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                              placeholder={activePresetInfo?.defaultName ?? "My Agent"}
-                              required
-                            />
-                          </label>
-
-                          <label className="cmd-field">
-                            <span>Spoken prefix (optional)</span>
-                            <input
-                              className="ai-input"
-                              value={draft.triggerPrefix}
-                              onChange={(e) => setDraft({ ...draft, triggerPrefix: e.target.value })}
-                              placeholder="e.g. grok or fig"
-                            />
-                          </label>
-                        </div>
-
-                        <label className="cmd-field">
-                          <span>Webhook URL</span>
-                          <input
-                            className="ai-input mono"
-                            value={draft.url}
-                            aria-invalid={draft.url.trim().length > 0 && !draftUrlCheck?.ok ? "true" : undefined}
-                            onChange={(e) => { setDraft({ ...draft, url: e.target.value }); setDraftTestResult(null); setModalError(null); }}
-                            placeholder={activePresetInfo?.urlPlaceholder ?? "https://..."}
-                            required
-                          />
-                          {draft.url.trim().length > 0 && draftUrlCheck && !draftUrlCheck.ok && (
-                            <small className="cmd-field-err">{draftUrlCheck.error}</small>
-                          )}
-                        </label>
-
-                        {pendingPairing.hasSecret && draft.authMode !== "none" && (
-                          <div className="cmd-field">
-                            <div className="cmd-field-label-row">
-                              <span>Webhook key override (optional)</span>
-                            </div>
-                            <div className="wr-link-acts">
-                              <input
-                                className="ai-input mono cmd-secret-in"
-                                type={showSecret ? "text" : "password"}
-                                value={draft.secret}
-                                onChange={(e) => setDraft({ ...draft, secret: e.target.value, clearSecret: false })}
-                                placeholder="Leave blank to keep captured key"
-                              />
-                              <button type="button" className="btn g sm" onClick={() => setShowSecret((v) => !v)}>
-                                {showSecret ? "Hide" : "Show"}
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        <label className="cmd-check">
-                          <input
-                            type="checkbox"
-                            checked={draft.setAsDefault}
-                            onChange={(e) => setDraft({ ...draft, setAsDefault: e.target.checked })}
-                          />
-                          <span>Use as default for Command Mode ({hk.commandKeys.join(" + ")})</span>
-                        </label>
-
-                        <div className="cmd-wh-grid">
-                          <label className="cmd-field">
-                            <span>Authentication</span>
-                            <span className="set-select-wrap cmd-full-select">
-                              <select
-                                className="set-select"
-                                value={draft.authMode}
-                                onChange={(e) => setDraft({ ...draft, authMode: e.target.value as CommandWebhookAuthMode })}
-                              >
-                                <option value="bearer">Bearer token (Authorization)</option>
-                                <option value="header">Custom header</option>
-                                <option value="hmac">HMAC-SHA256 signature</option>
-                                <option value="none">None (token in URL)</option>
-                              </select>
-                              <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-                            </span>
-                          </label>
-
-                          <label className="cmd-field">
-                            <span>Payload format</span>
-                            <span className="set-select-wrap cmd-full-select">
-                              <select
-                                className="set-select"
-                                value={draft.payloadFormat}
-                                onChange={(e) => setDraft({ ...draft, payloadFormat: e.target.value as CommandWebhookPayloadFormat })}
-                              >
-                                {PAYLOAD_OPTIONS.map((opt) => (
-                                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                              </select>
-                              <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-                            </span>
-                          </label>
-                        </div>
-
-                        {(draft.authMode === "header" || draft.authMode === "hmac") && (
-                          <div className="cmd-wh-grid">
-                            <label className="cmd-field">
-                              <span>{draft.authMode === "hmac" ? "Signature header" : "Header name"}</span>
-                              <input
-                                className="ai-input mono"
-                                value={draft.authHeaderName}
-                                onChange={(e) => setDraft({ ...draft, authHeaderName: e.target.value })}
-                                placeholder={draft.authMode === "hmac" ? "X-Resonant-Signature" : "X-API-Key"}
-                              />
-                            </label>
-                            {draft.authMode === "hmac" && (
-                              <label className="cmd-field">
-                                <span>Signature prefix</span>
-                                <input
-                                  className="ai-input mono"
-                                  value={draft.signaturePrefix}
-                                  onChange={(e) => setDraft({ ...draft, signaturePrefix: e.target.value })}
-                                  placeholder="sha256="
-                                />
-                              </label>
-                            )}
-                          </div>
-                        )}
-
-                        <div className="cmd-wh-toggles">
-                          <label className="cmd-check">
-                            <input
-                              type="checkbox"
-                              checked={draft.includeContext}
-                              onChange={(e) => setDraft({ ...draft, includeContext: e.target.checked })}
-                            />
-                            <span>Include workspace context (folder, active app, selection)</span>
-                          </label>
-                          <label className="cmd-check">
-                            <input
-                              type="checkbox"
-                              checked={draft.enabled}
-                              onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-                            />
-                            <span>Enabled</span>
-                          </label>
-                        </div>
+                  {pairingStart && (
+                    <details className="cmd-wh-adv">
+                      <summary>View setup instructions</summary>
+                      <div className="cmd-wh-adv-body">
+                        <pre className="cmd-pair-pre">{pairingStart.instructions}</pre>
                       </div>
                     </details>
-                  </>
-                )}
+                  )}
+                </div>
+              )}
 
-                {!draft.id && !pendingPairing && (
-                  <details
-                    className="cmd-wh-adv"
-                    open={manualExpanded || Boolean(draft.url.trim())}
-                    onToggle={(e) => setManualExpanded((e.currentTarget as HTMLDetailsElement).open)}
-                  >
-                    <summary>Or paste link, curl, JSON, or enter URL manually</summary>
-                    <div className="cmd-wh-adv-body">
-                      <label className="cmd-field">
-                        <span>Paste link, curl, JSON, or webhook URL</span>
-                        <textarea
-                          className="ai-input mono cmd-snippet-in"
-                          rows={2}
-                          value={snippetText}
-                          onChange={(e) => applyPastedSnippet(e.target.value)}
-                          placeholder="Paste resonant:// link, curl command, JSON, or https://api2.cursor.sh/..."
+              {pendingPairing && (
+                <>
+                  {draft.authMode !== "none" && !pendingPairing.hasSecret && (
+                    <div className="cmd-field">
+                      <div className="cmd-field-label-row">
+                        <span>Webhook key</span>
+                        {editingExisting?.hasSecret && !draft.clearSecret && !originChanged && (
+                          <small className="cmd-saved-hint">
+                            Saved in {byPlatform("Keychain", "Windows Credential Store")}: {editingExisting.secretHint}
+                          </small>
+                        )}
+                      </div>
+                      <div className="wr-link-acts">
+                        <input
+                          ref={keyInputRef}
+                          className="ai-input mono cmd-secret-in"
+                          type={showSecret ? "text" : "password"}
+                          value={draft.secret}
+                          disabled={draft.clearSecret}
+                          onChange={(e) => {
+                            setDraft({ ...draft, secret: e.target.value, clearSecret: false });
+                            setModalError(null);
+                            setDraftTestResult(null);
+                          }}
+                          placeholder={
+                            editingExisting?.hasSecret && !originChanged
+                              ? "Leave blank to keep saved key, or paste a new one"
+                              : "Paste your webhook key"
+                          }
                         />
-                        {snippetError && <small className="cmd-field-err">{snippetError}</small>}
-                      </label>
+                        <button type="button" className="btn g sm" onClick={() => setShowSecret((v) => !v)}>
+                          {showSecret ? "Hide" : "Show"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
+                  <details className="cmd-adv">
+                    <summary>Customize name, spoken prefix &amp; settings</summary>
+                    <div className="cmd-adv-body">
                       <div className="cmd-wh-grid">
                         <label className="cmd-field">
                           <span>Name</span>
@@ -1646,27 +1459,7 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                           className="ai-input mono"
                           value={draft.url}
                           aria-invalid={draft.url.trim().length > 0 && !draftUrlCheck?.ok ? "true" : undefined}
-                          onChange={(e) => {
-                            const nextUrl = e.target.value;
-                            const inferred = inferWebhookPresetFromUrl(nextUrl);
-                            if (inferred && !draft.id && draft.preset !== inferred) {
-                              const presetInfo = WEBHOOK_PRESETS.find((p) => p.id === inferred);
-                              const oldInfo = WEBHOOK_PRESETS.find((p) => p.id === draft.preset);
-                              const keepCustomName = Boolean(draft.name.trim() && oldInfo && draft.name.trim() !== oldInfo.defaultName);
-                              setDraft({
-                                ...draft,
-                                url: nextUrl,
-                                preset: inferred,
-                                name: keepCustomName ? draft.name : (presetInfo?.defaultName ?? draft.name),
-                                authMode: presetInfo?.defaultAuthMode ?? draft.authMode,
-                                payloadFormat: presetInfo?.defaultPayloadFormat ?? draft.payloadFormat,
-                              });
-                            } else {
-                              setDraft({ ...draft, url: nextUrl });
-                            }
-                            setDraftTestResult(null);
-                            setModalError(null);
-                          }}
+                          onChange={(e) => { setDraft({ ...draft, url: e.target.value }); setDraftTestResult(null); setModalError(null); }}
                           placeholder={activePresetInfo?.urlPlaceholder ?? "https://..."}
                           required
                         />
@@ -1675,19 +1468,18 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                         )}
                       </label>
 
-                      {draft.authMode !== "none" && (
+                      {pendingPairing.hasSecret && draft.authMode !== "none" && (
                         <div className="cmd-field">
                           <div className="cmd-field-label-row">
-                            <span>Webhook key</span>
+                            <span>Webhook key override (optional)</span>
                           </div>
                           <div className="wr-link-acts">
                             <input
                               className="ai-input mono cmd-secret-in"
                               type={showSecret ? "text" : "password"}
                               value={draft.secret}
-                              disabled={draft.clearSecret}
                               onChange={(e) => setDraft({ ...draft, secret: e.target.value, clearSecret: false })}
-                              placeholder="Paste your webhook key"
+                              placeholder="Leave blank to keep captured key"
                             />
                             <button type="button" className="btn g sm" onClick={() => setShowSecret((v) => !v)}>
                               {showSecret ? "Hide" : "Show"}
@@ -1705,138 +1497,109 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                         <span>Use as default for Command Mode ({hk.commandKeys.join(" + ")})</span>
                       </label>
 
-                      <details className="cmd-adv">
-                        <summary>Advanced: auth, payload &amp; headers</summary>
-                        <div className="cmd-adv-body">
-                          <div className="cmd-wh-grid">
-                            <label className="cmd-field">
-                              <span>Authentication</span>
-                              <span className="set-select-wrap cmd-full-select">
-                                <select
-                                  className="set-select"
-                                  value={draft.authMode}
-                                  onChange={(e) => setDraft({ ...draft, authMode: e.target.value as CommandWebhookAuthMode })}
-                                >
-                                  <option value="bearer">Bearer token (Authorization)</option>
-                                  <option value="header">Custom header</option>
-                                  <option value="hmac">HMAC-SHA256 signature</option>
-                                  <option value="none">None (token in URL)</option>
-                                </select>
-                                <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-                              </span>
-                            </label>
-
-                            <label className="cmd-field">
-                              <span>Payload format</span>
-                              <span className="set-select-wrap cmd-full-select">
-                                <select
-                                  className="set-select"
-                                  value={draft.payloadFormat}
-                                  onChange={(e) => setDraft({ ...draft, payloadFormat: e.target.value as CommandWebhookPayloadFormat })}
-                                >
-                                  {PAYLOAD_OPTIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                  ))}
-                                </select>
-                                <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-                              </span>
-                            </label>
-                          </div>
-
-                          {(draft.authMode === "header" || draft.authMode === "hmac") && (
-                            <div className="cmd-wh-grid">
-                              <label className="cmd-field">
-                                <span>{draft.authMode === "hmac" ? "Signature header" : "Header name"}</span>
-                                <input
-                                  className="ai-input mono"
-                                  value={draft.authHeaderName}
-                                  onChange={(e) => setDraft({ ...draft, authHeaderName: e.target.value })}
-                                  placeholder={draft.authMode === "hmac" ? "X-Resonant-Signature" : "X-API-Key"}
-                                />
-                              </label>
-                              {draft.authMode === "hmac" && (
-                                <label className="cmd-field">
-                                  <span>Signature prefix</span>
-                                  <input
-                                    className="ai-input mono"
-                                    value={draft.signaturePrefix}
-                                    onChange={(e) => setDraft({ ...draft, signaturePrefix: e.target.value })}
-                                    placeholder="sha256="
-                                  />
-                                </label>
-                              )}
-                            </div>
-                          )}
-
-                          <div className="cmd-wh-headers">
-                            {draft.extraHeaders.map((pair, idx) => (
-                              <div key={idx} className="cmd-wh-header-row">
-                                <input
-                                  className="ai-input mono"
-                                  value={pair.key}
-                                  onChange={(e) => {
-                                    const next = [...draft.extraHeaders];
-                                    next[idx] = { ...pair, key: e.target.value };
-                                    setDraft({ ...draft, extraHeaders: next });
-                                  }}
-                                  placeholder="Header name (e.g. X-Thread-Id)"
-                                />
-                                <input
-                                  className="ai-input mono"
-                                  type="password"
-                                  value={pair.value}
-                                  onChange={(e) => {
-                                    const next = [...draft.extraHeaders];
-                                    next[idx] = { ...pair, value: e.target.value };
-                                    setDraft({ ...draft, extraHeaders: next });
-                                  }}
-                                  placeholder="Value"
-                                />
-                                <button
-                                  type="button"
-                                  className="btn g sm icon cmd-rm"
-                                  aria-label="Remove header"
-                                  onClick={() => setDraft({ ...draft, extraHeaders: draft.extraHeaders.filter((_, i) => i !== idx) })}
-                                >
-                                  <Icons.trash />
-                                </button>
-                              </div>
-                            ))}
-                            <button
-                              type="button"
-                              className="btn s sm"
-                              onClick={() => setDraft({ ...draft, extraHeaders: [...draft.extraHeaders, { key: "", value: "", saved: false }] })}
+                      <div className="cmd-wh-grid">
+                        <label className="cmd-field">
+                          <span>Authentication</span>
+                          <span className="set-select-wrap cmd-full-select">
+                            <select
+                              className="set-select"
+                              value={draft.authMode}
+                              onChange={(e) => setDraft({ ...draft, authMode: e.target.value as CommandWebhookAuthMode })}
                             >
-                              <Icons.plus />Add static header
-                            </button>
-                          </div>
+                              <option value="bearer">Bearer token (Authorization)</option>
+                              <option value="header">Custom header</option>
+                              <option value="hmac">HMAC-SHA256 signature</option>
+                              <option value="none">None (token in URL)</option>
+                            </select>
+                            <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+                          </span>
+                        </label>
 
-                          <div className="cmd-wh-toggles">
-                            <label className="cmd-check">
+                        <label className="cmd-field">
+                          <span>Payload format</span>
+                          <span className="set-select-wrap cmd-full-select">
+                            <select
+                              className="set-select"
+                              value={draft.payloadFormat}
+                              onChange={(e) => setDraft({ ...draft, payloadFormat: e.target.value as CommandWebhookPayloadFormat })}
+                            >
+                              {PAYLOAD_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                            <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+                          </span>
+                        </label>
+                      </div>
+
+                      {(draft.authMode === "header" || draft.authMode === "hmac") && (
+                        <div className="cmd-wh-grid">
+                          <label className="cmd-field">
+                            <span>{draft.authMode === "hmac" ? "Signature header" : "Header name"}</span>
+                            <input
+                              className="ai-input mono"
+                              value={draft.authHeaderName}
+                              onChange={(e) => setDraft({ ...draft, authHeaderName: e.target.value })}
+                              placeholder={draft.authMode === "hmac" ? "X-Resonant-Signature" : "X-API-Key"}
+                            />
+                          </label>
+                          {draft.authMode === "hmac" && (
+                            <label className="cmd-field">
+                              <span>Signature prefix</span>
                               <input
-                                type="checkbox"
-                                checked={draft.includeContext}
-                                onChange={(e) => setDraft({ ...draft, includeContext: e.target.checked })}
+                                className="ai-input mono"
+                                value={draft.signaturePrefix}
+                                onChange={(e) => setDraft({ ...draft, signaturePrefix: e.target.value })}
+                                placeholder="sha256="
                               />
-                              <span>Include workspace context (folder, active app, selection)</span>
                             </label>
-                            <label className="cmd-check">
-                              <input
-                                type="checkbox"
-                                checked={draft.enabled}
-                                onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-                              />
-                              <span>Enabled</span>
-                            </label>
-                          </div>
+                          )}
                         </div>
-                      </details>
+                      )}
+
+                      <div className="cmd-wh-toggles">
+                        <label className="cmd-check">
+                          <input
+                            type="checkbox"
+                            checked={draft.includeContext}
+                            onChange={(e) => setDraft({ ...draft, includeContext: e.target.checked })}
+                          />
+                          <span>Include workspace context (folder, active app, selection)</span>
+                        </label>
+                        <label className="cmd-check">
+                          <input
+                            type="checkbox"
+                            checked={draft.enabled}
+                            onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+                          />
+                          <span>Enabled</span>
+                        </label>
+                      </div>
                     </div>
                   </details>
-                )}
+                </>
+              )}
 
-                {Boolean(draft.id) && !pendingPairing && (
-                  <>
+              {!draft.id && !pendingPairing && (
+                <details
+                  className="cmd-wh-adv"
+                  open={manualExpanded || Boolean(draft.url.trim())}
+                  onToggle={(e) => setManualExpanded((e.currentTarget as HTMLDetailsElement).open)}
+                >
+                  <summary>Or paste link, curl, JSON, or enter URL manually</summary>
+                  <div className="cmd-wh-adv-body">
+                    <label className="cmd-field">
+                      <span>Paste link, curl, JSON, or webhook URL</span>
+                      <textarea
+                        className="ai-input mono cmd-snippet-in"
+                        rows={2}
+                        value={snippetText}
+                        onChange={(e) => applyPastedSnippet(e.target.value)}
+                        placeholder="Paste resonant:// link, curl command, JSON, or https://api2.cursor.sh/..."
+                      />
+                      {snippetError && <small className="cmd-field-err">{snippetError}</small>}
+                    </label>
+
                     <div className="cmd-wh-grid">
                       <label className="cmd-field">
                         <span>Name</span>
@@ -1866,7 +1629,27 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                         className="ai-input mono"
                         value={draft.url}
                         aria-invalid={draft.url.trim().length > 0 && !draftUrlCheck?.ok ? "true" : undefined}
-                        onChange={(e) => { setDraft({ ...draft, url: e.target.value }); setDraftTestResult(null); setModalError(null); }}
+                        onChange={(e) => {
+                          const nextUrl = e.target.value;
+                          const inferred = inferWebhookPresetFromUrl(nextUrl);
+                          if (inferred && !draft.id && draft.preset !== inferred) {
+                            const presetInfo = WEBHOOK_PRESETS.find((p) => p.id === inferred);
+                            const oldInfo = WEBHOOK_PRESETS.find((p) => p.id === draft.preset);
+                            const keepCustomName = Boolean(draft.name.trim() && oldInfo && draft.name.trim() !== oldInfo.defaultName);
+                            setDraft({
+                              ...draft,
+                              url: nextUrl,
+                              preset: inferred,
+                              name: keepCustomName ? draft.name : (presetInfo?.defaultName ?? draft.name),
+                              authMode: presetInfo?.defaultAuthMode ?? draft.authMode,
+                              payloadFormat: presetInfo?.defaultPayloadFormat ?? draft.payloadFormat,
+                            });
+                          } else {
+                            setDraft({ ...draft, url: nextUrl });
+                          }
+                          setDraftTestResult(null);
+                          setModalError(null);
+                        }}
                         placeholder={activePresetInfo?.urlPlaceholder ?? "https://..."}
                         required
                       />
@@ -1879,13 +1662,6 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                       <div className="cmd-field">
                         <div className="cmd-field-label-row">
                           <span>Webhook key</span>
-                          {originChanged && !draft.secret.trim() ? (
-                            <small className="cmd-field-err">Endpoint changed — enter a new key for this host</small>
-                          ) : editingExisting?.hasSecret && !draft.clearSecret && !originChanged ? (
-                            <small className="cmd-saved-hint">
-                              Saved in {byPlatform("Keychain", "Windows Credential Store")}: {editingExisting.secretHint}
-                            </small>
-                          ) : null}
                         </div>
                         <div className="wr-link-acts">
                           <input
@@ -1894,24 +1670,11 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                             value={draft.secret}
                             disabled={draft.clearSecret}
                             onChange={(e) => setDraft({ ...draft, secret: e.target.value, clearSecret: false })}
-                            placeholder={
-                              editingExisting?.hasSecret && !originChanged
-                                ? "Leave blank to keep saved key"
-                                : "Paste your webhook key"
-                            }
+                            placeholder="Paste your webhook key"
                           />
                           <button type="button" className="btn g sm" onClick={() => setShowSecret((v) => !v)}>
                             {showSecret ? "Hide" : "Show"}
                           </button>
-                          {editingExisting?.hasSecret && !originChanged && (
-                            <button
-                              type="button"
-                              className="btn g sm"
-                              onClick={() => setDraft({ ...draft, secret: "", clearSecret: !draft.clearSecret })}
-                            >
-                              {draft.clearSecret ? "Keep key" : "Clear"}
-                            </button>
-                          )}
                         </div>
                       </div>
                     )}
@@ -1994,9 +1757,7 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                               <input
                                 className="ai-input mono"
                                 value={pair.key}
-                                readOnly={Boolean(pair.saved)}
                                 onChange={(e) => {
-                                  if (pair.saved) return;
                                   const next = [...draft.extraHeaders];
                                   next[idx] = { ...pair, key: e.target.value };
                                   setDraft({ ...draft, extraHeaders: next });
@@ -2012,13 +1773,7 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                                   next[idx] = { ...pair, value: e.target.value };
                                   setDraft({ ...draft, extraHeaders: next });
                                 }}
-                                placeholder={
-                                  pair.saved && !originChanged
-                                    ? "Saved — leave blank to keep"
-                                    : pair.saved && originChanged
-                                      ? "Re-enter value for new endpoint"
-                                      : "Value"
-                                }
+                                placeholder="Value"
                               />
                               <button
                                 type="button"
@@ -2059,78 +1814,386 @@ export function CommandsScreen({ onBack }: { onBack?: () => void }) {
                         </div>
                       </div>
                     </details>
-                  </>
-                )}
-
-                {draftTestResult && (
-                  <div className={"cmd-wh-status " + (draftTestResult.ok ? "ok" : "err")} role="status">
-                    <span>{draftTestResult.ok ? "✓ " : ""}{draftTestResult.message} ({draftTestResult.latencyMs} ms)</span>
-                    {draftTestResult.responsePreview && <span className="cmd-wh-preview">{draftTestResult.responsePreview}</span>}
                   </div>
-                )}
+                </details>
+              )}
 
-                <div className="dlg-a cmd-dlg-foot">
-                  {pendingPairing ? (
-                    draftTestResult && !draftTestResult.ok ? (
-                      <button
-                        type="button"
-                        className="btn g sm"
-                        disabled={savingWebhook || verifyingConnect || !draft.name.trim() || !draftUrlCheck?.ok}
-                        onClick={() => void saveWebhook(false)}
-                      >
-                        Save anyway
-                      </button>
-                    ) : <span />
-                  ) : (Boolean(draft.id) || manualExpanded || Boolean(draft.url.trim())) ? (
+              {Boolean(draft.id) && !pendingPairing && (
+                <>
+                  <div className="cmd-wh-grid">
+                    <label className="cmd-field">
+                      <span>Name</span>
+                      <input
+                        className="ai-input"
+                        value={draft.name}
+                        onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                        placeholder={activePresetInfo?.defaultName ?? "My Agent"}
+                        required
+                      />
+                    </label>
+
+                    <label className="cmd-field">
+                      <span>Spoken prefix (optional)</span>
+                      <input
+                        className="ai-input"
+                        value={draft.triggerPrefix}
+                        onChange={(e) => setDraft({ ...draft, triggerPrefix: e.target.value })}
+                        placeholder="e.g. grok or fig"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="cmd-field">
+                    <span>Webhook URL</span>
+                    <input
+                      className="ai-input mono"
+                      value={draft.url}
+                      aria-invalid={draft.url.trim().length > 0 && !draftUrlCheck?.ok ? "true" : undefined}
+                      onChange={(e) => { setDraft({ ...draft, url: e.target.value }); setDraftTestResult(null); setModalError(null); }}
+                      placeholder={activePresetInfo?.urlPlaceholder ?? "https://..."}
+                      required
+                    />
+                    {draft.url.trim().length > 0 && draftUrlCheck && !draftUrlCheck.ok && (
+                      <small className="cmd-field-err">{draftUrlCheck.error}</small>
+                    )}
+                  </label>
+
+                  {draft.authMode !== "none" && (
+                    <div className="cmd-field">
+                      <div className="cmd-field-label-row">
+                        <span>Webhook key</span>
+                        {originChanged && !draft.secret.trim() ? (
+                          <small className="cmd-field-err">Endpoint changed — enter a new key for this host</small>
+                        ) : editingExisting?.hasSecret && !draft.clearSecret && !originChanged ? (
+                          <small className="cmd-saved-hint">
+                            Saved in {byPlatform("Keychain", "Windows Credential Store")}: {editingExisting.secretHint}
+                          </small>
+                        ) : null}
+                      </div>
+                      <div className="wr-link-acts">
+                        <input
+                          className="ai-input mono cmd-secret-in"
+                          type={showSecret ? "text" : "password"}
+                          value={draft.secret}
+                          disabled={draft.clearSecret}
+                          onChange={(e) => setDraft({ ...draft, secret: e.target.value, clearSecret: false })}
+                          placeholder={
+                            editingExisting?.hasSecret && !originChanged
+                              ? "Leave blank to keep saved key"
+                              : "Paste your webhook key"
+                          }
+                        />
+                        <button type="button" className="btn g sm" onClick={() => setShowSecret((v) => !v)}>
+                          {showSecret ? "Hide" : "Show"}
+                        </button>
+                        {editingExisting?.hasSecret && !originChanged && (
+                          <button
+                            type="button"
+                            className="btn g sm"
+                            onClick={() => setDraft({ ...draft, secret: "", clearSecret: !draft.clearSecret })}
+                          >
+                            {draft.clearSecret ? "Keep key" : "Clear"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <label className="cmd-check">
+                    <input
+                      type="checkbox"
+                      checked={draft.setAsDefault}
+                      onChange={(e) => setDraft({ ...draft, setAsDefault: e.target.checked })}
+                    />
+                    <span>Use as default for Command Mode ({hk.commandKeys.join(" + ")})</span>
+                  </label>
+
+                  <details className="cmd-adv">
+                    <summary>Advanced: auth, payload &amp; headers</summary>
+                    <div className="cmd-adv-body">
+                      <div className="cmd-wh-grid">
+                        <label className="cmd-field">
+                          <span>Authentication</span>
+                          <span className="set-select-wrap cmd-full-select">
+                            <select
+                              className="set-select"
+                              value={draft.authMode}
+                              onChange={(e) => setDraft({ ...draft, authMode: e.target.value as CommandWebhookAuthMode })}
+                            >
+                              <option value="bearer">Bearer token (Authorization)</option>
+                              <option value="header">Custom header</option>
+                              <option value="hmac">HMAC-SHA256 signature</option>
+                              <option value="none">None (token in URL)</option>
+                            </select>
+                            <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+                          </span>
+                        </label>
+
+                        <label className="cmd-field">
+                          <span>Payload format</span>
+                          <span className="set-select-wrap cmd-full-select">
+                            <select
+                              className="set-select"
+                              value={draft.payloadFormat}
+                              onChange={(e) => setDraft({ ...draft, payloadFormat: e.target.value as CommandWebhookPayloadFormat })}
+                            >
+                              {PAYLOAD_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                            <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+                          </span>
+                        </label>
+                      </div>
+
+                      {(draft.authMode === "header" || draft.authMode === "hmac") && (
+                        <div className="cmd-wh-grid">
+                          <label className="cmd-field">
+                            <span>{draft.authMode === "hmac" ? "Signature header" : "Header name"}</span>
+                            <input
+                              className="ai-input mono"
+                              value={draft.authHeaderName}
+                              onChange={(e) => setDraft({ ...draft, authHeaderName: e.target.value })}
+                              placeholder={draft.authMode === "hmac" ? "X-Resonant-Signature" : "X-API-Key"}
+                            />
+                          </label>
+                          {draft.authMode === "hmac" && (
+                            <label className="cmd-field">
+                              <span>Signature prefix</span>
+                              <input
+                                className="ai-input mono"
+                                value={draft.signaturePrefix}
+                                onChange={(e) => setDraft({ ...draft, signaturePrefix: e.target.value })}
+                                placeholder="sha256="
+                              />
+                            </label>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="cmd-wh-headers">
+                        {draft.extraHeaders.map((pair, idx) => (
+                          <div key={idx} className="cmd-wh-header-row">
+                            <input
+                              className="ai-input mono"
+                              value={pair.key}
+                              readOnly={Boolean(pair.saved)}
+                              onChange={(e) => {
+                                if (pair.saved) return;
+                                const next = [...draft.extraHeaders];
+                                next[idx] = { ...pair, key: e.target.value };
+                                setDraft({ ...draft, extraHeaders: next });
+                              }}
+                              placeholder="Header name (e.g. X-Thread-Id)"
+                            />
+                            <input
+                              className="ai-input mono"
+                              type="password"
+                              value={pair.value}
+                              onChange={(e) => {
+                                const next = [...draft.extraHeaders];
+                                next[idx] = { ...pair, value: e.target.value };
+                                setDraft({ ...draft, extraHeaders: next });
+                              }}
+                              placeholder={
+                                pair.saved && !originChanged
+                                  ? "Saved — leave blank to keep"
+                                  : pair.saved && originChanged
+                                    ? "Re-enter value for new endpoint"
+                                    : "Value"
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn g sm icon cmd-rm"
+                              aria-label="Remove header"
+                              onClick={() => setDraft({ ...draft, extraHeaders: draft.extraHeaders.filter((_, i) => i !== idx) })}
+                            >
+                              <Icons.trash />
+                            </button>
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          className="btn s sm"
+                          onClick={() => setDraft({ ...draft, extraHeaders: [...draft.extraHeaders, { key: "", value: "", saved: false }] })}
+                        >
+                          <Icons.plus />Add static header
+                        </button>
+                      </div>
+
+                      <div className="cmd-wh-toggles">
+                        <label className="cmd-check">
+                          <input
+                            type="checkbox"
+                            checked={draft.includeContext}
+                            onChange={(e) => setDraft({ ...draft, includeContext: e.target.checked })}
+                          />
+                          <span>Include workspace context (folder, active app, selection)</span>
+                        </label>
+                        <label className="cmd-check">
+                          <input
+                            type="checkbox"
+                            checked={draft.enabled}
+                            onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+                          />
+                          <span>Enabled</span>
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+                </>
+              )}
+
+              {draftTestResult && (
+                <div className={"cmd-wh-status " + (draftTestResult.ok ? "ok" : "err")} role="status">
+                  <span>{draftTestResult.ok ? "✓ " : ""}{draftTestResult.message} ({draftTestResult.latencyMs} ms)</span>
+                  {draftTestResult.responsePreview && <span className="cmd-wh-preview">{draftTestResult.responsePreview}</span>}
+                </div>
+              )}
+
+              <div className="dlg-a cmd-dlg-foot">
+                {pendingPairing ? (
+                  draftTestResult && !draftTestResult.ok ? (
                     <button
                       type="button"
-                      className="btn s sm"
-                      disabled={testingDraft || !draft.url.trim()}
-                      onClick={() => void testDraftWebhook()}
+                      className="btn g sm"
+                      disabled={savingWebhook || verifyingConnect || !draft.name.trim() || !draftUrlCheck?.ok}
+                      onClick={() => void saveWebhook(false)}
                     >
-                      {testingDraft ? "Testing…" : "Test"}
+                      Save anyway
                     </button>
-                  ) : <span />}
+                  ) : <span />
+                ) : (Boolean(draft.id) || manualExpanded || Boolean(draft.url.trim())) ? (
+                  <button
+                    type="button"
+                    className="btn s sm"
+                    disabled={testingDraft || !draft.url.trim()}
+                    onClick={() => void testDraftWebhook()}
+                  >
+                    {testingDraft ? "Testing…" : "Test"}
+                  </button>
+                ) : <span />}
 
-                  <div className="wr-link-acts">
-                    <button type="button" className="btn g sm" onClick={closeEditor}>Cancel</button>
-                    {pendingPairing ? (
-                      !pendingPairing.hasSecret
-                      && draft.authMode !== "none"
-                      && !draft.secret.trim()
-                      && !(editingExisting?.hasSecret && !originChanged && !draft.clearSecret) ? (
-                        <button
-                          type="submit"
-                          className="btn p sm"
-                          disabled={verifyingConnect || savingWebhook || !draft.name.trim() || !draftUrlCheck?.ok}
-                        >
-                          {verifyingConnect ? "Connecting…" : "Paste key & Connect"}
-                        </button>
-                      ) : (
-                        <button
-                          type="submit"
-                          className="btn p sm"
-                          disabled={verifyingConnect || savingWebhook || !draft.name.trim() || !draftUrlCheck?.ok || needsNewSecretForEndpoint}
-                        >
-                          {verifyingConnect ? "Verifying…" : "Verify & Connect"}
-                        </button>
-                      )
-                    ) : (Boolean(draft.id) || manualExpanded || Boolean(draft.url.trim())) ? (
+                <div className="wr-link-acts">
+                  <button type="button" className="btn g sm" onClick={closeEditor}>Cancel</button>
+                  {pendingPairing ? (
+                    !pendingPairing.hasSecret
+                    && draft.authMode !== "none"
+                    && !draft.secret.trim()
+                    && !(editingExisting?.hasSecret && !originChanged && !draft.clearSecret) ? (
                       <button
                         type="submit"
                         className="btn p sm"
-                        disabled={savingWebhook || !draft.name.trim() || !draftUrlCheck?.ok || needsNewSecretForEndpoint}
+                        disabled={verifyingConnect || savingWebhook || !draft.name.trim() || !draftUrlCheck?.ok}
                       >
-                        {savingWebhook ? "Saving…" : "Save"}
+                        {verifyingConnect ? "Connecting…" : "Paste key & Connect"}
                       </button>
-                    ) : null}
-                  </div>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="btn p sm"
+                        disabled={verifyingConnect || savingWebhook || !draft.name.trim() || !draftUrlCheck?.ok || needsNewSecretForEndpoint}
+                      >
+                        {verifyingConnect ? "Verifying…" : "Verify & Connect"}
+                      </button>
+                    )
+                  ) : (Boolean(draft.id) || manualExpanded || Boolean(draft.url.trim())) ? (
+                    <button
+                      type="submit"
+                      className="btn p sm"
+                      disabled={savingWebhook || !draft.name.trim() || !draftUrlCheck?.ok || needsNewSecretForEndpoint}
+                    >
+                      {savingWebhook ? "Saving…" : "Save"}
+                    </button>
+                  ) : null}
                 </div>
-              </form>
-            )}
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+              </div>
+            </form>
+          )}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+
+  if (embedded) {
+    // Settings › AI: the switch and default target on the page; replies,
+    // webhooks, folder rules and the test run inside the page's Advanced.
+    return (
+      <>
+        <SettingsSection
+          id="sec-voice-commands"
+          title="Voice commands"
+          description="Hold your command shortcut, speak, and Resonant routes it to your agent."
+        >
+          {modeRow}
+          {targetRow}
+        </SettingsSection>
+        {error && (
+          <div className="scr-err" role="alert">
+            <span>{error}</span>
+            <button className="btn g sm" type="button" onClick={load}>Retry</button>
+          </div>
+        )}
+        {embedded.advancedSlot && createPortal(
+          <>
+            <SettingsSection id="sec-command-replies" title="Command replies">
+              {replyRow}
+            </SettingsSection>
+            {webhooksSection}
+            <SettingsSection id="sec-command-more" title="Folder rules &amp; test run" description="Workspace folder, folder rules, and a test run.">
+              {moreBody}
+            </SettingsSection>
+          </>,
+          embedded.advancedSlot,
+        )}
+        {dialog}
+      </>
+    );
+  }
+
+
+  return (
+    <section className="col set-page cmd-page">
+      <SettingsHead
+        title="Commands"
+        count="Experimental"
+        sub="Trigger voice commands with your shortcut and route them to a connected webhook or local app."
+        onBack={onBack}
+      />
+
+      {error && (
+        <div className="scr-err" role="alert">
+          <span>{error}</span>
+          <button className="btn g sm" type="button" onClick={load}>Retry</button>
+        </div>
+      )}
+
+      <div className="set-body">
+        <SettingsSection title="Command mode" description="Hold your shortcut, speak, and Resonant routes it to your agent.">
+          {modeRow}
+          {targetRow}
+          {replyRow}
+        </SettingsSection>
+
+        {webhooksSection}
+
+        <SettingsSection title="Advanced" description="Workspace folder, folder rules, and a test run." bare>
+        <details className="set-card cmd-more">
+          <summary className="cmd-more-sum">
+            <span>Workspace, folder rules &amp; test</span>
+            <span className="cmd-more-right">
+              {moreSummaryHint && <span className="cmd-more-hint">{moreSummaryHint}</span>}
+              <span className="cmd-more-chev" aria-hidden="true"><Icons.chevDown /></span>
+            </span>
+          </summary>
+
+          {moreBody}
+        </details>
+        </SettingsSection>
+      </div>
+
+      {dialog}
     </section>
   );
 }

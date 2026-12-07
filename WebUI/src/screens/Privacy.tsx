@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Switch } from "@base-ui/react/switch";
-import { call, type FullSettings, type PersonalizationStatus, type PrivacyExcludedApps } from "../bridge";
+import { call, type FullSettings, type PrivacyExcludedApps } from "../bridge";
 import { Icons } from "../components/Icons";
-import { PersonalizationPrivacyCard } from "../components/PersonalizationControls";
-import { SettingsHead } from "./Settings";
 import "../screens.css";
-import { fileManagerName } from "../platform";
-import { SettingsSection } from "../components/SettingsLayout";
+import { fileManagerName, thisDevice } from "../platform";
+import { PresetSegmented, SettingsAdvanced, SettingsHead, SettingsRow, SettingsSection } from "../components/SettingsLayout";
+import { helpImprovePatch, helpImproveState, keepAudioPatch, keepAudioState, ON_OFF_OPTIONS } from "../mergedControls";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
@@ -21,18 +20,14 @@ export function PrivacyScreen({
   s,
   onUpdate,
   onBack,
-  initialAnchor,
   onClearedWorkspace,
 }: {
   s: FullSettings | null;
   onUpdate: (patch: Partial<Record<string, boolean | number | string | string[] | null>>) => Promise<void>;
   onBack?: () => void;
-  initialAnchor?: string | null;
   onClearedWorkspace: () => void;
 }) {
   const [excluded, setExcluded] = useState<PrivacyExcludedApps | null>(null);
-  const [pers, setPers] = useState<PersonalizationStatus | null>(null);
-  const [busyCloudExamples, setBusyCloudExamples] = useState(false);
   const [newBundle, setNewBundle] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -41,10 +36,9 @@ export function PrivacyScreen({
   const [error, setError] = useState<string | null>(null);
 
   const loadPrivacyData = useCallback(() => {
-    Promise.all([call("privacy.excludedApps"), call("personalization.status")])
-      .then(([ex, p]) => {
+    call("privacy.excludedApps")
+      .then((ex) => {
         setExcluded(ex);
-        setPers(p);
         setError(null);
       })
       .catch((e) => setError(errorText(e)));
@@ -53,14 +47,6 @@ export function PrivacyScreen({
   useEffect(() => {
     loadPrivacyData();
   }, [loadPrivacyData, s?.hipaaMode]);
-
-  const hasPers = Boolean(pers);
-
-  useEffect(() => {
-    if (!initialAnchor) return;
-    const el = document.getElementById(initialAnchor);
-    el?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [initialAnchor, hasPers]);
 
   const addBundle = async (bundleId: string) => {
     if (!bundleId.trim()) return;
@@ -96,35 +82,17 @@ export function PrivacyScreen({
     }
   };
 
-  const toggleCloudExamples = async (enabled: boolean) => {
-    setBusyCloudExamples(true);
-    setError(null);
-    try {
-      setPers(await call("personalization.setCloudExamples", { enabled }));
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusyCloudExamples(false);
-    }
-  };
-
-  const resetPersonalization = async () => {
-    setError(null);
-    try {
-      setPers(await call("personalization.reset"));
-    } catch (e) {
-      setError(errorText(e));
-      throw e;
-    }
-  };
-
   const port = s?.localAPIPort ?? 19222;
   const apiUrl = `http://127.0.0.1:${port}`;
   const curlExample = `curl -s ${apiUrl}/search?q=roadmap`;
 
+  const hipaa = Boolean(s?.hipaaMode);
+  const audio = keepAudioState(s);
+  const share = helpImproveState(s);
+
   return (
     <section className="col set-page">
-      <SettingsHead title="Privacy &amp; Data" sub="Storage, retention, excluded apps, personalization, telemetry, and local HTTP API." onBack={onBack} />
+      <SettingsHead title="Privacy" sub="What Resonant keeps, what it reads, and what it shares." onBack={onBack} />
 
       {error && (
         <div className="scr-err" role="alert">
@@ -134,23 +102,7 @@ export function PrivacyScreen({
       )}
 
       <div className="set-body">
-        <SettingsSection title="Local storage" description="What Resonant keeps on this device, and for how long.">
-          <div className="set">
-            <div>
-              <b>Save audio recordings</b>
-              <small>Keep playable audio alongside local dictations and voice memos.</small>
-            </div>
-            <Switch.Root
-              className="sw"
-              checked={Boolean(s?.saveAudioEnabled)}
-              disabled={!s}
-              onCheckedChange={(v) => onUpdate({ saveAudioEnabled: v })}
-              aria-label="Save audio recordings"
-            >
-              <Switch.Thumb className="sw-th" />
-            </Switch.Root>
-          </div>
-
+        <SettingsSection id="sec-your-data" title="Your data" description={`Everything stays on ${thisDevice()}.`}>
           <div className="set">
             <div>
               <b>History retention</b>
@@ -172,19 +124,18 @@ export function PrivacyScreen({
             </span>
           </div>
 
-          <div className="set">
-            <div>
-              <b>Workspace &amp; Archive folders</b>
-              <small>Open the local Resonant folder or Markdown archive in {fileManagerName()}.</small>
-            </div>
-            <div className="wr-link-acts">
-              <button className="btn s sm" type="button" onClick={() => call("vault.reveal")}>Workspace</button>
-              <button className="btn s sm" type="button" onClick={() => call("vault.revealArchive")}>Archive</button>
-            </div>
-          </div>
-        </SettingsSection>
+          <SettingsRow
+            id="sec-keep-audio"
+            title="Keep audio recordings"
+            description={
+              audio === "custom"
+                ? (s?.saveAudioEnabled ? "Custom: dictation and memo audio is kept, meeting audio isn’t." : "Custom: meeting audio is kept, dictation and memo audio isn’t.")
+                : "Keep playable audio for dictations, memos and meetings, so you can replay and re-transcribe them."
+            }
+          >
+            <PresetSegmented label="Keep audio recordings" value={audio} options={ON_OFF_OPTIONS} disabled={!s} onChange={(v) => void onUpdate(keepAudioPatch(v))} />
+          </SettingsRow>
 
-        <SettingsSection title="Context capture" description="What Resonant may read from the app you’re in.">
           <div className="set">
             <div>
               <b>App context</b>
@@ -201,6 +152,73 @@ export function PrivacyScreen({
             </Switch.Root>
           </div>
 
+        </SettingsSection>
+
+        <SettingsSection id="sec-sharing" title="Sharing" description="Anonymous counts and crash reports help fix bugs. Never your words, audio or screen.">
+          <SettingsRow
+            title="Help improve Resonant"
+            description={
+              hipaa
+                ? "Off while HIPAA Mode is on."
+                : share === "custom"
+                  ? (s?.analyticsEnabled !== false ? "Custom: usage analytics on, crash reports off." : "Custom: crash reports on, usage analytics off.")
+                  : "Share anonymous feature usage and crash reports."
+            }
+          >
+            <PresetSegmented label="Help improve Resonant" value={share} options={ON_OFF_OPTIONS} disabled={!s || hipaa} onChange={(v) => void onUpdate(helpImprovePatch(v))} />
+          </SettingsRow>
+          <SettingsRow
+            id="sec-hipaa"
+            title="HIPAA mode"
+            description={hipaa
+              ? "On. Analytics, crash reports, extended telemetry, ambient context and cloud correction examples stay off."
+              : "Off. Your organization turns this on to keep every kind of sharing off."}
+          >
+            <span className={"set-badge" + (hipaa ? " on" : "")}>
+              <span className="set-dot" aria-hidden="true" />
+              {hipaa ? "On" : "Off"}
+            </span>
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection id="sec-danger-zone" title="Danger zone" description="These can’t be undone." cardClassName="danger-zone">
+          <div className="set">
+            <div>
+              <b>Clear local data</b>
+              <small>Removes all dictations, memos, meetings, journal history, archive files, and stats. Account and settings remain.</small>
+            </div>
+            {confirmClear ? (
+              <div className="wr-link-acts">
+                <button className="btn sm danger" type="button" disabled={clearing} onClick={clearWorkspace}>
+                  {clearing ? "Clearing…" : "Confirm Clear"}
+                </button>
+                <button className="btn g sm" type="button" disabled={clearing} onClick={() => setConfirmClear(false)}>
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button className="btn sm danger-o" type="button" onClick={() => { setCleared(false); setConfirmClear(true); }}>
+                Clear…
+              </button>
+            )}
+          </div>
+          {cleared && <small role="status">Local workspace cleared.</small>}
+        </SettingsSection>
+        <SettingsAdvanced>
+          <SettingsSection title="Workspace folders" description={`Open the local Resonant folder or Markdown archive in ${fileManagerName()}.`}>
+          <div className="set">
+            <div>
+              <b>Workspace &amp; archive</b>
+              <small>Open the local Resonant folder or Markdown archive in {fileManagerName()}.</small>
+            </div>
+            <div className="wr-link-acts">
+              <button className="btn s sm" type="button" onClick={() => call("vault.reveal")}>Workspace</button>
+              <button className="btn s sm" type="button" onClick={() => call("vault.revealArchive")}>Archive</button>
+            </div>
+          </div>
+          </SettingsSection>
+
+          <SettingsSection title="Context capture" description="What Resonant may read from the app you’re in.">
           <div className="set">
             <div>
               <b>Ambient local context</b>
@@ -223,10 +241,11 @@ export function PrivacyScreen({
             </Switch.Root>
           </div>
 
+          {(s?.ambientContextEnabled || (excluded?.excluded.length ?? 0) > 0) && (
           <div className="wr-subblock">
             <span className="eyebrow">Excluded apps</span>
             <p className="set-card-desc">Bundle IDs listed here are never read for ambient context.</p>
-            <div className="wr-link-form">
+            {s?.ambientContextEnabled && <div className="wr-link-form">
               <input
                 className="ai-input"
                 placeholder="com.example.app"
@@ -238,9 +257,9 @@ export function PrivacyScreen({
               <button className="btn s sm" type="button" disabled={!newBundle.trim()} onClick={() => addBundle(newBundle)}>
                 Exclude
               </button>
-            </div>
+            </div>}
 
-            {(excluded?.runningApps.length ?? 0) > 0 && (
+            {s?.ambientContextEnabled && (excluded?.runningApps.length ?? 0) > 0 && (
               <div className="pr-chips">
                 {excluded!.runningApps.slice(0, 8).map((app) => (
                   <button key={app.bundleId} type="button" className="md-ask-chip" onClick={() => addBundle(app.bundleId)}>
@@ -264,47 +283,32 @@ export function PrivacyScreen({
               ))}
             </div>
           </div>
-        </SettingsSection>
+          )}
+          </SettingsSection>
 
-        <PersonalizationPrivacyCard
-          pers={pers}
-          busyCloudExamples={busyCloudExamples}
-          onToggleCloudExamples={toggleCloudExamples}
-          onReset={resetPersonalization}
-        />
-
-        <SettingsSection title="Telemetry" description="Usage and crash reporting.">
+          <SettingsSection id="sec-telemetry" title="Telemetry" description="Richer anonymous diagnostics for Labs features.">
           <div className="set">
             <div>
-              <b>Crash diagnostics</b>
-              <small>Send anonymized crash reports to help fix stability issues.</small>
+              <b>Extended usage &amp; Labs telemetry</b>
+              <small>
+                {s?.hipaaMode
+                  ? "Unavailable while HIPAA Mode is enabled."
+                  : s?.analyticsEnabled === false
+                    ? "Turn on Product analytics first to share extended Labs and diagnostics telemetry."
+                    : "Share richer anonymous Labs flag, indicator, and diagnostics telemetry to understand experimental features (never transcripts, audio, or personal text). Turning on a Labs feature enables this automatically."}
+              </small>
             </div>
             <Switch.Root
               className="sw"
-              checked={Boolean(s?.crashDiagnosticsEnabled)}
-              disabled={!s}
-              onCheckedChange={(v) => onUpdate({ crashDiagnosticsEnabled: v })}
-              aria-label="Crash diagnostics"
+              checked={Boolean(s?.extendedTelemetryEnabled && s?.analyticsEnabled !== false && !s?.hipaaMode)}
+              disabled={!s || s.analyticsEnabled === false || Boolean(s.hipaaMode)}
+              onCheckedChange={(v) => onUpdate({ extendedTelemetryEnabled: v })}
+              aria-label="Extended usage & Labs telemetry"
             >
               <Switch.Thumb className="sw-th" />
             </Switch.Root>
           </div>
-          <div className="set">
-            <div>
-              <b>Product analytics</b>
-              <small>Share anonymous feature usage counters (never transcripts or audio).</small>
-            </div>
-            <Switch.Root
-              className="sw"
-              checked={Boolean(s?.analyticsEnabled)}
-              disabled={!s}
-              onCheckedChange={(v) => onUpdate({ analyticsEnabled: v })}
-              aria-label="Product analytics"
-            >
-              <Switch.Thumb className="sw-th" />
-            </Switch.Root>
-          </div>
-        </SettingsSection>
+          </SettingsSection>
 
         <SettingsSection title="Local HTTP API" description="Let local tools search your workspace on 127.0.0.1." action={<><span className={"set-badge" + (s?.localAPIRunning ? " on" : "")}>
               <span className="set-dot" aria-hidden="true" />
@@ -342,29 +346,7 @@ export function PrivacyScreen({
           </div>
         </SettingsSection>
 
-        <SettingsSection title="Danger zone" description="These can’t be undone." cardClassName="danger-zone">
-          <div className="set">
-            <div>
-              <b>Clear local workspace data</b>
-              <small>Removes all dictations, memos, meetings, journal history, archive files, and stats. Account and settings remain.</small>
-            </div>
-            {confirmClear ? (
-              <div className="wr-link-acts">
-                <button className="btn sm danger" type="button" disabled={clearing} onClick={clearWorkspace}>
-                  {clearing ? "Clearing…" : "Confirm Clear"}
-                </button>
-                <button className="btn g sm" type="button" disabled={clearing} onClick={() => setConfirmClear(false)}>
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <button className="btn sm danger-o" type="button" onClick={() => { setCleared(false); setConfirmClear(true); }}>
-                Clear…
-              </button>
-            )}
-          </div>
-          {cleared && <small role="status">Local workspace cleared.</small>}
-        </SettingsSection>
+        </SettingsAdvanced>
       </div>
     </section>
   );

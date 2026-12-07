@@ -768,6 +768,9 @@ struct GlassPillMenuGeometry: Equatable, Sendable {
     /// A problem's drop sits centred over the pill, balanced, whichever
     /// disc it grows from. Menus stay over their own disc.
     var centred = false
+    /// Distance from the pill's right edge to the `.mic` slot when another
+    /// trailing control (such as the meeting stop button) sits to its right.
+    var trailingOffset: CGFloat = 0
 
     /// The part of the pill the menu grows from.
     var anchor: CGRect {
@@ -785,7 +788,7 @@ struct GlassPillMenuGeometry: Equatable, Sendable {
         case .model:
             return CGRect(x: inset, y: y, width: disc, height: disc)
         case .mic:
-            return CGRect(x: pillSize.width - inset - disc, y: y, width: disc, height: disc)
+            return CGRect(x: pillSize.width - inset - disc - trailingOffset, y: y, width: disc, height: disc)
         case .waveform:
             let x = inset + disc + GlassPillMetrics.gap
             let width = max(disc, min(GlassPillMetrics.waveformWidth, pillSize.width - 2 * x))
@@ -799,7 +802,7 @@ struct GlassPillMenuGeometry: Equatable, Sendable {
         } else {
             switch zone {
             case .model: -Self.overhang
-        case .mic: pillSize.width + Self.overhang - menuSize.width
+            case .mic: pillSize.width - trailingOffset + Self.overhang - menuSize.width
             case .waveform: anchor.midX - menuSize.width / 2
             }
         }
@@ -850,6 +853,9 @@ struct GlassPillBlob: Equatable, Sendable {
     /// How fast it is travelling, -1…1 (up is positive). A fast drop runs
     /// long and thin and its neck stretches.
     var stretch: CGFloat = 0
+    /// The drop is only changing width under the same contents (the words
+    /// bubble growing as you speak): the contents stay at full size.
+    var steady = false
 
     static func settled(_ placement: GlassPillMenuPlacement, progress: CGFloat = 1) -> GlassPillBlob {
         GlassPillBlob(placement: placement, rise: progress, spread: min(max(progress, 0), 1))
@@ -870,14 +876,16 @@ struct GlassPillBlob: Equatable, Sendable {
     private var tall: CGFloat { 1 - pow(1 - spreadClamped, Self.heightLead) }
 
     /// The drop's body in pill coordinates. It hangs from its bottom edge:
-    /// speed pulls it long and thin, and landing past its rest squashes it.
+    /// upward speed pulls it long and thin, downward pull narrows it into the
+    /// pill without kicking the top edge up, and landing past rest squashes it.
     var rect: CGRect {
         let anchor = placement.anchor
         let target = placement.target
-        let pull = abs(stretch)
-        let over = min(max(rise - 1, -0.2), 0.2)
-        let width = Self.mix(anchor.width, target.width, spread) * (1 - 0.12 * pull) * (1 + 0.18 * over)
-        let height = Self.mix(anchor.height, target.height, tall) * (1 + 0.14 * pull) * (1 - 0.45 * over)
+        let upPull = max(stretch, 0)
+        let downPull = max(-stretch, 0)
+        let over = max(0, min(rise - 1, 0.25))
+        let width = Self.mix(anchor.width, target.width, spread) * (1 - 0.15 * upPull - 0.12 * downPull) * (1 + 0.22 * over)
+        let height = Self.mix(anchor.height, target.height, tall) * (1 + 0.16 * upPull - 0.04 * downPull) * (1 - 0.14 * over)
         let midX = Self.mix(anchor.midX, target.midX, spreadClamped)
         let bottom = Self.mix(anchor.maxY, target.maxY, rise)
         return CGRect(x: midX - width / 2, y: bottom - height, width: max(width, 1), height: max(height, 1))
@@ -1299,10 +1307,19 @@ struct GlassPillLiquid {
 
     /// How far a point is from the joined surface: negative inside.
     func distance(x: CGFloat, y: CGFloat) -> CGFloat {
+        // Above the pill and neck interaction band only the drop contributes.
+        if y < -blend - 2 && (neck == nil || y < neck!.minY - blend - 2) {
+            return corner.distance(from: CGPoint(x: x, y: y), to: body)
+        }
         // The pill: a rounded rectangle with circular corners (a capsule).
         let px = abs(x - pillSize.width / 2) - (pillSize.width / 2 - pillRadius)
         let py = abs(y - pillSize.height / 2) - (pillSize.height / 2 - pillRadius)
         let pill = hypot(max(px, 0), max(py, 0)) + min(max(px, py), 0) - pillRadius
+        // Below the pill's midline the pull has faded out completely.
+        if y >= Self.reachDown {
+            if y > body.maxY + 4 && pill < 4 { return pill }
+            return min(pill, corner.distance(from: CGPoint(x: x, y: y), to: body))
+        }
         let drop = corner.distance(from: CGPoint(x: x, y: y), to: body)
         // The pull fades out, smoothly, below the pill's top.
         let k = y <= 0 ? blend : blend * (1 - GlassPillBlob.smooth(y / Self.reachDown))
@@ -1337,7 +1354,8 @@ struct GlassPillLiquid {
         let cellsY = Int(((bounds.maxY - y0) / (h * CGFloat(coarse))).rounded(.up))
         let nx = cellsX * coarse, ny = cellsY * coarse
         let stride = nx + 1
-        let far = h * CGFloat(coarse) * 2
+        // Cell half-diagonal is 2*sqrt(2) ~= 2.83 pt; with smooth-union gradient <= 1.2, 4.6 pt is strictly safe.
+        let far = h * CGFloat(coarse) * 1.15
         var field = [CGFloat](repeating: .nan, count: stride * (ny + 1))
         // Every grid edge the surface crosses gets a point; each cell joins
         // its points so that the glass is on the right of the way round.
@@ -1346,19 +1364,29 @@ struct GlassPillLiquid {
         var next = [Int32](repeating: -1, count: 2 * field.count)
         field.withUnsafeMutableBufferPointer { field in
             next.withUnsafeMutableBufferPointer { next in
-                func value(_ i: Int, _ j: Int) -> CGFloat {
+                @inline(__always) func value(_ i: Int, _ j: Int) -> CGFloat {
                     let n = j * stride + i
-                    if field[n].isNaN { field[n] = distance(x: x0 + CGFloat(i) * h, y: y0 + CGFloat(j) * h) }
-                    return field[n]
+                    let v = field[n]
+                    if v.isNaN {
+                        let d = distance(x: x0 + CGFloat(i) * h, y: y0 + CGFloat(j) * h)
+                        field[n] = d
+                        return d
+                    }
+                    return v
                 }
                 for cj in 0..<cellsY {
+                    let j0 = cj * coarse
                     for ci in 0..<cellsX {
-                        let i0 = ci * coarse, j0 = cj * coarse
-                        let nearest = min(
-                            abs(value(i0, j0)), abs(value(i0 + coarse, j0)),
-                            abs(value(i0, j0 + coarse)), abs(value(i0 + coarse, j0 + coarse))
-                        )
-                        guard nearest <= far else { continue }
+                        let i0 = ci * coarse
+                        let c0 = value(i0, j0)
+                        let c1 = value(i0 + coarse, j0)
+                        let c2 = value(i0, j0 + coarse)
+                        let c3 = value(i0 + coarse, j0 + coarse)
+                        let allNeg = c0 < 0 && c1 < 0 && c2 < 0 && c3 < 0
+                        let allPos = c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0
+                        if (allNeg || allPos) && min(min(abs(c0), abs(c1)), min(abs(c2), abs(c3))) > far {
+                            continue
+                        }
                         for j in j0..<j0 + coarse {
                             for i in i0..<i0 + coarse {
                                 let n = j * stride + i
@@ -1367,35 +1395,34 @@ struct GlassPillLiquid {
                                 guard mask != 0, mask != 15 else { continue }
                                 let top = 2 * n, left = 2 * n + 1
                                 let right = 2 * (n + 1) + 1, bottom = 2 * (n + stride)
-                                func join(_ from: Int, _ to: Int) { next[from] = Int32(to) }
                                 switch mask {
-                                case 1: join(top, left)
-                                case 2: join(right, top)
-                                case 4: join(bottom, right)
-                                case 8: join(left, bottom)
-                                case 3: join(right, left)
-                                case 6: join(bottom, top)
-                                case 12: join(left, right)
-                                case 9: join(top, bottom)
-                                case 14: join(left, top)
-                                case 13: join(top, right)
-                                case 11: join(right, bottom)
-                                case 7: join(bottom, left)
+                                case 1: next[top] = Int32(left)
+                                case 2: next[right] = Int32(top)
+                                case 4: next[bottom] = Int32(right)
+                                case 8: next[left] = Int32(bottom)
+                                case 3: next[right] = Int32(left)
+                                case 6: next[bottom] = Int32(top)
+                                case 12: next[left] = Int32(right)
+                                case 9: next[top] = Int32(bottom)
+                                case 14: next[left] = Int32(top)
+                                case 13: next[top] = Int32(right)
+                                case 11: next[right] = Int32(bottom)
+                                case 7: next[bottom] = Int32(left)
                                 case 5:
                                     if v0 + v1 + v2 + v3 < 0 {
-                                        join(top, right)
-                                        join(bottom, left)
+                                        next[top] = Int32(right)
+                                        next[bottom] = Int32(left)
                                     } else {
-                                        join(top, left)
-                                        join(bottom, right)
+                                        next[top] = Int32(left)
+                                        next[bottom] = Int32(right)
                                     }
                                 default: // 10
                                     if v0 + v1 + v2 + v3 < 0 {
-                                        join(left, top)
-                                        join(right, bottom)
+                                        next[left] = Int32(top)
+                                        next[right] = Int32(bottom)
                                     } else {
-                                        join(right, top)
-                                        join(left, bottom)
+                                        next[right] = Int32(top)
+                                        next[left] = Int32(bottom)
                                     }
                                 }
                             }
@@ -1467,6 +1494,14 @@ struct GlassPillCorner {
     /// iOS's own corners sit at about 0.6.
     static let smoothing: CGFloat = 0.6
 
+    private struct Chord {
+        let ax: CGFloat
+        let ay: CGFloat
+        let ex: CGFloat
+        let ey: CGFloat
+        let invLenSq: CGFloat
+    }
+
     /// How far along each edge the corner starts (the radius plus its ease).
     let reach: CGFloat
     /// Three cubics in corner space, `u` along the edge toward the corner and
@@ -1474,6 +1509,7 @@ struct GlassPillCorner {
     private let segments: [[CGPoint]]
     /// The corner as a run of short chords, for measuring distance to it.
     private let curve: [CGPoint]
+    private let chords: [Chord]
 
     init(radius: CGFloat, in size: CGSize, smoothing: CGFloat = Self.smoothing) {
         let budget = max(0, min(size.width, size.height) / 2)
@@ -1500,10 +1536,12 @@ struct GlassPillCorner {
             [e1, CGPoint(x: e1.x + t1.dx * k, y: e1.y + t1.dy * k), CGPoint(x: e2.x - t2.dx * k, y: e2.y - t2.dy * k), e2],
             [e2, CGPoint(x: e2.x + d, y: e2.y + c), CGPoint(x: e2.x + d, y: e2.y + b + c), CGPoint(x: p, y: p)],
         ]
-        var curve: [CGPoint] = [.zero]
+        var curve: [CGPoint] = []
+        curve.reserveCapacity(19)
+        curve.append(.zero)
         for s in segments {
-            for step in 1...12 {
-                let t = CGFloat(step) / 12, m = 1 - t
+            for step in 1...6 {
+                let t = CGFloat(step) / 6, m = 1 - t
                 curve.append(CGPoint(
                     x: m * m * m * s[0].x + 3 * m * m * t * s[1].x + 3 * m * t * t * s[2].x + t * t * t * s[3].x,
                     y: m * m * m * s[0].y + 3 * m * m * t * s[1].y + 3 * m * t * t * s[2].y + t * t * t * s[3].y
@@ -1511,6 +1549,17 @@ struct GlassPillCorner {
             }
         }
         self.curve = curve
+        var chords: [Chord] = []
+        chords.reserveCapacity(18)
+        for index in 1..<curve.count {
+            let a = curve[index - 1], b = curve[index]
+            let ex = b.x - a.x, ey = b.y - a.y
+            let lenSq = ex * ex + ey * ey
+            if lenSq > 1e-12 {
+                chords.append(Chord(ax: a.x, ay: a.y, ex: ex, ey: ey, invLenSq: 1 / lenSq))
+            }
+        }
+        self.chords = chords
     }
 
     func roundedRect(_ rect: CGRect) -> CGPath {
@@ -1576,20 +1625,27 @@ struct GlassPillCorner {
         // Along the edge toward the corner, and in from that edge.
         let u = dx + reach, v = -dy
         guard u > 0, v < reach else { return max(dx, dy) }
+        if dx > 8 && dy > 8 {
+            return hypot(dx, dy)
+        }
         var best = CGFloat.greatestFiniteMagnitude
-        for index in 1..<curve.count {
-            let a = curve[index - 1], b = curve[index]
-            let ex = b.x - a.x, ey = b.y - a.y
-            let along = min(max(((u - a.x) * ex + (v - a.y) * ey) / max(ex * ex + ey * ey, 1e-12), 0), 1)
-            let fx = u - (a.x + ex * along), fy = v - (a.y + ey * along)
-            best = min(best, fx * fx + fy * fy)
+        chords.withUnsafeBufferPointer { buf in
+            for index in 0..<buf.count {
+                let s = buf[index]
+                let ux = u - s.ax, vy = v - s.ay
+                var along = (ux * s.ex + vy * s.ey) * s.invLenSq
+                if along < 0 { along = 0 } else if along > 1 { along = 1 }
+                let fx = ux - s.ex * along, fy = vy - s.ey * along
+                let d2 = fx * fx + fy * fy
+                if d2 < best { best = d2 }
+            }
         }
         // Inside is below the curve (further in from the edge than it is).
         var inside = false
         if u < reach {
             var lo = 0, hi = curve.count - 1
             while hi - lo > 1 {
-                let mid = (lo + hi) / 2
+                let mid = (lo + hi) >> 1
                 if curve[mid].x <= u { lo = mid } else { hi = mid }
             }
             let a = curve[lo], b = curve[hi]
@@ -1616,6 +1672,8 @@ struct GlassPillModelDisc: View {
     let mark: Mark
     var accent: Color = .white
     var isWorking = false
+    /// Subtle crimson indicator on the disc when dictation runs over an active meeting.
+    var showsMeetingBadge = false
     /// What VoiceOver reads, e.g. "Parakeet v3 · NVIDIA".
     var label: String? = nil
     /// 0 while the model menu is carrying this mark to or from its row
@@ -1651,6 +1709,16 @@ struct GlassPillModelDisc: View {
             if showsRing {
                 workingRing
                     .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if showsMeetingBadge {
+                Circle()
+                    .fill(GlassPillMeetingColors.crimson)
+                    .frame(width: 5.5, height: 5.5)
+                    .overlay(Circle().strokeBorder(palette.wellFill, lineWidth: 1))
+                    .offset(x: 1, y: -1)
+                    .accessibilityHidden(true)
             }
         }
         .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
@@ -1840,6 +1908,8 @@ struct GlassPillWaveform: View {
     let accent: Color
     /// Voice level 0…1, read once per frame.
     var level: @MainActor () -> Double = { 0 }
+    /// Optional combined sampler supplying both voice level and dynamic tip accent per frame.
+    var levelAndAccent: (@MainActor () -> (Double, Color))? = nil
     /// Fixed bar heights (snapshots); nil follows the voice.
     var fixedHeights: [CGFloat]? = nil
 
@@ -1857,13 +1927,30 @@ struct GlassPillWaveform: View {
                 Self.bars(heights: fixedHeights, opacities: nil, accent: accent, ink: palette.bar)
             } else {
                 TimelineView(.animation) { context in
-                    let frame = advance(to: context.date.timeIntervalSinceReferenceDate)
-                    Self.bars(heights: frame.heights, opacities: frame.opacities, accent: accent, ink: palette.bar)
+                    let (voice, resolvedAccent) = sampleInput()
+                    let frame = advance(to: context.date.timeIntervalSinceReferenceDate, voice: voice)
+                    Self.bars(heights: frame.heights, opacities: frame.opacities, accent: resolvedAccent, ink: palette.bar)
                 }
             }
         }
         .frame(height: GlassPillMetrics.disc)
         .accessibilityHidden(true)
+    }
+
+    @MainActor
+    private func sampleInput() -> (Double, Color) {
+        if let levelAndAccent {
+            let (rawLevel, dynamicAccent) = levelAndAccent()
+            return (min(max(rawLevel, 0), 1), dynamicAccent)
+        }
+        return (min(max(level(), 0), 1), accent)
+    }
+
+    @MainActor
+    private func advance(to time: TimeInterval, voice: Double) -> GlassPillWaveformModel {
+        let clampedVoice = mode == .live ? voice : 0
+        box.model.step(mode: mode, level: clampedVoice, time: time, steady: reduceMotion)
+        return box.model
     }
 
     static func bars(
@@ -1898,13 +1985,6 @@ struct GlassPillWaveform: View {
                 ))
             }
         }
-    }
-
-    @MainActor
-    private func advance(to time: TimeInterval) -> GlassPillWaveformModel {
-        let voice = mode == .live ? min(max(level(), 0), 1) : 0
-        box.model.step(mode: mode, level: voice, time: time, steady: reduceMotion)
-        return box.model
     }
 }
 
@@ -2032,6 +2112,14 @@ struct GlassPillPointerMap: Equatable, Sendable {
         if !other.menu.isEmpty { menu = other.menu }
         zones.merge(other.zones) { _, new in new }
     }
+
+    func offsetBy(dx: CGFloat, dy: CGFloat) -> GlassPillPointerMap {
+        GlassPillPointerMap(
+            pill: pill.isEmpty ? .zero : pill.offsetBy(dx: dx, dy: dy),
+            zones: zones.mapValues { $0.isEmpty ? .zero : $0.offsetBy(dx: dx, dy: dy) },
+            menu: menu.isEmpty ? .zero : menu.offsetBy(dx: dx, dy: dy)
+        )
+    }
 }
 
 struct GlassPillPointerMapKey: PreferenceKey {
@@ -2108,28 +2196,34 @@ struct GlassPillMotion: Equatable, Sendable {
     var slideCarry: Double?
     /// Reduce Motion: how far the contents have dissolved in, 0…1.
     var fade: Double = 0
+    /// The current slide only resizes the same menu (see `resize(from:)`):
+    /// nothing dissolves and the contents keep their size.
+    var resizing = false
 
-    /// Out: quick, with a hint of a catch at the top (under a point past
-    /// its rest). The body spreads a beat behind and does not overshoot,
-    /// so the rows never grow past their own size.
-    static let openRise = GlassPillSpring.Tuning(response: 0.28, damping: 0.8)
-    static let openSpread = GlassPillSpring.Tuning(response: 0.34, damping: 1)
-    /// Back: it narrows first, then the pill takes it in. No bounce.
-    static let closeRise = GlassPillSpring.Tuning(response: 0.34, damping: 1)
-    static let closeSpread = GlassPillSpring.Tuning(response: 0.27, damping: 1)
+    /// Out: elastic and fast, with a crisp catch at the top (~2 pt past
+    /// its rest). The body spreads a beat behind and lands cleanly.
+    static let openRise = GlassPillSpring.Tuning(response: 0.18, damping: 0.62)
+    static let openSpread = GlassPillSpring.Tuning(response: 0.21, damping: 0.74)
+    /// Back: it narrows first, then the pill snaps it back in. No bounce.
+    static let closeRise = GlassPillSpring.Tuning(response: 0.17, damping: 0.96)
+    static let closeSpread = GlassPillSpring.Tuning(response: 0.14, damping: 0.96)
     /// Across, to another part of the pill.
-    static let slideAcross = GlassPillSpring.Tuning(response: 0.32, damping: 0.9)
+    static let slideAcross = GlassPillSpring.Tuning(response: 0.19, damping: 0.76)
     /// Reduce Motion: how long the contents take to dissolve in or out.
-    static let calmFade = 0.16
+    static let calmFade = 0.12
 
     mutating func advance(open: Bool, dt: Double) {
-        rise.step(toward: open ? 1 : 0, open ? Self.openRise : Self.closeRise, dt: dt)
-        spread.step(toward: open ? 1 : 0, open ? Self.openSpread : Self.closeSpread, dt: dt)
+        let target: Double = open ? 1 : 0
+        rise.step(toward: target, open ? Self.openRise : Self.closeRise, dt: dt)
+        spread.step(toward: target, open ? Self.openSpread : Self.closeSpread, dt: dt)
         slide.step(toward: 1, Self.slideAcross, dt: dt)
+        if rise.isSettled(at: target) { rise = GlassPillSpring(value: target) }
+        if spread.isSettled(at: target) { spread = GlassPillSpring(value: target) }
         if slide.isSettled(at: 1) {
             slide = GlassPillSpring(value: 1)
             slideFrom = nil
             slideCarry = nil
+            resizing = false
         }
         fade = open ? 1 : 0
     }
@@ -2173,6 +2267,14 @@ struct GlassPillMotion: Equatable, Sendable {
         slideCarry = slideFrom.map { slide.velocity * Double(old.target.midX - $0.target.midX) } ?? 0
         slideFrom = current
         slide = GlassPillSpring(value: 0)
+        resizing = false
+    }
+
+    /// The same menu changed size where it rests (the words bubble widening
+    /// as you speak): the drop eases to the new size from where it is.
+    mutating func resize(from old: GlassPillMenuPlacement) {
+        retarget(from: old)
+        resizing = true
     }
 
     /// Hands the speed the drop had to the new slide, once it is known
@@ -2190,7 +2292,8 @@ struct GlassPillMotion: Equatable, Sendable {
             placement: self.placement(toward: placement),
             rise: CGFloat(rise.value),
             spread: CGFloat(min(max(spread.value, 0), 1)),
-            stretch: CGFloat(min(max(rise.velocity * 0.07, -1), 1))
+            stretch: CGFloat(min(max(rise.velocity * 0.055, -1), 1)),
+            steady: resizing
         )
     }
 
@@ -2202,12 +2305,12 @@ struct GlassPillMotion: Equatable, Sendable {
     /// While the drop slides over, the menu it is leaving dissolves out
     /// and the one it is going to dissolves in, a little after.
     var slideOpacity: CGFloat {
-        guard slideFrom != nil else { return 1 }
+        guard slideFrom != nil, !resizing else { return 1 }
         return Self.smooth((slide.value - 0.25) / 0.45)
     }
 
     var outgoingOpacity: CGFloat {
-        guard slideFrom != nil else { return 0 }
+        guard slideFrom != nil, !resizing else { return 0 }
         return 1 - Self.smooth(slide.value / 0.4)
     }
 
@@ -2223,13 +2326,17 @@ final class GlassPillHoverModel {
     /// The menu being drawn. Stays set while it flows back into the pill.
     private(set) var zone: GlassPillZone?
     private(set) var isOpen = false
+    /// True while the drop is actively opening, sliding, or closing; pauses idle TimelineViews at rest.
+    private(set) var isAnimating = false
 
     @ObservationIgnored private var hovered: Set<String> = []
     @ObservationIgnored private var closeTask: Task<Void, Never>?
     @ObservationIgnored private var motion = GlassPillMotion()
     @ObservationIgnored private var lastFrameTime: TimeInterval?
+    @ObservationIgnored private var transitionStartedAt: TimeInterval?
     @ObservationIgnored private var lastPlacement: GlassPillMenuPlacement?
     @ObservationIgnored private var forgetScheduled = false
+    @ObservationIgnored private var pauseScheduled = false
     @ObservationIgnored var reduceMotion = false
     /// What the menu that is out holds, as last drawn (see `showing`).
     @ObservationIgnored private var lastContent: GlassPillMenuContent?
@@ -2245,8 +2352,12 @@ final class GlassPillHoverModel {
     /// The part the pointer is on. A menu opens when the pointer arrives on
     /// a part, not for as long as it rests there.
     @ObservationIgnored private var pointerZone: GlassPillZone?
+    /// The menu that stays out on its own while nothing is hovered (your
+    /// words, streaming above the waveform as you speak). Hovering another
+    /// part slides the drop over; leaving slides it back here.
+    @ObservationIgnored private(set) var restingZone: GlassPillZone?
 
-    static let closeGrace: Duration = .milliseconds(140)
+    static let closeGrace: Duration = .milliseconds(50)
     private static let pointerKey = "pointer"
 
     func hover(_ zone: GlassPillZone, _ hovering: Bool) {
@@ -2303,7 +2414,9 @@ final class GlassPillHoverModel {
     func open(_ newZone: GlassPillZone) {
         closeTask?.cancel()
         closeTask = nil
-        if zone != newZone {
+        let wasOpen = isOpen
+        let sameZone = zone == newZone
+        if !sameZone {
             if zone != nil, motion.rise.value > 0.02, let lastPlacement, !reduceMotion {
                 // Another part of the pill while a menu is out, or on its
                 // way out: the same drop slides across from wherever it
@@ -2312,6 +2425,7 @@ final class GlassPillHoverModel {
                 outgoing = lastContent
             } else {
                 motion = GlassPillMotion()
+                lastFrameTime = nil
                 outgoing = nil
             }
             lastContent = nil
@@ -2319,6 +2433,38 @@ final class GlassPillHoverModel {
             zone = newZone
         }
         isOpen = true
+        if !sameZone || !wasOpen {
+            if lastFrameTime == nil {
+                transitionStartedAt = Date.timeIntervalSinceReferenceDate
+            }
+            isAnimating = true
+        }
+    }
+
+    /// Sets (or clears, with `nil`) the menu that stays out by itself. A
+    /// resting menu opens at once unless the pointer is holding another one
+    /// out; clearing it sends it back in unless the pointer is on it.
+    func setResting(_ newZone: GlassPillZone?) {
+        let previous = restingZone
+        restingZone = newZone
+        guard hovered.isEmpty else { return }
+        if let newZone {
+            if !isOpen || zone != newZone { open(newZone) }
+        } else if let previous, isOpen, zone == previous {
+            close()
+        }
+    }
+
+    /// The menu that is out changed size where it rests: ease the drop to
+    /// it instead of jumping. Contents stay put and do not dissolve.
+    func resize() {
+        guard isOpen, zone != nil, let lastPlacement, !reduceMotion else { return }
+        motion.resize(from: lastPlacement)
+        outgoing = nil
+        if lastFrameTime == nil {
+            transitionStartedAt = Date.timeIntervalSinceReferenceDate
+        }
+        isAnimating = true
     }
 
     func close(immediately: Bool = false) {
@@ -2326,13 +2472,27 @@ final class GlassPillHoverModel {
         closeTask = nil
         hovered.removeAll()
         guard zone != nil else { return }
+        if !immediately, let restingZone {
+            // A menu picked from goes back to the words, not into the pill.
+            if zone != restingZone { open(restingZone) }
+            return
+        }
+        let wasOpen = isOpen
         isOpen = false
         if immediately {
             motion = GlassPillMotion()
+            lastFrameTime = nil
+            transitionStartedAt = nil
             lastPlacement = nil
             lastContent = nil
             outgoing = nil
             zone = nil
+            isAnimating = false
+        } else if wasOpen {
+            if lastFrameTime == nil {
+                transitionStartedAt = Date.timeIntervalSinceReferenceDate
+            }
+            isAnimating = true
         }
     }
 
@@ -2362,15 +2522,29 @@ final class GlassPillHoverModel {
     ) -> (blob: GlassPillBlob, contentOpacity: CGFloat, outgoingOpacity: CGFloat) {
         lastPlacement = placement
         motion.carrySlide(toward: placement)
-        let dt = lastFrameTime.map { time > $0 ? min(time - $0, 1.0 / 30) : 0 } ?? 0
+        let dt: Double
+        if let last = lastFrameTime {
+            dt = time > last ? min(time - last, 1.0 / 30) : 0
+        } else if !reduceMotion, let startedAt = transitionStartedAt, time >= startedAt, time - startedAt < 0.2 {
+            dt = min(max(time - startedAt, 1.0 / 120), 1.0 / 30)
+        } else {
+            dt = 0
+        }
         if reduceMotion {
             motion.calm(open: isOpen, dt: dt)
         } else if dt > 0 {
             motion.advance(open: isOpen, dt: dt)
         }
-        if lastFrameTime.map({ time > $0 }) ?? true { lastFrameTime = time }
+        if lastFrameTime.map({ time > $0 }) ?? true {
+            lastFrameTime = time
+            transitionStartedAt = nil
+        }
         if motion.slideFrom == nil { outgoing = nil }
-        if !isOpen, motion.isSettled(open: false) { forgetWhenClosed() }
+        if !isOpen, motion.isSettled(open: false), (!reduceMotion || motion.fade <= 0) {
+            forgetWhenClosed()
+        } else if isOpen, motion.isSettled(open: true), (!reduceMotion || motion.fade >= 1) {
+            pauseWhenSettled()
+        }
         // The rows' own reveal rides on the blob (`GlassPillBlob.reveal`);
         // these are the dissolves while the drop slides between parts, or
         // Reduce Motion's in place of all travel.
@@ -2388,13 +2562,31 @@ final class GlassPillHoverModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.forgetScheduled = false
-            if !self.isOpen, self.motion.isSettled(open: false) {
+            if !self.isOpen, self.motion.isSettled(open: false), (!self.reduceMotion || self.motion.fade <= 0) {
                 self.motion = GlassPillMotion()
                 self.lastPlacement = nil
                 self.lastContent = nil
                 self.outgoing = nil
                 self.lastFrameTime = nil
+                self.transitionStartedAt = nil
                 self.zone = nil
+                self.isAnimating = false
+            }
+        }
+    }
+
+    /// Once the drop has come to rest open, pause the driving TimelineView until
+    /// another zone or close transition begins.
+    private func pauseWhenSettled() {
+        guard isAnimating, !pauseScheduled else { return }
+        pauseScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.pauseScheduled = false
+            if self.isOpen, self.motion.isSettled(open: true), (!self.reduceMotion || self.motion.fade >= 1) {
+                self.lastFrameTime = nil
+                self.transitionStartedAt = nil
+                self.isAnimating = false
             }
         }
     }
@@ -2416,7 +2608,18 @@ final class GlassPillHoverModel {
             try? await Task.sleep(for: Self.closeGrace)
             guard let self, !Task.isCancelled else { return }
             self.closeTask = nil
-            if self.hovered.isEmpty { self.isOpen = false }
+            if self.hovered.isEmpty, self.isOpen, let resting = self.restingZone {
+                // Back to the words: the same drop slides home.
+                if self.zone != resting { self.open(resting) }
+                return
+            }
+            if self.hovered.isEmpty, self.isOpen {
+                self.isOpen = false
+                if self.lastFrameTime == nil {
+                    self.transitionStartedAt = Date.timeIntervalSinceReferenceDate
+                }
+                self.isAnimating = true
+            }
         }
     }
 }
@@ -2479,7 +2682,7 @@ struct GlassPillMenuHost<Content: View>: View {
             // height on its way to another menu's size.
             .frame(width: target.width, height: target.height, alignment: .bottom)
             .scaleEffect(
-                Self.contentScale(rect: rect, target: target),
+                blob.steady ? 1 : Self.contentScale(rect: rect, target: target),
                 anchor: UnitPoint(x: target.width > 0 ? window.midX / target.width : 0.5, y: 1)
             )
             .blur(radius: Self.contentBlur(opacity: opacity))
@@ -2605,10 +2808,110 @@ struct GlassPillModelOption: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Live input/output channel attribution shown at the top of the meeting mic hover drop.
+struct GlassPillListeningFrom: Equatable, Sendable {
+    enum ChannelStatus: Equatable, Sendable {
+        case active
+        case silentWarning
+        case disabled
+    }
+
+    let micLabel: String
+    let micStatus: ChannelStatus
+    let systemLabel: String
+    let systemStatus: ChannelStatus
+
+    static func resolve(
+        micName: String?,
+        captureMode: MeetingCaptureMode,
+        systemDeviceName: String?,
+        detectedAppName: String?,
+        healthSubtype: NotchOverlayState.ErrorSubtype?,
+        hasHealthWarning: Bool
+    ) -> GlassPillListeningFrom {
+        let micStatus: ChannelStatus = (hasHealthWarning && healthSubtype == .microphone)
+            ? .silentWarning
+            : .active
+
+        let resolvedMic: String = {
+            if micStatus == .silentWarning {
+                return "Mic silent"
+            }
+            if let trimmed = micName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                let compact = MicLabelFormatter.compactName(trimmed, maxCharacters: 22)
+                return compact.isEmpty ? trimmed : compact
+            }
+            return "System Default"
+        }()
+
+        let (resolvedSystem, systemStatus): (String, ChannelStatus) = {
+            if captureMode != .onlineCall {
+                return ("Mic only (Room)", .disabled)
+            }
+            if hasHealthWarning && healthSubtype == .meetingSystemAudio {
+                return ("Not heard", .silentWarning)
+            }
+            if let dev = systemDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !dev.isEmpty {
+                let compact = MicLabelFormatter.compactName(dev, maxCharacters: 22)
+                return (compact.isEmpty ? dev : compact, .active)
+            }
+            if let app = detectedAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+                return ("System · \(app)", .active)
+            }
+            return ("System audio", .active)
+        }()
+
+        return GlassPillListeningFrom(
+            micLabel: resolvedMic,
+            micStatus: micStatus,
+            systemLabel: resolvedSystem,
+            systemStatus: systemStatus
+        )
+    }
+}
+
+/// Pulsing colored dot indicating channel source and live signal energy.
+struct GlassPillListeningDot: View {
+    let color: Color
+    var levelProvider: (@MainActor () -> Float)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if let levelProvider, !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { _ in
+                let level = min(max(Double(levelProvider()), 0), 1)
+                let scale = 1.0 + 0.35 * level
+                let glowOpacity = 0.18 + 0.52 * level
+                Circle()
+                    .fill(color)
+                    .frame(width: 6, height: 6)
+                    .scaleEffect(scale)
+                    .shadow(color: color.opacity(glowOpacity), radius: 2.5)
+                    .frame(width: 10, height: 10)
+            }
+        } else {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+                .frame(width: 10, height: 10)
+        }
+    }
+}
+
+/// Action triggered from the compact hover bar above the meeting recording disc.
+enum GlassPillMeetingQuickAction: Equatable, Sendable {
+    case togglePause
+    case stop
+    case toggleNotes
+}
+
 /// What a hover menu holds.
 enum GlassPillMenuContent: Equatable {
     case models([GlassPillModelOption])
+    case meetingQuickBar(isPaused: Bool, isNotesOpen: Bool)
     case mics([MicSwitcherOption], pendingName: String?)
+    case meetingMics([MicSwitcherOption], listeningFrom: GlassPillListeningFrom)
     /// What you've said so far, or how to stop when there are no words yet.
     case words(String, isHint: Bool)
     /// A problem and its fix, out of the hazard in the right disc.
@@ -2616,43 +2919,187 @@ enum GlassPillMenuContent: Equatable {
 
     static let wordsFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     static let wordsInset: CGFloat = 13
+    /// The words bubble is one row, never two. It reaches past the pill on
+    /// both sides as you speak, up to the menu's 233 plus the pill's 34.
+    static let wordsMaxWidth: CGFloat = GlassPillMenuGeometry.width + GlassPillMetrics.height
+    /// How far in from each edge the words dissolve (blur, then fade) once
+    /// they overflow: the pill's height on the left where old words leave,
+    /// the inset on the right where new ones arrive.
+    static let wordsLeadingFeather: CGFloat = GlassPillMetrics.height
+    static let wordsTrailingFeather: CGFloat = wordsInset
+
+    /// The width of `text` on one line in the words font.
+    static func wordsTextWidth(_ text: String) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: wordsFont]).width)
+    }
+
+    /// The bubble that holds `text` on one row: the pill's height, as wide
+    /// as the words (in steps of 8 so it does not tremble with every
+    /// letter), up to `wordsMaxWidth`.
+    static func wordsSize(_ text: String) -> CGSize {
+        let natural = wordsTextWidth(text) + 2 * wordsInset + 1
+        let step = GlassPillMetrics.gap
+        return CGSize(
+            width: min(wordsMaxWidth, (natural / step).rounded(.up) * step),
+            height: GlassPillMetrics.height
+        )
+    }
+
+    /// True when `text` is wider than the bubble can show: it streams,
+    /// anchored on its newest words, and dissolves at both edges.
+    static func wordsOverflow(_ text: String) -> Bool {
+        wordsTextWidth(text) > wordsMaxWidth - 2 * wordsInset
+    }
     static let noteHeight: CGFloat = 21
+    static let listeningHeaderHeight: CGFloat = 54
+    static let maxMeetingMicRows = 3
+    static let quickBarWidth: CGFloat = 200
 
     var size: CGSize {
         let width = GlassPillMenuGeometry.width
         switch self {
         case .models(let options):
             return CGSize(width: width, height: GlassPillMenuGeometry.menuHeight(rows: options.count))
+        case .meetingQuickBar:
+            return CGSize(width: Self.quickBarWidth, height: GlassPillMetrics.height)
         case .mics(let options, let pendingName):
             return CGSize(
                 width: width,
                 height: GlassPillMenuGeometry.menuHeight(rows: options.count, extra: pendingName == nil ? 0 : Self.noteHeight)
             )
+        case .meetingMics(let options, _):
+            let rows = min(options.count, Self.maxMeetingMicRows)
+            return CGSize(
+                width: width,
+                height: CGFloat(rows) * GlassPillMenuGeometry.rowHeight
+                    + 2 * GlassPillMenuGeometry.padding
+                    + Self.listeningHeaderHeight
+            )
         case .issue(let issue):
             return issue.size
         case .words(let text, _):
-            let bounds = (text as NSString).boundingRect(
-                with: CGSize(width: width - 2 * Self.wordsInset, height: 400),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: Self.wordsFont]
-            )
-            let lineHeight = ceil(Self.wordsFont.ascender - Self.wordsFont.descender + Self.wordsFont.leading)
-            let lines = min(2, max(1, Int((bounds.height / lineHeight).rounded())))
-            // One line makes a bubble exactly as tall as the pill.
-            return CGSize(
-                width: lines == 1 ? min(width, ceil(bounds.width) + 2 * Self.wordsInset + 1) : width,
-                height: GlassPillMetrics.height + CGFloat(lines - 1) * (lineHeight + 1)
-            )
+            // Always one row, exactly as tall as the pill.
+            return Self.wordsSize(text)
         }
+    }
+}
+
+/// Your words on one row above the pill. When they fit they sit crisp in
+/// the middle of the bubble. Once they overflow they are anchored on the
+/// newest word, at the right; older words glide left as you speak and
+/// dissolve through a soft blur and fade at the left edge, new ones come in
+/// through the same at the right. Never two lines, never an ellipsis.
+struct GlassPillWordsStream: View {
+    let text: String
+    var isHint = false
+
+    @Environment(\.glassPillPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// How far right the words still are from their place, while they glide.
+    @State private var glide: CGFloat = 0
+
+    /// The blur at the very edge, where a word is leaving or arriving.
+    static let edgeBlur: CGFloat = 2.5
+    /// How the words glide left as new ones arrive.
+    static let glideAnimation = Animation.spring(response: 0.42, dampingFraction: 0.92)
+
+    var body: some View {
+        let inset = GlassPillMenuContent.wordsInset
+        let line = Text(text)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(isHint ? palette.hint : palette.primary)
+            .lineLimit(1)
+            .fixedSize()
+        GeometryReader { proxy in
+            let size = proxy.size
+            let overflows = GlassPillMenuContent.wordsTextWidth(text) > size.width - 2 * inset + 0.5
+            if overflows {
+                let stream = line
+                    .offset(x: glide)
+                    .padding(.trailing, inset)
+                    .frame(width: size.width, height: size.height, alignment: .trailing)
+                ZStack {
+                    // Soft at the edges...
+                    stream
+                        .blur(radius: Self.edgeBlur)
+                        .mask { Self.edgeMask(width: size.width, sharp: false) }
+                    // ...crisp everywhere else.
+                    stream
+                        .mask { Self.edgeMask(width: size.width, sharp: true) }
+                }
+                .frame(width: size.width, height: size.height)
+                .clipped()
+            } else {
+                line.frame(width: size.width, height: size.height, alignment: .center)
+            }
+        }
+        .onChange(of: text) { old, new in
+            guard !reduceMotion, GlassPillMenuContent.wordsOverflow(new) else { return }
+            let distance = Self.appendedWidth(from: old, to: new)
+            guard distance > 0.5 else { return }
+            var still = Transaction()
+            still.disablesAnimations = true
+            withTransaction(still) { glide = distance }
+            DispatchQueue.main.async {
+                withAnimation(Self.glideAnimation) { glide = 0 }
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel(text)
+    }
+
+    /// The crisp layer is clear at both edges and opaque between; the soft
+    /// layer peaks just inside each edge and is clear at the very edge and
+    /// in the middle, so a word blurs, then fades, as it leaves.
+    static func edgeMask(width: CGFloat, sharp: Bool) -> LinearGradient {
+        let stops = edgeStops(width: width, sharp: sharp)
+        return LinearGradient(
+            stops: stops.map { Gradient.Stop(color: .white.opacity($0.opacity), location: $0.location) },
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
+    static func edgeStops(width: CGFloat, sharp: Bool) -> [(location: CGFloat, opacity: Double)] {
+        guard width > 0 else { return [(0, 1), (1, 1)] }
+        let lead = min(GlassPillMenuContent.wordsLeadingFeather / width, 0.45)
+        let trail = min(GlassPillMenuContent.wordsTrailingFeather / width, 0.45)
+        if sharp {
+            return [(0, 0), (lead * 0.25, 0), (lead, 1), (1 - trail, 1), (1 - trail * 0.3, 0), (1, 0)]
+        }
+        return [
+            (0, 0), (lead * 0.25, 0.8), (lead * 0.65, 0.4), (lead, 0),
+            (1 - trail, 0), (1 - trail * 0.6, 0.6), (1, 0),
+        ]
+    }
+
+    /// How much wider the words got at their end since `old`: how far the
+    /// older words have to glide left. 0 when the words were rewritten
+    /// rather than added to (they settle in place).
+    static func appendedWidth(from old: String, to new: String) -> CGFloat {
+        guard !old.isEmpty, new != old else { return 0 }
+        if new.hasPrefix(old) {
+            return GlassPillMenuContent.wordsTextWidth(new) - GlassPillMenuContent.wordsTextWidth(old)
+        }
+        // The start may have been trimmed away: find where the old words
+        // ended and measure what came after.
+        let tail = old.split(separator: " ").suffix(2).joined(separator: " ")
+        guard !tail.isEmpty, let range = new.range(of: tail, options: .backwards) else { return 0 }
+        let added = new[range.upperBound...]
+        guard !added.isEmpty else { return 0 }
+        return GlassPillMenuContent.wordsTextWidth(String(added))
     }
 }
 
 /// The inside of a hover menu. The glass behind it is `GlassPillSurface`.
 struct GlassPillMenuView: View {
     let content: GlassPillMenuContent
+    var liveAudioMeter: MeetingLiveAudioMeter? = nil
     var onPickModel: (GlassPillModelOption) -> Void = { _ in }
+    var onMeetingAction: (GlassPillMeetingQuickAction) -> Void = { _ in }
     var onPickMic: (MicSwitcherOption) -> Void = { _ in }
     var onFix: (GlassPillIssue.Solution) -> Void = { _ in }
+    var onDismissIssue: () -> Void = {}
 
     @Environment(\.glassPillMenuReveal) private var reveal
     @Environment(\.glassPillPalette) private var palette
@@ -2691,6 +3138,17 @@ struct GlassPillMenuView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Speech model")
+
+        case .meetingQuickBar(let isPaused, let isNotesOpen):
+            GlassPillMeetingQuickBar(
+                isPaused: isPaused,
+                isNotesOpen: isNotesOpen,
+                onAction: onMeetingAction
+            )
+            .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
+            .mask { GlassPillWipe(reveal: reveal) }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Meeting controls")
 
         case .mics(let options, let pendingName):
             let active = options.firstIndex(where: \.isSelected)
@@ -2733,10 +3191,39 @@ struct GlassPillMenuView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Microphone")
 
+        case .meetingMics(let options, let listeningFrom):
+            let visibleOptions = Array(options.prefix(GlassPillMenuContent.maxMeetingMicRows))
+            let totalCount = visibleOptions.count + 1
+            VStack(spacing: 0) {
+                meetingListeningFromHeader(listeningFrom)
+                    .frame(height: GlassPillMenuContent.listeningHeaderHeight, alignment: .top)
+                    .glassPillMaterialise(reveal, row: 0, of: totalCount)
+
+                ForEach(Array(visibleOptions.enumerated()), id: \.element.id) { index, option in
+                    GlassPillMenuRow(
+                        title: MicLabelFormatter.compactName(option.name, maxCharacters: 26).isEmpty
+                            ? option.name
+                            : MicLabelFormatter.compactName(option.name, maxCharacters: 26),
+                        isSelected: option.isSelected,
+                        iconOpacity: 1,
+                        mirrored: true,
+                        action: { onPickMic(option) }
+                    ) {
+                        Self.micIcon(selected: option.isSelected, palette: palette)
+                    }
+                    .glassPillMaterialise(reveal, row: index + 1, of: totalCount)
+                }
+            }
+            .padding(GlassPillMenuGeometry.padding)
+            .mask { GlassPillWipe(reveal: reveal) }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Listening sources and microphone")
+
         case .issue(let issue):
             // Centred and balanced over the pill: what is wrong, and under
             // it the one way out. The hazard stays in the disc it belongs to.
-            let count = issue.solution == nil && issue.progress == nil ? 1 : 2
+            let hasActionRow = issue.solution != nil || issue.progress != nil || issue.showsDismiss
+            let count = hasActionRow ? 2 : 1
             // Nothing is shown until the drop can hold it whole: no word is
             // ever cut by the edge, and the fix never shows before its drop.
             let fit = GlassPillIssue.fit(drop: reveal.drop.size, full: issue.size)
@@ -2755,11 +3242,14 @@ struct GlassPillMenuView: View {
                     .offset(y: reveal.rowOffset(0, of: count))
 
                 if count == 2 {
-                    Group {
+                    HStack(spacing: GlassPillMetrics.gap) {
                         if let progress = issue.progress {
                             GlassPillIssueProgress(progress: progress)
                         } else if let solution = issue.solution {
                             GlassPillFixButton(label: solution.label) { onFix(solution) }
+                        }
+                        if issue.showsDismiss {
+                            GlassPillDismissButton(action: onDismissIssue)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -2776,14 +3266,7 @@ struct GlassPillMenuView: View {
             .accessibilityLabel(issue.message)
 
         case .words(let text, let isHint):
-            Text(text)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(isHint ? palette.hint : palette.primary)
-                .multilineTextAlignment(.leading)
-                .lineLimit(2)
-                .truncationMode(.head)
-                .padding(.horizontal, GlassPillMenuContent.wordsInset)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            GlassPillWordsStream(text: text, isHint: isHint)
                 .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
                 .mask { GlassPillWipe(reveal: reveal) }
         }
@@ -2797,6 +3280,68 @@ struct GlassPillMenuView: View {
         Image(systemName: "mic")
             .font(.system(size: micIconSize, weight: .medium))
             .foregroundStyle(selected ? palette.micSelected : palette.micUnselected)
+    }
+
+    private func meetingListeningFromHeader(_ listeningFrom: GlassPillListeningFrom) -> some View {
+        let micColor: Color = listeningFrom.micStatus == .silentWarning
+            ? palette.warning
+            : GlassPillMeetingColors.micAccent
+        let systemColor: Color = switch listeningFrom.systemStatus {
+        case .active: GlassPillMeetingColors.systemAccent
+        case .silentWarning: palette.warning
+        case .disabled: palette.detail
+        }
+
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("LISTENING FROM")
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(0.5)
+                .foregroundStyle(palette.detail)
+
+            HStack(spacing: 6) {
+                GlassPillListeningDot(
+                    color: micColor,
+                    levelProvider: listeningFrom.micStatus == .silentWarning
+                        ? nil
+                        : liveAudioMeter.map { meter in { meter.micLevel } }
+                )
+                Text("You")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.detail)
+                Spacer(minLength: 6)
+                Text(listeningFrom.micLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(listeningFrom.micStatus == .silentWarning ? palette.warning : palette.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.trailing, GlassPillMetrics.disc + GlassPillMetrics.gap)
+
+            HStack(spacing: 6) {
+                GlassPillListeningDot(
+                    color: systemColor,
+                    levelProvider: (listeningFrom.systemStatus == .disabled || listeningFrom.systemStatus == .silentWarning)
+                        ? nil
+                        : liveAudioMeter.map { meter in { meter.systemLevel } }
+                )
+                Text("Them")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.detail)
+                Spacer(minLength: 6)
+                Text(listeningFrom.systemLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(listeningFrom.systemStatus == .silentWarning ? palette.warning : palette.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.trailing, GlassPillMetrics.disc + GlassPillMetrics.gap)
+
+            Rectangle()
+                .fill(palette.fixBorder)
+                .frame(height: 0.5)
+                .padding(.top, 2)
+        }
+        .padding(.horizontal, GlassPillMenuGeometry.rowInset)
     }
 
     /// The active row's icon on its own, travelling from the middle of the
@@ -2865,5 +3410,518 @@ extension View {
             .opacity(opacity)
             .blur(radius: blur < 0.01 ? 0 : blur)
             .offset(y: (1 - opacity) * GlassPillMenuReveal.rowLift)
+    }
+}
+
+// MARK: - Meeting Glass Pill
+
+enum GlassPillMeetingColors {
+    static let crimson = Color(red: 1.0, green: 69.0 / 255.0, blue: 58.0 / 255.0)
+    static let savedEmerald = Color(red: 0.19, green: 0.82, blue: 0.35)
+    static let micAccent = Color(red: 238.0 / 255.0, green: 106.0 / 255.0, blue: 58.0 / 255.0)
+    static let systemAccent = Color(red: 185.0 / 255.0, green: 164.0 / 255.0, blue: 242.0 / 255.0)
+}
+
+/// Compact 34pt hover bar above the meeting recording disc (`Pause · Notes ┃ Stop`, 2-click armed Stop).
+struct GlassPillMeetingQuickBar: View {
+    let isPaused: Bool
+    let isNotesOpen: Bool
+    let onAction: (GlassPillMeetingQuickAction) -> Void
+
+    @State private var isStopArmed = false
+    @State private var disarmTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if isStopArmed {
+                GlassPillMeetingQuickBarButton(
+                    title: "Cancel",
+                    symbolName: nil,
+                    tint: palette.detail,
+                    hoverFill: palette.rowHover
+                ) {
+                    disarmStop()
+                }
+                .frame(width: 58)
+
+                GlassPillMeetingArmedStopButton {
+                    disarmStop()
+                    onAction(.stop)
+                }
+            } else {
+                GlassPillMeetingQuickBarButton(
+                    title: isPaused ? "Resume" : "Pause",
+                    symbolName: isPaused ? "play.fill" : "pause.fill",
+                    tint: isPaused ? GlassPillMeetingColors.crimson : palette.primary,
+                    hoverFill: palette.rowHover
+                ) {
+                    onAction(.togglePause)
+                }
+
+                GlassPillMeetingQuickBarNotesButton(isOpen: isNotesOpen) {
+                    onAction(.toggleNotes)
+                }
+
+                Rectangle()
+                    .fill(palette.fixBorder)
+                    .frame(width: 0.5, height: 14)
+
+                GlassPillMeetingQuickBarButton(
+                    title: "Stop",
+                    symbolName: "stop.fill",
+                    tint: GlassPillMeetingColors.crimson,
+                    hoverFill: GlassPillMeetingColors.crimson.opacity(0.16)
+                ) {
+                    armStop()
+                }
+                .frame(width: 52)
+            }
+        }
+        .padding(GlassPillMenuGeometry.padding)
+        .frame(width: GlassPillMenuContent.quickBarWidth, height: GlassPillMetrics.height)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isStopArmed)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in
+                if !hovering && isStopArmed {
+                    disarmStop()
+                }
+            }
+        }
+        .onDisappear {
+            disarmStop()
+        }
+    }
+
+    private func armStop() {
+        isStopArmed = true
+        disarmTask?.cancel()
+        disarmTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            isStopArmed = false
+            disarmTask = nil
+        }
+    }
+
+    private func disarmStop() {
+        disarmTask?.cancel()
+        disarmTask = nil
+        isStopArmed = false
+    }
+}
+
+private struct GlassPillMeetingQuickBarButton: View {
+    let title: String
+    let symbolName: String?
+    let tint: Color
+    let hoverFill: Color
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let symbolName {
+                    Image(systemName: symbolName)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(tint)
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: GlassPillMetrics.height - 2 * GlassPillMenuGeometry.padding)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: GlassPillMenuGeometry.cornerRadius - GlassPillMenuGeometry.padding,
+                    style: .continuous
+                )
+                .fill(isHovered ? hoverFill : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .clickableCursor()
+    }
+}
+
+private struct GlassPillMeetingArmedStopButton: View {
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 8.5, weight: .bold))
+                Text("End meeting")
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.white)
+            .frame(maxWidth: .infinity)
+            .frame(height: GlassPillMetrics.height - 2 * GlassPillMenuGeometry.padding)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: GlassPillMenuGeometry.cornerRadius - GlassPillMenuGeometry.padding,
+                    style: .continuous
+                )
+                .fill(GlassPillMeetingColors.crimson.opacity(isHovered ? 1.0 : 0.88))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .clickableCursor()
+        .accessibilityLabel("Confirm end meeting")
+    }
+}
+
+private struct GlassPillMeetingQuickBarNotesButton: View {
+    let isOpen: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "note.text")
+                    .font(.system(size: 10, weight: .medium))
+                Text("Notes")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(palette.primary)
+            .frame(maxWidth: .infinity)
+            .frame(height: GlassPillMetrics.height - 2 * GlassPillMenuGeometry.padding)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: GlassPillMenuGeometry.cornerRadius - GlassPillMenuGeometry.padding,
+                    style: .continuous
+                )
+                .fill(isHovered ? palette.rowHover : (isOpen ? palette.fixFill : .clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .clickableCursor()
+        .accessibilityLabel(isOpen ? "Hide floating notes" : "Take floating notes")
+    }
+}
+
+/// Left disc when the Glass pill is hosting a meeting: recording dot, pause bars, saving spinner, or error marker.
+struct GlassPillMeetingRecordDisc: View {
+    enum Phase: Equatable, Sendable {
+        case starting
+        case recording
+        case paused
+        case saving
+        case error
+    }
+
+    let phase: Phase
+    var morphsOnHover: Bool = false
+    var onHover: ((Bool) -> Void)? = nil
+    var onTap: (() -> Void)? = nil
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        let base = ZStack {
+            Circle()
+                .fill(palette.wellFill.shadow(.inner(color: palette.wellShadow, radius: 0.75, x: 0, y: 1)))
+            Circle()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0), palette.wellRim],
+                        startPoint: .center,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
+            indicatorContent
+        }
+        .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+        .contentShape(Circle())
+        .onTapGesture { onTap?() }
+        .overlay {
+            if morphsOnHover || onHover != nil {
+                AlwaysActiveHoverOverlay { hovering, _ in
+                    isHovered = hovering
+                    onHover?(hovering)
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
+        .accessibilityElement()
+        .accessibilityLabel(accessibilityText)
+
+        let cursorView = Group {
+            if onTap != nil || onHover != nil || morphsOnHover {
+                base.clickableCursor()
+            } else {
+                base
+            }
+        }
+
+        Group {
+            if onTap != nil {
+                cursorView.accessibilityAddTraits(.isButton)
+            } else {
+                cursorView
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var indicatorContent: some View {
+        switch phase {
+        case .starting:
+            if reduceMotion {
+                Circle()
+                    .fill(GlassPillMeetingColors.crimson.opacity(0.78))
+                    .frame(width: 7, height: 7)
+            } else {
+                TimelineView(.animation) { context in
+                    let wave = 0.55 + 0.45 * abs(sin(context.date.timeIntervalSinceReferenceDate * 3.0))
+                    Circle()
+                        .fill(GlassPillMeetingColors.crimson.opacity(wave))
+                        .frame(width: 7.5, height: 7.5)
+                }
+            }
+        case .recording:
+            if morphsOnHover && isHovered {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(palette.primary)
+            } else {
+                Circle()
+                    .fill(GlassPillMeetingColors.crimson)
+                    .frame(width: 8, height: 8)
+                    .shadow(color: GlassPillMeetingColors.crimson.opacity(0.45), radius: 3)
+            }
+        case .paused:
+            if morphsOnHover && isHovered {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(GlassPillMeetingColors.crimson)
+            } else {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(palette.ink.opacity(0.76))
+            }
+        case .saving:
+            if reduceMotion {
+                savingDotsCanvas(frame: GlassPillProcessingMark.frame(gather: 1, angle: 0, steady: true))
+            } else {
+                TimelineView(.animation) { context in
+                    let angle = GlassPillProcessingMark.angle(
+                        time: context.date.timeIntervalSinceReferenceDate,
+                        reduceMotion: false
+                    )
+                    savingDotsCanvas(frame: GlassPillProcessingMark.frame(gather: 1, angle: angle, steady: false))
+                }
+            }
+        case .error:
+            Image(systemName: "exclamationmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(GlassPillMeetingColors.crimson)
+        }
+    }
+
+    private func savingDotsCanvas(frame: GlassPillProcessingMark.Frame) -> some View {
+        Canvas { graphics, size in
+            let mid = CGPoint(x: size.width / 2, y: size.height / 2)
+            for dot in frame.dots where dot.opacity > 0.002 {
+                let rect = CGRect(
+                    x: mid.x + dot.centre.x - dot.radius,
+                    y: mid.y + dot.centre.y - dot.radius,
+                    width: 2 * dot.radius,
+                    height: 2 * dot.radius
+                )
+                graphics.fill(Path(ellipseIn: rect), with: .color(palette.ink.opacity(dot.opacity)))
+            }
+        }
+        .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+        .accessibilityHidden(true)
+    }
+
+    private var accessibilityText: String {
+        switch phase {
+        case .starting: "Starting meeting recording"
+        case .recording: morphsOnHover && isHovered ? "Pause meeting recording" : "Recording meeting"
+        case .paused: morphsOnHover && isHovered ? "Resume meeting recording" : "Meeting recording paused"
+        case .saving: "Saving meeting recording"
+        case .error: "Meeting recording issue"
+        }
+    }
+}
+
+private struct MeetingSavedCheckmarkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + rect.width * 0.22, y: rect.minY + rect.height * 0.53))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.43, y: rect.minY + rect.height * 0.74))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.78, y: rect.minY + rect.height * 0.30))
+        return path
+    }
+}
+
+/// Confirmation disc when a meeting finishes: monochrome checkmark with one-shot emerald halo ripple, or neutral mark when no speech was captured.
+struct GlassPillMeetingSavedDisc: View {
+    var hasCapturedSpeech: Bool = true
+
+    @State private var appeared = false
+    @State private var haloExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        let emerald = GlassPillMeetingColors.savedEmerald
+        ZStack {
+            Circle()
+                .fill(palette.wellFill.shadow(.inner(color: palette.wellShadow, radius: 0.75, x: 0, y: 1)))
+
+            Circle()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0), palette.wellRim],
+                        startPoint: .center,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
+
+            if hasCapturedSpeech {
+                if !reduceMotion {
+                    Circle()
+                        .stroke(emerald, lineWidth: 1.5)
+                        .scaleEffect(haloExpanded ? 1.32 : 0.72)
+                        .opacity(haloExpanded ? 0 : 0.55)
+                }
+
+                MeetingSavedCheckmarkShape()
+                    .trim(from: 0, to: appeared ? 1 : 0)
+                    .stroke(
+                        palette.ink,
+                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                    )
+                    .frame(width: 11, height: 11)
+            } else {
+                Image(systemName: "minus")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(palette.detail)
+            }
+        }
+        .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+        .onAppear {
+            if reduceMotion || !hasCapturedSpeech {
+                appeared = true
+                haloExpanded = true
+            } else {
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.78)) {
+                    appeared = true
+                }
+                withAnimation(.easeOut(duration: 0.55)) {
+                    haloExpanded = true
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Leaf view reading `manager.displayedElapsedSeconds` so the router never observes 1 Hz ticks.
+struct GlassPillMeetingElapsedLabel: View {
+    let manager: MeetingRecorderManager
+
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        Text(MeetingIndicatorLabel.elapsed(manager.displayedElapsedSeconds))
+            .font(.system(size: 11, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(palette.primary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+/// Trailing stop control inside the Glass pill while a meeting is active or starting.
+struct GlassPillMeetingStopButton: View {
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(isHovered ? palette.fixFillHover : palette.wellFill)
+                Circle()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0), palette.wellRim],
+                            startPoint: .center,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.5
+                    )
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(palette.ink.opacity(isHovered ? 0.96 : 0.86))
+                    .frame(width: 7.5, height: 7.5)
+            }
+            .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .clickableCursor()
+        .accessibilityLabel("Stop meeting recording")
+    }
+}
+
+/// Right-hand microphone slot during meeting recording; hover opens the mic switcher.
+struct GlassPillMeetingMicSlot: View {
+    var isWarning = false
+    var glyphOpacity: CGFloat = 1
+    var onHover: (Bool) -> Void = { _ in }
+    var onOpenMenu: () -> Void = {}
+
+    var body: some View {
+        GlassPillStateSlot(glyph: .mic, isWarning: isWarning)
+            .opacity(glyphOpacity)
+            .contentShape(Circle())
+            .onTapGesture(perform: onOpenMenu)
+            .overlay {
+                AlwaysActiveHoverOverlay { hovering, _ in onHover(hovering) }
+            }
+            .clickableCursor()
+            .accessibilityElement()
+            .accessibilityLabel("Meeting microphone")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(named: "Switch microphone", onOpenMenu)
     }
 }

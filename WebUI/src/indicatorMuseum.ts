@@ -311,12 +311,12 @@ export function glassOnlyPlacard(wing: Wing): Placard {
         mic: "Point at the mic to see it or pick another.",
       }
     : {
-        name: "Glass Tab",
-        line: "The same glass, on the right edge: recording, both voices, the time, and Stop.",
+        name: "Glass Pill",
+        line: "The dictation pill morphs for a call: both voices, elapsed time, mic, and Stop above the Dock.",
         size: "34 pt tall",
-        where: "Right edge of the screen",
-        bestFor: "Staying out of the way during calls",
-        mic: "Your voice and theirs each have their own color in the waveform.",
+        where: "Bottom center, above the Dock",
+        bestFor: "One cohesive indicator for calls and dictation",
+        mic: "Point at the mic to switch, or at the red dot for Pause, Bookmark, and Notes.",
         note: "Hidden from screen sharing.",
       };
 }

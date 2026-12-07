@@ -15,9 +15,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CAPTUREBLT, SRCCOPY, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    BitBlt, CAPTUREBLT, SRCCOPY, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
     MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HMONITOR, MONITORINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HMONITOR, MONITORINFO, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -374,6 +375,149 @@ pub fn monitor_work_area_for_active_context(ignore_hwnd: isize) -> Option<Monito
         let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         monitor_work_area_from_hmonitor(primary)
     }
+}
+
+const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+fn decode_wide_z(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+pub fn stable_display_id(device_name: &str) -> i64 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in device_name.trim().to_ascii_uppercase().as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash == 0 {
+        1
+    } else {
+        i64::from(hash)
+    }
+}
+
+pub fn normalize_display_names(
+    raw: Vec<(i64, String, bool)>,
+) -> Vec<crate::settings::DisplayOption> {
+    let base_names: Vec<String> = raw
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, name, _))| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Generic PnP Monitor") {
+                format!("Display {}", idx + 1)
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+
+    let mut total_counts: HashMap<String, usize> = HashMap::new();
+    for base in &base_names {
+        *total_counts.entry(base.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+
+    let mut seen_counts: HashMap<String, usize> = HashMap::new();
+    raw.into_iter()
+        .zip(base_names)
+        .map(|((id, _, is_primary), base)| {
+            let key = base.to_ascii_lowercase();
+            let final_name = if total_counts.get(&key).copied().unwrap_or(0) > 1 {
+                let next = seen_counts.get(&key).copied().unwrap_or(0) + 1;
+                seen_counts.insert(key, next);
+                format!("{base} ({next})")
+            } else {
+                base
+            };
+            crate::settings::DisplayOption {
+                id,
+                name: final_name,
+                is_primary,
+            }
+        })
+        .collect()
+}
+
+fn enumerate_monitors_raw() -> Vec<(HMONITOR, i64, String, bool)> {
+    unsafe extern "system" fn enum_monitors_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<HMONITOR>) };
+        out.push(hmon);
+        true.into()
+    }
+
+    let mut hmonitors: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_proc),
+            LPARAM(&mut hmonitors as *mut Vec<HMONITOR> as isize),
+        );
+    }
+
+    let mut entries: Vec<(HMONITOR, i64, String, bool)> = Vec::with_capacity(hmonitors.len());
+    for hmon in hmonitors {
+        let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(hmon, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }
+            .as_bool()
+        {
+            continue;
+        }
+        let device_name = decode_wide_z(&info.szDevice);
+        let id = stable_display_id(&device_name);
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        let friendly_name = if unsafe {
+            EnumDisplayDevicesW(PCWSTR(info.szDevice.as_ptr()), 0, &mut dd, 0)
+        }
+        .as_bool()
+        {
+            decode_wide_z(&dd.DeviceString)
+        } else {
+            String::new()
+        };
+
+        entries.push((hmon, id, friendly_name, is_primary));
+    }
+
+    entries.sort_by_key(|m| !m.3);
+    entries
+}
+
+pub fn enumerate_displays() -> Vec<crate::settings::DisplayOption> {
+    let raw = enumerate_monitors_raw()
+        .into_iter()
+        .map(|(_, id, name, is_primary)| (id, name, is_primary))
+        .collect();
+    normalize_display_names(raw)
+}
+
+pub fn monitor_work_area_for_display_id(display_id: i64) -> Option<MonitorWorkArea> {
+    enumerate_monitors_raw()
+        .into_iter()
+        .find(|(_, id, _, _)| *id == display_id)
+        .and_then(|(hmon, _, _, _)| monitor_work_area_from_hmonitor(hmon))
+}
+
+pub fn monitor_work_area_for_display_or_active_context(
+    pinned_display_id: Option<i64>,
+    ignore_hwnd: isize,
+) -> Option<(MonitorWorkArea, bool)> {
+    if let Some(display_id) = pinned_display_id {
+        if let Some(area) = monitor_work_area_for_display_id(display_id) {
+            return Some((area, true));
+        }
+    }
+    monitor_work_area_for_active_context(ignore_hwnd).map(|area| (area, false))
 }
 
 // ---------------------------------------------------------------------------
@@ -1171,6 +1315,52 @@ mod tests {
         assert_eq!(
             hit_test_frameless_rect(400, 200, 1080, 740, 6, false, true, max_rect),
             None
+        );
+    }
+
+    #[test]
+    fn stable_display_id_is_deterministic_case_insensitive_and_positive() {
+        let a = stable_display_id(r"\\.\DISPLAY1");
+        let b = stable_display_id(r"  \\.\display1 ");
+        let c = stable_display_id(r"\\.\DISPLAY2");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a > 0);
+        assert!(c > 0);
+    }
+
+    #[test]
+    fn normalize_display_names_handles_fallbacks_and_duplicates() {
+        let normalized = normalize_display_names(vec![
+            (10, "Dell U2723QE".to_string(), true),
+            (20, "  Dell U2723QE ".to_string(), false),
+            (30, "Generic PnP Monitor".to_string(), false),
+            (40, "   ".to_string(), false),
+        ]);
+        assert_eq!(
+            normalized,
+            vec![
+                crate::settings::DisplayOption {
+                    id: 10,
+                    name: "Dell U2723QE (1)".to_string(),
+                    is_primary: true,
+                },
+                crate::settings::DisplayOption {
+                    id: 20,
+                    name: "Dell U2723QE (2)".to_string(),
+                    is_primary: false,
+                },
+                crate::settings::DisplayOption {
+                    id: 30,
+                    name: "Display 3".to_string(),
+                    is_primary: false,
+                },
+                crate::settings::DisplayOption {
+                    id: 40,
+                    name: "Display 4".to_string(),
+                    is_primary: false,
+                },
+            ]
         );
     }
 }

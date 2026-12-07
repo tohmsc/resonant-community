@@ -6,7 +6,7 @@ import { commandBot, resolveCommandTarget } from "../commands";
 import { hotkeyInfo, shortKey } from "../hotkeys";
 import { dictationStatusCopy, displayLevel, normalizeNativeLevel } from "../components/DictationStatus";
 import { ringLevel } from "../components/Mark";
-import { COMMANDS_HIDDEN, dictationShortcutRows, dictationTabFor, isSettingsPage, SETTINGS_PAGES, showsSpacebarLockToggle, sidebarPageFor } from "../screens/Settings";
+import { COMMANDS_HIDDEN, dictationShortcutRows, isSettingsPage, SETTINGS_PAGES, showsSpacebarLockToggle, sidebarPageFor } from "../screens/Settings";
 import type { FeedItem, FullSettings } from "../bridge";
 
 // UI logic behind the redesign: hotkey copy, the listening rings, command
@@ -99,25 +99,22 @@ describe("command feed rows", () => {
 });
 
 describe("Settings information architecture", () => {
-  it("lists Speech Models and Commands, and hides Writing, Vocabulary and Diagnostics from the sidebar", () => {
+  it("lists six flat pages and hides subviews and older ids from the sidebar", () => {
     const visible = SETTINGS_PAGES.filter((p) => !p.hidden).map((p) => p.id);
-    expect(visible).toContain("speech-models");
-    expect(visible).toContain("commands");
-    expect(visible).not.toContain("writing");
-    expect(visible).not.toContain("vocabulary");
-    expect(visible).not.toContain("diagnostics");
-    expect(visible.indexOf("speech-models")).toBe(visible.indexOf("dictation") + 1);
+    expect(visible).toEqual(["general", "dictation", "meetings", "indicators", "ai", "privacy"]);
+    for (const id of ["speech-models", "vocabulary", "writing", "memos", "commands", "mcp", "account", "diagnostics", "labs", "overview"]) {
+      expect(visible).not.toContain(id);
+    }
   });
 
-  it("keeps deep routes working by opening Dictation on the right tab", () => {
-    for (const p of ["writing", "vocabulary", "diagnostics", "speech-models", "commands"]) expect(isSettingsPage(p)).toBe(true);
-    expect(dictationTabFor("writing")).toBe("writing");
-    expect(dictationTabFor("vocabulary")).toBe("vocabulary");
-    expect(dictationTabFor("dictation")).toBe("general");
-    expect(dictationTabFor("meetings")).toBeNull();
+  it("keeps every older id routable and highlights the page it now lives on", () => {
+    for (const p of ["overview", "writing", "vocabulary", "diagnostics", "speech-models", "commands", "memos", "mcp", "account", "labs"]) expect(isSettingsPage(p)).toBe(true);
     expect(sidebarPageFor("vocabulary")).toBe("dictation");
-    expect(sidebarPageFor("diagnostics")).toBe("account");
-    expect(sidebarPageFor("commands")).toBe("commands");
+    expect(sidebarPageFor("speech-models")).toBe("dictation");
+    expect(sidebarPageFor("writing")).toBe("dictation");
+    expect(sidebarPageFor("diagnostics")).toBe("general");
+    expect(sidebarPageFor("account")).toBe("general");
+    expect(sidebarPageFor("commands")).toBe("ai");
     expect(Object.keys(FILTER_SETTINGS).sort()).toEqual(["command", "dictation", "meeting", "memo"]);
   });
 

@@ -14,7 +14,6 @@ import {
   recommendDictationModel,
   recommendMeetingModel,
 } from "../modelRecommend";
-import { LanguagePrimingSection, type LanguagePatch } from "../components/LanguagePriming";
 import { SettingsHead } from "./Settings";
 import {
   CardError,
@@ -33,8 +32,7 @@ import {
 import "../screens.css";
 import "./speech-models.css";
 import { thisDevice } from "../platform";
-import { announceSettingsChanged } from "../hotkeys";
-import { SettingsSection } from "../components/SettingsLayout";
+import { SettingsNavRow, SettingsSection } from "../components/SettingsLayout";
 
 // Settings › Speech Models.
 //  1. Your setup: the language you speak, the one recommended setup for it,
@@ -363,7 +361,11 @@ function meetingRow(m: MeetingModel, best: boolean, lang: string, primed: string
 
 // ── the screen ────────────────────────────────────────────────────────────
 
-export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
+export function SpeechModelsScreen({ onBack, onOpenLanguages }: {
+  onBack?: () => void;
+  /** Languages are set in Dictation; this page only says what they are. */
+  onOpenLanguages?: () => void;
+}) {
   const api = useModels();
   const { models, error, reload, pending, run } = api;
   const { switchTo, waitingFor } = useMeetingSwitch(api);
@@ -382,18 +384,6 @@ export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
   }, []);
 
   useEffect(loadSettings, [loadSettings]);
-
-  const updateLanguages = useCallback(async (patch: LanguagePatch) => {
-    setS((prev) => (prev ? { ...prev, ...patch } : prev));
-    try {
-      const next = await call("settings.update", { patch });
-      setS({ ...next, ...patch });
-      announceSettingsChanged();
-    } catch (e) {
-      setSettingsError(errorText(e));
-      loadSettings();
-    }
-  }, [loadSettings]);
 
   const lang = normalizeLanguage(s?.transcriptionLanguage);
   const primed = normalizePrimedLanguages(s?.primedLanguages);
@@ -545,11 +535,17 @@ export function SpeechModelsScreen({ onBack }: { onBack?: () => void }) {
       )}
 
       <div className="set-body">
-        <LanguagePrimingSection
-          s={s}
-          onUpdate={(patch) => void updateLanguages(patch)}
-          description="The languages you dictate in. Recommendations and warnings below cover all of them."
-        />
+        <SettingsSection bare id="sec-model-languages">
+          <SettingsNavRow
+            icon={<Icons.speech />}
+            title="Languages"
+            description={s
+              ? `Recommendations and warnings below cover ${targets.length > 1 ? "all of them" : "it"}. Change them in Dictation.`
+              : "The languages you dictate in. Change them in Dictation."}
+            meta={s ? label : undefined}
+            onClick={() => onOpenLanguages?.()}
+          />
+        </SettingsSection>
 
         <SettingsSection title="Your setup" description="The model doing each job, and the best fit for your languages.">
           {!models ? (

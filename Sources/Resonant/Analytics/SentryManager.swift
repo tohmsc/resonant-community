@@ -79,6 +79,7 @@ final class SentryManager {
             return
         }
 
+        let extendedEnabled = settings.effectiveExtendedTelemetryEnabled
         SentrySDK.start { options in
             options.dsn = configuration.dsn
 
@@ -87,7 +88,7 @@ final class SentryManager {
             #if DEBUG
             options.tracesSampleRate = 1.0
             #else
-            options.tracesSampleRate = 0.2
+            options.tracesSampleRate = extendedEnabled ? 0.5 : 0.2
             #endif
 
             options.attachStacktrace = true
@@ -342,6 +343,13 @@ final class SentryManager {
         let firstSeenAppVersion = AnalyticsIdentity.firstSeenAppVersion(currentAppVersion: appVersion)
         let normalizedUserId = settings.userId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let authState = normalizedUserId?.isEmpty == false ? "identified" : "anonymous"
+        let extendedTelemetry = settings.effectiveExtendedTelemetryEnabled
+        let labsAllIndicators = settings.labsAllIndicatorsEnabled
+        let labsClearGlassPill = settings.glassPillClearGlass
+        let labsLiveFieldStreaming = settings.liveFieldStreamingEnabled
+        let dictationIndicatorStyle = settings.dictationIndicatorStyle.rawValue
+        let bottomPillLayout = settings.bottomPillLayout.rawValue
+        let meetingIndicatorStyle = settings.meetingIndicatorStyle.rawValue
 
         SentrySDK.configureScope { scope in
             let user = User()
@@ -357,6 +365,26 @@ final class SentryManager {
             scope.setTag(value: installId, key: "install_id")
             scope.setTag(value: authState, key: "auth_state")
             scope.setTag(value: firstSeenAppVersion, key: "first_seen_app_version")
+            scope.setTag(value: extendedTelemetry ? "true" : "false", key: "extended_telemetry")
+            if extendedTelemetry {
+                scope.setTag(value: labsAllIndicators ? "true" : "false", key: "labs_all_indicators")
+                scope.setTag(value: labsClearGlassPill ? "true" : "false", key: "labs_clear_glass_pill")
+                scope.setTag(value: labsLiveFieldStreaming ? "true" : "false", key: "labs_live_field_streaming")
+                scope.setTag(value: dictationIndicatorStyle, key: "dictation_indicator_style")
+                scope.setTag(value: bottomPillLayout, key: "bottom_pill_layout")
+                scope.setTag(value: meetingIndicatorStyle, key: "meeting_indicator_style")
+            } else {
+                for key in [
+                    "labs_all_indicators",
+                    "labs_clear_glass_pill",
+                    "labs_live_field_streaming",
+                    "dictation_indicator_style",
+                    "bottom_pill_layout",
+                    "meeting_indicator_style",
+                ] {
+                    scope.removeTag(key: key)
+                }
+            }
             if let sentryProject {
                 scope.setTag(value: sentryProject, key: "sentry_project")
             }

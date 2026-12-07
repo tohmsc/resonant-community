@@ -131,7 +131,7 @@ export function MeetingController({
     action = <button className="mc-btn stop" onClick={stopMemo} disabled={memoBusy} aria-label="Stop memo"><span className="sq" />Stop</button>;
   } else if (processing) {
     body = <><span className="mc-dots" aria-hidden="true"><i /><i /><i /></span><span className="mc-title">Writing up {live?.title ?? "the meeting"}</span></>;
-  } else if (live?.phase === "error" && isWindowsPlatform()) {
+  } else if (live?.phase === "error") {
     body = <><BrandMark source={{ appName: live.appName }} size={14} fallback={<Icons.meeting />} /><span className="mc-title">{live.title ?? "Meeting"}</span><span className="mc-meta">failed</span></>;
     action = (
       <>

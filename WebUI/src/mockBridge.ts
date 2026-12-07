@@ -20,6 +20,7 @@ import type {
   CompanyLinkUndo,
   CompanyMemberSummary,
   DictionaryEntry,
+  DisplayOption,
   EntityRuleUndo,
   FullSettings,
   HomeSnapshot,
@@ -108,6 +109,10 @@ const minutesFromNow = (m: number) => new Date(Date.now() + m * 60_000).toISOStr
 
 const mockLive = { paused: false, micUid: null as string | null, recordingOverride: false, continuingId: null as string | null };
 const mockMics = [{ uid: "builtin", name: "MacBook Pro Microphone" }, { uid: "airpods", name: "AirPods Pro" }, { uid: "shure", name: "Shure MV7+" }];
+const mockDisplays: DisplayOption[] = [
+  { id: 1, name: "Built-in Retina Display", isPrimary: true },
+  { id: 2, name: "Studio Display", isPrimary: false },
+];
 
 function mockMeetings(): MeetingsToday {
   const q = new URLSearchParams(location.search);
@@ -1549,7 +1554,10 @@ let mockFullSettings: FullSettings = {
   dictationIndicatorStyle: "bottomPill",
   bottomPillLayout: "glass",
   glassPillClearGlass: false,
+  labsAllIndicatorsEnabled: false,
   glassOnlyIndicators: true,
+  pinnedDisplayId: null,
+  availableDisplays: mockDisplays,
   glassOrbSize: "medium",
   glassOrbTint: "clear",
   glassOrbOpacity: 1,
@@ -1614,6 +1622,7 @@ let mockFullSettings: FullSettings = {
   meetingSummaryStyle: "standard",
   meetingEnhancementMode: "automatic",
   meetingAutoOpenEnhancedNotes: false,
+  meetingAutoOpenFloatingNotes: false,
   meetingVoiceprintLearningEnabled: false,
   meetingWebhookEnabled: false,
   meetingWebhookURL: "",
@@ -1628,6 +1637,7 @@ let mockFullSettings: FullSettings = {
   hipaaMode: false,
   crashDiagnosticsEnabled: true,
   analyticsEnabled: true,
+  extendedTelemetryEnabled: false,
   localAPIEnabled: false,
   localAPIPort: 19222,
   localAPIRunning: false,
@@ -2869,17 +2879,56 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
       return mockFullSettings;
     case "settings.update": {
       const p = params as { patch: Partial<FullSettings> & Record<string, unknown> };
+      const prevLabs = {
+        allIndicators: Boolean(mockFullSettings.labsAllIndicatorsEnabled),
+        clearGlassPill: Boolean(mockFullSettings.glassPillClearGlass),
+        liveFieldStreaming: Boolean(mockFullSettings.liveFieldStreamingEnabled),
+      };
       const next = { ...mockFullSettings, ...p.patch } as FullSettings & Record<string, unknown>;
+      if (typeof p.patch.labsAllIndicatorsEnabled === "boolean") {
+        next.labsAllIndicatorsEnabled = p.patch.labsAllIndicatorsEnabled;
+        next.glassOnlyIndicators = !p.patch.labsAllIndicatorsEnabled;
+        if (!p.patch.labsAllIndicatorsEnabled) {
+          next.dictationIndicatorStyle = "bottomPill";
+          next.dictationAtBottom = true;
+          next.bottomPillLayout = "glass";
+          next.meetingIndicatorStyle = "screenEdge";
+        }
+      } else if (typeof p.patch.glassOnlyIndicators === "boolean") {
+        next.glassOnlyIndicators = p.patch.glassOnlyIndicators;
+        next.labsAllIndicatorsEnabled = !p.patch.glassOnlyIndicators;
+      }
       if (typeof p.patch.dictationIndicatorStyle === "string") {
         next.dictationAtBottom = p.patch.dictationIndicatorStyle === "bottomPill";
       } else if (typeof p.patch.dictationAtBottom === "boolean") {
         next.dictationIndicatorStyle = p.patch.dictationAtBottom ? "bottomPill" : "notch";
+      }
+      if (next.hipaaMode || next.analyticsEnabled === false) {
+        next.extendedTelemetryEnabled = false;
+      } else if (typeof p.patch.extendedTelemetryEnabled === "boolean") {
+        next.extendedTelemetryEnabled = p.patch.extendedTelemetryEnabled;
+      } else if (!next.extendedTelemetryEnabled) {
+        const turnedOnLabs =
+          (!prevLabs.allIndicators && Boolean(next.labsAllIndicatorsEnabled))
+          || (!prevLabs.clearGlassPill && Boolean(next.glassPillClearGlass))
+          || (!prevLabs.liveFieldStreaming && Boolean(next.liveFieldStreamingEnabled));
+        if (turnedOnLabs) next.extendedTelemetryEnabled = true;
       }
       // Same clamps as WebUIBridge.applyIndicatorCustomizationPatch.
       const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
       if (typeof p.patch.glassOrbOpacity === "number") next.glassOrbOpacity = clamp(p.patch.glassOrbOpacity, 0.35, 1);
       if (typeof p.patch.glassOrbPositionX === "number") next.glassOrbPositionX = clamp(p.patch.glassOrbPositionX, 0, 1);
       if (typeof p.patch.glassOrbPositionY === "number") next.glassOrbPositionY = clamp(p.patch.glassOrbPositionY, 0, 1);
+      if ("pinnedDisplayId" in p.patch) {
+        const rawPinned = p.patch.pinnedDisplayId;
+        if (rawPinned === null) {
+          next.pinnedDisplayId = null;
+        } else if (typeof rawPinned === "number" && Number.isSafeInteger(rawPinned) && rawPinned > 0) {
+          next.pinnedDisplayId = rawPinned;
+        } else {
+          next.pinnedDisplayId = mockFullSettings.pinnedDisplayId;
+        }
+      }
       if (typeof p.patch.microphoneSelection === "string") {
         if (p.patch.microphoneSelection === "automatic") {
           next.inputDeviceUID = null;

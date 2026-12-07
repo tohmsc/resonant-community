@@ -88,6 +88,50 @@ describe("call() without the native bridge", () => {
 
     const updated = await call("settings.update", { patch: { liveFieldStreamingEnabled: true } });
     expect(updated.liveFieldStreamingEnabled).toBe(true);
+    expect(updated.extendedTelemetryEnabled).toBe(true);
+  });
+
+  it("gates other indicators behind labsAllIndicatorsEnabled and couples Labs with extendedTelemetryEnabled", async () => {
+    vi.stubEnv("DEV", true);
+    const { call } = await loadBridge();
+
+    const initial = await call("settings.full");
+    expect(initial.labsAllIndicatorsEnabled).toBe(false);
+    expect(initial.glassOnlyIndicators).toBe(true);
+    expect(initial.extendedTelemetryEnabled).toBe(false);
+
+    // Turning on Additional indicators unlocks indicators and auto-enables extended telemetry.
+    const unlocked = await call("settings.update", {
+      patch: { labsAllIndicatorsEnabled: true, dictationIndicatorStyle: "caretDot" },
+    });
+    expect(unlocked.labsAllIndicatorsEnabled).toBe(true);
+    expect(unlocked.glassOnlyIndicators).toBe(false);
+    expect(unlocked.dictationIndicatorStyle).toBe("caretDot");
+    expect(unlocked.extendedTelemetryEnabled).toBe(true);
+
+    // Extended telemetry can be turned off in Privacy without turning off Labs flags.
+    const optOutExt = await call("settings.update", { patch: { extendedTelemetryEnabled: false } });
+    expect(optOutExt.extendedTelemetryEnabled).toBe(false);
+    expect(optOutExt.labsAllIndicatorsEnabled).toBe(true);
+
+    // Turning Additional indicators off reverts indicators back to Glass Pill / Glass Tab.
+    const relocked = await call("settings.update", { patch: { labsAllIndicatorsEnabled: false } });
+    expect(relocked.glassOnlyIndicators).toBe(true);
+    expect(relocked.dictationIndicatorStyle).toBe("bottomPill");
+    expect(relocked.bottomPillLayout).toBe("glass");
+    expect(relocked.meetingIndicatorStyle).toBe("screenEdge");
+
+    // Turning analyticsEnabled off blocks extended telemetry even when a Labs flag turns on.
+    await call("settings.update", { patch: { analyticsEnabled: false } });
+    const withAnalyticsOff = await call("settings.update", { patch: { glassPillClearGlass: true } });
+    expect(withAnalyticsOff.glassPillClearGlass).toBe(true);
+    expect(withAnalyticsOff.extendedTelemetryEnabled).toBe(false);
+
+    // Re-enabling analytics + HIPAA keeps extended telemetry off.
+    await call("settings.update", { patch: { analyticsEnabled: true, hipaaMode: true } });
+    const withHipaa = await call("settings.update", { patch: { liveFieldStreamingEnabled: true } });
+    expect(withHipaa.liveFieldStreamingEnabled).toBe(true);
+    expect(withHipaa.extendedTelemetryEnabled).toBe(false);
   });
 });
 

@@ -19,16 +19,29 @@ enum IndicatorOffering {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
             && NSClassFromString("XCTestCase") == nil
 
-    static func dictationStyle(_ style: DictationIndicatorStyle) -> DictationIndicatorStyle {
-        glassOnly ? .bottomPill : style
+    static func isGlassOnly(labsAllIndicatorsEnabled: Bool = false) -> Bool {
+        glassOnly && !labsAllIndicatorsEnabled
     }
 
-    static func pillLayout(_ layout: BottomPillLayout) -> BottomPillLayout {
-        glassOnly ? .glass : layout
+    static func dictationStyle(
+        _ style: DictationIndicatorStyle,
+        labsAllIndicatorsEnabled: Bool = false
+    ) -> DictationIndicatorStyle {
+        isGlassOnly(labsAllIndicatorsEnabled: labsAllIndicatorsEnabled) ? .bottomPill : style
     }
 
-    static func meetingStyle(_ style: MeetingIndicatorStyle) -> MeetingIndicatorStyle {
-        glassOnly ? .screenEdge : style
+    static func pillLayout(
+        _ layout: BottomPillLayout,
+        labsAllIndicatorsEnabled: Bool = false
+    ) -> BottomPillLayout {
+        isGlassOnly(labsAllIndicatorsEnabled: labsAllIndicatorsEnabled) ? .glass : layout
+    }
+
+    static func meetingStyle(
+        _ style: MeetingIndicatorStyle,
+        labsAllIndicatorsEnabled: Bool = false
+    ) -> MeetingIndicatorStyle {
+        isGlassOnly(labsAllIndicatorsEnabled: labsAllIndicatorsEnabled) ? .screenEdge : style
     }
 }
 

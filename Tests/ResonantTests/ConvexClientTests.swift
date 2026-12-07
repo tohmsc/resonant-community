@@ -1703,6 +1703,151 @@ final class ConvexClientSessionTests: XCTestCase {
         XCTAssertEqual(requests.count, 0)
     }
 
+    /// On an `.uncertain` sanitizer retry (e.g. leaked `<app>` tag), Convex keeps
+    /// `intentMode: "auto"` instead of forcing `strictReplacementOnly`, and honors
+    /// a `"replace"` outcome returned on retry.
+    func testSelectionTransformUncertainSanitizerRetryPreservesAutoIntentAndAllowsReplace() async throws {
+        let snapshot = takeSnapshot()
+        let restoreFeatures = withCloudFeaturesEnabled()
+        defer {
+            restoreFeatures()
+            restore(snapshot)
+        }
+
+        let authManager = AuthManager()
+        let client = ConvexClient(authManager: authManager)
+        try await signIn("a", on: authManager)
+        client.hasCloudAccess = true
+
+        @MainActor
+        final class RetryCapture {
+            var bodies: [[String: Any]] = []
+        }
+        let capture = RetryCapture()
+
+        client.performRequestOverride = { request in
+            let parsed = (request.httpBody
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            let args = (parsed["args"] as? [String: Any]) ?? [:]
+            capture.bodies.append(args)
+
+            let value: [String: Any]
+            if capture.bodies.count == 1 {
+                value = [
+                    "text": "How do people get the app? <app>T3 Code | parakeet-swift</app>",
+                    "durationMs": 12,
+                    "intent": "edit",
+                ]
+            } else {
+                value = [
+                    "text": "",
+                    "durationMs": 9,
+                    "intent": "replace",
+                ]
+            }
+            let data = (try? JSONSerialization.data(withJSONObject: ["status": "success", "value": value])) ?? Data()
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let result = await client.transformSelection(
+            command: "How do people get the app?",
+            selectedText: "Quarterly forecast notes.",
+            windowTitle: "parakeet-swift",
+            appName: "T3 Code",
+            bundleId: nil,
+            browserURL: nil,
+            dictionaryTerms: [],
+            recentTexts: [],
+            intentMode: .uncertain
+        )
+
+        XCTAssertEqual(result, .success(.replace))
+        XCTAssertEqual(capture.bodies.count, 2)
+        XCTAssertEqual(capture.bodies[1]["retryReason"] as? String, "prompt-markup-leak")
+        XCTAssertEqual(capture.bodies[1]["intentMode"] as? String, "auto")
+        XCTAssertNil(capture.bodies[1]["strictReplacementOnly"])
+        let retryCommand = (capture.bodies[1]["command"] as? String) ?? ""
+        XCTAssertTrue(retryCommand.contains("prompt-markup-leak"))
+        XCTAssertTrue(retryCommand.contains(#"return intent "replace""#))
+        XCTAssertFalse(retryCommand.contains("Return only the replacement text for the selected text."))
+
+        // Even if the server's editRepeatsSpeech misses because retryArgs["command"]
+        // was augmented, echoing the original spoken command as an edit on retry
+        // is still promoted client-side to .replace.
+        capture.bodies.removeAll()
+        client.performRequestOverride = { request in
+            let parsed = (request.httpBody
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            let args = (parsed["args"] as? [String: Any]) ?? [:]
+            capture.bodies.append(args)
+
+            let value: [String: Any]
+            if capture.bodies.count == 1 {
+                value = [
+                    "text": "how do people get the app <app>T3 Code | parakeet-swift</app>",
+                    "durationMs": 12,
+                    "intent": "edit",
+                ]
+            } else {
+                value = [
+                    "text": "how do people get the app",
+                    "durationMs": 9,
+                    "intent": "edit",
+                ]
+            }
+            let data = (try? JSONSerialization.data(withJSONObject: ["status": "success", "value": value])) ?? Data()
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let echoedRetryResult = await client.transformSelection(
+            command: "how do people get the app",
+            selectedText: "\u{FFFC}Quarterly forecast notes.",
+            windowTitle: "parakeet-swift",
+            appName: "T3 Code",
+            bundleId: nil,
+            browserURL: nil,
+            dictionaryTerms: [],
+            recentTexts: [],
+            intentMode: .uncertain
+        )
+        XCTAssertEqual(echoedRetryResult, .success(.replace))
+        XCTAssertEqual(capture.bodies.count, 2)
+        XCTAssertEqual(capture.bodies[0]["selectedText"] as? String, "Quarterly forecast notes.")
+        XCTAssertEqual(capture.bodies[1]["selectedText"] as? String, "Quarterly forecast notes.")
+
+        // In likely-edit mode, echoing the instruction triggers retry rather than pasting it.
+        capture.bodies.removeAll()
+        client.performRequestOverride = { request in
+            let parsed = (request.httpBody
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            let args = (parsed["args"] as? [String: Any]) ?? [:]
+            capture.bodies.append(args)
+
+            let value: [String: Any]
+            if capture.bodies.count == 1 {
+                value = ["text": "make this shorter", "durationMs": 10, "intent": "edit"]
+            } else {
+                value = ["text": "Quarterly notes.", "durationMs": 8, "intent": "edit"]
+            }
+            let data = (try? JSONSerialization.data(withJSONObject: ["status": "success", "value": value])) ?? Data()
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let likelyEditResult = await client.transformSelection(
+            command: "make this shorter",
+            selectedText: "Quarterly forecast notes.",
+            windowTitle: nil,
+            appName: "Notes",
+            bundleId: nil,
+            browserURL: nil,
+            dictionaryTerms: [],
+            recentTexts: [],
+            intentMode: .likelyEdit
+        )
+        XCTAssertEqual(likelyEditResult, .success(.edited("Quarterly notes.")))
+        XCTAssertEqual(capture.bodies.count, 2)
+        XCTAssertEqual(capture.bodies[1]["retryReason"] as? String, "command-echo")
+    }
+
     func testCloudProcessingForCaptureRequiresTheCapturingSession() {
         let sessionA = UUID()
         let sessionB = UUID()

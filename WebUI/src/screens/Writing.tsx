@@ -2,12 +2,19 @@ import { useCallback, useEffect, useState } from "react";
 import { Switch } from "@base-ui/react/switch";
 import { call, type FullSettings, type PersonalizationStatus, type SmartLinkDTO } from "../bridge";
 import { Icons } from "../components/Icons";
-import { PersonalizationCloudExamplesRow, PersonalizationResetRow } from "../components/PersonalizationControls";
-import { SettingsHead } from "./Settings";
+import { PersonalizationCloudExamplesRow, PersonalizationPrivacyCard, PersonalizationResetRow } from "../components/PersonalizationControls";
 import "../screens.css";
-import { SettingsSection } from "../components/SettingsLayout";
+import { PresetSegmented, SettingsRow, SettingsSection } from "../components/SettingsLayout";
+import { WRITING_STYLE_OPTIONS, writingStylePatch, writingStyleState } from "../mergedControls";
+import { localizeCopy } from "../platform";
+
+// Settings › Dictation: the one Writing style row on the page, and the writing
+// options folded into Dictation's Advanced section (text cleanup, per-app
+// style, email sign-off, smart links and personalization memory).
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
+
+type Update = (patch: Partial<Record<string, boolean | number | string | string[] | null>>) => Promise<void>;
 
 const POLISH_OPTIONS = [
   { id: "verbatim", label: "Verbatim" },
@@ -21,20 +28,27 @@ const FINISHING_OPTIONS = [
   { id: "thorough", label: "Thorough" },
 ] as const;
 
-export function WritingScreen({
-  s,
-  onUpdate,
-  onBack,
-  initialAnchor,
-  embedded = false,
-}: {
-  s: FullSettings | null;
-  onUpdate: (patch: Partial<Record<string, boolean | number | string | string[] | null>>) => Promise<void>;
-  onBack?: () => void;
-  initialAnchor?: string | null;
-  /** Rendered as a sub-tab inside Settings › Dictation: no page head of its own. */
-  embedded?: boolean;
-}) {
+/** Dictation › Writing style: Verbatim, Clean or Polish everywhere, or Custom when apps differ. */
+export function WritingStyleRow({ s, onUpdate }: { s: FullSettings | null; onUpdate: Update }) {
+  const value = writingStyleState(s);
+  return (
+    <SettingsRow
+      id="sec-writing-style"
+      title="Writing style"
+      description={
+        value === "custom"
+          ? "Your apps use different styles. Pick one to use it everywhere, or change them in Advanced."
+          : "Verbatim keeps every word; Clean fixes mistakes; Polish lightly rewrites so it reads as written."
+      }
+    >
+      <PresetSegmented label="Writing style" value={value} options={WRITING_STYLE_OPTIONS} disabled={!s} onChange={(v) => void onUpdate(writingStylePatch(v))} />
+    </SettingsRow>
+  );
+}
+
+/** Dictation › Advanced: everything about how dictated text is written. */
+export function WritingAdvanced({ s, onUpdate }: { s: FullSettings | null; onUpdate: Update }) {
+  const [busyCloudExamples, setBusyCloudExamples] = useState(false);
   const [links, setLinks] = useState<SmartLinkDTO[]>([]);
   const [pers, setPers] = useState<PersonalizationStatus | null>(null);
   const [trigger, setTrigger] = useState("");
@@ -61,14 +75,6 @@ export function WritingScreen({
   useEffect(() => {
     loadExtras();
   }, [loadExtras]);
-
-  const hasPers = Boolean(pers);
-
-  useEffect(() => {
-    if (!initialAnchor) return;
-    const el = document.getElementById(initialAnchor);
-    el?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [initialAnchor, hasPers]);
 
   const renderToggle = (key: keyof FullSettings, title: string, desc: string) => (
     <div className="set" key={String(key)}>
@@ -134,27 +140,13 @@ export function WritingScreen({
   };
 
   return (
-    <section className={embedded ? "set-embed" : "col set-page"}>
-      {!embedded && (
-        <SettingsHead
-          title="Writing"
-          sub={
-            pers?.debugDiagnosticsAvailable
-              ? "Text cleanup, tone per app, smart links, and learned preferences."
-              : "Text cleanup, tone per app, and smart links."
-          }
-          onBack={onBack}
-        />
-      )}
-
+    <>
       {error && (
         <div className="scr-err" role="alert">
           <span>{error}</span>
           <button className="btn g sm" type="button" onClick={loadExtras}>Retry</button>
         </div>
       )}
-
-      <div className="set-body">
         <SettingsSection title="Text cleanup" description="Small fixes applied to every dictation.">
           {renderToggle("autoPunctuationEnabled", "Add punctuation", "Insert periods, commas, and question marks automatically.")}
           {renderToggle("removeFillersEnabled", "Remove filler words", "Drop “um”, “uh”, and hesitation noises.")}
@@ -164,7 +156,7 @@ export function WritingScreen({
           {renderToggle("vocabularyBoostEnabled", "Vocabulary boost", "Bias recognition toward your dictionary and learned names.")}
         </SettingsSection>
 
-        <SettingsSection title="Polish &amp; finishing" description={<>Verbatim keeps exactly what you said; Clean fixes mistakes without rephrasing; Polished lightly rewrites so it reads as written.</>}>
+        <SettingsSection title="Writing style per app" description="Set a different style for messages, email and everything else. Different styles show as Custom above.">
           {renderSegmented("polishLevelChat", "Messages", "Slack, iMessage, and other chat apps.", POLISH_OPTIONS)}
           {renderSegmented("polishLevelEmail", "Email", "Detected email compose windows.", POLISH_OPTIONS)}
           {renderSegmented("polishLevelOther", "Everything else", "Docs, notes, and general writing surfaces.", POLISH_OPTIONS)}
@@ -172,7 +164,7 @@ export function WritingScreen({
           {renderToggle("selectionTransformEnabled", "Rewrite highlighted text", "Highlight text, press your hotkey, and speak a command like “make this shorter”.")}
         </SettingsSection>
 
-        <SettingsSection title="Email footer" description="A sign-off added to dictated emails.">
+        <SettingsSection title="Email sign-off" description="A sign-off added to dictated emails." id="sec-email-footer">
           <div className="set">
             <div>
               <b>Sign-off name</b>
@@ -250,8 +242,8 @@ export function WritingScreen({
           )}
         </SettingsSection>
 
-        {pers?.debugDiagnosticsAvailable && (
-          <SettingsSection title="Personalization memory" description={<>{pers.disclosureLocalMemory}</>} action={<><button className="btn g sm" type="button" onClick={loadExtras}>Refresh</button></>} id="personalization">
+        {pers?.debugDiagnosticsAvailable ? (
+          <SettingsSection title="Personalization memory" description={<>{localizeCopy(pers.disclosureLocalMemory)}</>} action={<><button className="btn g sm" type="button" onClick={loadExtras}>Refresh</button></>} id="personalization">
 
             <div className="wr-stats">
               <div className="wr-stat">
@@ -345,8 +337,32 @@ export function WritingScreen({
               }}
             />
           </SettingsSection>
+        ) : (
+          <PersonalizationPrivacyCard
+            pers={pers}
+            busyCloudExamples={busyCloudExamples}
+            onToggleCloudExamples={async (v) => {
+              setBusyCloudExamples(true);
+              setError(null);
+              try {
+                setPers(await call("personalization.setCloudExamples", { enabled: v }));
+              } catch (e) {
+                setError(errorText(e));
+              } finally {
+                setBusyCloudExamples(false);
+              }
+            }}
+            onReset={async () => {
+              setError(null);
+              try {
+                setPers(await call("personalization.reset"));
+              } catch (e) {
+                setError(errorText(e));
+                throw e;
+              }
+            }}
+          />
         )}
-      </div>
-    </section>
+    </>
   );
 }

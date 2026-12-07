@@ -163,8 +163,8 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
     state = <><span className={"mc-rec" + (live.paused ? " paused" : "")} aria-hidden="true" /><span className="mp-time">{liveElapsed(live, now)}</span>{live.paused && <span className="mp-dim">Paused</span>}<MicPicker /></>;
   } else if (live?.phase === "processing") {
     state = <><span className="mc-dots"><i /><i /><i /></span><span className="mp-dim">Writing up</span></>;
-  } else if (live?.phase === "error" && isWindowsPlatform()) {
-    state = <span className="mp-dim">Transcription failed</span>;
+  } else if (live?.phase === "error") {
+    state = <span className="mp-dim">{isWindowsPlatform() ? "Transcription failed" : "Recording failed"}</span>;
   } else if (live?.phase === "detecting") {
     state = live.continuingMeetingId && !isWindowsPlatform()
       ? <span className="mp-dim">Rejoined “{live.continuingMeetingTitle ?? title}”</span>
@@ -212,9 +212,9 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
                 </button>
                 <span className="sr-only" role="status">{marked ? "Bookmarked" : ""}</span>
               </>
-            : live?.phase === "error" && isWindowsPlatform()
+            : live?.phase === "error"
               ? <>
-                  <button className="btn p" onClick={keepRecording} disabled={busy}>Retry transcription</button>
+                  <button className="btn p" onClick={keepRecording} disabled={busy}>{isWindowsPlatform() ? "Retry transcription" : "Retry"}</button>
                   <button className="btn g" onClick={dismiss} disabled={busy}>Dismiss</button>
                 </>
             : live?.phase === "detecting"
@@ -243,7 +243,7 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
                       </>
                     : <button className="btn p" onClick={() => record(focus?.id, !focus?.id && data.recentContinuable ? { forceNew: true } : undefined)} disabled={busy}><span className="mp-dot" />Record</button>
                 )}
-          {focus?.url && !recording && live?.phase !== "processing" && live?.phase !== "detecting" && !(isWindowsPlatform() && live?.phase === "error") && <button className="btn s" onClick={() => join(focus.id)}>Join</button>}
+          {focus?.url && !recording && live?.phase !== "processing" && live?.phase !== "detecting" && live?.phase !== "error" && <button className="btn s" onClick={() => join(focus.id)}>Join</button>}
         </div>
 
         {actionError && <p className="mp-alert" role="alert">{actionError}</p>}

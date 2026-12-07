@@ -105,6 +105,37 @@ private final class PillTrackingContainerView: NSView {
 
 typealias BottomPillModelDownloadState = IndicatorModelTransferState
 
+enum GlassPillMeetingState: Equatable, Sendable {
+    case starting(title: String?)
+    case recording(
+        title: String?,
+        isPaused: Bool,
+        healthWarning: String?,
+        healthSubtype: NotchOverlayState.ErrorSubtype?
+    )
+    case saving(title: String?)
+    case saved(title: String?, wordCount: Int, alreadyOpened: Bool = false)
+    case error(
+        message: String,
+        subtype: NotchOverlayState.ErrorSubtype?,
+        canRetry: Bool
+    )
+
+    var isCapturing: Bool {
+        switch self {
+        case .starting, .recording: true
+        case .saving, .saved, .error: false
+        }
+    }
+
+    var showsTrailingStop: Bool {
+        switch self {
+        case .starting: true
+        case .recording, .saving, .saved, .error: false
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class BottomPillPresentationModel {
@@ -114,6 +145,7 @@ final class BottomPillPresentationModel {
     var renderedLearningCountdown: WordLearningCountdown?
     var renderedLearningHovered = false
     var modelDownloadState: BottomPillModelDownloadState? = nil
+    var meetingState: GlassPillMeetingState? = nil
     /// Glass layout: which hover menu is out. Lives here so the controller,
     /// which tracks the pointer for the whole panel, can keep it open.
     let glassHover = GlassPillHoverModel()
@@ -325,14 +357,14 @@ final class BottomDictationPillController {
             self?.handlePointerMoved()
         }
 
-        let rootView = BottomDictationPill(
+        let rootView = Self.pillRootView(
             coordinator: coordinator,
             presentation: presentation,
+            appState: appState,
             onPillFrameChange: { [weak self] frame in
                 self?.handlePillFrameChange(frame)
             }
         )
-        .environment(appState)
 
         let host = FirstMouseHostingView(rootView: rootView)
         host.sizingOptions = []
@@ -348,6 +380,25 @@ final class BottomDictationPillController {
         if !externallyDriven {
             observe()
         }
+    }
+
+    /// The view the panel hosts: the shipping pill, bound to `appState`.
+    /// The indicator capture harness (Tests/ResonantTests/IndicatorCapture)
+    /// hosts exactly this, so the clips in Settings show the real pill.
+    static func pillRootView(
+        coordinator: NotchCoordinator,
+        presentation: BottomPillPresentationModel,
+        appState: AppState,
+        alwaysShow: Bool = false,
+        onPillFrameChange: @escaping (CGRect) -> Void = { _ in }
+    ) -> some View {
+        BottomDictationPill(
+            coordinator: coordinator,
+            alwaysShow: alwaysShow,
+            presentation: presentation,
+            onPillFrameChange: onPillFrameChange
+        )
+        .environment(appState)
     }
 
     func teardown() {
@@ -371,6 +422,7 @@ final class BottomDictationPillController {
         presentation.renderedLearningCountdown = nil
         presentation.renderedLearningHovered = false
         presentation.modelDownloadState = nil
+        presentation.meetingState = nil
         presentation.glassHover.close(immediately: true)
         containerView?.setTrackingRect(.zero)
         setIgnoresMouseEvents(true)
@@ -393,16 +445,136 @@ final class BottomDictationPillController {
         syncVisiblePanelScreenAndZOrder()
     }
 
+    nonisolated static func hostsMeetingIndicator(
+        dictationStyle: DictationIndicatorStyle,
+        bottomPillLayout: BottomPillLayout,
+        meetingStyle: MeetingIndicatorStyle,
+        notchHidden: Bool
+    ) -> Bool {
+        dictationStyle == .bottomPill
+            && bottomPillLayout == .glass
+            && meetingStyle.resolved(notchHidden: notchHidden) == .screenEdge
+    }
+
+    nonisolated static func resolveMeetingState(
+        hostsMeetingIndicator: Bool,
+        phase: MeetingCompanionState.Phase,
+        title: String?,
+        errorMessage: String?,
+        errorSubtype: NotchOverlayState.ErrorSubtype?,
+        audioHealthMessage: String?,
+        audioHealthSubtype: NotchOverlayState.ErrorSubtype?,
+        isRecorderStarting: Bool,
+        isRecorderRecording: Bool,
+        isRecorderPaused: Bool,
+        canRetryFailedMeeting: Bool,
+        lastSavedWordCount: Int? = nil,
+        alreadyOpened: Bool = false
+    ) -> GlassPillMeetingState? {
+        guard hostsMeetingIndicator else { return nil }
+
+        switch phase {
+        case .error:
+            let message = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .error(
+                message: (message?.isEmpty == false ? message! : "Couldn't start meeting recording"),
+                subtype: errorSubtype,
+                canRetry: canRetryFailedMeeting
+            )
+        case .recording:
+            return .recording(
+                title: title,
+                isPaused: isRecorderPaused,
+                healthWarning: audioHealthMessage,
+                healthSubtype: audioHealthSubtype
+            )
+        case .starting:
+            if isRecorderRecording {
+                return .recording(
+                    title: title,
+                    isPaused: isRecorderPaused,
+                    healthWarning: audioHealthMessage,
+                    healthSubtype: audioHealthSubtype
+                )
+            }
+            return .starting(title: title)
+        case .processing:
+            if isRecorderRecording {
+                return .recording(
+                    title: title,
+                    isPaused: isRecorderPaused,
+                    healthWarning: audioHealthMessage,
+                    healthSubtype: audioHealthSubtype
+                )
+            }
+            return .saving(title: title)
+        case .saved:
+            if isRecorderRecording {
+                return .recording(
+                    title: title,
+                    isPaused: isRecorderPaused,
+                    healthWarning: audioHealthMessage,
+                    healthSubtype: audioHealthSubtype
+                )
+            }
+            return .saved(title: title, wordCount: lastSavedWordCount ?? 0, alreadyOpened: alreadyOpened)
+        case .hidden, .detecting:
+            if isRecorderRecording {
+                return .recording(
+                    title: title,
+                    isPaused: isRecorderPaused,
+                    healthWarning: audioHealthMessage,
+                    healthSubtype: audioHealthSubtype
+                )
+            }
+            if isRecorderStarting {
+                return .starting(title: title)
+            }
+            return nil
+        }
+    }
+
+    private func currentMeetingState() -> GlassPillMeetingState? {
+        let settings = appState.settingsManager
+        let hosts = Self.hostsMeetingIndicator(
+            dictationStyle: settings.dictationIndicatorStyle,
+            bottomPillLayout: settings.bottomPillLayout,
+            meetingStyle: settings.meetingIndicatorStyle,
+            notchHidden: settings.notchHidden
+        )
+        let companion = appState.meetingCompanionState
+        let manager = appState.meetingRecorderManager
+        return Self.resolveMeetingState(
+            hostsMeetingIndicator: hosts,
+            phase: companion.phase,
+            title: companion.title,
+            errorMessage: companion.errorMessage,
+            errorSubtype: companion.errorSubtype,
+            audioHealthMessage: companion.audioHealthMessage,
+            audioHealthSubtype: companion.audioHealthSubtype,
+            isRecorderStarting: manager?.isStartingSession == true,
+            isRecorderRecording: manager?.isRecording == true,
+            isRecorderPaused: manager?.isPaused == true,
+            canRetryFailedMeeting: appState.canRetryLastFailedMeeting,
+            lastSavedWordCount: companion.lastSavedWordCount,
+            alreadyOpened: appState.lastSavedMeetingAutoOpened
+        )
+    }
+
     @MainActor
     static func shouldPresent(
         style: DictationIndicatorStyle,
         state: NotchOverlayState,
         showsLearningPrompt: Bool,
         isOverlayReadyForPresentation: Bool,
-        hasModelDownloadState: Bool = false
+        hasModelDownloadState: Bool = false,
+        hasActiveMeeting: Bool = false
     ) -> Bool {
-        guard isOverlayReadyForPresentation, style == .bottomPill else { return false }
-        return NotchCoordinator.isDictationFlowState(state) || showsLearningPrompt || hasModelDownloadState
+        guard style == .bottomPill, (isOverlayReadyForPresentation || hasActiveMeeting) else { return false }
+        return NotchCoordinator.isDictationFlowState(state)
+            || showsLearningPrompt
+            || hasModelDownloadState
+            || hasActiveMeeting
     }
 
     var isPanelVisibleForTesting: Bool {
@@ -418,6 +590,35 @@ final class BottomDictationPillController {
         withObservationTracking {
             let isReady = appState.isOverlayReadyForPresentation
             let style = appState.settingsManager.dictationIndicatorStyle
+            if style == .bottomPill {
+                _ = appState.settingsManager.bottomPillLayout
+                _ = appState.settingsManager.meetingIndicatorStyle
+                _ = appState.settingsManager.notchHidden
+                _ = appState.meetingCompanionState.phase
+                _ = appState.meetingCompanionState.title
+                _ = appState.meetingCompanionState.audioHealthMessage
+                _ = appState.meetingCompanionState.audioHealthSubtype
+                _ = appState.meetingCompanionState.errorMessage
+                _ = appState.meetingCompanionState.errorSubtype
+                _ = appState.meetingCompanionState.lastSavedWordCount
+                _ = appState.canRetryLastFailedMeeting
+                _ = appState.meetingFloatingNotesController.isVisible
+                if let meetingRecorder = appState.meetingRecorderManager {
+                    _ = meetingRecorder.isRecording
+                    _ = meetingRecorder.isStartingSession
+                    _ = meetingRecorder.isPaused
+                    _ = meetingRecorder.activeMicrophoneName
+                    _ = meetingRecorder.activeSystemAudioDeviceName
+                    _ = meetingRecorder.captureMode
+                    if appState.meetingCompanionState.phase == .processing {
+                        _ = meetingRecorder.notepad.processingHeadline
+                        _ = meetingRecorder.notepad.processingStages
+                    }
+                }
+                if panel?.isVisible == true || presentation.isPresented {
+                    _ = appState.settingsManager.pinnedDisplayId
+                }
+            }
             if isReady && style == .bottomPill {
                 _ = coordinator.state
                 _ = coordinator.commandAgentActivity
@@ -435,9 +636,6 @@ final class BottomDictationPillController {
                 _ = appState.modelRegistry.activePreparationSource
                 _ = appState.meetingBackendDownloader.activeKind
                 _ = appState.meetingBackendDownloader.progress
-                if panel?.isVisible == true || presentation.isPresented {
-                    _ = appState.settingsManager.pinnedDisplayId
-                }
             }
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -482,6 +680,10 @@ final class BottomDictationPillController {
         let effectiveStyle: DictationIndicatorStyle = isExternallyDriven
             ? (externallyActiveForSelection ? .bottomPill : style)
             : style
+        let nextMeetingState = (effectiveStyle == .bottomPill && isStyleAllowed) ? currentMeetingState() : nil
+        if presentation.meetingState != nextMeetingState {
+            presentation.meetingState = nextMeetingState
+        }
         let showsLearning = (effectiveStyle == .bottomPill)
             && isStyleAllowed
             && coordinator.showsLearningPromptInBottomPill
@@ -490,7 +692,8 @@ final class BottomDictationPillController {
             state: coordinator.state,
             showsLearningPrompt: showsLearning,
             isOverlayReadyForPresentation: isOverlayReady,
-            hasModelDownloadState: downloadState != nil
+            hasModelDownloadState: downloadState != nil,
+            hasActiveMeeting: nextMeetingState != nil
         )
         if shouldShow {
             orderOutTask?.cancel()
@@ -520,9 +723,14 @@ final class BottomDictationPillController {
             }
 
             let pinnedDisplayId = appState.settingsManager.pinnedDisplayId
+            let pinnedChanged = (lastPinnedDisplayId != pinnedDisplayId)
+            if pinnedChanged {
+                preferPointerTarget = false
+                targetScreenCache.invalidate()
+            }
             let resolvedScreen = currentTargetScreen(pinnedDisplayId: pinnedDisplayId)
             if !wasVisible
-                || lastPinnedDisplayId != pinnedDisplayId
+                || pinnedChanged
                 || targetScreenCache.currentValue == nil
                 || resolvedScreen?.displayID != lastScreenDisplayID {
                 lastPinnedDisplayId = pinnedDisplayId
@@ -531,7 +739,8 @@ final class BottomDictationPillController {
 
             panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
             panel.level = Self.panelWindowLevel
-            if !panel.isVisible {
+            let wasPanelVisible = panel.isVisible
+            if !wasPanelVisible {
                 panel.orderFrontRegardless()
             }
 
@@ -539,23 +748,29 @@ final class BottomDictationPillController {
             syncIgnoresMouseEvents(pointerInside: containerView?.isPointerInside ?? false)
 
             if !presentation.isPresented {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isActive else { return }
-                    let currentAllowed = !self.isExternallyDriven || self.externallyActiveForSelection
-                    let currentStyle = self.isExternallyDriven
-                        ? (self.externallyActiveForSelection ? .bottomPill : self.appState.settingsManager.dictationIndicatorStyle)
-                        : self.appState.settingsManager.dictationIndicatorStyle
-                    guard currentAllowed,
-                          Self.shouldPresent(
-                              style: currentStyle,
-                              state: self.coordinator.state,
-                              showsLearningPrompt: self.coordinator.showsLearningPromptInBottomPill,
-                              isOverlayReadyForPresentation: self.appState.isOverlayReadyForPresentation,
-                              hasModelDownloadState: self.presentation.modelDownloadState != nil
-                          )
-                    else { return }
-                    self.presentation.isPresented = true
-                    self.updateTrackingRect()
+                if wasPanelVisible {
+                    presentation.isPresented = true
+                    updateTrackingRect()
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isActive else { return }
+                        let currentAllowed = !self.isExternallyDriven || self.externallyActiveForSelection
+                        let currentStyle = self.isExternallyDriven
+                            ? (self.externallyActiveForSelection ? .bottomPill : self.appState.settingsManager.dictationIndicatorStyle)
+                            : self.appState.settingsManager.dictationIndicatorStyle
+                        guard currentAllowed,
+                              Self.shouldPresent(
+                                  style: currentStyle,
+                                  state: self.coordinator.state,
+                                  showsLearningPrompt: self.coordinator.showsLearningPromptInBottomPill,
+                                  isOverlayReadyForPresentation: self.appState.isOverlayReadyForPresentation,
+                                  hasModelDownloadState: self.presentation.modelDownloadState != nil,
+                                  hasActiveMeeting: self.presentation.meetingState != nil
+                              )
+                        else { return }
+                        self.presentation.isPresented = true
+                        self.updateTrackingRect()
+                    }
                 }
             }
         } else {
@@ -584,7 +799,7 @@ final class BottomDictationPillController {
                 return
             }
             if orderOutTask == nil {
-                let delayMs = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 110 : 130
+                let delayMs = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 110 : 150
                 orderOutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(delayMs))
                     guard let self, !Task.isCancelled else { return }
@@ -724,7 +939,11 @@ final class BottomDictationPillController {
     func handlePointerMoved() {
         guard let panel, let containerView, let window = containerView.window else { return }
         let mouseLocation = pointerLocationProvider()
-        if appState.settingsManager.pinnedDisplayId == nil {
+        let hasConnectedPinnedDisplay = appState.settingsManager.pinnedDisplayId.map { id in
+            let cgId = CGDirectDisplayID(id)
+            return NSScreen.screens.contains { $0.displayID == cgId }
+        } ?? false
+        if !hasConnectedPinnedDisplay {
             let pointerScreen = NSScreen.screens.first(where: {
                 NSMouseInRect(mouseLocation, $0.frame, false)
             })
@@ -776,16 +995,26 @@ final class BottomDictationPillController {
     }
 
     private var forcesInteractiveForError: Bool {
-        guard case .error(let message, let subtype) = coordinator.state else { return false }
-        if subtype == .model, presentation.modelDownloadState != nil {
+        if case .error(let message, let subtype) = coordinator.state {
+            if subtype == .model, presentation.modelDownloadState != nil {
+                return false
+            }
+            let issue = notchIssuePresentation(
+                message: message,
+                subtype: subtype,
+                offersRetry: appState.canRetryLastFailedDictation
+            )
+            return issue.actionLabel != nil
+        }
+        guard !NotchCoordinator.isDictationFlowState(coordinator.state) else { return false }
+        switch presentation.meetingState {
+        case .error:
+            return true
+        case .recording(_, _, let healthWarning, _):
+            return healthWarning != nil
+        case .starting, .saving, .saved, .none:
             return false
         }
-        let issue = notchIssuePresentation(
-            message: message,
-            subtype: subtype,
-            offersRetry: appState.canRetryLastFailedDictation
-        )
-        return issue.actionLabel != nil
     }
 
     private func syncIgnoresMouseEvents(pointerInside: Bool) {
@@ -811,6 +1040,25 @@ private struct BottomPillFramePreferenceKey: PreferenceKey {
         if !next.isEmpty {
             value = value.isEmpty ? next : value.union(next)
         }
+    }
+}
+
+private struct BottomPillResolvedFrameKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if !next.isEmpty {
+            value = value.isEmpty ? next : value.union(next)
+        }
+    }
+}
+
+private struct BottomPillResolvedPointerMapKey: PreferenceKey {
+    static let defaultValue = GlassPillPointerMap()
+
+    static func reduce(value: inout GlassPillPointerMap, nextValue: () -> GlassPillPointerMap) {
+        value.merge(nextValue())
     }
 }
 
@@ -991,6 +1239,32 @@ struct BottomDictationPill: View {
             )
     }
 
+    private var currentUnpresentedMeetingState: GlassPillMeetingState? {
+        let settings = appState.settingsManager
+        let companion = appState.meetingCompanionState
+        let manager = appState.meetingRecorderManager
+        return BottomDictationPillController.resolveMeetingState(
+            hostsMeetingIndicator: BottomDictationPillController.hostsMeetingIndicator(
+                dictationStyle: settings.dictationIndicatorStyle,
+                bottomPillLayout: settings.bottomPillLayout,
+                meetingStyle: settings.meetingIndicatorStyle,
+                notchHidden: settings.notchHidden
+            ),
+            phase: companion.phase,
+            title: companion.title,
+            errorMessage: companion.errorMessage,
+            errorSubtype: companion.errorSubtype,
+            audioHealthMessage: companion.audioHealthMessage,
+            audioHealthSubtype: companion.audioHealthSubtype,
+            isRecorderStarting: manager?.isStartingSession == true,
+            isRecorderRecording: manager?.isRecording == true,
+            isRecorderPaused: manager?.isPaused == true,
+            canRetryFailedMeeting: appState.canRetryLastFailedMeeting,
+            lastSavedWordCount: companion.lastSavedWordCount,
+            alreadyOpened: appState.lastSavedMeetingAutoOpened
+        )
+    }
+
     var body: some View {
         let activeState = presentation?.renderedState ?? coordinator.state
         let activeLearningPrompt = presentation != nil
@@ -1003,8 +1277,19 @@ struct BottomDictationPill: View {
             ? (presentation?.renderedLearningHovered ?? false)
             : coordinator.isLearningPromptHovered
         let activeDownloadState = currentDownloadState
+        let activeMeetingState = presentation != nil
+            ? presentation?.meetingState
+            : currentUnpresentedMeetingState
+        let isGlass = appState.settingsManager.bottomPillLayout == .glass
+        let displayedMeetingState: GlassPillMeetingState? = (isGlass
+            && !NotchCoordinator.isDictationFlowState(activeState)
+            && activeLearningPrompt == nil
+            && activeDownloadState == nil)
+            ? activeMeetingState
+            : nil
+        let hasActiveMeeting = activeMeetingState != nil
         let settingAllows = alwaysShow
-            || (appState.isOverlayReadyForPresentation
+            || ((appState.isOverlayReadyForPresentation || hasActiveMeeting)
                 && appState.settingsManager.dictationIndicatorStyle == .bottomPill)
         let isVisible: Bool = if let presentation {
             settingAllows && presentation.isPresented
@@ -1012,23 +1297,24 @@ struct BottomDictationPill: View {
             settingAllows
                 && (NotchCoordinator.isDictationFlowState(coordinator.state)
                     || coordinator.showsLearningPromptInBottomPill
-                    || activeDownloadState != nil)
+                    || activeDownloadState != nil
+                    || displayedMeetingState != nil)
         }
         let pillTransition: AnyTransition = reduceMotion
             ? .opacity
             : .asymmetric(
                 insertion: .opacity
-                    .combined(with: .scale(scale: 0.97, anchor: .bottom))
-                    .combined(with: .offset(y: BottomDictationPillController.insertionOffsetY)),
+                    .combined(with: .scale(scale: isGlass ? 0.84 : 0.90, anchor: .bottom))
+                    .combined(with: .offset(y: isGlass ? 6 : BottomDictationPillController.insertionOffsetY)),
                 removal: .opacity
-                    .combined(with: .scale(scale: 0.97, anchor: .bottom))
+                    .combined(with: .scale(scale: isGlass ? 0.86 : 0.92, anchor: .bottom))
+                    .combined(with: .offset(y: isGlass ? 4 : 0))
             )
         let visibilityAnimation: Animation = isVisible
-            ? (reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.16, dampingFraction: 0.94, blendDuration: 0))
-            : (reduceMotion ? .easeOut(duration: 0.10) : .easeOut(duration: 0.11))
+            ? (reduceMotion ? .easeOut(duration: 0.10) : .spring(response: isGlass ? 0.22 : 0.20, dampingFraction: isGlass ? 0.66 : 0.72, blendDuration: 0))
+            : (reduceMotion ? .easeOut(duration: 0.09) : .spring(response: 0.14, dampingFraction: 0.94, blendDuration: 0))
 
         let metrics = Self.metrics(for: appState.settingsManager.bottomPillLayout)
-        let isGlass = appState.settingsManager.bottomPillLayout == .glass
         // Glass sizes itself: each of its rows has its own golden-ratio width.
         let useSteady = !isGlass && Self.usesSteadyFrame(
             for: activeState,
@@ -1050,207 +1336,300 @@ struct BottomDictationPill: View {
         let glassSurfaceStyle: GlassPillSurfaceStyle = !isCard && Self.drawsGlassRow(
             layout: appState.settingsManager.bottomPillLayout,
             state: activeState,
-            activity: coordinator.commandAgentActivity
+            activity: coordinator.commandAgentActivity,
+            meetingState: displayedMeetingState
         ) ? GlassPillFeatureFlag.surfaceStyle(settings: appState.settingsManager) : .dark
         let glassPalette = GlassPillPalette.resolve(surfaceStyle: glassSurfaceStyle, colorScheme: systemColorScheme)
 
-        VStack {
-            Spacer(minLength: 0)
-            if isVisible {
-                VStack(spacing: 8) {
-                    if case .command(.thinking) = activeState,
-                       appState.settingsManager.bottomPillLayout.hidesCommandThinkingDetail,
-                       case .thinking(let agentName, _, let note, let stepCount, _) = coordinator.commandAgentActivity {
-                        CommandMinimalThinkingChip(
-                            agentName: agentName,
-                            note: note,
-                            stepCount: stepCount,
-                            onCancel: { coordinator.onCancelCommandRun?() }
-                        )
-                        // Drawn for a dark surface whatever the pill is on.
-                        .environment(\.colorScheme, .dark)
-                    }
+        GeometryReader { canvasProxy in
+            let canvasSize = canvasProxy.size
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if isVisible {
+                    VStack(spacing: 8) {
+                        if case .command(.thinking) = activeState,
+                           appState.settingsManager.bottomPillLayout.hidesCommandThinkingDetail,
+                           case .thinking(let agentName, _, let note, let stepCount, _) = coordinator.commandAgentActivity {
+                            CommandMinimalThinkingChip(
+                                agentName: agentName,
+                                note: note,
+                                stepCount: stepCount,
+                                onCancel: { coordinator.onCancelCommandRun?() }
+                            )
+                            // Drawn for a dark surface whatever the pill is on.
+                            .environment(\.colorScheme, .dark)
+                        }
 
-                    BottomPillFrameLayout(
-                        minWidth: metrics.minWidth,
-                        maxWidth: 520,
-                        fixedWidth: useSteady ? metrics.steadyWidth : nil,
-                        fixedHeight: useSteady ? metrics.steadyHeight : nil
-                    ) {
-                        content(
-                            for: activeState,
-                            learningPrompt: activeLearningPrompt,
-                            learningCountdown: activeLearningCountdown,
-                            isLearningHovered: activeLearningHovered,
-                            downloadState: activeDownloadState
+                        BottomPillFrameLayout(
+                            minWidth: metrics.minWidth,
+                            maxWidth: 520,
+                            fixedWidth: useSteady ? metrics.steadyWidth : nil,
+                            fixedHeight: useSteady ? metrics.steadyHeight : nil
+                        ) {
+                            content(
+                                for: activeState,
+                                learningPrompt: activeLearningPrompt,
+                                learningCountdown: activeLearningCountdown,
+                                isLearningHovered: activeLearningHovered,
+                                downloadState: activeDownloadState,
+                                activeMeetingState: activeMeetingState,
+                                displayedMeetingState: displayedMeetingState
+                            )
+                            .frame(minHeight: (useSteady || isCard) ? nil : metrics.orbSize)
+                            .padding(.leading, leadingPadding)
+                            .padding(.trailing, trailingPadding)
+                            .padding(.vertical, verticalPadding)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous))
+                        .modifier(
+                            MeetingCompletionCapsuleModifier(
+                                appState: appState,
+                                activeState: activeState,
+                                displayedMeetingState: displayedMeetingState,
+                                isGlass: isGlass
+                            )
                         )
-                        .frame(minHeight: (useSteady || isCard) ? nil : metrics.orbSize)
-                        .padding(.leading, leadingPadding)
-                        .padding(.trailing, trailingPadding)
-                        .padding(.vertical, verticalPadding)
-                    }
-                    .background {
-                        let pillShape = RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous)
-                        let bleed = BottomDictationPillController.shadowBleed
-                        // Liquid Glass casts its own shadow.
-                        let castsShadow = !(isGlass && GlassPillSurface.usesSystemGlass)
-                        ZStack {
-                            pillShape
-                                .fill(Color.black)
-                                .shadow(
-                                    color: .black.opacity(0.26),
-                                    radius: BottomDictationPillController.shadowRadius,
-                                    x: 0,
-                                    y: BottomDictationPillController.shadowOffsetY
-                                )
-                                .padding(bleed)
-                        }
-                        .mask {
+                        .background {
+                            let pillShape = RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous)
+                            let bleed = BottomDictationPillController.shadowBleed
+                            // Liquid Glass casts its own shadow.
+                            let castsShadow = !(isGlass && GlassPillSurface.usesSystemGlass)
                             ZStack {
-                                Color.white
                                 pillShape
+                                    .fill(Color.black)
+                                    .shadow(
+                                        color: .black.opacity(0.26),
+                                        radius: BottomDictationPillController.shadowRadius,
+                                        x: 0,
+                                        y: BottomDictationPillController.shadowOffsetY
+                                    )
                                     .padding(bleed)
-                                    .blendMode(.destinationOut)
                             }
-                            .compositingGroup()
+                            .mask {
+                                ZStack {
+                                    Color.white
+                                    pillShape
+                                        .padding(bleed)
+                                        .blendMode(.destinationOut)
+                                }
+                                .compositingGroup()
+                            }
+                            .padding(-bleed)
+                            .opacity(castsShadow ? 1 : 0)
+                            .allowsHitTesting(false)
                         }
-                        .padding(-bleed)
-                        .opacity(castsShadow ? 1 : 0)
-                        .allowsHitTesting(false)
-                    }
-                    .background {
-                        if isGlass {
-                            let menu = glassMenuContent(for: activeState)
-                            GeometryReader { proxy in
-                                let placement = glassMenuGeometry(menu, pillSize: proxy.size).map(GlassPillMenuPlacement.init)
-                                // Ticks only while a menu is out or flowing back in.
-                                TimelineView(.animation(paused: placement == nil)) { context in
-                                    GlassPillSurface(
-                                        cornerRadius: surfaceCornerRadius,
-                                        blob: placement.map {
-                                            glassHover.frame(toward: $0, at: context.date.timeIntervalSinceReferenceDate).blob
-                                        },
-                                        style: glassSurfaceStyle
+                        .background {
+                            if isGlass {
+                                let menu = glassMenuContent(for: activeState, meetingState: displayedMeetingState)
+                                GeometryReader { proxy in
+                                    let placement = glassMenuGeometry(
+                                        menu,
+                                        pillSize: proxy.size,
+                                        meetingState: displayedMeetingState
+                                    ).map(GlassPillMenuPlacement.init)
+                                    // Ticks only while a menu is actively moving out, across, or back in.
+                                    TimelineView(.animation(paused: placement == nil || !glassHover.isAnimating)) { context in
+                                        GlassPillSurface(
+                                            cornerRadius: surfaceCornerRadius,
+                                            blob: placement.map {
+                                                glassHover.frame(toward: $0, at: context.date.timeIntervalSinceReferenceDate).blob
+                                            },
+                                            style: glassSurfaceStyle
+                                        )
+                                    }
+                                }
+                            } else {
+                                ZStack {
+                                    DarkHudMaterialBackground(cornerRadius: surfaceCornerRadius)
+                                    Color.black.opacity(0.42)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous))
+                            }
+                        }
+                        .overlay {
+                            if !isGlass {
+                                RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous)
+                                    .strokeBorder(
+                                        pillBorderColor(for: activeState, learningPrompt: activeLearningPrompt),
+                                        lineWidth: 0.5
+                                    )
+                            }
+                        }
+                        .overlay {
+                            if isGlass, let menu = glassMenuContent(for: activeState, meetingState: displayedMeetingState) {
+                                glassMenuOverlay(menu, state: activeState, meetingState: displayedMeetingState)
+                            }
+                        }
+                        .background {
+                            if isGlass {
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: GlassPillPointerMapKey.self,
+                                        value: GlassPillPointerMap(pill: proxy.frame(in: .named(Self.pillLocalSpace)))
                                     )
                                 }
                             }
-                        } else {
-                            ZStack {
-                                DarkHudMaterialBackground(cornerRadius: surfaceCornerRadius)
-                                Color.black.opacity(0.42)
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous))
                         }
                     }
-                    .overlay {
-                        if !isGlass {
-                            RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous)
-                                .strokeBorder(
-                                    pillBorderColor(for: activeState, learningPrompt: activeLearningPrompt),
-                                    lineWidth: 0.5
-                                )
+                    .coordinateSpace(.named(Self.pillLocalSpace))
+                    .backgroundPreferenceValue(GlassPillPointerMapKey.self) { localMap in
+                        GeometryReader { boxProxy in
+                            let boxSize = boxProxy.size
+                            let resolved: GlassPillPointerMap = {
+                                guard canvasSize.width > 0, canvasSize.height > 0, boxSize.width > 0, boxSize.height > 0 else {
+                                    return GlassPillPointerMap()
+                                }
+                                let origin = Self.restingPillOrigin(canvasSize: canvasSize, boxSize: boxSize)
+                                return localMap.offsetBy(dx: origin.x, dy: origin.y)
+                            }()
+                            Color.clear.preference(key: BottomPillResolvedPointerMapKey.self, value: resolved)
                         }
                     }
-                    .overlay {
-                        if isGlass, let menu = glassMenuContent(for: activeState) {
-                            glassMenuOverlay(menu, state: activeState)
+                    .backgroundPreferenceValue(BottomPillFramePreferenceKey.self) { localFrame in
+                        GeometryReader { boxProxy in
+                            let boxSize = boxProxy.size
+                            let resolved: CGRect = {
+                                guard canvasSize.width > 0, canvasSize.height > 0, boxSize.width > 0, boxSize.height > 0 else {
+                                    return .zero
+                                }
+                                let origin = Self.restingPillOrigin(canvasSize: canvasSize, boxSize: boxSize)
+                                let boxRect = CGRect(origin: .zero, size: boxSize)
+                                let combined = localFrame.isEmpty ? boxRect : boxRect.union(localFrame)
+                                return combined.offsetBy(dx: origin.x, dy: origin.y)
+                            }()
+                            Color.clear.preference(key: BottomPillResolvedFrameKey.self, value: resolved)
                         }
                     }
-                    .background {
-                        if isGlass {
-                            GeometryReader { proxy in
-                                Color.clear.preference(
-                                    key: GlassPillPointerMapKey.self,
-                                    value: GlassPillPointerMap(pill: proxy.frame(in: .named(Self.canvasSpace)))
-                                )
-                            }
-                        }
-                    }
+                    // Dark, as ever, unless the pill is on clear glass: then its
+                    // glass and ink follow the system's appearance.
+                    .environment(\.colorScheme, glassSurfaceStyle == .clear ? systemColorScheme : .dark)
+                    .environment(\.glassPillPalette, glassPalette)
+                    .transition(pillTransition)
                 }
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: BottomPillFramePreferenceKey.self,
-                            value: proxy.frame(in: .named("bottomPillCanvas"))
-                        )
-                    }
-                }
-                // Dark, as ever, unless the pill is on clear glass: then its
-                // glass and ink follow the system's appearance.
-                .environment(\.colorScheme, glassSurfaceStyle == .clear ? systemColorScheme : .dark)
-                .environment(\.glassPillPalette, glassPalette)
-                .transition(pillTransition)
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .padding(.bottom, BottomDictationPillController.shadowBottomPadding)
-        .coordinateSpace(.named("bottomPillCanvas"))
-        .animation(visibilityAnimation, value: isVisible)
-        .animation(
-            reduceMotion ? .easeOut(duration: 0.10) : .spring(response: 0.16, dampingFraction: 0.94, blendDuration: 0),
-            value: layoutAnimationKey(
-                for: activeState,
-                learningPrompt: activeLearningPrompt,
-                downloadState: activeDownloadState
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .padding(.bottom, BottomDictationPillController.shadowBottomPadding)
+            .coordinateSpace(.named(Self.canvasSpace))
+            .animation(visibilityAnimation, value: isVisible)
+            .animation(
+                reduceMotion ? .easeOut(duration: 0.10) : .spring(response: 0.22, dampingFraction: 0.72, blendDuration: 0),
+                value: layoutAnimationKey(
+                    for: activeState,
+                    learningPrompt: activeLearningPrompt,
+                    downloadState: activeDownloadState,
+                    meetingState: displayedMeetingState
+                )
             )
-        )
-        .onPreferenceChange(BottomPillFramePreferenceKey.self) { frame in
-            onPillFrameChange(frame)
-        }
-        .onPreferenceChange(GlassPillPointerMapKey.self) { map in
-            glassHover.setPointerMap(map)
-        }
-        .onChange(of: reduceMotion, initial: true) { _, reduce in
-            // The pointer can open a menu before any part reports a hover.
-            glassHover.reduceMotion = reduce
-        }
-        .onChange(of: isVisible) { _, visible in
-            if !visible {
-                onPillFrameChange(.zero)
+            .onPreferenceChange(BottomPillResolvedFrameKey.self) { frame in
+                onPillFrameChange(frame)
+            }
+            .onPreferenceChange(BottomPillResolvedPointerMapKey.self) { map in
+                glassHover.setPointerMap(map)
+            }
+            .onChange(of: reduceMotion, initial: true) { _, reduce in
+                // The pointer can open a menu before any part reports a hover.
+                glassHover.reduceMotion = reduce
+            }
+            .onChange(of: isVisible) { _, visible in
+                if !visible {
+                    onPillFrameChange(.zero)
+                    glassHover.close(immediately: true)
+                }
+            }
+            .onChange(
+                of: Self.glassMenuScope(
+                    for: activeState,
+                    activity: coordinator.commandAgentActivity,
+                    showsCard: activeLearningPrompt != nil || activeDownloadState != nil,
+                    meetingState: displayedMeetingState
+                )
+            ) { _, scope in
+                // A menu belongs to the row it opened on: it goes when listening
+                // turns into transcribing or a card takes the pill. It stays
+                // through what happens while you listen (hands-free on or off,
+                // the first words, a hint), or it would shut under the pointer.
                 glassHover.close(immediately: true)
+                if scope != .row(.listening) {
+                    glassPendingMicName = nil
+                }
+                openGlassIssueIfNeeded(for: activeState, meetingState: displayedMeetingState)
+                if glassHover.zone == nil {
+                    glassHover.setResting(glassRestingZone(
+                        for: activeState,
+                        showsCard: activeLearningPrompt != nil || activeDownloadState != nil
+                    ))
+                }
             }
-        }
-        .onChange(
-            of: Self.glassMenuScope(
-                for: activeState,
-                activity: coordinator.commandAgentActivity,
-                showsCard: activeLearningPrompt != nil || activeDownloadState != nil
-            )
-        ) { _, scope in
-            // A menu belongs to the row it opened on: it goes when listening
-            // turns into transcribing or a card takes the pill. It stays
-            // through what happens while you listen (hands-free on or off,
-            // the first words, a hint), or it would shut under the pointer.
-            glassHover.close(immediately: true)
-            if scope != .row(.listening) {
-                glassPendingMicName = nil
+            .onChange(of: glassIssueKey(for: activeState, meetingState: displayedMeetingState)) { _, key in
+                // Each new problem brings its fix out once, by itself.
+                guard key != nil else { return }
+                glassHover.close(immediately: true)
+                openGlassIssueIfNeeded(for: activeState, meetingState: displayedMeetingState)
             }
-            openGlassIssueIfNeeded(for: activeState)
-        }
-        .onChange(of: glassIssueKey(for: activeState)) { _, key in
-            // Each new problem brings its fix out once, by itself.
-            guard key != nil else { return }
-            glassHover.close(immediately: true)
-            openGlassIssueIfNeeded(for: activeState)
+            .onChange(of: glassRestingZone(for: activeState, showsCard: activeLearningPrompt != nil || activeDownloadState != nil), initial: true) { _, zone in
+                // "Show words as you speak": your words stream above the
+                // waveform by themselves while you talk, no hover needed.
+                glassHover.reduceMotion = reduceMotion
+                glassHover.setResting(zone)
+            }
+            .onChange(of: glassWordsWidth(for: activeState)) { _, _ in
+                // The bubble widens with your words: ease it, don't jump.
+                glassHover.resize()
+            }
         }
     }
 
     static let canvasSpace = "bottomPillCanvas"
+    static let pillLocalSpace = "bottomPillLocal"
+
+    nonisolated static func restingPillOrigin(canvasSize: CGSize, boxSize: CGSize) -> CGPoint {
+        CGPoint(
+            x: (canvasSize.width - boxSize.width) / 2,
+            y: canvasSize.height - BottomDictationPillController.shadowBottomPadding - boxSize.height
+        )
+    }
+
+    enum MeetingMenuScope: Equatable, Sendable {
+        case starting
+        case recording
+        case warning
+        case saving
+        case error
+    }
 
     /// What a Glass hover menu is tied to. A change closes it.
     enum GlassMenuScope: Equatable, Sendable {
         case row(GlassRowKind)
+        case meeting(MeetingMenuScope)
         case none
     }
 
     static func glassMenuScope(
         for state: NotchOverlayState,
         activity: CommandAgentActivity?,
-        showsCard: Bool
+        showsCard: Bool,
+        meetingState: GlassPillMeetingState? = nil
     ) -> GlassMenuScope {
         // Word prompts and downloads take the pill outside a dictation flow.
         if showsCard, !NotchCoordinator.isDictationFlowState(state) { return .none }
-        return glassRowKind(for: state, activity: activity).map(GlassMenuScope.row) ?? .none
+        if let kind = glassRowKind(for: state, activity: activity) {
+            return .row(kind)
+        }
+        if let meetingState {
+            switch meetingState {
+            case .starting:
+                return .meeting(.starting)
+            case .recording(_, _, let healthWarning, _):
+                return .meeting(healthWarning != nil ? .warning : .recording)
+            case .saving:
+                return .meeting(.saving)
+            case .saved:
+                return .none
+            case .error:
+                return .meeting(.error)
+            }
+        }
+        return .none
     }
 
     struct LayoutMetrics: Equatable, Sendable {
@@ -1648,7 +2027,8 @@ struct BottomDictationPill: View {
     private func layoutAnimationKey(
         for state: NotchOverlayState,
         learningPrompt: WordLearningPrompt?,
-        downloadState: BottomPillModelDownloadState?
+        downloadState: BottomPillModelDownloadState?,
+        meetingState: GlassPillMeetingState? = nil
     ) -> String {
         if !NotchCoordinator.isDictationFlowState(state) {
             if let learningPrompt {
@@ -1657,6 +2037,18 @@ struct BottomDictationPill: View {
             }
             if let downloadState {
                 return "download:\(downloadState.modelName):\(downloadState.isLoading)"
+            }
+            if let meetingState {
+                switch meetingState {
+                case .starting: return "meeting:starting"
+                case .recording(_, let isPaused, let healthWarning, _):
+                    return "meeting:recording:\(isPaused):\(healthWarning != nil)"
+                case .saving:
+                    return "meeting:saving"
+                case .saved(_, let wordCount, let alreadyOpened):
+                    return "meeting:saved:\(wordCount > 0):\(alreadyOpened)"
+                case .error: return "meeting:error"
+                }
             }
         }
         if case .error(_, subtype: .model) = state, let downloadState {
@@ -1692,7 +2084,9 @@ struct BottomDictationPill: View {
         learningPrompt: WordLearningPrompt?,
         learningCountdown: WordLearningCountdown?,
         isLearningHovered: Bool,
-        downloadState: BottomPillModelDownloadState?
+        downloadState: BottomPillModelDownloadState?,
+        activeMeetingState: GlassPillMeetingState? = nil,
+        displayedMeetingState: GlassPillMeetingState? = nil
     ) -> some View {
         if !NotchCoordinator.isDictationFlowState(state) {
             if let learningPrompt {
@@ -1710,6 +2104,8 @@ struct BottomDictationPill: View {
                 )
             } else if let downloadState {
                 modelDownloadContent(downloadState, showWaitHint: false)
+            } else if let displayedMeetingState {
+                glassMeetingContent(displayedMeetingState)
             } else {
                 EmptyView()
             }
@@ -1720,7 +2116,7 @@ struct BottomDictationPill: View {
             let layout = appState.settingsManager.bottomPillLayout
             let metrics = Self.metrics(for: layout)
             if layout == .glass, Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity) != nil {
-                glassContent(for: state)
+                glassContent(for: state, activeMeetingState: activeMeetingState)
             } else {
             switch state {
             case .recording(let mode, _, _):
@@ -1845,11 +2241,14 @@ struct BottomDictationPill: View {
     static func drawsGlassRow(
         layout: BottomPillLayout,
         state: NotchOverlayState,
-        activity: CommandAgentActivity?
+        activity: CommandAgentActivity?,
+        meetingState: GlassPillMeetingState? = nil
     ) -> Bool {
-        layout == .glass
-            && NotchCoordinator.isDictationFlowState(state)
-            && glassRowKind(for: state, activity: activity) != nil
+        guard layout == .glass else { return false }
+        if NotchCoordinator.isDictationFlowState(state) {
+            return glassRowKind(for: state, activity: activity) != nil
+        }
+        return meetingState != nil
     }
 
     /// The colours of a Glass row. Only `glassContent` and what it calls
@@ -1881,11 +2280,16 @@ struct BottomDictationPill: View {
     }
 
     @ViewBuilder
-    private func glassContent(for state: NotchOverlayState) -> some View {
+    private func glassContent(
+        for state: NotchOverlayState,
+        activeMeetingState: GlassPillMeetingState? = nil
+    ) -> some View {
         let activeModel = appState.modelRegistry.active
         let vendor = SpeechModelVendor.resolve(modelID: activeModel?.id)
         let modelTooltip = Self.glassModelTooltip(modelName: activeModel?.displayName, vendor: vendor)
         let gap = GlassPillMetrics.gap
+        let showsMeetingBadge = activeMeetingState?.isCapturing == true
+        let _ = glassHover.keepsOwnGlyph.remove(.model)
 
         if case .command(.thinking(let status)) = state {
             // The agent is working now, not the speech model.
@@ -1893,7 +2297,8 @@ struct BottomDictationPill: View {
                 GlassPillModelDisc(
                     mark: .symbol(GlassPillStateSlot.Glyph.command.symbolName),
                     accent: originalModeAccentColor(for: "command"),
-                    isWorking: true
+                    isWorking: true,
+                    showsMeetingBadge: showsMeetingBadge
                 )
                 glassWorkingBars(accent: originalModeAccentColor(for: "command"))
             }
@@ -1903,63 +2308,336 @@ struct BottomDictationPill: View {
             // One disc across listening, working, done and a problem, so the
             // maker's logo can turn into the Resonant mark and back in place.
             let isProcessing = if case .processing = state { true } else { false }
+            let tailTransition: AnyTransition = reduceMotion
+                ? .opacity
+                : .asymmetric(
+                    insertion: .opacity,
+                    removal: .opacity.animation(.easeOut(duration: 0.08))
+                )
             HStack(spacing: gap) {
-                glassModelDisc(vendor: vendor, label: modelTooltip, isWorking: isProcessing)
+                glassModelDisc(
+                    vendor: vendor,
+                    label: modelTooltip,
+                    isWorking: isProcessing,
+                    showsMeetingBadge: showsMeetingBadge
+                )
 
-                switch state {
-                case .recording(let mode, _, _):
-                    glassListeningRow(mode: mode, status: nil, vendor: vendor)
+                ZStack(alignment: .center) {
+                    switch state {
+                    case .recording(let mode, _, _):
+                        HStack(spacing: gap) {
+                            glassListeningRow(mode: mode, status: nil, vendor: vendor)
+                        }
+                        .transition(tailTransition)
 
-                case .command(.listening):
-                    glassListeningRow(mode: .command, status: nil, vendor: vendor)
+                    case .command(.listening):
+                        HStack(spacing: gap) {
+                            glassListeningRow(mode: .command, status: nil, vendor: vendor)
+                        }
+                        .transition(tailTransition)
 
-                case .command(.awaitingFollowUp(_, _, let status)):
-                    glassListeningRow(mode: .command, status: status, vendor: vendor)
+                    case .command(.awaitingFollowUp(_, _, let status)):
+                        HStack(spacing: gap) {
+                            glassListeningRow(mode: .command, status: status, vendor: vendor)
+                        }
+                        .transition(tailTransition)
 
-                case .processing(_, let stage):
-                    glassWorkingBars(accent: vendor.accent(for: glassRowPalette))
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(stage)
+                    case .processing(_, let stage):
+                        glassWorkingBars(accent: vendor.accent(for: glassRowPalette))
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(stage)
+                            .transition(tailTransition)
 
-                case .done(let text):
-                    glassDoneRow(text: text, success: true)
+                    case .done(let text):
+                        HStack(spacing: gap) {
+                            glassDoneRow(text: text, success: true)
+                        }
+                        .transition(tailTransition)
 
-                case .command(.result(let text, let success)):
-                    glassDoneRow(text: text, success: success)
+                    case .command(.result(let text, let success)):
+                        HStack(spacing: gap) {
+                            glassDoneRow(text: text, success: success)
+                        }
+                        .transition(tailTransition)
 
-                case .error:
-                    glassIssueRow(for: state)
+                    case .error:
+                        HStack(spacing: gap) {
+                            glassIssueRow(for: state)
+                        }
+                        .transition(tailTransition)
 
-                default:
-                    EmptyView()
+                    default:
+                        EmptyView()
+                    }
                 }
+            }
+        }
+    }
+
+    nonisolated static func meetingSavedLabel(wordCount: Int) -> String {
+        wordCount > 0 ? "Meeting saved" : "No speech captured"
+    }
+
+    @ViewBuilder
+    private func glassMeetingContent(_ meetingState: GlassPillMeetingState) -> some View {
+        let gap = GlassPillMetrics.gap
+        switch meetingState {
+        case .starting:
+            let _ = {
+                glassHover.keepsOwnGlyph.insert(.model)
+                glassHover.keepsOwnGlyph.insert(.mic)
+            }()
+            HStack(spacing: gap) {
+                GlassPillMeetingRecordDisc(phase: .starting)
+                glassWorkingBars(accent: GlassPillMeetingColors.crimson)
+                GlassPillMeetingStopButton {
+                    Task { @MainActor in await appState.stopMeetingRecording() }
+                }
+            }
+
+        case .recording(_, let isPaused, let healthWarning, _):
+            let _ = {
+                glassHover.keepsOwnGlyph.insert(.model)
+                glassHover.keepsOwnGlyph.insert(.mic)
+            }()
+            HStack(spacing: gap) {
+                GlassPillMeetingRecordDisc(
+                    phase: isPaused ? .paused : .recording,
+                    morphsOnHover: false,
+                    onHover: { hovering in glassHoverChanged(.model, hovering) },
+                    onTap: {
+                        glassHover.reduceMotion = reduceMotion
+                        if glassHover.isOpen, glassHover.zone == .model {
+                            glassHover.close()
+                        } else {
+                            glassHover.open(.model)
+                        }
+                    }
+                )
+                .glassPillZone(.model, in: Self.pillLocalSpace)
+
+                if isPaused {
+                    GlassPillRestingBars()
+                } else {
+                    GlassPillWaveform(
+                        mode: .live,
+                        accent: GlassPillMeetingColors.micAccent,
+                        levelAndAccent: { [weak manager = appState.meetingRecorderManager] in
+                            guard let meter = manager?.liveAudioMeter else {
+                                return (0, GlassPillMeetingColors.micAccent)
+                            }
+                            let mic = Double(meter.micLevel)
+                            let system = Double(meter.systemLevel)
+                            let peak = max(mic, system)
+                            let accent = system > mic && system > 0.02
+                                ? GlassPillMeetingColors.systemAccent
+                                : GlassPillMeetingColors.micAccent
+                            return (peak, accent)
+                        }
+                    )
+                    .frame(width: GlassPillMetrics.waveformWidth)
+                }
+
+                if let manager = appState.meetingRecorderManager {
+                    GlassPillMeetingElapsedLabel(manager: manager)
+                }
+
+                Group {
+                    if let healthWarning {
+                        GlassPillIssueSlot(
+                            message: healthWarning,
+                            onHover: { hovering in glassHoverChanged(.mic, hovering) },
+                            onToggle: { toggleGlassIssue() }
+                        )
+                    } else {
+                        TimelineView(.animation(paused: glassHover.zone != .mic || !glassHover.isAnimating)) { _ in
+                            GlassPillMeetingMicSlot(
+                                isWarning: false,
+                                glyphOpacity: glassHover.sourceOpacity(for: .mic),
+                                onHover: { hovering in glassHoverChanged(.mic, hovering) },
+                                onOpenMenu: {
+                                    glassHover.reduceMotion = reduceMotion
+                                    glassHover.open(.mic)
+                                }
+                            )
+                        }
+                    }
+                }
+                .glassPillZone(.mic, in: Self.pillLocalSpace)
+            }
+
+        case .saving:
+            let _ = {
+                glassHover.keepsOwnGlyph.insert(.model)
+                glassHover.keepsOwnGlyph.insert(.mic)
+            }()
+            HStack(spacing: gap) {
+                GlassPillMeetingRecordDisc(phase: .saving)
+                glassWorkingBars(accent: glassRowPalette.ink)
+            }
+            .overlay {
+                AlwaysActiveHoverOverlay { hovering, _ in glassHoverChanged(.waveform, hovering) }
+            }
+            .glassPillZone(.waveform, in: Self.pillLocalSpace)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Saving meeting")
+            .accessibilityHint("Opens meeting in Resonant")
+            .accessibilityAddTraits(.isButton)
+
+        case .saved(_, let wordCount, let alreadyOpened):
+            let _ = {
+                glassHover.keepsOwnGlyph.insert(.model)
+                glassHover.keepsOwnGlyph.insert(.mic)
+            }()
+            let label = Self.meetingSavedLabel(wordCount: wordCount)
+            HStack(spacing: gap) {
+                GlassPillMeetingSavedDisc(hasCapturedSpeech: wordCount > 0)
+                glassText(label, maxWidth: 160)
+                if wordCount > 0 && !alreadyOpened {
+                    Image(systemName: "arrow.up.forward")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(glassRowPalette.detail)
+                        .padding(.trailing, 3)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(label)
+            .accessibilityHint("Opens meeting in Resonant")
+            .accessibilityAddTraits(.isButton)
+
+        case .error:
+            let _ = {
+                glassHover.keepsOwnGlyph.insert(.model)
+                glassHover.keepsOwnGlyph.insert(.mic)
+            }()
+            let issue = meetingIssue(for: meetingState)
+            HStack(spacing: gap) {
+                GlassPillMeetingRecordDisc(phase: .error)
+                GlassPillRestingBars()
+                GlassPillIssueSlot(
+                    message: issue?.message ?? "Something went wrong",
+                    onHover: { hovering in glassHoverChanged(.mic, hovering) },
+                    onToggle: { toggleGlassIssue() }
+                )
+                .glassPillZone(.mic, in: Self.pillLocalSpace)
             }
         }
     }
 
     // MARK: Glass problems
 
+    private static let meetingAutoMicOptionID = "__resonant_meeting_auto__"
+
+    private func meetingMicOptions(
+        includeAuto: Bool,
+        maxRows: Int = GlassPillMenuGeometry.maxRows
+    ) -> [MicSwitcherOption] {
+        let settings = appState.settingsManager
+        let usesSelected = settings.meetingUseSelectedMicrophone
+        let selectedUID = settings.inputDeviceUID
+        let devices = appState.audioInputDeviceManager.devices.filter {
+            !$0.name.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        var options: [MicSwitcherOption] = []
+        if includeAuto {
+            options.append(MicSwitcherOption(
+                id: Self.meetingAutoMicOptionID,
+                name: "Auto (Detected)",
+                isSelected: !usesSelected
+            ))
+        }
+        let maxDevices = max(1, maxRows - options.count)
+        var listed = Array(devices.prefix(maxDevices))
+        if usesSelected,
+           let selectedUID,
+           !listed.contains(where: { $0.id == selectedUID }),
+           let matched = devices.first(where: { $0.id == selectedUID }) {
+            listed[listed.count - 1] = matched
+        }
+        options.append(contentsOf: listed.map { device in
+            MicSwitcherOption(
+                id: device.id,
+                name: device.name,
+                isSelected: usesSelected && device.id == selectedUID
+            )
+        })
+        return options
+    }
+
+    private func meetingIssue(for meetingState: GlassPillMeetingState) -> GlassPillIssue? {
+        switch meetingState {
+        case .error(let message, let subtype, let canRetry):
+            return GlassPillIssue.make(
+                message: message,
+                subtype: subtype,
+                offersRetry: false,
+                offersMeetingRetry: canRetry,
+                showsDismiss: true,
+                download: nil,
+                mics: meetingMicOptions(includeAuto: false)
+            )
+        case .recording(_, _, let healthWarning?, let healthSubtype):
+            return GlassPillIssue.make(
+                message: healthWarning,
+                subtype: healthSubtype,
+                offersRetry: false,
+                offersMeetingRetry: false,
+                showsDismiss: true,
+                download: nil,
+                mics: meetingMicOptions(includeAuto: false)
+            )
+        case .starting, .recording(_, _, nil, _), .saving, .saved:
+            return nil
+        }
+    }
+
     /// The problem as the Glass pill tells it, with its default fix.
-    private func glassIssue(for state: NotchOverlayState) -> GlassPillIssue? {
-        guard case .error(let message, let subtype) = state else { return nil }
-        return GlassPillIssue.make(
-            message: message,
-            subtype: subtype,
-            offersRetry: appState.canRetryLastFailedDictation,
-            download: currentDownloadState,
-            mics: MicSwitcherPopoverController.shared.optionsProvider?() ?? []
-        )
+    private func glassIssue(
+        for state: NotchOverlayState,
+        meetingState: GlassPillMeetingState? = nil
+    ) -> GlassPillIssue? {
+        if case .error(let message, let subtype) = state {
+            return GlassPillIssue.make(
+                message: message,
+                subtype: subtype,
+                offersRetry: appState.canRetryLastFailedDictation,
+                download: currentDownloadState,
+                mics: MicSwitcherPopoverController.shared.optionsProvider?() ?? []
+            )
+        }
+        if let meetingState {
+            return meetingIssue(for: meetingState)
+        }
+        return nil
     }
 
     /// Changes whenever a new problem arrives in the Glass layout.
-    private func glassIssueKey(for state: NotchOverlayState) -> String? {
-        guard appState.settingsManager.bottomPillLayout == .glass,
-              case .error(let message, let subtype) = state else { return nil }
-        return "\(message)|\(String(describing: subtype))"
+    private func glassIssueKey(
+        for state: NotchOverlayState,
+        meetingState: GlassPillMeetingState? = nil
+    ) -> String? {
+        guard appState.settingsManager.bottomPillLayout == .glass else { return nil }
+        if case .error(let message, let subtype) = state {
+            return "dictation|\(message)|\(String(describing: subtype))"
+        }
+        if let meetingState {
+            switch meetingState {
+            case .error(let message, let subtype, let canRetry):
+                return "meetingError|\(message)|\(String(describing: subtype))|\(canRetry)"
+            case .recording(_, _, let healthWarning?, let healthSubtype):
+                return "meetingWarning|\(healthWarning)|\(String(describing: healthSubtype))"
+            case .starting, .recording(_, _, nil, _), .saving, .saved:
+                return nil
+            }
+        }
+        return nil
     }
 
-    private func openGlassIssueIfNeeded(for state: NotchOverlayState) {
-        guard glassIssueKey(for: state) != nil else { return }
+    private func openGlassIssueIfNeeded(
+        for state: NotchOverlayState,
+        meetingState: GlassPillMeetingState? = nil
+    ) {
+        guard glassIssueKey(for: state, meetingState: meetingState) != nil else { return }
         glassHover.reduceMotion = reduceMotion
         glassHover.open(.mic)
     }
@@ -1973,17 +2651,35 @@ struct BottomDictationPill: View {
         }
     }
 
-    private func performGlassFix(_ solution: GlassPillIssue.Solution, state: NotchOverlayState) {
+    private func performGlassFix(
+        _ solution: GlassPillIssue.Solution,
+        state: NotchOverlayState,
+        meetingState: GlassPillMeetingState? = nil
+    ) {
         glassHover.close()
         switch solution.fix {
         case .retry:
             Task { await appState.retryLastFailedDictation() }
+        case .retryMeeting:
+            Task { await appState.retryLastFailedMeeting() }
         case .standard:
             if case .error(let message, let subtype) = state {
                 appState.performNotchIssueFix(message: message, subtype: subtype)
+            } else if let meetingState {
+                switch meetingState {
+                case .error(let message, let subtype, _):
+                    appState.performNotchIssueFix(message: message, subtype: subtype)
+                case .recording(_, _, let healthWarning?, let healthSubtype):
+                    appState.performNotchIssueFix(message: healthWarning, subtype: healthSubtype)
+                case .starting, .recording(_, _, nil, _), .saving, .saved:
+                    break
+                }
             }
         case .useMic(let id):
-            if MicSwitcherPopoverController.shared.onSelect?(id) == true {
+            if meetingState != nil, !NotchCoordinator.isDictationFlowState(state) {
+                let uid = id == Self.meetingAutoMicOptionID ? nil : id
+                appState.selectMeetingMicrophone(uid: uid)
+            } else if MicSwitcherPopoverController.shared.onSelect?(id) == true {
                 coordinator.dismissErrorImmediately()
             }
         }
@@ -2002,20 +2698,98 @@ struct BottomDictationPill: View {
         )
     }
 
-    private func glassModelDisc(vendor: SpeechModelVendor, label: String?, isWorking: Bool = false) -> some View {
-        // Ticks only while the model menu is out: its mark is then in
-        // flight to or from its row, and the disc must not show a second.
-        TimelineView(.animation(paused: glassHover.zone != .model)) { _ in
+    private func glassModelDisc(
+        vendor: SpeechModelVendor,
+        label: String?,
+        isWorking: Bool = false,
+        showsMeetingBadge: Bool = false
+    ) -> some View {
+        // Ticks only while the model menu is actively animating: its mark is then
+        // in flight to or from its row, and the disc must not show a second.
+        TimelineView(.animation(paused: glassHover.zone != .model || !glassHover.isAnimating)) { _ in
             GlassPillModelDisc(
                 mark: .vendor(vendor),
                 accent: vendor.accent(for: glassRowPalette),
                 isWorking: isWorking,
+                showsMeetingBadge: showsMeetingBadge,
                 label: label,
                 markOpacity: glassHover.sourceOpacity(for: .model),
                 onHover: { hovering in glassHoverChanged(.model, hovering) }
             )
         }
-        .glassPillZone(.model, in: Self.canvasSpace)
+        .glassPillZone(.model, in: Self.pillLocalSpace)
+    }
+
+    /// The menu that stays out by itself right now, if any (see
+    /// `GlassPillHoverModel.setResting`).
+    private func glassRestingZone(for state: NotchOverlayState, showsCard: Bool) -> GlassPillZone? {
+        Self.glassRestingZone(
+            isGlass: appState.settingsManager.bottomPillLayout == .glass,
+            liveTranscriptPreviewEnabled: appState.settingsManager.liveTranscriptPreviewEnabled,
+            rowKind: Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity),
+            showsCard: showsCard,
+            liveText: coordinator.recordingLiveText
+        )
+    }
+
+    /// The live words bubble's width, while it is the menu that is out.
+    private func glassWordsWidth(for state: NotchOverlayState) -> CGFloat {
+        guard glassHover.zone == .waveform,
+              case .words(let text, _)? = glassMenuContent(for: state)
+        else { return 0 }
+        return GlassPillMenuContent.wordsSize(text).width
+    }
+
+    /// Your words stream above the waveform by themselves when the glass
+    /// pill is listening, "Show words as you speak" is on, and there are
+    /// words. Off, the pill stays quiet until you hover it.
+    nonisolated static func glassRestingZone(
+        isGlass: Bool,
+        liveTranscriptPreviewEnabled: Bool,
+        rowKind: GlassRowKind?,
+        showsCard: Bool = false,
+        liveText: String?
+    ) -> GlassPillZone? {
+        guard isGlass, liveTranscriptPreviewEnabled, !showsCard, rowKind == .listening,
+              let liveText, !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return .waveform
+    }
+
+    /// The end of what you've said, for the one-row words bubble: whole
+    /// words from the newest back, about twice what the bubble shows (the
+    /// rest has already dissolved off its left edge). Never an ellipsis.
+    static func streamingTail(
+        _ text: String,
+        maxWidth: CGFloat = 2 * GlassPillMenuContent.wordsMaxWidth
+    ) -> String {
+        let normalized = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard GlassPillMenuContent.wordsTextWidth(normalized) > maxWidth else { return normalized }
+        let words = normalized.split(separator: " ")
+        // Fewest words dropped from the start that make it fit.
+        var low = 1
+        var high = words.count
+        while low < high {
+            let mid = (low + high) / 2
+            if GlassPillMenuContent.wordsTextWidth(words[mid...].joined(separator: " ")) <= maxWidth {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        if low < words.count {
+            return words[low...].joined(separator: " ")
+        }
+        // One word wider than everything: keep its end.
+        let chars = Array(words.last.map(String.init) ?? normalized)
+        var count = chars.count
+        while count > 1, GlassPillMenuContent.wordsTextWidth(String(chars.suffix(count))) > maxWidth {
+            count -= max(1, count / 8)
+        }
+        return String(chars.suffix(max(1, count)))
     }
 
     private func glassHoverChanged(_ zone: GlassPillZone, _ hovering: Bool) {
@@ -2026,68 +2800,138 @@ struct BottomDictationPill: View {
     /// What the menu that is out (or flowing back in) holds. Each part of
     /// the pill answers its own question: the logo, which model; the
     /// waveform, what you've said; the mic, which mic.
-    private func glassMenuContent(for state: NotchOverlayState) -> GlassPillMenuContent? {
+    private func glassMenuContent(
+        for state: NotchOverlayState,
+        meetingState: GlassPillMeetingState? = nil
+    ) -> GlassPillMenuContent? {
         guard appState.settingsManager.bottomPillLayout == .glass,
-              let zone = glassHover.zone,
-              let kind = Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity) else { return nil }
-        switch zone {
-        case .model:
-            let registry = appState.modelRegistry
-            let options = GlassPillModelOption.listed(
-                registry.all.map { (id: $0.id, name: $0.displayName, isDownloaded: $0.isDownloaded || !$0.requiresDownload) },
-                activeID: registry.active?.id,
-                vendor: { SpeechModelVendor.resolve(modelID: $0) }
-            )
-            return options.isEmpty ? nil : .models(options)
-
-        case .mic:
-            if kind == .issue { return glassIssue(for: state).map { .issue($0) } }
-            guard kind == .listening else { return nil }
-            let options = MicSwitcherPopoverController.shared.optionsProvider?() ?? []
-            return options.isEmpty ? nil : .mics(options, pendingName: glassPendingMicName)
-
-        case .waveform:
-            guard kind == .listening else { return nil }
-            if let live = Self.trimmedNonEmpty(coordinator.recordingLiveText) {
-                let width = GlassPillMenuGeometry.width - 2 * GlassPillMenuContent.wordsInset
-                return .words(
-                    Self.visibleLiveText(live, maxWidth: width, maxLines: 2, font: GlassPillMenuContent.wordsFont),
-                    isHint: false
+              let zone = glassHover.zone else { return nil }
+        if let kind = Self.glassRowKind(for: state, activity: coordinator.commandAgentActivity) {
+            switch zone {
+            case .model:
+                let registry = appState.modelRegistry
+                let options = GlassPillModelOption.listed(
+                    registry.all.map { (id: $0.id, name: $0.displayName, isDownloaded: $0.isDownloaded || !$0.requiresDownload) },
+                    activeID: registry.active?.id,
+                    vendor: { SpeechModelVendor.resolve(modelID: $0) }
                 )
+                return options.isEmpty ? nil : .models(options)
+
+            case .mic:
+                if kind == .issue { return glassIssue(for: state).map { .issue($0) } }
+                guard kind == .listening else { return nil }
+                let options = MicSwitcherPopoverController.shared.optionsProvider?() ?? []
+                return options.isEmpty ? nil : .mics(options, pendingName: glassPendingMicName)
+
+            case .waveform:
+                guard kind == .listening else { return nil }
+                // Your words only when "Show words as you speak" is on; off,
+                // the waveform keeps to how to stop.
+                if appState.settingsManager.liveTranscriptPreviewEnabled,
+                   let live = Self.trimmedNonEmpty(coordinator.recordingLiveText) {
+                    return .words(Self.streamingTail(live), isHint: false)
+                }
+                let mode: DictationMode = if case .recording(let mode, _, _) = state { mode } else { .command }
+                let hold = Self.recordingHoldLabel(
+                    mode: mode,
+                    locked: coordinator.recordingLocked,
+                    hotkey: hotkey,
+                    hotkeyMode: appState.settingsManager.hotkeyMode,
+                    layout: .glass
+                )
+                return Self.trimmedNonEmpty(hold).map { .words($0, isHint: true) }
             }
-            let mode: DictationMode = if case .recording(let mode, _, _) = state { mode } else { .command }
-            let hold = Self.recordingHoldLabel(
-                mode: mode,
-                locked: coordinator.recordingLocked,
-                hotkey: hotkey,
-                hotkeyMode: appState.settingsManager.hotkeyMode,
-                layout: .glass
-            )
-            return Self.trimmedNonEmpty(hold).map { .words($0, isHint: true) }
         }
+        if let meetingState, !NotchCoordinator.isDictationFlowState(state) {
+            switch zone {
+            case .model:
+                guard case .recording(_, let isPaused, _, _) = meetingState else { return nil }
+                return .meetingQuickBar(
+                    isPaused: isPaused,
+                    isNotesOpen: appState.meetingFloatingNotesController.isVisible
+                )
+            case .mic:
+                if let issue = meetingIssue(for: meetingState) {
+                    return .issue(issue)
+                }
+                guard case .recording = meetingState else { return nil }
+                let options = meetingMicOptions(
+                    includeAuto: true,
+                    maxRows: GlassPillMenuContent.maxMeetingMicRows
+                )
+                let listeningFrom = currentMeetingListeningFrom(meetingState: meetingState)
+                return .meetingMics(options, listeningFrom: listeningFrom)
+            case .waveform:
+                guard case .saving = meetingState else { return nil }
+                let notepad = appState.meetingRecorderManager?.notepad
+                let activeStage = notepad?.processingStages.first(where: { $0.status == .active })?.title
+                    ?? notepad?.processingHeadline
+                    ?? "Saving meeting…"
+                return Self.trimmedNonEmpty(activeStage).map { .words($0, isHint: true) }
+            }
+        }
+        return nil
     }
 
-    private func glassMenuGeometry(_ content: GlassPillMenuContent?, pillSize: CGSize) -> GlassPillMenuGeometry? {
+    private func currentMeetingListeningFrom(meetingState: GlassPillMeetingState) -> GlassPillListeningFrom {
+        let manager = appState.meetingRecorderManager
+        var healthSubtype: NotchOverlayState.ErrorSubtype?
+        var hasHealthWarning = false
+        if case .recording(_, _, let warning, let subtype) = meetingState {
+            healthSubtype = subtype
+            hasHealthWarning = warning != nil
+        }
+        return GlassPillListeningFrom.resolve(
+            micName: manager?.activeMicrophoneName,
+            captureMode: manager?.captureMode ?? .onlineCall,
+            systemDeviceName: manager?.activeSystemAudioDeviceName,
+            detectedAppName: manager?.activeSession?.detectedApp?.name ?? appState.notchCoordinator.meetingDetectedApp,
+            healthSubtype: healthSubtype,
+            hasHealthWarning: hasHealthWarning
+        )
+    }
+
+    private func glassMenuGeometry(
+        _ content: GlassPillMenuContent?,
+        pillSize: CGSize,
+        meetingState: GlassPillMeetingState? = nil
+    ) -> GlassPillMenuGeometry? {
         guard let content, let zone = glassHover.zone else { return nil }
         var centred = false
         if case .issue = content { centred = true }
-        return GlassPillMenuGeometry(zone: zone, pillSize: pillSize, menuSize: content.size, centred: centred)
+        let trailingOffset: CGFloat = (!centred && meetingState?.showsTrailingStop == true)
+            ? (GlassPillMetrics.disc + GlassPillMetrics.gap)
+            : 0
+        return GlassPillMenuGeometry(
+            zone: zone,
+            pillSize: pillSize,
+            menuSize: content.size,
+            centred: centred,
+            trailingOffset: trailingOffset
+        )
     }
 
-    private func glassMenuOverlay(_ content: GlassPillMenuContent, state: NotchOverlayState) -> some View {
+    private func glassMenuOverlay(
+        _ content: GlassPillMenuContent,
+        state: NotchOverlayState,
+        meetingState: GlassPillMeetingState? = nil
+    ) -> some View {
         GeometryReader { proxy in
-            if let geometry = glassMenuGeometry(content, pillSize: proxy.size) {
+            if let geometry = glassMenuGeometry(content, pillSize: proxy.size, meetingState: meetingState) {
                 let placement = GlassPillMenuPlacement(geometry)
                 let isOpen = glassHover.isOpen
                 let carriesSource = glassHover.zone.map(glassHover.carriesSource) ?? true
                 let _ = glassHover.showing(content)
-                TimelineView(.animation) { context in
+                TimelineView(.animation(paused: !glassHover.isAnimating)) { context in
                     let frame = glassHover.frame(toward: placement, at: context.date.timeIntervalSinceReferenceDate)
                     // The menu the drop is sliding away from dissolves out
                     // under the one it is sliding to.
                     if let outgoing = glassHover.outgoing, frame.outgoingOpacity > 0.001 {
                         GlassPillMenuHost(blob: frame.blob, opacity: frame.outgoingOpacity) {
-                            GlassPillMenuView(content: outgoing)
+                            GlassPillMenuView(
+                                content: outgoing,
+                                liveAudioMeter: appState.meetingRecorderManager?.liveAudioMeter
+                            )
                         }
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -2095,6 +2939,7 @@ struct BottomDictationPill: View {
                     GlassPillMenuHost(blob: frame.blob, opacity: frame.contentOpacity, carriesSource: carriesSource) {
                         GlassPillMenuView(
                             content: content,
+                            liveAudioMeter: appState.meetingRecorderManager?.liveAudioMeter,
                             onPickModel: { option in
                                 // Picked: the menu flows back into the pill.
                                 if option.isActive {
@@ -2105,21 +2950,54 @@ struct BottomDictationPill: View {
                                 appState.modelRegistry.select(id: option.id, persistSelection: true)
                                 glassHover.close()
                             },
+                            onMeetingAction: { action in
+                                glassHover.close()
+                                switch action {
+                                case .togglePause:
+                                    appState.toggleMeetingPause()
+                                case .stop:
+                                    Task { @MainActor in await appState.stopMeetingRecording() }
+                                case .toggleNotes:
+                                    appState.toggleMeetingFloatingNotes()
+                                }
+                            },
                             onPickMic: { option in
-                                guard case .mics(let options, _) = content else { return }
+                                let micOptions: [MicSwitcherOption]
+                                switch content {
+                                case .mics(let options, _):
+                                    micOptions = options
+                                case .meetingMics(let options, _):
+                                    micOptions = options
+                                default:
+                                    return
+                                }
                                 if option.isSelected {
+                                    glassHover.close()
+                                    return
+                                }
+                                if meetingState != nil, !NotchCoordinator.isDictationFlowState(state) {
+                                    let uid = option.id == Self.meetingAutoMicOptionID ? nil : option.id
+                                    appState.selectMeetingMicrophone(uid: uid)
                                     glassHover.close()
                                     return
                                 }
                                 guard MicSwitcherPopoverController.shared.onSelect?(option.id) == true else { return }
                                 glassPendingMicName = MicSwitcherPolicy.pendingName(
                                     picking: option,
-                                    options: options,
+                                    options: micOptions,
                                     recordingName: coordinator.recordingMicInfo?.name
                                 )
                                 glassHover.close()
                             },
-                            onFix: { solution in performGlassFix(solution, state: state) }
+                            onFix: { solution in performGlassFix(solution, state: state, meetingState: meetingState) },
+                            onDismissIssue: {
+                                glassHover.close()
+                                if meetingState != nil, !NotchCoordinator.isDictationFlowState(state) {
+                                    appState.dismissMeetingErrorOrPrompt()
+                                } else {
+                                    coordinator.dismissErrorImmediately()
+                                }
+                            }
                         )
                     }
                 }
@@ -2135,7 +3013,7 @@ struct BottomDictationPill: View {
                     }
                     .background {
                         GeometryReader { menuProxy in
-                            let frame = isOpen ? menuProxy.frame(in: .named(Self.canvasSpace)) : .zero
+                            let frame = isOpen ? menuProxy.frame(in: .named(Self.pillLocalSpace)) : .zero
                             Color.clear
                                 .preference(key: BottomPillFramePreferenceKey.self, value: frame)
                                 .preference(key: GlassPillPointerMapKey.self, value: GlassPillPointerMap(menu: frame))
@@ -2205,7 +3083,7 @@ struct BottomDictationPill: View {
         .overlay {
             AlwaysActiveHoverOverlay { hovering, _ in glassHoverChanged(.waveform, hovering) }
         }
-        .glassPillZone(.waveform, in: Self.canvasSpace)
+        .glassPillZone(.waveform, in: Self.pillLocalSpace)
 
         BottomPillElapsedTimerView(
             coordinator: coordinator,
@@ -2214,7 +3092,7 @@ struct BottomDictationPill: View {
         )
         .fixedSize()
 
-        TimelineView(.animation(paused: glassHover.zone != .mic)) { _ in
+        TimelineView(.animation(paused: glassHover.zone != .mic || !glassHover.isAnimating)) { _ in
             GlassPillRecordingSlot(
                 coordinator: coordinator,
                 glyph: glyph,
@@ -2227,7 +3105,7 @@ struct BottomDictationPill: View {
                 }
             )
         }
-        .glassPillZone(.mic, in: Self.canvasSpace)
+        .glassPillZone(.mic, in: Self.pillLocalSpace)
     }
 
     @ViewBuilder
@@ -2903,6 +3781,7 @@ private struct CommandReplyPillCard: View {
 /// Immediate custom-window tooltip for bottom-pill controls (CLAUDE.md: zero delay).
 struct InstantPillTooltip: View {
     let title: String
+    var subtitle: String? = nil
     var edge: FloatingTooltipEdge = .above
 
     @State private var token = UUID()
@@ -2912,7 +3791,7 @@ struct InstantPillTooltip: View {
             if hovering, !screenRect.isEmpty {
                 FloatingTooltipPresenter.shared.show(
                     title: title,
-                    subtitle: nil,
+                    subtitle: subtitle,
                     isFallback: false,
                     anchorScreenRect: screenRect,
                     preferredEdge: edge,
@@ -2924,6 +3803,48 @@ struct InstantPillTooltip: View {
         }
         .onDisappear {
             FloatingTooltipPresenter.shared.hide(token: token)
+        }
+    }
+}
+
+private struct MeetingCompletionCapsuleModifier: ViewModifier {
+    let appState: AppState
+    let activeState: NotchOverlayState
+    let displayedMeetingState: GlassPillMeetingState?
+    let isGlass: Bool
+
+    func body(content: Content) -> some View {
+        if isGlass, !NotchCoordinator.isDictationFlowState(activeState) {
+            switch displayedMeetingState {
+            case .saved:
+                content
+                    .contentShape(Capsule())
+                    .onTapGesture {
+                        appState.openActiveMeetingInMainWindow()
+                        appState.dismissMeetingSavedFeedback()
+                    }
+                    .clickableCursor()
+                    .overlay {
+                        AlwaysActiveHoverOverlay { hovering, _ in
+                            if hovering {
+                                appState.pauseMeetingSavedDismissal()
+                            } else {
+                                appState.resumeMeetingSavedDismissal()
+                            }
+                        }
+                    }
+            case .saving:
+                content
+                    .contentShape(Capsule())
+                    .onTapGesture {
+                        appState.openActiveMeetingInMainWindow()
+                    }
+                    .clickableCursor()
+            case .starting, .recording, .error, nil:
+                content
+            }
+        } else {
+            content
         }
     }
 }

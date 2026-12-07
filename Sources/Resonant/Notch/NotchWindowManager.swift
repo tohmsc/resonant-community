@@ -93,6 +93,7 @@ final class NotchWindowManager {
     private var poofHideTask: Task<Void, Never>?
     /// Keyed by the pinned display ID; see `NotchScreenCache`.
     private let targetScreenCache: NotchScreenCache<Int?, TargetScreen>
+    private var lastPinnedDisplayId: Int?
 
     nonisolated static func shouldHideOverlay(
         notchHiddenSetting: Bool,
@@ -119,6 +120,7 @@ final class NotchWindowManager {
 
     func setup() {
         targetScreenCache.startObserving()
+        lastPinnedDisplayId = appState.settingsManager.pinnedDisplayId
         let target = currentTargetScreen()
         let screen = target.screen
         let overlayMode = appState.settingsManager.overlayMode
@@ -248,7 +250,14 @@ final class NotchWindowManager {
     func syncNotchOverlayVisibility(force: Bool = false) {
         guard let panel else { return }
         let suppressed = isNotchOverlaySuppressed
-        guard force || suppressed != isSuppressed else { return }
+        let currentPinnedId = appState.settingsManager.pinnedDisplayId
+        if !force && suppressed == isSuppressed {
+            if !suppressed && lastPinnedDisplayId != currentPinnedId {
+                repositionToTargetScreen()
+            }
+            return
+        }
+        lastPinnedDisplayId = currentPinnedId
         isSuppressed = suppressed
 
         if suppressed {
@@ -344,6 +353,7 @@ final class NotchWindowManager {
         areScreensAsleep = false
         mouseLocationWhenScreensSlept = nil
         suppressRedundantRetractedResizeOnce = false
+        lastPinnedDisplayId = nil
         panel?.close()
         panel = nil
     }
@@ -1056,13 +1066,19 @@ final class NotchWindowManager {
 
     /// Move the panel to the pinned display (or back to main if unpinned).
     func repositionToTargetScreen() {
+        lastPinnedDisplayId = appState.settingsManager.pinnedDisplayId
+        targetScreenCache.invalidate()
         guard let panel, !isNotchOverlaySuppressed else { return }
         let target = currentTargetScreen()
         let screen = target.screen
         let size = coordinator.preferredSize(for: appState.settingsManager.overlayMode)
         let hasNotch = target.snapshot.hasHardwareNotch
+        targetScreenHasNotch = hasNotch
+        let shouldRetractWhenIdle = !usesDevelopmentScreenshotMode
+            && (!hasNotch || !appState.settingsManager.notchIdleVisible)
+        isRetracted = shouldRetractWhenIdle
 
-        if !usesDevelopmentScreenshotMode && !hasNotch && isRetractableCompactPresentation {
+        if shouldRetractWhenIdle && isRetractableCompactPresentation {
             panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
             panel.alphaValue = 0
         } else {

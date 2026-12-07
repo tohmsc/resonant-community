@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import plistlib
 import sys
 import tempfile
@@ -251,6 +252,80 @@ class RepoInvariantsTests(unittest.TestCase):
             self.assertTrue(invariants.check_no_developer_home_paths(root))
             self.assertTrue(invariants.check_no_broken_doc_references(root))
             self.assertTrue(invariants.check_posthog_queries_no_raw_text_fields(root))
+
+
+    def _clip_fixture(self, root: Path) -> tuple[Path, Path, dict]:
+        """A one-clip manifest that passes, built the way encode.py writes it."""
+        clipsource = invariants._indicator_clipsource()
+        for rel in clipsource.SOURCE_FILES:
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("// view\n", encoding="utf-8")
+        indicators = root / clipsource.INDICATORS_DIR
+        indicators.mkdir(parents=True)
+        digest = clipsource.source_hash(root)
+        themes = {}
+        for theme in clipsource.THEMES:
+            (indicators / f"pill.{theme}.png").write_bytes(b"p" * 100)
+            (indicators / f"pill.{theme}.gif").write_bytes(b"g" * 200)
+            themes[theme] = {"poster": f"pill.{theme}.png", "posterBytes": 100, "gif": f"pill.{theme}.gif", "gifBytes": 200}
+        manifest = {
+            "frameDelayCs": 3,
+            "sourceHash": digest,
+            "sourceFiles": list(clipsource.SOURCE_FILES),
+            "clips": [{"id": "pill", "posterOnly": False, "sourceHash": digest, "themes": themes}],
+        }
+        manifest_path = root / clipsource.MANIFEST
+        manifest_path.parent.mkdir(parents=True)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        index = root / clipsource.BUNDLE_INDEX
+        index.write_text("<html><img src=\"./indicators/pill.dark.gif\"></html>", encoding="utf-8")
+        return indicators, manifest_path, manifest
+
+    def test_indicator_clips_fixture_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._clip_fixture(root)
+            self.assertEqual(invariants.check_indicator_clips(root), [])
+
+    def test_rejects_indicator_clip_drift_budgets_inlining_and_stale_sources(self) -> None:
+        clipsource = invariants._indicator_clipsource()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            indicators, manifest_path, manifest = self._clip_fixture(root)
+            (indicators / "pill.light.gif").unlink()                        # listed but missing
+            (indicators / "ghost.dark.gif").write_bytes(b"x")               # on disk but not listed
+            (indicators / "pill.dark.png").write_bytes(b"p" * (clipsource.POSTER_MAX_BYTES + 1))  # over budget, size drift
+            (root / clipsource.BUNDLE_INDEX).write_text("<img src=\"data:image/gif;base64,R0lGOD\">", encoding="utf-8")
+            (root / clipsource.SOURCE_FILES[0]).write_text("// the pill changed\n", encoding="utf-8")
+
+            joined = "\n".join(invariants.check_indicator_clips(root))
+            self.assertIn("pill.light.gif: listed in", joined)
+            self.assertIn("ghost.dark.gif: not in", joined)
+            self.assertIn("pill.dark.png: is", joined)
+            self.assertIn("over its 40 KB budget", joined)
+            self.assertIn("data:image/gif", joined)
+            self.assertIn("sourceHash is stale", joined)
+            self.assertIn("encode.py --accept", joined)
+
+    def test_indicator_clip_accept_restamps_the_source_hash(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR / "indicator_clips"))
+        import encode  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, manifest_path, _ = self._clip_fixture(root)
+            clipsource = invariants._indicator_clipsource()
+            (root / clipsource.SOURCE_FILES[0]).write_text("// copy edit only\n", encoding="utf-8")
+            self.assertTrue(any("stale" in v for v in invariants.check_indicator_clips(root)))
+            self.assertEqual(encode.main(["--accept", "--root", str(root)]), 0)
+            self.assertEqual(invariants.check_indicator_clips(root), [])
+            stamped = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(stamped["clips"][0]["sourceHash"], stamped["sourceHash"])
+
+    def test_indicator_clips_are_optional_for_other_trees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(invariants.check_indicator_clips(Path(tmp)), [])
 
 
 if __name__ == "__main__":

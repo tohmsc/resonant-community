@@ -1,15 +1,17 @@
 import type { ReactNode } from "react";
 import { Icons } from "./components/Icons";
-import { byPlatform } from "./platform";
 
-// Settings information architecture: every page, the groups the sidebar and the
-// overview list them under, and the search index behind "Search settings…".
-// Pure data and functions (no screens), so App.tsx, the Settings screens and the
-// tests all read one source. Settings.tsx re-exports the page list.
+// Settings information architecture: six flat pages, two subviews opened from
+// Dictation, the table that sends every older page id somewhere sensible, and
+// the search index behind "Search settings…". Pure data and functions (no
+// screens), so App.tsx, the Settings screens and the tests all read one source.
 
+/** Every id a link, a push (`nav.open`) or `?settings=` may name. The first
+ *  eight render; the rest are older pages kept so their links still land. */
 export type SettingsPage =
   | "overview"
   | "general"
+  | "labs"
   | "dictation"
   | "speech-models"
   | "memos"
@@ -24,214 +26,314 @@ export type SettingsPage =
   | "account"
   | "diagnostics";
 
-export type SettingsGroupId = "app" | "capture" | "ai" | "data";
+/** What Settings actually renders: the six sidebar pages and Dictation's two subviews. */
+export type SettingsView = "dictation" | "meetings" | "indicators" | "ai" | "privacy" | "general" | "speech-models" | "vocabulary";
 
-export const SETTINGS_GROUPS: { id: SettingsGroupId; label: string; sub: string }[] = [
-  { id: "app", label: "App", sub: "How Resonant starts, updates and looks" },
-  { id: "capture", label: "Capture", sub: "Dictation, memos, meetings and the models behind them" },
-  { id: "ai", label: "AI", sub: "Voice commands, notes, Ask and connected AI apps" },
-  { id: "data", label: "Data & support", sub: "Privacy, backups and getting help" },
-];
+export const SETTINGS_SIDEBAR: readonly SettingsView[] = ["general", "dictation", "meetings", "indicators", "ai", "privacy"];
+export const SETTINGS_SUBVIEWS: readonly SettingsView[] = ["speech-models", "vocabulary"];
 
 export interface SettingsPageMeta {
   id: SettingsPage;
   label: string;
   title: string;
   sub?: string;
-  /** One line on the overview card. */
-  blurb?: string;
-  group?: SettingsGroupId;
   /** Extra words "Search settings…" matches. */
   keywords?: string;
   icon: () => ReactNode;
+  /** Not a sidebar row: a subview or an older id that routes elsewhere. */
   hidden?: boolean;
+  /** Subviews open from this page and show a "← Parent" header. */
+  parent?: SettingsView;
 }
 
-/** Every Settings page, in the order the sidebar lists them. The sidebar
- *  (App.tsx) owns navigation; AI & Notes, Speech Models, Commands, Indicators
- *  and AI apps render their own screens. */
+/** The six sidebar pages in order, then the subviews, then older ids. */
 export const SETTINGS_PAGES: SettingsPageMeta[] = [
   {
-    id: "general", label: "General", title: "General", group: "app",
-    get sub() { return byPlatform("Updates, appearance, notch overlay, and feedback sounds.", "Updates, appearance, top overlay, and feedback sounds."); },
-    blurb: "Updates, startup, sidebar, overlay and sounds",
-    keywords: "updates beta dock taskbar login startup sidebar notch overlay sounds volume appearance theme welcome",
+    id: "general", label: "General", title: "General",
+    sub: "Updates, startup, sounds, help and backups.",
+    keywords: "updates beta dock taskbar login startup sounds volume help support community discord backup import export diagnostics labs check setup",
     icon: () => <Icons.gear />,
   },
   {
-    id: "dictation", label: "Dictation", title: "Dictation", group: "capture",
-    sub: "Trigger key, language, microphone, delivery, writing style and vocabulary.",
-    blurb: "Trigger key, languages, microphone and delivery",
-    keywords: "hotkey trigger fn key hold toggle microphone mic language primed german english paste clipboard duck audio wake phrase writing vocabulary",
+    id: "dictation", label: "Dictation", title: "Dictation",
+    sub: "Your trigger key, microphone, languages and how words are written.",
+    keywords: "hotkey trigger fn key hold toggle microphone mic language primed german english paste clipboard enter writing style vocabulary memo shortcut speech model",
     icon: () => <Icons.dictation />,
   },
   {
-    id: "speech-models", label: "Speech Models", title: "Speech Models", group: "capture",
-    blurb: "Local models for dictation and meeting transcripts",
-    keywords: "models parakeet nemotron qwen cohere language recommend download transcription offline",
-    icon: () => <Icons.speech />,
-  },
-  {
-    id: "memos", label: "Memos", title: "Memos", group: "capture",
-    sub: "Quick voice notes from any app.",
-    blurb: "Quick voice notes from any app",
-    keywords: "memo voice note shortcut control live streaming save audio",
-    icon: () => <Icons.memo />,
-  },
-  {
-    id: "meetings", label: "Meetings", title: "Meetings", group: "capture",
-    sub: "Calendar, detection, transcription, voice ID, webhooks and notes.",
-    blurb: "Calendar, detection, transcripts, notes and Ask",
-    keywords: "calendar detect record transcription voice id speaker webhook notes templates ask apple notes pause media",
+    id: "meetings", label: "Meetings", title: "Meetings",
+    sub: "When meetings record, the notes they get, and what happens after.",
+    keywords: "calendar detect record transcription voice id speaker webhook notes templates ask apple notes pause media iphone sync",
     icon: () => <Icons.meeting />,
   },
   {
-    id: "indicators", label: "Indicators", title: "Indicators", group: "capture",
-    blurb: "How Resonant shows it’s listening",
-    keywords: "indicator notch pill orb caret dot bezel menu bar sliver chamfer pip screen edge look",
+    id: "indicators", label: "Indicator", title: "Indicator",
+    keywords: "indicator notch pill orb caret dot bezel menu bar sliver chamfer pip screen edge look live preview words display monitor pin follow",
     icon: () => <Icons.indicator />,
   },
   {
-    id: "commands", label: "Commands", title: "Commands", group: "ai",
-    blurb: "Voice commands routed to your AI coding tools",
-    keywords: "voice commands agent bot webhook claude code cursor codex folder routing",
-    icon: () => <Icons.command />,
-  },
-  {
-    id: "ai", label: "AI & Notes", title: "AI & Notes", group: "ai",
-    blurb: "Dictation cleanup and the Notes & Ask engine",
-    keywords: "ai processing notes ask engine model apple intelligence ollama lm studio local byok api key claude codex gemini cli cleanup",
+    id: "ai", label: "AI", title: "AI",
+    keywords: "ai processing notes ask engine model apple intelligence ollama lm studio local byok api key claude codex gemini cli cleanup mcp apps chatgpt cursor voice commands agent webhook",
     icon: () => <Icons.cpu />,
   },
   {
-    id: "mcp", label: "AI apps (MCP)", title: "AI apps", group: "ai",
-    blurb: "Let Claude, ChatGPT and other apps read your library",
-    keywords: "mcp model context protocol claude chatgpt cursor connect apps",
-    icon: () => <Icons.mcpLogo />,
-  },
-  {
-    id: "privacy", label: "Privacy", title: "Privacy", group: "data",
-    blurb: "Storage, retention, excluded apps and telemetry",
-    keywords: "privacy retention storage excluded apps context telemetry http api personalization delete erase",
+    id: "privacy", label: "Privacy", title: "Privacy",
+    sub: "What Resonant keeps, what it reads, and what it shares.",
+    keywords: "privacy retention storage audio recordings excluded apps context telemetry analytics crash hipaa http api delete erase",
     icon: () => <Icons.shield />,
   },
-  {
-    id: "account", label: "Support", title: "Support", group: "data",
-    sub: "Get help, join the community, check your mic, and back up locally.",
-    blurb: "Help, community, mic check and local backup",
-    keywords: "support help community discord backup import export vault diagnostics test mic paste",
-    icon: () => <Icons.support />,
-  },
-  // Reached through the overview, Dictation's tabs and Support; kept so deep links still land.
-  { id: "overview", label: "All settings", title: "Settings", sub: "Everything you can change in Resonant, in one place.", icon: () => <Icons.gear />, hidden: true },
-  { id: "writing", label: "Writing", title: "Dictation", icon: () => <Icons.pen />, hidden: true },
-  { id: "vocabulary", label: "Vocabulary", title: "Dictation", icon: () => <Icons.words />, hidden: true },
-  { id: "diagnostics", label: "Diagnostics", title: "Support", icon: () => <Icons.pulse />, hidden: true },
+  // Subviews, opened from Dictation.
+  { id: "speech-models", label: "Speech models", title: "Speech Models", hidden: true, parent: "dictation", icon: () => <Icons.speech />,
+    keywords: "models parakeet nemotron qwen cohere language recommend download transcription offline" },
+  { id: "vocabulary", label: "Vocabulary", title: "Vocabulary", hidden: true, parent: "dictation", icon: () => <Icons.words />,
+    keywords: "words dictionary spelling names learned terms" },
+  // Older ids: kept so links, pushes and ?settings= still land (see LEGACY_SETTINGS_ROUTES).
+  { id: "overview", label: "Settings", title: "Settings", hidden: true, icon: () => <Icons.gear /> },
+  { id: "writing", label: "Writing", title: "Dictation", hidden: true, icon: () => <Icons.pen /> },
+  { id: "memos", label: "Memos", title: "Dictation", hidden: true, icon: () => <Icons.memo /> },
+  { id: "commands", label: "Voice commands", title: "AI", hidden: true, icon: () => <Icons.command /> },
+  { id: "mcp", label: "AI apps", title: "AI", hidden: true, icon: () => <Icons.mcpLogo /> },
+  { id: "account", label: "Help", title: "General", hidden: true, icon: () => <Icons.support /> },
+  { id: "diagnostics", label: "Diagnostic report", title: "General", hidden: true, icon: () => <Icons.pulse /> },
+  { id: "labs", label: "Labs", title: "General", hidden: true, icon: () => <Icons.labs /> },
 ];
 
-export const isSettingsPage = (v: string | null): v is SettingsPage => SETTINGS_PAGES.some((p) => p.id === v);
+export const isSettingsPage = (v: string | null | undefined): v is SettingsPage => SETTINGS_PAGES.some((p) => p.id === v);
+export const isSettingsView = (v: string | null | undefined): v is SettingsView =>
+  SETTINGS_SIDEBAR.includes(v as SettingsView) || SETTINGS_SUBVIEWS.includes(v as SettingsView);
 
-/** True while the Commands Settings page is hidden until voice commands are ready. */
-export const COMMANDS_HIDDEN = SETTINGS_PAGES.some((p) => p.id === "commands" && Boolean(p.hidden));
+/** True while voice commands are hidden until they're ready: AI drops its Voice commands section. */
+export const COMMANDS_HIDDEN: boolean = false;
 
-/** Dictation's sub-tabs. Writing and Vocabulary keep their own routes (deep links), shown as tabs. */
-export type DictationTab = "general" | "writing" | "vocabulary";
-export const dictationTabFor = (page: SettingsPage): DictationTab | null =>
-  page === "dictation" ? "general" : page === "writing" ? "writing" : page === "vocabulary" ? "vocabulary" : null;
+// ── routing ────────────────────────────────────────────────────────────────
 
-/** Pages reached through another page's tab (or merged into it) have no sidebar row of their own. */
-export function sidebarPageFor(page: SettingsPage): SettingsPage {
-  if (page === "writing" || page === "vocabulary") return "dictation";
-  if (page === "diagnostics") return "account";
-  return page;
+export interface SettingsRoute {
+  page: SettingsView;
+  /** Element id to reveal once the page renders. */
+  anchor?: string;
+  /** The anchor sits inside the page's collapsed Advanced section. */
+  openAdvanced?: boolean;
 }
 
-export const settingsPageMeta = (page: SettingsPage): SettingsPageMeta =>
-  SETTINGS_PAGES.find((p) => p.id === sidebarPageFor(page)) ?? SETTINGS_PAGES[0]!;
+/** Every older page id (and the section names Swift and older links send) → where it lives now.
+ *  `?settings=`, `nav.open` and `openSettings` all go through this one table. */
+export const LEGACY_SETTINGS_ROUTES: Readonly<Record<string, SettingsRoute>> = {
+  overview: { page: "general" },
+  writing: { page: "dictation", anchor: "sec-writing-style" },
+  memos: { page: "dictation", anchor: "sec-memos" },
+  commands: { page: "ai", anchor: "sec-voice-commands" },
+  mcp: { page: "ai", anchor: "sec-ai-apps" },
+  "ai-apps": { page: "ai", anchor: "sec-ai-apps" },
+  account: { page: "general", anchor: "sec-help" },
+  support: { page: "general", anchor: "sec-help" },
+  backup: { page: "general", anchor: "sec-help" },
+  diagnostics: { page: "general", anchor: "sec-diagnostic-report", openAdvanced: true },
+  labs: { page: "general", anchor: "sec-labs", openAdvanced: true },
+  models: { page: "speech-models" },
+  speech: { page: "speech-models" },
+  dictionary: { page: "vocabulary" },
+  indicator: { page: "indicators" },
+  "dictation-indicator": { page: "indicators" },
+  "meeting-indicator": { page: "indicators" },
+};
 
-/** The sidebar and overview: visible pages under their group, in sidebar order. */
-export function settingsNavGroups(pages: SettingsPageMeta[] = SETTINGS_PAGES.filter((p) => !p.hidden)) {
-  return SETTINGS_GROUPS.map((g) => ({ ...g, pages: pages.filter((p) => p.group === g.id) })).filter((g) => g.pages.length > 0);
+/** Older in-page anchors that moved with their page (e.g. `#diagnostics` on Support). */
+const LEGACY_ANCHORS: Readonly<Record<string, string>> = {
+  diagnostics: "sec-diagnostic-report",
+};
+
+/** Where a page id (current or older) and an optional anchor land. An explicit
+ *  anchor wins over the table's; unknown ids open General. */
+export function resolveSettingsRoute(id: string | null | undefined, anchor?: string | null): Required<Omit<SettingsRoute, "anchor">> & { anchor: string | null } {
+  const key = (id ?? "").trim();
+  const named = anchor?.trim() || null;
+  const fixed = named ? (LEGACY_ANCHORS[named] ?? named) : null;
+  if (isSettingsView(key)) return { page: key, anchor: fixed, openAdvanced: false };
+  const legacy = LEGACY_SETTINGS_ROUTES[key];
+  if (legacy) return { page: legacy.page, anchor: fixed ?? legacy.anchor ?? null, openAdvanced: Boolean(legacy.openAdvanced) && !fixed };
+  return { page: "general", anchor: fixed, openAdvanced: false };
 }
+
+export type ResolvedSettingsRoute = ReturnType<typeof resolveSettingsRoute>;
+
+/** `?settings=<id>` (or the older `?vocabulary` / `?mcp`), with an optional `&anchor=`. Null when the URL names no Settings page. */
+export function settingsRouteFromSearch(search: string): ResolvedSettingsRoute | null {
+  const p = new URLSearchParams(search);
+  const id = p.has("vocabulary") ? "vocabulary" : p.has("mcp") ? "mcp" : p.has("settings") ? p.get("settings") : null;
+  if (id === null) return null;
+  return resolveSettingsRoute(id, p.get("anchor"));
+}
+
+/** A `nav.open` push from Swift or Windows, when it names a Settings destination. */
+export function settingsRouteFromNav(route: { screen: string; section?: string | null; anchor?: string | null }): ResolvedSettingsRoute | null {
+  if (route.screen === "vocabulary" || route.screen === "ai-apps") return resolveSettingsRoute(route.screen, route.anchor);
+  if (route.screen === "settings") return resolveSettingsRoute(route.section ?? "general", route.anchor);
+  return null;
+}
+
+/** The sidebar row a view belongs to (subviews highlight Dictation). */
+export function sidebarPageFor(page: SettingsPage | SettingsView): SettingsView {
+  const r = resolveSettingsRoute(page);
+  const meta = SETTINGS_PAGES.find((p) => p.id === r.page);
+  return meta?.parent ?? r.page;
+}
+
+export const settingsPageMeta = (page: SettingsPage | SettingsView): SettingsPageMeta =>
+  SETTINGS_PAGES.find((p) => p.id === resolveSettingsRoute(page).page) ?? SETTINGS_PAGES[0]!;
+
+/** The six sidebar rows, in order. */
+export const settingsSidebarPages = (): SettingsPageMeta[] =>
+  SETTINGS_SIDEBAR.map((id) => SETTINGS_PAGES.find((p) => p.id === id)!);
 
 // ── search ─────────────────────────────────────────────────────────────────
 
 /** A section inside a page, so "Search settings…" can land on it. */
 export interface SettingsSectionEntry {
-  page: SettingsPage;
+  page: SettingsView;
   label: string;
-  /** The SettingsSection id to scroll to (`sec-` + its title slug). */
+  /** The element id to reveal. */
   anchor?: string;
   keywords?: string;
+  /** Lives in the page's collapsed Advanced section. */
+  advanced?: boolean;
 }
 
 /** "Input & Language" → "input-language". SettingsSection ids use it, so anchors stay in sync. */
 export const sectionSlug = (title: string) =>
   title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
-const sec = (page: SettingsPage, label: string, keywords = "", title = label): SettingsSectionEntry => ({
-  page, label, anchor: `sec-${sectionSlug(title)}`, keywords,
+const sec = (page: SettingsView, label: string, keywords = "", anchor = `sec-${sectionSlug(label)}`): SettingsSectionEntry => ({
+  page, label, anchor, keywords,
+});
+const adv = (page: SettingsView, label: string, keywords = "", anchor = `sec-${sectionSlug(label)}`): SettingsSectionEntry => ({
+  ...sec(page, label, keywords, anchor), advanced: true,
 });
 
 export const SETTINGS_SECTIONS: SettingsSectionEntry[] = [
-  sec("general", "Software updates", "update version beta restart"),
-  sec("general", "Application", "dock taskbar open at login startup welcome guide setup"),
-  sec("general", "Sidebar", "sidebar shortcuts home dictations meetings memos"),
-  sec("general", "Overlay", "notch overlay top bar"),
-  sec("general", "Feedback sounds", "sounds volume chime"),
-  sec("dictation", "Trigger key", "hotkey fn globe hold toggle hands-free double tap backup keys"),
+  // Dictation
+  sec("dictation", "Trigger key", "hotkey fn globe hold toggle hands-free"),
+  sec("dictation", "Microphone", "mic input device test"),
   sec("dictation", "Languages", "language primed german english auto-detect switch next dictation"),
-  sec("dictation", "Microphone", "mic input device priority test refresh"),
-  sec("dictation", "Indicator & live preview", "indicator live preview type live text field beta"),
-  sec("dictation", "Output & delivery", "paste clipboard enter auto-send direct typing accessibility"),
-  sec("dictation", "Audio", "duck system audio low latency hot word wake phrase"),
   sec("dictation", "Speech model", "model parakeet download"),
-  sec("dictation", "Shortcuts", "keyboard shortcuts chords"),
-  { page: "writing", label: "Writing style", keywords: "cleanup polish email footer smart links personalization tone" },
-  { page: "vocabulary", label: "Vocabulary", keywords: "words dictionary spelling names learned terms" },
-  sec("speech-models", "Language & models", "language primed recommend best fit", "Your setup"),
+  sec("dictation", "Writing style", "verbatim clean polish polished tone cleanup"),
+  sec("dictation", "Vocabulary", "words dictionary spelling names learned terms"),
+  sec("dictation", "Memo shortcut", "memo voice note control chord", "sec-memos"),
+  sec("dictation", "Auto-press Enter", "enter submit send auto"),
+  adv("dictation", "Backup trigger keys", "alternate keys hotkey hands-free spacebar double tap lock", "sec-trigger-options"),
+  adv("dictation", "Delivery", "paste clipboard direct typing accessibility copy"),
+  adv("dictation", "Audio", "duck system audio low latency hot word wake phrase"),
+  adv("dictation", "Memo live preview", "memo live text streaming", "sec-memo-preview"),
+  adv("dictation", "Text cleanup", "punctuation filler false starts numbers bullet points finishing speed rewrite highlighted"),
+  adv("dictation", "Email sign-off", "email footer signature sign-off name", "sec-email-footer"),
+  adv("dictation", "Smart links", "smart links url trigger phrase", "smart-links"),
+  adv("dictation", "Personalization memory", "personalization learned memory correction examples reset", "personalization"),
+  // Speech models and Vocabulary (subviews)
+  sec("speech-models", "Language & models", "language primed recommend best fit", "sec-your-setup"),
   sec("speech-models", "Dictation models", "download parakeet nemotron qwen"),
   sec("speech-models", "Meeting models", "meeting transcription download"),
-  sec("memos", "Memo shortcuts", "memo control chord", "Shortcuts"),
-  sec("memos", "Recording & streaming", "live text save audio"),
-  sec("meetings", "Calendar & detection", "calendar google icloud detect auto start"),
-  sec("meetings", "While recording", "pause media while recording meeting starts"),
-  sec("meetings", "Audio & notes", "notes template save audio ai notes engine"),
-  sec("meetings", "Voice ID & speaker learning", "voice id speaker enroll"),
-  sec("meetings", "Post-meeting webhooks", "webhook url secret deliveries"),
-  sec("ai", "Notes & Ask engine", "notes ask meetings engine who handles"),
-  sec("ai", "Processing mode", "mode local cloud cleanup test connection"),
-  sec("privacy", "Local storage", "storage retention delete"),
-  sec("privacy", "Context capture", "context excluded apps ambient"),
-  sec("privacy", "Telemetry", "analytics crash reports"),
-  sec("privacy", "Local HTTP API", "api token port"),
-  sec("account", "Contact support", "help email bug feature"),
-  sec("account", "Test your setup", "mic test paste test"),
-  sec("account", "Backup & import", "backup vault export import granola otter"),
+  sec("vocabulary", "Learned terms", "personalization dictionary learned suppress restore", "learned-terms"),
+  // Meetings
+  sec("meetings", "Record meetings", "enable meeting recording detect"),
+  sec("meetings", "Start", "auto start ask join prompt calendar hints auto stop", "sec-meeting-start"),
+  sec("meetings", "Calendar", "calendar google icloud exchange connect"),
+  sec("meetings", "Default note template", "template notes manage", "sec-note-template"),
+  sec("meetings", "After a meeting", "open notes when ready floating notes"),
+  adv("meetings", "While recording", "pause media fixed microphone floating notes meeting starts"),
+  adv("meetings", "Summaries", "summary detail summarization ai notes"),
+  adv("meetings", "People", "your emails attendee profile photos gravatar"),
+  adv("meetings", "Ask templates", "ask recipes templates"),
+  adv("meetings", "Voice ID & speaker learning", "voice id speaker enroll voiceprints"),
+  adv("meetings", "Post-meeting webhooks", "webhook url secret deliveries"),
+  adv("meetings", "Apple Notes backup", "apple notes sync backup"),
+  adv("meetings", "iPhone sync (offline)", "iphone sync pair offline local"),
+  // Indicator
+  sec("indicators", "Show words as you speak", "live preview words indicator", "sec-live-preview"),
+  sec("indicators", "Display", "display screen monitor pin follow active external multi-monitor"),
+  // AI
+  sec("ai", "Active engine", "notes ask meetings engine who handles mode auto test connection", "sec-notes-ask-engine"),
+  sec("ai", "Clean up dictations with AI", "cleanup ai dictation", "sec-ai-cleanup"),
+  sec("ai", "Connect an engine", "apple intelligence subscription cli local ai ollama lm studio api key byok"),
+  sec("ai", "Connect AI apps", "mcp model context protocol claude chatgpt cursor connect apps", "sec-ai-apps"),
+  sec("ai", "Voice commands", "voice commands agent bot default target", "sec-voice-commands"),
+  adv("ai", "Subscription CLI options", "preferred cli auto mode claude codex gemini", "sec-cli-options"),
+  adv("ai", "Custom base URL", "custom openai compatible base url endpoint", "sec-custom-base-url"),
+  adv("ai", "Command webhooks", "webhook grokbot openclaw hermes connect", "sec-command-webhooks"),
+  adv("ai", "Folder rules & test run", "folder rules workspace test run command", "sec-command-more"),
+  // Privacy
+  sec("privacy", "History retention", "retention delete days storage", "sec-your-data"),
+  sec("privacy", "Keep audio recordings", "save audio recordings meetings memos dictations", "sec-keep-audio"),
+  sec("privacy", "Help improve Resonant", "analytics crash reports diagnostics usage", "sec-sharing"),
+  sec("privacy", "HIPAA mode", "hipaa health compliance", "sec-hipaa"),
+  sec("privacy", "Clear local data", "erase delete workspace danger", "sec-danger-zone"),
+  adv("privacy", "Workspace folders", "workspace archive folder finder explorer"),
+  adv("privacy", "Context capture", "context excluded apps ambient"),
+  adv("privacy", "Telemetry", "extended telemetry labs analytics", "sec-telemetry"),
+  adv("privacy", "Local HTTP API", "api token port curl"),
+  // General
+  sec("general", "Updates", "update version restart check"),
+  sec("general", "Help", "help support contact email bug feature community discord", "sec-help"),
+  sec("general", "Check my setup", "mic test paste test microphone"),
+  sec("general", "Back up & import", "backup export import granola otter", "sec-backup-import"),
+  adv("general", "Beta updates", "beta builds"),
+  adv("general", "Sound volume", "sounds volume chime"),
+  adv("general", "Sidebar shortcuts", "sidebar shortcuts home dictations meetings memos", "sec-sidebar"),
+  adv("general", "Welcome guide", "welcome guide setup onboarding replay"),
+  adv("general", "Diagnostic report", "diagnostics logs report export", "sec-diagnostic-report"),
+  adv("general", "Labs", "labs beta experimental feature flags additional indicators clear glass pill live field streaming type live", "sec-labs"),
 ];
 
+export interface SettingsSearchHit extends SettingsSectionEntry {
+  /** The page it lives on ("Dictation", or "Dictation › Speech models" for a subview). */
+  pageLabel: string;
+}
+
 export interface SettingsSearchResult {
-  /** Visible sidebar pages whose name, line or keywords match. */
+  /** Sidebar pages whose name, line or keywords match. */
   pages: SettingsPageMeta[];
-  /** Sections inside pages that match, for jumping straight there. */
-  sections: (SettingsSectionEntry & { pageLabel: string })[];
+  /** Sections inside pages (including Advanced ones) that match, for jumping straight there. */
+  sections: SettingsSearchHit[];
 }
 
 const words = (q: string) => q.toLowerCase().split(/\s+/).filter(Boolean);
 const haystack = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(" ").toLowerCase();
 const matchesAll = (text: string, terms: string[]) => terms.every((t) => text.includes(t));
 
+const pageLabelFor = (page: SettingsView) => {
+  const meta = SETTINGS_PAGES.find((p) => p.id === page)!;
+  return meta.parent ? `${SETTINGS_PAGES.find((p) => p.id === meta.parent)!.label} › ${meta.label}` : meta.label;
+};
+
 /** "Search settings…": every term must appear in a page's (or section's) name, line or keywords. */
 export function searchSettings(query: string): SettingsSearchResult {
   const terms = words(query);
-  const visible = SETTINGS_PAGES.filter((p) => !p.hidden);
+  const visible = settingsSidebarPages();
   if (terms.length === 0) return { pages: visible, sections: [] };
-  const pages = visible.filter((p) => matchesAll(haystack(p.label, p.title, p.sub, p.blurb, p.keywords), terms));
+  const pages = visible.filter((p) => matchesAll(haystack(p.label, p.title, p.sub, p.keywords), terms));
+  const byName = (label: string) => (matchesAll(haystack(label), terms) ? 0 : 1);
   const sections = SETTINGS_SECTIONS
     .filter((s) => matchesAll(haystack(s.label, s.keywords), terms))
-    .map((s) => ({ ...s, pageLabel: settingsPageMeta(s.page).label }))
-    .slice(0, 8);
+    // Sections named by the query first, then main-page matches before Advanced
+    // ones (labelled as such).
+    .sort((a, b) => byName(a.label) - byName(b.label) || Number(Boolean(a.advanced)) - Number(Boolean(b.advanced)))
+    .map((s) => ({ ...s, pageLabel: pageLabelFor(s.page) }))
+    .slice(0, 10);
   return { pages, sections };
+}
+
+/** First match for Enter in the search field: a page named by the query, else a
+ *  section named by it (opening Advanced if that's where it lives), else the best
+ *  keyword match. "telemetry" opens Privacy › Telemetry, not just Privacy. */
+export function firstSettingsMatch(query: string): { page: SettingsView; anchor: string | null } | null {
+  const terms = words(query);
+  const r = searchSettings(query);
+  const named = (...text: (string | undefined)[]) => matchesAll(haystack(...text), terms);
+  const page = r.pages.find((p) => named(p.label, p.title));
+  if (page) return { page: page.id as SettingsView, anchor: null };
+  const section = r.sections.find((s) => named(s.label));
+  if (section) return { page: section.page, anchor: section.anchor ?? null };
+  if (r.pages[0]) return { page: r.pages[0].id as SettingsView, anchor: null };
+  if (r.sections[0]) return { page: r.sections[0].page, anchor: r.sections[0].anchor ?? null };
+  return null;
 }
 
 /** True when a key press should focus "Search settings…": "/" outside any text field or menu. */
@@ -241,4 +343,19 @@ export function isSlashShortcut(e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrl
   if (!el || typeof el.closest !== "function") return true;
   if (el.isContentEditable) return false;
   return !el.closest("input, textarea, select, [contenteditable=''], [contenteditable='true'], [role='textbox'], [role='combobox'], [role='menu'], [role='dialog']");
+}
+
+// ── reveal ─────────────────────────────────────────────────────────────────
+
+/** Scroll to an element by id, first opening every collapsed `<details>` around it
+ *  (Advanced sections, disclosures). Returns false while it isn't rendered yet. */
+export function revealAnchor(id: string, { behavior = "smooth" }: { behavior?: ScrollBehavior } = {}): boolean {
+  if (typeof document === "undefined") return false;
+  const el = document.getElementById(id);
+  if (!el) return false;
+  for (let p: HTMLElement | null = el; p; p = p.parentElement) {
+    if (p.tagName === "DETAILS" && !(p as HTMLDetailsElement).open) (p as HTMLDetailsElement).open = true;
+  }
+  el.scrollIntoView?.({ behavior, block: "start" });
+  return true;
 }

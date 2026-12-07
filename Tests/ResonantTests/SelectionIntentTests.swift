@@ -334,6 +334,57 @@ final class SelectionIntentTests: XCTestCase {
             XCTFail("Expected rescued bullet command to classify as .edit")
         }
     }
+
+    func testAttachmentAndInvisibleOnlySelectionsBypassSelectionTransform() {
+        let nonTransformableSelections = [
+            "",
+            "   \n\t  ",
+            "\u{FFFC}",
+            " \u{FFFC}\n\u{200B}\u{2060}\u{FEFF} ",
+            "\u{200B}\u{200C}\u{200D}\u{00AD}",
+            "\u{0000}\u{0007}",
+            "\u{FE0F}",
+            "\u{115F}",
+            "\u{FFA0}",
+            "\u{2800}",
+            "\u{FFFF}",
+        ]
+        for selected in nonTransformableSelections {
+            XCTAssertFalse(
+                SelectionTransformSupport.hasTransformableSelectedText(selected),
+                "Expected non-transformable selection for \(selected.debugDescription)"
+            )
+            XCTAssertEqual(
+                CloudProcessingSupport.selectionIntent(transcript: "Make this shorter.", selectedText: selected),
+                .replace(reason: "empty_selection")
+            )
+            XCTAssertEqual(
+                CloudProcessingSupport.selectionIntent(transcript: "How do people get the application on their iPhone?", selectedText: selected),
+                .replace(reason: "empty_selection")
+            )
+        }
+
+        // Visible symbols, emojis (including variation-selector clusters), and
+        // selections with a leading U+FFFC plus real prose remain transformable.
+        XCTAssertTrue(SelectionTransformSupport.hasTransformableSelectedText("🚀"))
+        XCTAssertTrue(SelectionTransformSupport.hasTransformableSelectedText("❤️"))
+        XCTAssertTrue(SelectionTransformSupport.hasTransformableSelectedText("—"))
+        XCTAssertTrue(SelectionTransformSupport.hasTransformableSelectedText("\u{FFFC}Keep this sentence."))
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionIntent(transcript: "Remove emojis.", selectedText: "🚀"),
+            .edit(reason: "edit_verb_target")
+        )
+    }
+
+    func testLongOpenEditInstructionIsNotOverwrittenLocally() {
+        let paragraph = "Our quarterly rollout plan gives enterprise teams a confident path to adopt the platform without disrupting existing compliance workflows."
+        let longInstruction = "Looking at what I highlighted here, I want you to tighten the language substantially, remove anything repetitive, keep the meaning exactly the same, and make the result suitable for a busy executive who only has a few seconds to understand the main point."
+
+        XCTAssertEqual(
+            CloudProcessingSupport.selectionIntent(transcript: longInstruction, selectedText: paragraph),
+            .ask(reason: "open_phrasing")
+        )
+    }
 }
 
 final class SelectionTransformStructuredReplyTests: XCTestCase {
@@ -385,6 +436,596 @@ final class SelectionTransformStructuredReplyTests: XCTestCase {
             ).reason,
             "too-long"
         )
+    }
+
+    func testSanitizeSelectionTransformOutputRejectsLeakedPromptXMLTagsAndInvisibleOnlyOutput() {
+        let leakedApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "How do people install Resonant?",
+            result: "How do people get the application on their iPhone? <app>parakeet-swift / Resonant Studio on TMS M4</app>",
+            command: "make this clearer",
+            structuredReply: true
+        )
+        XCTAssertFalse(leakedApp.accepted)
+        XCTAssertEqual(leakedApp.reason, "prompt-markup-leak")
+
+        let leakedClosingSelectedText = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "\u{FFFC}</selected_text>\nOkay, it's good, but we need to make some changes here.",
+            command: "clean this up",
+            structuredReply: true
+        )
+        XCTAssertFalse(leakedClosingSelectedText.accepted)
+        XCTAssertEqual(leakedClosingSelectedText.reason, "prompt-markup-leak")
+
+        let leakedUnstructured = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "<spoken_command>make shorter</spoken_command>\nOriginal.",
+            command: "make shorter",
+            structuredReply: false
+        )
+        XCTAssertFalse(leakedUnstructured.accepted)
+        XCTAssertEqual(leakedUnstructured.reason, "prompt-markup-leak")
+
+        let leakedThink = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "<think>unclosed reasoning\nShorter.",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(leakedThink.accepted)
+        XCTAssertEqual(leakedThink.reason, "prompt-markup-leak")
+
+        // Truncated/malformed closing or opening wrapper tags at token boundaries are also caught.
+        let truncatedClosing = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Rewritten text </selected_text",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(truncatedClosing.accepted)
+        XCTAssertEqual(truncatedClosing.reason, "prompt-markup-leak")
+
+        let truncatedAppClosing = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Rewritten text </app",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(truncatedAppClosing.accepted)
+        XCTAssertEqual(truncatedAppClosing.reason, "prompt-markup-leak")
+
+        let truncatedAppOpening = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Rewritten text <app",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(truncatedAppOpening.accepted)
+        XCTAssertEqual(truncatedAppOpening.reason, "prompt-markup-leak")
+
+        let truncatedSelectedTextOpening = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Rewritten text <selected_text",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(truncatedSelectedTextOpening.accepted)
+        XCTAssertEqual(truncatedSelectedTextOpening.reason, "prompt-markup-leak")
+
+        let partialSelectedOpening = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Rewritten text <selected",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(partialSelectedOpening.accepted)
+        XCTAssertEqual(partialSelectedOpening.reason, "prompt-markup-leak")
+
+        let partialSelectedClosing = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Rewritten text </selected",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(partialSelectedClosing.accepted)
+        XCTAssertEqual(partialSelectedClosing.reason, "prompt-markup-leak")
+
+        let spacedOpeningTag = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Short. < selected_text>",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(spacedOpeningTag.accepted)
+        XCTAssertEqual(spacedOpeningTag.reason, "prompt-markup-leak")
+
+        let spacedOpeningAppTag = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "Short. < app>T3 Code | parakeet-swift",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(spacedOpeningAppTag.accepted)
+        XCTAssertEqual(spacedOpeningAppTag.reason, "prompt-markup-leak")
+
+        let mixedAttachmentOutput = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "\u{FFFC}Keep this sentence.",
+            result: "\u{FFFC}Keep this.",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(mixedAttachmentOutput.accepted)
+        XCTAssertEqual(mixedAttachmentOutput.reason, "prompt-markup-leak")
+
+        // Natural speech referencing "selected text" or "app" over HTML markup
+        // must NOT whitelist leaked prompt tags.
+        let naturalSelectedTextOverHTML = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Hello</div>",
+            result: "Hello.</selected_text>",
+            command: "make the selected text shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(naturalSelectedTextOverHTML.accepted)
+        XCTAssertEqual(naturalSelectedTextOverHTML.reason, "prompt-markup-leak")
+
+        let naturalAppWordOverHTML = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Hello</div>",
+            result: "Short copy </app>",
+            command: "make this app copy shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(naturalAppWordOverHTML.accepted)
+        XCTAssertEqual(naturalAppWordOverHTML.reason, "prompt-markup-leak")
+
+        // Real HTML <select> elements are not confused with truncated <selected_text>.
+        let realSelectElement = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<select><option>A</option></select>",
+            result: "<select><option>B</option></select>",
+            command: "change A to B",
+            structuredReply: true
+        )
+        XCTAssertTrue(realSelectElement.accepted)
+        XCTAssertEqual(realSelectElement.text, "<select><option>B</option></select>")
+
+        let invisibleOnly = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original sentence.",
+            result: "\u{FFFC}\u{200B}\u{FE0F}",
+            command: "shorten",
+            structuredReply: true
+        )
+        XCTAssertFalse(invisibleOnly.accepted)
+        XCTAssertEqual(invisibleOnly.reason, "empty-output")
+
+        // Legitimate HTML/JSX edits introducing or keeping <app> are preserved.
+        let legitimateJSX = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<App>Hello</App>",
+            result: "<App>World</App>",
+            command: "change Hello to World",
+            structuredReply: true
+        )
+        XCTAssertTrue(legitimateJSX.accepted)
+        XCTAssertEqual(legitimateJSX.text, "<App>World</App>")
+
+        let divToApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Hello</div>",
+            result: "<app>Hello</app>",
+            command: "change the div element to an app element",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertTrue(divToApp.accepted)
+        XCTAssertEqual(divToApp.text, "<app>Hello</app>")
+
+        let changeTagNameToApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Hello</div>",
+            result: "<app>Hello</app>",
+            command: "change the tag name to app",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertTrue(changeTagNameToApp.accepted)
+        XCTAssertEqual(changeTagNameToApp.text, "<app>Hello</app>")
+
+        let changeDivIntoApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Hello</div>",
+            result: "<app>Hello</app>",
+            command: "change the div into an app",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertTrue(changeDivIntoApp.accepted)
+        XCTAssertEqual(changeDivIntoApp.text, "<app>Hello</app>")
+
+        let renameDivToApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Hello</div>",
+            result: "<app>Hello</app>",
+            command: "rename the div to app",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertTrue(renameDivToApp.accepted)
+        XCTAssertEqual(renameDivToApp.text, "<app>Hello</app>")
+
+        let swapDivForApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>content</div>",
+            result: "<app>content</app>",
+            command: "swap the div for an app",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertTrue(swapDivForApp.accepted)
+        XCTAssertEqual(swapDivForApp.text, "<app>content</app>")
+
+        let pluralAppTags = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Hello world",
+            result: "<app>Hello world</app>",
+            command: "wrap this in app tags",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertTrue(pluralAppTags.accepted)
+        XCTAssertEqual(pluralAppTags.text, "<app>Hello world</app>")
+
+        let explicitThinkTag = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Hello world",
+            result: "<think>Hello world</think>",
+            command: "wrap this in a think tag",
+            structuredReply: true
+        )
+        XCTAssertTrue(explicitThinkTag.accepted)
+        XCTAssertEqual(explicitThinkTag.text, "<think>Hello world</think>")
+
+        let wrapInSelectedText = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Hello world",
+            result: "<selected_text>Hello world</selected_text>",
+            command: "wrap this in selected_text",
+            structuredReply: true
+        )
+        XCTAssertTrue(wrapInSelectedText.accepted)
+        XCTAssertEqual(wrapInSelectedText.text, "<selected_text>Hello world</selected_text>")
+
+        let useSelectedTextAsXMLWrapper = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Hello world",
+            result: "<selected_text>Hello world</selected_text>",
+            command: "use selected text as the XML wrapper",
+            structuredReply: true
+        )
+        XCTAssertTrue(useSelectedTextAsXMLWrapper.accepted)
+        XCTAssertEqual(useSelectedTextAsXMLWrapper.text, "<selected_text>Hello world</selected_text>")
+
+        // Innocent prose mentioning "app tags" must NOT whitelist a stray </app> leak.
+        let innocentAppTagsMention = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Hello world",
+            result: "Hello world </app>",
+            command: "Ask Maya whether the app tags are correct.",
+            structuredReply: true
+        )
+        XCTAssertFalse(innocentAppTagsMention.accepted)
+        XCTAssertEqual(innocentAppTagsMention.reason, "prompt-markup-leak")
+
+        // Duplicated injected <app> context is rejected even when original already had one copy.
+        let duplicatedInjectedApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>code | App.tsx</app> Hello",
+            result: "<app>code | App.tsx</app> World <app>code | App.tsx</app>",
+            command: "change Hello to World",
+            structuredReply: true,
+            appContext: "code | App.tsx"
+        )
+        XCTAssertFalse(duplicatedInjectedApp.accepted)
+        XCTAssertEqual(duplicatedInjectedApp.reason, "prompt-markup-leak")
+
+        // Mutated/truncated extra <app> pair in lowercase <app> HTML is also rejected when command did not ask to duplicate.
+        let mutatedExtraAppPair = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>Hello</app>",
+            result: "<app>World</app> <app>parakeet-swift</app>",
+            command: "change Hello to World",
+            structuredReply: true,
+            appContext: "T3 Code | parakeet-swift"
+        )
+        XCTAssertFalse(mutatedExtraAppPair.accepted)
+        XCTAssertEqual(mutatedExtraAppPair.reason, "prompt-markup-leak")
+
+        // Even when editing HTML/JSX (including <App>), echoing the injected <app> context header is rejected.
+        let injectedAppLeakInHTML = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Hello</div>",
+            result: "<div>Hello</div> <app>VS Code | App.tsx</app>",
+            command: "change the div element to an app element",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertFalse(injectedAppLeakInHTML.accepted)
+        XCTAssertEqual(injectedAppLeakInHTML.reason, "prompt-markup-leak")
+
+        let injectedAppLeakInJSXApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<App>Hello</App>",
+            result: "<App>World</App> <app>VS Code | App.tsx</app>",
+            command: "change Hello to World",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertFalse(injectedAppLeakInJSXApp.accepted)
+        XCTAssertEqual(injectedAppLeakInJSXApp.reason, "prompt-markup-leak")
+
+        let injectedAppLeakWithNewline = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<App>Hello</App>",
+            result: "<App>World</App> <app>\nVS Code | App.tsx</app>",
+            command: "change Hello to World",
+            structuredReply: true,
+            appContext: "VS Code | App.tsx"
+        )
+        XCTAssertFalse(injectedAppLeakWithNewline.accepted)
+        XCTAssertEqual(injectedAppLeakWithNewline.reason, "prompt-markup-leak")
+
+        let strayClosingAppInJSX = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<App>Hello</App>",
+            result: "<App>World</App> </app>",
+            command: "change Hello to World",
+            structuredReply: true
+        )
+        XCTAssertFalse(strayClosingAppInJSX.accepted)
+        XCTAssertEqual(strayClosingAppInJSX.reason, "prompt-markup-leak")
+
+        let strayClosingAppInLowercaseHTML = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>Hello</app>",
+            result: "<app>World</app> </app>",
+            command: "change Hello to World",
+            structuredReply: true
+        )
+        XCTAssertFalse(strayClosingAppInLowercaseHTML.accepted)
+        XCTAssertEqual(strayClosingAppInLowercaseHTML.reason, "prompt-markup-leak")
+
+        // Ordinary math comparisons like "x < app" are not treated as XML tags.
+        let mathComparison = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "if (x < limit) return;",
+            result: "if (x < app) return;",
+            command: "change limit to app",
+            structuredReply: true
+        )
+        XCTAssertTrue(mathComparison.accepted)
+        XCTAssertEqual(mathComparison.text, "if (x < app) return;")
+
+        // Ordinary prose like "format the selected text elements consistently" must NOT
+        // allow leaked <selected_text> wrappers.
+        let formatSelectedTextElements = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "First item. Second item.",
+            result: "<selected_text>- First item.\n- Second item.</selected_text>",
+            command: "format the selected text elements consistently",
+            structuredReply: true
+        )
+        XCTAssertFalse(formatSelectedTextElements.accepted)
+        XCTAssertEqual(formatSelectedTextElements.reason, "prompt-markup-leak")
+
+        // Generic "add ..." instructions (e.g. punctuation) must NOT allow duplicated <app> pairs.
+        let addCommaDoesNotAllowDuplicatedApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>Hello</app>",
+            result: "<app>Hello,</app><app>Hello,</app>",
+            command: "add a comma after Hello",
+            structuredReply: true
+        )
+        XCTAssertFalse(addCommaDoesNotAllowDuplicatedApp.accepted)
+        XCTAssertEqual(addCommaDoesNotAllowDuplicatedApp.reason, "prompt-markup-leak")
+
+        // Explicit lowercase requests allow <App> -> <app>.
+        let lowercaseAppTags = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<App>Hello</App>",
+            result: "<app>Hello</app>",
+            command: "lowercase the tags",
+            structuredReply: true
+        )
+        XCTAssertTrue(lowercaseAppTags.accepted)
+        XCTAssertEqual(lowercaseAppTags.text, "<app>Hello</app>")
+
+        // Whitespace between "<" and "/" still counts as a leaked closing prompt wrapper.
+        let spacedClosingApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Some text.",
+            result: "Short. < /app>",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(spacedClosingApp.accepted)
+        XCTAssertEqual(spacedClosingApp.reason, "prompt-markup-leak")
+
+        let spacedClosingSelectedText = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Some text.",
+            result: "Short. < /selected_text>",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(spacedClosingSelectedText.accepted)
+        XCTAssertEqual(spacedClosingSelectedText.reason, "prompt-markup-leak")
+
+        // Content mentions of "duplicate"/"twice" must NOT permit duplicated <app> pairs.
+        let removeDuplicateWordsDoesNotAllowTagDuplication = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>duplicate duplicate</app>",
+            result: "<app>duplicate</app><app>duplicate</app>",
+            command: "remove duplicate words",
+            structuredReply: true
+        )
+        XCTAssertFalse(removeDuplicateWordsDoesNotAllowTagDuplication.accepted)
+        XCTAssertEqual(removeDuplicateWordsDoesNotAllowTagDuplication.reason, "prompt-markup-leak")
+
+        let replaceWithTwiceDoesNotAllowTagDuplication = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>two times</app>",
+            result: "<app>twice</app><app>twice</app>",
+            command: "replace two times with twice",
+            structuredReply: true
+        )
+        XCTAssertFalse(replaceWithTwiceDoesNotAllowTagDuplication.accepted)
+        XCTAssertEqual(replaceWithTwiceDoesNotAllowTagDuplication.reason, "prompt-markup-leak")
+
+        // Legitimate shell redirections like "cat <limit" -> "cat <app" / "cat <selected"
+        // are preserved when the command explicitly renames the unclosed `<token`.
+        let shellRedirectionApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "cat <limit",
+            result: "cat <app",
+            command: "change limit to app",
+            structuredReply: true
+        )
+        XCTAssertTrue(shellRedirectionApp.accepted)
+        XCTAssertEqual(shellRedirectionApp.text, "cat <app")
+
+        let shellRedirectionSelected = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "cat <limit",
+            result: "cat <selected",
+            command: "change limit to selected",
+            structuredReply: true
+        )
+        XCTAssertTrue(shellRedirectionSelected.accepted)
+        XCTAssertEqual(shellRedirectionSelected.text, "cat <selected")
+
+        let shellRedirectionSelectedText = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "cat <limit",
+            result: "cat <selected_text",
+            command: "change limit to selected_text",
+            structuredReply: true
+        )
+        XCTAssertTrue(shellRedirectionSelectedText.accepted)
+        XCTAssertEqual(shellRedirectionSelectedText.text, "cat <selected_text")
+
+        // Legitimate boolean comparisons containing both `<` and `>` (including keyword operators like Python `and`) are NOT XML tags.
+        let codeComparisonWithLessAndGreater = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Validate inputs.",
+            result: "if (x < app && y > z) { validate(); }",
+            command: "add a check that x is less than app and y is greater than z",
+            structuredReply: true
+        )
+        XCTAssertTrue(codeComparisonWithLessAndGreater.accepted)
+        XCTAssertEqual(codeComparisonWithLessAndGreater.text, "if (x < app && y > z) { validate(); }")
+
+        let pythonComparisonWithLessAndGreater = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Validate inputs.",
+            result: "if x < app and y > z:\n    validate()",
+            command: "add a check that x is less than app and y is greater than z",
+            structuredReply: true
+        )
+        XCTAssertTrue(pythonComparisonWithLessAndGreater.accepted)
+        XCTAssertEqual(pythonComparisonWithLessAndGreater.text, "if x < app and y > z:\n    validate()")
+
+        // Spaced truncated `< app` and `<before` wrappers are still rejected.
+        let spacedTruncatedApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original text.",
+            result: "Rewritten text < app",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(spacedTruncatedApp.accepted)
+        XCTAssertEqual(spacedTruncatedApp.reason, "prompt-markup-leak")
+
+        let truncatedBefore = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Original text.",
+            result: "Rewritten text <before",
+            command: "make shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(truncatedBefore.accepted)
+        XCTAssertEqual(truncatedBefore.reason, "prompt-markup-leak")
+
+        // Closing an unclosed opening <app> tag balances it rather than duplicating it.
+        let closeUnclosedAppTag = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>Hello",
+            result: "<app>Hello</app>",
+            command: "close the app tag",
+            structuredReply: true
+        )
+        XCTAssertTrue(closeUnclosedAppTag.accepted)
+        XCTAssertEqual(closeUnclosedAppTag.text, "<app>Hello</app>")
+
+        // Explicitly requested prompt tags cannot be duplicated without asking,
+        // even when `original` already contains a copy of the target tag.
+        let duplicatedExplicitAppWrap = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Hello world",
+            result: "<app>Hello world</app><app>Hello world</app>",
+            command: "wrap this in app tags",
+            structuredReply: true
+        )
+        XCTAssertFalse(duplicatedExplicitAppWrap.accepted)
+        XCTAssertEqual(duplicatedExplicitAppWrap.reason, "prompt-markup-leak")
+
+        let duplicatedExplicitWrapOverExistingApp = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<app>Hello</app>",
+            result: "<app>Hello</app><app>Hello</app>",
+            command: "wrap this in app tags",
+            structuredReply: true
+        )
+        XCTAssertFalse(duplicatedExplicitWrapOverExistingApp.accepted)
+        XCTAssertEqual(duplicatedExplicitWrapOverExistingApp.reason, "prompt-markup-leak")
+
+        // Ordinary prose referring to an "app component" does NOT whitelist <app> leaks.
+        let makeCopyShorterForAppComponent = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Welcome to our product. We are glad you are here.",
+            result: "<app>Welcome to our product.</app>",
+            command: "make the copy shorter for the app component",
+            structuredReply: true
+        )
+        XCTAssertFalse(makeCopyShorterForAppComponent.accepted)
+        XCTAssertEqual(makeCopyShorterForAppComponent.reason, "prompt-markup-leak")
+
+        let addAppComponentToRoadmap = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Roadmap: onboarding revamp.",
+            result: "<app>Roadmap: onboarding revamp. Add an app component.</app>",
+            command: "add an app component to the roadmap",
+            structuredReply: true
+        )
+        XCTAssertFalse(addAppComponentToRoadmap.accepted)
+        XCTAssertEqual(addAppComponentToRoadmap.reason, "prompt-markup-leak")
+
+        let makeThisAppComponentCopyShorter = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "<div>Welcome to our product. We are glad you are here.</div>",
+            result: "<app>Welcome to our product.</app>",
+            command: "make this app component copy shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(makeThisAppComponentCopyShorter.accepted)
+        XCTAssertEqual(makeThisAppComponentCopyShorter.reason, "prompt-markup-leak")
+
+        // Structured replies that echo the command as a prefix before replacement text
+        // or retry meta-text are rejected as command-echo.
+        let structuredCommandPrefixEcho = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "This draft needs a lot more work before we can ship it.",
+            result: "make this shorter: This needs work.",
+            command: "make this shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(structuredCommandPrefixEcho.accepted)
+        XCTAssertEqual(structuredCommandPrefixEcho.reason, "command-echo")
+
+        let structuredChatterCommandPrefixEcho = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "This draft needs a lot more work before we can ship it.",
+            result: "Sure, make this shorter: This needs work.",
+            command: "make this shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(structuredChatterCommandPrefixEcho.accepted)
+        XCTAssertEqual(structuredChatterCommandPrefixEcho.reason, "command-echo")
+
+        let structuredRetryMetaEcho = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "This draft needs a lot more work before we can ship it.",
+            result: "make this shorter\n\nRetry because the previous response was rejected: prompt-markup-leak.",
+            command: "make this shorter",
+            structuredReply: true
+        )
+        XCTAssertFalse(structuredRetryMetaEcho.accepted)
+        XCTAssertEqual(structuredRetryMetaEcho.reason, "command-echo")
+
+        // Python chained comparisons (`if x < app > z:`) are not XML tags.
+        let pythonChainedComparison = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "Validate inputs.",
+            result: "if x < app > z:\n    validate()",
+            command: "add a check that x is less than app and app is greater than z",
+            structuredReply: true
+        )
+        XCTAssertTrue(pythonChainedComparison.accepted)
+        XCTAssertEqual(pythonChainedComparison.text, "if x < app > z:\n    validate()")
+
+        // Angle-bracket substitutions phrased with "use ... instead of ..." are accepted.
+        let cppTemplateUseInsteadOf = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+            selectedText: "std::vector<limit> values;",
+            result: "std::vector<app> values;",
+            command: "use app instead of limit",
+            structuredReply: true
+        )
+        XCTAssertTrue(cppTemplateUseInsteadOf.accepted)
+        XCTAssertEqual(cppTemplateUseInsteadOf.text, "std::vector<app> values;")
     }
 
     func testCloudTextResponseDecodesOptionalIntent() throws {

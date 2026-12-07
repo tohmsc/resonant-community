@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import io
+import json
 import os
 import plistlib
 import re
@@ -941,6 +942,87 @@ def check_posthog_queries_no_raw_text_fields(root: Path) -> list[str]:
     return violations
 
 
+def check_indicator_clips(root: Path) -> list[str]:
+    """The filmed indicator clips (Settings › Indicators): manifest and files agree,
+    every file fits its budget, none is inlined into index.html, and the manifest
+    was made from the Swift sources as they are now."""
+    clipsource = _indicator_clipsource()
+    violations: list[str] = []
+    manifest_path = root / clipsource.MANIFEST
+    indicators = root / clipsource.INDICATORS_DIR
+    index_html = root / clipsource.BUNDLE_INDEX
+
+    if index_html.is_file() and "data:image/gif" in index_html.read_text(encoding="utf-8", errors="replace"):
+        violations.append(
+            f"{clipsource.BUNDLE_INDEX}: inlines a GIF (data:image/gif); indicator clips load from ./indicators/"
+        )
+    if not manifest_path.is_file():
+        if indicators.is_dir() and any(indicators.iterdir()):
+            violations.append(f"{clipsource.INDICATORS_DIR}: has files but {clipsource.MANIFEST} is missing")
+        return violations
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return violations + [f"{clipsource.MANIFEST}: not valid JSON ({exc})"]
+
+    if manifest.get("frameDelayCs") != clipsource.FRAME_DELAY_CS:
+        violations.append(f"{clipsource.MANIFEST}: frameDelayCs must be {clipsource.FRAME_DELAY_CS}")
+
+    named: dict[str, tuple[int, int]] = {}  # file -> (recorded bytes, budget)
+    for clip in manifest.get("clips", []):
+        cid = clip.get("id", "?")
+        themes = clip.get("themes", {})
+        if set(themes) != set(clipsource.THEMES):
+            violations.append(f"{clipsource.MANIFEST}: clip '{cid}' needs exactly {list(clipsource.THEMES)} files")
+        for theme, entry in themes.items():
+            named[entry.get("poster", "")] = (entry.get("posterBytes", -1), clipsource.POSTER_MAX_BYTES)
+            if "gif" in entry:
+                named[entry["gif"]] = (entry.get("gifBytes", -1), clipsource.GIF_MAX_BYTES)
+            elif not clip.get("posterOnly"):
+                violations.append(f"{clipsource.MANIFEST}: clip '{cid}' ({theme}) has no GIF but is not posterOnly")
+        if clip.get("sourceHash") != manifest.get("sourceHash"):
+            violations.append(f"{clipsource.MANIFEST}: clip '{cid}' sourceHash differs from the manifest's")
+
+    on_disk = {p.name: p for p in indicators.iterdir() if p.is_file() and not p.name.startswith(".")} if indicators.is_dir() else {}
+    for name in sorted(set(named) - set(on_disk)):
+        violations.append(f"{clipsource.INDICATORS_DIR}/{name}: listed in {clipsource.MANIFEST} but missing")
+    for name in sorted(set(on_disk) - set(named)):
+        violations.append(f"{clipsource.INDICATORS_DIR}/{name}: not in {clipsource.MANIFEST} (stale clip?)")
+    total = 0
+    for name in sorted(set(named) & set(on_disk)):
+        size = on_disk[name].stat().st_size
+        total += size
+        recorded, budget = named[name]
+        if size != recorded:
+            violations.append(f"{clipsource.INDICATORS_DIR}/{name}: is {size} B but the manifest records {recorded} B")
+        if size > budget:
+            violations.append(f"{clipsource.INDICATORS_DIR}/{name}: {size / 1024:.0f} KB is over its {budget // 1024} KB budget")
+    if total > clipsource.TOTAL_MAX_BYTES:
+        violations.append(
+            f"{clipsource.INDICATORS_DIR}: {total / 1024 / 1024:.2f} MB is over the "
+            f"{clipsource.TOTAL_MAX_BYTES // (1024 * 1024)} MB budget"
+        )
+
+    current = clipsource.source_hash(root)
+    if manifest.get("sourceHash") != current or tuple(manifest.get("sourceFiles", ())) != clipsource.SOURCE_FILES:
+        violations.append(
+            f"{clipsource.MANIFEST}: sourceHash is stale (an indicator view or its capture scene changed). "
+            "Re-film with scripts/indicator_clips/capture.sh, or, when the change does not alter what the clips show, "
+            "run python3 scripts/indicator_clips/encode.py --accept"
+        )
+    return violations
+
+
+def _indicator_clipsource():
+    clips_dir = Path(__file__).resolve().parent / "indicator_clips"
+    if str(clips_dir) not in sys.path:
+        sys.path.insert(0, str(clips_dir))
+    import clipsource  # noqa: E402
+
+    return clipsource
+
+
 def check_repo(root: Path = REPO_ROOT) -> list[str]:
     violations: list[str] = []
     violations.extend(check_no_sparkle_or_star_icons(root))
@@ -955,6 +1037,7 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
     violations.extend(check_no_developer_home_paths(root))
     violations.extend(check_no_broken_doc_references(root))
     violations.extend(check_posthog_queries_no_raw_text_fields(root))
+    violations.extend(check_indicator_clips(root))
     return violations
 
 
@@ -965,7 +1048,7 @@ def main() -> int:
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
         return 1
-    print("Repository invariant check passed (12 rule groups, 0 violations).")
+    print("Repository invariant check passed (13 rule groups, 0 violations).")
     return 0
 
 

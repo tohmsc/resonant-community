@@ -790,9 +790,7 @@ final class DictationManager {
     }
 
     private static func normalizedSelectionText(_ text: String?) -> String? {
-        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let trimmed, !trimmed.isEmpty else { return nil }
-        return trimmed
+        SelectionTransformSupport.normalizedTransformableSelectedText(text)
     }
 
     /// Cancels owned work. A returned task represents non-cooperative audio or

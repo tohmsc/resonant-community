@@ -14,55 +14,79 @@ import {
   isSlashShortcut,
   searchSettings,
   sectionSlug,
-  settingsNavGroups,
+  settingsSidebarPages,
   SETTINGS_PAGES,
   SETTINGS_SECTIONS,
+  SETTINGS_SIDEBAR,
 } from "../settingsNav";
 import {
   firstSettingsMatch,
+  PresetSegmented,
+  SettingsAdvanced,
   SettingsNavRow,
-  SettingsOverview,
   SettingsPageHeader,
   SettingsRow,
   SettingsSection,
   SettingsSidebarNav,
-  SettingsTopBar,
+  SettingsSubviewHeader,
 } from "../components/SettingsLayout";
 import { SettingsScreen } from "../screens/Settings";
 
-// The shared Settings design system: overview, grouped sidebar with search,
-// breadcrumbs, and section titles that sit above their cards.
+// The shared Settings design system: six flat pages with search, a collapsed
+// Advanced section per page, and section titles that sit above their cards.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SRC = resolve(__dirname, "..");
-const visible = SETTINGS_PAGES.filter((p) => !p.hidden);
 
-describe("settings navigation groups", () => {
-  it("lists every visible page exactly once, in sidebar order", () => {
-    const flat = settingsNavGroups().flatMap((g) => g.pages.map((p) => p.id));
-    expect(flat).toEqual(visible.map((p) => p.id));
-    expect(visible.every((p) => p.group && p.blurb)).toBe(true);
+describe("settings navigation", () => {
+  it("has exactly six sidebar pages, flat and in order", () => {
+    expect(SETTINGS_SIDEBAR).toEqual(["general", "dictation", "meetings", "indicators", "ai", "privacy"]);
+    expect(settingsSidebarPages().map((p) => p.label)).toEqual(["General", "Dictation", "Meetings", "Indicator", "AI", "Privacy"]);
+    expect(SETTINGS_PAGES.filter((p) => !p.hidden).map((p) => p.id)).toEqual([...SETTINGS_SIDEBAR]);
   });
 
-  it("keeps the overview a hidden page so the sidebar order stays the same", () => {
-    const overview = SETTINGS_PAGES.find((p) => p.id === "overview");
-    expect(overview?.hidden).toBe(true);
+  it("keeps Speech models and Vocabulary as Dictation subviews, not sidebar rows", () => {
+    for (const id of ["speech-models", "vocabulary"] as const) {
+      const meta = SETTINGS_PAGES.find((p) => p.id === id)!;
+      expect(meta.hidden).toBe(true);
+      expect(meta.parent).toBe("dictation");
+    }
+  });
+
+  it("has no groups, overview or top bar any more", () => {
+    const nav = readFileSync(resolve(SRC, "settingsNav.tsx"), "utf8");
+    const layout = readFileSync(resolve(SRC, "components/SettingsLayout.tsx"), "utf8");
+    expect(nav).not.toMatch(/SETTINGS_GROUPS/);
+    expect(layout).not.toMatch(/function SettingsOverview|function SettingsTopBar/);
   });
 });
 
 describe("Search settings…", () => {
-  it("returns every visible page for an empty query", () => {
-    expect(searchSettings("  ").pages.map((p) => p.id)).toEqual(visible.map((p) => p.id));
+  it("returns the six pages for an empty query", () => {
+    expect(searchSettings("  ").pages.map((p) => p.id)).toEqual([...SETTINGS_SIDEBAR]);
     expect(searchSettings("").sections).toEqual([]);
   });
 
-  it("matches pages by name, line and keywords, and sections inside them", () => {
+  it("matches pages and sections, including Advanced ones, labelled as such", () => {
     const r = searchSettings("language");
     expect(r.pages.map((p) => p.id)).toContain("dictation");
-    expect(r.pages.map((p) => p.id)).toContain("speech-models");
-    expect(r.sections.some((s) => s.page === "dictation" && s.anchor === "sec-languages")).toBe(true);
-    expect(searchSettings("pause media").sections.map((s) => s.label)).toContain("While recording");
+    expect(r.sections.some((s) => s.page === "dictation" && s.anchor === "sec-languages" && !s.advanced)).toBe(true);
+    expect(r.sections.some((s) => s.page === "speech-models" && s.pageLabel === "Dictation › Speech models")).toBe(true);
+
+    const pause = searchSettings("pause media").sections.find((s) => s.label === "While recording");
+    expect(pause).toMatchObject({ page: "meetings", advanced: true });
     expect(searchSettings("notes ask").pages.map((p) => p.id)).toContain("ai");
+    expect(searchSettings("clear glass").sections.some((s) => s.page === "general" && s.anchor === "sec-labs" && s.advanced)).toBe(true);
+    expect(searchSettings("extended telemetry").sections.some((s) => s.page === "privacy" && s.anchor === "sec-telemetry" && s.advanced)).toBe(true);
+    expect(searchSettings("pin display").pages.map((p) => p.id)).toContain("indicators");
+    expect(searchSettings("pin display").sections.some((s) => s.page === "indicators" && s.anchor === "sec-display" && !s.advanced)).toBe(true);
+    expect(searchSettings("monitor").sections.some((s) => s.page === "indicators" && s.anchor === "sec-display" && !s.advanced)).toBe(true);
+  });
+
+  it("lists main-page matches before Advanced ones", () => {
+    const hits = searchSettings("audio").sections;
+    const firstAdvanced = hits.findIndex((h) => h.advanced);
+    if (firstAdvanced >= 0) expect(hits.slice(firstAdvanced).every((h) => h.advanced)).toBe(true);
   });
 
   it("needs every word to match, and finds nothing for nonsense", () => {
@@ -70,12 +94,19 @@ describe("Search settings…", () => {
     expect(searchSettings("qqqqq")).toEqual({ pages: [], sections: [] });
     expect(firstSettingsMatch("qqqqq")).toBeNull();
     expect(firstSettingsMatch("privacy")).toEqual({ page: "privacy", anchor: null });
+    expect(firstSettingsMatch("smart links")).toEqual({ page: "dictation", anchor: "smart-links" });
+    // A section named by the query beats a page that only lists it as a keyword.
+    expect(firstSettingsMatch("telemetry")).toEqual({ page: "privacy", anchor: "sec-telemetry" });
+    expect(firstSettingsMatch("diagnostic report")).toEqual({ page: "general", anchor: "sec-diagnostic-report" });
   });
 
-  it("anchors every section with the same slug SettingsSection uses", () => {
+  it("anchors every section with a stable id", () => {
     expect(sectionSlug("Input & Language")).toBe("input-language");
     expect(sectionSlug("Voice ID & speaker learning")).toBe("voice-id-speaker-learning");
-    for (const s of SETTINGS_SECTIONS) if (s.anchor) expect(s.anchor).toMatch(/^sec-[a-z0-9-]+$/);
+    // Swift deep links name these exact ids; they must never change.
+    const swiftAnchors = ["smart-links", "personalization", "sec-telemetry", "sec-local-http-api"];
+    for (const a of swiftAnchors) expect(SETTINGS_SECTIONS.some((s) => s.anchor === a)).toBe(true);
+    for (const s of SETTINGS_SECTIONS) if (s.anchor && !swiftAnchors.includes(s.anchor) && s.anchor !== "learned-terms") expect(s.anchor).toMatch(/^sec-[a-z0-9-]+$/);
   });
 
   it("focuses with / only outside text fields and without modifiers", () => {
@@ -119,29 +150,39 @@ describe("Settings layout primitives", () => {
     expect(html).toContain("sl-head-actions");
   });
 
-  it("shows Settings / Page and Back to settings, and only Settings on the overview", () => {
-    const page = renderToStaticMarkup(createElement(SettingsTopBar, { page: "vocabulary", onOverview: () => {} }));
-    expect(page).toContain(">Settings</button>");
-    expect(page).toContain("Dictation");
-    expect(page).toContain("Vocabulary");
-    expect(page).toContain("Back to settings");
-    const overview = renderToStaticMarkup(createElement(SettingsTopBar, { page: "overview", onOverview: () => {} }));
-    expect(overview).toContain("Settings");
-    expect(overview).not.toContain("Back to settings");
+  it("shows ← Dictation above a subview", () => {
+    const html = renderToStaticMarkup(createElement(SettingsSubviewHeader, { parentLabel: "Dictation", onBack: () => {} }));
+    expect(html).toContain("sl-back");
+    expect(html).toContain("Dictation");
   });
 
-  it("lists every visible page on the overview, grouped", () => {
-    const html = renderToStaticMarkup(createElement(SettingsOverview, { onOpen: () => {} }));
-    expect((html.match(/class="sl-nav-row"/g) ?? []).length).toBe(visible.length);
-    for (const g of settingsNavGroups()) expect(html).toContain(g.label.replace("&", "&amp;"));
-    for (const p of visible) expect(html).toContain(p.label.replace("&", "&amp;"));
+  it("folds Advanced into one collapsed disclosure", () => {
+    const html = renderToStaticMarkup(createElement(SettingsAdvanced, null, createElement("p", null, "inside")));
+    expect(html).toMatch(/^<details class="sl-adv" id="sec-advanced">/);
+    expect(html).not.toContain(" open");
+    expect(html).toContain("Advanced");
+    expect(html).toContain("inside");
+  });
+
+  it("shows a read-only Custom segment when stored values match no option", () => {
+    const opts = [{ id: "a", label: "A" }, { id: "b", label: "B" }] as const;
+    const custom = renderToStaticMarkup(createElement(PresetSegmented, { label: "X", value: "custom", options: opts, onChange: () => {} }));
+    expect(custom).toContain("Custom");
+    expect(custom).toContain('aria-disabled="true"');
+    const plain = renderToStaticMarkup(createElement(PresetSegmented, { label: "X", value: "a", options: opts, onChange: () => {} }));
+    expect(plain).not.toContain("Custom");
+    expect(plain).toContain('aria-pressed="true"');
   });
 
   it("filters the sidebar and lists matching sections", () => {
+    const all = renderToStaticMarkup(createElement(SettingsSidebarNav, { query: "", current: "dictation", onOpen: () => {} }));
+    expect((all.match(/<button/g) ?? []).length).toBe(6);
     const html = renderToStaticMarkup(createElement(SettingsSidebarNav, { query: "microphone", current: "dictation", onOpen: () => {} }));
     expect(html).toContain("Dictation");
     expect(html).not.toContain(">Privacy<");
     expect(html).toContain("Sections");
+    const adv = renderToStaticMarkup(createElement(SettingsSidebarNav, { query: "smart links", current: "dictation", onOpen: () => {} }));
+    expect(adv).toContain("Dictation · Advanced");
     const empty = renderToStaticMarkup(createElement(SettingsSidebarNav, { query: "qqqqq", current: "general", onOpen: () => {} }));
     expect(empty).toContain("No settings match");
   });
@@ -153,22 +194,39 @@ describe("Notes & Ask engine placement", () => {
     expect(app).not.toMatch(/AIStatusPill/);
   });
 
-  it("presents the Notes & Ask engine at the top of Settings › Meetings", () => {
+  it("keeps Meetings to five rows, with everything else in Advanced", () => {
     const html = renderToStaticMarkup(createElement(SettingsScreen, { page: "meetings", onOpenImport: () => {} }));
-    expect(html).toContain("Notes &amp; Ask engine");
-    expect(html.indexOf("Notes &amp; Ask engine")).toBeLessThan(html.indexOf("Calendar &amp; detection"));
+    const adv = html.indexOf('class="sl-adv"');
+    expect(adv).toBeGreaterThan(0);
+    for (const t of ["Record meetings", ">Start<", "Default note template", "After a meeting"]) {
+      expect(html.indexOf(t)).toBeGreaterThan(0);
+      expect(html.indexOf(t)).toBeLessThan(adv);
+    }
+    for (const t of ["Pause media while recording", "Voice ID", "Post-meeting webhooks", "Attendee profile photos"]) expect(html.indexOf(t)).toBeGreaterThan(adv);
+    expect(html).not.toContain("Notes &amp; Ask engine");
   });
 
-  it("groups Dictation into titled sections with Languages near the top", () => {
+  it("orders Dictation's main rows and folds the rest into Advanced", () => {
     const html = renderToStaticMarkup(createElement(SettingsScreen, { page: "dictation", onOpenImport: () => {} }));
-    const order = ["Trigger key", "Languages", ">Microphone<", "Indicator &amp; live preview", "Output &amp; delivery", ">Audio<", ">Shortcuts<"];
+    const adv = html.indexOf('class="sl-adv"');
+    const order = [">Trigger key<", "Activation mode", ">Microphone<", "Languages", "Speech model", "Writing style", "Vocabulary", "Memo shortcut", "Auto-press Enter"];
     const positions = order.map((t) => html.indexOf(t));
-    expect(positions.every((p) => p >= 0)).toBe(true);
+    expect(positions.every((p) => p >= 0 && p < adv)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+    for (const t of ["Backup trigger keys", "Paste delivery mode", "Duck system audio", "Low-latency capture", "Hot-word activation", "Copy to clipboard"]) expect(html.indexOf(t)).toBeGreaterThan(adv);
+    // No more shortcuts table or circular links.
+    expect(html).not.toContain("kbd-grid");
+    expect(html).not.toContain("Open Labs");
+    expect(html).not.toContain("Open Indicators");
+    for (const id of ['id="sec-writing-style"', 'id="sec-memos"']) expect(html).toContain(id);
   });
 
   it("uses no sparkle or star glyphs in the new Settings files", () => {
-    for (const f of ["components/SettingsLayout.tsx", "components/LanguagePriming.tsx", "settingsNav.tsx", "settings-layout.css"]) {
+    for (const f of [
+      "components/SettingsLayout.tsx", "components/LanguagePriming.tsx", "settingsNav.tsx", "settings-layout.css", "mergedControls.ts",
+      "screens/settings/Dictation.tsx", "screens/settings/Meetings.tsx", "screens/settings/General.tsx", "screens/settings/shared.tsx",
+      "screens/settings/LegacyOverlayControls.tsx", "screens/Privacy.tsx", "screens/Labs.tsx", "screens/AIProcessing.tsx", "screens/Writing.tsx",
+    ]) {
       const src = readFileSync(resolve(SRC, f), "utf8");
       expect(src).not.toMatch(/[✨★✦⭐]|sparkle|Icons\.star/i);
     }

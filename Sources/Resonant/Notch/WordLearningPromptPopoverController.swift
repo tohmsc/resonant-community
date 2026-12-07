@@ -26,6 +26,10 @@ enum WordLearningPromptAnchorResolver {
         trackedRead: MicroTrackedAnchorRead? = nil,
         mouseLocation: CGPoint = .zero
     ) -> AnchorResolution? {
+        let pinnedScreen = MicroIndicatorAnchorResolver.resolvePinnedScreen(
+            pinnedDisplayId: pinnedDisplayId,
+            screens: screens
+        )
         let targetScreen = MicroIndicatorAnchorResolver.resolveTargetScreen(
             pinnedDisplayId: pinnedDisplayId,
             screens: screens,
@@ -152,7 +156,8 @@ enum WordLearningPromptAnchorResolver {
                 pointer: mouseLocation,
                 panelSize: caretOrPipPanelSize,
                 screens: screens,
-                fallbackScreen: targetScreen
+                fallbackScreen: targetScreen,
+                pinnedScreen: pinnedScreen
             ) else { return nil }
             let dotRect = CGRect(origin: anchor.origin, size: caretOrPipPanelSize).insetBy(dx: 10, dy: 10)
             let dotScreen = screens.first(where: {
@@ -170,7 +175,8 @@ enum WordLearningPromptAnchorResolver {
                 windowAppKitRect: trackedRead?.windowRect,
                 panelSize: caretOrPipPanelSize,
                 screens: screens,
-                fallbackScreen: targetScreen
+                fallbackScreen: targetScreen,
+                pinnedScreen: pinnedScreen
             ) else { return nil }
             let pipRect = CGRect(origin: origin, size: caretOrPipPanelSize).insetBy(dx: 10, dy: 10)
             let pipScreen = screens.first(where: {

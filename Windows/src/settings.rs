@@ -73,6 +73,14 @@ pub struct TriggerOption {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DisplayOption {
+    pub id: i64,
+    pub name: String,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MicOption {
     pub uid: String,
     pub name: String,
@@ -107,6 +115,7 @@ pub struct QuickSettings {
 #[derive(Debug, Clone, Default)]
 pub struct FullSettingsRuntimeContext {
     pub available_mics: Vec<MicOption>,
+    pub available_displays: Vec<DisplayOption>,
     pub templates: Vec<TemplateOption>,
     pub calendar_authorized: bool,
     pub is_logged_in: bool,
@@ -171,6 +180,8 @@ pub struct FullSettings {
     pub glass_orb_position_x: f64,
     pub glass_orb_position_y: f64,
     pub meeting_indicator_style: String,
+    pub pinned_display_id: Option<i64>,
+    pub available_displays: Vec<DisplayOption>,
     pub recoverable_dictation_issue_notices_enabled: bool,
     pub dictation_orb_hue: f64,
     pub default_orb_hue: f64,
@@ -236,6 +247,7 @@ pub struct FullSettings {
     pub hipaa_mode: bool,
     pub crash_diagnostics_enabled: bool,
     pub analytics_enabled: bool,
+    pub extended_telemetry_enabled: bool,
     #[serde(rename = "localAPIEnabled")]
     pub local_api_enabled: bool,
     #[serde(rename = "localAPIPort")]
@@ -375,6 +387,7 @@ pub struct PersistedSettings {
     pub hipaa_mode: bool,
     pub crash_diagnostics_enabled: bool,
     pub analytics_enabled: bool,
+    pub extended_telemetry_enabled: bool,
     pub mcp_server_enabled: bool,
     #[serde(rename = "localAPIEnabled")]
     pub local_api_enabled: bool,
@@ -536,6 +549,7 @@ impl Default for PersistedSettings {
             hipaa_mode: false,
             crash_diagnostics_enabled: true,
             analytics_enabled: true,
+            extended_telemetry_enabled: false,
             mcp_server_enabled: false,
             local_api_enabled: false,
             auto_learn_vocabulary_enabled: true,
@@ -592,6 +606,10 @@ impl PersistedSettings {
         // HIPAA mode revokes cloud personalization consent.
         if self.hipaa_mode {
             self.cloud_personalization_examples_enabled = false;
+            self.extended_telemetry_enabled = false;
+        }
+        if !self.analytics_enabled {
+            self.extended_telemetry_enabled = false;
         }
         self.glass_orb_opacity = clamp_orb_opacity(self.glass_orb_opacity);
         self.glass_orb_position_x = clamp_unit(self.glass_orb_position_x, 0.5);
@@ -610,6 +628,11 @@ impl PersistedSettings {
     /// Returns effective cloud personalization consent (`explicit && !hipaa_mode`).
     pub fn effective_cloud_personalization_examples_enabled(&self) -> bool {
         self.cloud_personalization_examples_enabled && !self.hipaa_mode
+    }
+
+    /// Returns effective extended telemetry consent (`explicit && analytics_enabled && !hipaa_mode`).
+    pub fn effective_extended_telemetry_enabled(&self) -> bool {
+        self.extended_telemetry_enabled && self.analytics_enabled && !self.hipaa_mode
     }
 }
 
@@ -816,6 +839,8 @@ impl SettingsManager {
             glass_orb_position_x: s.glass_orb_position_x,
             glass_orb_position_y: s.glass_orb_position_y,
             meeting_indicator_style: s.meeting_indicator_style.clone(),
+            pinned_display_id: s.pinned_display_id,
+            available_displays: ctx.available_displays.clone(),
             recoverable_dictation_issue_notices_enabled: s
                 .recoverable_dictation_issue_notices_enabled,
             dictation_orb_hue: s.dictation_orb_hue,
@@ -881,6 +906,7 @@ impl SettingsManager {
             hipaa_mode: s.hipaa_mode,
             crash_diagnostics_enabled: s.crash_diagnostics_enabled,
             analytics_enabled: s.analytics_enabled,
+            extended_telemetry_enabled: s.effective_extended_telemetry_enabled(),
             local_api_enabled: s.local_api_enabled,
             local_api_port: local_port,
             local_api_running: ctx.local_api_running,
@@ -974,6 +1000,15 @@ pub fn apply_indicator_customization_patch(settings: &mut PersistedSettings, pat
     let Some(obj) = patch.as_object() else {
         return;
     };
+    if let Some(val) = obj.get("pinnedDisplayId") {
+        if val.is_null() {
+            settings.pinned_display_id = None;
+        } else if let Some(id) = val.as_i64() {
+            if id > 0 {
+                settings.pinned_display_id = Some(id);
+            }
+        }
+    }
     if let Some(raw) = obj.get("bottomPillLayout").and_then(Value::as_str) {
         if is_valid_bottom_pill_layout(raw) {
             settings.bottom_pill_layout = raw.to_string();
@@ -1309,6 +1344,7 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
         settings.hipaa_mode = v;
         if v {
             settings.cloud_personalization_examples_enabled = false;
+            settings.extended_telemetry_enabled = false;
         }
     }
     if let Some(v) = bool_field(obj, "cloudPersonalizationExamplesEnabled") {
@@ -1356,6 +1392,13 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
     }
     if let Some(v) = bool_field(obj, "analyticsEnabled") {
         settings.analytics_enabled = v;
+        if !v {
+            settings.extended_telemetry_enabled = false;
+        }
+    }
+    if let Some(v) = bool_field(obj, "extendedTelemetryEnabled") {
+        settings.extended_telemetry_enabled =
+            v && settings.analytics_enabled && !settings.hipaa_mode;
     }
     if let Some(v) = bool_field(obj, "localAPIEnabled") {
         settings.local_api_enabled = v;
@@ -1883,7 +1926,8 @@ mod tests {
             "sidebarHiddenShortcuts": ["command", "command", "home"],
             "historyRetentionDays": 30,
             "hipaaMode": true,
-            "cloudPersonalizationExamplesEnabled": true
+            "cloudPersonalizationExamplesEnabled": true,
+            "pinnedDisplayId": 12345
         }))
         .unwrap();
 
@@ -1893,6 +1937,7 @@ mod tests {
 
         let reloaded = SettingsManager::load(paths).unwrap();
         let snap = reloaded.snapshot();
+        assert_eq!(snap.pinned_display_id, Some(12345));
         assert!(!snap.show_in_dock);
         assert!(snap.launch_at_login);
         assert!(snap.beta_updates);
@@ -1925,6 +1970,11 @@ mod tests {
         assert!(!snap.apple_notes_sync_enabled);
 
         let full = reloaded.full_settings(&FullSettingsRuntimeContext {
+            available_displays: vec![DisplayOption {
+                id: 12345,
+                name: "Studio Display".to_string(),
+                is_primary: true,
+            }],
             total_words: 150,
             local_api_port: 19222,
             local_api_running: true,
@@ -1940,9 +1990,28 @@ mod tests {
         assert!(obj.contains_key("localAPIPort"));
         assert!(obj.contains_key("localAPIRunning"));
         assert!(obj.contains_key("aiCommandDefaultBotId"));
+        assert_eq!(obj["pinnedDisplayId"], json!(12345));
+        assert_eq!(
+            obj["availableDisplays"],
+            json!([{"id": 12345, "name": "Studio Display", "isPrimary": true}])
+        );
         assert_eq!(obj["meetingWebhookSecret"], json!("super-secret-hmac-key"));
         assert_eq!(obj["currentLevelName"], json!("Talker"));
         assert_eq!(obj["currentLevelNumber"], json!(2));
+
+        // Null clears pinnedDisplayId; booleans and non-positive numbers are ignored.
+        reloaded
+            .apply_settings_patch(&json!({"pinnedDisplayId": true}))
+            .unwrap();
+        assert_eq!(reloaded.snapshot().pinned_display_id, Some(12345));
+        reloaded
+            .apply_settings_patch(&json!({"pinnedDisplayId": -1}))
+            .unwrap();
+        assert_eq!(reloaded.snapshot().pinned_display_id, Some(12345));
+        reloaded
+            .apply_settings_patch(&json!({"pinnedDisplayId": null}))
+            .unwrap();
+        assert_eq!(reloaded.snapshot().pinned_display_id, None);
     }
 
     #[test]

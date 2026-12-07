@@ -466,6 +466,7 @@ pub struct LaunchSessionContext {
 
 struct RuntimeState {
     analytics_enabled: bool,
+    extended_telemetry_enabled: bool,
     hipaa_mode: bool,
     beta_tester: bool,
     session_started_at: Option<Instant>,
@@ -526,6 +527,7 @@ impl AnalyticsManager {
             persisted: Mutex::new(persisted),
             runtime: Mutex::new(RuntimeState {
                 analytics_enabled: true,
+                extended_telemetry_enabled: false,
                 hipaa_mode: false,
                 beta_tester: false,
                 session_started_at: None,
@@ -549,6 +551,22 @@ impl AnalyticsManager {
             .lock()
             .map(|r| r.analytics_enabled && !r.hipaa_mode)
             .unwrap_or(false)
+    }
+
+    pub fn is_extended_telemetry_allowed(&self) -> bool {
+        if self.config.is_none() {
+            return false;
+        }
+        self.runtime
+            .lock()
+            .map(|r| r.analytics_enabled && r.extended_telemetry_enabled && !r.hipaa_mode)
+            .unwrap_or(false)
+    }
+
+    pub fn sync_extended_telemetry_state(&self, enabled: bool) {
+        if let Ok(mut r) = self.runtime.lock() {
+            r.extended_telemetry_enabled = enabled && r.analytics_enabled && !r.hipaa_mode;
+        }
     }
 
     pub fn distinct_id(&self) -> Option<String> {
@@ -780,6 +798,9 @@ impl AnalyticsManager {
             let mut r = self.runtime.lock().expect("analytics runtime lock poisoned");
             let prev = r.analytics_enabled;
             r.analytics_enabled = enabled;
+            if !enabled {
+                r.extended_telemetry_enabled = false;
+            }
             (prev, r.hipaa_mode)
         };
         if self.config.is_none() || hipaa_mode || enabled == previous {
@@ -793,9 +814,33 @@ impl AnalyticsManager {
         }
     }
 
+    pub fn set_extended_telemetry_enabled(&self, enabled: bool, source: &str) {
+        let (previous, target, telemetry_allowed) = {
+            let mut r = self.runtime.lock().expect("analytics runtime lock poisoned");
+            let prev = r.extended_telemetry_enabled;
+            let next = enabled && r.analytics_enabled && !r.hipaa_mode;
+            r.extended_telemetry_enabled = next;
+            (
+                prev,
+                next,
+                self.config.is_some() && r.analytics_enabled && !r.hipaa_mode,
+            )
+        };
+        if !telemetry_allowed || target == previous {
+            return;
+        }
+        let mut props = Map::new();
+        props.insert("enabled".to_string(), json!(target));
+        props.insert("source".to_string(), json!(source));
+        self.capture("extended_telemetry_preference_changed", props);
+    }
+
     pub fn sync_hipaa_mode(&self, hipaa_mode: bool) {
         if let Ok(mut r) = self.runtime.lock() {
             r.hipaa_mode = hipaa_mode;
+            if hipaa_mode {
+                r.extended_telemetry_enabled = false;
+            }
         }
     }
 
@@ -880,6 +925,11 @@ impl AnalyticsManager {
 
     fn build_enriched_properties(&self, overrides: Map<String, Value>) -> (String, Map<String, Value>) {
         let today = Utc::now().format("%Y-%m-%d").to_string();
+        let extended_telemetry = self
+            .runtime
+            .lock()
+            .map(|r| r.extended_telemetry_enabled && r.analytics_enabled && !r.hipaa_mode)
+            .unwrap_or(false);
         let (distinct_id, mut base) = {
             let p = self.persisted.lock().expect("analytics persisted lock poisoned");
             let active_id = p
@@ -916,6 +966,10 @@ impl AnalyticsManager {
             m.insert("total_words".to_string(), json!(p.total_words));
             m.insert("total_dictations".to_string(), json!(p.total_dictations));
             m.insert("launch_number".to_string(), json!(p.launch_count));
+            m.insert(
+                "extended_telemetry_enabled".to_string(),
+                json!(extended_telemetry),
+            );
             m.insert("os_family".to_string(), json!(PLATFORM_WINDOWS));
             m.insert("arch".to_string(), json!(std::env::consts::ARCH));
             if let Some(days) = compute_days_since(&p.install_date, &today) {

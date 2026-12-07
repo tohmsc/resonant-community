@@ -15,16 +15,18 @@ import {
 import { Icons } from "../components/Icons";
 import { notifyAIChanged } from "../components/AIStatusPill";
 import { ProviderLogo } from "../components/BrandLogos";
-import { SettingsHead } from "./Settings";
 import { byPlatform, isWindowsPlatform, thisDevice } from "../platform";
 import "../screens.css";
 import "./ai-processing.css";
-import { SettingsSection } from "../components/SettingsLayout";
+import { SettingsAdvanced, SettingsHead, SettingsRow, SettingsSection } from "../components/SettingsLayout";
+import { AIAppsSection } from "./AIApps";
+import { CommandsScreen } from "./Commands";
+import { COMMANDS_HIDDEN, revealAnchor } from "../settingsNav";
 
-// Settings › AI & Processing: who handles dictation cleanup and who handles
-// Meetings & Ask right now, one mode choice, and setup for each engine behind
-// a disclosure (Apple Intelligence, your Claude Code subscription, Local AI,
-// your own API key).
+// Settings › AI: one page for every AI choice. On the page: the engine in use
+// (and who handles dictation vs Meetings & Ask), AI cleanup, the four engines
+// you can connect, AI apps over MCP, and voice commands. In Advanced: CLI
+// preferences, a custom base URL, and the less common command settings.
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
@@ -80,7 +82,9 @@ const PRESETS: { id: LocalAIPreset; label: string }[] = [
   { id: "custom", label: "Custom" },
 ];
 
-export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void; onOpenMCP: () => void }) {
+export function AIProcessingScreen({ onBack }: { onBack?: () => void; /** @deprecated AI apps are on this page now. */ onOpenMCP?: () => void }) {
+  // Where Voice commands puts its webhooks, folder rules and test run: this page's Advanced section.
+  const [commandsSlot, setCommandsSlot] = useState<HTMLDivElement | null>(null);
   const [s, setS] = useState<AIStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -193,11 +197,14 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
     ? (s.dictationCleanupEnabled ? s.resolvedDictation : { engineId: "off", label: "Off", detail: "Dictations paste exactly as transcribed." })
     : null;
 
+  const modeSpec = MODES.find((m) => m.id === (s?.mode ?? "auto")) ?? MODES[0]!;
+  const modeNeeds = s ? modeNote(s.mode, s) : null;
+
   return (
     <section className="col set-page ai-page">
       <SettingsHead
-        title="AI & Notes"
-        sub={"Who tidies your dictations, and who writes meeting notes and answers Ask. Everything stays on " + thisDevice() + " unless you add an API key, a remote server, or a connected subscription CLI."}
+        title="AI"
+        sub={"Who tidies your dictations and writes meeting notes, and which apps and agents can use Resonant. Everything stays on " + thisDevice() + " unless you connect a cloud engine."}
         onBack={onBack}
       />
 
@@ -209,24 +216,35 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
       )}
 
       <div className="set-body">
-        {/* ── who handles what, right now ───────────────────────────── */}
-        <SettingsSection
-          id="sec-notes-ask-engine"
-          title="Who handles what"
-          description="The engine behind dictation cleanup, and the Notes & Ask engine for meetings, right now."
-          bare
-        >
-          <div className="aip-who" aria-live="polite" aria-busy={!s}>
-            <WhoCard task="Dictation cleanup" r={dictationResolved} s={s} />
-            <WhoCard task="Notes & Ask" r={s?.resolvedMeetings ?? null} s={s} />
-          </div>
-        </SettingsSection>
+        {/* ── the engine in use, and who handles what ────────────────── */}
+        <SettingsSection id="sec-notes-ask-engine" title="Active engine" description={modeSpec.id === "auto" ? "Auto picks the best engine you’ve connected." : modeSpec.hint}>
+          <SettingsRow
+            title={s ? modeSpec.label : "Checking…"}
+            description={
+              <span aria-live="polite">
+                {s
+                  ? <>Dictation: {dictationResolved?.label ?? "…"} · Meetings &amp; Ask: {s.resolvedMeetings.label}{modeNeeds ? ` · ${modeNeeds}` : ""}</>
+                  : "Checking which engines are ready…"}
+              </span>
+            }
+          >
+            <span className="wr-link-acts">
+              <Select
+                label="AI engine"
+                value={s?.mode ?? "auto"}
+                disabled={!s}
+                onChange={(v) => pickMode(v as AIProcessingMode)}
+                options={MODES.map((m) => ({ value: m.id, label: m.label }))}
+              />
+              <button className="btn s sm" type="button" disabled={!s || busy === "test"} onClick={runTest}>
+                {busy === "test" ? <><span className="ai-spin" aria-hidden="true" />Testing…</> : "Test"}
+              </button>
+            </span>
+          </SettingsRow>
+          {/* A stable live region: rendered empty first so each result is announced. */}
+          <div className="ai-test-live" role="status">{test && <TestResult r={test} />}</div>
 
-        {/* ── mode ───────────────────────────────────────────────────── */}
-        <SettingsSection title="Processing mode" description="Where AI runs. Auto picks the best engine you have set up.">
-          <ModePicker value={s?.mode ?? "auto"} disabled={!s} onChange={pickMode} s={s} />
-
-          <div className="set">
+          <div className="set" id="sec-ai-cleanup">
             <div>
               <b>Clean up dictations with AI</b>
               <small>Fixes punctuation, filler words and formatting before pasting.</small>
@@ -244,25 +262,10 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
               <Switch.Thumb className="sw-th" />
             </Switch.Root>
           </div>
-
-          <div className="set set-stack">
-            <div className="ai-test-row">
-              <div>
-                <b>Test connection</b>
-                <small>Sends a one-word ping to whoever handles Meetings &amp; Ask.</small>
-              </div>
-              <button className="btn s sm" type="button" disabled={!s || busy === "test"} onClick={runTest}>
-                {busy === "test" ? <><span className="ai-spin" aria-hidden="true" />Testing…</> : "Test connection"}
-              </button>
-            </div>
-            {/* A stable live region: rendered empty first so each result is announced. */}
-            <div className="ai-test-live" role="status">{test && <TestResult r={test} />}</div>
-          </div>
         </SettingsSection>
 
-        {/* ── setup, one section per engine ─────────────────────────── */}
-        <SettingsSection title="Set up" description="Connect an engine. Open one to add a key, a server or a CLI." cardClassName="aip-setup">
-
+        {/* ── connect an engine, one row each ───────────────────────── */}
+        <SettingsSection title="Connect an engine" description="Open one to add a key, a server or a CLI." cardClassName="aip-setup">
           {!isWindowsPlatform() && <div className="aip-row">
             <span className="aip-logo" aria-hidden="true"><ProviderLogo id="apple-intelligence" size={20} /></span>
             <span className="aip-row-w">
@@ -313,49 +316,6 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
                   </span>
                 );
               })}
-            </div>
-            <div className="set">
-              <div>
-                <b>Preferred CLI</b>
-                <small>{activeCLI ? `Using ${activeCLI.name} at ${activeCLI.path}` : "Pick Auto or choose a specific installed CLI."}</small>
-              </div>
-              <Seg
-                label="Preferred subscription CLI"
-                value={s?.cli.preferred ?? "auto"}
-                disabled={!s}
-                onChange={(v) => void update({ preferredCLI: v as AISubscriptionCLI }, "preferredCLI")}
-                options={[
-                  { value: "auto", label: "Auto" },
-                  ...CLI_SPECS.map((c) => ({ value: c.id, label: c.short })),
-                ]}
-              />
-            </div>
-            <div className="set">
-              <div>
-                <b>Use subscription CLI in Auto mode</b>
-                <small>When Auto is on, Meetings &amp; Ask use a connected subscription CLI if BYOK and Local AI aren’t active.</small>
-              </div>
-              <Switch.Root
-                className="sw"
-                checked={Boolean(s?.useCLIInAuto)}
-                disabled={!s}
-                onCheckedChange={(v) => {
-                  setS((prev) => (prev ? { ...prev, useCLIInAuto: v } : prev));
-                  void update({ useCLIInAuto: v }, "cliAuto");
-                }}
-                aria-label="Use subscription CLI in Auto mode for Meetings & Ask"
-              >
-                <Switch.Thumb className="sw-th" />
-              </Switch.Root>
-            </div>
-            <div className="set">
-              <div>
-                <b>Chat with your transcripts</b>
-                <small>Claude Desktop, ChatGPT, Codex and Cursor can search your meetings and dictations.</small>
-              </div>
-              <button className="btn g sm ai-mcp" type="button" onClick={onOpenMCP}>
-                <Icons.mcpLogo size={13} />AI apps<Icons.chev />
-              </button>
             </div>
           </Disclosure>
 
@@ -529,24 +489,83 @@ export function AIProcessingScreen({ onBack, onOpenMCP }: { onBack?: () => void;
                   onCommit={(v) => update({ byokModel: v }, "byokModel")}
                 />
               </div>
-              {s?.byok.provider === "custom" && (
-                <div className="set">
-                  <div>
-                    <b>Base URL</b>
-                    <small>An OpenAI-compatible /v1 endpoint over https://.</small>
-                  </div>
-                  <TextSetting
-                    label="Base URL"
-                    value={s.byok.baseUrl}
-                    placeholder="https://api.example.com/v1"
-                    mono
-                    onCommit={(v) => update({ byokBaseUrl: v }, "byokBase")}
-                  />
-                </div>
-              )}
             </details>
           </Disclosure>
         </SettingsSection>
+
+        <AIAppsSection />
+
+        {!COMMANDS_HIDDEN && <CommandsScreen embedded={{ advancedSlot: commandsSlot }} />}
+
+        <SettingsAdvanced>
+          <SettingsSection id="sec-cli-options" title="Subscription CLI options" description="Which signed-in CLI handles Meetings &amp; Ask, and whether Auto may use it.">
+          <div className="set">
+            <div>
+              <b>Preferred CLI</b>
+              <small>{activeCLI ? `Using ${activeCLI.name} at ${activeCLI.path}` : "Pick Auto or choose a specific installed CLI."}</small>
+            </div>
+            <Seg
+              label="Preferred subscription CLI"
+              value={s?.cli.preferred ?? "auto"}
+              disabled={!s}
+              onChange={(v) => void update({ preferredCLI: v as AISubscriptionCLI }, "preferredCLI")}
+              options={[
+                { value: "auto", label: "Auto" },
+                ...CLI_SPECS.map((c) => ({ value: c.id, label: c.short })),
+              ]}
+            />
+          </div>
+          <div className="set">
+            <div>
+              <b>Use subscription CLI in Auto mode</b>
+              <small>When Auto is on, Meetings &amp; Ask use a connected subscription CLI if BYOK and Local AI aren’t active.</small>
+            </div>
+            <Switch.Root
+              className="sw"
+              checked={Boolean(s?.useCLIInAuto)}
+              disabled={!s}
+              onCheckedChange={(v) => {
+                setS((prev) => (prev ? { ...prev, useCLIInAuto: v } : prev));
+                void update({ useCLIInAuto: v }, "cliAuto");
+              }}
+              aria-label="Use subscription CLI in Auto mode for Meetings & Ask"
+            >
+              <Switch.Thumb className="sw-th" />
+            </Switch.Root>
+          </div>
+          </SettingsSection>
+
+          <SettingsSection id="sec-custom-base-url" title="Custom base URL" description="For an OpenAI-compatible endpoint, used when your API key’s provider is Custom.">
+            <div className="set">
+              <div>
+                <b>Base URL</b>
+                <small>{s?.byok.provider === "custom" ? "An OpenAI-compatible /v1 endpoint over https://." : "Choose Custom under Your own API key to use this."}</small>
+              </div>
+              <TextSetting
+                label="Base URL"
+                value={s?.byok.baseUrl ?? ""}
+                placeholder="https://api.example.com/v1"
+                disabled={!s || s.byok.provider !== "custom"}
+                mono
+                onCommit={(v) => update({ byokBaseUrl: v }, "byokBase")}
+              />
+            </div>
+          </SettingsSection>
+
+          <SettingsSection id="sec-transcript-chat" title="Chat with your transcripts">
+            <div className="set">
+              <div>
+                <b>AI apps</b>
+                <small>Claude Desktop, ChatGPT, Codex and Cursor can search your meetings and dictations.</small>
+              </div>
+              <button className="btn g sm ai-mcp" type="button" onClick={() => revealAnchor("sec-ai-apps")}>
+                <Icons.mcpLogo size={13} />Connect AI apps<Icons.chev />
+              </button>
+            </div>
+          </SettingsSection>
+
+          {!COMMANDS_HIDDEN && <div className="sl-adv-slot" ref={setCommandsSlot} />}
+        </SettingsAdvanced>
       </div>
     </section>
   );
@@ -569,96 +588,6 @@ function providerLogoId(p: AIBYOKProvider): string {
         : p === "openrouter"
           ? "openrouter"
           : "custom";
-}
-
-/** Plain-English attribution for a resolved engine: logo, who it is, where it runs. */
-function describeEngine(r: AIEngineResolution, s: AIStatus | null): { logo: ReactNode; kind: string } {
-  switch (r.engineId) {
-    case "apple": return { logo: <ProviderLogo id="apple-intelligence" size={22} />, kind: "On-device macOS system AI" };
-    case "cli": {
-      const cli = resolveSelectedCLI(s);
-      const cliLogo = cli?.id === "gemini" ? "gemini" : cli?.id === "codex" ? "codex" : "claude-code";
-      return { logo: <ProviderLogo id={cliLogo} size={22} />, kind: `${cli?.name ?? "Subscription CLI"} · isolated local session` };
-    }
-    case "local_ai": return {
-      logo: <ProviderLogo id={s?.localAI.preset === "lm_studio" ? "lmstudio" : "ollama"} size={22} />,
-      kind: `Local AI · ${s ? presetLabel(s.localAI.preset) : "your own server"}`,
-    };
-    case "byok": {
-      const p = PROVIDERS.find((x) => x.id === s?.byok.provider);
-      return { logo: <ProviderLogo id={providerLogoId(s?.byok.provider ?? "anthropic")} size={22} />, kind: `Your API key · ${p?.label ?? "provider"}, billed to you` };
-    }
-    case "off": return { logo: <span className="aip-glyph"><Icons.x /></span>, kind: "Turned off" };
-    default: return { logo: <span className="aip-glyph"><Icons.cpu /></span>, kind: "Built-in, offline · no AI model" };
-  }
-}
-
-function WhoCard({ task, r, s }: { task: string; r: AIEngineResolution | null; s: AIStatus | null }) {
-  const d = r ? describeEngine(r, s) : null;
-  const quiet = !r || r.engineId === "offline" || r.engineId === "off";
-  return (
-    <div className={"aip-who-card" + (quiet ? " quiet" : "")}>
-      <span className="aip-who-h">{task}</span>
-      <div className="aip-who-main">
-        <span className="aip-who-logo" aria-hidden="true">{d?.logo ?? <span className="aip-glyph" />}</span>
-        <span className="aip-who-w">
-          <b>{r?.label ?? "Checking…"}</b>
-          <small className="aip-who-kind">{d?.kind ?? " "}</small>
-        </span>
-      </div>
-      {r && <small className="aip-who-detail">{r.detail}</small>}
-    </div>
-  );
-}
-
-/** The mode as logo'd option cards with radio semantics: arrows move, Space/Enter pick. */
-function ModePicker({ value, disabled, onChange, s }: { value: AIProcessingMode; disabled?: boolean; onChange: (m: AIProcessingMode) => void; s: AIStatus | null }) {
-  const refs = useRef<(HTMLButtonElement | null)[]>([]);
-  const idx = Math.max(0, MODES.findIndex((m) => m.id === value));
-  const move = (to: number) => {
-    const n = (to + MODES.length) % MODES.length;
-    refs.current[n]?.focus();
-    onChange(MODES[n]!.id);
-  };
-  return (
-    <div
-      className="aip-modes"
-      role="radiogroup"
-      aria-label="Processing mode"
-      onKeyDown={(e) => {
-        if (disabled) return;
-        if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); move(idx + 1); }
-        else if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); move(idx - 1); }
-      }}
-    >
-      {MODES.map((m, i) => {
-        const on = m.id === value;
-        const note = modeNote(m.id, s);
-        return (
-          <button
-            key={m.id}
-            ref={(el) => { refs.current[i] = el; }}
-            type="button"
-            role="radio"
-            aria-checked={on}
-            tabIndex={on ? 0 : -1}
-            disabled={disabled}
-            className="aip-mode"
-            onClick={() => onChange(m.id)}
-          >
-            <span className="aip-mode-top">
-              <span className="aip-mode-logo" aria-hidden="true">{m.logo()}</span>
-              <b>{m.label}</b>
-              {m.id === "auto" && <span className="aip-rec">Recommended</span>}
-              <span className="aip-radio" aria-hidden="true" />
-            </span>
-            <small>{m.hint}</small>
-            {note && <small className="aip-mode-note">{note}</small>}
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 /** What a mode still needs, so a pick never silently falls back. */

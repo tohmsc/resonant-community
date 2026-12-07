@@ -69,16 +69,27 @@ enum MicroIndicatorAnchorResolver {
         }
     }
 
+    nonisolated static func resolvePinnedScreen(
+        pinnedDisplayId: Int?,
+        screens: [MicroScreenSnapshot]
+    ) -> MicroScreenSnapshot? {
+        guard let pinnedDisplayId else { return nil }
+        let cgId = CGDirectDisplayID(pinnedDisplayId)
+        return screens.first(where: { $0.displayID == cgId })
+    }
+
     nonisolated static func resolveTargetScreen(
         pinnedDisplayId: Int?,
         screens: [MicroScreenSnapshot],
-        mouseLocation: CGPoint
+        mouseLocation: CGPoint,
+        preferredDisplayID: CGDirectDisplayID? = nil
     ) -> MicroScreenSnapshot? {
-        if let pinnedDisplayId {
-            let cgId = CGDirectDisplayID(pinnedDisplayId)
-            if let pinned = screens.first(where: { $0.displayID == cgId }) {
-                return pinned
-            }
+        if let pinned = resolvePinnedScreen(pinnedDisplayId: pinnedDisplayId, screens: screens) {
+            return pinned
+        }
+        if let preferredDisplayID,
+           let preferred = screens.first(where: { $0.displayID == preferredDisplayID }) {
+            return preferred
         }
         if let hovered = screens.first(where: { $0.frame.contains(mouseLocation) }) {
             return hovered
@@ -261,15 +272,27 @@ enum MicroIndicatorAnchorResolver {
         pointer: CGPoint,
         panelSize: CGSize,
         screens: [MicroScreenSnapshot],
-        fallbackScreen: MicroScreenSnapshot?
+        fallbackScreen: MicroScreenSnapshot?,
+        pinnedScreen: MicroScreenSnapshot? = nil
     ) -> CaretAnchorResult? {
         let screenFrames = screens.map(\.frame)
 
         if let caretAppKitRect, isPlausibleCaretRect(caretAppKitRect, screenFrames: screenFrames) {
             let anchorPoint = CGPoint(x: caretAppKitRect.midX, y: caretAppKitRect.midY)
             let targetScreen = screen(forAnchorPoint: anchorPoint, fallbackRect: caretAppKitRect, screens: screens)
-                ?? fallbackScreen
-            if let visibleFrame = targetScreen?.visibleFrame {
+                ?? (pinnedScreen == nil ? fallbackScreen : nil)
+            if let pinnedScreen {
+                if targetScreen?.displayID == pinnedScreen.displayID {
+                    return CaretAnchorResult(
+                        origin: caretDotOrigin(
+                            caretAppKitRect: caretAppKitRect,
+                            panelSize: panelSize,
+                            visibleFrame: pinnedScreen.visibleFrame
+                        ),
+                        tier: .caretRange
+                    )
+                }
+            } else if let visibleFrame = targetScreen?.visibleFrame {
                 return CaretAnchorResult(
                     origin: caretDotOrigin(
                         caretAppKitRect: caretAppKitRect,
@@ -289,8 +312,19 @@ enum MicroIndicatorAnchorResolver {
            screenFrames.contains(where: { $0.intersects(elementAppKitRect) }) {
             let cornerPoint = CGPoint(x: elementAppKitRect.maxX - 14, y: elementAppKitRect.minY + 14)
             let targetScreen = screen(forAnchorPoint: cornerPoint, fallbackRect: elementAppKitRect, screens: screens)
-                ?? fallbackScreen
-            if let visibleFrame = targetScreen?.visibleFrame {
+                ?? (pinnedScreen == nil ? fallbackScreen : nil)
+            if let pinnedScreen {
+                if targetScreen?.displayID == pinnedScreen.displayID {
+                    return CaretAnchorResult(
+                        origin: focusedElementDotOrigin(
+                            elementAppKitRect: elementAppKitRect,
+                            panelSize: panelSize,
+                            visibleFrame: pinnedScreen.visibleFrame
+                        ),
+                        tier: .focusedElement
+                    )
+                }
+            } else if let visibleFrame = targetScreen?.visibleFrame {
                 return CaretAnchorResult(
                     origin: focusedElementDotOrigin(
                         elementAppKitRect: elementAppKitRect,
@@ -300,6 +334,26 @@ enum MicroIndicatorAnchorResolver {
                     tier: .focusedElement
                 )
             }
+        }
+
+        if let pinnedScreen {
+            if pinnedScreen.frame.contains(pointer) {
+                return CaretAnchorResult(
+                    origin: pointerDotOrigin(
+                        mouseLocation: pointer,
+                        panelSize: panelSize,
+                        visibleFrame: pinnedScreen.visibleFrame
+                    ),
+                    tier: .pointer
+                )
+            }
+            let visible = pinnedScreen.visibleFrame
+            let restOrigin = clampedOrigin(
+                CGPoint(x: round(visible.midX - panelSize.width / 2), y: round(visible.minY + 18)),
+                panelSize: panelSize,
+                within: visible.insetBy(dx: 4, dy: 4)
+            )
+            return CaretAnchorResult(origin: restOrigin, tier: .pointer)
         }
 
         let pointerScreen = screens.first(where: { $0.frame.contains(pointer) })
@@ -318,20 +372,31 @@ enum MicroIndicatorAnchorResolver {
         windowAppKitRect: CGRect?,
         panelSize: CGSize,
         screens: [MicroScreenSnapshot],
-        fallbackScreen: MicroScreenSnapshot?
+        fallbackScreen: MicroScreenSnapshot?,
+        pinnedScreen: MicroScreenSnapshot? = nil
     ) -> CGPoint? {
         if let windowAppKitRect,
            windowAppKitRect.width >= 160,
            windowAppKitRect.height >= 120,
-           screens.contains(where: { $0.frame.intersects(windowAppKitRect) }),
-           let origin = windowCornerPipOrigin(
-               windowAppKitRect: windowAppKitRect,
-               panelSize: panelSize,
-               screens: screens
-           ) {
-            return origin
+           screens.contains(where: { $0.frame.intersects(windowAppKitRect) }) {
+            if let pinnedScreen {
+                let anchor = windowCornerPipAnchorPoint(for: windowAppKitRect)
+                if screen(forAnchorPoint: anchor, fallbackRect: windowAppKitRect, screens: screens)?.displayID == pinnedScreen.displayID {
+                    return windowCornerPipOrigin(
+                        windowAppKitRect: windowAppKitRect,
+                        panelSize: panelSize,
+                        visibleFrame: pinnedScreen.visibleFrame
+                    )
+                }
+            } else if let origin = windowCornerPipOrigin(
+                windowAppKitRect: windowAppKitRect,
+                panelSize: panelSize,
+                screens: screens
+            ) {
+                return origin
+            }
         }
-        guard let visibleFrame = (fallbackScreen ?? screens.first)?.visibleFrame else { return nil }
+        guard let visibleFrame = (pinnedScreen ?? fallbackScreen ?? screens.first)?.visibleFrame else { return nil }
         return windowCornerPipOrigin(
             windowAppKitRect: visibleFrame,
             panelSize: panelSize,
@@ -350,10 +415,15 @@ enum MicroIndicatorAnchorResolver {
         skipAccessibility: Bool = false
     ) -> CGPoint? {
         let mouseLocation = NSEvent.mouseLocation
+        let pinnedScreen = resolvePinnedScreen(pinnedDisplayId: pinnedDisplayId, screens: screens)
+        let preferredDisplayID = (pinnedScreen == nil)
+            ? IndicatorOverlayWindowSupport.frontmostApplicationWindowScreen()?.displayID
+            : nil
         let targetScreen = resolveTargetScreen(
             pinnedDisplayId: pinnedDisplayId,
             screens: screens,
-            mouseLocation: mouseLocation
+            mouseLocation: mouseLocation,
+            preferredDisplayID: preferredDisplayID
         )
         switch style {
         case .caretDot where skipAccessibility:
@@ -365,21 +435,24 @@ enum MicroIndicatorAnchorResolver {
                 pointer: mouseLocation,
                 panelSize: panelSize,
                 screens: screens,
-                fallbackScreen: targetScreen
+                fallbackScreen: targetScreen,
+                pinnedScreen: pinnedScreen
             )?.origin
         case .windowCornerPip where skipAccessibility:
             return resolvedWindowCornerPipOrigin(
                 windowAppKitRect: nil,
                 panelSize: panelSize,
                 screens: screens,
-                fallbackScreen: targetScreen
+                fallbackScreen: targetScreen,
+                pinnedScreen: pinnedScreen
             )
         case .caretDot:
             return resolveCaretAnchor(
                 panelSize: panelSize,
                 screens: screens,
                 fallbackScreen: targetScreen,
-                mouseLocation: mouseLocation
+                mouseLocation: mouseLocation,
+                pinnedScreen: pinnedScreen
             )?.origin
         case .glassOrb:
             guard let targetScreen else { return nil }
@@ -405,7 +478,8 @@ enum MicroIndicatorAnchorResolver {
             return resolveWindowCornerPipOrigin(
                 panelSize: panelSize,
                 screens: screens,
-                fallbackScreen: targetScreen
+                fallbackScreen: targetScreen,
+                pinnedScreen: pinnedScreen
             )
         case .notch, .bottomPill, .menuBarGlyph:
             return nil
@@ -416,7 +490,8 @@ enum MicroIndicatorAnchorResolver {
         panelSize: CGSize,
         screens: [MicroScreenSnapshot],
         fallbackScreen: MicroScreenSnapshot? = nil,
-        mouseLocation: CGPoint? = nil
+        mouseLocation: CGPoint? = nil,
+        pinnedScreen: MicroScreenSnapshot? = nil
     ) -> CaretAnchorResult? {
         let read = readTrackedCaret(
             cachedElement: nil,
@@ -428,14 +503,16 @@ enum MicroIndicatorAnchorResolver {
             pointer: mouseLocation ?? NSEvent.mouseLocation,
             panelSize: panelSize,
             screens: screens,
-            fallbackScreen: fallbackScreen
+            fallbackScreen: fallbackScreen,
+            pinnedScreen: pinnedScreen
         )
     }
 
     static func resolveWindowCornerPipOrigin(
         panelSize: CGSize,
         screens: [MicroScreenSnapshot],
-        fallbackScreen: MicroScreenSnapshot?
+        fallbackScreen: MicroScreenSnapshot?,
+        pinnedScreen: MicroScreenSnapshot? = nil
     ) -> CGPoint? {
         let read = readTrackedWindow(
             cachedWindow: nil,
@@ -445,7 +522,8 @@ enum MicroIndicatorAnchorResolver {
             windowAppKitRect: read.windowRect,
             panelSize: panelSize,
             screens: screens,
-            fallbackScreen: fallbackScreen
+            fallbackScreen: fallbackScreen,
+            pinnedScreen: pinnedScreen
         )
     }
 

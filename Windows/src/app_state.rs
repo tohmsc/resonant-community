@@ -1063,6 +1063,8 @@ impl AppState {
             s.user_id.as_deref(),
             s.user_email.as_deref(),
         );
+        self.analytics
+            .sync_extended_telemetry_state(s.effective_extended_telemetry_enabled());
         self.analytics.capture(
             "app_launched",
             build_props([
@@ -2138,6 +2140,7 @@ impl AppState {
 
         let ctx = FullSettingsRuntimeContext {
             available_mics,
+            available_displays: crate::win32::window_chrome::enumerate_displays(),
             templates,
             calendar_authorized: s.meeting_use_calendar_hints,
             is_logged_in: self.is_logged_in(),

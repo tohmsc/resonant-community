@@ -135,6 +135,9 @@ final class AppState {
     @ObservationIgnored private var modelPreparationNotificationGeneration: UInt64 = 0
     let meetingCompanionState = MeetingCompanionState()
     let meetingScratchpadWindowController = MeetingScratchpadWindowController()
+    let meetingFloatingNotesController = MeetingFloatingNotesWindowController()
+    @ObservationIgnored private var meetingSavedDismissTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var lastSavedMeetingAutoOpened = false
     /// Every `NotificationCenter` observer registered during launch/setup,
     /// torn down wholesale in `shutdown()` so a re-instantiated AppState (e.g.
     /// in tests) does not accumulate duplicate observers.
@@ -482,6 +485,22 @@ final class AppState {
     /// retry from the notch error strip. Superseded by the next capture.
     private var retryableDictationCapture: RetryableDictationCapture?
     private var isRetryingDictation = false
+    private struct MeetingStartRequest {
+        let detectedApp: MeetingApp?
+        let lifecycleMeeting: MeetingContextDetector.DetectedMeeting?
+        let suggestedTitle: String?
+        let captureContext: MeetingCaptureContext?
+        let recordingOriginOverride: MeetingRecordingOrigin?
+        let startOrigin: MeetingStartOrigin?
+        let captureModeOverride: MeetingCaptureMode?
+        let prepEntryID: UUID?
+        let selectedTemplateID: String?
+        let allowAutoContinuation: Bool
+        let continuationSeed: MeetingContinuationSeed?
+    }
+    @ObservationIgnored private var activeMeetingStartRequest: MeetingStartRequest?
+    private var lastFailedMeetingRequest: MeetingStartRequest?
+    private var isRetryingMeeting = false
     private(set) var isClearingWorkspace = false
     /// Bumped when Clear Workspace starts, so long-running work (imports) can
     /// tell its results belong to a workspace that no longer exists.
@@ -1205,6 +1224,14 @@ final class AppState {
             Task { @MainActor [weak self] in
                 self?.syncSentryRuntimeConfiguration()
                 self?.analyticsManager.syncHIPAAModeState()
+                self?.analyticsManager.syncLabsTelemetryProperties()
+            }
+        }
+
+        observeDefault(.labsFeatureFlagsChanged) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncSentryRuntimeConfiguration()
+                self?.analyticsManager.syncLabsTelemetryProperties()
             }
         }
 
@@ -1239,6 +1266,7 @@ final class AppState {
         }
         analyticsManager.capture("app_launched", properties: [
             "analytics_enabled": settingsManager.analyticsEnabled,
+            "extended_telemetry_enabled": settingsManager.effectiveExtendedTelemetryEnabled,
             "cloud_processing_enabled": settingsManager.cloudProcessingEnabled,
             "hot_mic_enabled": settingsManager.hotMicEnabled,
             "hotkey_mode": settingsManager.hotkeyMode.rawValue,
@@ -1249,6 +1277,7 @@ final class AppState {
             "install_source": Self.installSource(),
             "previous_session_unclean_exit": launchContext.previousSessionUncleanExit,
         ])
+        analyticsManager.recordLabsSessionSnapshot(trigger: "app_launched")
         if let previousVersion = launchContext.updatedFromVersion {
             analyticsManager.capture("app_updated", properties: [
                 "previous_version": previousVersion,
@@ -1261,6 +1290,7 @@ final class AppState {
                 dailyActiveProperties["days_since_install"] = daysSinceInstall
             }
             analyticsManager.capture("daily_active", properties: dailyActiveProperties)
+            analyticsManager.recordLabsSessionSnapshot(trigger: "daily_active")
         }
         guard !isShuttingDown, !Task.isCancelled else { return }
         if !settingsManager.onboardingCompleted {
@@ -1906,17 +1936,7 @@ final class AppState {
             selectedMicrophoneUID: settingsManager.meetingUseSelectedMicrophone ? settingsManager.inputDeviceUID : nil,
             onSelectMicrophone: { [weak self] uid in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let uid {
-                        self.settingsManager.meetingUseSelectedMicrophone = true
-                        self.settingsManager.inputDeviceUID = uid
-                    } else {
-                        self.settingsManager.meetingUseSelectedMicrophone = false
-                    }
-                    self.didChangeInputSelection()
-                    manager.switchMicrophoneInput(to: uid)
-                    let name = uid.flatMap { self.audioInputDeviceManager.device(with: $0)?.name } ?? "system default"
-                    self.meetingCompanionState.updateAudioHealth("Switching meeting microphone to \(name).")
+                    self?.selectMeetingMicrophone(uid: uid)
                 }
             },
             onOpenAudioSettings: { [weak self] in
@@ -1926,6 +1946,165 @@ final class AppState {
             },
             onClose: onClose
         )
+    }
+
+    var canRetryLastFailedMeeting: Bool {
+        guard lastFailedMeetingRequest != nil else { return false }
+        guard !isClearingWorkspace,
+              !isSystemSleeping,
+              !isShuttingDown,
+              !isRecording,
+              !isStartingRecording,
+              !isFinishingCapture,
+              !isRetryingMeeting else {
+            return false
+        }
+        if let manager = meetingRecorderManager,
+           manager.isRecording || manager.isStartingSession || manager.isFinalizing {
+            return false
+        }
+        return true
+    }
+
+    var hostsMeetingIndicatorInBottomPill: Bool {
+        settingsManager.dictationIndicatorStyle == .bottomPill
+            && settingsManager.bottomPillLayout == .glass
+            && settingsManager.meetingIndicatorStyle.resolved(notchHidden: settingsManager.notchHidden) == .screenEdge
+    }
+
+    func selectMeetingMicrophone(uid: String?) {
+        if let uid {
+            settingsManager.meetingUseSelectedMicrophone = true
+            settingsManager.inputDeviceUID = uid
+        } else {
+            settingsManager.meetingUseSelectedMicrophone = false
+        }
+        didChangeInputSelection()
+
+        if let manager = meetingRecorderManager,
+           manager.isRecording || manager.isStartingSession {
+            manager.switchMicrophoneInput(to: uid)
+            if meetingCompanionState.audioHealthSubtype == .microphone {
+                meetingCompanionState.updateAudioHealth(nil)
+            }
+        } else if meetingCompanionState.phase == .error, canRetryLastFailedMeeting {
+            Task { @MainActor [weak self] in
+                await self?.retryLastFailedMeeting()
+            }
+        }
+    }
+
+    func openActiveMeetingInMainWindow() {
+        if let id = meetingRecorderManager?.activeSession?.id
+            ?? activeProcessingMeetingID
+            ?? lastSavedMeetingID {
+            openMeetingInWorkspace(id: id, activate: true)
+        } else {
+            showPrimaryWindow(selectedTab: .meetings)
+        }
+    }
+
+    func showMeetingFloatingNotes(activate: Bool = true) {
+        guard let manager = meetingRecorderManager,
+              manager.isRecording || manager.isFinalizing
+        else { return }
+        meetingFloatingNotesController.show(appState: self, manager: manager, activate: activate)
+    }
+
+    func hideMeetingFloatingNotes() {
+        meetingFloatingNotesController.hide()
+    }
+
+    func toggleMeetingFloatingNotes() {
+        if meetingFloatingNotesController.isVisible && !meetingFloatingNotesController.isOccluded {
+            hideMeetingFloatingNotes()
+        } else {
+            showMeetingFloatingNotes()
+        }
+    }
+
+    func cancelPendingMeetingSavedDismissal() {
+        meetingSavedDismissTask?.cancel()
+        meetingSavedDismissTask = nil
+    }
+
+    func presentMeetingSavedFeedback(wordCount: Int) {
+        scheduleMeetingSavedDismissal(delayMs: 2_400)
+        meetingCompanionState.markSaved(wordCount: wordCount)
+    }
+
+    func pauseMeetingSavedDismissal() {
+        guard meetingCompanionState.phase == .saved else { return }
+        cancelPendingMeetingSavedDismissal()
+    }
+
+    func resumeMeetingSavedDismissal() {
+        guard meetingCompanionState.phase == .saved, meetingSavedDismissTask == nil else { return }
+        scheduleMeetingSavedDismissal(delayMs: 1_200)
+    }
+
+    func dismissMeetingSavedFeedback() {
+        cancelPendingMeetingSavedDismissal()
+        lastSavedMeetingAutoOpened = false
+        if meetingCompanionState.phase == .saved {
+            meetingCompanionState.hide()
+        }
+    }
+
+    private func scheduleMeetingSavedDismissal(delayMs: Int) {
+        cancelPendingMeetingSavedDismissal()
+        meetingSavedDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled else { return }
+            self.meetingSavedDismissTask = nil
+            if self.meetingCompanionState.phase == .saved {
+                self.lastSavedMeetingAutoOpened = false
+                self.meetingCompanionState.hide()
+            }
+        }
+    }
+
+    func retryLastFailedMeeting() async {
+        guard canRetryLastFailedMeeting, let request = lastFailedMeetingRequest else { return }
+        isRetryingMeeting = true
+        defer { isRetryingMeeting = false }
+        lastFailedMeetingRequest = nil
+        notchCoordinator.dismissErrorImmediately()
+        await startMeetingRecording(
+            detectedApp: request.detectedApp,
+            lifecycleMeeting: request.lifecycleMeeting,
+            suggestedTitle: request.suggestedTitle,
+            captureContext: request.captureContext,
+            recordingOriginOverride: request.recordingOriginOverride,
+            startOrigin: request.startOrigin,
+            captureModeOverride: request.captureModeOverride,
+            prepEntryID: request.prepEntryID,
+            selectedTemplateID: request.selectedTemplateID,
+            allowAutoContinuation: request.allowAutoContinuation,
+            continuationSeed: request.continuationSeed
+        )
+    }
+
+    func dismissMeetingErrorOrPrompt() {
+        switch meetingCompanionState.phase {
+        case .detecting:
+            meetingScratchpadWindowController.pendingDismissDetected?()
+            meetingScratchpadWindowController.close()
+        case .saved:
+            dismissMeetingSavedFeedback()
+        case .error:
+            lastFailedMeetingRequest = nil
+            activeMeetingStartRequest = nil
+            meetingCompanionState.hide()
+            meetingScratchpadWindowController.close()
+            if case .error = notchCoordinator.state {
+                notchCoordinator.dismissErrorImmediately()
+            }
+        default:
+            if meetingCompanionState.audioHealthMessage != nil {
+                meetingCompanionState.updateAudioHealth(nil)
+            }
+        }
     }
 
     /// Recovery may keep a marker across launches only this many times before
@@ -2702,6 +2881,7 @@ final class AppState {
             onStartDetected: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.cancelPendingMeetingSavedDismissal()
                     self.meetingCompanionState.beginStarting(
                         origin: .prompt,
                         title: continuableMatch?.title ?? detectedMeeting.calendarHint?.title,
@@ -2740,6 +2920,7 @@ final class AppState {
             onStartNewDetected: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.cancelPendingMeetingSavedDismissal()
                     self.meetingCompanionState.beginStarting(
                         origin: .prompt,
                         title: detectedMeeting.calendarHint?.title,
@@ -2759,6 +2940,7 @@ final class AppState {
             onStartRoomMode: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.cancelPendingMeetingSavedDismissal()
                     self.meetingCompanionState.beginStarting(
                         origin: .prompt,
                         title: continuableMatch?.title ?? detectedMeeting.calendarHint?.title,
@@ -2914,6 +3096,7 @@ final class AppState {
         }
         manager.onSessionStarted = { [weak self] session in
             guard let self else { return }
+            self.lastFailedMeetingRequest = nil
             self.cancelPendingMeetingAutoStop()
             self.silenceFailsafeWaivedForSessionID = nil
             let backendAtStart = session.transcriptionBackendAtStart
@@ -3132,6 +3315,11 @@ final class AppState {
             self.notchCoordinator.meetingElapsed = manager.effectiveRecordingElapsed()
             self.meetingCompanionState.markRecording(session: session)
             self.presentMeetingCompanion(manager: manager)
+            if self.settingsManager.meetingAutoOpenFloatingNotes,
+               session.captureContext?.recordingOrigin != .importedAudio,
+               !self.isShuttingDown {
+                self.showMeetingFloatingNotes(activate: false)
+            }
             self.applyMeetingIndicatorStyle()
         }
         let finalizeMeetingSession: @MainActor (CompletedMeetingSession) async -> Bool = { [weak self] completed in
@@ -3336,9 +3524,12 @@ final class AppState {
                 self.notchCoordinator.isMeetingRecording = false
                 self.notchCoordinator.meetingDetectedApp = nil
                 self.notchCoordinator.meetingElapsed = 0
+                self.cancelPendingMeetingSavedDismissal()
+                self.lastSavedMeetingAutoOpened = false
                 self.meetingCompanionState.hide()
                 manager.notepad.resetProcessing()
                 self.meetingScratchpadWindowController.close()
+                self.meetingFloatingNotesController.closeAndReset()
                 return true
             case .failed(let resetNotchUI):
                 self.continuationPriorEndedAt.removeValue(forKey: meetingID)
@@ -3349,12 +3540,16 @@ final class AppState {
                 self.resumeMediaAfterRecording()
                 manager.notepad.resetProcessing()
                 if resetNotchUI {
+                    self.activeMeetingStartRequest = nil
                     self.meetingBackendAtStart.removeValue(forKey: cleaned.id)
                     self.notchCoordinator.isMeetingRecording = false
                     self.notchCoordinator.meetingDetectedApp = nil
                     self.notchCoordinator.meetingElapsed = 0
+                    self.cancelPendingMeetingSavedDismissal()
+                    self.lastSavedMeetingAutoOpened = false
                     self.meetingCompanionState.hide()
                     self.meetingScratchpadWindowController.close()
+                    self.meetingFloatingNotesController.closeAndReset()
                 }
                 return false
             case .saved(let copiedAudio, let offlineSync):
@@ -3371,8 +3566,12 @@ final class AppState {
                 ?? self.settingsManager.meetingTranscriptionBackend.rawValue
             guard let entry = self.dataStore.meetingEntry(id: meetingID) else {
                 self.activeProcessingMeetingID = nil
+                self.cancelPendingMeetingSavedDismissal()
+                self.lastSavedMeetingAutoOpened = false
+                self.meetingCompanionState.hide()
                 manager.notepad.resetProcessing()
                 self.meetingScratchpadWindowController.close()
+                self.meetingFloatingNotesController.closeAndReset()
                 return false
             }
             if cleaned.shouldDeleteRecordingAfterSave,
@@ -3398,6 +3597,21 @@ final class AppState {
             manager.notepad.resetProcessing()
             self.lastSavedMeetingID = meetingID
             self.meetingScratchpadWindowController.close()
+            self.meetingFloatingNotesController.closeAndReset()
+            let willAutoOpenSavedMeeting = !self.isShuttingDown
+                && self.settingsManager.meetingAutoOpenEnhancedNotes
+                && cleaned.captureContext?.recordingOrigin != .importedAudio
+                && !self.isClearingWorkspace
+            self.lastSavedMeetingAutoOpened = self.lastSavedMeetingAutoOpened || willAutoOpenSavedMeeting
+            if !self.isShuttingDown
+                && cleaned.captureContext?.recordingOrigin != .importedAudio
+                && !self.isClearingWorkspace {
+                self.presentMeetingSavedFeedback(wordCount: wordCount)
+            } else {
+                self.cancelPendingMeetingSavedDismissal()
+                self.lastSavedMeetingAutoOpened = false
+                self.meetingCompanionState.hide()
+            }
             if !self.isShuttingDown {
                 _ = await WebUIBridge.prepareSavedMeetingFiling(entry: entry, appState: self)
                 if !wasOpenedForProcessing
@@ -3497,16 +3711,24 @@ final class AppState {
             self.currentMeetingSystemTransport = nil
             self.hasWarnedBluetoothThisSession = false
             self.meetingContextDetector.stopLifecycleTracking()
-            self.meetingCompanionState.markError(message)
-            if let recorder = self.meetingRecorderManager {
+            let classified = MeetingErrorClassifier.classify(message: message)
+            let recorder = self.meetingRecorderManager
+            let isMidRecording = recorder?.isRecording == true && recorder?.isFinalizing != true
+            self.lastFailedMeetingRequest = (classified.isRetryable && !isMidRecording)
+                ? self.activeMeetingStartRequest
+                : nil
+            self.meetingCompanionState.markError(classified.message, subtype: classified.subtype)
+            if let recorder {
                 self.presentMeetingCompanion(manager: recorder)
             }
-            self.notchCoordinator.showError(message, subtype: .generic)
-            if let activeID = self.meetingRecorderManager?.activeSession?.id {
+            if !self.hostsMeetingIndicatorInBottomPill || isMidRecording {
+                self.notchCoordinator.showError(classified.message, subtype: classified.subtype)
+            }
+            if let activeID = recorder?.activeSession?.id {
                 self.meetingBackendAtStart.removeValue(forKey: activeID)
             }
             self.analyticsManager.capture("meeting_recording_error", properties: [
-                "error_kind": AnalyticsEventSanitizer.meetingErrorKind(for: message)
+                "error_kind": AnalyticsEventSanitizer.meetingErrorKind(for: classified.message)
             ])
             // If the fatal error landed mid-recording, the session is still
             // alive but the UI hides Stop in `.error` — finalize so the
@@ -3516,7 +3738,6 @@ final class AppState {
             // the audio tap is fully torn down, so do NOT resume media here
             // — that would unduck system audio while the tap is still live
             // and bleed it into the saved partial transcript.
-            let recorder = self.meetingRecorderManager
             if let recorder, recorder.isRecording, !recorder.isFinalizing {
                 Task { @MainActor [weak self] in
                     await self?.stopMeetingRecording()
@@ -3530,14 +3751,30 @@ final class AppState {
                 self.resumeMediaAfterRecording()
             }
         }
+        manager.onMicrophoneSilent = { [weak self] message in
+            guard let self else { return }
+            self.meetingCompanionState.updateAudioHealth(message, subtype: .microphone)
+            if !self.hostsMeetingIndicatorInBottomPill {
+                self.notchCoordinator.showError(message, subtype: .microphone)
+            }
+        }
+        manager.onMicrophoneRecovered = { [weak self] in
+            guard let self else { return }
+            if self.meetingCompanionState.audioHealthSubtype == .microphone {
+                self.meetingCompanionState.updateAudioHealth(nil)
+            }
+        }
         manager.onSystemAudioSilent = { [weak self] in
             guard let self else { return }
-            self.notchCoordinator.showError(
-                "Not hearing other side — check System Settings › Screen & System Audio",
-                subtype: .meetingSystemAudio
-            )
+            if !self.hostsMeetingIndicatorInBottomPill {
+                self.notchCoordinator.showError(
+                    "Not hearing other side — check System Settings › Screen & System Audio",
+                    subtype: .meetingSystemAudio
+                )
+            }
             self.meetingCompanionState.updateAudioHealth(
-                "Not hearing the other side. Check System Settings > Screen & System Audio."
+                "Not hearing the other side. Check System Settings > Screen & System Audio.",
+                subtype: .meetingSystemAudio
             )
             self.analyticsManager.capture("meeting_system_audio_silent", properties: [
                 "transport_type": self.currentMeetingSystemTransport?.rawValue ?? "unknown",
@@ -3547,7 +3784,10 @@ final class AppState {
         manager.onSystemAudioRecovered = { [weak self] in
             guard let self else { return }
             self.cancelPendingMeetingAutoStop()
-            self.meetingCompanionState.updateAudioHealth(nil)
+            if self.meetingCompanionState.audioHealthSubtype == .meetingSystemAudio
+                || self.meetingCompanionState.audioHealthSubtype == nil {
+                self.meetingCompanionState.updateAudioHealth(nil)
+            }
             self.analyticsManager.capture("meeting_system_audio_recovered")
         }
         manager.onSystemAudioTransportDetected = { [weak self] transport in
@@ -3567,8 +3807,9 @@ final class AppState {
         }
         manager.onWarning = { [weak self] message in
             guard let self else { return }
-            self.meetingCompanionState.updateAudioHealth(message)
-            self.notchCoordinator.showDone(message)
+            let cleaned = MeetingErrorClassifier.stripOSStatusSuffix(message)
+            let classified = MeetingErrorClassifier.classify(message: cleaned)
+            self.meetingCompanionState.updateAudioHealth(cleaned, subtype: classified.subtype)
         }
     }
 
@@ -5062,6 +5303,20 @@ final class AppState {
         cancelPendingMeetingAutoStop()
         stopMeetingAutoStopMonitor()
         silenceFailsafeWaivedForSessionID = nil
+        activeMeetingStartRequest = MeetingStartRequest(
+            detectedApp: detectedApp,
+            lifecycleMeeting: lifecycleMeeting,
+            suggestedTitle: suggestedTitle,
+            captureContext: captureContext,
+            recordingOriginOverride: recordingOriginOverride,
+            startOrigin: startOrigin,
+            captureModeOverride: captureModeOverride,
+            prepEntryID: prepEntryID,
+            selectedTemplateID: selectedTemplateID,
+            allowAutoContinuation: allowAutoContinuation,
+            continuationSeed: continuationSeed
+        )
+        lastFailedMeetingRequest = nil
         meetingPromptNotifier.clearPrompt()
         let resolvedLifecycleMeeting = lifecycleMeeting ?? meetingContextDetector.currentMeeting
         if let resolvedLifecycleMeeting {
@@ -5199,6 +5454,8 @@ final class AppState {
                 activeMeetingInitialPinned[targetSessionID] = true
             }
         }
+        cancelPendingMeetingSavedDismissal()
+        lastSavedMeetingAutoOpened = false
         meetingCompanionState.beginStarting(
             origin: resolvedStartOrigin,
             title: effectiveTitle,
@@ -5264,22 +5521,26 @@ final class AppState {
         cancelPendingMeetingAutoStop()
         stopMeetingAutoStopMonitor()
         silenceFailsafeWaivedForSessionID = nil
+        activeMeetingStartRequest = nil
         meetingPromptNotifier.clearPrompt()
         activeMeetingLifecycleContext = nil
         currentMeetingSystemTransport = nil
         hasWarnedBluetoothThisSession = false
         meetingContextDetector.stopLifecycleTracking()
         let stoppingSession = manager.activeSession
+        lastSavedMeetingAutoOpened = false
         if manager.isRecording {
             activeProcessingMeetingID = stoppingSession?.id
             meetingCompanionState.markProcessing(title: stoppingSession?.suggestedTitle)
             beginMeetingScratchpadProcessing(manager.notepad)
             meetingScratchpadWindowController.hideFloatingWindowOnly()
+            meetingFloatingNotesController.closeAndReset()
             if let stoppingID = stoppingSession?.id,
                settingsManager.meetingAutoOpenEnhancedNotes,
                stoppingSession?.captureContext?.recordingOrigin != .importedAudio,
                !isShuttingDown,
                !isClearingWorkspace {
+                lastSavedMeetingAutoOpened = true
                 openMeetingInWorkspace(id: stoppingID, activate: !isAutoStop)
             }
         }
@@ -7795,7 +8056,10 @@ final class AppState {
         activeInterruptedCaptureRecoveryTask?.task.cancel()
         retireInFlightAudioStartsForTerminalLifecycle(reason: "shutdown")
         systemPowerTransitionCoordinator.invalidate()
+        cancelPendingMeetingSavedDismissal()
         cancelAllMeetingSummaryTasks()
+        lastSavedMeetingAutoOpened = false
+        meetingFloatingNotesController.closeAndReset(animated: false)
         vocabularyBoostDownloadController.cancel()
         audioWarmUpRecoveryCoordinator.cancelPendingActivation()
         audioRecorder.teardownWarmSession()
@@ -7993,6 +8257,11 @@ final class AppState {
     }
 
     // MARK: - Indicator setup
+
+    func repositionAllIndicatorsForDisplayChange() {
+        indicatorRouter?.repositionActiveVisualization()
+        meetingScratchpadWindowController.repositionForDisplayChange()
+    }
 
     private func setupIndicators() {
         guard indicatorRouter == nil else { return }
@@ -10966,6 +11235,17 @@ final class AppState {
         webMainWindowController.show(appState: self, route: resolveSettingsCommandTab().webRoute)
     }
 
+    func openLabsSettings() {
+        guard settingsManager.onboardingCompleted else {
+            onboardingWindowController.show(appState: self)
+            return
+        }
+        webMainWindowController.show(
+            appState: self,
+            route: WebNavigationRoute(screen: "settings", section: "labs")
+        )
+    }
+
     /// Selection half of `showSettingsFromCommand()`: keeps an open Settings
     /// page (and its back target) as is, otherwise selects the preferred
     /// sidebar tab. Returns the tab the window should show.
@@ -11031,9 +11311,15 @@ final class AppState {
 
     func setAnalyticsEnabled(_ enabled: Bool) {
         analyticsManager.setAnalyticsEnabled(enabled)
+        syncSentryRuntimeConfiguration()
         if enabled {
             syncAnalyticsIdentity()
         }
+    }
+
+    func setExtendedTelemetryEnabled(_ enabled: Bool, source: String = "privacy_settings") {
+        analyticsManager.setExtendedTelemetryEnabled(enabled, source: source)
+        syncSentryRuntimeConfiguration()
     }
 
     func setCrashDiagnosticsEnabled(_ enabled: Bool) {
@@ -12440,8 +12726,7 @@ final class AppState {
                 return
             }
 
-            let earlySelectedText = hot.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !earlySelectedText.isEmpty {
+            if let earlySelectedText = SelectionTransformSupport.normalizedTransformableSelectedText(hot.selectedText) {
                 recordingPreselectedText = earlySelectedText
                 recordingPreselectedRange = hot.selectedRange
                 if settingsManager.selectionTransformEnabled && currentMode == .dictation {
@@ -17249,7 +17534,7 @@ final class AppState {
             fallbackProcessed: transcript
         )
         let rawSelectedText = result.selectedText ?? ""
-        let trimmedSelectedText = rawSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTransformableSelection = SelectionTransformSupport.hasTransformableSelectedText(rawSelectedText)
         let emailMode = CloudProcessingSupport.emailDictationMode(
             transcript: transcript,
             focusedFieldContent: result.focusedFieldContent,
@@ -17262,7 +17547,7 @@ final class AppState {
 
         // Selection transform branch — highlighted text plus speech.
         guard settingsManager.selectionTransformEnabled,
-              !trimmedSelectedText.isEmpty,
+              hasTransformableSelection,
               !commandTranscript.isEmpty
         else {
             return await cloudCleanupOrOriginal(
@@ -17697,7 +17982,7 @@ final class AppState {
         let destination = selectionDeliveryTarget ?? deliveryTarget
         let targetApp = destination?.application ?? capturedApplication
         let rawSelectedText = result.selectedText ?? ""
-        if !rawSelectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if SelectionTransformSupport.hasTransformableSelectedText(rawSelectedText) {
             pendingUnclearSelectionChoice = PendingUnclearSelectionChoice(
                 command: command,
                 processedDictation: processedDictation,

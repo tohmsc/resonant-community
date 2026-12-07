@@ -34,6 +34,8 @@ final class SystemAudioCapture: @unchecked Sendable {
     private let _pauseGate = OSAllocatedUnfairLock<MeetingAudioPauseGate?>(uncheckedState: nil)
     private let _audioLevel = OSAllocatedUnfairLock<Float>(uncheckedState: 0)
     private let _sampleCount = OSAllocatedUnfairLock<Int>(uncheckedState: 0)
+    private let _hasNonZeroAudio = OSAllocatedUnfairLock<Bool>(uncheckedState: false)
+    private let _outputDeviceName = OSAllocatedUnfairLock<String?>(uncheckedState: nil)
     private let dropCounter = MeetingAudioDropCounter(channelLabel: "system")
     private let callbackQueue = DispatchQueue(
         label: "com.resonance.resonant.system-audio",
@@ -44,6 +46,9 @@ final class SystemAudioCapture: @unchecked Sendable {
     )
 
     var audioLevel: Float { _audioLevel.withLock { $0 } }
+    var receivedBufferCount: Int { _sampleCount.withLock { $0 } }
+    var hasReceivedNonZeroAudio: Bool { _hasNonZeroAudio.withLock { $0 } }
+    var outputDeviceName: String? { _outputDeviceName.withLock { $0 } }
 
     struct CaptureStreams {
         let systemAudio: AsyncStream<AVAudioPCMBuffer>
@@ -195,6 +200,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         var tapID = AudioObjectID(kAudioObjectUnknown)
         var status = AudioHardwareCreateProcessTap(tapDescription, &tapID)
         guard status == noErr else {
+            Self.logger.error("AudioHardwareCreateProcessTap failed status=\(status)")
             finishStream()
             throw CaptureError.tapCreationFailed(status)
         }
@@ -226,6 +232,7 @@ final class SystemAudioCapture: @unchecked Sendable {
             &aggregateDeviceID
         )
         guard status == noErr else {
+            Self.logger.error("AudioHardwareCreateAggregateDevice failed status=\(status)")
             _ = AudioHardwareDestroyProcessTap(tapID)
             finishStream()
             throw CaptureError.aggregateDeviceCreationFailed(status)
@@ -254,6 +261,7 @@ final class SystemAudioCapture: @unchecked Sendable {
             self?.handleInputData(inInputData, format: format)
         }
         guard status == noErr, let ioProcID else {
+            Self.logger.error("AudioDeviceCreateIOProcIDWithBlock failed status=\(status)")
             _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
             _ = AudioHardwareDestroyProcessTap(tapID)
             finishStream()
@@ -262,6 +270,7 @@ final class SystemAudioCapture: @unchecked Sendable {
 
         status = AudioDeviceStart(aggregateDeviceID, ioProcID)
         guard status == noErr else {
+            Self.logger.error("AudioDeviceStart failed status=\(status)")
             _ = AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
             _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
             _ = AudioHardwareDestroyProcessTap(tapID)
@@ -275,9 +284,14 @@ final class SystemAudioCapture: @unchecked Sendable {
         _aggregateDeviceID.withLock { $0 = finalAggregateDeviceID }
         _ioProcID.withLock { $0 = ioProcID }
         _sampleCount.withLock { $0 = 0 }
+        _hasNonZeroAudio.withLock { $0 = false }
 
         let resolvedTransport = MeetingAudioTransportInfo.transport(for: clockDeviceID)
-        let clockName = MeetingAudioTransportInfo.deviceName(for: clockDeviceID) ?? "unknown"
+        let rawClockName = MeetingAudioTransportInfo.deviceName(for: clockDeviceID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedClockName = (rawClockName?.isEmpty == false ? rawClockName : nil)
+        _outputDeviceName.withLock { $0 = resolvedClockName }
+        let clockName = resolvedClockName ?? "unknown"
         let scopeLabel = isDeviceScoped ? "device" : "process"
         Self.logger.info("System audio capture started (format: \(format.sampleRate)Hz, \(format.channelCount)ch, scope: \(scopeLabel, privacy: .public), clock: \(clockName, privacy: .private(mask: .hash)))")
 
@@ -373,6 +387,8 @@ final class SystemAudioCapture: @unchecked Sendable {
 
         _audioLevel.withLock { $0 = 0 }
         _sampleCount.withLock { $0 = 0 }
+        _hasNonZeroAudio.withLock { $0 = false }
+        _outputDeviceName.withLock { $0 = nil }
 
         Self.logger.info("System audio capture stopped")
     }
@@ -430,6 +446,9 @@ final class SystemAudioCapture: @unchecked Sendable {
         Self.applyGain(to: pcmBuffer)
 
         let rms = Self.normalizedRMS(from: pcmBuffer)
+        if rms > MeetingAudioHealthPolicy.nonZeroAudioFloor {
+            _hasNonZeroAudio.withLock { $0 = true }
+        }
         _audioLevel.withLock { $0 = min(rms * 25, 1.0) }
 
         let count = _sampleCount.withLock { state -> Int in
@@ -724,21 +743,13 @@ final class SystemAudioCapture: @unchecked Sendable {
         var errorDescription: String? {
             switch self {
             case .noOutputDevice:
-                "No audio output device is currently available."
-            case .outputDeviceUIDUnavailable(let status):
-                "Unable to inspect the system output device (OSStatus \(status))."
-            case .tapCreationFailed(let status):
-                "System audio capture could not start. Enable System Audio Recording for Resonant in System Settings > Privacy & Security (OSStatus \(status))."
-            case .aggregateDeviceCreationFailed(let status):
-                "Unable to create the Core Audio aggregate device (OSStatus \(status))."
-            case .tapFormatUnavailable(let status):
-                "Unable to inspect the system audio tap format (OSStatus \(status))."
-            case .invalidTapFormat:
-                "System audio capture produced an unsupported audio format."
-            case .ioProcCreationFailed(let status):
-                "Unable to create the system audio IO callback (OSStatus \(status))."
-            case .startFailed(let status):
-                "Unable to start system audio capture (OSStatus \(status))."
+                "No audio output device is available — recording your microphone only."
+            case .outputDeviceUIDUnavailable:
+                "Call audio couldn't start — recording your microphone only."
+            case .tapCreationFailed:
+                "Couldn't capture call audio — allow System Audio Recording in System Settings."
+            case .aggregateDeviceCreationFailed, .tapFormatUnavailable, .invalidTapFormat, .ioProcCreationFailed, .startFailed:
+                "Call audio couldn't start — recording your microphone only."
             case .emptyProcessScope:
                 "Process-scoped capture requires at least one process or bundle identifier."
             case .bundleIDsUnavailable:

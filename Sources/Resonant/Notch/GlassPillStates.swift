@@ -50,10 +50,10 @@ enum GlassPillProcessingMark {
     /// One clockwise turn.
     static let period: Double = 1.2
     /// Logo to mark, and back.
-    static let enterDuration: Double = 0.42
-    static let exitDuration: Double = 0.32
+    static let enterDuration: Double = 0.26
+    static let exitDuration: Double = 0.20
     /// Reduce Motion: a plain cross-fade.
-    static let steadyDuration: Double = 0.2
+    static let steadyDuration: Double = 0.14
 
     struct Dot: Equatable {
         /// From the disc's centre, y down.
@@ -256,6 +256,8 @@ struct GlassPillIssue: Equatable, Sendable {
     enum Fix: Equatable, Sendable {
         /// Run the failed dictation's saved audio again.
         case retry
+        /// Retry starting a failed meeting recording.
+        case retryMeeting
         /// The error card's own fix (`AppState.performNotchIssueFix`).
         case standard
         /// Switch to another microphone, as the mic menu does.
@@ -267,16 +269,20 @@ struct GlassPillIssue: Equatable, Sendable {
         let fix: Fix
     }
 
-    /// What went wrong, in one short line (two at most for a raw message).
+    /// What went wrong, in one short line (two at most for a long one).
     let message: String
     let solution: Solution?
     /// A model download under way, 0…1: shown in place of a button.
     var progress: Double? = nil
+    /// Meeting issues/warnings include an inline dismiss (`×`) alongside the fix button.
+    var showsDismiss: Bool = false
 
     static func make(
         message: String,
         subtype: NotchOverlayState.ErrorSubtype?,
         offersRetry: Bool,
+        offersMeetingRetry: Bool = false,
+        showsDismiss: Bool = false,
         download: IndicatorModelTransferState? = nil,
         mics: [MicSwitcherOption] = []
     ) -> GlassPillIssue {
@@ -285,7 +291,8 @@ struct GlassPillIssue: Equatable, Sendable {
             return GlassPillIssue(
                 message: download.statusText,
                 solution: nil,
-                progress: download.isLoading ? nil : download.progress
+                progress: download.isLoading ? nil : download.progress,
+                showsDismiss: showsDismiss
             )
         }
         if subtype == .model || message.lowercased().contains("model"),
@@ -294,15 +301,29 @@ struct GlassPillIssue: Equatable, Sendable {
             return GlassPillIssue(
                 message: name,
                 solution: nil,
-                progress: downloading.percent.map { Double($0) / 100 } ?? 0
+                progress: downloading.percent.map { Double($0) / 100 } ?? 0,
+                showsDismiss: showsDismiss
             )
         }
 
         let card = notchIssuePresentation(message: message, subtype: subtype, offersRetry: offersRetry)
-        return GlassPillIssue(message: shortMessage(card.title, subtype: subtype), solution: solution(card, subtype: subtype, message: message, mics: mics))
+        return GlassPillIssue(
+            message: shortMessage(card.title, subtype: subtype),
+            solution: solution(
+                card,
+                subtype: subtype,
+                message: message,
+                offersMeetingRetry: offersMeetingRetry,
+                mics: mics
+            ),
+            showsDismiss: showsDismiss
+        )
     }
 
     private static func shortMessage(_ title: String, subtype: NotchOverlayState.ErrorSubtype?) -> String {
+        if subtype == .meetingSystemAudio {
+            return "Not hearing the other side"
+        }
         switch title {
         case "Turn on Resonant under Microphone", "Microphone access needed":
             return "Microphone access is off"
@@ -321,10 +342,32 @@ struct GlassPillIssue: Equatable, Sendable {
         _ card: NotchIssuePresentation,
         subtype: NotchOverlayState.ErrorSubtype?,
         message: String,
+        offersMeetingRetry: Bool,
         mics: [MicSwitcherOption]
     ) -> Solution? {
-        guard let label = card.actionLabel else { return nil }
         if card.performsRetry { return Solution(label: "Try again", fix: .retry) }
+        if offersMeetingRetry {
+            let lowered = message.lowercased()
+            let isMicPermission = lowered.contains("permission")
+                || lowered.contains("privacy")
+                || lowered.contains("enable")
+                || lowered.contains("microphone access")
+            if subtype == .microphone,
+               !isMicPermission,
+               let other = otherMic(mics, avoiding: message) {
+                let name = MicLabelFormatter.compactName(other.name, maxCharacters: 18)
+                return Solution(label: "Use \(name.isEmpty ? other.name : name)", fix: .useMic(id: other.id))
+            }
+            let canRetryMeeting = subtype != .model
+                && subtype != .meetingSystemAudio
+                && !isMicPermission
+                && !lowered.contains("no microphone")
+                && !lowered.contains("no input device")
+            if canRetryMeeting {
+                return Solution(label: "Try again", fix: .retryMeeting)
+            }
+        }
+        guard let label = card.actionLabel else { return nil }
         switch label {
         case "Change Mic", "Choose Mic", "Check Mic":
             // A mic that gave nothing: the default way out is another mic.
@@ -375,7 +418,8 @@ struct GlassPillIssue: Equatable, Sendable {
     /// The drop hugs what it says, up to the menu's 233: a short problem
     /// gets a small drop.
     var size: CGSize {
-        let rows: CGFloat = solution == nil && progress == nil ? 0 : GlassPillMenuGeometry.rowHeight
+        let hasActionRow = solution != nil || progress != nil || showsDismiss
+        let rows: CGFloat = hasActionRow ? GlassPillMenuGeometry.rowHeight : 0
         let text = (message as NSString).boundingRect(
             with: CGSize(width: Self.messageWidth, height: 200),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -388,9 +432,12 @@ struct GlassPillIssue: Equatable, Sendable {
         } else {
             0
         }
+        let dismissWidth: CGFloat = showsDismiss
+            ? (GlassPillMetrics.disc + (fix > 0 ? GlassPillMetrics.gap : 0))
+            : 0
         // A few points of slack: SwiftUI sets a line a touch wider than
         // AppKit measures it, and a one-line message must never wrap.
-        let content = min(Self.messageWidth, ceil(max(text, fix)) + Self.measureSlack)
+        let content = min(Self.messageWidth, ceil(max(text, fix + dismissWidth)) + Self.measureSlack)
         let chrome = 2 * GlassPillMenuGeometry.padding + 2 * GlassPillMenuGeometry.rowInset
         return CGSize(
             width: lines > 1 ? GlassPillMenuGeometry.width : min(GlassPillMenuGeometry.width, chrome + content),
@@ -524,6 +571,33 @@ struct GlassPillFixButton: View {
         }
         .clickableCursor()
         .accessibilityLabel(label)
+    }
+}
+
+/// Compact monochrome close button paired with meeting issues/warnings so the
+/// user can dismiss a drop explicitly without getting stuck.
+struct GlassPillDismissButton: View {
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.glassPillPalette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(palette.fixText)
+                .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+                .background(Circle().fill(isHovered ? palette.fixFillHover : palette.fixFill))
+                .overlay(Circle().strokeBorder(palette.fixBorder, lineWidth: 0.5))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .clickableCursor()
+        .accessibilityLabel("Dismiss")
     }
 }
 

@@ -404,4 +404,52 @@ final class WordLearningPromptTests: XCTestCase {
         XCTAssertNil(coordinator.activePrompt)
         XCTAssertEqual(notch.dismissPoofCount, poofBefore)
     }
+
+    func testAnchorResolverPinsAllFloatingStylesToPinnedDisplay() {
+        let screen1 = MicroScreenSnapshot(
+            displayID: 1,
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 830)
+        )
+        let screen2 = MicroScreenSnapshot(
+            displayID: 2,
+            frame: CGRect(x: 1440, y: 0, width: 2560, height: 1440),
+            visibleFrame: CGRect(x: 1440, y: 64, width: 2560, height: 1350)
+        )
+        let trackedOnScreen2 = MicroTrackedAnchorRead(
+            caretRect: CGRect(x: 1800, y: 500, width: 2, height: 18),
+            windowRect: CGRect(x: 1700, y: 200, width: 800, height: 600),
+            didFullResolve: true
+        )
+        let cardSize = CGSize(width: 340, height: 64)
+        let clamp1 = screen1.visibleFrame.insetBy(dx: 8, dy: 8)
+
+        for style in DictationIndicatorStyle.allCases {
+            let resolution = WordLearningPromptAnchorResolver.resolveAnchor(
+                for: style,
+                screens: [screen1, screen2],
+                pinnedDisplayId: 1,
+                glassOrbSize: .medium,
+                glassOrbPosition: CGPoint(x: 0.5, y: 0),
+                statusItemRect: nil,
+                trackedRead: trackedOnScreen2,
+                mouseLocation: CGPoint(x: 2000, y: 500)
+            )
+            XCTAssertNotNil(resolution, "Expected pinned anchor for \(style.rawValue)")
+            if let resolution {
+                XCTAssertEqual(resolution.screenVisibleFrame, screen1.visibleFrame, "Expected \(style.rawValue) on screen 1")
+                let origin = FloatingTooltipPlacement.cardOrigin(
+                    cardSize: cardSize,
+                    anchor: resolution.anchorRect,
+                    edge: resolution.edge,
+                    clampRect: clamp1,
+                    gap: 10
+                )
+                XCTAssertGreaterThanOrEqual(origin.x, clamp1.minX)
+                XCTAssertGreaterThanOrEqual(origin.y, clamp1.minY)
+                XCTAssertLessThanOrEqual(origin.x + cardSize.width, clamp1.maxX)
+                XCTAssertLessThanOrEqual(origin.y + cardSize.height, clamp1.maxY)
+            }
+        }
+    }
 }

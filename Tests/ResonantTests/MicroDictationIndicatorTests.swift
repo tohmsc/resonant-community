@@ -900,4 +900,176 @@ final class MicroDictationIndicatorTests: XCTestCase {
         XCTAssertNotNil(library.makeFunction(name: "glassOrbVertex"))
         XCTAssertNotNil(library.makeFunction(name: "glassOrbFragment"))
     }
+
+    func testDisplayPinningAcrossTargetScreenCaretAndWindowCornerPip() throws {
+        let primary = MicroScreenSnapshot(
+            displayID: 1,
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 40, width: 1512, height: 910)
+        )
+        let secondary = MicroScreenSnapshot(
+            displayID: 2,
+            frame: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+            visibleFrame: CGRect(x: 1512, y: 64, width: 2560, height: 1350)
+        )
+        let screens = [primary, secondary]
+        let panel = CGSize(width: 36, height: 36)
+
+        // Pinned overrides both preferredDisplayID and mouseLocation.
+        XCTAssertEqual(
+            MicroIndicatorAnchorResolver.resolveTargetScreen(
+                pinnedDisplayId: 1,
+                screens: screens,
+                mouseLocation: CGPoint(x: 2000, y: 500),
+                preferredDisplayID: 2
+            ),
+            primary
+        )
+        // Disconnected pinned display falls back to preferredDisplayID -> pointer -> first.
+        XCTAssertEqual(
+            MicroIndicatorAnchorResolver.resolveTargetScreen(
+                pinnedDisplayId: 999,
+                screens: screens,
+                mouseLocation: CGPoint(x: 300, y: 500),
+                preferredDisplayID: 2
+            ),
+            secondary
+        )
+        // Unpinned uses preferredDisplayID, then pointer, then first.
+        XCTAssertEqual(
+            MicroIndicatorAnchorResolver.resolveTargetScreen(
+                pinnedDisplayId: nil,
+                screens: screens,
+                mouseLocation: CGPoint(x: 300, y: 500),
+                preferredDisplayID: 2
+            ),
+            secondary
+        )
+        XCTAssertEqual(
+            MicroIndicatorAnchorResolver.resolveTargetScreen(
+                pinnedDisplayId: nil,
+                screens: screens,
+                mouseLocation: CGPoint(x: 2000, y: 500),
+                preferredDisplayID: nil
+            ),
+            secondary
+        )
+
+        // Caret / focused field / pointer ON pinned screen attaches normally.
+        let caretOnPrimary = CGRect(x: 300, y: 500, width: 2, height: 18)
+        let attachedCaret = try XCTUnwrap(
+            MicroIndicatorAnchorResolver.caretAnchor(
+                caretAppKitRect: caretOnPrimary,
+                elementAppKitRect: nil,
+                pointer: CGPoint(x: 2000, y: 500),
+                panelSize: panel,
+                screens: screens,
+                fallbackScreen: primary,
+                pinnedScreen: primary
+            )
+        )
+        XCTAssertEqual(attachedCaret.tier, .caretRange)
+        XCTAssertEqual(
+            attachedCaret.origin,
+            MicroIndicatorAnchorResolver.caretDotOrigin(
+                caretAppKitRect: caretOnPrimary,
+                panelSize: panel,
+                visibleFrame: primary.visibleFrame
+            )
+        )
+
+        // Caret / focused field / pointer ON secondary rests cleanly inside primary.visibleFrame.
+        let caretOnSecondary = CGRect(x: 1800, y: 600, width: 2, height: 18)
+        let elementOnSecondary = CGRect(x: 1700, y: 500, width: 400, height: 200)
+        let offscreenCaret = try XCTUnwrap(
+            MicroIndicatorAnchorResolver.caretAnchor(
+                caretAppKitRect: caretOnSecondary,
+                elementAppKitRect: elementOnSecondary,
+                pointer: CGPoint(x: 2000, y: 500),
+                panelSize: panel,
+                screens: screens,
+                fallbackScreen: primary,
+                pinnedScreen: primary
+            )
+        )
+        XCTAssertEqual(offscreenCaret.tier, .pointer)
+        XCTAssertTrue(primary.visibleFrame.contains(CGPoint(x: offscreenCaret.origin.x + panel.width / 2, y: offscreenCaret.origin.y + panel.height / 2)))
+
+        // Window on pinned screen attaches to its corner; window on secondary falls back to pinned corner.
+        let windowOnPrimary = CGRect(x: 200, y: 200, width: 700, height: 500)
+        XCTAssertEqual(
+            MicroIndicatorAnchorResolver.resolvedWindowCornerPipOrigin(
+                windowAppKitRect: windowOnPrimary,
+                panelSize: panel,
+                screens: screens,
+                fallbackScreen: primary,
+                pinnedScreen: primary
+            ),
+            MicroIndicatorAnchorResolver.windowCornerPipOrigin(
+                windowAppKitRect: windowOnPrimary,
+                panelSize: panel,
+                visibleFrame: primary.visibleFrame
+            )
+        )
+        let windowOnSecondary = CGRect(x: 1700, y: 200, width: 800, height: 600)
+        XCTAssertEqual(
+            MicroIndicatorAnchorResolver.resolvedWindowCornerPipOrigin(
+                windowAppKitRect: windowOnSecondary,
+                panelSize: panel,
+                screens: screens,
+                fallbackScreen: primary,
+                pinnedScreen: primary
+            ),
+            MicroIndicatorAnchorResolver.windowCornerPipOrigin(
+                windowAppKitRect: primary.visibleFrame,
+                panelSize: panel,
+                visibleFrame: primary.visibleFrame
+            )
+        )
+    }
+
+    func testWebUIBridgeDisplayOptionsAndPinnedDisplayPatch() {
+        let options = WebUIBridge.displayOptions(from: [
+            (id: 1, name: "Studio Display", isPrimary: true),
+            (id: 2, name: "  Studio Display ", isPrimary: false),
+            (id: 3, name: "   ", isPrimary: false),
+        ])
+        XCTAssertEqual(
+            options,
+            [
+                WebUIBridge.DisplayOption(id: 1, name: "Studio Display (1)", isPrimary: true),
+                WebUIBridge.DisplayOption(id: 2, name: "Studio Display (2)", isPrimary: false),
+                WebUIBridge.DisplayOption(id: 3, name: "Display 3", isPrimary: false),
+            ]
+        )
+
+        let settings = SettingsManager.shared
+        let originalPinned = settings.pinnedDisplayId
+        defer { settings.pinnedDisplayId = originalPinned }
+
+        WebUIBridge.applySettingsPatch(["pinnedDisplayId": 42], to: settings)
+        XCTAssertEqual(settings.pinnedDisplayId, 42)
+
+        // Bool (ObjC NSNumber) and non-positive integers are ignored.
+        WebUIBridge.applySettingsPatch(["pinnedDisplayId": true], to: settings)
+        XCTAssertEqual(settings.pinnedDisplayId, 42)
+        WebUIBridge.applySettingsPatch(["pinnedDisplayId": 0], to: settings)
+        XCTAssertEqual(settings.pinnedDisplayId, 42)
+        WebUIBridge.applySettingsPatch(["pinnedDisplayId": -7], to: settings)
+        XCTAssertEqual(settings.pinnedDisplayId, 42)
+
+        let full = WebUIBridge.makeFullSettings(
+            settings: settings,
+            mics: [],
+            templates: [],
+            calendarAuthorized: false,
+            isLoggedIn: false,
+            availableDisplays: options
+        )
+        XCTAssertEqual(full.pinnedDisplayId, 42)
+        XCTAssertEqual(full.availableDisplays, options)
+
+        WebUIBridge.applySettingsPatch(["pinnedDisplayId": NSNull()], to: settings)
+        XCTAssertNil(settings.pinnedDisplayId)
+    }
 }

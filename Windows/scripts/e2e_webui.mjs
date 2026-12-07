@@ -204,6 +204,7 @@ function windowsBridgeInitScript() {
     hipaaMode: false,
     crashDiagnosticsEnabled: true,
     analyticsEnabled: true,
+    extendedTelemetryEnabled: false,
     localAPIEnabled: true,
     localAPIPort: 19222,
     localAPIRunning: true,

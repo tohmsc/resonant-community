@@ -153,7 +153,7 @@ final class GlassDictationPillTests: XCTestCase {
             if firstAtRest == nil, motion.rise.value >= 1 { firstAtRest = frame + 1 }
             if abs(motion.rise.value - 1) * Double(travel) > 0.25 { lastOffRest = frame + 1 }
             peakStretch = max(peakStretch, blob.stretch)
-            if frame < 12 {
+            if frame < 6 {
                 // While it is moving fast it runs thinner than a drop at rest would.
                 let still = GlassPillBlob(placement: placement, rise: blob.rise, spread: blob.spread)
                 narrowest = min(narrowest, blob.rect.width / still.rect.width)
@@ -161,10 +161,10 @@ final class GlassDictationPillTests: XCTestCase {
             }
         }
         let overshoot = (peakRise - 1) * Double(travel)
-        XCTAssertGreaterThan(overshoot, 0.2, "alive: it is caught just past its rest (pt)")
-        XCTAssertLessThan(overshoot, 1, "a hint, under a point: no bounce you can see")
-        XCTAssertLessThanOrEqual(firstAtRest ?? .max, 12, "it arrives fast")
-        XCTAssertLessThanOrEqual(lastOffRest, 18, "and is still within a quarter point by frame 18")
+        XCTAssertGreaterThan(overshoot, 1.0, "elastic: catches visibly past its rest (pt)")
+        XCTAssertLessThan(overshoot, 4.0, "controlled elastic overshoot under 4 pt")
+        XCTAssertLessThanOrEqual(firstAtRest ?? .max, 8, "it arrives fast")
+        XCTAssertLessThanOrEqual(lastOffRest, 14, "and settles within a quarter point by frame 14")
         XCTAssertGreaterThan(peakStretch, 0.4)
         XCTAssertLessThan(narrowest, 0.95)
         XCTAssertTrue(motion.isSettled(open: true), "at rest inside a second and a half")
@@ -208,15 +208,20 @@ final class GlassDictationPillTests: XCTestCase {
     }
 
     func testDropIsPulledBackInWithoutBouncing() {
+        let placement = samplePlacement(.mic)
         var motion = GlassPillMotion()
         motion.snap(open: true)
         var lowest = 1.0
+        var prevMinY = motion.blob(toward: placement).rect.minY
         for frame in 0..<60 {
             motion.advance(open: false, dt: 1.0 / 60)
             lowest = min(lowest, motion.rise.value, motion.spread.value)
-            if frame == 6 {
+            let blob = motion.blob(toward: placement)
+            XCTAssertGreaterThanOrEqual(blob.rect.minY, prevMinY - 0.001, "frame \(frame): closes downward without kicking up")
+            prevMinY = blob.rect.minY
+            if frame == 3 {
                 XCTAssertLessThan(motion.spread.value, motion.rise.value, "it narrows before it drops")
-                let reveal = motion.blob(toward: samplePlacement(.mic)).reveal
+                let reveal = blob.reveal
                 XCTAssertLessThan(reveal.rowOpacity(0, of: 3), 0.5, "the top row goes first")
                 XCTAssertGreaterThan(reveal.rowOpacity(2, of: 3), reveal.rowOpacity(0, of: 3), "the row by the pill goes last")
                 XCTAssertTrue(reveal.carrying, "and the icon rides the drop home")
@@ -325,16 +330,221 @@ final class GlassDictationPillTests: XCTestCase {
         XCTAssertEqual(fresh.map(\.id), ["a", "b"])
     }
 
-    func testWordsBubbleIsPillHeightForOneLineAndGrowsForTwo() {
+    func testWordsBubbleIsAlwaysOneRowAndWiderThanThePillWhenLong() {
         let short = GlassPillMenuContent.words("Hold fn to talk", isHint: true).size
         XCTAssertEqual(short.height, GlassPillMetrics.height)
         XCTAssertLessThan(short.width, GlassPillMenuGeometry.width)
-        let long = GlassPillMenuContent.words(
-            String(repeating: "ship the level meter then the glass pill ", count: 4),
-            isHint: false
-        ).size
-        XCTAssertEqual(long.width, GlassPillMenuGeometry.width)
-        XCTAssertGreaterThan(long.height, GlassPillMetrics.height)
+        XCTAssertFalse(GlassPillMenuContent.wordsOverflow("Hold fn to talk"))
+
+        let longText = String(repeating: "ship the level meter then the glass pill ", count: 4)
+        let long = GlassPillMenuContent.words(longText, isHint: false).size
+        // Never a second row: exactly the pill's height, however much you say.
+        XCTAssertEqual(long.height, GlassPillMetrics.height)
+        XCTAssertEqual(long.width, GlassPillMenuContent.wordsMaxWidth)
+        XCTAssertTrue(GlassPillMenuContent.wordsOverflow(longText))
+        // Past the 144 pt pill on both sides, but no wider than ~270.
+        XCTAssertGreaterThan(long.width, GlassPillMetrics.listeningWidth + 2 * GlassPillMetrics.disc)
+        XCTAssertLessThanOrEqual(long.width, 280)
+        XCTAssertGreaterThanOrEqual(long.width, 260)
+    }
+
+    func testWordsBubbleGrowsInStepsAndSitsCentredOverThePill() {
+        var last: CGFloat = 0
+        var text = ""
+        for word in ["so", "the", "plan", "for", "today", "is", "to", "ship", "it", "and", "then", "rest"] {
+            text += (text.isEmpty ? "" : " ") + word
+            let size = GlassPillMenuContent.wordsSize(text)
+            XCTAssertEqual(size.height, GlassPillMetrics.height)
+            XCTAssertGreaterThanOrEqual(size.width, last, "never shrinks while you add words")
+            if size.width < GlassPillMenuContent.wordsMaxWidth {
+                XCTAssertEqual(size.width.truncatingRemainder(dividingBy: GlassPillMetrics.gap), 0, accuracy: 0.001)
+            }
+            last = size.width
+        }
+        let pill = CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height)
+        let geometry = GlassPillMenuGeometry(
+            zone: .waveform,
+            pillSize: pill,
+            menuSize: GlassPillMenuContent.wordsSize(String(repeating: "word ", count: 80))
+        )
+        let rect = geometry.menuRect
+        XCTAssertEqual(rect.midX, pill.width / 2, accuracy: 0.001)
+        XCTAssertLessThan(rect.minX, 0, "reaches past the pill's left end")
+        XCTAssertGreaterThan(rect.maxX, pill.width, "and past its right end")
+        XCTAssertEqual(-rect.minX, rect.maxX - pill.width, accuracy: 0.001)
+    }
+
+    func testStreamingTailKeepsTheNewestWholeWordsWithoutAnEllipsis() {
+        let said = (1...200).map { "word\($0)" }.joined(separator: "  ")
+        let tail = BottomDictationPill.streamingTail(said)
+        XCTAssertFalse(tail.contains("\u{2026}"))
+        XCTAssertFalse(tail.contains("..."))
+        XCTAssertTrue(tail.hasSuffix("word200"))
+        XCTAssertFalse(tail.contains("  "))
+        XCTAssertLessThanOrEqual(
+            GlassPillMenuContent.wordsTextWidth(tail),
+            2 * GlassPillMenuContent.wordsMaxWidth
+        )
+        XCTAssertTrue(tail.split(separator: " ").allSatisfy { $0.hasPrefix("word") }, "only whole words")
+        XCTAssertEqual(BottomDictationPill.streamingTail("  hello   there "), "hello there")
+        let giant = String(repeating: "x", count: 600)
+        let giantTail = BottomDictationPill.streamingTail(giant)
+        XCTAssertFalse(giantTail.isEmpty)
+        XCTAssertLessThanOrEqual(GlassPillMenuContent.wordsTextWidth(giantTail), 2 * GlassPillMenuContent.wordsMaxWidth)
+    }
+
+    func testWordsGlideByTheWidthOfWhatWasAdded() {
+        XCTAssertEqual(GlassPillWordsStream.appendedWidth(from: "", to: "hello"), 0)
+        XCTAssertEqual(GlassPillWordsStream.appendedWidth(from: "hello", to: "hello"), 0)
+        let added = GlassPillWordsStream.appendedWidth(from: "hello there", to: "hello there friend")
+        XCTAssertEqual(
+            added,
+            GlassPillMenuContent.wordsTextWidth("hello there friend") - GlassPillMenuContent.wordsTextWidth("hello there"),
+            accuracy: 0.001
+        )
+        // The start was trimmed away: still glides by the new words only.
+        let trimmed = GlassPillWordsStream.appendedWidth(from: "one two three four", to: "three four five")
+        XCTAssertEqual(trimmed, GlassPillMenuContent.wordsTextWidth(" five"), accuracy: 0.001)
+        // A rewrite settles in place.
+        XCTAssertEqual(GlassPillWordsStream.appendedWidth(from: "red car", to: "blue bus"), 0)
+    }
+
+    func testWordsDissolveAtBothEdgesOnlyWhenTheyOverflow() {
+        let width = GlassPillMenuContent.wordsMaxWidth
+        let sharp = GlassPillWordsStream.edgeStops(width: width, sharp: true)
+        let soft = GlassPillWordsStream.edgeStops(width: width, sharp: false)
+        XCTAssertEqual(sharp.first?.opacity, 0, "clear at the left edge")
+        XCTAssertEqual(sharp.last?.opacity, 0, "clear at the right edge")
+        // Crisp from just inside the left feather to just inside the right one.
+        let crisp = sharp.filter { $0.opacity == 1 }.map(\.location)
+        XCTAssertLessThan(crisp.min() ?? 1, 0.15)
+        XCTAssertGreaterThan(crisp.max() ?? 0, 0.9)
+        XCTAssertTrue(soft.contains { $0.opacity > 0.5 && $0.location < 0.15 }, "blur peaks near the left edge")
+        XCTAssertTrue(soft.contains { $0.opacity > 0.5 && $0.location > 0.9 }, "and near the right edge")
+        XCTAssertEqual(soft.first?.opacity, 0)
+        XCTAssertEqual(soft.last?.opacity, 0)
+        for stops in [sharp, soft] {
+            XCTAssertEqual(stops.map(\.location), stops.map(\.location).sorted())
+        }
+    }
+
+    func testWordsStreamByThemselvesOnlyWhenShowWordsIsOn() {
+        XCTAssertEqual(
+            BottomDictationPill.glassRestingZone(
+                isGlass: true, liveTranscriptPreviewEnabled: true, rowKind: .listening, liveText: "hello there"
+            ),
+            .waveform
+        )
+        XCTAssertNil(
+            BottomDictationPill.glassRestingZone(
+                isGlass: true, liveTranscriptPreviewEnabled: false, rowKind: .listening, liveText: "hello there"
+            ),
+            "off: the pill stays quiet while you speak"
+        )
+        XCTAssertNil(BottomDictationPill.glassRestingZone(
+            isGlass: true, liveTranscriptPreviewEnabled: true, rowKind: .listening, liveText: "  "
+        ))
+        XCTAssertNil(BottomDictationPill.glassRestingZone(
+            isGlass: true, liveTranscriptPreviewEnabled: true, rowKind: .listening, liveText: nil
+        ))
+        XCTAssertNil(BottomDictationPill.glassRestingZone(
+            isGlass: true, liveTranscriptPreviewEnabled: true, rowKind: .working, liveText: "hello"
+        ))
+        XCTAssertNil(BottomDictationPill.glassRestingZone(
+            isGlass: true, liveTranscriptPreviewEnabled: true, rowKind: .issue, liveText: "hello"
+        ), "a problem's fix takes priority")
+        XCTAssertNil(BottomDictationPill.glassRestingZone(
+            isGlass: false, liveTranscriptPreviewEnabled: true, rowKind: .listening, liveText: "hello"
+        ))
+        XCTAssertNil(BottomDictationPill.glassRestingZone(
+            isGlass: true, liveTranscriptPreviewEnabled: true, rowKind: .listening, showsCard: true, liveText: "hello"
+        ))
+    }
+
+    func testRestingWordsOpenByThemselvesAndHoverSlidesAwayAndBack() async throws {
+        let hover = GlassPillHoverModel()
+        hover.reduceMotion = true
+        hover.setResting(.waveform)
+        XCTAssertTrue(hover.isOpen, "words come out without a hover")
+        XCTAssertEqual(hover.zone, .waveform)
+
+        // Hovering the model disc slides the same drop to the models.
+        hover.hover(.model, true)
+        XCTAssertEqual(hover.zone, .model)
+        XCTAssertTrue(hover.isOpen)
+
+        // Leaving: back to the words, not into the pill.
+        hover.hover(.model, false)
+        try await Task.sleep(for: GlassPillHoverModel.closeGrace + .milliseconds(120))
+        XCTAssertTrue(hover.isOpen)
+        XCTAssertEqual(hover.zone, .waveform)
+
+        // The mic too.
+        hover.hover(.mic, true)
+        XCTAssertEqual(hover.zone, .mic)
+        hover.close()
+        XCTAssertEqual(hover.zone, .waveform, "a pick goes back to the words")
+        XCTAssertTrue(hover.isOpen)
+
+        // Hovering the words themselves and leaving keeps them out.
+        hover.hover(.waveform, true)
+        hover.hover(.waveform, false)
+        try await Task.sleep(for: GlassPillHoverModel.closeGrace + .milliseconds(120))
+        XCTAssertTrue(hover.isOpen)
+        XCTAssertEqual(hover.zone, .waveform)
+
+        // You stop talking: the words go back in.
+        hover.setResting(nil)
+        XCTAssertFalse(hover.isOpen)
+    }
+
+    func testRestingWordsWaitForAHoveredMenu() async throws {
+        let hover = GlassPillHoverModel()
+        hover.reduceMotion = true
+        hover.hover(.mic, true)
+        hover.setResting(.waveform)
+        XCTAssertEqual(hover.zone, .mic, "the menu under the pointer stays")
+        hover.hover(.mic, false)
+        try await Task.sleep(for: GlassPillHoverModel.closeGrace + .milliseconds(120))
+        XCTAssertEqual(hover.zone, .waveform)
+        XCTAssertTrue(hover.isOpen)
+        hover.close(immediately: true)
+        XCTAssertNil(hover.zone)
+    }
+
+    func testWithoutRestingWordsHoverStillClosesAfterABeat() async throws {
+        let hover = GlassPillHoverModel()
+        hover.reduceMotion = true
+        hover.setResting(nil)
+        XCTAssertFalse(hover.isOpen, "nothing comes out by itself")
+        hover.hover(.waveform, true)
+        XCTAssertTrue(hover.isOpen)
+        hover.hover(.waveform, false)
+        try await Task.sleep(for: GlassPillHoverModel.closeGrace + .milliseconds(120))
+        XCTAssertFalse(hover.isOpen)
+    }
+
+    func testResizingKeepsTheWordsSteady() {
+        var motion = GlassPillMotion()
+        motion.snap(open: true)
+        let old = GlassPillMenuPlacement(
+            anchor: CGRect(x: 30, y: 6, width: 84, height: 21),
+            target: CGRect(x: 20, y: -47, width: 104, height: 34)
+        )
+        motion.resize(from: old)
+        XCTAssertTrue(motion.resizing)
+        XCTAssertEqual(motion.slideOpacity, 1, "words never dissolve while the bubble widens")
+        XCTAssertEqual(motion.outgoingOpacity, 0)
+        let wider = GlassPillMenuPlacement(
+            anchor: old.anchor,
+            target: CGRect(x: 0, y: -47, width: 144, height: 34)
+        )
+        XCTAssertTrue(motion.blob(toward: wider).steady)
+        for _ in 0..<120 { motion.advance(open: true, dt: 1.0 / 60) }
+        XCTAssertFalse(motion.resizing)
+        XCTAssertFalse(motion.blob(toward: wider).steady)
+        motion.retarget(from: wider)
+        XCTAssertFalse(motion.resizing, "a slide to another menu still dissolves")
     }
 
     func testMenusOpenAtOnceAndCloseAfterABeat() async throws {
@@ -515,8 +725,8 @@ final class GlassDictationPillTests: XCTestCase {
                     XCTAssertGreaterThanOrEqual(blob.rect.maxY - y, half + 3.5, "frame \(frame): clear of the bottom edge")
                     XCTAssertGreaterThanOrEqual(x - blob.rect.minX, half + 2, "frame \(frame): clear of the left edge")
                     XCTAssertGreaterThanOrEqual(blob.rect.maxX - x, half + 2, "frame \(frame): clear of the right edge")
-                    // (The catch at the top lets the whole drop settle back by under a point.)
-                    if frame < 80 { XCTAssertLessThanOrEqual(y, lastY + 0.7, "frame \(frame): only ever upward on the way out") }
+                    // (The elastic catch at the top lets the drop settle back by ~2 pt.)
+                    if frame < 80 { XCTAssertLessThanOrEqual(y, lastY + 1.2, "frame \(frame): only ever upward on the way out") }
                     lastY = frame < 79 ? y : .greatestFiniteMagnitude
                     // Drawn inside the scaled rows, it is seen where it should be.
                     let drawn = reveal.carriedCentre(row: row)
@@ -625,8 +835,12 @@ final class GlassDictationPillTests: XCTestCase {
                 // Names are fully uncovered only well inside the drop, and
                 // gone before its edge, on the side that is still spreading.
                 if reveal.isWiping {
-                    XCTAssertEqual(reveal.wipeOpacity(at: reveal.drop.minX), 0, accuracy: 0.001)
-                    XCTAssertEqual(reveal.wipeOpacity(at: reveal.drop.maxX), 0, accuracy: 0.001)
+                    if reveal.drop.minX > 0.05 {
+                        XCTAssertEqual(reveal.wipeOpacity(at: reveal.drop.minX), 0, accuracy: 0.001)
+                    }
+                    if reveal.size.width - reveal.drop.maxX > 0.05 {
+                        XCTAssertEqual(reveal.wipeOpacity(at: reveal.drop.maxX), 0, accuracy: 0.001)
+                    }
                     XCTAssertGreaterThanOrEqual(reveal.wipe.clear.lowerBound, reveal.drop.minX)
                     XCTAssertLessThanOrEqual(reveal.wipe.clear.upperBound, reveal.drop.maxX)
                 }
@@ -718,21 +932,25 @@ final class GlassDictationPillTests: XCTestCase {
     }
 
     func testSpringsKeepTheirPlaceAndSpeedWhenTurnedOrSentElsewhere() {
-        // Apple's terms: response 0.27 to 0.34 s, damping 0.8 to 1.
+        // Snappy elastic open, non-rebounding close, crisp slide.
         for tuning in [GlassPillMotion.openRise, GlassPillMotion.openSpread, GlassPillMotion.closeRise,
                        GlassPillMotion.closeSpread, GlassPillMotion.slideAcross] {
-            XCTAssertGreaterThanOrEqual(tuning.response, 0.25)
-            XCTAssertLessThanOrEqual(tuning.response, 0.45)
-            XCTAssertGreaterThanOrEqual(tuning.damping, 0.8)
+            XCTAssertGreaterThanOrEqual(tuning.response, 0.12)
+            XCTAssertLessThanOrEqual(tuning.response, 0.24)
+            XCTAssertGreaterThanOrEqual(tuning.damping, 0.60)
             XCTAssertLessThanOrEqual(tuning.damping, 1)
         }
-        // Turned back about 40 % of the way out: no jump in place or speed.
+        XCTAssertLessThan(GlassPillMotion.openRise.damping, 0.8)
+        XCTAssertLessThan(GlassPillMotion.openSpread.damping, 0.8)
+        XCTAssertGreaterThanOrEqual(GlassPillMotion.closeRise.damping, 0.9)
+        XCTAssertGreaterThanOrEqual(GlassPillMotion.closeSpread.damping, 0.9)
+        // Turned back about 45 % of the way out: no jump in place or speed.
         var motion = GlassPillMotion()
-        for _ in 0..<4 { motion.advance(open: true, dt: 1.0 / 60) }
+        for _ in 0..<2 { motion.advance(open: true, dt: 1.0 / 60) }
         XCTAssertEqual(motion.rise.value, 0.45, accuracy: 0.15)
         let before = motion
-        motion.advance(open: false, dt: 1.0 / 240)
-        XCTAssertEqual(motion.rise.value, before.rise.value + before.rise.velocity / 240, accuracy: 0.012, "no jump in place")
+        motion.advance(open: false, dt: 1.0 / 1000)
+        XCTAssertEqual(motion.rise.value, before.rise.value + before.rise.velocity / 1000, accuracy: 0.012, "no jump in place")
         XCTAssertEqual(motion.rise.velocity, before.rise.velocity, accuracy: 2.5, "nor in speed: it is still going up")
         XCTAssertGreaterThan(motion.rise.velocity, 0)
         var peak = motion.rise.value
@@ -768,7 +986,7 @@ final class GlassDictationPillTests: XCTestCase {
         hover.hover(.model, true)
         hover.showing(.words("model rows", isHint: false))
         var time = 50.0
-        for _ in 0..<4 { time += 1.0 / 60; _ = hover.frame(toward: model, at: time) }
+        for _ in 0..<3 { time += 1.0 / 60; _ = hover.frame(toward: model, at: time) }
         let rising = hover.frame(toward: model, at: time).blob
         XCTAssertLessThan(rising.rise, 0.6)
         hover.hover(.mic, true)
@@ -777,13 +995,46 @@ final class GlassDictationPillTests: XCTestCase {
         let next = hover.frame(toward: mic, at: time)
         XCTAssertGreaterThan(next.blob.rise, rising.rise, "it keeps rising")
         // (Its middle also moves because it is still spreading.)
-        XCTAssertEqual(next.blob.rect.midX, rising.rect.midX, accuracy: 16, "from where it was")
-        XCTAssertEqual(next.blob.placement.anchor.midX, model.anchor.midX, accuracy: 8, "one frame on, still by the disc it left")
-        XCTAssertGreaterThan(next.outgoingOpacity, 0.8)
+        XCTAssertEqual(next.blob.rect.midX, rising.rect.midX, accuracy: 24, "from where it was")
+        XCTAssertEqual(next.blob.placement.anchor.midX, model.anchor.midX, accuracy: 20, "one frame on, still by the disc it left")
+        XCTAssertGreaterThan(next.outgoingOpacity, 0.6)
         XCTAssertLessThan(next.contentOpacity, 0.1)
         for _ in 0..<80 { time += 1.0 / 60; _ = hover.frame(toward: mic, at: time) }
         XCTAssertNil(hover.outgoing)
         XCTAssertEqual(hover.frame(toward: mic, at: time).outgoingOpacity, 0)
+    }
+
+    func testDropStartsMovingOnFirstRealFrameAndPausesWhenSettled() async throws {
+        let hover = GlassPillHoverModel()
+        let model = samplePlacement(.model)
+        hover.open(.model)
+        XCTAssertTrue(hover.isAnimating)
+        var time = Date.timeIntervalSinceReferenceDate + 0.012
+        let first = hover.frame(toward: model, at: time)
+        XCTAssertGreaterThan(first.blob.rise, 0, "starts moving on frame 0 with no dead delay")
+        for _ in 0..<45 {
+            time += 1.0 / 60
+            _ = hover.frame(toward: model, at: time)
+        }
+        for _ in 0..<20 where hover.isAnimating {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(hover.isAnimating, "idle TimelineView pauses once open drop settles")
+
+        hover.close()
+        XCTAssertTrue(hover.isAnimating)
+        time = Date.timeIntervalSinceReferenceDate + 0.012
+        let closing = hover.frame(toward: model, at: time)
+        XCTAssertLessThan(closing.blob.rise, 1, "starts closing immediately on frame 0")
+        for _ in 0..<45 {
+            time += 1.0 / 60
+            _ = hover.frame(toward: model, at: time)
+        }
+        for _ in 0..<20 where hover.zone != nil || hover.isAnimating {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNil(hover.zone)
+        XCTAssertFalse(hover.isAnimating)
     }
 
     func testReduceMotionDissolvesTheMenuInPlace() {

@@ -5,21 +5,19 @@ import {
   isSlashShortcut,
   searchSettings,
   sectionSlug,
-  settingsNavGroups,
-  settingsPageMeta,
-  SETTINGS_PAGES,
-  type SettingsPage,
+  settingsSidebarPages,
+  type SettingsView,
 } from "../settingsNav";
 import "../settings-layout.css";
 
 // The Settings design system. Every Settings page is built from these:
 //
-//   SettingsTopBar       Settings / Dictation breadcrumb, and ← Back to settings
 //   SettingsPageHeader   22px title, one muted line, an optional action on the right
+//   SettingsSubviewHeader  "← Dictation" above a subview (Speech models, Vocabulary)
 //   SettingsSection      title + line ABOVE a bordered card (optional action on the right)
 //   SettingsRow          icon? + title + line on the left, the control on the right
 //   SettingsNavRow       the same row as a button, ending in a chevron
-//   SettingsOverview     the Settings home: every page as a nav row, grouped
+//   SettingsAdvanced     the collapsed "Advanced" disclosure at the bottom of a page
 //   SettingsSearchField  "Search settings…" with a / keycap
 //
 // Rows keep the `.set` class and cards keep `.set-card`, so every existing
@@ -27,29 +25,13 @@ import "../settings-layout.css";
 
 // ── chrome ─────────────────────────────────────────────────────────────────
 
-const SUB_LABEL: Partial<Record<SettingsPage, string>> = { writing: "Writing", vocabulary: "Vocabulary", diagnostics: "Diagnostics" };
-
-/** The trail above every Settings page: "Settings / Dictation", and a way back to the overview. */
-export function SettingsTopBar({ page, onOverview }: { page: SettingsPage; onOverview: () => void }) {
-  const meta = settingsPageMeta(page);
-  const sub = SUB_LABEL[page];
-  if (page === "overview") {
-    return (
-      <nav className="sl-top" aria-label="Breadcrumb">
-        <ol className="sl-crumbs"><li aria-current="page">Settings</li></ol>
-      </nav>
-    );
-  }
+/** "← Dictation": the way back from a subview to the page that opened it. */
+export function SettingsSubviewHeader({ parentLabel, onBack }: { parentLabel: string; onBack: () => void }) {
   return (
-    <nav className="sl-top" aria-label="Breadcrumb">
-      <ol className="sl-crumbs">
-        <li><button type="button" className="sl-crumb" onClick={onOverview}>Settings</button></li>
-        <li aria-current={sub ? undefined : "page"}>{meta.label}</li>
-        {sub && <li aria-current="page">{sub}</li>}
-      </ol>
-      <button type="button" className="sl-back" onClick={onOverview}>
+    <nav className="sl-top" aria-label="Back">
+      <button type="button" className="sl-back" onClick={onBack}>
         <span className="sl-back-ic" aria-hidden="true"><Icons.back /></span>
-        Back to settings
+        {parentLabel}
       </button>
     </nav>
   );
@@ -180,17 +162,22 @@ export function SettingsToggleRow({
   checked,
   disabled,
   onChange,
+  id,
+  label,
 }: {
-  title: string;
+  title: ReactNode;
   description?: ReactNode;
   icon?: ReactNode;
   checked: boolean;
   disabled?: boolean;
   onChange: (next: boolean) => void;
+  id?: string;
+  /** The switch's accessible name when the title isn't plain text. */
+  label?: string;
 }) {
   return (
-    <SettingsRow title={title} description={description} icon={icon}>
-      <Switch.Root className="sw" checked={checked} disabled={disabled} onCheckedChange={onChange} aria-label={title}>
+    <SettingsRow title={title} description={description} icon={icon} id={id}>
+      <Switch.Root className="sw" checked={checked} disabled={disabled} onCheckedChange={onChange} aria-label={label ?? (typeof title === "string" ? title : undefined)}>
         <Switch.Thumb className="sw-th" />
       </Switch.Root>
     </SettingsRow>
@@ -227,31 +214,77 @@ export function SettingsNavRow({
   );
 }
 
-// ── overview ───────────────────────────────────────────────────────────────
+/** The page header every Settings screen shares (string title and line). */
+export function SettingsHead({ title, count, sub, onBack, actions }: { title: string; count?: string; sub?: string; onBack?: () => void; actions?: ReactNode }) {
+  return <SettingsPageHeader title={title} count={count} sub={sub} onBack={onBack} actions={actions} />;
+}
 
-/** Settings home: every page under its group, as rows you can open. */
-export function SettingsOverview({
-  onOpen,
-  meta,
+// ── advanced ───────────────────────────────────────────────────────────────
+
+/** Everything a page doesn't need every day, folded into one "Advanced" disclosure
+ *  at the bottom. Collapsed by default; search hits and deep links open it
+ *  (revealAnchor). Uncontrolled on purpose so React never closes it again. */
+export function SettingsAdvanced({
+  description = "Less common options. Nothing here needs changing for Resonant to work well.",
+  id = "sec-advanced",
+  children,
 }: {
-  onOpen: (page: SettingsPage, anchor?: string | null) => void;
-  /** Optional live value per page, shown before the chevron. */
-  meta?: Partial<Record<SettingsPage, ReactNode>>;
+  description?: ReactNode;
+  id?: string;
+  children: ReactNode;
 }) {
-  const overview = SETTINGS_PAGES.find((p) => p.id === "overview")!;
   return (
-    <section className="col set-page sl-page sl-overview">
-      <SettingsPageHeader title={overview.title} sub={overview.sub} />
-      <div className="set-body">
-        {settingsNavGroups().map((g) => (
-          <SettingsSection key={g.id} id={`sec-group-${g.id}`} title={g.label} description={g.sub} cardClassName="sl-nav-card">
-            {g.pages.map((p) => (
-              <SettingsNavRow key={p.id} icon={p.icon()} title={p.label} description={p.blurb} meta={meta?.[p.id]} onClick={() => onOpen(p.id)} />
-            ))}
-          </SettingsSection>
-        ))}
-      </div>
-    </section>
+    <details className="sl-adv" id={id}>
+      <summary className="sl-adv-sum">
+        <span className="sl-adv-w">
+          <span className="sl-adv-title">Advanced</span>
+          <span className="sl-adv-sub">{description}</span>
+        </span>
+        <span className="sl-adv-chev" aria-hidden="true"><Icons.chevDown /></span>
+      </summary>
+      <div className="sl-adv-body set-body">{children}</div>
+    </details>
+  );
+}
+
+// ── merged controls ────────────────────────────────────────────────────────
+
+/** A segmented control for one choice that may stand for several stored settings.
+ *  When the stored settings match no option it shows a pressed, read-only
+ *  "Custom" segment, so nothing you set elsewhere is silently overwritten. */
+export function PresetSegmented<T extends string>({
+  label,
+  value,
+  options,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: T | "custom" | null;
+  options: readonly { id: T; label: string }[];
+  disabled?: boolean;
+  onChange: (next: T) => void;
+}) {
+  return (
+    <div className="set-seg" role="group" aria-label={label}>
+      {options.map((o) => (
+        <button
+          key={o.id}
+          type="button"
+          className="set-seg-btn"
+          aria-pressed={value === o.id}
+          disabled={disabled}
+          onClick={() => { if (value !== o.id) onChange(o.id); }}
+        >
+          {o.label}
+        </button>
+      ))}
+      {value === "custom" && (
+        <span className="set-seg-btn sl-seg-custom" aria-pressed="true" role="button" aria-disabled="true" data-tip="Your settings for this differ from every option. Pick one to replace them.">
+          Custom
+        </span>
+      )}
+    </div>
   );
 }
 
@@ -312,58 +345,55 @@ export function useSlashToFocus(ref: RefObject<HTMLInputElement | null>, enabled
   }, [ref, enabled]);
 }
 
-/** The Settings sidebar body: grouped pages, filtered by `query`, plus matching sections. */
+/** The Settings sidebar body: six pages, filtered by `query`, plus matching sections
+ *  (Advanced ones labelled so you know they open a collapsed section). */
 export function SettingsSidebarNav({
   query,
   current,
   onOpen,
 }: {
   query: string;
-  current: SettingsPage;
-  onOpen: (page: SettingsPage, anchor?: string | null) => void;
+  current: SettingsView;
+  onOpen: (page: SettingsView, anchor?: string | null) => void;
 }) {
-  const result = searchSettings(query);
-  const groups = settingsNavGroups(result.pages);
   const searching = query.trim().length > 0;
+  const result = searchSettings(query);
+  const pages = searching ? result.pages : settingsSidebarPages();
   return (
     <>
-      {groups.map((g) => (
-        <div className="sl-side-group" key={g.id}>
-          <div className="nav-h eyebrow" id={`side-settings-${g.id}`}>{g.label}</div>
-          <nav className="nav" aria-labelledby={`side-settings-${g.id}`}>
-            {g.pages.map((pg) => (
-              <button key={pg.id} type="button" aria-current={current === pg.id ? "page" : undefined} onClick={() => onOpen(pg.id)}>
-                {pg.icon()}<span className="nav-l">{pg.label}</span>
-              </button>
-            ))}
-          </nav>
-        </div>
-      ))}
+      {pages.length > 0 && (
+        <nav className="nav sl-side-pages" aria-label="Settings pages">
+          {pages.map((pg) => (
+            <button key={pg.id} type="button" aria-current={current === pg.id ? "page" : undefined} onClick={() => onOpen(pg.id as SettingsView)}>
+              {pg.icon()}<span className="nav-l">{pg.label}</span>
+            </button>
+          ))}
+        </nav>
+      )}
       {searching && result.sections.length > 0 && (
         <div className="sl-side-group">
           <div className="nav-h eyebrow" id="side-settings-sections">Sections</div>
           <nav className="nav sl-side-hits" aria-labelledby="side-settings-sections">
             {result.sections.map((s) => (
-              <button key={`${s.page}:${s.label}`} type="button" onClick={() => onOpen(s.page, s.anchor ?? null)}>
+              <button
+                key={`${s.page}:${s.label}`}
+                type="button"
+                onClick={() => onOpen(s.page, s.anchor ?? null)}
+                aria-label={`${s.label}, ${s.pageLabel}${s.advanced ? ", Advanced" : ""}`}
+              >
                 <Icons.search />
                 <span className="nav-l">{s.label}</span>
-                <span className="c">{s.pageLabel}</span>
+                <span className="c">{s.advanced ? `${s.pageLabel} · Advanced` : s.pageLabel}</span>
               </button>
             ))}
           </nav>
         </div>
       )}
-      {searching && groups.length === 0 && result.sections.length === 0 && (
+      {searching && pages.length === 0 && result.sections.length === 0 && (
         <p className="sl-side-empty" role="status">No settings match “{query.trim()}”.</p>
       )}
     </>
   );
 }
 
-/** First match for Enter in the search field. */
-export function firstSettingsMatch(query: string): { page: SettingsPage; anchor: string | null } | null {
-  const r = searchSettings(query);
-  if (r.pages[0]) return { page: r.pages[0].id, anchor: null };
-  if (r.sections[0]) return { page: r.sections[0].page, anchor: r.sections[0].anchor ?? null };
-  return null;
-}
+export { firstSettingsMatch } from "../settingsNav";

@@ -100,8 +100,10 @@ extension ConvexClient {
         }
 
         let normalizedCommand = command.trimmedNilIfEmpty ?? ""
-        let normalizedSelectedText = selectedText.trimmedNilIfEmpty ?? ""
-        guard !normalizedCommand.isEmpty, !normalizedSelectedText.isEmpty else {
+        let normalizedSelectedText = SelectionTransformSupport.normalizedTransformableSelectedText(selectedText) ?? ""
+        let promptSelectedText = SelectionTransformSupport.strippingAttachmentPlaceholders(normalizedSelectedText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedCommand.isEmpty, !promptSelectedText.isEmpty else {
             NSLog(
                 "[TransformDebug] ConvexClient.transformSelection aborted: empty input commandLen=%ld selectedLen=%ld",
                 normalizedCommand.count,
@@ -181,7 +183,7 @@ extension ConvexClient {
         let endpoints: [CloudTextAttempt] = {
             var primary = baseArgs
             primary["command"] = normalizedCommand
-            primary["selectedText"] = normalizedSelectedText
+            primary["selectedText"] = promptSelectedText
             primary["transformIntent"] = lengthPolicy.intent.rawValue
             primary["accessTier"] = lengthPolicy.accessTier.rawValue
             primary["maxOutputCharacters"] = lengthPolicy.maxOutputCharacters
@@ -195,13 +197,13 @@ extension ConvexClient {
             }
 
             var legacy = baseArgs
-            legacy["transcript"] = normalizedSelectedText
+            legacy["transcript"] = promptSelectedText
             legacy["mode"] = "selection_transform"
             legacy["instruction"] = normalizedCommand
 
             let transcript = CloudProcessingSupport.buildSelectionTransformTranscript(
                 command: normalizedCommand,
-                selectedText: normalizedSelectedText
+                selectedText: promptSelectedText
             )
             var cleanup = baseArgs
             cleanup["transcript"] = transcript
@@ -232,15 +234,33 @@ extension ConvexClient {
 
         let transformStartedAt = Date()
 
+        let appContext = AIEngineService.selectionTransformAppDetails(
+            appKey: appKey,
+            windowTitle: windowTitle
+        )
         @MainActor
         func sanitize(_ response: CloudTextResponse) -> (accepted: Bool, text: String, reason: String?) {
-            CloudProcessingSupport.sanitizeSelectionTransformOutput(
-                selectedText: normalizedSelectedText,
+            let result = CloudProcessingSupport.sanitizeSelectionTransformOutput(
+                selectedText: promptSelectedText,
                 result: response.text,
                 command: normalizedCommand,
                 lengthPolicy: lengthPolicy,
-                structuredReply: response.intent != nil
+                structuredReply: response.intent != nil,
+                appContext: appContext
             )
+            if result.accepted,
+               intentMode == .likelyEdit,
+               CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                   output: result.text,
+                   command: normalizedCommand
+               ),
+               !CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                   output: promptSelectedText,
+                   command: normalizedCommand
+               ) {
+                return (false, promptSelectedText, "command-echo")
+            }
+            return result
         }
 
         // Current servers say whether the model edited; older ones only edit.
@@ -300,6 +320,19 @@ extension ConvexClient {
                 }
                 let sanitized = sanitize(response)
                 if sanitized.accepted {
+                    if intentMode == .uncertain,
+                       CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                           output: sanitized.text,
+                           command: normalizedCommand
+                       ),
+                       !CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                           output: promptSelectedText,
+                           command: normalizedCommand
+                       ) {
+                        NSLog("[TransformDebug] endpoint edit repeated speech; promoting to replace path=%@", endpoint.path)
+                        captureUsed(path: endpoint.path, response: response, fallbackReason: fallbackReason)
+                        return .success(.replace)
+                    }
                     NSLog("[TransformDebug] endpoint success path=%@ responseLen=%ld", endpoint.path, sanitized.text.count)
                     captureUsed(path: endpoint.path, response: response, fallbackReason: fallbackReason)
                     return .success(.edited(sanitized.text))
@@ -313,23 +346,54 @@ extension ConvexClient {
                     didRetrySanitizerFailure = true
                     var retryArgs = endpoint.args
                     retryArgs["retryReason"] = reason
-                    retryArgs["strictReplacementOnly"] = true
-                    // The model already chose to edit; the retry only fixes the output.
-                    retryArgs.removeValue(forKey: "intentMode")
-                    retryArgs.removeValue(forKey: "intentHint")
-                    retryArgs["command"] = Self.strictSelectionTransformRetryCommand(
-                        command: normalizedCommand,
-                        reason: reason,
-                        maxOutputCharacters: lengthPolicy.maxOutputCharacters
-                    )
+                    if intentMode == .likelyEdit {
+                        retryArgs["strictReplacementOnly"] = true
+                        // The local intent classifier already flagged an edit; retry only fixes the output.
+                        retryArgs.removeValue(forKey: "intentMode")
+                        retryArgs.removeValue(forKey: "intentHint")
+                        retryArgs["command"] = Self.strictSelectionTransformRetryCommand(
+                            command: normalizedCommand,
+                            reason: reason,
+                            maxOutputCharacters: lengthPolicy.maxOutputCharacters
+                        )
+                    } else {
+                        retryArgs["command"] = Self.uncertainSelectionTransformRetryCommand(
+                            command: normalizedCommand,
+                            reason: reason,
+                            maxOutputCharacters: lengthPolicy.maxOutputCharacters
+                        )
+                    }
                     do {
                         let retryResponse = try await runCloudTextAttempt(CloudTextAttempt(
                             path: endpoint.path,
                             args: retryArgs,
                             timeoutMs: requestTimeoutMs
                         ), expectedSessionID: sessionID)
+                        if retryResponse.truncated == true {
+                            NSLog("[TransformDebug] endpoint retry output truncated path=%@", endpoint.path)
+                            captureRejected(path: endpoint.path, reason: "too-long", fallbackReason: "sanitizer_retry_\(reason)")
+                            return .failure(.outputRejected("too-long"))
+                        }
+                        if intentMode == .uncertain, let retryOutcome = nonEditOutcome(retryResponse) {
+                            NSLog("[TransformDebug] endpoint retry decided not to edit path=%@ intent=%@", endpoint.path, retryResponse.intent ?? "nil")
+                            captureUsed(path: endpoint.path, response: retryResponse, fallbackReason: "sanitizer_retry_\(reason)")
+                            return .success(retryOutcome)
+                        }
                         let retrySanitized = sanitize(retryResponse)
                         if retrySanitized.accepted {
+                            if intentMode == .uncertain,
+                               CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                                   output: retrySanitized.text,
+                                   command: normalizedCommand
+                               ),
+                               !CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                                   output: promptSelectedText,
+                                   command: normalizedCommand
+                               ) {
+                                NSLog("[TransformDebug] endpoint retry edit repeated speech; promoting to replace path=%@ reason=%@", endpoint.path, reason)
+                                captureUsed(path: endpoint.path, response: retryResponse, fallbackReason: "sanitizer_retry_\(reason)")
+                                return .success(.replace)
+                            }
                             NSLog(
                                 "[TransformDebug] endpoint retry success path=%@ responseLen=%ld reason=%@",
                                 endpoint.path,
@@ -392,6 +456,23 @@ extension ConvexClient {
                         }
                         let retrySanitized = sanitize(retryResponse)
                         if retrySanitized.accepted {
+                            if intentMode == .uncertain,
+                               CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                                   output: retrySanitized.text,
+                                   command: normalizedCommand
+                               ),
+                               !CloudProcessingSupport.selectionTransformEditRepeatsSpeech(
+                                   output: promptSelectedText,
+                                   command: normalizedCommand
+                               ) {
+                                captureUsed(
+                                    path: endpoint.path,
+                                    response: retryResponse,
+                                    fallbackReason: "model_route_unsupported",
+                                    includeModelRoute: false
+                                )
+                                return .success(.replace)
+                            }
                             captureUsed(
                                 path: endpoint.path,
                                 response: retryResponse,
@@ -449,7 +530,7 @@ extension ConvexClient {
 
     nonisolated static func shouldRetrySelectionTransformSanitizerFailure(_ reason: String) -> Bool {
         switch reason {
-        case "too-long", "command-echo", "assistant-response", "transform-explanation", "empty-output":
+        case "too-long", "command-echo", "assistant-response", "transform-explanation", "empty-output", "prompt-markup-leak":
             return true
         default:
             return false
@@ -479,6 +560,27 @@ extension ConvexClient {
         Do not repeat this instruction.
         Do not explain the rewrite.
         Do not include before/after labels.
+        Do not include XML prompt wrapper tags like <app> or <selected_text>.
+        Keep the output under \(maxOutputCharacters) characters unless the selected text itself requires that much space.
+        """
+    }
+
+    nonisolated static func uncertainSelectionTransformRetryCommand(
+        command: String,
+        reason: String,
+        maxOutputCharacters: Int,
+        includeJSONEnvelopeReminder: Bool = false
+    ) -> String {
+        let formatLine = includeJSONEnvelopeReminder
+            ? "Respond ONLY with a single valid JSON object matching {\"intent\":\"edit\"|\"replace\"|\"unclear\",\"text\":\"...\"}.\n"
+            : ""
+        return """
+        \(command)
+
+        Retry because the previous response was rejected: \(reason).
+        \(formatLine)If this is ordinary dictation meant to replace the selection, return intent "replace" with empty text.
+        If intent is ambiguous, return intent "unclear" with empty text.
+        If editing, return only the clean replacement text with no explanations, before/after labels, or XML prompt wrapper tags (<app>, <selected_text>, <before_selection>, <after_selection>, <spoken_command>).
         Keep the output under \(maxOutputCharacters) characters unless the selected text itself requires that much space.
         """
     }

@@ -1,0 +1,710 @@
+{
+  "frameDelayCs": 3,
+  "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+  "sourceFiles": [
+    "Sources/Resonant/Notch/BottomDictationPill.swift",
+    "Sources/Resonant/Notch/GlassDictationPill.swift",
+    "Sources/Resonant/Notch/GlassPillStates.swift",
+    "Sources/Resonant/Notch/GlassOrbMetalView.swift",
+    "Sources/Resonant/Notch/MicroDictationIndicatorViews.swift",
+    "Sources/Resonant/Notch/MicroIndicatorSupport.swift",
+    "Sources/Resonant/Notch/NotchContentView.swift",
+    "Sources/Resonant/Notch/NotchShape.swift",
+    "Sources/Resonant/Notch/OriginalNotchVisuals.swift",
+    "Sources/Resonant/App/MenuBarMicroGlyphView.swift",
+    "Tests/ResonantTests/IndicatorCapture/IndicatorClipScenarios.swift",
+    "Tests/ResonantTests/IndicatorCapture/IndicatorClipCaptureTests.swift"
+  ],
+  "clips": [
+    {
+      "id": "idle",
+      "label": "At rest",
+      "caption": "The model’s maker, a quiet waveform, and the mic. Nothing else.",
+      "alt": "The Glass pill at rest: the NVIDIA logo, flat bars and a microphone.",
+      "labs": false,
+      "posterOnly": true,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 300,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "idle.dark.png",
+          "posterBytes": 3639,
+          "pixelWidth": 720,
+          "pixelHeight": 400
+        },
+        "light": {
+          "poster": "idle.light.png",
+          "posterBytes": 3796,
+          "pixelWidth": 720,
+          "pixelHeight": 400
+        }
+      }
+    },
+    {
+      "id": "listening",
+      "label": "Listening",
+      "caption": "Hold the key and talk. The bars follow your voice.",
+      "alt": "The Glass pill rises from the bottom of the screen and its bars move with a voice.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "listening.dark.png",
+          "posterBytes": 4073,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "listening.dark.gif",
+          "gifBytes": 71362,
+          "frames": 120
+        },
+        "light": {
+          "poster": "listening.light.png",
+          "posterBytes": 4188,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "listening.light.gif",
+          "gifBytes": 83140,
+          "frames": 120
+        }
+      }
+    },
+    {
+      "id": "hands-free",
+      "label": "Hands-free",
+      "caption": "Tap the key twice and let go. The lock shows it keeps listening.",
+      "alt": "While listening, the microphone in the Glass pill turns into a lock.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3300,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "hands-free.dark.png",
+          "posterBytes": 4382,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "hands-free.dark.gif",
+          "gifBytes": 80080,
+          "frames": 110
+        },
+        "light": {
+          "poster": "hands-free.light.png",
+          "posterBytes": 4531,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "hands-free.light.gif",
+          "gifBytes": 84547,
+          "frames": 110
+        }
+      }
+    },
+    {
+      "id": "live-words",
+      "label": "Words",
+      "caption": "Your words stream above the pill as you speak, one row, newest on the right.",
+      "alt": "As you speak, your words stream in one row above the Glass pill, wider than the pill, with older words dissolving off the left edge.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3700,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "live-words.dark.png",
+          "posterBytes": 8797,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "live-words.dark.gif",
+          "gifBytes": 342880,
+          "frames": 123
+        },
+        "light": {
+          "poster": "live-words.light.png",
+          "posterBytes": 8920,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "live-words.light.gif",
+          "gifBytes": 350799,
+          "frames": 123
+        }
+      }
+    },
+    {
+      "id": "hover-models",
+      "label": "Models",
+      "caption": "Hover the logo to switch speech models.",
+      "alt": "Hovering the NVIDIA logo drops a list of speech models out of the Glass pill.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3000,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "hover-models.dark.png",
+          "posterBytes": 9665,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "hover-models.dark.gif",
+          "gifBytes": 95049,
+          "frames": 100
+        },
+        "light": {
+          "poster": "hover-models.light.png",
+          "posterBytes": 9983,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "hover-models.light.gif",
+          "gifBytes": 87987,
+          "frames": 100
+        }
+      }
+    },
+    {
+      "id": "hover-mode",
+      "label": "Microphone",
+      "caption": "Hover the mic to pick another one, mid-sentence.",
+      "alt": "Hovering the microphone drops a list of microphones out of the right side of the Glass pill.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3000,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "hover-mode.dark.png",
+          "posterBytes": 8853,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "hover-mode.dark.gif",
+          "gifBytes": 96928,
+          "frames": 100
+        },
+        "light": {
+          "poster": "hover-mode.light.png",
+          "posterBytes": 9111,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "hover-mode.light.gif",
+          "gifBytes": 95683,
+          "frames": 100
+        }
+      }
+    },
+    {
+      "id": "working",
+      "label": "Working",
+      "caption": "Let go: the logo turns into the Resonant mark while the words are written.",
+      "alt": "After listening, the Glass pill’s logo turns while it transcribes, then the pill goes.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "working.dark.png",
+          "posterBytes": 3056,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "working.dark.gif",
+          "gifBytes": 84392,
+          "frames": 120
+        },
+        "light": {
+          "poster": "working.light.png",
+          "posterBytes": 3275,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "working.light.gif",
+          "gifBytes": 92650,
+          "frames": 120
+        }
+      }
+    },
+    {
+      "id": "error-fix",
+      "label": "Error",
+      "caption": "When something’s wrong, the fix comes out with it.",
+      "alt": "A hazard replaces the microphone and a card with the problem and a one-click fix drops out of the Glass pill.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "error-fix.dark.png",
+          "posterBytes": 9204,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "error-fix.dark.gif",
+          "gifBytes": 61266,
+          "frames": 120
+        },
+        "light": {
+          "poster": "error-fix.light.png",
+          "posterBytes": 9477,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "error-fix.light.gif",
+          "gifBytes": 57332,
+          "frames": 120
+        }
+      }
+    },
+    {
+      "id": "meeting",
+      "label": "Meeting",
+      "caption": "In a call, the same pill records both sides: orange is you, lilac is them.",
+      "alt": "The Glass pill during a meeting: a red record dot, bars for both voices, the time and the microphone.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3000,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "meeting.dark.png",
+          "posterBytes": 4642,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "meeting.dark.gif",
+          "gifBytes": 47825,
+          "frames": 100
+        },
+        "light": {
+          "poster": "meeting.light.png",
+          "posterBytes": 4777,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "meeting.light.gif",
+          "gifBytes": 57683,
+          "frames": 100
+        }
+      }
+    },
+    {
+      "id": "meeting-hover",
+      "label": "Meeting controls",
+      "caption": "Hover the record dot to pause or open your notes.",
+      "alt": "Hovering the record dot drops pause and notes controls out of the meeting pill.",
+      "labs": false,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 200,
+      "durationMs": 3000,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "meeting-hover.dark.png",
+          "posterBytes": 7017,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "meeting-hover.dark.gif",
+          "gifBytes": 78314,
+          "frames": 100
+        },
+        "light": {
+          "poster": "meeting-hover.light.png",
+          "posterBytes": 7235,
+          "pixelWidth": 720,
+          "pixelHeight": 400,
+          "gif": "meeting-hover.light.gif",
+          "gifBytes": 80687,
+          "frames": 100
+        }
+      }
+    },
+    {
+      "id": "clear-glass",
+      "label": "Clear glass",
+      "caption": "The Glass pill on clear glass: its ink follows light and dark.",
+      "alt": "A clear Glass pill listening, its bars moving with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 360,
+      "height": 96,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "clear-glass.dark.png",
+          "posterBytes": 4388,
+          "pixelWidth": 720,
+          "pixelHeight": 192,
+          "gif": "clear-glass.dark.gif",
+          "gifBytes": 52427,
+          "frames": 87
+        },
+        "light": {
+          "poster": "clear-glass.light.png",
+          "posterBytes": 4515,
+          "pixelWidth": 720,
+          "pixelHeight": 192,
+          "gif": "clear-glass.light.gif",
+          "gifBytes": 48585,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "notch",
+      "label": "Top Notch",
+      "caption": "Grows out of the notch at the top of the screen.",
+      "alt": "The notch at the top of the screen widens to show a listening orb and bars.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "topCenter",
+      "width": 600,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "notch.dark.png",
+          "posterBytes": 8482,
+          "pixelWidth": 1200,
+          "pixelHeight": 240,
+          "gif": "notch.dark.gif",
+          "gifBytes": 206696,
+          "frames": 87
+        },
+        "light": {
+          "poster": "notch.light.png",
+          "posterBytes": 8425,
+          "pixelWidth": 1200,
+          "pixelHeight": 240,
+          "gif": "notch.light.gif",
+          "gifBytes": 201881,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "glassOrb",
+      "label": "Glass Orb",
+      "caption": "A drop of glass you can put anywhere. It swells with your voice.",
+      "alt": "A small glass orb that swells and ripples with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "center",
+      "width": 240,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "glassOrb.dark.png",
+          "posterBytes": 5382,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "glassOrb.dark.gif",
+          "gifBytes": 97483,
+          "frames": 87
+        },
+        "light": {
+          "poster": "glassOrb.light.png",
+          "posterBytes": 5342,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "glassOrb.light.gif",
+          "gifBytes": 62188,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "caretDot",
+      "label": "Caret Dot",
+      "caption": "A dot beside the text cursor, where the words will go.",
+      "alt": "A small dot that pulses with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "center",
+      "width": 240,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "caretDot.dark.png",
+          "posterBytes": 4967,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "caretDot.dark.gif",
+          "gifBytes": 15772,
+          "frames": 87
+        },
+        "light": {
+          "poster": "caretDot.light.png",
+          "posterBytes": 6052,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "caretDot.light.gif",
+          "gifBytes": 17193,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "bezelSlit",
+      "label": "Bezel Slit",
+      "caption": "A sliver of light on the bottom edge of the screen.",
+      "alt": "A thin bar of light on the bottom edge that brightens with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 240,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "bezelSlit.dark.png",
+          "posterBytes": 797,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "bezelSlit.dark.gif",
+          "gifBytes": 12929,
+          "frames": 87
+        },
+        "light": {
+          "poster": "bezelSlit.light.png",
+          "posterBytes": 638,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "bezelSlit.light.gif",
+          "gifBytes": 13010,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "menuBarGlyph",
+      "label": "Menu Bar Glyph",
+      "caption": "Lives in the menu bar, next to the clock.",
+      "alt": "A small glyph in the menu bar whose ticks move with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "topTrailing",
+      "width": 240,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "menuBarGlyph.dark.png",
+          "posterBytes": 2216,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "menuBarGlyph.dark.gif",
+          "gifBytes": 29016,
+          "frames": 87
+        },
+        "light": {
+          "poster": "menuBarGlyph.light.png",
+          "posterBytes": 2138,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "menuBarGlyph.light.gif",
+          "gifBytes": 28862,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "leftMarginSliver",
+      "label": "Left Margin Sliver",
+      "caption": "A tab on the left edge of the screen.",
+      "alt": "A narrow tab on the left edge of the screen that moves with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "leading",
+      "width": 240,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "leftMarginSliver.dark.png",
+          "posterBytes": 663,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "leftMarginSliver.dark.gif",
+          "gifBytes": 6749,
+          "frames": 87
+        },
+        "light": {
+          "poster": "leftMarginSliver.light.png",
+          "posterBytes": 664,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "leftMarginSliver.light.gif",
+          "gifBytes": 6714,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "cornerChamfer",
+      "label": "Corner Chamfer",
+      "caption": "A quarter circle in the bottom-left corner.",
+      "alt": "A quarter circle in the bottom-left corner that glows with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "bottomLeading",
+      "width": 240,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "cornerChamfer.dark.png",
+          "posterBytes": 1605,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "cornerChamfer.dark.gif",
+          "gifBytes": 11805,
+          "frames": 87
+        },
+        "light": {
+          "poster": "cornerChamfer.light.png",
+          "posterBytes": 1522,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "cornerChamfer.light.gif",
+          "gifBytes": 11952,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "windowCornerPip",
+      "label": "Window Corner Pip",
+      "caption": "A pip on the corner of the window you’re writing in.",
+      "alt": "A small pip near the corner of a window that pulses with a voice.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "topTrailing",
+      "width": 240,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "windowCornerPip.dark.png",
+          "posterBytes": 3233,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "windowCornerPip.dark.gif",
+          "gifBytes": 14647,
+          "frames": 87
+        },
+        "light": {
+          "poster": "windowCornerPip.light.png",
+          "posterBytes": 4501,
+          "pixelWidth": 480,
+          "pixelHeight": 240,
+          "gif": "windowCornerPip.light.gif",
+          "gifBytes": 16580,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "bottomPill-classic",
+      "label": "Classic pill",
+      "caption": "The Bottom Pill’s classic layout: the words and the key you’re holding.",
+      "alt": "A dark pill at the bottom of the screen with an orb, live words and the key being held.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "bottomCenter",
+      "width": 440,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "bottomPill-classic.dark.png",
+          "posterBytes": 11198,
+          "pixelWidth": 880,
+          "pixelHeight": 240,
+          "gif": "bottomPill-classic.dark.gif",
+          "gifBytes": 115193,
+          "frames": 87
+        },
+        "light": {
+          "poster": "bottomPill-classic.light.png",
+          "posterBytes": 13812,
+          "pixelWidth": 880,
+          "pixelHeight": 240,
+          "gif": "bottomPill-classic.light.gif",
+          "gifBytes": 121644,
+          "frames": 87
+        }
+      }
+    },
+    {
+      "id": "meeting-notch",
+      "label": "Meeting ears",
+      "caption": "During a call, the notch shows a record dot, the time and the mic.",
+      "alt": "Two small ears beside the notch: a red dot with the time on one side, the microphone on the other.",
+      "labs": true,
+      "posterOnly": false,
+      "placement": "topCenter",
+      "width": 600,
+      "height": 120,
+      "durationMs": 2600,
+      "sourceHash": "69c2c7046cf9b42a83f3f0ac47f8609f55459ff7e1f11c7f460acb545f878302",
+      "themes": {
+        "dark": {
+          "poster": "meeting-notch.dark.png",
+          "posterBytes": 3299,
+          "pixelWidth": 1200,
+          "pixelHeight": 240,
+          "gif": "meeting-notch.dark.gif",
+          "gifBytes": 7632,
+          "frames": 87
+        },
+        "light": {
+          "poster": "meeting-notch.light.png",
+          "posterBytes": 3258,
+          "pixelWidth": 1200,
+          "pixelHeight": 240,
+          "gif": "meeting-notch.light.gif",
+          "gifBytes": 7644,
+          "frames": 87
+        }
+      }
+    }
+  ],
+  "uncaptured": {
+    "meeting-screenEdge": "The classic screen-edge meeting companion is a WKWebView (WebMeetingCompanionController), not a native view; with the Glass layout the screen-edge meeting indicator is the Glass pill, filmed as `meeting`."
+  }
+}
