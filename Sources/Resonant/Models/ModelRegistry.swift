@@ -162,6 +162,10 @@ final class ModelRegistry {
             adapters.append(Qwen3AudioAdapter())
             // Cohere ships INT8-on-ANE; the q8 weights need the macOS 15 ANE runtime.
             adapters.append(CohereTranscribeAdapter())
+            #if arch(arm64)
+            // Cohere Transcribe 2 Nano (CoreML/ANE via FluidAudio 0.18.6): ultra-low ~45 MB RAM on Neural Engine.
+            adapters.append(CohereTranscribeAdapter(variant: .transcribe2NanoANE))
+            #endif
         }
         // Cohere Transcribe 2 (GGUF via CTranscribe) runs on Metal GPU / CPU on macOS 13+.
         adapters.append(CohereTranscribe2Adapter(variant: .nano))
@@ -343,7 +347,7 @@ final class ModelRegistry {
 
     private func unloadUnusedModels() {
         for model in all where model.id != active?.id
-            && modelUseCounts[model.id, default: 0] == 0 && model.isLoaded {
+            && modelUseCounts[model.id, default: 0] == 0 && model.hasHeldResources {
             model.unload()
         }
     }
@@ -621,6 +625,8 @@ final class ModelRegistry {
                     SentryManager.shared.modelReady(modelId: model.id)
                     break
                 } catch let error as CancellationError {
+                    throw error
+                } catch let error as ModelLoadTimeoutError where model.preservesVerifiedDownloadOnLoadTimeout {
                     throw error
                 } catch let error as CohereTranscribe2LoadError {
                     if case .resourceUnavailable = error {

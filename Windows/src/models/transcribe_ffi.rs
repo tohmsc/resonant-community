@@ -447,6 +447,14 @@ impl Drop for Cohere2Model {
 
 impl Cohere2Model {
     pub fn load(model_path: &Path, models_root: &Path) -> Result<(Self, ExecutionBackend)> {
+        Self::load_with_gpu_preference(model_path, models_root, true)
+    }
+
+    pub fn load_with_gpu_preference(
+        model_path: &Path,
+        models_root: &Path,
+        prefer_gpu: bool,
+    ) -> Result<(Self, ExecutionBackend)> {
         let api = get_transcribe_api(models_root)?;
         let mut instance = Self {
             api,
@@ -457,7 +465,7 @@ impl Cohere2Model {
             execution_backend: ExecutionBackend::Cpu,
             effective_max_audio_ms: 0,
         };
-        instance.load_model_and_session(true)?;
+        instance.load_model_and_session(prefer_gpu)?;
         let backend = instance.execution_backend;
         Ok((instance, backend))
     }

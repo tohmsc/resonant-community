@@ -247,6 +247,25 @@ final class ResumableModelDownloaderTests: XCTestCase {
         XCTAssertEqual(manifest.revision.count, 40)
     }
 
+    func testSlowSmallChunksEmitHeartbeatProgressUpdates() async throws {
+        let payload = Data((0..<4_096).map { UInt8($0 % 251) })
+        StubHost.payload = payload
+        StubHost.slowTrickleChunkSize = 1_024
+        StubHost.slowTrickleInterval = 0.08
+
+        var downloader = makeDownloader(payload)
+        downloader.progressHeartbeatInterval = 0.03
+
+        let ticks = Recorder<Int64>()
+        try await downloader.download(to: directory) { completed, _ in
+            ticks.record(completed)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        let intermediate = ticks.values.filter { $0 > 0 && $0 < Int64(payload.count) }
+        XCTAssertFalse(intermediate.isEmpty, "Expected periodic heartbeat ticks for sub-1 MiB chunks, got \(ticks.values)")
+    }
+
     /// Opt-in: hits HuggingFace, interrupts the real 445 MB transfer, and
     /// proves the second pass resumes and produces a cache FluidAudio accepts.
     func testLiveInterruptedDownloadResumes() async throws {
@@ -300,6 +319,8 @@ private final class StubHost: URLProtocol {
     nonisolated(unsafe) static var dropFirstResponseAfter: Int?
     /// Drops the first response once this many bytes are in the partial file.
     nonisolated(unsafe) static var dropOnceOnDisk: (bytes: Int, partial: URL)?
+    nonisolated(unsafe) static var slowTrickleChunkSize: Int?
+    nonisolated(unsafe) static var slowTrickleInterval: TimeInterval = 0.05
     /// Hosts that answer 404 to everything.
     nonisolated(unsafe) static var missingHosts: Set<String> = []
     /// Hosts whose connections fail before any response.
@@ -315,6 +336,8 @@ private final class StubHost: URLProtocol {
         forcedStatus = nil
         dropFirstResponseAfter = nil
         dropOnceOnDisk = nil
+        slowTrickleChunkSize = nil
+        slowTrickleInterval = 0.05
         missingHosts = []
         unreachableHosts = []
         requestedURLs = []
@@ -361,6 +384,38 @@ private final class StubHost: URLProtocol {
             Self.dropOnceOnDisk = nil
             respond(status: 200, body: Data(body.prefix(drop.bytes)))
             failOnceOnDisk(drop)
+            return
+        }
+        if let chunkSize = Self.slowTrickleChunkSize {
+            let interval = Self.slowTrickleInterval
+            let fullBody = Data(body)
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: offset > 0 ? 206 : 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            let runLoop = CFRunLoopGetCurrent()
+            DispatchQueue.global().async {
+                var cursor = 0
+                while cursor < fullBody.count {
+                    let end = min(cursor + chunkSize, fullBody.count)
+                    let slice = fullBody.subdata(in: cursor..<end)
+                    CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                        self.client?.urlProtocol(self, didLoad: slice)
+                    }
+                    CFRunLoopWakeUp(runLoop)
+                    cursor = end
+                    if cursor < fullBody.count {
+                        Thread.sleep(forTimeInterval: interval)
+                    }
+                }
+                CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+                CFRunLoopWakeUp(runLoop)
+            }
             return
         }
         respond(status: offset > 0 ? 206 : 200, body: Data(body))

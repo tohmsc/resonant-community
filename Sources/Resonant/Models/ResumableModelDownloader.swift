@@ -62,6 +62,9 @@ struct ResumableModelDownloader: Sendable {
     /// Consecutive failures tolerated on one file *without any new bytes*.
     /// Attempts that make progress never count against the budget.
     var maxStalledAttempts = 5
+    /// Periodic byte-progress heartbeat so slow connections still refresh the
+    /// caller's stall watchdog before transferring a full 1 MiB chunk.
+    var progressHeartbeatInterval: TimeInterval = 2.0
     var session: URLSession = .shared
     var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
@@ -205,7 +208,13 @@ struct ResumableModelDownloader: Sendable {
             request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
         }
 
-        let sink = FileSink(partial: partial, path: file.path, requestedOffset: offset, onBytes: onBytes)
+        let sink = FileSink(
+            partial: partial,
+            path: file.path,
+            requestedOffset: offset,
+            progressHeartbeatInterval: progressHeartbeatInterval,
+            onBytes: onBytes
+        )
         let task = session.dataTask(with: request)
         task.delegate = sink
         try await withTaskCancellationHandler {
@@ -245,16 +254,25 @@ private final class FileSink: NSObject, URLSessionDataDelegate, @unchecked Senda
     private let partial: URL
     private let path: String
     private let requestedOffset: Int64
+    private let progressHeartbeatInterval: TimeInterval
     private let onBytes: @Sendable (Int64) -> Void
     private var handle: FileHandle?
     private var written: Int64 = 0
     private var lastReported: Int64 = 0
+    private var lastReportedUptime: TimeInterval = 0
     private var failure: Error?
 
-    init(partial: URL, path: String, requestedOffset: Int64, onBytes: @escaping @Sendable (Int64) -> Void) {
+    init(
+        partial: URL,
+        path: String,
+        requestedOffset: Int64,
+        progressHeartbeatInterval: TimeInterval = 2.0,
+        onBytes: @escaping @Sendable (Int64) -> Void
+    ) {
         self.partial = partial
         self.path = path
         self.requestedOffset = requestedOffset
+        self.progressHeartbeatInterval = progressHeartbeatInterval
         self.onBytes = onBytes
     }
 
@@ -286,6 +304,9 @@ private final class FileSink: NSObject, URLSessionDataDelegate, @unchecked Senda
             let handle = try FileHandle(forWritingTo: partial)
             try handle.seekToEnd()
             self.handle = handle
+            lastReported = written
+            lastReportedUptime = ProcessInfo.processInfo.systemUptime
+            onBytes(written)
             completionHandler(.allow)
         } catch {
             failure = error
@@ -297,10 +318,13 @@ private final class FileSink: NSObject, URLSessionDataDelegate, @unchecked Senda
         do {
             try handle?.write(contentsOf: data)
             written += Int64(data.count)
-            // Chunks arrive thousands of times a second; each tick becomes a
-            // main-actor hop upstream.
-            if written - lastReported >= 1 << 20 {
+            let now = ProcessInfo.processInfo.systemUptime
+            // Chunks arrive thousands of times a second; throttle normal ticks to
+            // 1 MiB while still emitting a periodic heartbeat on slow links.
+            if written - lastReported >= 1 << 20
+                || (written > lastReported && now - lastReportedUptime >= progressHeartbeatInterval) {
                 lastReported = written
+                lastReportedUptime = now
                 onBytes(written)
             }
         } catch {

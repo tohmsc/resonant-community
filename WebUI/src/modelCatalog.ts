@@ -19,6 +19,7 @@ const RELEASED: Record<string, string> = {
   "nemotron-unified-multilingual-int8": "2026-10-28",
   "cohere-transcribe-2-nano-q8": "2026-12-07",
   "cohere-transcribe-2-q8": "2026-12-07",
+  "cohere-transcribe-2-nano-ane": "2026-12-08",
   // Meetings (MeetingBackendKind raw values)
   parakeet: "2025-08-17",
   parakeetUltra: "2026-09-24",
@@ -81,6 +82,7 @@ const SPEECH_BACKENDS: Record<string, SpeechBackend> = {
   "qwen3-asr-0.6b": "qwen3",
   "cohere-transcribe-q8": "cohere",
   "cohere-transcribe-2-nano-q8": "cohere",
+  "cohere-transcribe-2-nano-ane": "cohere",
   "cohere-transcribe-2-q8": "cohere",
   "bark-3.0-clean": "bark",
   parakeet: "parakeet",

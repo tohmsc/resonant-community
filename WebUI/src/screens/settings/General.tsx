@@ -47,7 +47,7 @@ export function GeneralSettings({
   const exportDiagnostics = async () => {
     setError(null);
     try {
-      await call("app.exportDiagnostics");
+      if (!(await call("app.exportDiagnostics")).ok) return;
       setDiagSent(true);
       if (diagTimer.current !== null) window.clearTimeout(diagTimer.current);
       diagTimer.current = window.setTimeout(() => setDiagSent(false), 2000);

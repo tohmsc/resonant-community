@@ -49,9 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var didStartUpdater = false
     private var didPresentInstallLocationAlert = false
     private var isDeferringTermination = false
+    private let fullScreenPolicySpaceObserver = IndicatorSpaceTransitionObserver()
+    private var isSyncingActivationPolicy = false
+    private var lastDetectedFullScreenAppOnTop = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        applyDockVisibility(showInDock: appState.settingsManager.showInDock, preserveKeyWindow: false)
+        syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: false)
         NSWindow.allowsAutomaticWindowTabbing = false
         // Cap all AX calls at 150ms process-wide. Default is 6 seconds, which
         // lets a wedged target (Electron apps especially) stall dictation and
@@ -136,10 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.applyDockVisibility(
-                    showInDock: self.appState.settingsManager.showInDock,
-                    preserveKeyWindow: true
-                )
+                self.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: true)
             }
         }
 
@@ -185,6 +185,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
 
         setupStatusItem()
+        IndicatorOverlayWindowSupport.beforeOverlayPresentation = { [weak self] in
+            self?.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: NSApp.isActive)
+        }
+        fullScreenPolicySpaceObserver.start(
+            onTransition: { [weak self] in
+                self?.syncActivationPolicyForFullScreen(repositionIfChanged: true, preserveKeyWindow: NSApp.isActive)
+            },
+            onScreenChange: { [weak self] in
+                self?.syncActivationPolicyForFullScreen(repositionIfChanged: true, preserveKeyWindow: NSApp.isActive)
+            }
+        )
         devHarnessSupervisor.onStateChange = { [weak self] in
             self?.rebuildMenu()
         }
@@ -227,6 +238,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        fullScreenPolicySpaceObserver.stop()
+        IndicatorOverlayWindowSupport.beforeOverlayPresentation = nil
         AppTerminationGate.markTerminating()
         MainThreadStallMonitor.shared.stop()
         devHarnessSupervisor.stop()
@@ -234,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: true)
         appState.refreshRuntimePermissions()
         startUpdaterIfReady()
         if appState.hasPresentedPrimaryWindow {
@@ -1600,18 +1614,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     // MARK: - Main menu & Dock visibility
 
-    private func applyDockVisibility(showInDock: Bool, preserveKeyWindow: Bool) {
-        let desiredPolicy: NSApplication.ActivationPolicy = showInDock ? .regular : .accessory
-        guard NSApp.activationPolicy() != desiredPolicy else { return }
+    @discardableResult
+    private func applyActivationPolicy(
+        _ desiredPolicy: NSApplication.ActivationPolicy,
+        preserveKeyWindow: Bool
+    ) -> Bool {
+        guard NSApp.activationPolicy() != desiredPolicy else { return false }
         let previouslyKeyWindow = preserveKeyWindow ? NSApp.keyWindow : nil
         let applied = NSApp.setActivationPolicy(desiredPolicy)
         guard applied else {
-            Self.log.warning("Failed to apply activation policy showInDock=\(showInDock, privacy: .public)")
-            return
+            Self.log.warning("Failed to apply activation policy desiredPolicy=\(desiredPolicy.rawValue, privacy: .public)")
+            return false
         }
         if let previouslyKeyWindow, previouslyKeyWindow.isVisible {
             NSApp.activate()
             previouslyKeyWindow.makeKeyAndOrderFront(nil)
+        }
+        return true
+    }
+
+    /// Synchronizes the activation policy with Dock preferences and foreign full-screen
+    /// Space visibility. Temporarily using `.accessory` while a foreign full-screen app
+    /// is frontmost allows floating indicator panels to appear inside that Space without
+    /// altering the user's Dock setting on regular desktop Spaces.
+    private func syncActivationPolicyForFullScreen(repositionIfChanged: Bool, preserveKeyWindow: Bool) {
+        guard !isSyncingActivationPolicy else { return }
+        isSyncingActivationPolicy = true
+        defer { isSyncingActivationPolicy = false }
+
+        let isActive = NSApp.isActive
+        if isActive {
+            lastDetectedFullScreenAppOnTop = false
+        } else if let detected = FullScreenFrontmostDetector.isFullScreenAppOnTop() {
+            lastDetectedFullScreenAppOnTop = detected
+        }
+
+        let desired = FullScreenActivationPolicy.desiredPolicy(
+            showInDock: appState.settingsManager.showInDock,
+            isParkedInMenuBar: isParkedInMenuBar,
+            isAppActive: isActive,
+            isFullScreenAppOnTop: lastDetectedFullScreenAppOnTop
+        )
+        let previousPolicy = NSApp.activationPolicy()
+        let changed = applyActivationPolicy(desired, preserveKeyWindow: preserveKeyWindow)
+        if changed && repositionIfChanged && previousPolicy != .accessory && desired == .accessory {
+            IndicatorOverlayWindowSupport.withForcedSpaceReattach {
+                appState.repositionAllIndicatorsForDisplayChange()
+            }
         }
     }
 
@@ -1630,6 +1679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             NSApp.terminate(sender)
             return
         }
+        FilePanelPresenter.shared.dismissActivePanels()
         for window in NSApp.windows where Self.isAppWindow(window) && window.isVisible {
             window.close()
         }
@@ -1661,10 +1711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self, self.isParkedInMenuBar,
                       let window, Self.isAppWindow(window) else { return }
                 self.isParkedInMenuBar = false
-                self.applyDockVisibility(
-                    showInDock: self.appState.settingsManager.showInDock,
-                    preserveKeyWindow: true
-                )
+                self.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: true)
             }
         }
     }
@@ -1714,23 +1761,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     @objc func exportDiagnosticReport() {
+        let token = FilePanelPresenter.shared.beginPreparation(preferredWindow: nil)
         Task { @MainActor in
-            let outcome = await SupportDiagnostics.exportReportInteractively()
-            switch outcome {
-            case .saved(let url):
-                appState.analyticsManager.capture("support_diagnostics_exported", properties: [
-                    "surface": "help_menu",
-                ])
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            case .cancelled:
-                break
-            case .failed(let message):
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "Could Not Export Diagnostic Report"
-                alert.informativeText = message
-                alert.runModal()
-            }
+            let outcome = await SupportDiagnostics.exportReportInteractively(preparationToken: token)
+            handleDiagnosticExportOutcome(outcome)
         }
     }
 

@@ -300,14 +300,16 @@ final class LiveCursorStreamController: LiveFieldOverlayPresenter {
             backing: .buffered,
             defer: false
         )
-        created.level = MicroDictationIndicatorController.panelLevel(for: .caretDot)
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            created,
+            level: MicroDictationIndicatorController.panelLevel(for: .caretDot),
+            collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+        )
         created.backgroundColor = .clear
         created.isOpaque = false
         created.hasShadow = false
         created.ignoresMouseEvents = true
-        created.hidesOnDeactivate = false
         created.tabbingMode = .disallowed
-        created.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
         created.sharingType = .none
         created.contentView = host
 
@@ -331,9 +333,13 @@ final class LiveCursorStreamController: LiveFieldOverlayPresenter {
             setPanelOrigin(origin, panel: panel)
         }
 
-        if !panel.isVisible {
+        if !panel.isVisible || !panel.isOnActiveSpace {
             panel.alphaValue = 1
-            panel.orderFrontRegardless()
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: MicroDictationIndicatorController.panelLevel(for: .caretDot),
+                collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+            )
         } else if panel.alphaValue < 0.99 {
             panel.alphaValue = 1
         }

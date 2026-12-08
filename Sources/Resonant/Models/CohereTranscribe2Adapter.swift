@@ -35,7 +35,7 @@ enum CohereTranscribe2LoadError: LocalizedError, Equatable {
 /// verbatim/clean style controls, and energy-aware chunking for long audio.
 /// Isolated behind the standard `Transcriber` protocol so it can later be swapped to
 /// CoreML/ANE when upstream FluidAudio adds Cohere Transcribe 2 support.
-final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
+final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked Sendable {
 
     enum Variant: String, CaseIterable, Sendable {
         case nano
@@ -144,6 +144,12 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
     ]
     private static let log = Logger.resonant("CohereTranscribe2Adapter")
 
+    private enum LoadWaiter {
+        case pending(generation: UInt64)
+        case attached(generation: UInt64, continuation: CheckedContinuation<Void, Error>)
+        case finished(Result<Void, Error>)
+    }
+
     let variant: Variant
     var id: String { variant.modelID }
     var displayName: String { variant.displayName }
@@ -153,18 +159,43 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
     var supportedLanguageCodes: Set<String> { Self.supportedLanguages }
     let supportsAutoLanguageDetection = true
     let requiresDownload = true
+    let preservesVerifiedDownloadOnLoadTimeout = true
 
+    var supportsLivePreview: Bool { variant == .nano }
+
+    private let store: MeetingSharedModelStore
     private let lock = NSLock()
     private var handle: CohereTranscribe2Handle?
-    private var loadTask: Task<CohereTranscribe2Handle, Error>?
+    private var holdingStoreRef = false
+    private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+    private var loadWaiters: [UUID: LoadWaiter] = [:]
 
-    init(variant: Variant) {
+    init(variant: Variant, store: MeetingSharedModelStore = .shared) {
         self.variant = variant
+        self.store = store
+    }
+
+    deinit {
+        let shouldRelease = lock.withLock { () -> Bool in
+            let wasHolding = holdingStoreRef
+            holdingStoreRef = false
+            handle = nil
+            return wasHolding
+        }
+        if shouldRelease {
+            let store = self.store
+            let variant = self.variant
+            Task { await store.releaseCohere2(variant: variant) }
+        }
     }
 
     var isLoaded: Bool {
         lock.withLock { handle?.isUsable == true }
+    }
+
+    var hasHeldResources: Bool {
+        lock.withLock { handle != nil || holdingStoreRef || loadTask != nil }
     }
 
     var isDownloaded: Bool {
@@ -217,7 +248,11 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
         }
     }
 
-    static func loadHandle(variant: Variant, warmUp: Bool = true) async throws -> CohereTranscribe2Handle {
+    static func loadHandle(
+        variant: Variant,
+        warmUp: Bool = true,
+        preferGPU: Bool = CohereTranscribe2Handle.defaultPreferGPU
+    ) async throws -> CohereTranscribe2Handle {
         guard !AppTerminationGate.isTerminating else {
             throw CancellationError()
         }
@@ -225,7 +260,10 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
             throw TranscriberError.notDownloaded
         }
         let modelURL = modelFileURL(for: variant)
-        let loadedHandle = try await CohereTranscribe2Handle.open(modelURL: modelURL)
+        let loadedHandle = try await CohereTranscribe2Handle.open(
+            modelURL: modelURL,
+            preferringGPU: preferGPU
+        )
         do {
             if warmUp {
                 try await Self.warmUp(handle: loadedHandle)
@@ -243,87 +281,318 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
     }
 
     func load() async throws {
-        if isLoaded { return }
         guard !AppTerminationGate.isTerminating else {
             throw CancellationError()
         }
+        try Task.checkCancellation()
         guard isDownloaded else { throw TranscriberError.notDownloaded }
 
-        let (task, generation): (Task<CohereTranscribe2Handle, Error>, UInt64) = lock.withLock {
-            if let existing = loadTask {
-                return (existing, loadGeneration)
+        let waiterID = UUID()
+        let (shouldAwait, targetGeneration): (Bool, UInt64) = lock.withLock {
+            if handle?.isUsable == true {
+                return (false, 0)
             }
+            if loadTask != nil {
+                loadWaiters[waiterID] = .pending(generation: loadGeneration)
+                return (true, loadGeneration)
+            }
+            let staleHandle = handle
+            let releaseStaleRef = holdingStoreRef
+            handle = nil
+            holdingStoreRef = false
+
             loadGeneration &+= 1
-            let targetGeneration = loadGeneration
+            let generation = loadGeneration
+            loadWaiters[waiterID] = .pending(generation: generation)
+
             let variant = self.variant
-            let task = Task<CohereTranscribe2Handle, Error> {
-                try await Self.loadHandle(variant: variant, warmUp: true)
+            let store = self.store
+            let created = Task<Void, Never> { [weak self] in
+                if let staleHandle {
+                    await store.invalidateCohere2(variant: variant) { $0 === staleHandle }
+                }
+                if releaseStaleRef {
+                    await store.releaseCohere2(variant: variant)
+                }
+
+                let outcome: Result<Void, Error>
+                do {
+                    try Task.checkCancellation()
+                    let loaded = try await store.acquireCohere2(variant: variant)
+                    guard let self else {
+                        await store.releaseCohere2(variant: variant)
+                        return
+                    }
+                    let (accepted, replacedRef): (Bool, Bool) = self.lock.withLock {
+                        if self.loadGeneration == generation
+                            && !Task.isCancelled
+                            && !AppTerminationGate.isTerminating
+                            && loaded.isUsable
+                        {
+                            let hadPreviousRef = self.holdingStoreRef
+                            self.handle = loaded
+                            self.holdingStoreRef = true
+                            self.loadTask = nil
+                            return (true, hadPreviousRef)
+                        }
+                        if self.loadGeneration == generation {
+                            self.loadTask = nil
+                        }
+                        return (false, false)
+                    }
+                    if replacedRef {
+                        await store.releaseCohere2(variant: variant)
+                    }
+                    if accepted {
+                        outcome = .success(())
+                    } else {
+                        if !loaded.isUsable {
+                            await store.invalidateCohere2(variant: variant) { $0 === loaded }
+                        }
+                        await store.releaseCohere2(variant: variant)
+                        if !loaded.isUsable && !AppTerminationGate.isTerminating && !Task.isCancelled {
+                            outcome = .failure(
+                                CohereTranscribe2LoadError.resourceUnavailable("Cohere Transcribe 2 handle became unavailable during load.")
+                            )
+                        } else {
+                            outcome = .failure(CancellationError())
+                        }
+                    }
+                } catch {
+                    self?.lock.withLock {
+                        if self?.loadGeneration == generation {
+                            self?.loadTask = nil
+                        }
+                    }
+                    outcome = .failure(error)
+                }
+                self?.finishLoadWaiters(generation: generation, outcome: outcome)
             }
-            loadTask = task
-            return (task, targetGeneration)
+            loadTask = created
+            return (true, generation)
         }
 
-        do {
-            let loaded = try await task.value
-            var discard = false
-            lock.withLock {
-                if self.loadTask == task {
-                    self.loadTask = nil
+        guard shouldAwait else { return }
+        try await awaitLoadWaiter(id: waiterID, generation: targetGeneration)
+    }
+
+    private func awaitLoadWaiter(id: UUID, generation: UInt64) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let immediateResult: Result<Void, Error>? = lock.withLock {
+                    switch loadWaiters[id] {
+                    case .pending:
+                        loadWaiters[id] = .attached(generation: generation, continuation: continuation)
+                        return nil
+                    case .finished(let result):
+                        loadWaiters.removeValue(forKey: id)
+                        return result
+                    case .attached, nil:
+                        return .failure(CancellationError())
+                    }
                 }
-                if self.loadGeneration == generation && !AppTerminationGate.isTerminating && loaded.isUsable {
-                    self.handle = loaded
-                } else {
-                    discard = true
-                }
-            }
-            if discard {
-                loaded.closeAsync()
-                if !loaded.isUsable && !AppTerminationGate.isTerminating {
-                    throw CohereTranscribe2LoadError.resourceUnavailable("Cohere Transcribe 2 handle became unavailable during load.")
-                }
-                throw CancellationError()
-            }
-        } catch {
-            lock.withLock {
-                if self.loadTask == task {
-                    self.loadTask = nil
+                if let immediateResult {
+                    continuation.resume(with: immediateResult)
                 }
             }
-            throw error
+        } onCancel: {
+            cancelLoadWaiter(id: id, generation: generation)
+        }
+    }
+
+    private func cancelLoadWaiter(id: UUID, generation: UInt64) {
+        let (continuationToCancel, taskToCancel): (CheckedContinuation<Void, Error>?, Task<Void, Never>?) = lock.withLock {
+            guard let entry = loadWaiters.removeValue(forKey: id) else {
+                return (nil, nil)
+            }
+            let continuation: CheckedContinuation<Void, Error>?
+            switch entry {
+            case .pending, .finished:
+                continuation = nil
+            case .attached(_, let attachedContinuation):
+                continuation = attachedContinuation
+            }
+            var cancelledTask: Task<Void, Never>?
+            if loadGeneration == generation, loadTask != nil {
+                let hasRemainingWaiter = loadWaiters.values.contains { waiter in
+                    switch waiter {
+                    case .pending(let g), .attached(let g, _):
+                        return g == generation
+                    case .finished:
+                        return false
+                    }
+                }
+                if !hasRemainingWaiter {
+                    loadGeneration &+= 1
+                    cancelledTask = loadTask
+                    loadTask = nil
+                }
+            }
+            return (continuation, cancelledTask)
+        }
+        continuationToCancel?.resume(throwing: CancellationError())
+        taskToCancel?.cancel()
+    }
+
+    private func finishLoadWaiters(generation: UInt64, outcome: Result<Void, Error>) {
+        let continuations: [CheckedContinuation<Void, Error>] = lock.withLock {
+            var toResume: [CheckedContinuation<Void, Error>] = []
+            for (id, waiter) in loadWaiters {
+                switch waiter {
+                case .pending(let g) where g == generation:
+                    loadWaiters[id] = .finished(outcome)
+                case .attached(let g, let continuation) where g == generation:
+                    loadWaiters.removeValue(forKey: id)
+                    toResume.append(continuation)
+                default:
+                    break
+                }
+            }
+            return toResume
+        }
+        for continuation in continuations {
+            continuation.resume(with: outcome)
         }
     }
 
     func transcribe(audioURL: URL, language: String? = nil) async throws -> String {
-        try await transcribeDetailed(audioURL: audioURL, language: language).text
+        if !isLoaded { try await load() }
+        let prepared = try TranscriberAudioSupport.preparedInput(from: audioURL)
+        return try await runTranscription(
+            prepared: prepared,
+            language: language,
+            timestamps: TRANSCRIBE_TIMESTAMPS_NONE
+        ).text
     }
 
     func transcribe(audioSamples: [Float], language: String? = nil) async throws -> String {
-        try await transcribeDetailed(audioSamples: audioSamples, language: language).text
+        if !isLoaded { try await load() }
+        let prepared = try TranscriberAudioSupport.preparedInput(audioSamples)
+        return try await runTranscription(
+            prepared: prepared,
+            language: language,
+            timestamps: TRANSCRIBE_TIMESTAMPS_NONE
+        ).text
     }
 
     func transcribeDetailed(audioURL: URL, language: String? = nil) async throws -> DetailedTranscription {
         if !isLoaded { try await load() }
         let prepared = try TranscriberAudioSupport.preparedInput(from: audioURL)
-        return try await runTranscription(prepared: prepared, language: language)
+        return try await runTranscription(
+            prepared: prepared,
+            language: language,
+            timestamps: TRANSCRIBE_TIMESTAMPS_WORD
+        )
     }
 
     func transcribeDetailed(audioSamples: [Float], language: String? = nil) async throws -> DetailedTranscription {
         if !isLoaded { try await load() }
         let prepared = try TranscriberAudioSupport.preparedInput(audioSamples)
-        return try await runTranscription(prepared: prepared, language: language)
+        return try await runTranscription(
+            prepared: prepared,
+            language: language,
+            timestamps: TRANSCRIBE_TIMESTAMPS_WORD
+        )
+    }
+
+    /// Rolling live-preview decoder for Cohere Transcribe 2 Nano. Reuses the already-loaded
+    /// Metal handle, yields when a live meeting shares the same handle, and cancels in-flight
+    /// decodes via `CohereTranscribe2Handle`'s abort hook as soon as recording stops.
+    func makePreviewDecoder(language: String?) -> DictationLivePreviewController.Decode? {
+        guard variant == .nano else { return nil }
+        guard let handle = lock.withLock({ handle }), handle.isUsable else { return nil }
+        let store = self.store
+        let variant = self.variant
+        let primedLanguages = Defaults[.primedLanguages]
+        let style = Self.resolvedTranscriptStyle(
+            removeFillersEnabled: Defaults[.removeFillersEnabled],
+            removeFalseStartsEnabled: Defaults[.removeFalseStartsEnabled]
+        )
+        return { [weak self] samples in
+            try Task.checkCancellation()
+            guard handle.isUsable else {
+                self?.releaseUnusableHandle(handle)
+                throw TranscriberError.notLoaded
+            }
+            // Skip preview ticks when a live meeting shares this handle so preview
+            // decodes never queue ahead of meeting segments on the serial computeQueue.
+            if await store.cohere2RefCount(variant: variant) > 1 {
+                return []
+            }
+            let prepared = try TranscriberAudioSupport.preparedInput(samples)
+            let rawDurationSeconds = Double(prepared.originalSampleCount) / Double(DictationAudioAnalyzer.sampleRate)
+            let hint = Self.resolvedLanguageHint(
+                language,
+                durationSeconds: rawDurationSeconds,
+                primedLanguages: primedLanguages
+            )
+            let result: CohereTranscribe2Handle.Result
+            do {
+                result = try await handle.transcribe(
+                    samples: prepared.preparedSamples,
+                    languageHint: hint,
+                    style: style,
+                    timestamps: TRANSCRIBE_TIMESTAMPS_WORD
+                )
+            } catch {
+                if !handle.isUsable {
+                    self?.releaseUnusableHandle(handle)
+                }
+                throw error
+            }
+            try Task.checkCancellation()
+            let effectiveLanguage = hint ?? result.detectedLanguage
+            let timings = Self.tokenTimings(from: result.words, language: effectiveLanguage)
+            return TranscriberAudioSupport.normalizedTokenTimings(timings, for: prepared)
+        }
+    }
+
+    private func releaseUnusableHandle(_ broken: CohereTranscribe2Handle) {
+        let shouldRelease = lock.withLock { () -> Bool in
+            guard handle === broken else { return false }
+            let wasHolding = holdingStoreRef
+            handle = nil
+            holdingStoreRef = false
+            return wasHolding
+        }
+        let store = self.store
+        let variant = self.variant
+        Task {
+            await store.invalidateCohere2(variant: variant) { $0 === broken }
+            if shouldRelease {
+                await store.releaseCohere2(variant: variant)
+            }
+        }
     }
 
     func unload() {
-        let (taskToCancel, oldHandle): (Task<CohereTranscribe2Handle, Error>?, CohereTranscribe2Handle?) = lock.withLock {
+        let (taskToCancel, continuationsToCancel, releaseHandle, shouldRelease) = lock.withLock {
+            () -> (Task<Void, Never>?, [CheckedContinuation<Void, Error>], TranscriberAudioSupport.OffMainReleaseHandle?, Bool) in
             loadGeneration &+= 1
             let t = loadTask
-            let h = handle
             loadTask = nil
-            handle = nil
-            return (t, h)
+            var continuations: [CheckedContinuation<Void, Error>] = []
+            for waiter in loadWaiters.values {
+                if case .attached(_, let continuation) = waiter {
+                    continuations.append(continuation)
+                }
+            }
+            loadWaiters.removeAll()
+            let detached = TranscriberAudioSupport.detachForOffMainRelease(&handle)
+            let wasHolding = holdingStoreRef
+            holdingStoreRef = false
+            return (t, continuations, detached, wasHolding)
         }
+        for continuation in continuationsToCancel {
+            continuation.resume(throwing: CancellationError())
+        }
+        TranscriberAudioSupport.releaseOffMain(releaseHandle)
         taskToCancel?.cancel()
-        oldHandle?.closeAsync()
+        if shouldRelease {
+            let store = self.store
+            let variant = self.variant
+            Task { await store.releaseCohere2(variant: variant) }
+        }
     }
 
     func purgeDownloadedModel() {
@@ -341,7 +610,8 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
             _ = try await handle.transcribe(
                 samples: silence,
                 languageHint: "en",
-                style: .clean
+                style: .clean,
+                timestamps: TRANSCRIBE_TIMESTAMPS_NONE
             )
         } catch is CancellationError {
             if !handle.isUsable && !AppTerminationGate.isTerminating {
@@ -361,13 +631,18 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
 
     private func runTranscription(
         prepared: TranscriberAudioSupport.PreparedInput,
-        language: String?
+        language: String?,
+        timestamps: transcribe_timestamp_kind
     ) async throws -> DetailedTranscription {
         guard !AppTerminationGate.isTerminating else {
             throw CancellationError()
         }
         guard let handle = lock.withLock({ handle }), handle.isUsable else {
-            unload()
+            if let broken = lock.withLock({ handle }) {
+                releaseUnusableHandle(broken)
+            } else {
+                unload()
+            }
             throw TranscriberError.notLoaded
         }
 
@@ -377,23 +652,30 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
             durationSeconds: rawDurationSeconds,
             primedLanguages: Defaults[.primedLanguages]
         )
+        let style = Self.resolvedTranscriptStyle(
+            removeFillersEnabled: Defaults[.removeFillersEnabled],
+            removeFalseStartsEnabled: Defaults[.removeFalseStartsEnabled]
+        )
 
         let result: CohereTranscribe2Handle.Result
         do {
             result = try await handle.transcribe(
                 samples: prepared.preparedSamples,
                 languageHint: hint,
-                style: .clean
+                style: style,
+                timestamps: timestamps
             )
         } catch {
             if !handle.isUsable {
-                unload()
+                releaseUnusableHandle(handle)
             }
             throw error
         }
 
         let effectiveLanguage = hint ?? result.detectedLanguage
-        let timings = Self.tokenTimings(from: result.words, language: effectiveLanguage)
+        let timings = timestamps == TRANSCRIBE_TIMESTAMPS_NONE
+            ? []
+            : Self.tokenTimings(from: result.words, language: effectiveLanguage)
         return DetailedTranscription(
             text: result.text.trimmingCharacters(in: .whitespacesAndNewlines),
             tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(timings, for: prepared)
@@ -401,6 +683,17 @@ final class CohereTranscribe2Adapter: Transcriber, @unchecked Sendable {
     }
 
     // MARK: - Pure Helpers
+
+    /// Maps Resonant's dictation cleanup toggles to Cohere Transcribe 2's native
+    /// transcript style. Cohere's `<|clean|>` strips both fillers and false starts,
+    /// so `.clean` runs only when both toggles are enabled; otherwise `.verbatim`
+    /// preserves speech so downstream `FillerRemover` can honor each toggle individually.
+    static func resolvedTranscriptStyle(
+        removeFillersEnabled: Bool,
+        removeFalseStartsEnabled: Bool
+    ) -> CohereTranscribe2TranscriptStyle {
+        (removeFillersEnabled && removeFalseStartsEnabled) ? .clean : .verbatim
+    }
 
     static func normalizedBaseLanguageCode(_ code: String?) -> String? {
         guard let raw = code?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
@@ -641,9 +934,9 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
     }
 
     #if arch(arm64)
-    private static let defaultPreferGPU = true
+    static let defaultPreferGPU = true
     #else
-    private static let defaultPreferGPU = false
+    static let defaultPreferGPU = false
     #endif
 
     private static let cLog = Logger.resonant("CTranscribe")
@@ -690,13 +983,16 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         return lifecycleState.withLock { $0 == .ready || $0 == .recovering }
     }
 
-    static func open(modelURL: URL) async throws -> CohereTranscribe2Handle {
+    static func open(
+        modelURL: URL,
+        preferringGPU: Bool = CohereTranscribe2Handle.defaultPreferGPU
+    ) async throws -> CohereTranscribe2Handle {
         guard !AppTerminationGate.isTerminating else {
             throw CancellationError()
         }
         _ = Self.installLogSinkOnce
         let handle = CohereTranscribe2Handle(deferredInitModelURL: modelURL)
-        try await handle.initializeOnComputeQueue()
+        try await handle.initializeOnComputeQueue(preferringGPU: preferringGPU)
         return handle
     }
 
@@ -706,6 +1002,12 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
     }
 
     deinit {
+        unregisterTerminationObserver()
+        lifecycleState.withLock { $0 = .closed }
+        freeNativeHandles()
+    }
+
+    private func unregisterTerminationObserver() {
         if let observerID = terminationObserverLock.withLock({ id -> UUID? in
             let current = id
             id = nil
@@ -713,26 +1015,20 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         }) {
             AppTerminationGate.unregisterTeardownObserver(observerID)
         }
-        lifecycleState.withLock { $0 = .closed }
-        freeNativeHandles()
     }
 
     func closeAsync() {
-        let observerID: UUID? = terminationObserverLock.withLock { id in
-            let current = id
-            id = nil
-            return current
-        }
-        if let observerID {
-            AppTerminationGate.unregisterTeardownObserver(observerID)
-        }
         lifecycleState.withLock { $0 = .closed }
         activeAbortFlag.withLock { $0 }?.abort()
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             freeNativeHandles()
+            unregisterTerminationObserver()
         } else {
+            // Keep the termination observer registered until `computeQueue` actually drains so an
+            // in-flight stuck driver load still forces the bounded `_exit(0)` shutdown path on quit.
             computeQueue.async { [self] in
                 self.freeNativeHandles()
+                self.unregisterTerminationObserver()
             }
         }
     }
@@ -740,25 +1036,19 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
     /// Synchronously aborts any active compute and frees native ggml/Metal resources on
     /// `computeQueue` before process `exit()` tears down C++ static destructors.
     func closeSynchronously(timeout: DispatchTimeInterval = .seconds(3)) -> Bool {
-        let observerID: UUID? = terminationObserverLock.withLock { id in
-            let current = id
-            id = nil
-            return current
-        }
-        if let observerID {
-            AppTerminationGate.unregisterTeardownObserver(observerID)
-        }
         lifecycleState.withLock { $0 = .closed }
         activeAbortFlag.withLock { $0 }?.abort()
 
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             freeNativeHandles()
+            unregisterTerminationObserver()
             return true
         }
 
         let semaphore = DispatchSemaphore(value: 0)
         computeQueue.async { [self] in
             self.freeNativeHandles()
+            self.unregisterTerminationObserver()
             semaphore.signal()
         }
         return semaphore.wait(timeout: .now() + timeout) == .success
@@ -767,7 +1057,8 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
     func transcribe(
         samples: [Float],
         languageHint: String?,
-        style: CohereTranscribe2TranscriptStyle
+        style: CohereTranscribe2TranscriptStyle,
+        timestamps: transcribe_timestamp_kind = TRANSCRIBE_TIMESTAMPS_WORD
     ) async throws -> Result {
         guard !AppTerminationGate.isTerminating else {
             throw CancellationError()
@@ -785,6 +1076,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                             samples: samples,
                             languageHint: languageHint,
                             transcriptStyle: style.cValue,
+                            timestamps: timestamps,
                             abortFlag: abortFlag
                         )
                         continuation.resume(returning: output)
@@ -800,7 +1092,8 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
 
     // MARK: - Queue-Confined Native Access
 
-    private func initializeOnComputeQueue() async throws {
+    private func initializeOnComputeQueue(preferringGPU: Bool) async throws {
+        try Task.checkCancellation()
         // Register before dispatching so a quit during load still drains computeQueue cleanly.
         let observerID = AppTerminationGate.registerTeardownObserver { [weak self] in
             self?.closeSynchronously(timeout: .seconds(3)) ?? true
@@ -817,25 +1110,29 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
             throw CancellationError()
         }
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            computeQueue.async {
-                do {
-                    guard !AppTerminationGate.isTerminating,
-                          self.lifecycleState.withLock({ $0 != .closed })
-                    else {
-                        self.freeNativeHandles()
-                        throw CancellationError()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                computeQueue.async {
+                    do {
+                        guard !AppTerminationGate.isTerminating,
+                              self.lifecycleState.withLock({ $0 != .closed })
+                        else {
+                            self.freeNativeHandles()
+                            throw CancellationError()
+                        }
+                        try self.loadModelAndSession(preferringGPU: preferringGPU)
+                        if AppTerminationGate.isTerminating || self.lifecycleState.withLock({ $0 == .closed }) {
+                            self.freeNativeHandles()
+                            throw CancellationError()
+                        }
+                        continuation.resume(returning: ())
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
-                    try self.loadModelAndSession(preferringGPU: Self.defaultPreferGPU)
-                    if AppTerminationGate.isTerminating || self.lifecycleState.withLock({ $0 == .closed }) {
-                        self.freeNativeHandles()
-                        throw CancellationError()
-                    }
-                    continuation.resume(returning: ())
-                } catch {
-                    continuation.resume(throwing: error)
                 }
             }
+        } onCancel: {
+            self.closeAsync()
         }
     }
 
@@ -859,6 +1156,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
             : [TRANSCRIBE_BACKEND_CPU_ACCEL, TRANSCRIBE_BACKEND_CPU]
 
         var loadedModel: OpaquePointer?
+        var createdSession: OpaquePointer?
         var resolvedBackend = TRANSCRIBE_BACKEND_CPU
         var lastError: Error?
 
@@ -874,56 +1172,66 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
             let status = modelURL.path.withCString { cPath in
                 transcribe_model_load_file(cPath, &loadParams, &candidateModel)
             }
-            if status == TRANSCRIBE_OK, let candidateModel {
+            guard status == TRANSCRIBE_OK, let candidateModel else {
+                if let candidateModel {
+                    transcribe_model_free(candidateModel)
+                }
+                let message = Self.statusDescription(status)
+                switch status {
+                case TRANSCRIBE_ERR_GGUF,
+                     TRANSCRIBE_ERR_FILE_NOT_FOUND,
+                     TRANSCRIBE_ERR_UNSUPPORTED_ARCH,
+                     TRANSCRIBE_ERR_UNSUPPORTED_VARIANT:
+                    throw CohereTranscribe2LoadError.corruptOrMissingFile(
+                        "Cohere Transcribe 2 model file is invalid or missing (\(message))."
+                    )
+                case TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_ERR_OOM:
+                    lastError = CohereTranscribe2LoadError.resourceUnavailable(
+                        "Cohere Transcribe 2 compute backend unavailable (\(message))."
+                    )
+                    Self.log.warning("Backend \(backend.rawValue) unavailable during load; falling back")
+                    continue
+                default:
+                    throw CohereTranscribe2LoadError.resourceUnavailable(
+                        "Unable to load Cohere Transcribe 2 model (\(message))."
+                    )
+                }
+            }
+
+            if AppTerminationGate.isTerminating || lifecycleState.withLock({ $0 == .closed }) {
+                transcribe_model_free(candidateModel)
+                throw CancellationError()
+            }
+
+            var sessionParams = transcribe_session_params()
+            transcribe_session_params_init(&sessionParams)
+            var candidateSession: OpaquePointer?
+            let sessionStatus = transcribe_session_init(candidateModel, &sessionParams, &candidateSession)
+            if sessionStatus == TRANSCRIBE_OK, let candidateSession {
                 loadedModel = candidateModel
+                createdSession = candidateSession
                 resolvedBackend = backend
                 break
             }
-            if let candidateModel {
-                transcribe_model_free(candidateModel)
+            if let candidateSession {
+                transcribe_session_free(candidateSession)
             }
-            let message = Self.statusDescription(status)
-            switch status {
-            case TRANSCRIBE_ERR_GGUF,
-                 TRANSCRIBE_ERR_FILE_NOT_FOUND,
-                 TRANSCRIBE_ERR_UNSUPPORTED_ARCH,
-                 TRANSCRIBE_ERR_UNSUPPORTED_VARIANT:
-                throw CohereTranscribe2LoadError.corruptOrMissingFile(
-                    "Cohere Transcribe 2 model file is invalid or missing (\(message))."
-                )
-            case TRANSCRIBE_ERR_BACKEND:
+            transcribe_model_free(candidateModel)
+            let sessionMessage = Self.statusDescription(sessionStatus)
+            if sessionStatus == TRANSCRIBE_ERR_BACKEND || sessionStatus == TRANSCRIBE_ERR_OOM {
                 lastError = CohereTranscribe2LoadError.resourceUnavailable(
-                    "Cohere Transcribe 2 compute backend unavailable (\(message))."
+                    "Unable to initialize Cohere Transcribe 2 session (\(sessionMessage))."
                 )
-                Self.log.warning("Backend \(backend.rawValue) unavailable during load; falling back")
-            default:
-                throw CohereTranscribe2LoadError.resourceUnavailable(
-                    "Unable to load Cohere Transcribe 2 model (\(message))."
-                )
+                Self.log.warning("Session init failed on backend \(backend.rawValue) (\(sessionMessage, privacy: .public)); falling back")
+                continue
             }
-        }
-
-        guard let loadedModel else {
-            throw lastError ?? CohereTranscribe2LoadError.resourceUnavailable("Unable to load Cohere Transcribe 2 model.")
-        }
-
-        if AppTerminationGate.isTerminating || lifecycleState.withLock({ $0 == .closed }) {
-            transcribe_model_free(loadedModel)
-            throw CancellationError()
-        }
-
-        var sessionParams = transcribe_session_params()
-        transcribe_session_params_init(&sessionParams)
-        var createdSession: OpaquePointer?
-        let sessionStatus = transcribe_session_init(loadedModel, &sessionParams, &createdSession)
-        guard sessionStatus == TRANSCRIBE_OK, let createdSession else {
-            if let createdSession {
-                transcribe_session_free(createdSession)
-            }
-            transcribe_model_free(loadedModel)
             throw CohereTranscribe2LoadError.resourceUnavailable(
-                "Unable to initialize Cohere Transcribe 2 session (\(Self.statusDescription(sessionStatus)))."
+                "Unable to initialize Cohere Transcribe 2 session (\(sessionMessage))."
             )
+        }
+
+        guard let loadedModel, let createdSession else {
+            throw lastError ?? CohereTranscribe2LoadError.resourceUnavailable("Unable to load Cohere Transcribe 2 model.")
         }
 
         self.model = loadedModel
@@ -946,6 +1254,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         samples: [Float],
         languageHint: String?,
         transcriptStyle: transcribe_transcript_style,
+        timestamps: transcribe_timestamp_kind,
         abortFlag: AbortFlag
     ) throws -> Result {
         if abortFlag.isAborted || AppTerminationGate.isTerminating {
@@ -1008,6 +1317,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                 slice: slice,
                 languageHint: effectiveChunkHint,
                 transcriptStyle: transcriptStyle,
+                timestamps: timestamps,
                 abortFlag: abortFlag,
                 remainingRecoveryDepth: 3
             )
@@ -1040,17 +1350,36 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         slice: [Float],
         languageHint: String?,
         transcriptStyle: transcribe_transcript_style,
+        timestamps: transcribe_timestamp_kind,
         abortFlag: AbortFlag,
         remainingRecoveryDepth: Int
     ) throws -> Result {
-        let initial = try executeChunkWithFallback(
+        var initial = try executeChunkWithFallback(
             slice: slice,
             languageHint: languageHint,
             transcriptStyle: transcriptStyle,
+            timestamps: timestamps,
             abortFlag: abortFlag
         )
         guard initial.wasTruncated else {
             return initial
+        }
+
+        // Plain-text runs skip timestamp heads on the happy path; if a chunk truncates,
+        // re-run that chunk with word timestamps so continuation recovery can advance cleanly.
+        var recoveryTimestamps = timestamps
+        if timestamps == TRANSCRIBE_TIMESTAMPS_NONE {
+            recoveryTimestamps = TRANSCRIBE_TIMESTAMPS_WORD
+            initial = try executeChunkWithFallback(
+                slice: slice,
+                languageHint: languageHint,
+                transcriptStyle: transcriptStyle,
+                timestamps: recoveryTimestamps,
+                abortFlag: abortFlag
+            )
+            guard initial.wasTruncated else {
+                return initial
+            }
         }
 
         let continuationStart = CohereTranscribe2Adapter.truncationContinuationStartSample(
@@ -1067,6 +1396,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                     slice: tailSlice,
                     languageHint: tailHint,
                     transcriptStyle: transcriptStyle,
+                    timestamps: recoveryTimestamps,
                     abortFlag: abortFlag,
                     remainingRecoveryDepth: remainingRecoveryDepth - 1
                 )
@@ -1111,6 +1441,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                             slice: Array(slice[subRange]),
                             languageHint: languageHint ?? detected,
                             transcriptStyle: transcriptStyle,
+                            timestamps: timestamps,
                             abortFlag: abortFlag,
                             remainingRecoveryDepth: remainingRecoveryDepth - 1
                         )
@@ -1145,6 +1476,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         slice: [Float],
         languageHint: String?,
         transcriptStyle: transcribe_transcript_style,
+        timestamps: transcribe_timestamp_kind,
         abortFlag: AbortFlag
     ) throws -> Result {
         do {
@@ -1152,6 +1484,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                 slice: slice,
                 languageHint: languageHint,
                 transcriptStyle: transcriptStyle,
+                timestamps: timestamps,
                 abortFlag: abortFlag
             )
         } catch BackendFailure.runtimeBackendError(let detail)
@@ -1182,6 +1515,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                     slice: slice,
                     languageHint: languageHint,
                     transcriptStyle: transcriptStyle,
+                    timestamps: timestamps,
                     abortFlag: abortFlag
                 )
             } catch BackendFailure.runtimeBackendError(let cpuDetail) {
@@ -1212,6 +1546,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         slice: [Float],
         languageHint: String?,
         transcriptStyle: transcribe_transcript_style,
+        timestamps: transcribe_timestamp_kind,
         abortFlag: AbortFlag
     ) throws -> Result {
         guard let session, isUsable else {
@@ -1233,7 +1568,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         var params = transcribe_run_params()
         transcribe_run_params_init(&params)
         params.task = TRANSCRIBE_TASK_TRANSCRIBE
-        params.timestamps = TRANSCRIBE_TIMESTAMPS_WORD
+        params.timestamps = timestamps
         params.transcript_style = transcriptStyle
 
         let status: transcribe_status = slice.withUnsafeBufferPointer { buffer in

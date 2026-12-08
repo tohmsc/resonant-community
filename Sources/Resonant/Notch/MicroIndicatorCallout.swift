@@ -339,7 +339,10 @@ final class MicroIndicatorCalloutController {
         let target = panel.frame
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.alphaValue = 1
-            panel.orderFrontRegardless()
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: IndicatorOverlayWindowSupport.calloutWindowLevel
+            )
             return
         }
         let dx = anchor.midX - target.midX
@@ -349,7 +352,10 @@ final class MicroIndicatorCalloutController {
         let start = target.offsetBy(dx: dx / length * travel, dy: dy / length * travel)
         panel.alphaValue = 0
         panel.setFrame(start, display: false)
-        panel.orderFrontRegardless()
+        IndicatorOverlayWindowSupport.presentFloatingPanel(
+            panel,
+            level: IndicatorOverlayWindowSupport.calloutWindowLevel
+        )
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.2
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
@@ -368,10 +374,11 @@ final class MicroIndicatorCalloutController {
             backing: .buffered,
             defer: false
         )
-        panel.level = IndicatorOverlayWindowSupport.calloutWindowLevel
-        panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: IndicatorOverlayWindowSupport.calloutWindowLevel
+        )
         panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
         panel.sharingType = .none
         panel.backgroundColor = .clear
         panel.isOpaque = false

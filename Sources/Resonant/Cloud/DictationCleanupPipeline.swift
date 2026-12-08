@@ -87,7 +87,7 @@ struct DictationCleanupPipeline {
             clientDurationMs: Int? = nil,
             serverDurationMs: Int? = nil,
             cloudSubmission: CloudContextPersonalizationSubmission = .none
-        ) -> Outcome {
+        ) async -> Outcome {
             let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
                 transcript,
                 mode: emailMode,
@@ -107,34 +107,34 @@ struct DictationCleanupPipeline {
                 serverDurationMs: serverDurationMs
             )
             cleanupTrace.recordCloudContextSubmission(cloudSubmission)
-            return localQualityOutcome(
+            return await localQualityOutcome(
                 transcript: transcript,
                 normalizedText: normalized,
                 result: result,
                 cleanupProfile: cleanupProfile,
                 cleanupTrace: cleanupTrace
-            )
+            ).outcome
         }
 
         // The dictation's account already ended: nothing goes to the cloud.
         if let expectedSessionID, convexClient.authManager.activeSessionID != expectedSessionID {
-            return localOutcome(reason: "session_changed")
+            return await localOutcome(reason: "session_changed")
         }
 
         if emailMode == .signoffOnly {
-            return localOutcome(reason: "email_signoff_only")
+            return await localOutcome(reason: "email_signoff_only")
         }
 
         let polishLevel = polishSettings.level(for: cleanupProfile)
         if polishLevel == .verbatim {
-            return localOutcome(reason: "polish_verbatim")
+            return await localOutcome(reason: "polish_verbatim")
         }
 
         if CloudProcessingSupport.shouldBypassCloudCleanupForShortDictation(
             transcript: transcript,
             profile: cleanupProfile
         ) {
-            return localOutcome(reason: "short_dictation")
+            return await localOutcome(reason: "short_dictation")
         }
 
         // Skip the network round-trip entirely when cloud cleanup can't run.
@@ -149,7 +149,7 @@ struct DictationCleanupPipeline {
             ) {
                 return directOutcome
             }
-            return localOutcome(reason: cloudProcessingEnabled ? "signed_out" : "cloud_disabled")
+            return await localOutcome(reason: cloudProcessingEnabled ? "signed_out" : "cloud_disabled")
         }
 
         // Cloud cleanup is Pro-only. Trust the current entitlement snapshot
@@ -166,7 +166,7 @@ struct DictationCleanupPipeline {
                 return directOutcome
             }
             captureAnalytics?("cloud_processing_skipped", ["reason": "pro_required"])
-            return localOutcome(reason: "pro_required")
+            return await localOutcome(reason: "pro_required")
         }
 
         onStage?(0.5, "Cleaning up…")
@@ -217,7 +217,7 @@ struct DictationCleanupPipeline {
         }
         guard let cleanupResult else {
             markLatency?("cloudCleanupEnd")
-            return localOutcome(
+            return await localOutcome(
                 reason: Task.isCancelled ? "cancelled" : "finishing_deadline",
                 status: .fallbackLocal,
                 attempted: cleanupStarted,
@@ -234,7 +234,7 @@ struct DictationCleanupPipeline {
         guard let cleaned = cleanedCandidate,
               !cleaned.isEmpty
         else {
-            return localOutcome(
+            return await localOutcome(
                 reason: cleanupResult.trace.sanitizerRejectReason
                     ?? cleanupResult.trace.fallbackReason
                     ?? "cloud_no_result",
@@ -252,15 +252,18 @@ struct DictationCleanupPipeline {
         // The cloud result has already consumed the single cleanup pass. A
         // deterministic content-preservation gate decides whether it is safe
         // to ship; rejection returns the local/raw path without asking another
-        // model to vote on the rewrite.
-        let candidateDecision = DictationCleanupCandidateGate.resolve(
-            original: transcript,
-            candidate: cleaned
-        )
+        // model to vote on the rewrite. Offloaded so WordBoundaryGuard's
+        // dictionary/spell-checker lookup never runs on `@MainActor`.
+        let candidateDecision = await Task.detached(priority: .userInitiated) {
+            DictationCleanupCandidateGate.resolve(
+                original: transcript,
+                candidate: cleaned
+            )
+        }.value
         if !candidateDecision.accepted {
             let reason = candidateDecision.issue?.rawValue
                 ?? DictationQualityIssue.parallelClauseContentDeletion.rawValue
-            let fallback = localOutcome(
+            let fallback = await localOutcome(
                 reason: reason,
                 status: .fallbackLocal,
                 attempted: cleanupResult.trace.attempted,
@@ -280,7 +283,7 @@ struct DictationCleanupPipeline {
         // The account changed after cleanup: no quality repair under another
         // account, and the cleaned text is not used.
         if sessionChanged() {
-            let fallback = localOutcome(
+            let fallback = await localOutcome(
                 reason: "session_changed",
                 status: .fallbackLocal,
                 attempted: cleanupResult.trace.attempted,
@@ -343,7 +346,7 @@ struct DictationCleanupPipeline {
         let closedPath = Self.closedDirectAICleanupPath(for: resolved.engineLabel)
         let rawCandidate = resolved.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawCandidate.isEmpty else {
-            return directAIFallbackOutcome(
+            return await directAIFallbackOutcome(
                 transcript: transcript,
                 result: result,
                 cleanupProfile: cleanupProfile,
@@ -359,16 +362,25 @@ struct DictationCleanupPipeline {
         // language-change guard, and question/perspective checks as hosted cloud cleanup.
         // Direct AI always uses the strict clean-only prompt (`directAICleanupInstruction`),
         // so always sanitize with `.clean` rather than loosening thresholds for `.polish`.
-        let sanitized = CloudProcessingSupport.sanitizePostProcessingOutput(
-            original: transcript,
-            result: rawCandidate,
-            profile: cleanupProfile,
-            polishLevel: .clean,
-            forbiddenContextTerms: inputs.forbiddenContextTerms
-        )
+        let (sanitized, rejectedFusedCount) = await Task.detached(priority: .userInitiated) {
+            let outcome = CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: transcript,
+                result: rawCandidate,
+                profile: cleanupProfile,
+                polishLevel: .clean,
+                forbiddenContextTerms: inputs.forbiddenContextTerms
+            )
+            let fusedCount: Int
+            if !outcome.accepted, outcome.reason == CloudProcessingSupport.wordBoundaryFusedRejectReason {
+                fusedCount = WordBoundaryGuard.fusedSpanCount(before: transcript, after: rawCandidate)
+            } else {
+                fusedCount = 0
+            }
+            return (outcome, fusedCount)
+        }.value
         guard sanitized.accepted else {
             let rejectReason = sanitized.reason ?? "sanitizer_rejected"
-            let fallback = directAIFallbackOutcome(
+            let fallback = await directAIFallbackOutcome(
                 transcript: transcript,
                 result: result,
                 cleanupProfile: cleanupProfile,
@@ -380,8 +392,7 @@ struct DictationCleanupPipeline {
             )
             if rejectReason == CloudProcessingSupport.wordBoundaryFusedRejectReason {
                 var trace = fallback.cleanup
-                let fusedCount = WordBoundaryGuard.fusedSpanCount(before: transcript, after: rawCandidate)
-                trace.wordBoundaryFusedSpanCount += max(1, fusedCount)
+                trace.wordBoundaryFusedSpanCount += max(1, rejectedFusedCount)
                 if !trace.qualityIssues.contains(DictationQualityIssue.wordBoundaryFused.rawValue) {
                     trace.qualityIssues.append(DictationQualityIssue.wordBoundaryFused.rawValue)
                 }
@@ -392,7 +403,7 @@ struct DictationCleanupPipeline {
 
         let sanitizedCandidate = sanitized.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sanitizedCandidate.isEmpty else {
-            return directAIFallbackOutcome(
+            return await directAIFallbackOutcome(
                 transcript: transcript,
                 result: result,
                 cleanupProfile: cleanupProfile,
@@ -412,14 +423,16 @@ struct DictationCleanupPipeline {
             dictionaryWrittenForms: dictionaryTerms
         )
 
-        let gateDecision = DictationCleanupCandidateGate.resolve(
-            original: transcript,
-            candidate: candidate
-        )
+        let gateDecision = await Task.detached(priority: .userInitiated) {
+            DictationCleanupCandidateGate.resolve(
+                original: transcript,
+                candidate: candidate
+            )
+        }.value
         guard gateDecision.accepted else {
             let reason = gateDecision.issue?.rawValue
                 ?? DictationQualityIssue.parallelClauseContentDeletion.rawValue
-            let fallback = directAIFallbackOutcome(
+            let fallback = await directAIFallbackOutcome(
                 transcript: transcript,
                 result: result,
                 cleanupProfile: cleanupProfile,
@@ -453,13 +466,13 @@ struct DictationCleanupPipeline {
             clientDurationMs: nil,
             serverDurationMs: nil
         )
-        return localQualityOutcome(
+        return await localQualityOutcome(
             transcript: transcript,
             normalizedText: normalized,
             result: result,
             cleanupProfile: cleanupProfile,
             cleanupTrace: trace
-        )
+        ).outcome
     }
 
     private func directAIFallbackOutcome(
@@ -471,7 +484,7 @@ struct DictationCleanupPipeline {
         path: String,
         fallbackReason: String,
         sanitizerRejectReason: String?
-    ) -> Outcome {
+    ) async -> Outcome {
         let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
             transcript,
             mode: emailMode,
@@ -490,13 +503,13 @@ struct DictationCleanupPipeline {
             clientDurationMs: nil,
             serverDurationMs: nil
         )
-        return localQualityOutcome(
+        return await localQualityOutcome(
             transcript: transcript,
             normalizedText: normalized,
             result: result,
             cleanupProfile: cleanupProfile,
             cleanupTrace: trace
-        )
+        ).outcome
     }
 
     // MARK: - Quality repair
@@ -512,7 +525,7 @@ struct DictationCleanupPipeline {
         budget: DictationFinishingBudget,
         expectedSessionID: UUID?
     ) async -> Outcome {
-        let localQuality = localQualityOutcome(
+        let (localQuality, lint) = await localQualityOutcome(
             transcript: transcript,
             normalizedText: normalizedText,
             result: result,
@@ -524,15 +537,6 @@ struct DictationCleanupPipeline {
 
         let appKey = Self.appKey(for: result)
         let surfaceKind = Self.surfaceKind(for: result)
-        let lint = DictationQualityLint.evaluate(
-            originalTranscript: transcript,
-            candidateText: candidateText,
-            profile: cleanupProfile,
-            appKey: appKey,
-            surfaceKind: surfaceKind,
-            language: language,
-            knownTerms: knownTerms(for: result)
-        )
 
         trace.qualityPolicy = lint.policy.mode.rawValue
         trace.qualityIssuesAfterLocalRepair = lint.issueCodes
@@ -636,20 +640,25 @@ struct DictationCleanupPipeline {
             return Outcome(text: candidateText, cleanup: trace)
         }
 
-        let postLint = DictationQualityLint.evaluate(
-            originalTranscript: transcript,
-            candidateText: normalizedRepair,
-            profile: cleanupProfile,
-            appKey: appKey,
-            surfaceKind: surfaceKind,
-            language: language,
-            knownTerms: knownTerms(for: result)
-        )
+        let repairedLanguage = language
+        let repairedKnownTerms = knownTerms(for: result)
+        let (postLint, repairDecision) = await Task.detached(priority: .userInitiated) {
+            let postLint = DictationQualityLint.evaluate(
+                originalTranscript: transcript,
+                candidateText: normalizedRepair,
+                profile: cleanupProfile,
+                appKey: appKey,
+                surfaceKind: surfaceKind,
+                language: repairedLanguage,
+                knownTerms: repairedKnownTerms
+            )
+            let repairDecision = DictationCleanupCandidateGate.resolve(
+                original: transcript,
+                candidate: normalizedRepair
+            )
+            return (postLint, repairDecision)
+        }.value
         trace.qualityIssuesAfterRepair = postLint.issueCodes
-        let repairDecision = DictationCleanupCandidateGate.resolve(
-            original: transcript,
-            candidate: normalizedRepair
-        )
         guard repairDecision.accepted else {
             trace.wordBoundaryFusedSpanCount += repairDecision.wordBoundaryFusedSpanCount
             trace.qualityRepairAccepted = false
@@ -666,7 +675,8 @@ struct DictationCleanupPipeline {
         return Outcome(text: normalizedRepair, cleanup: trace)
     }
 
-    /// Runs lint + deterministic local repairs and records both pre- and
+    /// Runs lint + deterministic local repairs off `@MainActor` (spell-checker
+    /// XPC can stall the main thread — APPLE-IOS-GD) and records both pre- and
     /// post-repair issue codes on the trace.
     private func localQualityOutcome(
         transcript: String,
@@ -674,43 +684,48 @@ struct DictationCleanupPipeline {
         result: TranscriptionResult,
         cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
         cleanupTrace: DictationQualityTrace.Cleanup
-    ) -> Outcome {
+    ) async -> (outcome: Outcome, postLocalLint: DictationQualityLintResult) {
         let appKey = Self.appKey(for: result)
         let surfaceKind = Self.surfaceKind(for: result)
-        let lint = DictationQualityLint.evaluate(
-            originalTranscript: transcript,
-            candidateText: normalizedText,
-            profile: cleanupProfile,
-            appKey: appKey,
-            surfaceKind: surfaceKind,
-            language: language,
-            knownTerms: knownTerms(for: result)
-        )
-        let locallyRepaired = DictationQualityLint.applyLocalRepairs(
-            to: normalizedText,
-            original: transcript,
-            policy: lint.policy,
-            language: language,
-            knownTerms: knownTerms(for: result)
-        )
-        let postLocalLint = locallyRepaired == normalizedText
-            ? lint
-            : DictationQualityLint.evaluate(
+        let activeLanguage = language
+        let terms = knownTerms(for: result)
+        let (locallyRepaired, lint, postLocalLint) = await Task.detached(priority: .userInitiated) {
+            let initialLint = DictationQualityLint.evaluate(
                 originalTranscript: transcript,
-                candidateText: locallyRepaired,
+                candidateText: normalizedText,
                 profile: cleanupProfile,
                 appKey: appKey,
                 surfaceKind: surfaceKind,
-                language: language,
-                knownTerms: knownTerms(for: result)
+                language: activeLanguage,
+                knownTerms: terms
             )
+            let repaired = DictationQualityLint.applyLocalRepairs(
+                to: normalizedText,
+                original: transcript,
+                policy: initialLint.policy,
+                language: activeLanguage,
+                knownTerms: terms
+            )
+            let finalLint = repaired == normalizedText
+                ? initialLint
+                : DictationQualityLint.evaluate(
+                    originalTranscript: transcript,
+                    candidateText: repaired,
+                    profile: cleanupProfile,
+                    appKey: appKey,
+                    surfaceKind: surfaceKind,
+                    language: activeLanguage,
+                    knownTerms: terms
+                )
+            return (repaired, initialLint, finalLint)
+        }.value
 
         var trace = cleanupTrace
         trace.qualityPolicy = lint.policy.mode.rawValue
         trace.qualityIssues = lint.issueCodes
         trace.qualityLocalRepairApplied = locallyRepaired != normalizedText
         trace.qualityIssuesAfterLocalRepair = postLocalLint.issueCodes
-        return Outcome(text: locallyRepaired, cleanup: trace)
+        return (Outcome(text: locallyRepaired, cleanup: trace), postLocalLint)
     }
 
     final class TranscriptTokenMatcher {

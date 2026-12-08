@@ -53,7 +53,9 @@ describe("model catalog", () => {
     expect(speechBackendOf("qwen3-asr-0.6b")).toBe("qwen3");
     expect(speechBackendOf("cohere")).toBe("cohere");
     expect(speechBackendOf("cohere-transcribe-2-nano-q8")).toBe("cohere");
+    expect(speechBackendOf("cohere-transcribe-2-nano-ane")).toBe("cohere");
     expect(speechBackendOf("cohere-transcribe-2-q8")).toBe("cohere");
+    expect(releasedOn("cohere-transcribe-2-nano-ane")).toBe("2026-12-08");
     expect(speechBackendOf("cohere2Nano")).toBe("cohere");
     expect(speechBackendOf("cohere2")).toBe("cohere");
     expect(speechBackendOf("bark-3.0-clean")).toBe("bark");

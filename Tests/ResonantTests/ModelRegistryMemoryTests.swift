@@ -34,6 +34,39 @@ final class ModelRegistryMemoryTests: XCTestCase {
         registry.releaseAfterUse(second)
         XCTAssertTrue(second.isLoaded)
     }
+
+    func testReleaseOffMainDeallocatesReferenceOffMainThread() async {
+        final class DeinitTracker {
+            private let onDeinit: (Bool) -> Void
+            init(onDeinit: @escaping (Bool) -> Void) { self.onDeinit = onDeinit }
+            deinit { onDeinit(Thread.isMainThread) }
+        }
+
+        let iterations = 2_000
+        let lock = NSLock()
+        var mainThreadCount = 0
+        var offMainCount = 0
+        let expectation = expectation(description: "Released all references off main thread")
+
+        for _ in 0..<iterations {
+            var tracker: DeinitTracker? = DeinitTracker { isMain in
+                let finished = lock.withLock { () -> Bool in
+                    if isMain { mainThreadCount += 1 } else { offMainCount += 1 }
+                    return mainThreadCount + offMainCount == iterations
+                }
+                if finished {
+                    expectation.fulfill()
+                }
+            }
+            let handle = TranscriberAudioSupport.detachForOffMainRelease(&tracker)
+            TranscriberAudioSupport.releaseOffMain(handle)
+        }
+
+        await fulfillment(of: [expectation], timeout: 5.0)
+        let counts = lock.withLock { (mainThreadCount, offMainCount) }
+        XCTAssertEqual(counts.0, 0)
+        XCTAssertEqual(counts.1, iterations)
+    }
 }
 
 private final class MemoryTestTranscriber: Transcriber, @unchecked Sendable {

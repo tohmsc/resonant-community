@@ -653,12 +653,17 @@ enum SentryDiagnosticsSanitizer {
         let dictationBoundarySources: Set<String> = [
             "AppState.endDictation",
             "AppState.endMemo",
+            "AppState.recoverInterruptedCaptureIfNeeded",
         ]
 
         if dictationBoundarySources.contains(source ?? "") {
             if case AudioRecorderError.finishFailed = error { return true }
             if case TranscriberError.notLoaded = error { return true }
             if case TranscriberError.notDownloaded = error { return true }
+        }
+
+        if error is ModelDownloadStallError || isDiskFullError(error) {
+            return true
         }
 
         let nsError = error as NSError
@@ -669,6 +674,21 @@ enum SentryDiagnosticsSanitizer {
         ].joined(separator: " ").lowercased()
 
         return ignoredOperationalPatterns.contains { text.contains($0.lowercased()) }
+    }
+
+    private static func isDiskFullError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        for _ in 0..<8 {
+            guard let nsError = current else { break }
+            if nsError.domain == NSCocoaErrorDomain, nsError.code == NSFileWriteOutOfSpaceError {
+                return true
+            }
+            if nsError.domain == NSPOSIXErrorDomain, nsError.code == Int(ENOSPC) {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     static func sanitizeFreeformText(_ input: String) -> String {

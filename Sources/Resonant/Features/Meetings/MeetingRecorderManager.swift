@@ -101,6 +101,9 @@ final class MeetingRecorderManager {
     var activeSession: MeetingSessionInfo? { lifecycle.activeSession }
     var recordingStartedAt: Date? { lifecycle.recordingStartedAt }
     private(set) var liveUtterances: [MeetingUtterance] = []
+    private var sessionStartGeneration: UInt64 = 0
+    private var inFlightOrphanAudioSweepID: UUID?
+    private var inFlightOrphanAudioSweepTask: Task<Void, Never>?
     private(set) var activeMicrophoneUID: String?
     private(set) var activeMicrophoneName: String?
     private(set) var activeSystemAudioDeviceName: String?
@@ -395,9 +398,17 @@ final class MeetingRecorderManager {
     ) async {
         guard !workspaceClearPrepared, shouldContinue() else { return }
         guard lifecycle.beginStartingSession() else { return }
+        sessionStartGeneration &+= 1
         defer {
             lifecycle.finishStartingSession()
             notifyCaptureStateIdleIfNeeded()
+        }
+        while let sweepTask = inFlightOrphanAudioSweepTask {
+            await sweepTask.value
+        }
+        guard !workspaceClearPrepared, shouldContinue(), !Task.isCancelled else {
+            lifecycle.markStartFailed()
+            return
         }
         #if DEBUG
         if let hook = debugOnStartSessionEntered {
@@ -1248,7 +1259,9 @@ final class MeetingRecorderManager {
         if lifecycle.isRecording {
             await discardSession()
         }
-        Self.sweepOrphanedMeetingAudioDirectory(excludingActiveSessionID: nil)
+        await runTrackedOrphanAudioSweep {
+            await Self.sweepOrphanedMeetingAudioDirectoryOffMain(excludingActiveSessionID: nil)
+        }
     }
 
     func finishWorkspaceClear() {
@@ -2563,15 +2576,28 @@ final class MeetingRecorderManager {
                 }
                 excludedSessionIDs.formUnion(remainingActiveMarkers.map(\.id))
             }
-            if let activeID = activeSession?.id {
+            let activeIDSnapshot = activeSession?.id
+            if let activeID = activeIDSnapshot {
                 excludedSessionIDs.insert(activeID)
             }
-            Self.sweepOrphanedMeetingAudioDirectory(
-                excludingActiveSessionID: activeSession?.id,
-                excludingSessionIDs: excludedSessionIDs,
-                appSupportRoot: appSupportRoot,
-                temporaryDirectory: temporaryDirectory
-            )
+            let startGeneration = sessionStartGeneration
+            await runTrackedOrphanAudioSweep {
+                await Self.sweepOrphanedMeetingAudioDirectoryOffMain(
+                    excludingActiveSessionID: activeIDSnapshot,
+                    excludingSessionIDs: excludedSessionIDs,
+                    appSupportRoot: appSupportRoot,
+                    temporaryDirectory: temporaryDirectory,
+                    shouldDeleteAudioCandidates: { [weak self] in
+                        guard let self else { return false }
+                        return !Task.isCancelled
+                            && !self.workspaceClearPrepared
+                            && !self.lifecycle.isStartingSession
+                            && !self.lifecycle.isFinalizing
+                            && !self.lifecycle.isDiscarding
+                            && self.sessionStartGeneration == startGeneration
+                    }
+                )
+            }
         }
         return accumulator.result
     }
@@ -2643,17 +2669,93 @@ final class MeetingRecorderManager {
         return allRemoved
     }
 
+    private func runTrackedOrphanAudioSweep(_ operation: @escaping @MainActor () async -> Void) async {
+        let sweepID = UUID()
+        let task = Task { @MainActor in
+            await operation()
+        }
+        inFlightOrphanAudioSweepID = sweepID
+        inFlightOrphanAudioSweepTask = task
+        defer {
+            if inFlightOrphanAudioSweepID == sweepID {
+                inFlightOrphanAudioSweepID = nil
+                inFlightOrphanAudioSweepTask = nil
+            }
+        }
+        await task.value
+    }
+
+    /// Runs `sweepOrphanedMeetingAudioDirectory` on a background utility task
+    /// so directory enumeration cannot stall `@MainActor`, then re-validates on
+    /// `@MainActor` before unlinking candidates so sessions started in parallel
+    /// cannot lose live audio stems (APPLE-IOS-148).
+    nonisolated static func sweepOrphanedMeetingAudioDirectoryOffMain(
+        excludingActiveSessionID: UUID? = nil,
+        excludingSessionIDs: Set<UUID> = [],
+        appSupportRoot: URL? = nil,
+        audioRootDirectory: URL? = nil,
+        temporaryDirectory: URL? = nil,
+        shouldDeleteAudioCandidates: (@MainActor @Sendable () -> Bool)? = nil
+    ) async {
+        let candidates = await Task.detached(priority: .utility) {
+            Self.collectOrphanedMeetingAudioCandidates(
+                excludingActiveSessionID: excludingActiveSessionID,
+                excludingSessionIDs: excludingSessionIDs,
+                appSupportRoot: appSupportRoot,
+                audioRootDirectory: audioRootDirectory,
+                temporaryDirectory: temporaryDirectory
+            )
+        }.value
+        guard !candidates.isEmpty else { return }
+        if let shouldDeleteAudioCandidates {
+            let shouldDelete = await shouldDeleteAudioCandidates()
+            guard shouldDelete else { return }
+        }
+        await Task.detached(priority: .utility) {
+            for file in candidates {
+                do {
+                    try FileManager.default.removeItem(at: file)
+                } catch {
+                    // Best-effort cleanup; remaining files are retried on the next sweep.
+                }
+            }
+        }.value
+    }
+
     /// Removes any orphaned WAV files under `meetings-active/audio/` that do not
     /// belong to excluded or live active sessions (for example, crashes after
     /// `activeJSONLPath` was cleared or before a `MeetingEntry` row existed), plus
     /// stale FluidAudio and voiceprint vault temp files within the scoped locations.
-    static func sweepOrphanedMeetingAudioDirectory(
+    nonisolated static func sweepOrphanedMeetingAudioDirectory(
         excludingActiveSessionID: UUID? = nil,
         excludingSessionIDs: Set<UUID> = [],
         appSupportRoot: URL? = nil,
         audioRootDirectory: URL? = nil,
         temporaryDirectory: URL? = nil
     ) {
+        let candidates = collectOrphanedMeetingAudioCandidates(
+            excludingActiveSessionID: excludingActiveSessionID,
+            excludingSessionIDs: excludingSessionIDs,
+            appSupportRoot: appSupportRoot,
+            audioRootDirectory: audioRootDirectory,
+            temporaryDirectory: temporaryDirectory
+        )
+        for file in candidates {
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch {
+                // Best-effort cleanup; remaining files are retried on the next sweep.
+            }
+        }
+    }
+
+    private nonisolated static func collectOrphanedMeetingAudioCandidates(
+        excludingActiveSessionID: UUID?,
+        excludingSessionIDs: Set<UUID>,
+        appSupportRoot: URL?,
+        audioRootDirectory: URL?,
+        temporaryDirectory: URL?
+    ) -> [URL] {
         let hasCustomLocation = appSupportRoot != nil || audioRootDirectory != nil || temporaryDirectory != nil
 
         let resolvedTemporaryDirectory: URL?
@@ -2692,14 +2794,18 @@ final class MeetingRecorderManager {
             resolvedAudioRoot = nil
         }
 
-        guard let root = resolvedAudioRoot,
-              let files = try? FileManager.default.contentsOfDirectory(
-                  at: root,
-                  includingPropertiesForKeys: nil,
-                  options: [.skipsHiddenFiles]
-              )
-        else {
-            return
+        guard let root = resolvedAudioRoot else {
+            return []
+        }
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            return []
         }
 
         var excludedIDs = excludingSessionIDs
@@ -2707,12 +2813,9 @@ final class MeetingRecorderManager {
             excludedIDs.insert(excludingActiveSessionID)
         }
         let excludedPrefixes = excludedIDs.map { "\($0.uuidString.lowercased())-" }
-        for file in files {
+        return files.filter { file in
             let fileName = file.lastPathComponent.lowercased()
-            if excludedPrefixes.contains(where: { fileName.hasPrefix($0) }) {
-                continue
-            }
-            try? FileManager.default.removeItem(at: file)
+            return !excludedPrefixes.contains(where: { fileName.hasPrefix($0) })
         }
     }
 

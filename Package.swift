@@ -10,7 +10,7 @@ let package = Package(
         // define the CNemoTextProcessing module. Keep TTS and Diarizer enabled.
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
-            .upToNextMinor(from: "0.18.4"),
+            .upToNextMinor(from: "0.18.6"),
             traits: ["TTS", "Diarizer"]
         ),
         .package(url: "https://github.com/PostHog/posthog-ios.git", from: "4.1.1"),

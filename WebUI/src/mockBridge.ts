@@ -1924,6 +1924,7 @@ let mockModels: ModelsSnapshot = {
     dictationModel("qwen3-asr-0.6b", "Qwen3 ASR", "30 languages · Apple Neural Engine · ~1.7 GB", 1_750 * MB, LANGS_QWEN_30, false, "https://huggingface.co/FluidInference/qwen3-asr-0.6b-coreml", "qwen"),
     dictationModel("cohere-transcribe-q8", "Cohere Transcribe (Beta)", "14 languages · ANE · ~2 GB", 2_000 * MB, LANGS_COHERE_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-coreml", "cohere"),
     dictationModel("cohere-transcribe-2-nano-q8", "Cohere Transcribe 2 Nano", "14 languages · auto-detect · 10 ms timings · Metal GPU · ~530 MB", 528 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano", "cohere"),
+    dictationModel("cohere-transcribe-2-nano-ane", "Cohere Transcribe 2 Nano (ANE)", "14 languages · auto-detect · Neural Engine · low RAM · ~530 MB", 530 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml", "cohere"),
     dictationModel("cohere-transcribe-2-q8", "Cohere Transcribe 2", "14 languages · auto-detect · 10 ms timings · Metal GPU · ~2.4 GB", 2_352 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/CohereLabs/cohere-transcribe-2.0", "cohere"),
   ].map((m) => (m.id === "parakeet-tdt-0.6b-v3" ? { ...m, isActive: true, isLoaded: true } : m))
     // ?modelDownloading=<id> shows that model mid-download.

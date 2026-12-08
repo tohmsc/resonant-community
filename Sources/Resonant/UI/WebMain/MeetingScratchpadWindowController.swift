@@ -11,20 +11,33 @@ enum FullScreenFrontmostDetector {
 
     /// True when a normal-layer app window fills the entire display bounds
     /// (covering the menu bar / dock area, as in macOS Full-Screen Spaces or
-    /// borderless full-screen presentations/video).
+    /// borderless full-screen presentations/video), or on notched MacBooks fills
+    /// the full screen area below the camera housing while the Dock still takes space.
     nonisolated static func isWindowFrameFullScreen(
         _ windowBounds: CGRect,
-        screenFrame: CGRect
+        screenFrame: CGRect,
+        safeAreaTopInset: CGFloat = 0,
+        visibleFrame: CGRect? = nil
     ) -> Bool {
         guard screenFrame.width > 0, screenFrame.height > 0 else { return false }
         let tolerance: CGFloat = 2
+        if windowBounds.width >= screenFrame.width - tolerance
+            && windowBounds.height >= screenFrame.height - tolerance {
+            return true
+        }
+        guard safeAreaTopInset > 0, let visibleFrame else { return false }
+        let belowNotchHeight = max(0, screenFrame.height - safeAreaTopInset)
+        let dockTakesSpace = visibleFrame.height < belowNotchHeight - 4
+            || visibleFrame.width < screenFrame.width - 4
+        guard dockTakesSpace else { return false }
         return windowBounds.width >= screenFrame.width - tolerance
-            && windowBounds.height >= screenFrame.height - tolerance
+            && windowBounds.height >= belowNotchHeight - tolerance
     }
 
     @MainActor
     static func isFullScreenAppOnTop(
-        ownBundleIdentifier: String? = Bundle.main.bundleIdentifier
+        ownBundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        systemPresentationOptions: NSApplication.PresentationOptions? = nil
     ) -> Bool? {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return false }
@@ -34,6 +47,12 @@ enum FullScreenFrontmostDetector {
 
         let isOwnAppFrontmost = frontmostApp?.processIdentifier == ownPID
             || (ownBundleIdentifier != nil && frontmostApp?.bundleIdentifier == ownBundleIdentifier)
+
+        let fallbackOptions = NSApp?.currentSystemPresentationOptions ?? []
+        let presentationOptions = systemPresentationOptions ?? fallbackOptions
+        if !isOwnAppFrontmost && presentationOptions.contains(.fullScreen) {
+            return true
+        }
 
         let targetPID: pid_t?
         if isOwnAppFrontmost {
@@ -73,12 +92,15 @@ enum FullScreenFrontmostDetector {
                 continue
             }
 
-            if screens.contains(where: { isWindowFrameFullScreen(bounds, screenFrame: $0.frame) }) {
+            if screens.contains(where: {
+                isWindowFrameFullScreen(
+                    bounds,
+                    screenFrame: $0.frame,
+                    safeAreaTopInset: $0.safeAreaInsets.top,
+                    visibleFrame: $0.visibleFrame
+                )
+            }) {
                 return true
-            }
-
-            if targetPID != nil {
-                return false
             }
         }
 

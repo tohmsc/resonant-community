@@ -1,23 +1,89 @@
 @preconcurrency import FluidAudio
 import Foundation
 
+struct MeetingSharedResourceLoadTimeoutError: LocalizedError, Sendable {
+    var errorDescription: String? {
+        "Timed out loading shared model resources."
+    }
+}
+
+struct MeetingSharedResourceLoadInFlightLimitError: LocalizedError, Sendable {
+    var errorDescription: String? {
+        "Previous model load attempts are still finishing in the background. Restart Resonant and try again."
+    }
+}
+
 /// Generic actor-isolated reference-counted resource slot with concurrent load coalescing.
 /// Used internally by `MeetingSharedModelStore` and unit-tested directly without requiring
 /// heavyweight CoreML weight downloads on disk.
 actor MeetingSharedResourceSlot<Value: Sendable> {
+    private enum WaiterState {
+        case pending(generation: UInt64)
+        case attached(generation: UInt64, continuation: CheckedContinuation<Value, Error>)
+        case completed(Result<Value, Error>)
+    }
+
     private var externalValue: Value?
     private var lastExternalGeneration: UInt64 = 0
     private var cachedValue: Value?
     private var refCount = 0
-    private var loadTask: Task<Value, Error>?
-    private let loader: @Sendable () async throws -> Value
+    private var loadTask: Task<Void, Never>?
+    private var loadTimeoutTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
+    private var inFlightLoads = 0
+    private var waiters: [UUID: WaiterState] = [:]
+    private let loadTimeout: Duration?
+    private let maxInFlightLoads: Int?
+    private let timeoutError: (@Sendable () -> Error)?
+    private let inFlightLimitError: (@Sendable () -> Error)?
+    private let loader: @Sendable (Bool) async throws -> Value
+    private let onEvict: (@Sendable (Value) -> Void)?
 
-    init(loader: @escaping @Sendable () async throws -> Value) {
-        self.loader = loader
+    init(
+        loadTimeout: Duration? = nil,
+        maxInFlightLoads: Int? = nil,
+        timeoutError: (@Sendable () -> Error)? = nil,
+        inFlightLimitError: (@Sendable () -> Error)? = nil,
+        loader: @escaping @Sendable () async throws -> Value,
+        onEvict: (@Sendable (Value) -> Void)? = nil
+    ) {
+        self.loadTimeout = loadTimeout
+        self.maxInFlightLoads = maxInFlightLoads
+        self.timeoutError = timeoutError
+        self.inFlightLimitError = inFlightLimitError
+        self.loader = { _ in try await loader() }
+        self.onEvict = onEvict
+    }
+
+    init(
+        loadTimeout: Duration? = nil,
+        maxInFlightLoads: Int? = nil,
+        timeoutError: (@Sendable () -> Error)? = nil,
+        inFlightLimitError: (@Sendable () -> Error)? = nil,
+        preferGPULoader: @escaping @Sendable (Bool) async throws -> Value,
+        onEvict: (@Sendable (Value) -> Void)? = nil
+    ) {
+        self.loadTimeout = loadTimeout
+        self.maxInFlightLoads = maxInFlightLoads
+        self.timeoutError = timeoutError
+        self.inFlightLimitError = inFlightLimitError
+        self.loader = preferGPULoader
+        self.onEvict = onEvict
     }
 
     var currentRefCount: Int { refCount }
     var hasCachedValue: Bool { cachedValue != nil || externalValue != nil }
+    var activeInFlightLoadCount: Int { inFlightLoads }
+    var activeWaiterCount: Int {
+        waiters.values.reduce(0) { count, state in
+            switch state {
+            case .pending, .attached:
+                return count + 1
+            case .completed:
+                return count
+            }
+        }
+    }
 
     func registerExternalValue(_ value: Value?, generation: UInt64? = nil) {
         if let generation {
@@ -28,7 +94,11 @@ actor MeetingSharedResourceSlot<Value: Sendable> {
         if let value {
             cachedValue = value
         } else if refCount == 0 {
+            let evicted = cachedValue
             cachedValue = nil
+            if let evicted {
+                onEvict?(evicted)
+            }
         }
     }
 
@@ -38,41 +108,215 @@ actor MeetingSharedResourceSlot<Value: Sendable> {
             refCount += 1
             return value
         }
-        if let inflight = loadTask {
-            let value = try await inflight.value
-            refCount += 1
-            return value
+        try Task.checkCancellation()
+
+        let generation = try startLoadIfNeeded()
+        let waiterID = UUID()
+        waiters[waiterID] = .pending(generation: generation)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Task {
+                    self.attachWaiter(id: waiterID, continuation: continuation)
+                }
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterID, generation: generation)
+            }
         }
+    }
+
+    private func startLoadIfNeeded() throws -> UInt64 {
+        if loadTask != nil {
+            return loadGeneration
+        }
+        if let maxInFlightLoads, inFlightLoads >= maxInFlightLoads {
+            throw inFlightLimitError?() ?? MeetingSharedResourceLoadInFlightLimitError()
+        }
+        let preferGPU = inFlightLoads == 0
+        inFlightLoads += 1
+        loadGeneration &+= 1
+        let generation = loadGeneration
         let loader = self.loader
-        let task = Task<Value, Error> {
-            try await loader()
+        let onEvict = self.onEvict
+        loadTask = Task<Void, Never> { [weak self] in
+            let result: Result<Value, Error>
+            do {
+                result = .success(try await loader(preferGPU))
+            } catch {
+                result = .failure(error)
+            }
+            if let self {
+                await self.completeLoad(generation: generation, result: result)
+            } else if case .success(let value) = result {
+                onEvict?(value)
+            }
         }
-        loadTask = task
-        do {
-            let value = try await task.value
+        if let loadTimeout {
+            loadTimeoutTask?.cancel()
+            loadTimeoutTask = Task<Void, Never> { [weak self] in
+                do {
+                    try await Task.sleep(for: loadTimeout)
+                } catch {
+                    return
+                }
+                await self?.failLoadOnTimeout(generation: generation)
+            }
+        }
+        return generation
+    }
+
+    private func attachWaiter(id: UUID, continuation: CheckedContinuation<Value, Error>) {
+        switch waiters[id] {
+        case .pending(let generation):
+            waiters[id] = .attached(generation: generation, continuation: continuation)
+        case .completed(let result):
+            waiters.removeValue(forKey: id)
+            continuation.resume(with: result)
+        case .attached, nil:
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func cancelWaiter(id: UUID, generation: UInt64) {
+        guard let state = waiters.removeValue(forKey: id) else {
+            return
+        }
+        switch state {
+        case .pending:
+            abandonLoadIfOrphaned(generation: generation)
+        case .attached(_, let continuation):
+            continuation.resume(throwing: CancellationError())
+            abandonLoadIfOrphaned(generation: generation)
+        case .completed(let result):
+            if case .success = result {
+                release()
+            }
+        }
+    }
+
+    private func abandonLoadIfOrphaned(generation: UInt64) {
+        guard generation == loadGeneration, loadTask != nil else {
+            return
+        }
+        let hasActiveWaiter = waiters.values.contains { state in
+            switch state {
+            case .pending(let g), .attached(let g, _):
+                return g == generation
+            case .completed:
+                return false
+            }
+        }
+        guard !hasActiveWaiter else {
+            return
+        }
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = nil
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration &+= 1
+    }
+
+    private func failLoadOnTimeout(generation: UInt64) {
+        guard generation == loadGeneration, loadTask != nil else {
+            return
+        }
+        loadTimeoutTask = nil
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration &+= 1
+
+        let error: Error = timeoutError?() ?? MeetingSharedResourceLoadTimeoutError()
+        let failure: Result<Value, Error> = .failure(error)
+        for (id, state) in waiters {
+            switch state {
+            case .pending(let g) where g == generation:
+                waiters[id] = .completed(failure)
+            case .attached(let g, let continuation) where g == generation:
+                waiters.removeValue(forKey: id)
+                continuation.resume(with: failure)
+            default:
+                break
+            }
+        }
+    }
+
+    private func completeLoad(generation: UInt64, result: Result<Value, Error>) {
+        inFlightLoads = max(0, inFlightLoads - 1)
+        guard generation == loadGeneration else {
+            if case .success(let value) = result {
+                onEvict?(value)
+            }
+            return
+        }
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = nil
+        loadTask = nil
+
+        var matchingIDs: [UUID] = []
+        for (id, state) in waiters {
+            switch state {
+            case .pending(let g), .attached(let g, _):
+                if g == generation {
+                    matchingIDs.append(id)
+                }
+            case .completed:
+                break
+            }
+        }
+
+        guard !matchingIDs.isEmpty else {
+            if case .success(let value) = result {
+                onEvict?(value)
+            }
+            return
+        }
+
+        if case .success(let value) = result {
             cachedValue = value
-            refCount += 1
-            loadTask = nil
-            return value
-        } catch {
-            loadTask = nil
-            throw error
+        }
+
+        for id in matchingIDs {
+            guard let state = waiters[id] else { continue }
+            if case .success = result {
+                refCount += 1
+            }
+            switch state {
+            case .attached(_, let continuation):
+                waiters.removeValue(forKey: id)
+                continuation.resume(with: result)
+            case .pending:
+                waiters[id] = .completed(result)
+            case .completed:
+                break
+            }
         }
     }
 
     func release() {
         refCount = max(0, refCount - 1)
         if refCount == 0 {
+            let previous = cachedValue
             cachedValue = externalValue
+            if externalValue == nil, let previous {
+                onEvict?(previous)
+            }
         }
     }
 
     func invalidateCurrentIf(_ shouldInvalidate: (Value) -> Bool) {
+        var evicted: Value?
         if let ext = externalValue, shouldInvalidate(ext) {
             externalValue = nil
+            evicted = ext
         }
         if let cached = cachedValue, shouldInvalidate(cached) {
             cachedValue = nil
+            evicted = evicted ?? cached
+        }
+        if let evicted {
+            onEvict?(evicted)
         }
     }
 }
@@ -131,18 +375,47 @@ actor MeetingSharedModelStore {
                 try await VadManager()
             }.value
         },
-        cohere2NanoLoader: @escaping @Sendable () async throws -> CohereTranscribe2Handle = {
-            try await MeetingSharedModelStore.loadCohere2Handle(variant: .nano)
-        },
-        cohere2LargeLoader: @escaping @Sendable () async throws -> CohereTranscribe2Handle = {
-            try await MeetingSharedModelStore.loadCohere2Handle(variant: .large)
-        }
+        cohere2NanoLoader: (@Sendable () async throws -> CohereTranscribe2Handle)? = nil,
+        cohere2LargeLoader: (@Sendable () async throws -> CohereTranscribe2Handle)? = nil
     ) {
         self.parakeetSlot = MeetingSharedResourceSlot(loader: parakeetLoader)
         self.parakeetUltraSlot = MeetingSharedResourceSlot(loader: parakeetUltraLoader)
         self.vadSlot = MeetingSharedResourceSlot(loader: vadLoader)
-        self.cohere2NanoSlot = MeetingSharedResourceSlot(loader: cohere2NanoLoader)
-        self.cohere2LargeSlot = MeetingSharedResourceSlot(loader: cohere2LargeLoader)
+        let sharedLoadTimeout = Duration.seconds(Int64(ModelDownloadStallPolicy.default.loadTimeoutSeconds))
+        self.cohere2NanoSlot = MeetingSharedResourceSlot(
+            loadTimeout: sharedLoadTimeout,
+            maxInFlightLoads: 2,
+            timeoutError: { ModelLoadTimeoutError(modelDisplayName: CohereTranscribe2Adapter.Variant.nano.displayName) },
+            inFlightLimitError: {
+                CohereTranscribe2LoadError.resourceUnavailable(
+                    "Previous \(CohereTranscribe2Adapter.Variant.nano.displayName) load attempts are still finishing in the background. Restart Resonant and try again."
+                )
+            },
+            preferGPULoader: { preferGPU in
+                if let cohere2NanoLoader {
+                    return try await cohere2NanoLoader()
+                }
+                return try await MeetingSharedModelStore.loadCohere2Handle(variant: .nano, preferGPU: preferGPU)
+            },
+            onEvict: { $0.closeAsync() }
+        )
+        self.cohere2LargeSlot = MeetingSharedResourceSlot(
+            loadTimeout: sharedLoadTimeout,
+            maxInFlightLoads: 2,
+            timeoutError: { ModelLoadTimeoutError(modelDisplayName: CohereTranscribe2Adapter.Variant.large.displayName) },
+            inFlightLimitError: {
+                CohereTranscribe2LoadError.resourceUnavailable(
+                    "Previous \(CohereTranscribe2Adapter.Variant.large.displayName) load attempts are still finishing in the background. Restart Resonant and try again."
+                )
+            },
+            preferGPULoader: { preferGPU in
+                if let cohere2LargeLoader {
+                    return try await cohere2LargeLoader()
+                }
+                return try await MeetingSharedModelStore.loadCohere2Handle(variant: .large, preferGPU: preferGPU)
+            },
+            onEvict: { $0.closeAsync() }
+        )
     }
 
     var activeReferenceCounts: (parakeet: Int, vad: Int, qwen3: Int, cohere: Int) {
@@ -255,7 +528,10 @@ actor MeetingSharedModelStore {
         let task = Task<CohereHandle, Error> {
             let dir = MLModelConfigurationUtils.defaultModelsDirectory(for: .cohereTranscribeCoreml)
             let models = try await CoherePipeline.loadModels(
-                encoderDir: dir, decoderDir: dir, vocabDir: dir
+                encoderDir: dir,
+                decoderDir: dir,
+                vocabDir: dir,
+                model: .transcribeMarch2026
             )
             return CohereHandle(pipeline: CoherePipeline(), models: models)
         }
@@ -352,9 +628,31 @@ actor MeetingSharedModelStore {
         }
     }
 
+    func invalidateCohere2(
+        variant: CohereTranscribe2Adapter.Variant,
+        if predicate: (CohereTranscribe2Handle) -> Bool
+    ) async {
+        switch variant {
+        case .nano: await cohere2NanoSlot.invalidateCurrentIf(predicate)
+        case .large: await cohere2LargeSlot.invalidateCurrentIf(predicate)
+        }
+    }
+
+    func cohere2RefCount(variant: CohereTranscribe2Adapter.Variant) async -> Int {
+        switch variant {
+        case .nano: await cohere2NanoSlot.currentRefCount
+        case .large: await cohere2LargeSlot.currentRefCount
+        }
+    }
+
     private static func loadCohere2Handle(
-        variant: CohereTranscribe2Adapter.Variant
+        variant: CohereTranscribe2Adapter.Variant,
+        preferGPU: Bool = CohereTranscribe2Handle.defaultPreferGPU
     ) async throws -> CohereTranscribe2Handle {
-        try await CohereTranscribe2Adapter.loadHandle(variant: variant, warmUp: true)
+        try await CohereTranscribe2Adapter.loadHandle(
+            variant: variant,
+            warmUp: true,
+            preferGPU: preferGPU && CohereTranscribe2Handle.defaultPreferGPU
+        )
     }
 }

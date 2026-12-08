@@ -878,6 +878,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
         if activate {
             panel.makeKeyAndOrderFront(nil)
         } else {
+            IndicatorOverlayWindowSupport.beforeOverlayPresentation?()
             panel.orderFrontRegardless()
         }
     }
@@ -921,7 +922,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
         created.hidesOnDeactivate = false
         created.tabbingMode = .disallowed
         created.sharingType = .none
-        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .canJoinAllApplications]
         created.minSize = MeetingFloatingNotesWindowPolicy.minSize
         created.delegate = self
         created.onRequestHide = { [weak self] in

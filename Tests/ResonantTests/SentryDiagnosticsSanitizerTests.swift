@@ -70,4 +70,50 @@ final class SentryDiagnosticsSanitizerTests: XCTestCase {
             )
         )
     }
+
+    func testCapturedRecoveryBoundaryDropsModelNotDownloadedErrors() {
+        XCTAssertTrue(
+            SentryDiagnosticsSanitizer.shouldDropCapturedException(
+                TranscriberError.notDownloaded,
+                context: ["source": "AppState.recoverInterruptedCaptureIfNeeded"]
+            )
+        )
+    }
+
+    func testCapturedExceptionsDropDownloadStallAndDiskFullErrors() {
+        XCTAssertTrue(
+            SentryDiagnosticsSanitizer.shouldDropCapturedException(
+                ModelDownloadStallError(modelDisplayName: "Parakeet", timeoutSeconds: 120),
+                context: ["source": "AppState.launch.prepareActive"]
+            )
+        )
+
+        let directCocoaDiskFull = CocoaError(.fileWriteOutOfSpace)
+        XCTAssertTrue(
+            SentryDiagnosticsSanitizer.shouldDropCapturedException(
+                directCocoaDiskFull,
+                context: ["source": "RecoveryStore.transferActiveCaptureToPendingDiscard"]
+            )
+        )
+
+        let posixNoSpace = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        let wrappedDiskFull = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileWriteUnknownError,
+            userInfo: [NSUnderlyingErrorKey: posixNoSpace]
+        )
+        XCTAssertTrue(
+            SentryDiagnosticsSanitizer.shouldDropCapturedException(
+                wrappedDiskFull,
+                context: ["source": "RecoveryStore.transferActiveCaptureToPendingDiscard"]
+            )
+        )
+
+        XCTAssertFalse(
+            SentryDiagnosticsSanitizer.shouldDropCapturedException(
+                CocoaError(.fileNoSuchFile),
+                context: ["source": "RecoveryStore.loadActiveCapture"]
+            )
+        )
+    }
 }

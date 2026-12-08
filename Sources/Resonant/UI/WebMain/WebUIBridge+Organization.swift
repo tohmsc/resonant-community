@@ -57,7 +57,7 @@ final class DataStoreMeetingFolderAssigner: MeetingFolderAssigning {
         self.init(
             dataStore: appState.dataStore,
             meetingFolderStore: appState.meetingFolderStore,
-            localDeviceID: { [weak appState] in appState?.localMeetingSyncManager.localDeviceID },
+            localDeviceID: { [weak appState] in appState?.localMeetingSyncManager.resolvedOrCachedLocalDeviceID },
             onMeetingsChanged: { [weak appState] ids in
                 guard let appState else { return }
                 let feedManager = appState.feedManager
@@ -109,8 +109,8 @@ final class DataStoreMeetingFolderAssigner: MeetingFolderAssigning {
         let previousUpdatedAt = meeting.syncUpdatedAt
         let previousSourceDeviceID = meeting.sourceDeviceID
         meetingFolderStore.assign(folderID: folderID, to: meeting)
+        meeting.syncUpdatedAt = Date()
         if let deviceID = localDeviceID() {
-            meeting.syncUpdatedAt = Date()
             meeting.sourceDeviceID = deviceID
         }
         guard dataStore.saveChanges() else {
@@ -142,8 +142,8 @@ final class DataStoreMeetingFolderAssigner: MeetingFolderAssigning {
         let now = Date()
         for meeting in matching {
             meetingFolderStore.assign(folderID: nil, to: meeting)
+            meeting.syncUpdatedAt = now
             if let deviceID {
-                meeting.syncUpdatedAt = now
                 meeting.sourceDeviceID = deviceID
             }
         }
@@ -1139,6 +1139,7 @@ extension WebUIBridge {
 
     func handleOrganization(method: String, params: [String: Any]) async throws -> any Encodable {
         let appState = try requireAppState()
+        await appState.localMeetingSyncManager.ensureIdentityHydrated()
         if method == RPCMethod.orgAutoTag.rawValue {
             return try handleAutoTag(params: params, appState: appState)
         }

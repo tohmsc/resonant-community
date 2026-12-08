@@ -183,14 +183,12 @@ final class MicroDictationIndicatorController {
             backing: .buffered,
             defer: false
         )
-        panel.level = Self.panelLevel(for: activeStyle)
+        IndicatorOverlayWindowSupport.configureFloatingPanel(panel, level: Self.panelLevel(for: activeStyle))
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
         panel.tabbingMode = .disallowed
-        panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
         panel.sharingType = .none
 
         let container = NSView(frame: NSRect(origin: .zero, size: initialSize))
@@ -285,9 +283,7 @@ final class MicroDictationIndicatorController {
         if orbDrag == nil {
             repositionPanel(panel, style: style)
         }
-        panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
-        panel.level = Self.panelLevel(for: style)
-        panel.orderFrontRegardless()
+        IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelLevel(for: style))
         if MicroIndicatorPhase.from(presentation.renderedState).isVoiceReactive, orbDrag?.moved != true {
             syncMicTooltip(style: style, panelFrame: panel.frame)
         }
@@ -464,8 +460,8 @@ final class MicroDictationIndicatorController {
                 resetHover()
             }
 
-            if !panel.isVisible {
-                panel.orderFrontRegardless()
+            if !panel.isVisible || !panel.isOnActiveSpace {
+                IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: targetLevel)
             }
 
             if style.tracksDynamicAnchor {

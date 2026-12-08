@@ -492,6 +492,38 @@ final class ModelRegistryDownloadStallTests: XCTestCase {
         XCTAssertEqual(observedLoadingDuringLoad.withLock { $0 }, true)
         XCTAssertEqual(registry.preparationState, .ready)
     }
+
+    @MainActor
+    func testPreservesVerifiedDownloadOnLoadTimeoutDoesNotPurgeOrRedownload() async throws {
+        let model = LoadTimeoutTranscriber(preservesVerifiedDownloadOnLoadTimeout: true)
+        let registry = ModelRegistry(
+            adapters: [model],
+            downloadStallPolicy: ModelDownloadStallPolicy(
+                downloadTimeoutSeconds: 5,
+                preparingTimeoutSeconds: 5,
+                pollIntervalNanoseconds: 5_000_000,
+                loadTimeoutSeconds: 0.05
+            ),
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+
+        do {
+            try await registry.prepareActive(source: .settings)
+            XCTFail("Expected load timeout to throw")
+        } catch is ModelLoadTimeoutError {
+            // Expected
+        }
+
+        XCTAssertEqual(model.purgeCallCount, 0)
+        XCTAssertEqual(model.downloadCallCount, 1)
+        XCTAssertTrue(model.isDownloaded)
+        if case .failed = registry.preparationState {
+            // Expected
+        } else {
+            XCTFail("Expected .failed preparation state, got \(registry.preparationState)")
+        }
+    }
 }
 
 private final class ReadyTranscriber: Transcriber, @unchecked Sendable {
@@ -691,6 +723,7 @@ private final class LoadTimeoutTranscriber: Transcriber, @unchecked Sendable {
     var isLoaded: Bool { lock.withLock { loaded } }
     var isDownloaded: Bool { lock.withLock { downloaded } }
     let requiresDownload = true
+    let preservesVerifiedDownloadOnLoadTimeout: Bool
     let downloadSizeBytes: Int64 = 1
     let modelURL: URL? = nil
     let supportedLanguageCodes: Set<String> = []
@@ -701,6 +734,10 @@ private final class LoadTimeoutTranscriber: Transcriber, @unchecked Sendable {
     private var loaded = false
     private var downloadCallCountStorage = 0
     private var purgeCallCountStorage = 0
+
+    init(preservesVerifiedDownloadOnLoadTimeout: Bool = false) {
+        self.preservesVerifiedDownloadOnLoadTimeout = preservesVerifiedDownloadOnLoadTimeout
+    }
 
     var downloadCallCount: Int { lock.withLock { downloadCallCountStorage } }
     var purgeCallCount: Int { lock.withLock { purgeCallCountStorage } }

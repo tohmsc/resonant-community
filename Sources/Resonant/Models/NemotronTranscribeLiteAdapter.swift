@@ -113,7 +113,10 @@ final class NemotronTranscribeLiteAdapter: Transcriber, @unchecked Sendable {
     }
 
     func unload() {
-        lock.withLock { manager = nil }
+        let releaseHandle = lock.withLock {
+            TranscriberAudioSupport.detachForOffMainRelease(&manager)
+        }
+        TranscriberAudioSupport.releaseOffMain(releaseHandle)
     }
 
     func purgeDownloadedModel() {

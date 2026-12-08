@@ -103,8 +103,23 @@ export function modelSupportsLanguage(m: SpeechModelLike, lang: string | null | 
 
 const usable = (m: SpeechModelLike) => !m.unavailableReason;
 const COHERE2_NANO_IDS = new Set(["cohere-transcribe-2-nano-q8", "cohere2Nano"]);
+const COHERE2_NANO_ANE_IDS = new Set(["cohere-transcribe-2-nano-ane"]);
 const COHERE2_LARGE_IDS = new Set(["cohere-transcribe-2-q8", "cohere2"]);
-const cohere2Bonus = (id: string) => (COHERE2_NANO_IDS.has(id) ? 36 : COHERE2_LARGE_IDS.has(id) ? 34 : 0);
+/** Cyrillic languages where script-only filters (Parakeet v3/Ultra) cannot
+ *  separate sibling languages (e.g. Ukrainian vs. Russian). */
+const CYRILLIC = new Set(["uk", "ru", "bg", "be", "sr"]);
+/** Models that accept an explicit per-language prompt for Cyrillic languages. */
+const LANGUAGE_PROMPTED_CYRILLIC_IDS = new Set(["nemotron-unified-multilingual-int8"]);
+const promptsCyrillicLanguage = (m: SpeechModelLike, lang: string | null | undefined) =>
+  LANGUAGE_PROMPTED_CYRILLIC_IDS.has(m.id) && CYRILLIC.has(normalizeLanguage(lang)) && modelSupportsLanguage(m, lang);
+const cohere2Bonus = (id: string) =>
+  COHERE2_NANO_IDS.has(id)
+    ? 36
+    : COHERE2_LARGE_IDS.has(id)
+      ? 34
+      : COHERE2_NANO_ANE_IDS.has(id)
+        ? 33
+        : 0;
 
 function makerOf(m: SpeechModelLike): string {
   if (m.maker) return m.maker.toLowerCase();
@@ -121,7 +136,8 @@ export function fitScore(m: SpeechModelLike, lang: string | null | undefined): n
   const group = languageGroup(lang);
   const maker = makerOf(m);
   let score = 0;
-  if (isBeta(m)) score -= 30;
+  const explicitCyrillic = promptsCyrillicLanguage(m, lang);
+  if (isBeta(m) && !explicitCyrillic) score -= 30;
   if (m.isDownloaded) score += 8;
   if (m.isDefault) score += 2;
   const c2 = cohere2Bonus(m.id);
@@ -134,6 +150,7 @@ export function fitScore(m: SpeechModelLike, lang: string | null | undefined): n
       break;
     case "european":
       if (maker === "nvidia") score += 15;
+      if (explicitCyrillic) score += 16;
       if (/ultra|higher accuracy/i.test(`${m.displayName} ${m.description ?? ""}`)) score += 3;
       break;
     case "global":
@@ -151,6 +168,7 @@ export function fitScore(m: SpeechModelLike, lang: string | null | undefined): n
 
 function englishReason(m: SpeechModelLike): string {
   if (COHERE2_NANO_IDS.has(m.id)) return "Fast, accurate English with auto-detect and 10 ms timings.";
+  if (COHERE2_NANO_ANE_IDS.has(m.id)) return "Ultra-light English on the Apple Neural Engine with auto-detect and low memory use.";
   if (COHERE2_LARGE_IDS.has(m.id)) return "Highest-accuracy English with auto-detect and 10 ms timings.";
   if (isEnglishOnly(m) && isStreaming(m)) return "Built for English and writes as you speak, with the lowest lag.";
   if (isEnglishOnly(m)) return "Tuned for English only, so it’s fast and precise.";
@@ -166,7 +184,9 @@ function reasonFor(m: SpeechModelLike, lang: string | null | undefined): string 
       why = englishReason(m);
       break;
     case "european":
-      why = `Strong ${label} accuracy${n > 1 ? `, with ${n} languages covered` : ""}.`;
+      why = promptsCyrillicLanguage(m, lang)
+        ? `Prompts directly for ${label}${n > 1 ? ` across ${n} languages` : ""}, avoiding Cyrillic language mix-ups.`
+        : `Strong ${label} accuracy${n > 1 ? `, with ${n} languages covered` : ""}.`;
       break;
     case "global":
       why = `Understands ${label}${n > 1 ? ` among ${n} languages` : ""}, including Asian and Middle Eastern languages.`;
@@ -223,11 +243,18 @@ function joinLabels(codes: readonly string[]): string {
   return labels.length <= 1 ? (labels[0] ?? "") : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
 }
 
-function rank<M extends SpeechModelLike>(models: M[], score: (m: M) => number) {
+const promptsAnyCyrillic = (m: SpeechModelLike, codes: readonly string[]) =>
+  codes.some((c) => promptsCyrillicLanguage(m, c));
+
+function rank<M extends SpeechModelLike>(
+  models: M[],
+  score: (m: M) => number,
+  exemptBeta: (m: M) => boolean = () => false,
+) {
   return models
-    .map((m, i) => ({ m, i, s: score(m) }))
+    .map((m, i) => ({ m, i, s: score(m), beta: isBeta(m) && !exemptBeta(m) }))
     .filter((x) => x.s > -Infinity)
-    .sort((a, b) => Number(isBeta(a.m)) - Number(isBeta(b.m)) || b.s - a.s || Number(b.m.isDownloaded) - Number(a.m.isDownloaded) || a.i - b.i);
+    .sort((a, b) => Number(a.beta) - Number(b.beta) || b.s - a.s || Number(b.m.isDownloaded) - Number(a.m.isDownloaded) || a.i - b.i);
 }
 
 function recommend<M extends SpeechModelLike>(
@@ -238,8 +265,21 @@ function recommend<M extends SpeechModelLike>(
   const required = requiredLanguages(lang, primedLanguages);
   // Two or more languages to cover (or Auto-detect plus one): the model must handle all of them.
   if (required.length > 1) {
-    const ranked = rank(models, (m) =>
-      modelSupportsAllLanguages(m, required) ? required.reduce((sum, c) => sum + fitScore(m, c), 0) : -Infinity,
+    const ranked = rank(
+      models,
+      (m) => {
+        if (!modelSupportsAllLanguages(m, required)) return -Infinity;
+        let total = required.reduce((sum, c) => sum + fitScore(m, c), 0);
+        if (promptsAnyCyrillic(m, required)) {
+          if (isBeta(m)) {
+            const nonCyrillicCount = required.filter((c) => !promptsCyrillicLanguage(m, c)).length;
+            total += 30 * nonCyrillicCount;
+          }
+          total += 20;
+        }
+        return total;
+      },
+      (m) => promptsAnyCyrillic(m, required),
     );
     const best = ranked[0];
     if (best) {
@@ -253,7 +293,11 @@ function recommend<M extends SpeechModelLike>(
     }
     // Nothing covers every primed language: fall back to the active one alone.
   }
-  const ranked = rank(models, (m) => fitScore(m, lang));
+  const ranked = rank(
+    models,
+    (m) => fitScore(m, lang),
+    (m) => promptsCyrillicLanguage(m, lang),
+  );
   const best = ranked[0];
   if (!best) return null;
   return { model: best.m, reason: reasonFor(best.m, lang), alternatives: ranked.slice(1, 3).map((x) => x.m) };

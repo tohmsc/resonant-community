@@ -193,8 +193,10 @@ final class AppState {
     var recordingStartedAt: Date?
     private var recordingTargetApplication: NSRunningApplication?
     private var recordingSelectionDeliveryTarget: PasteManager.DeliveryTarget?
+    private var pendingDeliveryRecoveryGeneration: UInt64 = 0
     var pendingDeliveryRecoveryID: UUID? {
         didSet {
+            pendingDeliveryRecoveryGeneration &+= 1
             if oldValue != pendingDeliveryRecoveryID { onDeliveryRecoveryChange?() }
         }
     }
@@ -1106,7 +1108,7 @@ final class AppState {
         // Wire persistence-dependent managers
         await memoManager.load(from: dataStore)
         await feedManager.load(from: dataStore)
-        refreshPendingDeliveryRecovery()
+        await refreshPendingDeliveryRecoveryAsync()
         await journalManager.load(from: dataStore, convexClient: convexClient, settingsManager: settingsManager)
         dictionaryStore.setup(store: dataStore)
         personalizationMemoryStore.setup(store: dataStore)
@@ -1279,6 +1281,9 @@ final class AppState {
             // instead of blocking.
             interruptedCaptureRecoveryDidRun = true
         }
+
+        await localMeetingSyncManager.ensureIdentityHydrated()
+        guard !isShuttingDown, !Task.isCancelled else { return }
 
         launchCoordinator.completePostWindowLaunch(
             wireObserversAndServices: { [weak self] in
@@ -2527,7 +2532,28 @@ final class AppState {
         // Tests transcribe without an on-device model.
         let transcribeOverride = transcribeInterruptedCaptureOverrideForTesting
         let activeTranscriber = transcribeOverride == nil ? modelRegistry.active : nil
-        guard transcribeOverride != nil || activeTranscriber != nil else {
+        if let activeTranscriber {
+            modelRegistry.retainForUse(activeTranscriber)
+        }
+        defer {
+            if let activeTranscriber {
+                modelRegistry.releaseAfterUse(activeTranscriber)
+            }
+        }
+
+        let activeTranscriberDownloaded: Bool
+        if transcribeOverride != nil {
+            activeTranscriberDownloaded = true
+        } else if let activeTranscriber {
+            activeTranscriberDownloaded = await Task.detached(priority: .userInitiated) {
+                activeTranscriber.isDownloaded
+            }.value
+            if recoveryAbortedByLifecycle() { return abortForLifecycle() }
+            if recoveryOwnerSuperseded() { return await discardRecoveryForSupersededOwner() }
+        } else {
+            activeTranscriberDownloaded = false
+        }
+        guard activeTranscriberDownloaded else {
             notchCoordinator.showNotice(
                 NotchOverlayState.Notice(
                     title: "Recovery pending",
@@ -2537,15 +2563,6 @@ final class AppState {
                 timeout: .seconds(7)
             )
             return true
-        }
-
-        if let activeTranscriber {
-            modelRegistry.retainForUse(activeTranscriber)
-        }
-        defer {
-            if let activeTranscriber {
-                modelRegistry.releaseAfterUse(activeTranscriber)
-            }
         }
 
         // Only a transcription attempt by a loaded model counts against the
@@ -2596,13 +2613,21 @@ final class AppState {
                 let confirmedSilent: Bool
                 if recovery.pendingEntryID != nil {
                     confirmedSilent = false
-                } else if let diagnostics = try? DictationAudioAnalyzer.preTranscriptionGateDiagnostics(
-                    audioURL: audioURL
-                ) {
-                    confirmedSilent = DictationAudioAnalyzer
-                        .shouldRejectBeforeTranscription(diagnostics)
                 } else {
-                    confirmedSilent = false
+                    let analyzedDiagnostics = await Task.detached(priority: .utility) { () -> DictationAudioAnalyzer.Diagnostics? in
+                        do {
+                            return try DictationAudioAnalyzer.preTranscriptionGateDiagnostics(audioURL: audioURL)
+                        } catch {
+                            return nil
+                        }
+                    }.value
+                    if recoveryAbortedByLifecycle() { return abortForLifecycle() }
+                    if recoveryOwnerSuperseded() { return await discardRecoveryForSupersededOwner() }
+                    if let diagnostics = analyzedDiagnostics {
+                        confirmedSilent = DictationAudioAnalyzer.shouldRejectBeforeTranscription(diagnostics)
+                    } else {
+                        confirmedSilent = false
+                    }
                 }
 
                 if confirmedSilent {
@@ -2630,7 +2655,15 @@ final class AppState {
                 return true
             }
 
-            let captureDiagnostics = try? TranscriberAudioSupport.captureDiagnostics(from: audioURL)
+            let captureDiagnostics = await Task.detached(priority: .utility) { () -> DictationCaptureDiagnostics? in
+                do {
+                    return try TranscriberAudioSupport.captureDiagnostics(from: audioURL)
+                } catch {
+                    return nil
+                }
+            }.value
+            if recoveryAbortedByLifecycle() { return abortForLifecycle() }
+            if recoveryOwnerSuperseded() { return await discardRecoveryForSupersededOwner() }
             let duration = captureDiagnostics?.duration ?? recovery.elapsedDuration
 
             switch recovery.kind {
@@ -2825,6 +2858,56 @@ final class AppState {
         } catch {
             // Cancelled by Clear Workspace or shutdown: not a failure.
             if recoveryAbortedByLifecycle() { return abortForLifecycle() }
+            if TranscriberAudioSupport.isUnrecoverableEmptyAudioError(error),
+               recovery.pendingEntryID == nil {
+                let confirmedEmpty = await Task.detached(priority: .utility) {
+                    TranscriberAudioSupport.audioFileContainsNoUsableSpeechSamples(at: audioURL)
+                }.value
+                if recoveryAbortedByLifecycle() { return abortForLifecycle() }
+                if Self.isAuthSessionSuperseded(
+                    startingSessionID: recovery.ownerSessionID,
+                    currentSessionID: authManager.activeSessionID
+                ) {
+                    if case .processing = notchCoordinator.state {
+                        notchCoordinator.setState(.idle)
+                    }
+                    let discarded = await completeCaptureDiscard(
+                        recovery,
+                        clearActiveMarker: true,
+                        isLifecycleAborted: recoveryAbortedByLifecycle
+                    )
+                    if recoveryAbortedByLifecycle() { return abortForLifecycle() }
+                    return !discarded
+                }
+                if confirmedEmpty {
+                    let cleared = await clearOwnedActiveCapture(
+                        id: recovery.id,
+                        isLifecycleAborted: recoveryAbortedByLifecycle
+                    )
+                    if recoveryAbortedByLifecycle() { return abortForLifecycle() }
+                    if cleared {
+                        notchCoordinator.showNotice(
+                            NotchOverlayState.Notice(
+                                title: "Interrupted recording cleared",
+                                detail: "The interrupted capture contained no usable audio.",
+                                icon: "waveform"
+                            ),
+                            timeout: .seconds(6)
+                        )
+                    } else {
+                        Self.log.warning("Confirmed-empty interrupted capture could not be cleared; will retry next launch")
+                        notchCoordinator.showNotice(
+                            NotchOverlayState.Notice(
+                                title: "Could not clear interrupted \(label)",
+                                detail: "The empty capture will be cleaned up on the next launch.",
+                                icon: "exclamationmark.arrow.triangle.2.circlepath"
+                            ),
+                            timeout: .seconds(6)
+                        )
+                    }
+                    return true
+                }
+            }
             SentryManager.shared.captureException(error, context: ["source": "AppState.recoverInterruptedCaptureIfNeeded"])
             analyticsManager.capture("interrupted_capture_recovery_failed", properties: [
                 "kind": recovery.kind.rawValue,
@@ -4045,7 +4128,7 @@ final class AppState {
             ? nil
             : encodeJSONCodable(synthesis.actionItems)
         let bookmarksJSON = encodeJSONCodable(cleaned.bookmarks)
-        let localDeviceIDForSession = localMeetingSyncManager.localDeviceID
+        let localDeviceIDForSession = await localMeetingSyncManager.resolvedLocalDeviceID()
         let isOfflineSyncImport = !isContinuationSession && isOfflineSyncMeeting
         let hasWinningTombstoneForRow = localMeetingSyncManager.winningMeetingTombstoneChecker(for: meetingID)
         let input = cleaned.mobileInput
@@ -5832,7 +5915,7 @@ final class AppState {
             entry.summary = result.summaryLine
         }
         entry.syncUpdatedAt = Date()
-        entry.sourceDeviceID = localMeetingSyncManager.localDeviceID
+        entry.sourceDeviceID = await localMeetingSyncManager.resolvedLocalDeviceID()
         _ = dataStore.saveChanges()
         if let markdownPath = entry.markdownPath, !markdownPath.isEmpty {
             _ = await archiveWriter.rewriteMeetingSection(
@@ -7351,7 +7434,7 @@ final class AppState {
                 let resolvedMarkdownPath = rewrittenMarkdownPath
                 let resolvedOriginalTranscriptPath = rewrittenOriginalTranscriptPath
                 let preWriteEnhanced = initialMerge.enhancedNotes
-                let localDeviceIDForSummary = self.localMeetingSyncManager.localDeviceID
+                let localDeviceIDForSummary = await self.localMeetingSyncManager.resolvedLocalDeviceID()
                 struct SummaryBackgroundWriteOutcome: Sendable {
                     let didCommit: Bool
                     let refreshPayload: SummaryArchiveRefreshPayload?
@@ -8543,13 +8626,25 @@ final class AppState {
     /// notch warning at launch so the user knows why fn appears dead.
     private func warnIfFnTriggerCapturedByOS() {
         guard settingsManager.hotkeyTriggers.contains(.fn) else { return }
-        let diagnostics = HotkeyDiagnostics.current()
-        guard let action = diagnostics.fnSystemAction else { return }
-        Self.log.warning("fn is bound to system action '\(action, privacy: .public)' — keystrokes will be swallowed by macOS")
         Task { @MainActor [weak self] in
+            let diagnostics = await Task.detached(priority: .utility) {
+                HotkeyDiagnostics.current()
+            }.value
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isShuttingDown,
+                  self.settingsManager.hotkeyTriggers.contains(.fn),
+                  let action = diagnostics.fnSystemAction else {
+                return
+            }
+            Self.log.warning("fn is bound to system action '\(action, privacy: .public)' — keystrokes will be swallowed by macOS")
             // Defer until the notch window is visible.
             try? await Task.sleep(for: .milliseconds(800))
-            guard let self else { return }
+            guard !Task.isCancelled,
+                  !self.isShuttingDown,
+                  self.settingsManager.hotkeyTriggers.contains(.fn) else {
+                return
+            }
             self.notchCoordinator.showError(
                 "macOS uses fn for \(action). Change it in System Settings → Keyboard, or pick another trigger.",
                 subtype: .generic
@@ -10968,7 +11063,7 @@ final class AppState {
         await workspaceSyncEngine.start()
         guard !Task.isCancelled, !isShuttingDown else { return }
         await personalizationMemoryStore.reconcileSuppressedDictionaryCasings(
-            dictionaryStore.allWords
+            dictionaryStore.unsortedWords
         )
         guard !Task.isCancelled, !isShuttingDown else { return }
 
@@ -11347,12 +11442,39 @@ final class AppState {
     }
 
     func refreshPendingDeliveryRecovery() {
+        pendingDeliveryRecoveryGeneration &+= 1
         var descriptor = FetchDescriptor<DictationEntry>(
             predicate: #Predicate { $0.deliveryRecoveryDismissed == false },
             sortBy: [SortDescriptor(\DictationEntry.date, order: .reverse)]
         )
         descriptor.fetchLimit = 1
         pendingDeliveryRecoveryID = dataStore.fetch(descriptor).first?.id
+    }
+
+    /// Launch-time lookup off `@MainActor` so SwiftData SQLite I/O cannot stall
+    /// startup UI responsiveness (APPLE-IOS-145).
+    func refreshPendingDeliveryRecoveryAsync(
+        fetchLatestID: (@Sendable () async -> UUID?)? = nil
+    ) async {
+        pendingDeliveryRecoveryGeneration &+= 1
+        let generation = pendingDeliveryRecoveryGeneration
+        let fetchedID: UUID?
+        if let fetchLatestID {
+            fetchedID = await fetchLatestID()
+        } else {
+            var descriptor = FetchDescriptor<DictationEntry>(
+                predicate: #Predicate { $0.deliveryRecoveryDismissed == false },
+                sortBy: [SortDescriptor(\DictationEntry.date, order: .reverse)]
+            )
+            descriptor.fetchLimit = 1
+            fetchedID = await dataStore.fetchMappedInBackground(descriptor, map: \.id).first
+        }
+        guard pendingDeliveryRecoveryGeneration == generation,
+              !isClearingWorkspace,
+              !isShuttingDown else {
+            return
+        }
+        pendingDeliveryRecoveryID = fetchedID
     }
 
     /// Per-delivery update without a history query: the entry just delivered
@@ -13026,9 +13148,10 @@ final class AppState {
         guard enabledForMode,
               SystemLoadMonitor.shared.level.allowsLiveTranscriptPreview,
               let buffer = audioRecorder.previewAudioBuffer,
-              let adapter = modelRegistry.active as? FluidAudioAdapter,
+              let adapter = modelRegistry.active as? any LivePreviewCapableTranscriber,
               adapter.isLoaded,
-              let decode = adapter.makePreviewDecoder()
+              adapter.supportsLivePreview,
+              let decode = adapter.makePreviewDecoder(language: settingsManager.transcriptionLanguage)
         else { return }
         dictationLivePreview.begin(buffer: buffer, decode: decode)
     }
@@ -15486,10 +15609,13 @@ final class AppState {
             print("[Privacy] Failed to delete voiceprint vault during workspace clear: \(error)")
             _ = await refreshMemoryIdentityResolution()
         }
-        MeetingRecorderManager.sweepOrphanedMeetingAudioDirectory(excludingActiveSessionID: nil)
-        let recoveredAudioCleared = MeetingRecorderManager.clearRecoveredMeetingAudioDirectory(
-            appSupportRoot: archiveWriter.appSupportRoot
-        )
+        await MeetingRecorderManager.sweepOrphanedMeetingAudioDirectoryOffMain(excludingActiveSessionID: nil)
+        let recoveryAppSupportRoot = archiveWriter.appSupportRoot
+        let recoveredAudioCleared = await Task.detached(priority: .utility) {
+            MeetingRecorderManager.clearRecoveredMeetingAudioDirectory(
+                appSupportRoot: recoveryAppSupportRoot
+            )
+        }.value
 
         selectedMemoID = nil
         selectedFeedItemID = nil

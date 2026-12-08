@@ -183,7 +183,7 @@ final class AppleNotesSyncManager {
             lastSyncedAt = storeSnapshot.lastFullSyncAt
                 ?? storeSnapshot.records.values.map(\.syncedAt).max()
         }
-        permissionStatus = transport.checkPermission()
+        permissionStatus = await transport.checkPermissionAsync()
         hydrated = true
 
         if queryAccountsIfAuthorized && permissionStatus == .authorized {
@@ -194,7 +194,7 @@ final class AppleNotesSyncManager {
 
     func refreshAccounts(allowPrompt: Bool = false) async {
         if !allowPrompt {
-            let status = transport.checkPermission()
+            let status = await transport.checkPermissionAsync()
             permissionStatus = status
             guard status == .authorized else {
                 notifyStateChanged()
@@ -555,7 +555,7 @@ final class AppleNotesSyncManager {
             let now = Date()
             await store.setLastFullSyncAt(now)
             lastSyncedAt = now
-            permissionStatus = transport.checkPermission()
+            permissionStatus = await transport.checkPermissionAsync()
             let report = SyncReport(
                 created: 0,
                 updated: 0,

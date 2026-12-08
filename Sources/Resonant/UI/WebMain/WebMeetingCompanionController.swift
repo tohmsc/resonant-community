@@ -24,6 +24,14 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
 
     typealias Mode = WebCompanionModeStateMachine.Mode
 
+    nonisolated static var panelWindowLevel: NSWindow.Level {
+        IndicatorOverlayWindowSupport.panelWindowLevel
+    }
+
+    nonisolated static var panelCollectionBehavior: NSWindow.CollectionBehavior {
+        IndicatorOverlayWindowSupport.floatingCollectionBehavior
+    }
+
     private var panel: NSPanel?
     private var webView: WKWebView?
     private var bridge: WebUIBridge?
@@ -86,8 +94,12 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         isTabSuppressed = shouldSuppressTab
         if isTabSuppressed {
             panel?.orderOut(nil)
-        } else {
-            panel?.orderFrontRegardless()
+        } else if let panel {
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: Self.panelWindowLevel,
+                collectionBehavior: Self.panelCollectionBehavior
+            )
         }
         bridge?.streamsMeetingLevels = true
         // Starts observers the first time; afterwards refreshes the page and
@@ -106,13 +118,18 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     }
 
     func repositionForDisplayChange() {
-        guard panel != nil,
+        guard let panel,
               modeMachine.phase == .visible,
               !isTabSuppressed,
               dragSnapWorkItem == nil,
               NSEvent.pressedMouseButtons & 1 == 0
         else { return }
         applyFrame(animated: false, preferCurrentScreen: false)
+        IndicatorOverlayWindowSupport.presentFloatingPanel(
+            panel,
+            level: Self.panelWindowLevel,
+            collectionBehavior: Self.panelCollectionBehavior
+        )
     }
 
     /// Orders the edge tab out while the notch carries a recording meeting,
@@ -133,8 +150,12 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
                 bridge?.setVisible(true)
                 pushMode()
             }
-            if !panel.isVisible {
-                panel.orderFrontRegardless()
+            if !panel.isVisible || !panel.isOnActiveSpace {
+                IndicatorOverlayWindowSupport.presentFloatingPanel(
+                    panel,
+                    level: Self.panelWindowLevel,
+                    collectionBehavior: Self.panelCollectionBehavior
+                )
             }
         }
     }
@@ -302,15 +323,16 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: Self.panelWindowLevel,
+            collectionBehavior: Self.panelCollectionBehavior
+        )
         panel.isReleasedWhenClosed = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false // the page draws its own shadow and radius
         panel.sharingType = .none
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.animationBehavior = .none
         panel.delegate = self
         panel.contentView = webView

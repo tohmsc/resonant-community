@@ -132,4 +132,91 @@ final class LocalMeetingSyncFeedTests: XCTestCase {
         XCTAssertEqual(feedManager.items.first?.metadata["hasNotes"], "1")
         XCTAssertEqual(feedManager.items.first?.metadata["hasTranscript"], "1")
     }
+
+    func testManagerHydratesIdentityAndPairedPeersOffMainThread() async throws {
+        final class SpySecretStorage: SyncSecretStorage, @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String: Data] = [:]
+            private(set) var mainThreadCallCount = 0
+            private(set) var offMainReadCount = 0
+            private(set) var offMainWriteCount = 0
+            private(set) var offMainDeleteCount = 0
+
+            func seed(key: String, data: Data) {
+                lock.withLock { values[key] = data }
+            }
+
+            func read(key: String) throws -> Data? {
+                lock.withLock {
+                    if Thread.isMainThread { mainThreadCallCount += 1 } else { offMainReadCount += 1 }
+                    return values[key]
+                }
+            }
+
+            func write(_ data: Data, forKey key: String) throws {
+                lock.withLock {
+                    if Thread.isMainThread { mainThreadCallCount += 1 } else { offMainWriteCount += 1 }
+                    values[key] = data
+                }
+            }
+
+            func delete(key: String) throws {
+                lock.withLock {
+                    if Thread.isMainThread { mainThreadCallCount += 1 } else { offMainDeleteCount += 1 }
+                    values.removeValue(forKey: key)
+                }
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sync-offmain-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = DataStore(storeURLOverride: root.appendingPathComponent("sync.store"))
+        await store.setup()
+
+        let spy = SpySecretStorage()
+        let seedStore = SyncIdentityStore(storage: spy)
+        let seededIdentity = try await Task.detached {
+            try seedStore.loadOrCreateIdentity(defaultDeviceName: "Test Mac")
+        }.value
+        let peer = PairedPeerRecord(
+            deviceID: "iphone-123",
+            deviceName: "Test iPhone",
+            signingPublicKeyBase64: Data(repeating: 7, count: 32).base64EncodedString(),
+            pairedAt: Date(timeIntervalSince1970: 1_750_000_000),
+            lastSyncedAt: Date(timeIntervalSince1970: 1_750_000_500)
+        )
+        try await Task.detached {
+            try seedStore.savePairedPeer(peer)
+        }.value
+
+        let readsAfterSeed = spy.offMainReadCount
+
+        let manager = LocalMeetingSyncManager(
+            settingsManager: SettingsManager.shared,
+            dataStore: store,
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            feedManager: FeedManager(),
+            identityStore: SyncIdentityStore(storage: spy),
+            tombstoneStore: LocalMeetingSyncTombstoneStore(rootDirectory: root)
+        )
+
+        XCTAssertEqual(spy.mainThreadCallCount, 0)
+        XCTAssertNil(manager.resolvedOrCachedLocalDeviceID)
+
+        await manager.ensureIdentityHydrated()
+
+        XCTAssertEqual(spy.mainThreadCallCount, 0)
+        XCTAssertGreaterThan(spy.offMainReadCount, readsAfterSeed)
+        XCTAssertEqual(manager.localDeviceID, seededIdentity.deviceID)
+        let resolvedDeviceID = await manager.resolvedLocalDeviceID()
+        XCTAssertEqual(resolvedDeviceID, seededIdentity.deviceID)
+        XCTAssertEqual(manager.resolvedOrCachedLocalDeviceID, seededIdentity.deviceID)
+        XCTAssertEqual(manager.pairedPeers.map(\.deviceID), ["iphone-123"])
+
+        await manager.unpairDeviceAsync(deviceID: "iphone-123")
+        XCTAssertEqual(spy.mainThreadCallCount, 0)
+        XCTAssertTrue(manager.pairedPeers.isEmpty)
+    }
 }

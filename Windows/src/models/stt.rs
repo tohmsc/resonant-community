@@ -3,7 +3,8 @@
 //! acceleration and automatic CPU fallback.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use parakeet_rs::{
@@ -90,16 +91,24 @@ pub(crate) fn build_execution_config(provider: ExecutionProvider) -> Result<Exec
         .with_inter_threads(1))
 }
 
-/// Attempts to load an ONNX model on `ExecutionProvider::DirectML` first and
-/// automatically falls back to `ExecutionProvider::Cpu` if DirectML initialization fails.
-pub(crate) fn load_with_directml_fallback<T, E, F>(
+/// Loads an ONNX model preferring `ExecutionProvider::DirectML` when `prefer_gpu` is true
+/// and falling back to `ExecutionProvider::Cpu`, or directly on CPU when `prefer_gpu` is false.
+pub(crate) fn load_with_provider_preference<T, E, F>(
     label: &str,
+    prefer_gpu: bool,
     mut loader: F,
 ) -> Result<(T, ExecutionBackend)>
 where
     E: std::fmt::Display,
     F: FnMut(ExecutionConfig) -> std::result::Result<T, E>,
 {
+    if !prefer_gpu {
+        let cpu_cfg = build_execution_config(ExecutionProvider::Cpu)?;
+        let model = loader(cpu_cfg)
+            .map_err(|cpu_err| anyhow!("Failed to load {label} on CPU ({cpu_err})"))?;
+        info!(model = %label, backend = "CPU", "Loaded ONNX model with CPU preference");
+        return Ok((model, ExecutionBackend::Cpu));
+    }
     let dml_cfg = build_execution_config(ExecutionProvider::DirectML)?;
     match loader(dml_cfg) {
         Ok(model) => {
@@ -124,12 +133,52 @@ where
     }
 }
 
+/// Attempts to load an ONNX model on `ExecutionProvider::DirectML` first and
+/// automatically falls back to `ExecutionProvider::Cpu` if DirectML initialization fails.
+pub(crate) fn load_with_directml_fallback<T, E, F>(
+    label: &str,
+    loader: F,
+) -> Result<(T, ExecutionBackend)>
+where
+    E: std::fmt::Display,
+    F: FnMut(ExecutionConfig) -> std::result::Result<T, E>,
+{
+    load_with_provider_preference(label, true, loader)
+}
+
+const MAX_IN_FLIGHT_NATIVE_LOADS: usize = 2;
+
+/// Outcome of atomically reserving or joining a model load under `slot_meta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreloadReservation {
+    /// Model is already cached on this backend; no load needed.
+    AlreadyLoaded(ExecutionBackend),
+    /// Caller owns this attempt ID and must invoke `preload_attempt`.
+    Start { attempt_id: u64, prefer_gpu: bool },
+    /// Another caller is already loading the same model; wait via `wait_for_attempt`.
+    Join { attempt_id: u64 },
+}
+
+#[cfg(test)]
+struct TestDropHook(Option<Box<dyn FnOnce() + Send>>);
+
+#[cfg(test)]
+impl Drop for TestDropHook {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 enum LoadedSttModel {
     ParakeetTdt(ParakeetTDT),
     ParakeetUnified(ParakeetUnified),
     Nemotron(Nemotron),
     Cohere(CohereASR),
     Cohere2(crate::models::transcribe_ffi::Cohere2Model),
+    #[cfg(test)]
+    Stub(Option<TestDropHook>),
 }
 
 struct CachedSttSlot {
@@ -138,11 +187,80 @@ struct CachedSttSlot {
     model: LoadedSttModel,
 }
 
+#[derive(Default)]
+struct SttSlotMeta {
+    loaded: Option<(String, ExecutionBackend)>,
+    pending_attempt: Option<(u64, String)>,
+    transcription_attempt: Option<(u64, String)>,
+    active_transcriptions: usize,
+    in_flight_native_loads: usize,
+}
+
+fn is_attempt_active(meta: &SttSlotMeta, attempt_id: u64, model_id: &str) -> bool {
+    meta.pending_attempt
+        .as_ref()
+        .is_some_and(|(id, m)| *id == attempt_id && m == model_id)
+        || meta
+            .transcription_attempt
+            .as_ref()
+            .is_some_and(|(id, m)| *id == attempt_id && m == model_id)
+}
+
+struct InFlightLoadGuard {
+    slot_meta: Arc<Mutex<SttSlotMeta>>,
+    load_cv: Arc<Condvar>,
+    attempt_id: u64,
+    disarmed: bool,
+}
+
+impl Drop for InFlightLoadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut meta) = self.slot_meta.lock() {
+            meta.in_flight_native_loads = meta.in_flight_native_loads.saturating_sub(1);
+            if !self.disarmed {
+                if meta
+                    .pending_attempt
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == self.attempt_id)
+                {
+                    meta.pending_attempt = None;
+                }
+                if meta
+                    .transcription_attempt
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == self.attempt_id)
+                {
+                    meta.transcription_attempt = None;
+                }
+            }
+        }
+        self.load_cv.notify_all();
+    }
+}
+
+struct ActiveTranscriptionGuard {
+    slot_meta: Arc<Mutex<SttSlotMeta>>,
+    load_cv: Arc<Condvar>,
+}
+
+impl Drop for ActiveTranscriptionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut meta) = self.slot_meta.lock() {
+            meta.active_transcriptions = meta.active_transcriptions.saturating_sub(1);
+        }
+        self.load_cv.notify_all();
+    }
+}
+
 /// Thread-safe local ONNX speech-to-text engine with single-active-model caching.
 #[derive(Clone)]
 pub struct LocalSttEngine {
     models_root: PathBuf,
     slot: Arc<Mutex<Option<CachedSttSlot>>>,
+    slot_meta: Arc<Mutex<SttSlotMeta>>,
+    load_cv: Arc<Condvar>,
+    transcription_serialize: Arc<Mutex<()>>,
+    next_attempt_id: Arc<AtomicU64>,
 }
 
 impl LocalSttEngine {
@@ -150,6 +268,10 @@ impl LocalSttEngine {
         Self {
             models_root,
             slot: Arc::new(Mutex::new(None)),
+            slot_meta: Arc::new(Mutex::new(SttSlotMeta::default())),
+            load_cv: Arc::new(Condvar::new()),
+            transcription_serialize: Arc::new(Mutex::new(())),
+            next_attempt_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -157,12 +279,18 @@ impl LocalSttEngine {
         &self.models_root
     }
 
-    /// Returns the ID of the currently loaded model, if any.
+    fn update_meta(&self, f: impl FnOnce(&mut SttSlotMeta)) {
+        if let Ok(mut meta) = self.slot_meta.lock() {
+            f(&mut meta);
+        }
+    }
+
+    /// Returns the ID of the currently loaded model without blocking on an in-flight `preload`.
     pub fn loaded_model_id(&self) -> Option<String> {
-        self.slot
+        self.slot_meta
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|s| s.model_id.clone()))
+            .and_then(|m| m.loaded.as_ref().map(|(id, _)| id.clone()))
     }
 
     pub fn is_loaded(&self, model_id: &str) -> bool {
@@ -170,45 +298,492 @@ impl LocalSttEngine {
     }
 
     pub fn active_backend(&self) -> Option<ExecutionBackend> {
-        self.slot
+        self.slot_meta
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|s| s.backend))
+            .and_then(|m| m.loaded.as_ref().map(|(_, backend)| *backend))
     }
 
-    /// Unloads any currently loaded model to release GPU/CPU memory.
-    pub fn unload(&self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = None;
-        }
-    }
-
-    /// Unloads the cached model only if it matches `model_id`.
-    pub fn unload_if(&self, model_id: &str) {
-        if let Ok(mut guard) = self.slot.lock() {
-            if guard.as_ref().map(|s| s.model_id.as_str()) == Some(model_id) {
-                *guard = None;
+    /// Atomically returns the already-loaded backend, joins an in-flight load of the same model,
+    /// or reserves a new background preload attempt ID while bounding stuck native loads.
+    /// Background preloads never supersede an in-flight transcription load or active transcription.
+    /// Retries started while another native attempt is stuck skip GPU (`prefer_gpu = false`).
+    pub fn reserve_or_join_preload(&self, model_id: &str) -> Result<PreloadReservation> {
+        let mut meta = self
+            .slot_meta
+            .lock()
+            .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+        if let Some((loaded_id, backend)) = meta.loaded.as_ref() {
+            if loaded_id == model_id {
+                return Ok(PreloadReservation::AlreadyLoaded(*backend));
             }
         }
+        if let Some((tx_id, tx_model)) = meta.transcription_attempt.as_ref() {
+            if tx_model == model_id {
+                return Ok(PreloadReservation::Join { attempt_id: *tx_id });
+            }
+        }
+        if let Some((pending_id, pending_model)) = meta.pending_attempt.as_ref() {
+            if pending_model == model_id {
+                return Ok(PreloadReservation::Join {
+                    attempt_id: *pending_id,
+                });
+            }
+        }
+        if meta.in_flight_native_loads >= MAX_IN_FLIGHT_NATIVE_LOADS {
+            return Err(anyhow!(
+                "Previous model load attempts are still finishing in the background. Restart Resonant and try again."
+            ));
+        }
+        let attempt_id = self.next_attempt_id.fetch_add(1, Ordering::AcqRel);
+        let prefer_gpu = meta.in_flight_native_loads == 0;
+        let replaced_other = meta
+            .pending_attempt
+            .replace((attempt_id, model_id.to_string()))
+            .is_some();
+        if replaced_other {
+            self.load_cv.notify_all();
+        }
+        Ok(PreloadReservation::Start {
+            attempt_id,
+            prefer_gpu,
+        })
+    }
+
+    fn begin_active_transcription(&self) -> Result<ActiveTranscriptionGuard> {
+        let mut meta = self
+            .slot_meta
+            .lock()
+            .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+        meta.active_transcriptions += 1;
+        Ok(ActiveTranscriptionGuard {
+            slot_meta: Arc::clone(&self.slot_meta),
+            load_cv: Arc::clone(&self.load_cv),
+        })
+    }
+
+    fn reserve_or_join_transcription(&self, model_id: &str) -> Result<PreloadReservation> {
+        let mut meta = self
+            .slot_meta
+            .lock()
+            .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+        while meta
+            .transcription_attempt
+            .as_ref()
+            .is_some_and(|(_, m)| m != model_id)
+        {
+            meta = self
+                .load_cv
+                .wait(meta)
+                .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+        }
+        if let Some((loaded_id, backend)) = meta.loaded.as_ref() {
+            if loaded_id == model_id {
+                return Ok(PreloadReservation::AlreadyLoaded(*backend));
+            }
+        }
+        if let Some((tx_id, tx_model)) = meta.transcription_attempt.as_ref() {
+            if tx_model == model_id {
+                return Ok(PreloadReservation::Join { attempt_id: *tx_id });
+            }
+        }
+        if let Some((pending_id, pending_model)) = meta.pending_attempt.as_ref() {
+            if pending_model == model_id {
+                let attempt_id = *pending_id;
+                meta.transcription_attempt = Some((attempt_id, model_id.to_string()));
+                self.load_cv.notify_all();
+                return Ok(PreloadReservation::Join { attempt_id });
+            }
+        }
+        if meta.in_flight_native_loads >= MAX_IN_FLIGHT_NATIVE_LOADS {
+            return Err(anyhow!(
+                "Previous model load attempts are still finishing in the background. Restart Resonant and try again."
+            ));
+        }
+        let attempt_id = self.next_attempt_id.fetch_add(1, Ordering::AcqRel);
+        let prefer_gpu = meta.in_flight_native_loads == 0;
+        meta.transcription_attempt = Some((attempt_id, model_id.to_string()));
+        self.load_cv.notify_all();
+        Ok(PreloadReservation::Start {
+            attempt_id,
+            prefer_gpu,
+        })
+    }
+
+    fn wait_for_attempt_inner(
+        &self,
+        model_id: &str,
+        attempt_id: u64,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ExecutionBackend> {
+        let mut meta = self
+            .slot_meta
+            .lock()
+            .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+        let deadline = timeout.map(|d| std::time::Instant::now() + d);
+        while is_attempt_active(&meta, attempt_id, model_id) {
+            if let Some(dl) = deadline {
+                let Some(remaining) = dl.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(anyhow!("Timed out waiting for model '{model_id}' to load"));
+                };
+                let (next_meta, res) = self
+                    .load_cv
+                    .wait_timeout(meta, remaining)
+                    .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+                meta = next_meta;
+                if res.timed_out() && is_attempt_active(&meta, attempt_id, model_id) {
+                    return Err(anyhow!("Timed out waiting for model '{model_id}' to load"));
+                }
+            } else {
+                meta = self
+                    .load_cv
+                    .wait(meta)
+                    .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+            }
+        }
+        if let Some((loaded_id, backend)) = meta.loaded.as_ref() {
+            if loaded_id == model_id {
+                return Ok(*backend);
+            }
+        }
+        Err(anyhow!("Model '{model_id}' failed to finish loading"))
+    }
+
+    /// Waits for an already-reserved load attempt of `model_id` to finish or fail/cancel.
+    pub fn wait_for_attempt(&self, model_id: &str, attempt_id: u64) -> Result<ExecutionBackend> {
+        self.wait_for_attempt_inner(model_id, attempt_id, None)
+    }
+
+    /// Bounded variant of `wait_for_attempt` used by background preloads that may join a transcription attempt.
+    pub fn wait_for_attempt_timeout(
+        &self,
+        model_id: &str,
+        attempt_id: u64,
+        timeout: std::time::Duration,
+    ) -> Result<ExecutionBackend> {
+        self.wait_for_attempt_inner(model_id, attempt_id, Some(timeout))
+    }
+
+    /// Cancels only the specified preload attempt without clobbering any newer selection.
+    pub fn cancel_preload_attempt(&self, attempt_id: u64) {
+        let mut changed = false;
+        self.update_meta(|m| {
+            if m.pending_attempt.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+                m.pending_attempt = None;
+                changed = true;
+            }
+        });
+        if changed {
+            self.load_cv.notify_all();
+        }
+    }
+
+    /// Unloads any currently loaded model to release GPU/CPU memory outside mutexes.
+    pub fn unload(&self) {
+        let evicted = if let Ok(mut guard) = self.slot.lock() {
+            let prev = guard.take();
+            self.update_meta(|m| {
+                m.loaded = None;
+                m.pending_attempt = None;
+                m.transcription_attempt = None;
+            });
+            self.load_cv.notify_all();
+            prev
+        } else {
+            None
+        };
+        drop(evicted);
+    }
+
+    /// Unloads the cached model only if it matches `model_id`, and cancels matching attempts.
+    pub fn unload_if(&self, model_id: &str) {
+        let evicted = if let Ok(mut guard) = self.slot.lock() {
+            let prev = if guard.as_ref().map(|s| s.model_id.as_str()) == Some(model_id) {
+                guard.take()
+            } else {
+                None
+            };
+            self.update_meta(|m| {
+                if m.loaded.as_ref().map(|(id, _)| id.as_str()) == Some(model_id) {
+                    m.loaded = None;
+                }
+                if m.pending_attempt.as_ref().is_some_and(|(_, id)| id == model_id) {
+                    m.pending_attempt = None;
+                }
+                if m.transcription_attempt.as_ref().is_some_and(|(_, id)| id == model_id) {
+                    m.transcription_attempt = None;
+                }
+            });
+            self.load_cv.notify_all();
+            prev
+        } else {
+            None
+        };
+        drop(evicted);
     }
 
     /// Loads `model_id` into memory (if not already cached), preferring DirectML with CPU fallback.
     pub fn preload(&self, model_id: &str) -> Result<ExecutionBackend> {
-        let mut guard = self
-            .slot
-            .lock()
-            .map_err(|_| anyhow!("STT engine mutex poisoned"))?;
-        if let Some(ref existing) = *guard {
-            if existing.model_id == model_id {
-                return Ok(existing.backend);
-            }
+        match self.reserve_or_join_preload(model_id)? {
+            PreloadReservation::AlreadyLoaded(backend) => Ok(backend),
+            PreloadReservation::Join { attempt_id } => self.wait_for_attempt(model_id, attempt_id),
+            PreloadReservation::Start {
+                attempt_id,
+                prefer_gpu,
+            } => self.preload_attempt(model_id, attempt_id, prefer_gpu),
         }
-        // Release previous model before allocating new ONNX sessions to avoid peak RAM spikes.
-        *guard = None;
-        let loaded = load_model_slot(&self.models_root, model_id)?;
-        let backend = loaded.backend;
-        *guard = Some(loaded);
-        Ok(backend)
+    }
+
+    /// Executes a previously reserved preload attempt without holding `slot` during native session init.
+    pub fn preload_attempt(
+        &self,
+        model_id: &str,
+        attempt_id: u64,
+        prefer_gpu: bool,
+    ) -> Result<ExecutionBackend> {
+        self.preload_attempt_with(model_id, attempt_id, prefer_gpu, false, load_model_slot)
+    }
+
+    fn preload_attempt_with<F>(
+        &self,
+        model_id: &str,
+        attempt_id: u64,
+        prefer_gpu: bool,
+        is_transcription: bool,
+        loader: F,
+    ) -> Result<ExecutionBackend>
+    where
+        F: FnOnce(&Path, &str, bool) -> Result<CachedSttSlot>,
+    {
+        let mut waited_for_transcription = false;
+        let (evicted, mut in_flight_guard, effective_prefer_gpu) = loop {
+            {
+                let mut meta = self
+                    .slot_meta
+                    .lock()
+                    .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+                loop {
+                    if !is_attempt_active(&meta, attempt_id, model_id) {
+                        return Err(anyhow!("Model load cancelled or superseded"));
+                    }
+                    let self_is_tx = is_transcription
+                        || meta
+                            .transcription_attempt
+                            .as_ref()
+                            .is_some_and(|(id, m)| *id == attempt_id && m == model_id);
+                    if !self_is_tx
+                        && (meta.transcription_attempt.is_some() || meta.active_transcriptions > 0)
+                    {
+                        waited_for_transcription = true;
+                        meta = self
+                            .load_cv
+                            .wait(meta)
+                            .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            let mut guard = self
+                .slot
+                .lock()
+                .map_err(|_| anyhow!("STT engine mutex poisoned"))?;
+            let mut meta = self
+                .slot_meta
+                .lock()
+                .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+            if !is_attempt_active(&meta, attempt_id, model_id) {
+                return Err(anyhow!("Model load cancelled or superseded"));
+            }
+            let self_is_tx = is_transcription
+                || meta
+                    .transcription_attempt
+                    .as_ref()
+                    .is_some_and(|(id, m)| *id == attempt_id && m == model_id);
+            if !self_is_tx && (meta.transcription_attempt.is_some() || meta.active_transcriptions > 0)
+            {
+                waited_for_transcription = true;
+                continue;
+            }
+            if let Some(ref existing) = *guard {
+                if existing.model_id == model_id {
+                    let backend = existing.backend;
+                    meta.loaded = Some((model_id.to_string(), backend));
+                    if meta
+                        .pending_attempt
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == attempt_id)
+                    {
+                        meta.pending_attempt = None;
+                    }
+                    if meta
+                        .transcription_attempt
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == attempt_id)
+                    {
+                        meta.transcription_attempt = None;
+                    }
+                    self.load_cv.notify_all();
+                    return Ok(backend);
+                }
+            }
+            if meta.in_flight_native_loads >= MAX_IN_FLIGHT_NATIVE_LOADS {
+                if meta
+                    .pending_attempt
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == attempt_id)
+                {
+                    meta.pending_attempt = None;
+                }
+                if meta
+                    .transcription_attempt
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == attempt_id)
+                {
+                    meta.transcription_attempt = None;
+                }
+                self.load_cv.notify_all();
+                return Err(anyhow!(
+                    "Previous model load attempts are still finishing in the background. Restart Resonant and try again."
+                ));
+            }
+            let effective_prefer_gpu = if waited_for_transcription {
+                meta.in_flight_native_loads == 0
+            } else {
+                prefer_gpu
+            };
+            // Take any previous model out of `slot` and drop it after releasing `slot` + `slot_meta`
+            // so slow destructors never stall status queries or timeout cancellation.
+            let prev = guard.take();
+            meta.loaded = None;
+            meta.in_flight_native_loads += 1;
+            break (
+                prev,
+                InFlightLoadGuard {
+                    slot_meta: Arc::clone(&self.slot_meta),
+                    load_cv: Arc::clone(&self.load_cv),
+                    attempt_id,
+                    disarmed: false,
+                },
+                effective_prefer_gpu,
+            );
+        };
+        drop(evicted);
+
+        let load_res = loader(&self.models_root, model_id, effective_prefer_gpu);
+        let loaded = match load_res {
+            Ok(loaded) => {
+                in_flight_guard.disarmed = true;
+                drop(in_flight_guard);
+                loaded
+            }
+            Err(err) => {
+                // Drop guard while still armed so `in_flight_native_loads` decrements,
+                // matching `pending_attempt` / `transcription_attempt` clears, and `load_cv` wakes waiters atomically.
+                drop(in_flight_guard);
+                return Err(err);
+            }
+        };
+
+        loop {
+            {
+                let mut meta = self
+                    .slot_meta
+                    .lock()
+                    .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+                loop {
+                    if !is_attempt_active(&meta, attempt_id, model_id) {
+                        drop(meta);
+                        drop(loaded);
+                        return Err(anyhow!("Model load cancelled or superseded"));
+                    }
+                    let self_is_tx = is_transcription
+                        || meta
+                            .transcription_attempt
+                            .as_ref()
+                            .is_some_and(|(id, m)| *id == attempt_id && m == model_id);
+                    if !self_is_tx
+                        && (meta.transcription_attempt.is_some() || meta.active_transcriptions > 0)
+                    {
+                        meta = self
+                            .load_cv
+                            .wait(meta)
+                            .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            let mut guard = self
+                .slot
+                .lock()
+                .map_err(|_| anyhow!("STT engine mutex poisoned"))?;
+            let mut meta = self
+                .slot_meta
+                .lock()
+                .map_err(|_| anyhow!("STT engine metadata mutex poisoned"))?;
+            if !is_attempt_active(&meta, attempt_id, model_id) {
+                drop(meta);
+                drop(guard);
+                drop(loaded);
+                return Err(anyhow!("Model load cancelled or superseded"));
+            }
+            let self_is_tx = is_transcription
+                || meta
+                    .transcription_attempt
+                    .as_ref()
+                    .is_some_and(|(id, m)| *id == attempt_id && m == model_id);
+            if !self_is_tx && (meta.transcription_attempt.is_some() || meta.active_transcriptions > 0)
+            {
+                continue;
+            }
+            let backend = loaded.backend;
+            let replaced = guard.replace(loaded);
+            meta.loaded = Some((model_id.to_string(), backend));
+            if meta
+                .pending_attempt
+                .as_ref()
+                .is_some_and(|(id, _)| *id == attempt_id)
+            {
+                meta.pending_attempt = None;
+            }
+            if meta
+                .transcription_attempt
+                .as_ref()
+                .is_some_and(|(id, _)| *id == attempt_id)
+            {
+                meta.transcription_attempt = None;
+            }
+            self.load_cv.notify_all();
+            drop(meta);
+            drop(guard);
+            drop(replaced);
+            return Ok(backend);
+        }
+    }
+
+    fn ensure_loaded_for_transcription(&self, model_id: &str) -> Result<()> {
+        self.ensure_loaded_for_transcription_with(model_id, load_model_slot)
+    }
+
+    fn ensure_loaded_for_transcription_with<F>(&self, model_id: &str, loader: F) -> Result<()>
+    where
+        F: FnOnce(&Path, &str, bool) -> Result<CachedSttSlot>,
+    {
+        match self.reserve_or_join_transcription(model_id)? {
+            PreloadReservation::AlreadyLoaded(_) => Ok(()),
+            PreloadReservation::Join { attempt_id } => {
+                self.wait_for_attempt(model_id, attempt_id).map(|_| ())
+            }
+            PreloadReservation::Start {
+                attempt_id,
+                prefer_gpu,
+            } => self
+                .preload_attempt_with(model_id, attempt_id, prefer_gpu, true, loader)
+                .map(|_| ()),
+        }
     }
 
     /// Transcribes a WAV file of any sample rate or channel count using `model_id`.
@@ -283,19 +858,26 @@ impl LocalSttEngine {
             });
         }
 
-        let mut guard = self
-            .slot
+        let _tx_serialize = self
+            .transcription_serialize
             .lock()
-            .map_err(|_| anyhow!("STT engine mutex poisoned"))?;
-
-        let needs_load = guard
-            .as_ref()
-            .map(|s| s.model_id != model_id)
-            .unwrap_or(true);
-        if needs_load {
-            *guard = None;
-            *guard = Some(load_model_slot(&self.models_root, model_id)?);
-        }
+            .map_err(|_| anyhow!("STT transcription mutex poisoned"))?;
+        let _tx_guard = self.begin_active_transcription()?;
+        let mut guard = {
+            let mut acquired = None;
+            for _ in 0..2 {
+                self.ensure_loaded_for_transcription(model_id)?;
+                let g = self
+                    .slot
+                    .lock()
+                    .map_err(|_| anyhow!("STT engine mutex poisoned"))?;
+                if g.as_ref().is_some_and(|s| s.model_id == model_id) {
+                    acquired = Some(g);
+                    break;
+                }
+            }
+            acquired.ok_or_else(|| anyhow!("Model slot changed while preparing '{model_id}'"))?
+        };
 
         let slot = guard
             .as_mut()
@@ -389,16 +971,30 @@ impl LocalSttEngine {
                         execution_backend = used_backend;
                         slot.backend = used_backend;
                         backend_label = format!("{} ({})", slot.model_id, execution_backend);
+                        self.update_meta(|m| {
+                            m.loaded = Some((model_id.to_string(), used_backend));
+                        });
                         (txt, toks)
                     }
                     Err(err) => {
-                        if drop_slot {
-                            *guard = None;
-                        }
+                        let evicted = if drop_slot {
+                            let prev = guard.take();
+                            self.update_meta(|m| {
+                                m.loaded = None;
+                            });
+                            self.load_cv.notify_all();
+                            prev
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        drop(evicted);
                         return Err(err);
                     }
                 }
             }
+            #[cfg(test)]
+            LoadedSttModel::Stub(_) => unreachable!("Stub model only used in preload state-machine tests"),
         };
 
         Ok(TranscriptionOutput {
@@ -412,7 +1008,7 @@ impl LocalSttEngine {
     }
 }
 
-fn load_model_slot(models_root: &Path, model_id: &str) -> Result<CachedSttSlot> {
+fn load_model_slot(models_root: &Path, model_id: &str, prefer_gpu: bool) -> Result<CachedSttSlot> {
     let spec = dictation_model_spec(model_id)
         .ok_or_else(|| anyhow!("Unknown dictation model '{model_id}'"))?;
     let model_dir = model_dir_for(models_root, model_id);
@@ -426,25 +1022,25 @@ fn load_model_slot(models_root: &Path, model_id: &str) -> Result<CachedSttSlot> 
 
     let (model, backend) = match spec.engine {
         SttEngineKind::ParakeetTdt | SttEngineKind::Qwen3Fallback => {
-            let (m, b) = load_with_directml_fallback(model_id, |cfg| {
+            let (m, b) = load_with_provider_preference(model_id, prefer_gpu, |cfg| {
                 ParakeetTDT::from_pretrained(&model_dir, Some(cfg))
             })?;
             (LoadedSttModel::ParakeetTdt(m), b)
         }
         SttEngineKind::ParakeetUnified => {
-            let (m, b) = load_with_directml_fallback(model_id, |cfg| {
+            let (m, b) = load_with_provider_preference(model_id, prefer_gpu, |cfg| {
                 ParakeetUnified::from_pretrained(&model_dir, Some(cfg))
             })?;
             (LoadedSttModel::ParakeetUnified(m), b)
         }
         SttEngineKind::NemotronStreaming => {
-            let (m, b) = load_with_directml_fallback(model_id, |cfg| {
+            let (m, b) = load_with_provider_preference(model_id, prefer_gpu, |cfg| {
                 Nemotron::from_pretrained(&model_dir, Some(cfg))
             })?;
             (LoadedSttModel::Nemotron(m), b)
         }
         SttEngineKind::CohereTranscribe => {
-            let (m, b) = load_with_directml_fallback(model_id, |cfg| {
+            let (m, b) = load_with_provider_preference(model_id, prefer_gpu, |cfg| {
                 CohereASR::from_pretrained(&model_dir, Some(cfg))
             })?;
             (LoadedSttModel::Cohere(m), b)
@@ -455,8 +1051,11 @@ fn load_model_slot(models_root: &Path, model_id: &str) -> Result<CachedSttSlot> 
                 .first()
                 .ok_or_else(|| anyhow!("Missing GGUF file spec for '{model_id}'"))?;
             let gguf_path = model_dir.join(&model_file.relative_path);
-            let (m, b) =
-                crate::models::transcribe_ffi::Cohere2Model::load(&gguf_path, models_root)?;
+            let (m, b) = crate::models::transcribe_ffi::Cohere2Model::load_with_gpu_preference(
+                &gguf_path,
+                models_root,
+                prefer_gpu,
+            )?;
             (LoadedSttModel::Cohere2(m), b)
         }
     };
@@ -657,5 +1256,603 @@ mod tests {
         assert_eq!(tokens.len(), 2);
         assert!((tokens[0].start - 0.5).abs() < 1e-4);
         assert!(tokens[1].start > 45.0, "second chunk start={}", tokens[1].start);
+    }
+
+    #[test]
+    fn status_queries_do_not_block_while_slot_mutex_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let _held_slot = engine.slot.lock().unwrap();
+
+        assert!(engine.loaded_model_id().is_none());
+        assert!(!engine.is_loaded("cohere-transcribe-2-nano-q8"));
+        assert!(engine.active_backend().is_none());
+
+        let PreloadReservation::Start {
+            attempt_id,
+            prefer_gpu,
+        } = engine.reserve_or_join_preload("cohere-transcribe-2-nano-q8").unwrap()
+        else {
+            panic!("expected Start reservation");
+        };
+        assert!(prefer_gpu);
+        engine.cancel_preload_attempt(attempt_id);
+        assert!(engine.slot_meta.lock().unwrap().pending_attempt.is_none());
+    }
+
+    #[test]
+    fn timeout_of_older_attempt_does_not_cancel_newer_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let PreloadReservation::Start {
+            attempt_id: attempt_a,
+            prefer_gpu: gpu_a,
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation for model-a");
+        };
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let engine_a = engine.clone();
+        let handle_a = std::thread::spawn(move || {
+            engine_a.preload_attempt_with("model-a", attempt_a, gpu_a, false, |_root, id, _gpu| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+
+        entered_rx.recv().unwrap();
+        let PreloadReservation::Start {
+            attempt_id: attempt_b,
+            prefer_gpu: gpu_b,
+        } = engine.reserve_or_join_preload("model-b").unwrap()
+        else {
+            panic!("expected Start reservation for model-b");
+        };
+        engine.cancel_preload_attempt(attempt_a);
+
+        let res_b = engine.preload_attempt_with("model-b", attempt_b, gpu_b, false, |_root, id, _gpu| {
+            Ok(CachedSttSlot {
+                model_id: id.to_string(),
+                backend: ExecutionBackend::Cpu,
+                model: LoadedSttModel::Stub(None),
+            })
+        });
+        assert!(matches!(res_b, Ok(ExecutionBackend::Cpu)));
+        assert!(engine.is_loaded("model-b"));
+
+        release_tx.send(()).unwrap();
+        assert!(handle_a.join().unwrap().is_err());
+        assert_eq!(engine.loaded_model_id().as_deref(), Some("model-b"));
+    }
+
+    #[test]
+    fn timed_out_attempt_waiting_on_slot_never_loads_or_installs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let held_slot = engine.slot.lock().unwrap();
+        let PreloadReservation::Start {
+            attempt_id: attempt_a,
+            prefer_gpu: gpu_a,
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation");
+        };
+        let loader_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let engine_a = engine.clone();
+        let called_flag = Arc::clone(&loader_called);
+        let handle_a = std::thread::spawn(move || {
+            engine_a.preload_attempt_with("model-a", attempt_a, gpu_a, false, move |_root, id, _gpu| {
+                called_flag.store(true, Ordering::Release);
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+
+        // Give worker thread a moment to block on `slot.lock()`, then cancel before releasing `slot`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        engine.cancel_preload_attempt(attempt_a);
+        drop(held_slot);
+
+        assert!(handle_a.join().unwrap().is_err());
+        assert!(!loader_called.load(Ordering::Acquire));
+        assert!(engine.loaded_model_id().is_none());
+    }
+
+    #[test]
+    fn retry_while_abandoned_native_load_is_stuck_falls_back_to_cpu_and_caps_concurrency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+
+        let PreloadReservation::Start {
+            attempt_id: a1,
+            prefer_gpu: gpu1,
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation a1");
+        };
+        assert!(gpu1);
+        let (tx1_in, rx1_in) = std::sync::mpsc::channel();
+        let (tx1_out, rx1_out) = std::sync::mpsc::channel();
+        let eng1 = engine.clone();
+        let h1 = std::thread::spawn(move || {
+            eng1.preload_attempt_with("model-a", a1, gpu1, false, |_root, id, _gpu| {
+                tx1_in.send(()).unwrap();
+                rx1_out.recv().unwrap();
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::DirectML,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+        rx1_in.recv().unwrap();
+        engine.cancel_preload_attempt(a1);
+
+        // Retry #1 while stuck attempt 1 is still running skips GPU (`gpu2 == false`).
+        let PreloadReservation::Start {
+            attempt_id: a2,
+            prefer_gpu: gpu2,
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation a2");
+        };
+        assert!(!gpu2);
+        let (tx2_in, rx2_in) = std::sync::mpsc::channel();
+        let (tx2_out, rx2_out) = std::sync::mpsc::channel();
+        let eng2 = engine.clone();
+        let h2 = std::thread::spawn(move || {
+            eng2.preload_attempt_with("model-a", a2, gpu2, false, |_root, id, _gpu| {
+                tx2_in.send(()).unwrap();
+                rx2_out.recv().unwrap();
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+        rx2_in.recv().unwrap();
+        engine.cancel_preload_attempt(a2);
+
+        // Concurrency cap reached with 2 stuck native loads in flight.
+        assert!(engine.reserve_or_join_preload("model-a").is_err());
+
+        tx1_out.send(()).unwrap();
+        tx2_out.send(()).unwrap();
+        let _ = h1.join().unwrap();
+        let _ = h2.join().unwrap();
+
+        let PreloadReservation::Start {
+            prefer_gpu: gpu3, ..
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation a3");
+        };
+        assert!(gpu3);
+    }
+
+    #[test]
+    fn transcription_joins_in_flight_preload_instead_of_starting_duplicate_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let PreloadReservation::Start {
+            attempt_id: attempt_a,
+            prefer_gpu: gpu_a,
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation");
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let eng_preload = engine.clone();
+        let preload_thread = std::thread::spawn(move || {
+            eng_preload.preload_attempt_with("model-a", attempt_a, gpu_a, false, |_root, id, _gpu| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::DirectML,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        let eng_tx = engine.clone();
+        let tx_thread = std::thread::spawn(move || {
+            eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, _id, _gpu| {
+                panic!("transcription must join in-flight preload rather than loading again");
+            })
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+        assert!(preload_thread.join().unwrap().is_ok());
+        assert!(tx_thread.join().unwrap().is_ok());
+        assert!(engine.is_loaded("model-a"));
+    }
+
+    #[test]
+    fn preload_joins_active_dictation_load_without_superseding_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let load_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let eng_tx = engine.clone();
+        let count_tx = Arc::clone(&load_count);
+        let tx_thread = std::thread::spawn(move || {
+            eng_tx.ensure_loaded_for_transcription_with("model-a", move |_root, id, _gpu| {
+                count_tx.fetch_add(1, Ordering::AcqRel);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::DirectML,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        let PreloadReservation::Join { attempt_id } = engine
+            .reserve_or_join_preload("model-a")
+            .expect("preload must join active dictation load")
+        else {
+            panic!("expected Join reservation when dictation load is already active");
+        };
+        let eng_wait = engine.clone();
+        let wait_thread = std::thread::spawn(move || eng_wait.wait_for_attempt("model-a", attempt_id));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+        assert!(tx_thread.join().unwrap().is_ok());
+        assert_eq!(
+            wait_thread.join().unwrap().unwrap(),
+            ExecutionBackend::DirectML
+        );
+        assert_eq!(load_count.load(Ordering::Acquire), 1);
+        assert!(engine.is_loaded("model-a"));
+    }
+
+    #[test]
+    fn panic_inside_native_loader_clears_pending_attempt_and_wakes_waiters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let PreloadReservation::Start {
+            attempt_id,
+            prefer_gpu,
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation");
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (panic_tx, panic_rx) = std::sync::mpsc::channel();
+
+        let eng_load = engine.clone();
+        let loader_thread = std::thread::spawn(move || {
+            eng_load.preload_attempt_with("model-a", attempt_id, prefer_gpu, false, |_root, _id, _gpu| {
+                entered_tx.send(()).unwrap();
+                panic_rx.recv().unwrap();
+                panic!("simulated native loader panic");
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        let PreloadReservation::Join { attempt_id: joined_id } =
+            engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Join reservation");
+        };
+        assert_eq!(joined_id, attempt_id);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let eng_wait = engine.clone();
+        let waiter_thread = std::thread::spawn(move || {
+            let res = eng_wait.wait_for_attempt("model-a", joined_id);
+            let _ = done_tx.send(res);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        panic_tx.send(()).unwrap();
+        assert!(loader_thread.join().is_err());
+
+        let waiter_res = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("waiter must wake up when loader unwinds");
+        assert!(waiter_res.is_err());
+        waiter_thread.join().unwrap();
+
+        {
+            let meta = engine.slot_meta.lock().unwrap();
+            assert!(meta.pending_attempt.is_none());
+            assert_eq!(meta.in_flight_native_loads, 0);
+        }
+        assert!(matches!(
+            engine.reserve_or_join_preload("model-a").unwrap(),
+            PreloadReservation::Start {
+                prefer_gpu: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn evicting_previous_model_does_not_block_metadata_queries_or_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel();
+        let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel();
+
+        let PreloadReservation::Start {
+            attempt_id: a_old,
+            prefer_gpu: gpu_old,
+        } = engine.reserve_or_join_preload("model-old").unwrap()
+        else {
+            panic!("expected Start reservation a_old");
+        };
+        engine
+            .preload_attempt_with("model-old", a_old, gpu_old, false, move |_root, id, _gpu| {
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(Some(TestDropHook(Some(Box::new(move || {
+                        drop_entered_tx.send(()).unwrap();
+                        drop_release_rx.recv().unwrap();
+                    }))))),
+                })
+            })
+            .unwrap();
+
+        let PreloadReservation::Start {
+            attempt_id: a_new,
+            prefer_gpu: gpu_new,
+        } = engine.reserve_or_join_preload("model-new").unwrap()
+        else {
+            panic!("expected Start reservation a_new");
+        };
+        let eng_new = engine.clone();
+        let new_thread = std::thread::spawn(move || {
+            eng_new.preload_attempt_with("model-new", a_new, gpu_new, false, |_root, id, _gpu| {
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+
+        drop_entered_rx.recv().unwrap();
+        assert!(engine.loaded_model_id().is_none());
+        assert!(!engine.is_loaded("model-old"));
+        assert!(engine.active_backend().is_none());
+        engine.cancel_preload_attempt(999_999);
+
+        drop_release_tx.send(()).unwrap();
+        assert!(matches!(new_thread.join().unwrap(), Ok(ExecutionBackend::Cpu)));
+        assert!(engine.is_loaded("model-new"));
+    }
+
+    #[test]
+    fn selecting_another_model_waits_for_in_progress_transcription_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel();
+        let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
+        let (tx_done_tx, tx_done_rx) = std::sync::mpsc::channel();
+        let b_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_gpu = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let eng_tx = engine.clone();
+        let tx_thread = std::thread::spawn(move || {
+            let _tx_guard = eng_tx.begin_active_transcription().unwrap();
+            eng_tx
+                .ensure_loaded_for_transcription_with("model-a", |_root, id, _gpu| {
+                    a_entered_tx.send(()).unwrap();
+                    a_release_rx.recv().unwrap();
+                    Ok(CachedSttSlot {
+                        model_id: id.to_string(),
+                        backend: ExecutionBackend::DirectML,
+                        model: LoadedSttModel::Stub(None),
+                    })
+                })
+                .unwrap();
+            let guard = eng_tx.slot.lock().unwrap();
+            assert_eq!(guard.as_ref().unwrap().model_id, "model-a");
+            tx_done_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            assert_eq!(guard.as_ref().unwrap().model_id, "model-a");
+        });
+        a_entered_rx.recv().unwrap();
+
+        let PreloadReservation::Start {
+            attempt_id: attempt_b,
+            prefer_gpu: gpu_b,
+        } = engine.reserve_or_join_preload("model-b").unwrap()
+        else {
+            panic!("expected Start reservation for model-b");
+        };
+        let eng_b = engine.clone();
+        let b_started_clone = Arc::clone(&b_started);
+        let b_gpu_clone = Arc::clone(&b_gpu);
+        let b_thread = std::thread::spawn(move || {
+            eng_b.preload_attempt_with("model-b", attempt_b, gpu_b, false, |_root, id, prefer_gpu| {
+                b_started_clone.store(true, Ordering::Release);
+                b_gpu_clone.store(prefer_gpu, Ordering::Release);
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: if prefer_gpu {
+                        ExecutionBackend::DirectML
+                    } else {
+                        ExecutionBackend::Cpu
+                    },
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(
+            !b_started.load(Ordering::Acquire),
+            "background preload B must wait while transcription A is loading"
+        );
+
+        a_release_tx.send(()).unwrap();
+        tx_done_rx.recv().unwrap();
+        tx_thread.join().unwrap();
+
+        let res_b = b_thread.join().unwrap().unwrap();
+        assert_eq!(res_b, ExecutionBackend::DirectML);
+        assert!(b_gpu.load(Ordering::Acquire));
+        assert!(engine.is_loaded("model-b"));
+    }
+
+    #[test]
+    fn cancelled_background_preload_waiting_on_transcription_wakes_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel();
+        let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+
+        let eng_tx = engine.clone();
+        let tx_thread = std::thread::spawn(move || {
+            let _tx_guard = eng_tx.begin_active_transcription().unwrap();
+            eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, id, _gpu| {
+                a_entered_tx.send(()).unwrap();
+                a_release_rx.recv().unwrap();
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+        a_entered_rx.recv().unwrap();
+
+        let PreloadReservation::Start {
+            attempt_id: attempt_b,
+            prefer_gpu: gpu_b,
+        } = engine.reserve_or_join_preload("model-b").unwrap()
+        else {
+            panic!("expected Start reservation for model-b");
+        };
+        let eng_b = engine.clone();
+        let b_thread = std::thread::spawn(move || {
+            let res = eng_b.preload_attempt_with("model-b", attempt_b, gpu_b, false, |_root, id, _gpu| {
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            });
+            let _ = b_done_tx.send(res);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        engine.cancel_preload_attempt(attempt_b);
+
+        let b_res = b_done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("cancelled background preload must wake immediately");
+        assert!(b_res.is_err());
+        b_thread.join().unwrap();
+
+        a_release_tx.send(()).unwrap();
+        assert!(tx_thread.join().unwrap().is_ok());
+        assert!(engine.is_loaded("model-a"));
+    }
+
+    #[test]
+    fn promoting_sleeping_preload_for_transcription_wakes_and_completes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let tx_hold = engine.begin_active_transcription().unwrap();
+        let PreloadReservation::Start {
+            attempt_id,
+            prefer_gpu,
+        } = engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation");
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let eng_bg = engine.clone();
+        let bg_done = done_tx.clone();
+        let bg_thread = std::thread::spawn(move || {
+            let res = eng_bg.preload_attempt_with("model-a", attempt_id, prefer_gpu, false, |_root, id, _gpu| {
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            });
+            let _ = bg_done.send(("bg", res.is_ok()));
+        });
+
+        // Let the background preload sleep on `active_transcriptions > 0`, then promote it
+        // while `tx_hold` is still active so only the promotion wakeup can unblock it.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let eng_tx = engine.clone();
+        let tx_done = done_tx.clone();
+        let tx_thread = std::thread::spawn(move || {
+            let res = eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, _id, _gpu| {
+                panic!("promotion should join existing preload");
+            });
+            let _ = tx_done.send(("tx", res.is_ok()));
+        });
+
+        let first = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("promoted preload must wake promptly");
+        let second = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("promoted transcription waiter must wake promptly");
+        assert!(first.1 && second.1);
+        drop(tx_hold);
+        bg_thread.join().unwrap();
+        tx_thread.join().unwrap();
+        assert!(engine.is_loaded("model-a"));
+    }
+
+    #[test]
+    fn unload_if_prevents_in_flight_transcription_load_from_installing_deleted_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let eng_tx = engine.clone();
+        let tx_thread = std::thread::spawn(move || {
+            eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, id, _gpu| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(CachedSttSlot {
+                    model_id: id.to_string(),
+                    backend: ExecutionBackend::Cpu,
+                    model: LoadedSttModel::Stub(None),
+                })
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        engine.unload_if("model-a");
+        release_tx.send(()).unwrap();
+
+        assert!(tx_thread.join().unwrap().is_err());
+        assert!(!engine.is_loaded("model-a"));
     }
 }

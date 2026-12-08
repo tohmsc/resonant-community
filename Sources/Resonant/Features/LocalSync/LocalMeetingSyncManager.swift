@@ -1546,22 +1546,28 @@ final class LocalMeetingSyncManager {
     @ObservationIgnored private let feedManager: FeedManager
     @ObservationIgnored private let dictionaryStore: DictionaryStore?
     @ObservationIgnored private let identityStore: SyncIdentityStore
+    @ObservationIgnored private let usesDefaultIdentityStore: Bool
     @ObservationIgnored private let tombstoneStore: LocalMeetingSyncTombstoneStore
     @ObservationIgnored private weak var meetingRecorderManager: MeetingRecorderManager?
     @ObservationIgnored private var server: LocalSyncServer?
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var drainTask: Task<Void, Never>?
+    @ObservationIgnored private var identityHydrationTask: Task<Void, Never>?
     @ObservationIgnored private var pairingExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var transcriptionQueue: [UUID] = []
     @ObservationIgnored private var activeOfflineTranscriptionIDs: Set<UUID> = []
     @ObservationIgnored private var transcriptionWorkerTask: Task<Void, Never>?
     @ObservationIgnored private var retryTask: Task<Void, Never>?
     @ObservationIgnored private var localDeviceIDCache: String = "mac"
+    @ObservationIgnored private var hasResolvedLocalDeviceID: Bool = false
+    @ObservationIgnored private var peerListRevision: UInt64 = 0
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     @ObservationIgnored private var isStoppedForClear: Bool = false
     @ObservationIgnored private let mutationSerializer = MeetingMutationSerializer()
     @ObservationIgnored private let pendingPeerDeletionTracker = PendingPeerDeletionTracker()
     @ObservationIgnored var onMeetingDeletedByPeer: (@MainActor (UUID) -> Void)?
+
+    private static let cachedLocalDeviceIDDefaultsKey = "localSync.cachedDeviceID.v1"
 
     private static var isRunningUnderTests: Bool {
         if NSClassFromString("XCTestCase") != nil { return true }
@@ -1580,6 +1586,7 @@ final class LocalMeetingSyncManager {
         identityStore: SyncIdentityStore? = nil,
         tombstoneStore: LocalMeetingSyncTombstoneStore? = nil
     ) {
+        let usesDefaultStore = identityStore == nil
         let resolvedIdentityStore = identityStore ?? SyncIdentityStore(
             storage: Self.isRunningUnderTests
                 ? InMemorySyncSecretStorage()
@@ -1594,12 +1601,91 @@ final class LocalMeetingSyncManager {
         self.dictionaryStore = dictionaryStore
         self.meetingRecorderManager = meetingRecorderManager
         self.identityStore = resolvedIdentityStore
+        self.usesDefaultIdentityStore = usesDefaultStore
         self.tombstoneStore = resolvedTombstoneStore
-        self.pairedPeers = resolvedIdentityStore.pairedPeers()
-        self.lastSyncedAt = pairedPeers.compactMap(\.lastSyncedAt).max()
-        if let identity = try? resolvedIdentityStore.loadOrCreateIdentity(defaultDeviceName: Self.defaultMacName()) {
-            self.localDeviceIDCache = identity.deviceID
+        if usesDefaultStore && Self.isRunningUnderTests {
+            self.pairedPeers = resolvedIdentityStore.pairedPeers()
+            self.lastSyncedAt = pairedPeers.compactMap(\.lastSyncedAt).max()
+            if let identity = try? resolvedIdentityStore.loadOrCreateIdentity(defaultDeviceName: Self.defaultMacName()) {
+                self.localDeviceIDCache = identity.deviceID
+                self.hasResolvedLocalDeviceID = true
+            }
+        } else {
+            if usesDefaultStore,
+               let cachedID = UserDefaults.standard.string(forKey: Self.cachedLocalDeviceIDDefaultsKey),
+               !cachedID.isEmpty {
+                self.localDeviceIDCache = cachedID
+                self.hasResolvedLocalDeviceID = true
+            }
+            let expectedPeerRevision = peerListRevision
+            self.identityHydrationTask = Task { @MainActor [weak self] in
+                let hydrated = await Task.detached(priority: .utility) { () -> ([PairedPeerRecord], LocalDeviceIdentity?) in
+                    let peers = resolvedIdentityStore.pairedPeers()
+                    let loadedIdentity: LocalDeviceIdentity?
+                    do {
+                        loadedIdentity = try resolvedIdentityStore.loadOrCreateIdentity(
+                            defaultDeviceName: Self.defaultMacName()
+                        )
+                    } catch {
+                        loadedIdentity = nil
+                    }
+                    return (peers, loadedIdentity)
+                }.value
+                guard let self else { return }
+                if self.peerListRevision == expectedPeerRevision {
+                    self.pairedPeers = hydrated.0
+                }
+                if let maxSynced = hydrated.0.compactMap(\.lastSyncedAt).max() {
+                    if let existing = self.lastSyncedAt {
+                        self.lastSyncedAt = max(existing, maxSynced)
+                    } else {
+                        self.lastSyncedAt = maxSynced
+                    }
+                }
+                if let identity = hydrated.1 {
+                    self.localDeviceIDCache = identity.deviceID
+                    self.hasResolvedLocalDeviceID = true
+                    if usesDefaultStore {
+                        UserDefaults.standard.set(identity.deviceID, forKey: Self.cachedLocalDeviceIDDefaultsKey)
+                    }
+                }
+                self.notifyStateChanged()
+            }
         }
+    }
+
+    func ensureIdentityHydrated() async {
+        await identityHydrationTask?.value
+        guard !hasResolvedLocalDeviceID else { return }
+        let store = identityStore
+        let useCache = usesDefaultIdentityStore
+        let retryTask = Task { @MainActor [weak self] in
+            let loadedIdentity = await Task.detached(priority: .utility) { () -> LocalDeviceIdentity? in
+                do {
+                    return try store.loadOrCreateIdentity(defaultDeviceName: Self.defaultMacName())
+                } catch {
+                    return nil
+                }
+            }.value
+            guard let self, let identity = loadedIdentity else { return }
+            self.localDeviceIDCache = identity.deviceID
+            self.hasResolvedLocalDeviceID = true
+            if useCache {
+                UserDefaults.standard.set(identity.deviceID, forKey: Self.cachedLocalDeviceIDDefaultsKey)
+            }
+            self.notifyStateChanged()
+        }
+        identityHydrationTask = retryTask
+        await retryTask.value
+    }
+
+    var resolvedOrCachedLocalDeviceID: String? {
+        hasResolvedLocalDeviceID ? localDeviceIDCache : nil
+    }
+
+    func resolvedLocalDeviceID() async -> String? {
+        await ensureIdentityHydrated()
+        return resolvedOrCachedLocalDeviceID
     }
 
     func attachMeetingRecorderManager(_ manager: MeetingRecorderManager?) {
@@ -1814,56 +1900,7 @@ final class LocalMeetingSyncManager {
         lifecycleGeneration &+= 1
         let expectedGeneration = lifecycleGeneration
 
-        let adapter = makeStorageAdapter { [weak self] meetingID in
-            guard let self, self.lifecycleGeneration == expectedGeneration else { return }
-            self.enqueueRemoteTranscription(meetingID: meetingID)
-        }
-
-        let syncServer = LocalSyncServer(
-            identityStore: identityStore,
-            storage: adapter,
-            defaultDeviceName: Self.defaultMacName(),
-            port: 0,
-            advertiseBonjour: true
-        )
-
-        syncServer.onStateChanged = { [weak self] newState in
-            Task { @MainActor [weak self] in
-                guard let self, self.lifecycleGeneration == expectedGeneration, !self.isStoppedForClear else { return }
-                self.handleServerStateChange(newState)
-            }
-        }
-        syncServer.onPeerPaired = { [weak self] peer in
-            Task { @MainActor [weak self] in
-                guard let self, self.lifecycleGeneration == expectedGeneration else { return }
-                self.pairedPeers = self.identityStore.pairedPeers()
-                self.activePairing = nil
-                self.pairingExpiryTask?.cancel()
-                self.pairingExpiryTask = nil
-                self.lastError = nil
-                self.lastSyncSummary = "Paired with \(peer.deviceName)."
-                self.notifyStateChanged()
-            }
-        }
-        syncServer.onSyncCompleted = { [weak self] summary in
-            Task { @MainActor [weak self] in
-                guard let self, self.lifecycleGeneration == expectedGeneration else { return }
-                self.pairedPeers = self.identityStore.pairedPeers()
-                self.lastSyncedAt = summary.completedAt
-                self.lastError = nil
-                let totalChanges = summary.recordsPushed + summary.recordsPulled + summary.dictionaryPushed + summary.dictionaryPulled
-                if totalChanges == 0 && summary.audioFilesPushed == 0 && summary.audioFilesPulled == 0 {
-                    self.lastSyncSummary = "Up to date with \(summary.peerDeviceName)."
-                } else {
-                    self.lastSyncSummary = "Synced with \(summary.peerDeviceName) (\(summary.recordsPushed) sent, \(summary.recordsPulled) received)."
-                }
-                self.scanPendingMobileTranscriptions()
-                self.notifyStateChanged()
-            }
-        }
-
         let previousDrain = drainTask
-        self.server = syncServer
         self.startTask = Task { @MainActor [weak self] in
             defer {
                 if let self, self.lifecycleGeneration == expectedGeneration {
@@ -1871,24 +1908,112 @@ final class LocalMeetingSyncManager {
                 }
             }
             await previousDrain?.value
+            await self?.ensureIdentityHydrated()
             guard !Task.isCancelled,
                   let self,
                   self.lifecycleGeneration == expectedGeneration,
-                  !self.isStoppedForClear else {
-                syncServer.stop()
+                  !self.isStoppedForClear,
+                  self.settingsManager.localPhoneSyncEnabled else {
                 return
             }
+
+            let adapter = self.makeStorageAdapter { [weak self] meetingID in
+                guard let self, self.lifecycleGeneration == expectedGeneration else { return }
+                self.enqueueRemoteTranscription(meetingID: meetingID)
+            }
+            let macName = await Task.detached(priority: .utility) {
+                Self.defaultMacName()
+            }.value
+            guard !Task.isCancelled,
+                  self.lifecycleGeneration == expectedGeneration,
+                  !self.isStoppedForClear,
+                  self.settingsManager.localPhoneSyncEnabled else {
+                return
+            }
+
+            let syncServer = LocalSyncServer(
+                identityStore: self.identityStore,
+                storage: adapter,
+                defaultDeviceName: macName,
+                port: 0,
+                advertiseBonjour: true
+            )
+
+            syncServer.onStateChanged = { [weak self] newState in
+                Task { @MainActor [weak self] in
+                    guard let self, self.lifecycleGeneration == expectedGeneration, !self.isStoppedForClear else { return }
+                    self.handleServerStateChange(newState)
+                }
+            }
+            syncServer.onPeerPaired = { [weak self] peer in
+                Task { @MainActor [weak self] in
+                    guard let self, self.lifecycleGeneration == expectedGeneration else { return }
+                    self.peerListRevision &+= 1
+                    let expectedPeerRevision = self.peerListRevision
+                    let peers = await Task.detached(priority: .utility) { [identityStore = self.identityStore] in
+                        identityStore.pairedPeers()
+                    }.value
+                    guard self.lifecycleGeneration == expectedGeneration else { return }
+                    if self.peerListRevision == expectedPeerRevision {
+                        self.pairedPeers = peers
+                    }
+                    self.activePairing = nil
+                    self.pairingExpiryTask?.cancel()
+                    self.pairingExpiryTask = nil
+                    self.lastError = nil
+                    self.lastSyncSummary = "Paired with \(peer.deviceName)."
+                    self.notifyStateChanged()
+                }
+            }
+            syncServer.onSyncCompleted = { [weak self] summary in
+                Task { @MainActor [weak self] in
+                    guard let self, self.lifecycleGeneration == expectedGeneration else { return }
+                    let expectedPeerRevision = self.peerListRevision
+                    let peers = await Task.detached(priority: .utility) { [identityStore = self.identityStore] in
+                        identityStore.pairedPeers()
+                    }.value
+                    guard self.lifecycleGeneration == expectedGeneration else { return }
+                    if self.peerListRevision == expectedPeerRevision {
+                        self.pairedPeers = peers
+                    }
+                    self.lastSyncedAt = summary.completedAt
+                    self.lastError = nil
+                    let totalChanges = summary.recordsPushed + summary.recordsPulled + summary.dictionaryPushed + summary.dictionaryPulled
+                    if totalChanges == 0 && summary.audioFilesPushed == 0 && summary.audioFilesPulled == 0 {
+                        self.lastSyncSummary = "Up to date with \(summary.peerDeviceName)."
+                    } else {
+                        self.lastSyncSummary = "Synced with \(summary.peerDeviceName) (\(summary.recordsPushed) sent, \(summary.recordsPulled) received)."
+                    }
+                    self.scanPendingMobileTranscriptions()
+                    self.notifyStateChanged()
+                }
+            }
+
+            self.server = syncServer
             do {
                 _ = try await adapter.reconcileStrandedTombstonedMeetings()
                 guard !Task.isCancelled,
                       self.lifecycleGeneration == expectedGeneration,
                       !self.isStoppedForClear else {
                     syncServer.stop()
+                    if self.lifecycleGeneration == expectedGeneration {
+                        self.server = nil
+                    }
                     return
                 }
-                _ = try await syncServer.start()
+                let startOperation = Task.detached(priority: .userInitiated) {
+                    try await syncServer.start()
+                }
+                _ = try await withTaskCancellationHandler {
+                    try await startOperation.value
+                } onCancel: {
+                    startOperation.cancel()
+                }
                 if Task.isCancelled || self.lifecycleGeneration != expectedGeneration || self.isStoppedForClear {
                     await syncServer.stopAndDrain()
+                    if self.lifecycleGeneration == expectedGeneration {
+                        self.server = nil
+                    }
                     return
                 }
                 self.lastError = nil
@@ -1898,6 +2023,7 @@ final class LocalMeetingSyncManager {
                     syncServer.stop()
                     return
                 }
+                self.server = nil
                 self.isRunning = false
                 self.lastError = error.localizedDescription
                 self.notifyStateChanged()
@@ -2007,9 +2133,42 @@ final class LocalMeetingSyncManager {
 
     func unpairDevice(deviceID: String) {
         do {
+            peerListRevision &+= 1
             try identityStore.removePairedPeer(deviceID: deviceID)
             server?.disconnectPeer(deviceID: deviceID)
             pairedPeers = identityStore.pairedPeers()
+            lastError = nil
+            notifyStateChanged()
+        } catch {
+            lastError = error.localizedDescription
+            notifyStateChanged()
+        }
+    }
+
+    func unpairDeviceAsync(deviceID: String) async {
+        await ensureIdentityHydrated()
+        let store = identityStore
+        peerListRevision &+= 1
+        let mutationRevision = peerListRevision
+        do {
+            let updatedPeers = try await Task.detached(priority: .userInitiated) {
+                try store.removePairedPeer(deviceID: deviceID)
+                return store.pairedPeers()
+            }.value
+            server?.disconnectPeer(deviceID: deviceID)
+            if peerListRevision == mutationRevision {
+                peerListRevision &+= 1
+                pairedPeers = updatedPeers
+            } else {
+                let latestRevision = peerListRevision
+                let refreshedPeers = await Task.detached(priority: .utility) {
+                    store.pairedPeers()
+                }.value
+                if peerListRevision == latestRevision {
+                    peerListRevision &+= 1
+                    pairedPeers = refreshedPeers
+                }
+            }
             lastError = nil
             notifyStateChanged()
         } catch {
@@ -2246,7 +2405,7 @@ final class LocalMeetingSyncManager {
         NotificationCenter.default.post(name: .localSyncStateChanged, object: nil)
     }
 
-    private static func defaultMacName() -> String {
+    private nonisolated static func defaultMacName() -> String {
         Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Resonant Mac"
     }
 }

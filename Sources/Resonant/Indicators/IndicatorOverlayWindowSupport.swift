@@ -15,7 +15,56 @@ enum IndicatorOverlayWindowSupport {
     }
 
     nonisolated static var floatingCollectionBehavior: NSWindow.CollectionBehavior {
-        [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle, .canJoinAllApplications]
+    }
+
+    nonisolated static var transientCollectionBehavior: NSWindow.CollectionBehavior {
+        [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle, .canJoinAllApplications]
+    }
+
+    /// Invoked right before any overlay panel is ordered front so the host can
+    /// sync its activation policy before WindowServer evaluates full-screen visibility.
+    static var beforeOverlayPresentation: (@MainActor () -> Void)?
+
+    private static var isForcingSpaceReattach = false
+
+    /// Runs `body` while `presentFloatingPanel` forces already-visible panels
+    /// to order out and back in so they re-attach to the active Space.
+    static func withForcedSpaceReattach(_ body: () -> Void) {
+        let previous = isForcingSpaceReattach
+        isForcingSpaceReattach = true
+        defer { isForcingSpaceReattach = previous }
+        body()
+    }
+
+    /// Configures a floating overlay `NSPanel` for cross-Space and full-screen auxiliary
+    /// visibility. Assigns `level` after `isFloatingPanel = true` because AppKit resets
+    /// the level to `.floating` when enabling floating-panel behavior.
+    static func configureFloatingPanel(
+        _ panel: NSPanel,
+        level: NSWindow.Level = panelWindowLevel,
+        collectionBehavior: NSWindow.CollectionBehavior = floatingCollectionBehavior
+    ) {
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = collectionBehavior
+        panel.level = level
+    }
+
+    /// Presents a floating overlay panel on the active Space without activating the app.
+    static func presentFloatingPanel(
+        _ panel: NSPanel,
+        level: NSWindow.Level = panelWindowLevel,
+        collectionBehavior: NSWindow.CollectionBehavior = floatingCollectionBehavior,
+        forceSpaceReattach: Bool = false
+    ) {
+        beforeOverlayPresentation?()
+        let shouldReattach = panel.isVisible && (forceSpaceReattach || isForcingSpaceReattach || !panel.isOnActiveSpace)
+        if shouldReattach {
+            panel.orderOut(nil)
+        }
+        configureFloatingPanel(panel, level: level, collectionBehavior: collectionBehavior)
+        panel.orderFrontRegardless()
     }
 
     nonisolated static func screenIndex(
@@ -195,5 +244,25 @@ final class IndicatorSpaceTransitionObserver {
                 onTransition()
             }
         }
+    }
+}
+
+/// Resolves the app's `NSApplication.ActivationPolicy` so overlays can appear over
+/// foreign native full-screen Spaces (`.accessory`) while preserving the Dock icon
+/// on normal desktop Spaces when `showInDock` is enabled.
+enum FullScreenActivationPolicy {
+    nonisolated static func desiredPolicy(
+        showInDock: Bool,
+        isParkedInMenuBar: Bool,
+        isAppActive: Bool,
+        isFullScreenAppOnTop: Bool
+    ) -> NSApplication.ActivationPolicy {
+        guard showInDock, !isParkedInMenuBar else {
+            return .accessory
+        }
+        if !isAppActive && isFullScreenAppOnTop {
+            return .accessory
+        }
+        return .regular
     }
 }

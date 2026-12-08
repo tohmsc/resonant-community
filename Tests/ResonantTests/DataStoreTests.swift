@@ -613,4 +613,122 @@ final class DataStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: backupBaseURL!.path + "-shm"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: backupBaseURL!.path + "-wal"))
     }
+
+    @MainActor
+    func testConcurrentSetupCoalescesSingleContainer() async throws {
+        final class SetupGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var openCalls = 0
+            private var didStart = false
+            private var secondEntered = false
+            private var released = false
+            private var startedContinuation: CheckedContinuation<Void, Never>?
+            private var secondEnteredContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuations: [CheckedContinuation<Void, Never>] = []
+
+            var openCallCount: Int {
+                lock.withLock { openCalls }
+            }
+
+            func waitForStart() async {
+                await withCheckedContinuation { continuation in
+                    let resumeNow = lock.withLock { () -> Bool in
+                        if didStart { return true }
+                        startedContinuation = continuation
+                        return false
+                    }
+                    if resumeNow {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func markSecondEntered() {
+                let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    secondEntered = true
+                    let pending = secondEnteredContinuation
+                    secondEnteredContinuation = nil
+                    return pending
+                }
+                continuation?.resume()
+            }
+
+            func waitForSecondEntered() async {
+                await withCheckedContinuation { continuation in
+                    let resumeNow = lock.withLock { () -> Bool in
+                        if secondEntered { return true }
+                        secondEnteredContinuation = continuation
+                        return false
+                    }
+                    if resumeNow {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func recordAndWaitForRelease() async {
+                await withCheckedContinuation { continuation in
+                    let (startToResume, shouldResumeImmediately) = lock.withLock { () -> (CheckedContinuation<Void, Never>?, Bool) in
+                        openCalls += 1
+                        didStart = true
+                        let start = startedContinuation
+                        startedContinuation = nil
+                        if released {
+                            return (start, true)
+                        }
+                        releaseContinuations.append(continuation)
+                        return (start, false)
+                    }
+                    startToResume?.resume()
+                    if shouldResumeImmediately {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func release() {
+                let continuations = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    released = true
+                    let pending = releaseContinuations
+                    releaseContinuations.removeAll()
+                    return pending
+                }
+                for continuation in continuations {
+                    continuation.resume()
+                }
+            }
+        }
+
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("datastore-concurrent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let gate = SetupGate()
+        let store = DataStore(
+            storeURLOverride: tempDirectory.appendingPathComponent("Concurrent.store"),
+            containerOpener: { url in
+                await gate.recordAndWaitForRelease()
+                return try await DataStore.openContainerOffMain(at: url)
+            }
+        )
+        let first = Task { await store.setup() }
+        await gate.waitForStart()
+
+        let second = Task {
+            gate.markSecondEntered()
+            await store.setup()
+        }
+        await gate.waitForSecondEntered()
+        await Task.yield()
+        XCTAssertEqual(gate.openCallCount, 1)
+
+        gate.release()
+        _ = await (first.value, second.value)
+
+        XCTAssertEqual(gate.openCallCount, 1)
+        XCTAssertTrue(store.isReady)
+        XCTAssertNil(store.setupError)
+        XCTAssertNotNil(store.container)
+    }
 }

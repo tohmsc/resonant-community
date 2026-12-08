@@ -22,28 +22,28 @@
       "count": 1
     },
     "react/refs": {
-      "count": 2
+      "count": 3
     },
     "react/set-state-in-effect": {
       "count": 4
     },
     "typescript/consistent-type-assertions": {
-      "count": 9
+      "count": 8
     },
     "typescript/no-floating-promises": {
       "count": 7
     },
     "typescript/no-misused-promises": {
-      "count": 10
+      "count": 8
     },
     "typescript/no-non-null-assertion": {
-      "count": 12
+      "count": 11
     },
     "typescript/no-redundant-type-constituents": {
       "count": 2
     },
     "typescript/no-unnecessary-condition": {
-      "count": 10
+      "count": 9
     },
     "typescript/use-unknown-in-catch-callback-variable": {
       "count": 2
@@ -215,9 +215,6 @@
   },
   "src/components/LanguagePriming.tsx": {
     "complexity": {
-      "count": 1
-    },
-    "typescript/consistent-type-assertions": {
       "count": 1
     }
   },
@@ -854,16 +851,13 @@
   },
   "src/screens/SpeechModels.tsx": {
     "complexity": {
-      "count": 3
+      "count": 2
     },
     "max-lines": {
       "count": 1
     },
     "react/preserve-manual-memoization": {
       "count": 3
-    },
-    "react/set-state-in-effect": {
-      "count": 1
     },
     "typescript/no-misused-promises": {
       "count": 1

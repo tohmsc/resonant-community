@@ -721,6 +721,7 @@ extension WebUIBridge {
                 throw BridgeError(errorDescription: "Meeting not found.")
             }
             let previousAliases = entry.speakerAliases
+            let sourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
             let didChangeFolder = try Self.applyMeetingUpdate(
                 entry: entry,
                 params: params,
@@ -728,7 +729,7 @@ extension WebUIBridge {
                 dataStore: appState.dataStore,
                 ledger: .shared,
                 orgStore: .shared,
-                sourceDeviceID: appState.localMeetingSyncManager.localDeviceID
+                sourceDeviceID: sourceDeviceID
             )
             appState.notifyMemorySourceUpdated(type: .meeting, id: entry.id)
             appState.feedManager.refreshMeeting(entry)
@@ -780,7 +781,7 @@ extension WebUIBridge {
             entry.actionItems = items
             entry.enhancedNotes = md
             entry.syncUpdatedAt = Date()
-            entry.sourceDeviceID = appState.localMeetingSyncManager.localDeviceID
+            entry.sourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
             _ = appState.dataStore.saveChanges()
             appState.notifyMemorySourceUpdated(type: .meeting, id: entry.id)
             appState.feedManager.refreshMeeting(entry)
@@ -829,7 +830,7 @@ extension WebUIBridge {
             }
             entry.speakerAliases = nextAliases
             entry.syncUpdatedAt = Date()
-            entry.sourceDeviceID = appState.localMeetingSyncManager.localDeviceID
+            entry.sourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
             _ = appState.dataStore.saveChanges()
 
             if let path = Self.nonEmpty(entry.markdownPath) {
@@ -908,7 +909,7 @@ extension WebUIBridge {
             panel.allowedContentTypes = [.audio, .mpeg4Audio, .mp3, .wav, .aiff]
             panel.allowsMultipleSelection = false
             panel.canChooseDirectories = false
-            guard panel.runModal() == .OK, let url = panel.url else {
+            guard let url = try await presentFilePanel(panel) else {
                 return OK(ok: false)
             }
             guard let manager = appState.meetingRecorderManager else {

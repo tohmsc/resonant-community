@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import type { FullSettings } from "../bridge";
 import { Icons } from "./Icons";
 import { SettingsRow, SettingsSection } from "./SettingsLayout";
-import { languageLabel, normalizePrimedLanguages } from "../modelRecommend";
+import { languageLabel, normalizeLanguage, normalizePrimedLanguages } from "../modelRecommend";
 import { byPlatform, modShortcut } from "../platform";
 
 // Settings › Dictation and Settings › Speech Models › Languages.
@@ -13,9 +13,28 @@ import { byPlatform, modShortcut } from "../platform";
 
 /** Every language a dictation can be locked to, in the order the menus list them. */
 export const LANGUAGE_CODES = [
-  "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "fi", "pl", "cs", "el", "hu", "ro", "tr", "ru",
+  "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "fi", "pl", "cs", "sk", "sl", "hr", "bs",
+  "bg", "et", "lt", "lv", "mt", "el", "hu", "ro", "tr", "ru", "uk", "be", "sr",
   "ar", "hi", "ja", "ko", "zh", "yue", "th", "vi", "id", "ms", "fil", "fa", "mk",
 ] as const;
+
+type ModelWithLanguages = { supportedLanguages?: readonly string[] };
+
+/** Menu language codes: baseline `LANGUAGE_CODES` plus any extra codes reported by registered models. */
+export function availableLanguageCodes(models?: readonly ModelWithLanguages[] | null): string[] {
+  const seen = new Set<string>(LANGUAGE_CODES);
+  const extras: string[] = [];
+  for (const model of models ?? []) {
+    for (const raw of model.supportedLanguages ?? []) {
+      const code = normalizeLanguage(raw);
+      if (code === "auto" || seen.has(code)) continue;
+      seen.add(code);
+      extras.push(code);
+    }
+  }
+  extras.sort((a, b) => languageLabel(a).localeCompare(languageLabel(b)));
+  return [...LANGUAGE_CODES, ...extras];
+}
 
 type LangSettings = Pick<FullSettings, "transcriptionLanguage" | "primedLanguages">;
 export type LanguagePatch = { transcriptionLanguage?: string; primedLanguages?: string[] };
@@ -47,6 +66,7 @@ export function nextDictationChoices(s: LangSettings | null): string[] {
 function LanguageSelect({
   label,
   value,
+  options,
   exclude,
   disabled,
   noneLabel,
@@ -54,16 +74,20 @@ function LanguageSelect({
 }: {
   label: string;
   value: string;
+  options: readonly string[];
   exclude?: string;
   disabled?: boolean;
   noneLabel: string;
   onChange: (code: string) => void;
 }) {
-  const codes: string[] = LANGUAGE_CODES.filter((c) => c !== exclude);
-  if (value && !codes.includes(value)) codes.unshift(value);
+  const normalizedValue = value ? normalizeLanguage(value) : "";
+  const selectedValue = normalizedValue === "auto" ? "" : normalizedValue;
+  const normalizedExclude = exclude ? normalizeLanguage(exclude) : undefined;
+  const codes: string[] = options.filter((c) => c !== normalizedExclude);
+  if (selectedValue && !codes.includes(selectedValue)) codes.unshift(selectedValue);
   return (
     <span className="set-select-wrap">
-      <select className="set-select" aria-label={label} disabled={disabled} value={value} onChange={(e) => onChange(e.target.value)}>
+      <select className="set-select" aria-label={label} disabled={disabled} value={selectedValue} onChange={(e) => onChange(e.target.value)}>
         <option value="">{noneLabel}</option>
         {codes.map((c) => <option key={c} value={c}>{languageLabel(c)}</option>)}
       </select>
@@ -76,6 +100,7 @@ function LanguageSelect({
 export function LanguagePrimingSection({
   s,
   onUpdate,
+  models,
   title = "Languages",
   description = "Prime up to two languages you switch between. Models and warnings then cover both.",
   warning,
@@ -83,6 +108,8 @@ export function LanguagePrimingSection({
 }: {
   s: LangSettings | null;
   onUpdate: (patch: LanguagePatch) => void;
+  /** Registered models whose `supportedLanguages` should also appear in the pickers. */
+  models?: readonly ModelWithLanguages[] | null;
   title?: string;
   description?: ReactNode;
   /** A mismatch between the model in use and these languages. */
@@ -90,8 +117,9 @@ export function LanguagePrimingSection({
   /** Extra rows under the slots (Speech Models puts its setup here). */
   footer?: ReactNode;
 }) {
+  const languageCodes = availableLanguageCodes(models);
   const primed = normalizePrimedLanguages(s?.primedLanguages);
-  const active = (s?.transcriptionLanguage ?? "auto").trim().toLowerCase() || "auto";
+  const active = normalizeLanguage(s?.transcriptionLanguage);
   const [first = "", second = ""] = primed;
   const setPrimed = (next: string[]) => onUpdate(primedLanguagesPatch(s, next));
   const quickHint = byPlatform(
@@ -127,9 +155,9 @@ export function LanguagePrimingSection({
                 key={code}
                 type="button"
                 className="set-seg-btn"
-                aria-pressed={active === code}
+                aria-pressed={active === normalizeLanguage(code)}
                 disabled={!s}
-                onClick={() => { if (active !== code) onUpdate({ transcriptionLanguage: code }); }}
+                onClick={() => { if (active !== normalizeLanguage(code)) onUpdate({ transcriptionLanguage: code }); }}
               >
                 {code === "auto" ? "Auto" : languageLabel(code)}
               </button>
@@ -147,10 +175,10 @@ export function LanguagePrimingSection({
               onChange={(e) => onUpdate({ transcriptionLanguage: e.target.value })}
             >
               <option value="auto">Auto-detect</option>
-              {!LANGUAGE_CODES.includes(active as (typeof LANGUAGE_CODES)[number]) && active !== "auto" && (
+              {!languageCodes.includes(active) && active !== "auto" && (
                 <option value={active}>{languageLabel(active)}</option>
               )}
-              {LANGUAGE_CODES.map((c) => <option key={c} value={c}>{languageLabel(c)}</option>)}
+              {languageCodes.map((c) => <option key={c} value={c}>{languageLabel(c)}</option>)}
             </select>
             <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
           </span>
@@ -164,6 +192,7 @@ export function LanguagePrimingSection({
         <LanguageSelect
           label="Primary language"
           value={first}
+          options={languageCodes}
           exclude={second || undefined}
           disabled={!s}
           noneLabel="None"
@@ -184,6 +213,7 @@ export function LanguagePrimingSection({
         <LanguageSelect
           label="Secondary language"
           value={second}
+          options={languageCodes}
           exclude={first || undefined}
           disabled={!s || !first}
           noneLabel={first ? "Add a language…" : "None"}

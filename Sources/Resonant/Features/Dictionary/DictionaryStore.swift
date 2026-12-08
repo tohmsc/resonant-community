@@ -820,6 +820,12 @@ final class DictionaryStore {
         Array(words.values).sorted { $0.spoken.localizedCaseInsensitiveCompare($1.spoken) == .orderedAscending }
     }
 
+    /// Unsorted dictionary entries for callers that do not require display
+    /// ordering, avoiding main-actor ICU collation at launch (APPLE-IOS-14A).
+    var unsortedWords: [DictionaryWord] {
+        Array(words.values)
+    }
+
     /// Whether the dictionary currently vetoes this exact case-only written
     /// form. Personalization consults this when creating a new word-casing
     /// preference, covering the suppress-first / learn-later ordering.
@@ -890,6 +896,12 @@ final class DictionaryStore {
 
     func workspaceSnapshot() -> [WorkspaceWord] {
         allWords.map(WorkspaceWord.init(word:))
+    }
+
+    /// Unsorted copy for off-main export sorting so ICU collation never blocks
+    /// `@MainActor` (APPLE-IOS-14A / APPLE-IOS-14R).
+    func unsortedWorkspaceSnapshot() -> [WorkspaceWord] {
+        words.values.map(WorkspaceWord.init(word:))
     }
 
     func mergeWorkspaceWords(_ workspaceWords: [WorkspaceWord]) {

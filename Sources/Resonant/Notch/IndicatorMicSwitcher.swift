@@ -491,7 +491,10 @@ final class MicSwitcherPopoverController {
         if !isPresented {
             isPresented = true
             panel.alphaValue = 1
-            panel.orderFrontRegardless()
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: IndicatorOverlayWindowSupport.calloutWindowLevel
+            )
         }
     }
 
@@ -558,10 +561,11 @@ final class MicSwitcherPopoverController {
             backing: .buffered,
             defer: false
         )
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: IndicatorOverlayWindowSupport.calloutWindowLevel
+        )
         panel.ignoresMouseEvents = false
-        panel.hidesOnDeactivate = false
         panel.sharingType = .none
         panel.backgroundColor = .clear
         panel.isOpaque = false

@@ -73,5 +73,23 @@ final class MeetingCompanionFullScreenTests: XCTestCase {
                 screenFrame: screen
             )
         )
+        // Notched MacBook native full-screen fills below the camera housing while Dock takes space.
+        XCTAssertTrue(
+            FullScreenFrontmostDetector.isWindowFrameFullScreen(
+                CGRect(x: 0, y: 0, width: 1512, height: 944),
+                screenFrame: screen,
+                safeAreaTopInset: 38,
+                visibleFrame: CGRect(x: 0, y: 74, width: 1512, height: 870)
+            )
+        )
+        // Auto-hidden Dock maximized desktop window on a notched MacBook fills visibleFrame and is not full-screen.
+        XCTAssertFalse(
+            FullScreenFrontmostDetector.isWindowFrameFullScreen(
+                CGRect(x: 0, y: 0, width: 1512, height: 944),
+                screenFrame: screen,
+                safeAreaTopInset: 38,
+                visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 944)
+            )
+        )
     }
 }

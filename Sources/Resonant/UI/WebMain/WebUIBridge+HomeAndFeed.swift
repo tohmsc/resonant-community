@@ -199,8 +199,7 @@ extension WebUIBridge {
             let p = try BridgeParams.decode(ItemParams.self, from: params)
             return await deleteItem(rawId: p.id, appState: appState)
         case .appExportDiagnostics:
-            let sent = NSApp.sendAction(#selector(AppDelegate.exportDiagnosticReport), to: nil, from: nil)
-            return OK(ok: sent)
+            return try await exportDiagnostics(appState: appState)
         case .appOpenCommunity:
             return OK(ok: NSWorkspace.shared.open(AppRuntime.communityURL))
         case .appReady:
@@ -230,7 +229,7 @@ extension WebUIBridge {
             webView?.window?.performZoom(nil)
             return OK(ok: true)
         case .importSources:
-            return appState.externalImporter.statuses()
+            return await appState.externalImporter.statuses()
         case .importRun:
             let p = try BridgeParams.decode(ImportRunParams.self, from: params)
             guard let raw = p.source, let source = ExternalImportSource(rawValue: raw) else {
@@ -442,7 +441,7 @@ extension WebUIBridge {
         )
         var pending: [(meeting: MeetingEntry, previousUpdatedAt: Date?, previousSourceDeviceID: String?)] = []
         let autoFileTimestamp = Date()
-        let autoFileSourceDeviceID = appState.localMeetingSyncManager.localDeviceID
+        let autoFileSourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
         let filed = await Self.finalizeHomeSnapshot(
             &snapshot,
             dataStore: store,

@@ -197,7 +197,11 @@ final class CursorPasteHintController {
         anchoredToIndicator = anchorsToIndicator ? indicatorAnchorProvider?() : nil
         positionPanel(at: NSEvent.mouseLocation)
         panel.alphaValue = 0
-        panel.orderFrontRegardless()
+        IndicatorOverlayWindowSupport.presentFloatingPanel(
+            panel,
+            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3),
+            collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+        )
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
@@ -242,7 +246,11 @@ final class CursorPasteHintController {
         self.panel = panel
         positionPanel(at: NSEvent.mouseLocation)
         panel.alphaValue = 0
-        panel.orderFrontRegardless()
+        IndicatorOverlayWindowSupport.presentFloatingPanel(
+            panel,
+            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3),
+            collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+        )
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
@@ -315,13 +323,16 @@ final class CursorPasteHintController {
             backing: .buffered,
             defer: false
         )
-        panel.level              = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3),
+            collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+        )
         panel.backgroundColor    = .clear
         panel.isOpaque           = false
         panel.hasShadow          = false
         panel.ignoresMouseEvents = true
         panel.tabbingMode        = .disallowed
-        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
         panel.sharingType        = .none
         panel.contentView        = host
         return panel
@@ -341,14 +352,16 @@ final class CursorPasteHintController {
             backing: .buffered,
             defer: false
         )
-        panel.level              = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3),
+            collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+        )
         panel.backgroundColor    = .clear
         panel.isOpaque           = false
         panel.hasShadow          = false
         panel.ignoresMouseEvents = false
-        panel.hidesOnDeactivate  = false
         panel.tabbingMode        = .disallowed
-        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
         panel.sharingType        = .none
         panel.contentView        = host
         return panel

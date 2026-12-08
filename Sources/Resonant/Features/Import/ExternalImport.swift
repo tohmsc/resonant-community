@@ -19,7 +19,7 @@ enum ExternalImportSource: String, CaseIterable, Sendable {
     case wisprFlow, fireflies, granola, zoomLocal, aquaVoice
 }
 
-struct ExternalImportSourceStatus: Encodable, Equatable {
+struct ExternalImportSourceStatus: Encodable, Equatable, Sendable {
     let id: String
     let name: String
     /// "dictations" | "meetings"
@@ -371,45 +371,47 @@ final class ExternalImporter {
 
     init(appState: AppState) { self.appState = appState }
 
-    func statuses() -> [ExternalImportSourceStatus] {
-        let fm = FileManager.default
-        let wisprCount = WisprFlowReader.count()
-        let granolaInstalled = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.granola.app") != nil
-            || fm.fileExists(atPath: fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Granola").path)
-        let zoom = ZoomLocalRecordings.scan()
-        let done = ImportLedger().keys()
-        let zoomNew = zoom.filter { !done.contains($0.key) }.count
-        return [
-            ExternalImportSourceStatus(
-                id: ExternalImportSource.zoomLocal.rawValue, name: "Zoom recordings", kind: "meetings",
-                available: !zoom.isEmpty,
-                detail: zoom.isEmpty ? "No local recordings found"
-                    : "\(zoom.count) on this Mac\(zoomNew < zoom.count ? ", \(zoomNew) new" : ""), transcribed here",
-                needsKey: false, bundleId: "us.zoom.xos"
-            ),
-            ExternalImportSourceStatus(
-                id: ExternalImportSource.wisprFlow.rawValue, name: "Wispr Flow", kind: "dictations",
-                available: wisprCount != nil,
-                detail: wisprCount.map { "\($0.formatted()) dictations on this Mac" } ?? "Not found on this Mac",
-                needsKey: false, bundleId: WisprFlowReader.bundleId
-            ),
-            ExternalImportSourceStatus(
-                id: ExternalImportSource.aquaVoice.rawValue, name: "Aqua Voice", kind: "dictations",
-                available: true, detail: "Dictation history",
-                needsKey: true, bundleId: nil
-            ),
-            ExternalImportSourceStatus(
-                id: ExternalImportSource.fireflies.rawValue, name: "Fireflies", kind: "meetings",
-                available: true, detail: "Meetings and transcripts",
-                needsKey: true, bundleId: nil
-            ),
-            ExternalImportSourceStatus(
-                id: ExternalImportSource.granola.rawValue, name: "Granola", kind: "meetings",
-                available: true,
-                detail: "Notes, summaries and transcripts",
-                needsKey: true, bundleId: granolaInstalled ? "com.granola.app" : nil
-            ),
-        ]
+    func statuses() async -> [ExternalImportSourceStatus] {
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let wisprCount = WisprFlowReader.count()
+            let granolaInstalled = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.granola.app") != nil
+                || fm.fileExists(atPath: fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Granola").path)
+            let zoom = ZoomLocalRecordings.scan()
+            let done = ImportLedger().keys()
+            let zoomNew = zoom.filter { !done.contains($0.key) }.count
+            return [
+                ExternalImportSourceStatus(
+                    id: ExternalImportSource.zoomLocal.rawValue, name: "Zoom recordings", kind: "meetings",
+                    available: !zoom.isEmpty,
+                    detail: zoom.isEmpty ? "No local recordings found"
+                        : "\(zoom.count) on this Mac\(zoomNew < zoom.count ? ", \(zoomNew) new" : ""), transcribed here",
+                    needsKey: false, bundleId: "us.zoom.xos"
+                ),
+                ExternalImportSourceStatus(
+                    id: ExternalImportSource.wisprFlow.rawValue, name: "Wispr Flow", kind: "dictations",
+                    available: wisprCount != nil,
+                    detail: wisprCount.map { "\($0.formatted()) dictations on this Mac" } ?? "Not found on this Mac",
+                    needsKey: false, bundleId: WisprFlowReader.bundleId
+                ),
+                ExternalImportSourceStatus(
+                    id: ExternalImportSource.aquaVoice.rawValue, name: "Aqua Voice", kind: "dictations",
+                    available: true, detail: "Dictation history",
+                    needsKey: true, bundleId: nil
+                ),
+                ExternalImportSourceStatus(
+                    id: ExternalImportSource.fireflies.rawValue, name: "Fireflies", kind: "meetings",
+                    available: true, detail: "Meetings and transcripts",
+                    needsKey: true, bundleId: nil
+                ),
+                ExternalImportSourceStatus(
+                    id: ExternalImportSource.granola.rawValue, name: "Granola", kind: "meetings",
+                    available: true,
+                    detail: "Notes, summaries and transcripts",
+                    needsKey: true, bundleId: granolaInstalled ? "com.granola.app" : nil
+                ),
+            ]
+        }.value
     }
 
     func run(_ source: ExternalImportSource, apiKey: String?, progress: @escaping ExternalImportProgressHandler = { _ in }) async throws -> ExternalImportResult {
@@ -523,8 +525,9 @@ final class ExternalImporter {
             throw ExternalImportError.unavailable("Finish the meeting you’re recording, then import your Zoom recordings.")
         }
         let ledger = ImportLedger()
-        let all = ZoomLocalRecordings.scan()
-        let done = ledger.keys()
+        let (all, done) = await Task.detached(priority: .userInitiated) {
+            (ZoomLocalRecordings.scan(), ledger.keys())
+        }.value
         let fresh = all.filter { !done.contains($0.key) }
         var imported = 0, failed = 0
         for (index, recording) in fresh.enumerated() {
@@ -540,7 +543,10 @@ final class ExternalImporter {
             )
             guard let ok = await gate.write({ await manager.importAudioFile(url: recording.audioURL, captureContext: context) }) else { break }
             if ok {
-                ledger.add(recording.key)
+                let key = recording.key
+                await Task.detached(priority: .utility) {
+                    ledger.add(key)
+                }.value
                 imported += 1
             } else {
                 failed += 1
@@ -565,7 +571,10 @@ final class ExternalImporter {
             map: { $0.externalID ?? "" }
         ).filter { $0.hasPrefix(prefix) })
         let fresh = rows.filter { !existing.contains(prefix + $0.id) }
-        let names = appNames(for: Set(fresh.compactMap(\.app)))
+        let bundleIDs = Set(fresh.compactMap(\.app))
+        let names = await Task.detached(priority: .utility) {
+            Self.appNames(for: bundleIDs)
+        }.value
         var imported = 0
         for chunk in stride(from: 0, to: fresh.count, by: 500).map({ Array(fresh[$0..<min($0 + 500, fresh.count)]) }) {
             guard let inserted = await gate.write({ await dataStore.performBackgroundWrite { context in
@@ -807,7 +816,7 @@ final class ExternalImporter {
     }
 
     /// "com.tinyspeck.slackmacgap" → "Slack", from the installed app.
-    private static func appNames(for bundleIds: Set<String>) -> [String: String] {
+    private nonisolated static func appNames(for bundleIds: Set<String>) -> [String: String] {
         var out: [String: String] = [:]
         for id in bundleIds {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {

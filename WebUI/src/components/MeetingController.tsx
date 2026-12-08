@@ -35,13 +35,13 @@ export function MeetingController({
   onOpenMeetings,
   audioRecording = false,
   audioSource = null,
-  audioStartedAt = null,
+  audioStartedAt = null, onError,
 }: {
   onOpenMeetings?: () => void;
   /** Dictation/memo/command capture state from home.snapshot + recording.changed. */
   audioRecording?: boolean;
   audioSource?: AudioSource | null;
-  audioStartedAt?: string | null;
+  audioStartedAt?: string | null; onError?: (message: string) => void;
 }) {
   const { data, busy, actionError, now, recording, focus, focusStatus, record, continueMeeting, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
   const [open, setOpen] = useState(() => new URLSearchParams(location.search).get("meetings") === "open");
@@ -323,7 +323,7 @@ export function MeetingController({
                   {!recording && !processing && !winError && <button className="btn g sm" onClick={() => { setOpen(false); void record(); }} disabled={busy}><span className="mc-rec small" />Record meeting</button>}
                   {!recording && !memoOn && <button className="btn g sm" onClick={() => { setOpen(false); void startMemo(); }} disabled={memoBusy || audioRecording}><Icons.memo />Record memo</button>}
                   {memoOn && <button className="btn g sm" onClick={() => { setOpen(false); void stopMemo(); }} disabled={memoBusy}><span className="mp-sq" />Stop memo</button>}
-                  {!recording && <button className="btn g sm" onClick={() => { setOpen(false); void call("meetings.importAudio"); }} disabled={busy}>Import audio…</button>}
+                  {!recording && <button className="btn g sm" onClick={() => { setOpen(false); void call("meetings.importAudio").catch((e: unknown) => { const msg = e instanceof Error ? e.message : String(e); if (onError) onError(msg); else setMemoError(msg); }); }} disabled={busy}>Import audio…</button>}
                 </span>
                 {onOpenMeetings && <button className="btn g sm" onClick={() => { setOpen(false); onOpenMeetings(); }}>All meetings<Icons.chev /></button>}
               </div>

@@ -217,11 +217,10 @@ extension WebUIBridge {
             if appState.modelRegistry.active?.id != id {
                 appState.modelRegistry.select(id: id, persistSelection: true)
             }
-            let registry = appState.modelRegistry
-            Task { @MainActor in
-                try? await registry.prepareActive(source: .settings)
-            }
-            return modelsSnapshot(appState: appState)
+            _ = appState.modelRegistry.ensureActivePreparationStarted(source: .settings)
+            let snap = modelsSnapshot(appState: appState)
+            push("models.changed", payload: snap)
+            return snap
 
         case "models.deleteDictation":
             let id = try BridgeParams.decode(ModelIDParams.self, from: params, errorDescription: "models.deleteDictation needs id").id
@@ -586,7 +585,7 @@ extension WebUIBridge {
                 isDownloaded: isDownloaded,
                 isDownloading: isDownloadingThis,
                 downloadProgress: progress,
-                sharesMemory: kind == .parakeet,
+                sharesMemory: kind == .parakeet || kind == .parakeetUltra || kind == .cohere2Nano || kind == .cohere2,
                 unavailableReason: unavailableReason,
                 note: kind == .cohere
                     ? "Uses your macOS system locale (falls back to English when unsupported)."

@@ -209,10 +209,22 @@ final class AppleNotesSyncManagerTests: XCTestCase {
         private(set) var upsertCalls: [UpsertCall] = []
         private(set) var openNoteCalls: [(noteID: String?, meetingID: UUID)] = []
         private(set) var openFolderCalls: [String] = []
+        private(set) var syncPermissionChecks = 0
+        private(set) var asyncPermissionChecks = 0
         private var counter = 0
 
         func checkPermission() -> AppleNotesPermissionStatus {
-            lock.withLock { permission }
+            lock.withLock {
+                syncPermissionChecks += 1
+                return permission
+            }
+        }
+
+        func checkPermissionAsync() async -> AppleNotesPermissionStatus {
+            lock.withLock {
+                asyncPermissionChecks += 1
+                return permission
+            }
         }
 
         func listAccounts() async throws -> [String] {
@@ -490,6 +502,35 @@ final class AppleNotesSyncManagerTests: XCTestCase {
             XCTAssertEqual(report.created, 0)
             let saved = await store.record(for: id)
             XCTAssertEqual(saved?.appleNoteID, "x-coredata://relinked/\(id.uuidString)")
+        }
+    }
+
+    func testRefreshAndSyncUseAsyncPermissionCheckOffMainActor() async {
+        await withRestoredAppleNotesSettings { settings in
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("apple-notes-async-perm-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            let store = AppleNotesSyncStore(fileURL: tempURL)
+            let transport = MockAppleNotesTransport()
+            transport.permission = .authorized
+            let manager = AppleNotesSyncManager(
+                settingsManager: settings,
+                store: store,
+                transport: transport,
+                loadAllSnapshots: { _ in [] },
+                loadSingleSnapshot: { _, _ in nil }
+            )
+
+            await manager.refreshStatus(queryAccountsIfAuthorized: true)
+            _ = await manager.syncAllMeetings()
+
+            XCTAssertEqual(transport.syncPermissionChecks, 0)
+            XCTAssertEqual(transport.asyncPermissionChecks, 3)
+
+            let liveStatus = await LiveAppleNotesAutomationClient().checkPermissionAsync()
+            let validStatuses: [AppleNotesPermissionStatus] = [.authorized, .notDetermined, .denied, .notesNotRunning]
+            XCTAssertTrue(validStatuses.contains(liveStatus))
         }
     }
 }

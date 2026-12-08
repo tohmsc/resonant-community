@@ -303,6 +303,7 @@ final class NotchWindowManager {
                 panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
                 panel.alphaValue = 0
                 if !isHiddenForMissionControl {
+                    IndicatorOverlayWindowSupport.beforeOverlayPresentation?()
                     panel.orderFrontRegardless()
                 }
             } else if shouldRetractWhenIdle {
@@ -310,6 +311,7 @@ final class NotchWindowManager {
                 panel.alphaValue = 1
                 panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
                 if !isHiddenForMissionControl {
+                    IndicatorOverlayWindowSupport.beforeOverlayPresentation?()
                     panel.orderFrontRegardless()
                 }
                 let normalFrame = panelFrame(screen: screen, size: size)
@@ -323,6 +325,7 @@ final class NotchWindowManager {
                 panel.alphaValue = 1
                 panel.setFrame(panelFrame(screen: screen, size: size), display: true, animate: false)
                 if !isHiddenForMissionControl {
+                    IndicatorOverlayWindowSupport.beforeOverlayPresentation?()
                     panel.orderFrontRegardless()
                 }
             }
@@ -369,13 +372,16 @@ final class NotchWindowManager {
             backing: .buffered,
             defer: false
         )
-        panel.level             = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3),
+            collectionBehavior: [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .canJoinAllApplications]
+        )
         panel.backgroundColor   = .clear
         panel.isOpaque          = false
         panel.hasShadow         = false
         panel.ignoresMouseEvents = false
         panel.tabbingMode       = .disallowed
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         panel.sharingType       = usesDevelopmentScreenshotMode ? .readOnly : .none  // visible to screenshots only in dev debug builds
         return panel
     }
@@ -754,6 +760,7 @@ final class NotchWindowManager {
             FloatingTooltipPresenter.shared.hideAll()
             panel.orderOut(nil)
         } else if !isNotchOverlaySuppressed {
+            IndicatorOverlayWindowSupport.beforeOverlayPresentation?()
             panel.orderFrontRegardless()
         }
     }

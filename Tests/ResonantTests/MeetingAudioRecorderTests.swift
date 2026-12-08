@@ -216,4 +216,45 @@ final class MeetingAudioRecorderTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: activeStem.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphanStem.path))
     }
+
+    @MainActor
+    func testSweepOrphanedMeetingAudioDirectoryOffMainRemovesOrphans() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audio-sweep-async-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let activeID = UUID()
+        let orphanID = UUID()
+        let activeStem = dir.appendingPathComponent("\(activeID.uuidString.lowercased())-system.wav")
+        let orphanStem = dir.appendingPathComponent("\(orphanID.uuidString.lowercased())-mic.wav")
+        try Data("active".utf8).write(to: activeStem)
+        try Data("orphan".utf8).write(to: orphanStem)
+
+        await MeetingRecorderManager.sweepOrphanedMeetingAudioDirectoryOffMain(
+            excludingActiveSessionID: activeID,
+            audioRootDirectory: dir
+        )
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeStem.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanStem.path))
+    }
+
+    @MainActor
+    func testSweepOrphanedMeetingAudioDirectoryOffMainAbortsWhenGuardReturnsFalse() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audio-sweep-abort-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let orphanStem = dir.appendingPathComponent("\(UUID().uuidString.lowercased())-mic.wav")
+        try Data("new-session".utf8).write(to: orphanStem)
+
+        await MeetingRecorderManager.sweepOrphanedMeetingAudioDirectoryOffMain(
+            audioRootDirectory: dir,
+            shouldDeleteAudioCandidates: { false }
+        )
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanStem.path))
+    }
 }

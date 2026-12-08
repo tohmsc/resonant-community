@@ -1,4 +1,5 @@
 import CTranscribe
+import FluidAudio
 import XCTest
 @testable import Resonant
 
@@ -405,6 +406,211 @@ final class CohereTranscribe2AdapterTests: XCTestCase {
         XCTAssertFalse(WebUIBridge.meetingBackendDescription(.cohere2).isEmpty)
         XCTAssertFalse(ProGating.isProOnlyMeetingBackend(.cohere2Nano))
         XCTAssertFalse(ProGating.isProOnlyMeetingBackend(.cohere2))
+
+        let snapshot = WebUIBridge.makeModelsSnapshot(
+            registry: registry,
+            activeMeetingBackend: .cohere2Nano,
+            isMeetingRecording: false,
+            meetingDownloadingKind: nil,
+            meetingDownloadProgress: 0,
+            meetingDownloadError: nil,
+            roomSpeakerDownloaded: false,
+            roomSpeakerDownloading: false,
+            roomSpeakerProgress: 0,
+            roomSpeakerError: nil,
+            recordingSpeakerDownloaded: false,
+            recordingSpeakerDownloading: false,
+            recordingSpeakerProgress: 0,
+            recordingSpeakerError: nil
+        )
+        let meetingByID = Dictionary(uniqueKeysWithValues: snapshot.meeting.map { ($0.id, $0) })
+        XCTAssertEqual(meetingByID["cohere2Nano"]?.sharesMemory, true)
+        XCTAssertEqual(meetingByID["cohere2"]?.sharesMemory, true)
+        XCTAssertEqual(meetingByID["parakeet"]?.sharesMemory, true)
+        XCTAssertEqual(meetingByID["qwen3"]?.sharesMemory, false)
+
+        #if arch(arm64)
+        if #available(macOS 15, *) {
+            XCTAssertTrue(ids.contains("cohere-transcribe-2-nano-ane"))
+        }
+        #endif
+    }
+
+    func testResolvedTranscriptStyleHonorsFillerAndFalseStartToggles() {
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedTranscriptStyle(
+                removeFillersEnabled: true,
+                removeFalseStartsEnabled: true
+            ),
+            .clean
+        )
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedTranscriptStyle(
+                removeFillersEnabled: false,
+                removeFalseStartsEnabled: true
+            ),
+            .verbatim
+        )
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedTranscriptStyle(
+                removeFillersEnabled: true,
+                removeFalseStartsEnabled: false
+            ),
+            .verbatim
+        )
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedTranscriptStyle(
+                removeFillersEnabled: false,
+                removeFalseStartsEnabled: false
+            ),
+            .verbatim
+        )
+    }
+
+    func testLivePreviewCapabilityForCohere2Variants() {
+        let nano = CohereTranscribe2Adapter(variant: .nano)
+        let large = CohereTranscribe2Adapter(variant: .large)
+
+        XCTAssertTrue(nano.supportsLivePreview)
+        XCTAssertFalse(large.supportsLivePreview)
+        // Unloaded adapters must never start loads/downloads for preview.
+        XCTAssertNil(nano.makePreviewDecoder(language: "auto"))
+        XCTAssertNil(large.makePreviewDecoder(language: "auto"))
+    }
+
+    func testFluidAudio0186CohereCoreMLVariantsAndPrompting() {
+        let legacy = CohereTranscribeAdapter(variant: .march2026)
+        let nanoANE = CohereTranscribeAdapter(variant: .transcribe2NanoANE)
+
+        XCTAssertEqual(legacy.id, "cohere-transcribe-q8")
+        XCTAssertFalse(legacy.supportsAutoLanguageDetection)
+        XCTAssertEqual(legacy.variant.cohereModel, .transcribeMarch2026)
+        XCTAssertEqual(legacy.variant.repo, .cohereTranscribeCoreml)
+        XCTAssertTrue(legacy.variant.needsRootVocabWorkaround)
+
+        XCTAssertEqual(nanoANE.id, "cohere-transcribe-2-nano-ane")
+        XCTAssertTrue(nanoANE.supportsAutoLanguageDetection)
+        XCTAssertEqual(nanoANE.variant.cohereModel, .transcribe2Nano)
+        XCTAssertEqual(nanoANE.variant.repo, .cohereTranscribe2NanoCoreml)
+        XCTAssertFalse(nanoANE.variant.needsRootVocabWorkaround)
+        XCTAssertEqual(nanoANE.supportedLanguageCodes.count, 14)
+        XCTAssertEqual(nanoANE.downloadSizeBytes, 530_000_000)
+
+        // Legacy 03-2026 always resolves to a concrete language (no auto-detect).
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLLanguage(
+                for: .march2026,
+                language: "auto",
+                durationSeconds: 8.0,
+                primedLanguages: []
+            ),
+            .english
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLLanguage(
+                for: .march2026,
+                language: "auto",
+                durationSeconds: 8.0,
+                primedLanguages: ["de"]
+            ),
+            .german
+        )
+
+        // 2.0 Nano ANE auto-detects >= 4 s and primes single supported language < 4 s.
+        XCTAssertNil(
+            CohereTranscribeAdapter.resolvedCoreMLLanguage(
+                for: .transcribe2NanoANE,
+                language: "auto",
+                durationSeconds: 5.0,
+                primedLanguages: ["fr"]
+            )
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLLanguage(
+                for: .transcribe2NanoANE,
+                language: "auto",
+                durationSeconds: 2.0,
+                primedLanguages: ["fr"]
+            ),
+            .french
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLLanguage(
+                for: .transcribe2NanoANE,
+                language: "ja-JP",
+                durationSeconds: 8.0,
+                primedLanguages: []
+            ),
+            .japanese
+        )
+
+        // Transcript mode resolution: Nano ANE honors toggles; 03-2026 stays verbatim.
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLTranscriptMode(
+                for: .transcribe2NanoANE,
+                removeFillersEnabled: true,
+                removeFalseStartsEnabled: true
+            ),
+            .clean
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLTranscriptMode(
+                for: .transcribe2NanoANE,
+                removeFillersEnabled: false,
+                removeFalseStartsEnabled: true
+            ),
+            .verbatim
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLTranscriptMode(
+                for: .march2026,
+                removeFillersEnabled: true,
+                removeFalseStartsEnabled: true
+            ),
+            .verbatim
+        )
+
+        // Auto mode with primed ja/zh uses pause-aligned chunking to avoid sliding-window drops.
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLChunkingMode(resolvedLanguage: nil, primedLanguages: ["en", "ja"]),
+            .pauseAligned()
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLChunkingMode(resolvedLanguage: nil, primedLanguages: ["zh-CN"]),
+            .pauseAligned()
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLChunkingMode(resolvedLanguage: nil, primedLanguages: ["en", "de"]),
+            .automatic
+        )
+        XCTAssertEqual(
+            CohereTranscribeAdapter.resolvedCoreMLChunkingMode(resolvedLanguage: .japanese, primedLanguages: ["ja"]),
+            .automatic
+        )
+    }
+
+    func testDictationPreviewTranscriptHandlesCJKRollingWindowsWithoutStraySpaces() {
+        var preview = DictationPreviewTranscript()
+        let first = preview.update(
+            tokens: [
+                TranscriptTokenTiming(token: "今", startTime: 0.2, endTime: 0.5),
+                TranscriptTokenTiming(token: "日", startTime: 0.6, endTime: 0.9),
+                TranscriptTokenTiming(token: "は", startTime: 1.0, endTime: 1.3),
+            ],
+            windowStart: 0.0
+        )
+        XCTAssertEqual(first, "今日は")
+
+        // Next rolling window starts at 0.8 s: "今" and "日" confirm, "は" overlaps, "良い" is new.
+        let second = preview.update(
+            tokens: [
+                TranscriptTokenTiming(token: "は", startTime: 0.2, endTime: 0.5),
+                TranscriptTokenTiming(token: "良", startTime: 0.6, endTime: 0.9),
+                TranscriptTokenTiming(token: "い", startTime: 1.0, endTime: 1.3),
+            ],
+            windowStart: 0.8
+        )
+        XCTAssertEqual(second, "今日は良い")
     }
 
     func testCTranscribeFFISmoke() {
@@ -436,5 +642,12 @@ final class CohereTranscribe2AdapterTests: XCTestCase {
         var word = transcribe_word()
         transcribe_word_init(&word)
         XCTAssertEqual(word.struct_size, UInt64(transcribe_abi_struct_size(TRANSCRIBE_ABI_WORD)))
+    }
+
+    func testPreservesVerifiedDownloadOnLoadTimeout() {
+        XCTAssertTrue(CohereTranscribe2Adapter(variant: .nano).preservesVerifiedDownloadOnLoadTimeout)
+        XCTAssertTrue(CohereTranscribe2Adapter(variant: .large).preservesVerifiedDownloadOnLoadTimeout)
+        XCTAssertTrue(CohereTranscribeAdapter(variant: .transcribe2NanoANE).preservesVerifiedDownloadOnLoadTimeout)
+        XCTAssertFalse(CohereTranscribeAdapter(variant: .march2026).preservesVerifiedDownloadOnLoadTimeout)
     }
 }

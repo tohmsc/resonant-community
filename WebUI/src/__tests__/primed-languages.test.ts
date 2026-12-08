@@ -12,7 +12,14 @@ import {
   recommendDictationModels,
   recommendMeetingModel,
 } from "../modelRecommend";
-import { LanguagePrimingSection, nextDictationChoices, primedLanguagesPatch, primedSummary } from "../components/LanguagePriming";
+import {
+  availableLanguageCodes,
+  LANGUAGE_CODES,
+  LanguagePrimingSection,
+  nextDictationChoices,
+  primedLanguagesPatch,
+  primedSummary,
+} from "../components/LanguagePriming";
 
 // Primed languages: you prime up to two languages you switch between (English
 // and German, say). Recommendations then need a model that covers both, an
@@ -188,5 +195,45 @@ describe("primed language settings", () => {
     );
     expect(html).toContain("mdl-tag mismatch");
     expect(html).toContain("only understands English");
+  });
+
+  it("includes Ukrainian and all supported European languages in the pickers and merges model-reported codes", () => {
+    for (const code of ["uk", "bg", "et", "hr", "lt", "lv", "mt", "sk", "sl", "be", "bs", "sr"]) {
+      expect(LANGUAGE_CODES).toContain(code);
+    }
+    const merged = availableLanguageCodes([
+      { supportedLanguages: ["en", "uk", "ca", "is", "auto", "UK"] },
+    ]);
+    expect(merged).toContain("uk");
+    expect(merged).toContain("ca");
+    expect(merged).toContain("is");
+    expect(merged).not.toContain("auto");
+    expect(merged.filter((c) => c === "uk")).toHaveLength(1);
+
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "auto", primedLanguages: [] },
+        models: [{ supportedLanguages: ["uk", "ca"] }],
+        onUpdate: () => {},
+      }),
+    );
+    expect(html).toContain('<option value="uk">Ukrainian</option>');
+    expect(html).toContain('<option value="ca">Catalan</option>');
+
+    const regionalHtml = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "uk-UA", primedLanguages: [] },
+        onUpdate: () => {},
+      }),
+    );
+    expect(regionalHtml.match(/>Ukrainian</g)?.length).toBe(3);
+    const regionalPrimedHtml = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "uk-UA", primedLanguages: ["uk-UA"] },
+        onUpdate: () => {},
+      }),
+    );
+    const secondarySelect = regionalPrimedHtml.match(/aria-label="Secondary language"[\s\S]*?<\/select>/)?.[0] ?? "";
+    expect(secondarySelect).not.toContain('value="uk"');
   });
 });

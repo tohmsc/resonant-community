@@ -4,7 +4,7 @@ import os
 
 /// Wraps FluidAudio's Parakeet v3-family models (CoreML / Apple Neural Engine):
 /// Parakeet TDT v3, Parakeet Ultra, and Underdog Bark 3.0 Clean.
-final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecked Sendable {
+final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSupporting, @unchecked Sendable {
 
     enum Variant: Sendable, Equatable {
         case parakeetV3
@@ -426,6 +426,10 @@ final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecke
         )
     }
 
+    func makePreviewDecoder(language _: String?) -> DictationLivePreviewController.Decode? {
+        makePreviewDecoder()
+    }
+
     /// A separate decoder state with the same loaded Core ML model objects.
     /// Never loads/downloads weights or invokes vocabulary recovery for preview.
     func makePreviewDecoder() -> DictationLivePreviewController.Decode? {
@@ -443,12 +447,12 @@ final class FluidAudioAdapter: Transcriber, VocabularyBoostSupporting, @unchecke
     }
 
     func unload() {
-        let generation = lock.withLock { () -> UInt64 in
-            asrManager = nil
-            loadedModels = nil
+        let (releaseHandle, generation) = lock.withLock { () -> (TranscriberAudioSupport.OffMainReleaseHandle?, UInt64) in
+            let handle = TranscriberAudioSupport.detachForOffMainRelease(&asrManager, &loadedModels)
             sharedRegistrationGeneration &+= 1
-            return sharedRegistrationGeneration
+            return (handle, sharedRegistrationGeneration)
         }
+        TranscriberAudioSupport.releaseOffMain(releaseHandle)
         if variant == .parakeetV3 {
             Task { await MeetingSharedModelStore.shared.registerDictationParakeetModels(nil, generation: generation) }
         } else if variant == .parakeetUltra {

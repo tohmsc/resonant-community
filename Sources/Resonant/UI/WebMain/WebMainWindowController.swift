@@ -227,6 +227,16 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         bridge?.setVisible(true)
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard window?.isVisible == true, window?.occlusionState.contains(.visible) == true else { return }
+        bridge?.refreshIfMissedPushWhileHidden()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard window?.isVisible == true, window?.occlusionState.contains(.visible) == true else { return }
+        bridge?.refreshIfMissedPushWhileHidden()
+    }
+
     // MARK: Window chrome
 
     static var windowCornerRadiusPx: Int {

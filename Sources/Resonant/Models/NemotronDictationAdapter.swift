@@ -95,7 +95,12 @@ final class NemotronDictationAdapter: StreamingDictationTranscriber, @unchecked 
         }
         try Task.checkCancellation()
     }
-    func unload() { lock.withLock { engine = nil } }
+    func unload() {
+        let releaseHandle = lock.withLock {
+            TranscriberAudioSupport.detachForOffMainRelease(&engine)
+        }
+        TranscriberAudioSupport.releaseOffMain(releaseHandle)
+    }
     func purgeDownloadedModel() {
         unload()
         try? FileManager.default.removeItem(at: Self.directory)

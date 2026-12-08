@@ -132,15 +132,18 @@ final class CursorMemoryWhisperPresenter {
             backing: .buffered,
             defer: false
         )
+        let whisperLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: whisperLevel,
+            collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+        )
         panel.allowsUnconstrainedFrame = true
-        panel.level              = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
         panel.backgroundColor    = .clear
         panel.isOpaque           = false
         panel.hasShadow          = false
         panel.ignoresMouseEvents = false
-        panel.hidesOnDeactivate  = false
         panel.tabbingMode        = .disallowed
-        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
         panel.sharingType        = .none
         panel.contentView        = host
         panel.setFrame(panelFrame, display: false)
@@ -149,7 +152,11 @@ final class CursorMemoryWhisperPresenter {
         whisperModel = model
         whisperPromptID = promptID
         capsuleCenter = CGPoint(x: capsuleFrame.midX, y: capsuleFrame.midY)
-        panel.orderFrontRegardless()
+        IndicatorOverlayWindowSupport.presentFloatingPanel(
+            panel,
+            level: whisperLevel,
+            collectionBehavior: IndicatorOverlayWindowSupport.transientCollectionBehavior
+        )
         // The capsule swells in on the next runloop turn, once it is on screen.
         Task { @MainActor in model.isOut = true }
 

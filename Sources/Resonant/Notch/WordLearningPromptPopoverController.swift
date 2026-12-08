@@ -437,8 +437,11 @@ final class WordLearningPromptPopoverController {
             }
             panel.alphaValue = 1
         }
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
+        if !panel.isVisible || !panel.isOnActiveSpace {
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: IndicatorOverlayWindowSupport.calloutWindowLevel
+            )
         }
     }
 
@@ -575,14 +578,15 @@ final class WordLearningPromptPopoverController {
             backing: .buffered,
             defer: false
         )
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 1)
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: IndicatorOverlayWindowSupport.calloutWindowLevel
+        )
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = false
-        panel.hidesOnDeactivate = false
         panel.tabbingMode = .disallowed
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.sharingType = .none
 
         let host = FirstMouseHostingView(rootView: initialView)

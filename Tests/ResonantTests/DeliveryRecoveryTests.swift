@@ -570,4 +570,132 @@ final class DeliveryRecoveryTests: XCTestCase {
             XCTAssertNil(manager.recoveryClipboardHoldRemaining)
         }
     }
+
+    func testRefreshPendingDeliveryRecoveryAsyncLoadsNewestUndismissedID() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("delivery-recovery-async-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await store.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] },
+                lidStateProvider: { false },
+                observeHardware: false
+            ),
+            dataStore: store
+        )
+
+        let olderID = UUID()
+        let newerID = UUID()
+        let dismissedID = UUID()
+        let older = DictationEntry(
+            id: olderID,
+            text: "Older dictation",
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            wordCount: 2,
+            duration: 1,
+            mode: .dictation,
+            date: Date(timeIntervalSince1970: 1_750_000_000)
+        )
+        older.deliveryRecoveryDismissed = false
+        let newer = DictationEntry(
+            id: newerID,
+            text: "Newer dictation",
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            wordCount: 2,
+            duration: 1,
+            mode: .dictation,
+            date: Date(timeIntervalSince1970: 1_750_000_100)
+        )
+        newer.deliveryRecoveryDismissed = false
+        let dismissed = DictationEntry(
+            id: dismissedID,
+            text: "Dismissed dictation",
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            wordCount: 2,
+            duration: 1,
+            mode: .dictation,
+            date: Date(timeIntervalSince1970: 1_750_000_200)
+        )
+        dismissed.deliveryRecoveryDismissed = true
+        _ = await store.save(older)
+        _ = await store.save(newer)
+        _ = await store.save(dismissed)
+
+        await appState.refreshPendingDeliveryRecoveryAsync()
+        XCTAssertEqual(appState.pendingDeliveryRecoveryID, newerID)
+
+        // Newer explicit update invalidates an in-flight async refresh.
+        final class RefreshGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var startedContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<UUID?, Never>?
+            private var didStart = false
+            private var pendingReturnID: UUID?
+
+            func waitForStart() async {
+                await withCheckedContinuation { continuation in
+                    let shouldResumeImmediately = lock.withLock { () -> Bool in
+                        if didStart { return true }
+                        startedContinuation = continuation
+                        return false
+                    }
+                    if shouldResumeImmediately {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func waitForRelease() async -> UUID? {
+                await withCheckedContinuation { continuation in
+                    let (toResume, earlyReturn) = lock.withLock { () -> (CheckedContinuation<Void, Never>?, UUID??) in
+                        didStart = true
+                        let start = startedContinuation
+                        startedContinuation = nil
+                        if let pending = pendingReturnID {
+                            pendingReturnID = nil
+                            return (start, .some(pending))
+                        }
+                        releaseContinuation = continuation
+                        return (start, nil)
+                    }
+                    toResume?.resume()
+                    if let earlyReturn {
+                        continuation.resume(returning: earlyReturn)
+                    }
+                }
+            }
+
+            func release(returning id: UUID?) {
+                let continuation = lock.withLock { () -> CheckedContinuation<UUID?, Never>? in
+                    if let release = releaseContinuation {
+                        releaseContinuation = nil
+                        return release
+                    }
+                    pendingReturnID = id
+                    return nil
+                }
+                continuation?.resume(returning: id)
+            }
+        }
+
+        let gate = RefreshGate()
+        let overrideID = UUID()
+        let refreshTask = Task {
+            await appState.refreshPendingDeliveryRecoveryAsync {
+                await gate.waitForRelease()
+            }
+        }
+        await gate.waitForStart()
+        appState.pendingDeliveryRecoveryID = overrideID
+        gate.release(returning: newerID)
+        await refreshTask.value
+        XCTAssertEqual(appState.pendingDeliveryRecoveryID, overrideID)
+    }
 }

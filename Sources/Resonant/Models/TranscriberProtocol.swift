@@ -59,6 +59,9 @@ protocol Transcriber: AnyObject, Sendable {
     /// Whether URL transcription remains bounded-memory for long recordings.
     /// Backends that decode the whole file before inference must keep this false.
     var supportsDiskBackedURLTranscription: Bool { get }
+    /// Whether verified on-disk weights (e.g. SHA-256 checked single GGUF files)
+    /// should be kept rather than purged and re-downloaded after a load timeout.
+    var preservesVerifiedDownloadOnLoadTimeout: Bool { get }
 
     func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws
     func load() async throws
@@ -82,6 +85,17 @@ protocol Transcriber: AnyObject, Sendable {
     func prewarm(language: String?) async
 }
 
+/// Non-streaming transcribers that can decode rolling audio windows cheaply enough
+/// to drive `DictationLivePreviewController` and Live Field Streaming.
+protocol LivePreviewCapableTranscriber: Transcriber {
+    var supportsLivePreview: Bool { get }
+    func makePreviewDecoder(language: String?) -> DictationLivePreviewController.Decode?
+}
+
+extension LivePreviewCapableTranscriber {
+    var supportsLivePreview: Bool { true }
+}
+
 // MARK: - Detailed transcription (token timings)
 
 /// One decoded token with its audio-frame timing. Drives pause-based
@@ -103,6 +117,7 @@ struct DetailedTranscription: Sendable {
 
 extension Transcriber {
     var supportsDiskBackedURLTranscription: Bool { false }
+    var preservesVerifiedDownloadOnLoadTimeout: Bool { false }
 
     /// Backends that do not expose token timings get a lossless plain-text
     /// compatibility wrapper. These are protocol requirements (not extension-only
@@ -130,6 +145,11 @@ extension Transcriber {
     /// disk-space precheck demand only the *remaining* download, so a retry
     /// after a partial fetch isn't refused for space the files already occupy.
     var onDiskCacheBytes: Int64 { 0 }
+
+    /// True when the adapter holds in-memory or ref-counted resources that
+    /// `ModelRegistry.unloadUnusedModels()` should release, even if a handle
+    /// became unusable after a backend failure.
+    var hasHeldResources: Bool { isLoaded }
 }
 
 // MARK: - Errors
@@ -351,5 +371,76 @@ enum TranscriberAudioSupport {
         let leadingPaddingSampleCount: Int
         let trailingPaddingSampleCount: Int
         let preparedSamples: [Float]
+    }
+
+    private final class OffMainReleaseBox {
+        let values: [Any]
+        init(_ values: [Any]) { self.values = values }
+    }
+
+    /// Opaque retained ownership token transferred to a utility queue so the
+    /// final reference release never occurs on `@MainActor` (APPLE-IOS-14G).
+    struct OffMainReleaseHandle: Sendable {
+        fileprivate let address: UInt
+    }
+
+    private static func makeOffMainReleaseHandle(_ values: [Any]) -> OffMainReleaseHandle? {
+        guard !values.isEmpty else { return nil }
+        let pointer = Unmanaged.passRetained(OffMainReleaseBox(values)).toOpaque()
+        return OffMainReleaseHandle(address: UInt(bitPattern: pointer))
+    }
+
+    static func detachForOffMainRelease<A>(_ first: inout A?) -> OffMainReleaseHandle? {
+        var captured: [Any] = []
+        if let value = first {
+            captured.append(value)
+            first = nil
+        }
+        return makeOffMainReleaseHandle(captured)
+    }
+
+    static func detachForOffMainRelease<A, B>(_ first: inout A?, _ second: inout B?) -> OffMainReleaseHandle? {
+        var captured: [Any] = []
+        if let value = first {
+            captured.append(value)
+            first = nil
+        }
+        if let value = second {
+            captured.append(value)
+            second = nil
+        }
+        return makeOffMainReleaseHandle(captured)
+    }
+
+    /// Releases a previously detached `OffMainReleaseHandle` on a background utility queue
+    /// so Core ML or native runtime teardown cannot block `@MainActor` (APPLE-IOS-14G).
+    static func releaseOffMain(_ handle: OffMainReleaseHandle?) {
+        guard let handle else { return }
+        DispatchQueue.global(qos: .utility).async {
+            if let pointer = UnsafeRawPointer(bitPattern: handle.address) {
+                Unmanaged<OffMainReleaseBox>.fromOpaque(pointer).release()
+            }
+        }
+    }
+
+    static func isUnrecoverableEmptyAudioError(_ error: Error) -> Bool {
+        if case TranscriberError.transcriptionFailed(let message) = error {
+            return message == "Audio too short" || message == "Audio contained no usable samples"
+        }
+        if case Qwen3AsrError.generationFailed(let message) = error {
+            return message.localizedCaseInsensitiveContains("audio too short")
+        }
+        return false
+    }
+
+    /// Confirms an audio file genuinely lacks usable speech samples rather than
+    /// failing transiently inside a decoder (APPLE-IOS-Q5).
+    static func audioFileContainsNoUsableSpeechSamples(at audioURL: URL) -> Bool {
+        do {
+            _ = try preparedInput(from: audioURL)
+            return false
+        } catch {
+            return isUnrecoverableEmptyAudioError(error)
+        }
     }
 }

@@ -141,9 +141,10 @@ final class GlassCircleController {
             placePanelAtStoredPosition()
         }
         if let panel, panel.isVisible {
-            panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
-            panel.level = BottomDictationPillController.panelWindowLevel
-            panel.orderFrontRegardless()
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: BottomDictationPillController.panelWindowLevel
+            )
         }
         syncCommandReplyPanel()
         refreshFullscreenVisibility()
@@ -489,10 +490,11 @@ final class GlassCircleController {
             placePanelAtStoredPosition()
         }
 
-        if !panel.isVisible {
-            panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
-            panel.level = BottomDictationPillController.panelWindowLevel
-            panel.orderFrontRegardless()
+        if !panel.isVisible || !panel.isOnActiveSpace {
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: BottomDictationPillController.panelWindowLevel
+            )
         }
         spaceObserver.start(
             onTransition: { [weak self] in self?.repositionForDisplayChange() },
@@ -616,15 +618,15 @@ final class GlassCircleController {
             backing: .buffered,
             defer: false
         )
-        panel.isFloatingPanel = true
-        panel.level = BottomDictationPillController.panelWindowLevel
-        panel.hidesOnDeactivate = false
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: BottomDictationPillController.panelWindowLevel
+        )
         panel.isReleasedWhenClosed = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
         panel.sharingType = .none
-        panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
         panel.animationBehavior = .none
         panel.ignoresMouseEvents = true
 
@@ -1459,15 +1461,15 @@ final class GlassCircleController {
                 backing: .buffered,
                 defer: false
             )
-            p.isFloatingPanel = true
-            p.level = IndicatorOverlayWindowSupport.calloutWindowLevel
-            p.hidesOnDeactivate = false
+            IndicatorOverlayWindowSupport.configureFloatingPanel(
+                p,
+                level: IndicatorOverlayWindowSupport.calloutWindowLevel
+            )
             p.isReleasedWhenClosed = false
             p.backgroundColor = .clear
             p.isOpaque = false
             p.hasShadow = false
             p.sharingType = .none
-            p.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
             let h = FirstMouseHostingView(rootView: card)
             p.contentView = h
             replyPanel = p
@@ -1494,8 +1496,11 @@ final class GlassCircleController {
             height: ceil(fitted.height)
         )
         panel.setFrame(frame, display: true)
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
+        if !panel.isVisible || !panel.isOnActiveSpace {
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: IndicatorOverlayWindowSupport.calloutWindowLevel
+            )
         }
     }
 

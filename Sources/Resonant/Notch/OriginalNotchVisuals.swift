@@ -1649,7 +1649,10 @@ final class FloatingTooltipPresenter {
         // Tooltips appear at once: no open delay, no fade-in (enforced by scripts/check_repo_invariants.py).
         if isNewPresentation {
             panel.alphaValue = 1
-            panel.orderFrontRegardless()
+            IndicatorOverlayWindowSupport.presentFloatingPanel(
+                panel,
+                level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 2)
+            )
         } else if panel.alphaValue != 1 {
             panel.alphaValue = 1
         }
@@ -1696,10 +1699,11 @@ final class FloatingTooltipPresenter {
             backing: .buffered,
             defer: false
         )
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 2)
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        IndicatorOverlayWindowSupport.configureFloatingPanel(
+            panel,
+            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 2)
+        )
         panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
         panel.sharingType = .none
         panel.backgroundColor = .clear
         panel.isOpaque = false

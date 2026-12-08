@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { call, type DictationModel, type FullSettings, type MeetingModel } from "../bridge";
+import { call, type DictationModel, type FullSettings, type MeetingModel, type ModelsSnapshot } from "../bridge";
 import { Icons } from "../components/Icons";
 import { byNewest, combinedDownloadMB, formatReleased, releasedOn } from "../modelCatalog";
 import {
@@ -359,6 +359,97 @@ function meetingRow(m: MeetingModel, best: boolean, lang: string, primed: string
   );
 }
 
+export type RecommendedSetupState = { dict: string | null; meet: string | null };
+
+export type RecommendedSetupAction =
+  | { kind: "wait" }
+  | { kind: "clear" }
+  | { kind: "advanceToMeeting" }
+  | { kind: "markDictBusy" }
+  | { kind: "markMeetBusy" }
+  | { kind: "runMeeting"; method: "models.selectMeeting" | "models.downloadMeeting"; id: string; step: string };
+
+function isDictationSetupCancelled(d: DictationModel, dictSawBusy: boolean): boolean {
+  if (!d.isActive) return true;
+  if (d.error && !d.isDownloading) return true;
+  return dictSawBusy && !d.isDownloaded;
+}
+
+function resolveRecommendedDictationStep(
+  dictId: string,
+  models: ModelsSnapshot,
+  dictSawBusy: boolean,
+): RecommendedSetupAction {
+  const d = models.dictation.find((x) => x.id === dictId);
+  if (!d) return { kind: "clear" };
+  if (d.isDownloading) return { kind: "markDictBusy" };
+  if (isDictationSetupCancelled(d, dictSawBusy)) return { kind: "clear" };
+  if (models.isDictationBusy) return { kind: "wait" };
+  return d.isDownloaded ? { kind: "advanceToMeeting" } : { kind: "wait" };
+}
+
+function isMeetingSetupTerminal(m: MeetingModel, sent: string | null): boolean {
+  if (m.unavailableReason) return true;
+  if (m.isActive && m.isDownloaded) return true;
+  return Boolean(m.error && sent && !m.isDownloading);
+}
+
+function nextMeetingCommand(
+  m: MeetingModel,
+): Extract<RecommendedSetupAction, { kind: "runMeeting" }> {
+  return {
+    kind: "runMeeting",
+    method: m.isDownloaded ? "models.selectMeeting" : "models.downloadMeeting",
+    id: m.id,
+    step: `${m.isDownloaded ? "select" : "download"}:${m.id}`,
+  };
+}
+
+function resolveSentOrNextMeetingStep(
+  m: MeetingModel,
+  meetSawBusy: boolean,
+  sent: string | null,
+): RecommendedSetupAction {
+  const next = nextMeetingCommand(m);
+  if (sent !== next.step) return next;
+  if (next.step.startsWith("select:") || (meetSawBusy && !m.isDownloaded)) {
+    return { kind: "clear" };
+  }
+  return { kind: "wait" };
+}
+
+function isAnyTransferBusy(models: ModelsSnapshot): boolean {
+  return models.isMeetingDownloading || models.isDictationBusy;
+}
+
+function resolveRecommendedMeetingStep(
+  meetId: string | null,
+  models: ModelsSnapshot,
+  meetSawBusy: boolean,
+  sent: string | null,
+): RecommendedSetupAction {
+  const m = meetId ? models.meeting.find((x) => x.id === meetId) : null;
+  if (!m || isMeetingSetupTerminal(m, sent)) return { kind: "clear" };
+  if (m.isDownloading) return { kind: "markMeetBusy" };
+  if (isAnyTransferBusy(models)) return { kind: "wait" };
+  if (m.isDownloaded && models.isMeetingRecording) return { kind: "wait" };
+  return resolveSentOrNextMeetingStep(m, meetSawBusy, sent);
+}
+
+/** Pure next-step resolver for the "Use recommended" setup controller so
+ *  cancelled, failed, or externally switched installs never leave the button
+ *  stuck in "Setting up…". */
+export function resolveRecommendedSetupStep(
+  setup: RecommendedSetupState,
+  models: ModelsSnapshot,
+  state: { dictSawBusy: boolean; meetSawBusy: boolean; sent: string | null },
+): RecommendedSetupAction {
+  if (setup.dict) {
+    return resolveRecommendedDictationStep(setup.dict, models, state.dictSawBusy);
+  }
+  return resolveRecommendedMeetingStep(setup.meet, models, state.meetSawBusy, state.sent);
+}
+
 // ── the screen ────────────────────────────────────────────────────────────
 
 export function SpeechModelsScreen({ onBack, onOpenLanguages }: {
@@ -373,9 +464,11 @@ export function SpeechModelsScreen({ onBack, onOpenLanguages }: {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   /** "Use recommended" in progress: the models it still has to put in place,
    *  dictation first, then meetings. */
-  const [setup, setSetup] = useState<{ dict: string | null; meet: string | null } | null>(null);
+  const [setup, setSetup] = useState<RecommendedSetupState | null>(null);
   /** The last meeting command the setup sent, so each is sent once. */
   const sent = useRef<string | null>(null);
+  const dictSawBusy = useRef(false);
+  const meetSawBusy = useRef(false);
 
   const loadSettings = useCallback(() => {
     call("settings.full")
@@ -409,25 +502,36 @@ export function SpeechModelsScreen({ onBack, onOpenLanguages }: {
   // can share one set of weights and Swift runs one download at a time.
   useEffect(() => {
     if (!setup || !models || pending !== null) return;
-    if (setup.dict) {
-      const d = models.dictation.find((x) => x.id === setup.dict);
-      if (!d || (d.error && !d.isDownloading)) { setSetup(null); return; }
-      if (d.isActive && d.isDownloaded && !d.isDownloading && !models.isDictationBusy) setSetup({ ...setup, dict: null });
-      return;
-    }
-    const m = setup.meet ? models.meeting.find((x) => x.id === setup.meet) : null;
-    if (!m || m.unavailableReason) { setSetup(null); return; }
-    if (m.isActive && m.isDownloaded) { setSetup(null); return; }
-    if (m.error && sent.current && !m.isDownloading) { setSetup(null); return; }
-    if (m.isDownloading || models.isMeetingDownloading || models.isDictationBusy) return;
-    const step = m.isDownloaded ? `select:${m.id}` : `download:${m.id}`;
-    if (sent.current === step) return;
-    // Switching waits for the recording to end; the setup stays queued until then.
-    if (m.isDownloaded && models.isMeetingRecording) return;
-    sent.current = step;
-    void run(m.isDownloaded ? "models.selectMeeting" : "models.downloadMeeting", m.id).then((ok) => {
-      if (!ok) setSetup(null);
+    const action = resolveRecommendedSetupStep(setup, models, {
+      dictSawBusy: dictSawBusy.current,
+      meetSawBusy: meetSawBusy.current,
+      sent: sent.current,
     });
+    switch (action.kind) {
+      case "clear":
+        setSetup(null);
+        break;
+      case "markDictBusy":
+        dictSawBusy.current = true;
+        break;
+      case "advanceToMeeting":
+        meetSawBusy.current = false;
+        sent.current = null;
+        setSetup({ ...setup, dict: null });
+        break;
+      case "markMeetBusy":
+        meetSawBusy.current = true;
+        break;
+      case "runMeeting":
+        meetSawBusy.current = false;
+        sent.current = action.step;
+        void run(action.method, action.id).then((ok) => {
+          if (!ok) setSetup(null);
+        });
+        break;
+      case "wait":
+        break;
+    }
   }, [setup, models, pending, run]);
 
   const pickDictation = useCallback((id: string) => {
@@ -443,6 +547,8 @@ export function SpeechModelsScreen({ onBack, onOpenLanguages }: {
   const applyRecommended = useCallback(() => {
     if (!dictRec && !meetRec) return;
     sent.current = null;
+    dictSawBusy.current = false;
+    meetSawBusy.current = false;
     setSetup({ dict: needsDict && dictRec ? dictRec.model.id : null, meet: needsMeet && meetRec ? meetRec.model.id : null });
     if (needsDict && dictRec) {
       const d = dictRec.model;

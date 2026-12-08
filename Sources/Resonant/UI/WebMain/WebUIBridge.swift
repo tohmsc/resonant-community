@@ -35,6 +35,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     /// Queued deep-link route until the main web page finishes `app.ready`.
     var pendingNavigation: WebNavigationRoute?
     var isWebReady = false
+    private(set) var missedPushWhileWindowHidden = false
 
     /// The in-flight sign-in, so closing the window or "Cancel" stops it.
     /// `nonisolated(unsafe)`: only set on the main actor; `deinit` (nonisolated)
@@ -53,7 +54,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     var onboardingSession = OnboardingSessionState()
     private var lastInsightsViewTrackedAt: Date?
     private static let insightsViewDebounceSeconds: TimeInterval = 60
-
+    var presentFilePanelHandler: (@MainActor (NSSavePanel, NSWindow?) async -> FilePanelOutcome)?
     // Mutated only on the main actor; read by the nonisolated `deinit` to
     // invalidate timers and remove observers if the bridge is released
     // without `tearDown()`.
@@ -300,6 +301,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         onReady = nil
         pendingNavigation = nil
         isWebReady = false
+        missedPushWhileWindowHidden = false
     }
 
     private func stopAuxiliaryCaptureAndPolling() {
@@ -553,6 +555,9 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     /// Brings a visible page up to date after it was hidden or re-shown.
     func refreshAll() {
         guard lifecycle.isVisible, let appState else { return }
+        if webView?.window?.isVisible == true {
+            missedPushWhileWindowHidden = false
+        }
         let topics = lifecycle.activeTopics
         if topics.contains(.feed) { push("feed.changed", payload: nil) }
         if topics.contains(.meetings) { push("meeting.changed", payload: nil) }
@@ -684,9 +689,20 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         let mode: String
     }
 
+    /// Replays live state if an earlier push occurred while the host window was hidden or unattached.
+    func refreshIfMissedPushWhileHidden() {
+        guard missedPushWhileWindowHidden, lifecycle.isVisible, webView?.window?.isVisible == true else { return }
+        missedPushWhileWindowHidden = false
+        refreshAll()
+    }
+
     /// Sends an event to the page while the surface is visible on screen.
     func push(_ name: String, payload: (any Encodable)?) {
-        guard lifecycle.isVisible, webView?.window?.isVisible == true else { return }
+        guard lifecycle.isVisible else { return }
+        guard webView?.window?.isVisible == true else {
+            missedPushWhileWindowHidden = true
+            return
+        }
         deliver(name, payload: payload)
     }
 
@@ -922,7 +938,7 @@ extension WebUIBridge {
         var requiresCurrentVisibleGeneration: Bool {
             switch self {
             case .authOAuth, .authPassword, .authVerifyEmail, .authResendVerification, .authSendCode, .authVerifyCode,
-                 .authClose, .authCancel, .companionMode, .windowZoom, .windowDrag:
+                 .authClose, .authCancel, .companionMode, .windowZoom, .windowDrag, .appExportDiagnostics, .meetingsImportAudio, .backupExportLocal, .backupImportLocal, .commandsPickFolder:
                 return true
             default:
                 return false

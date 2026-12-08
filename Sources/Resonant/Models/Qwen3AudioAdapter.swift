@@ -115,7 +115,10 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
     }
 
     func unload() {
-        lock.withLock { manager = nil }
+        let releaseHandle = lock.withLock {
+            TranscriberAudioSupport.detachForOffMainRelease(&manager)
+        }
+        TranscriberAudioSupport.releaseOffMain(releaseHandle)
     }
 
     /// Without this the registry's load-failure recovery re-runs the same failing

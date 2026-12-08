@@ -50,9 +50,9 @@ use crate::models::{
     assign_speakers_to_tokens, dictation_model_catalog, dictation_model_spec, format_model_size,
     is_dictation_model_downloaded, is_meeting_backend_downloaded, is_speaker_model_downloaded,
     meeting_backend_catalog, meeting_backend_spec, speaker_model_catalog, speaker_model_spec,
-    DictationModelDTO, DownloadCancelToken, DownloadPhase, LocalDiarizer, LocalSttEngine,
-    MeetingModelDTO, ModelDownloader, ModelsSnapshot, SpeakerModelDTO, VoiceEnrollmentManager,
-    VoiceProfileStatusDTO, DEFAULT_MEETING_BACKEND_ID,
+    DictationModelDTO, DownloadCancelToken, DownloadPhase, ExecutionBackend, LocalDiarizer,
+    LocalSttEngine, MeetingModelDTO, ModelDownloader, ModelsSnapshot, PreloadReservation,
+    SpeakerModelDTO, VoiceEnrollmentManager, VoiceProfileStatusDTO, DEFAULT_MEETING_BACKEND_ID,
 };
 use crate::paths::AppPaths;
 use crate::settings::{
@@ -325,12 +325,119 @@ pub struct DownloadTrackingState {
     pub dictation_active: HashMap<String, DownloadCancelToken>,
     pub dictation_status: HashMap<String, DownloadStatus>,
     pub dictation_loading: Option<(String, indicator_policy::ModelPreparationSource)>,
+    pub dictation_loading_attempt: Option<u64>,
     pub dictation_source: HashMap<String, indicator_policy::ModelPreparationSource>,
     pub meeting_active: HashMap<String, DownloadCancelToken>,
     pub meeting_status: HashMap<String, DownloadStatus>,
     pub speaker_active: HashMap<String, DownloadCancelToken>,
     pub speaker_status: HashMap<String, DownloadStatus>,
     pub errors: HashMap<String, String>,
+}
+
+impl DownloadTrackingState {
+    /// Clears in-flight loading metadata for any model other than `keep_model_id`
+    /// and returns its attempt ID so callers can cancel it in `LocalSttEngine`.
+    fn cancel_other_loading(&mut self, keep_model_id: &str) -> Option<u64> {
+        let other_id = self
+            .dictation_loading
+            .as_ref()
+            .filter(|(cur, _)| cur != keep_model_id)
+            .map(|(cur, _)| cur.clone())?;
+        self.dictation_loading = None;
+        let attempt_id = self.dictation_loading_attempt.take();
+        self.dictation_source.remove(&other_id);
+        if let Some(st) = self.dictation_status.get_mut(&other_id) {
+            if st.status_text.as_deref() == Some(onboarding_gate::LOADING_MODEL_STATUS) {
+                st.status_text = None;
+            }
+        }
+        attempt_id
+    }
+
+    fn set_dictation_loading_state(
+        &mut self,
+        model_id: &str,
+        source: indicator_policy::ModelPreparationSource,
+        attempt_id: u64,
+    ) {
+        self.dictation_loading = Some((model_id.to_string(), source));
+        self.dictation_loading_attempt = Some(attempt_id);
+        self.dictation_source.insert(model_id.to_string(), source);
+        self.dictation_status.insert(
+            model_id.to_string(),
+            DownloadStatus {
+                progress: 1.0,
+                status_text: Some(onboarding_gate::LOADING_MODEL_STATUS.to_string()),
+                error: None,
+                phase: DownloadPhase::Finalizing,
+            },
+        );
+    }
+
+    fn clear_dictation_ready_state(&mut self, model_id: &str) {
+        if self
+            .dictation_loading
+            .as_ref()
+            .is_some_and(|(cur, _)| cur == model_id)
+        {
+            self.dictation_loading = None;
+            self.dictation_loading_attempt = None;
+        }
+        self.dictation_source.remove(model_id);
+        self.dictation_status.insert(
+            model_id.to_string(),
+            DownloadStatus {
+                progress: 1.0,
+                status_text: None,
+                error: None,
+                phase: DownloadPhase::Finalizing,
+            },
+        );
+    }
+
+    fn record_dictation_load_error(&mut self, model_id: &str, msg: String) {
+        if self
+            .dictation_loading
+            .as_ref()
+            .is_some_and(|(cur, _)| cur == model_id)
+        {
+            self.dictation_loading = None;
+            self.dictation_loading_attempt = None;
+        }
+        self.dictation_source.remove(model_id);
+        self.dictation_status.insert(
+            model_id.to_string(),
+            DownloadStatus {
+                progress: 1.0,
+                status_text: None,
+                error: Some(msg),
+                phase: DownloadPhase::Finalizing,
+            },
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DownloadPreloadPlan {
+    Skip,
+    AlreadyLoaded,
+    Run {
+        attempt_id: u64,
+        prefer_gpu: Option<bool>,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpawnPreloadPlan {
+    StaleSelection,
+    AlreadyActiveOrLoading,
+    AlreadyLoaded,
+    Run {
+        attempt_id: u64,
+        prefer_gpu: Option<bool>,
+    },
+    Failed(String),
 }
 
 pub struct DictationRuntimeState {
@@ -426,9 +533,36 @@ impl Default for OnboardingRuntimeState {
 pub mod onboarding_gate {
     use std::time::Duration;
 
+    use super::ExecutionBackend;
+
     pub const FAILED_ATTEMPTS_BEFORE_SKIP: usize = 2;
     pub const SKIP_DELAY: Duration = Duration::from_secs(30);
     pub const LOADING_MODEL_STATUS: &str = "Loading model…";
+    pub const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(240);
+
+    pub(crate) async fn preload_model_with_timeout<F>(
+        timeout: Duration,
+        display_name: &str,
+        op: F,
+    ) -> std::result::Result<ExecutionBackend, (&'static str, String)>
+    where
+        F: FnOnce() -> super::Result<ExecutionBackend> + Send + 'static,
+    {
+        let handle = tokio::task::spawn_blocking(op);
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(Ok(backend))) => Ok(backend),
+            Ok(Ok(Err(err))) => {
+                let msg = err.to_string();
+                let kind = super::AnalyticsSanitizer::classify_model_error_kind(&msg);
+                Err((kind, msg))
+            }
+            Ok(Err(join_err)) => Err(("load_failed", join_err.to_string())),
+            Err(_) => Err((
+                "load_timed_out",
+                format!("{display_name} is taking too long to load. Try again."),
+            )),
+        }
+    }
 
     /// Continue unlocks once the practice resolved: a real transcript, an
     /// earlier dictation on this device, or an explicit skip.
@@ -1566,15 +1700,9 @@ impl AppState {
     }
 
     pub fn current_model_transfer(&self) -> Option<IndicatorModelTransferState> {
-        let s = self.settings.snapshot();
-        let active_id = if s.selected_model_id.is_empty() {
-            crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
-        } else {
-            s.selected_model_id.clone()
-        };
-        let active_display_name = dictation_model_spec(&active_id).map(|m| m.display_name);
-
         let (
+            onboarding_completed,
+            active_display_name,
             is_downloading,
             download_progress,
             download_phase,
@@ -1584,6 +1712,14 @@ impl AppState {
             meeting_progress,
         ) = match self.downloads.lock() {
             Ok(dl) => {
+                let s = self.settings.snapshot();
+                let active_id = if s.selected_model_id.is_empty() {
+                    crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
+                } else {
+                    s.selected_model_id.clone()
+                };
+                let active_display_name =
+                    dictation_model_spec(&active_id).map(|m| m.display_name);
                 let active_dl = dl.dictation_active.contains_key(&active_id);
                 let status = dl.dictation_status.get(&active_id);
                 let status_progress = status.map(|st| st.progress).unwrap_or(0.0);
@@ -1625,6 +1761,8 @@ impl AppState {
                 };
 
                 (
+                    s.onboarding_completed,
+                    active_display_name,
                     active_dl,
                     status_progress,
                     phase,
@@ -1634,23 +1772,35 @@ impl AppState {
                     m_prog,
                 )
             }
-            Err(_) => (
-                false,
-                0.0,
-                DownloadPhase::Preparing,
-                if self.stt.is_loaded(&active_id) {
-                    indicator_policy::ModelPreparationState::Ready
+            Err(_) => {
+                let s = self.settings.snapshot();
+                let active_id = if s.selected_model_id.is_empty() {
+                    crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
                 } else {
-                    indicator_policy::ModelPreparationState::Idle
-                },
-                None,
-                None,
-                0.0,
-            ),
+                    s.selected_model_id
+                };
+                let active_display_name =
+                    dictation_model_spec(&active_id).map(|m| m.display_name);
+                (
+                    s.onboarding_completed,
+                    active_display_name,
+                    false,
+                    0.0,
+                    DownloadPhase::Preparing,
+                    if self.stt.is_loaded(&active_id) {
+                        indicator_policy::ModelPreparationState::Ready
+                    } else {
+                        indicator_policy::ModelPreparationState::Idle
+                    },
+                    None,
+                    None,
+                    0.0,
+                )
+            }
         };
 
         indicator_policy::resolve_model_transfer(
-            s.onboarding_completed,
+            onboarding_completed,
             active_display_name,
             preparation_state,
             is_downloading,
@@ -2524,7 +2674,37 @@ impl AppState {
     }
 
     pub fn models_snapshot(&self) -> ModelsSnapshot {
-        let s = self.settings.snapshot();
+        let (
+            s,
+            has_active_dictation_dl,
+            dl_dict,
+            dl_meet,
+            dl_spk,
+            is_meeting_downloading,
+            dictation_active_ids,
+            dictation_loading_id,
+        ) = match self.downloads.lock() {
+            Ok(d) => (
+                self.settings.snapshot(),
+                !d.dictation_active.is_empty(),
+                d.dictation_status.clone(),
+                d.meeting_status.clone(),
+                d.speaker_status.clone(),
+                !d.meeting_active.is_empty(),
+                d.dictation_active.keys().cloned().collect::<HashSet<String>>(),
+                d.dictation_loading.as_ref().map(|(id, _)| id.clone()),
+            ),
+            Err(_) => (
+                self.settings.snapshot(),
+                false,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                false,
+                HashSet::new(),
+                None,
+            ),
+        };
         let active_id = if s.selected_model_id.is_empty() {
             None
         } else {
@@ -2535,15 +2715,11 @@ impl AppState {
         } else {
             s.meeting_transcription_backend.clone()
         };
-        let is_dictation_busy = self
-            .dictation
-            .lock()
-            .map(|d| d.is_recording || d.phase == "transcribing")
-            .unwrap_or(false)
+        let is_dictation_busy = has_active_dictation_dl
             || self
-                .downloads
+                .dictation
                 .lock()
-                .map(|d| !d.dictation_active.is_empty())
+                .map(|d| d.is_recording || d.phase == "transcribing")
                 .unwrap_or(false);
         let is_meeting_recording = self
             .meeting
@@ -2551,29 +2727,17 @@ impl AppState {
             .map(|m| m.is_recording())
             .unwrap_or(false);
 
-        let (dl_dict, dl_meet, dl_spk, is_meeting_downloading) = match self.downloads.lock() {
-            Ok(d) => (
-                d.dictation_status.clone(),
-                d.meeting_status.clone(),
-                d.speaker_status.clone(),
-                !d.meeting_active.is_empty(),
-            ),
-            Err(_) => (HashMap::new(), HashMap::new(), HashMap::new(), false),
-        };
-
         let dictation = dictation_model_catalog()
             .into_iter()
             .map(|spec| {
                 let is_downloaded = is_dictation_model_downloaded(&self.paths.models_dir, spec.id);
                 let is_loaded = self.stt.is_loaded(spec.id);
                 let dl = dl_dict.get(spec.id);
-                let is_downloading = dl
-                    .map(|v| v.error.is_none() && v.status_text.is_some() && !is_downloaded)
-                    .unwrap_or(false)
-                    || self
-                        .downloads
-                        .lock()
-                        .map(|d| d.dictation_active.contains_key(spec.id))
+                let is_loading = dictation_loading_id.as_deref() == Some(spec.id);
+                let is_downloading = is_loading
+                    || dictation_active_ids.contains(spec.id)
+                    || dl
+                        .map(|v| v.error.is_none() && v.status_text.is_some() && !is_downloaded)
                         .unwrap_or(false);
                 DictationModelDTO {
                     id: spec.id.to_string(),
@@ -2590,7 +2754,12 @@ impl AppState {
                     } else {
                         dl.map(|v| v.progress).unwrap_or(0.0)
                     },
-                    status_text: dl.and_then(|v| v.status_text.clone()),
+                    status_text: dl
+                        .and_then(|v| v.status_text.clone())
+                        .or_else(|| {
+                            is_loading
+                                .then(|| onboarding_gate::LOADING_MODEL_STATUS.to_string())
+                        }),
                     error: dl.and_then(|v| v.error.clone()),
                     model_url: Some(spec.model_url.to_string()),
                     supported_language_count: spec.supported_languages.len(),
@@ -2751,6 +2920,204 @@ impl AppState {
         }
     }
 
+    fn reserve_preload_under_lock(
+        &self,
+        dl: &mut DownloadTrackingState,
+        id: &str,
+        source: indicator_policy::ModelPreparationSource,
+    ) -> std::result::Result<Option<(u64, Option<bool>)>, String> {
+        match self.stt.reserve_or_join_preload(id) {
+            Ok(PreloadReservation::AlreadyLoaded(_)) => {
+                dl.clear_dictation_ready_state(id);
+                Ok(None)
+            }
+            Ok(PreloadReservation::Start {
+                attempt_id,
+                prefer_gpu,
+            }) => {
+                dl.set_dictation_loading_state(id, source, attempt_id);
+                Ok(Some((attempt_id, Some(prefer_gpu))))
+            }
+            Ok(PreloadReservation::Join { attempt_id }) => {
+                dl.set_dictation_loading_state(id, source, attempt_id);
+                Ok(Some((attempt_id, None)))
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                dl.record_dictation_load_error(id, msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn prepare_preload_after_download(
+        &self,
+        id: &str,
+        source: indicator_policy::ModelPreparationSource,
+        cancel: &DownloadCancelToken,
+    ) -> DownloadPreloadPlan {
+        let Ok(mut dl) = self.downloads.lock() else {
+            return DownloadPreloadPlan::Failed("Downloads mutex poisoned".to_string());
+        };
+        let is_current = dl
+            .dictation_active
+            .get(id)
+            .is_some_and(|cur| cur.is_same(cancel));
+        if !is_current || cancel.is_cancelled() {
+            return DownloadPreloadPlan::Skip;
+        }
+        dl.dictation_active.remove(id);
+        if self.active_dictation_model_id() != id {
+            dl.dictation_source.remove(id);
+            dl.dictation_status.insert(
+                id.to_string(),
+                DownloadStatus {
+                    progress: 1.0,
+                    status_text: None,
+                    error: None,
+                    phase: DownloadPhase::Finalizing,
+                },
+            );
+            return DownloadPreloadPlan::Skip;
+        }
+        match self.reserve_preload_under_lock(&mut dl, id, source) {
+            Ok(None) => DownloadPreloadPlan::AlreadyLoaded,
+            Ok(Some((attempt_id, prefer_gpu))) => DownloadPreloadPlan::Run {
+                attempt_id,
+                prefer_gpu,
+            },
+            Err(msg) => DownloadPreloadPlan::Failed(msg),
+        }
+    }
+
+    fn record_dictation_download_progress(
+        &self,
+        id: &str,
+        cancel: &DownloadCancelToken,
+        prog: crate::models::DownloadProgress,
+    ) -> bool {
+        let Ok(mut dl) = self.downloads.lock() else {
+            return false;
+        };
+        if cancel.is_cancelled()
+            || !dl
+                .dictation_active
+                .get(id)
+                .is_some_and(|cur| cur.is_same(cancel))
+        {
+            return false;
+        }
+        dl.dictation_status.insert(
+            id.to_string(),
+            DownloadStatus {
+                progress: prog.fraction,
+                status_text: Some(prog.status_text),
+                error: None,
+                phase: prog.phase,
+            },
+        );
+        true
+    }
+
+    fn plan_preload_under_lock(
+        &self,
+        dl: &mut DownloadTrackingState,
+        id: &str,
+        source: indicator_policy::ModelPreparationSource,
+    ) -> (SpawnPreloadPlan, Option<u64>) {
+        let cancelled_other = dl.cancel_other_loading(id);
+        let plan = if dl.dictation_active.contains_key(id)
+            || dl
+                .dictation_loading
+                .as_ref()
+                .is_some_and(|(cur, _)| cur == id)
+        {
+            SpawnPreloadPlan::AlreadyActiveOrLoading
+        } else {
+            match self.reserve_preload_under_lock(dl, id, source) {
+                Ok(None) => SpawnPreloadPlan::AlreadyLoaded,
+                Ok(Some((attempt_id, prefer_gpu))) => SpawnPreloadPlan::Run {
+                    attempt_id,
+                    prefer_gpu,
+                },
+                Err(msg) => SpawnPreloadPlan::Failed(msg),
+            }
+        };
+        (plan, cancelled_other)
+    }
+
+    fn finish_spawn_preload_plan(
+        self: &Arc<Self>,
+        id: String,
+        source: indicator_policy::ModelPreparationSource,
+        plan: SpawnPreloadPlan,
+    ) {
+        match plan {
+            SpawnPreloadPlan::StaleSelection => {}
+            SpawnPreloadPlan::AlreadyActiveOrLoading => {
+                self.push(
+                    "models.changed",
+                    serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null),
+                );
+                self.push_onboarding_changed();
+                self.refresh_idle_indicator_if_applicable();
+            }
+            SpawnPreloadPlan::AlreadyLoaded => {
+                self.mark_local_model_loaded();
+                self.push(
+                    "models.changed",
+                    serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null),
+                );
+                self.push_onboarding_changed();
+                self.refresh_idle_indicator_if_applicable();
+            }
+            SpawnPreloadPlan::Run {
+                attempt_id,
+                prefer_gpu,
+            } => {
+                self.push(
+                    "models.changed",
+                    serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null),
+                );
+                self.push_onboarding_changed();
+                self.refresh_idle_indicator_if_applicable();
+
+                let stt_this = Arc::clone(self);
+                self.tokio_rt.spawn(async move {
+                    stt_this
+                        .run_preload_and_record(&id, source, attempt_id, prefer_gpu)
+                        .await;
+                    stt_this.push(
+                        "models.changed",
+                        serde_json::to_value(stt_this.models_snapshot()).unwrap_or(Value::Null),
+                    );
+                    stt_this.push_onboarding_changed();
+                    stt_this.refresh_idle_indicator_if_applicable();
+                });
+            }
+            SpawnPreloadPlan::Failed(msg) => {
+                let started = Instant::now();
+                let kind = AnalyticsSanitizer::classify_model_error_kind(&msg);
+                self.emit_model_prepare_started(&id, source, "load", false);
+                self.emit_model_prepare_finished(
+                    &id,
+                    source,
+                    "load",
+                    false,
+                    false,
+                    started,
+                    Some(kind),
+                );
+                self.push(
+                    "models.changed",
+                    serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null),
+                );
+                self.push_onboarding_changed();
+                self.refresh_idle_indicator_if_applicable();
+            }
+        }
+    }
+
     pub fn spawn_download_dictation_model_with_source(
         self: &Arc<Self>,
         model_id: &str,
@@ -2760,31 +3127,40 @@ impl AppState {
         if dictation_model_spec(&id).is_none() {
             return;
         }
-        let _ = self.settings.update(|s| {
-            s.selected_model_id = id.clone();
-        });
 
         let cancel = DownloadCancelToken::new();
-        {
+        let (already_active, dl_snapshot) = {
             let mut dl = self.downloads.lock().expect("downloads lock poisoned");
-            if dl.dictation_active.contains_key(&id) {
-                return;
+            let _ = self.settings.update(|s| {
+                s.selected_model_id = id.clone();
+            });
+            if let Some(attempt_id) = dl.cancel_other_loading(&id) {
+                self.stt.cancel_preload_attempt(attempt_id);
             }
-            dl.dictation_active.insert(id.clone(), cancel.clone());
-            dl.dictation_source.insert(id.clone(), source);
-            dl.dictation_status.insert(
-                id.clone(),
-                DownloadStatus {
-                    progress: 0.0,
-                    status_text: Some("Starting download…".to_string()),
-                    error: None,
-                    phase: DownloadPhase::Preparing,
-                },
-            );
-        }
+            if dl.dictation_active.contains_key(&id) {
+                (true, ())
+            } else {
+                dl.dictation_active.insert(id.clone(), cancel.clone());
+                dl.dictation_source.insert(id.clone(), source);
+                dl.dictation_status.insert(
+                    id.clone(),
+                    DownloadStatus {
+                        progress: 0.0,
+                        status_text: Some("Starting download…".to_string()),
+                        error: None,
+                        phase: DownloadPhase::Preparing,
+                    },
+                );
+                (false, ())
+            }
+        };
+        let _ = dl_snapshot;
         self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
         self.push("onboarding.changed", serde_json::to_value(self.onboarding_snapshot_dto()).unwrap_or(Value::Null));
         self.refresh_idle_indicator_if_applicable();
+        if already_active {
+            return;
+        }
 
         let this = Arc::clone(self);
         self.tokio_rt.spawn(async move {
@@ -2792,20 +3168,17 @@ impl AppState {
             let dl_started = Instant::now();
             let progress_state = Arc::clone(&this);
             let progress_id = id.clone();
+            let progress_cancel = cancel.clone();
             let throttle = Mutex::new((None::<Instant>, None::<DownloadPhase>));
             let cb = Arc::new(move |prog: crate::models::DownloadProgress| {
                 let phase = prog.phase;
                 let fraction = prog.fraction;
-                if let Ok(mut dl) = progress_state.downloads.lock() {
-                    dl.dictation_status.insert(
-                        progress_id.clone(),
-                        DownloadStatus {
-                            progress: fraction,
-                            status_text: Some(prog.status_text),
-                            error: None,
-                            phase,
-                        },
-                    );
+                if !progress_state.record_dictation_download_progress(
+                    &progress_id,
+                    &progress_cancel,
+                    prog,
+                ) {
+                    return;
                 }
                 progress_state.push(
                     "models.changed",
@@ -2820,7 +3193,7 @@ impl AppState {
 
             let result = this
                 .downloader
-                .download_dictation_model(&id, cancel, Some(cb))
+                .download_dictation_model(&id, cancel.clone(), Some(cb))
                 .await;
 
             match result {
@@ -2834,109 +3207,67 @@ impl AppState {
                         dl_started,
                         None,
                     );
-                    if let Ok(mut dl) = this.downloads.lock() {
-                        dl.dictation_active.remove(&id);
-                        dl.dictation_loading = Some((id.clone(), source));
-                        dl.dictation_status.insert(
-                            id.clone(),
-                            DownloadStatus {
-                                progress: 1.0,
-                                status_text: Some(onboarding_gate::LOADING_MODEL_STATUS.to_string()),
-                                error: None,
-                                phase: DownloadPhase::Finalizing,
-                            },
-                        );
-                    }
-                    this.push("models.changed", serde_json::to_value(this.models_snapshot()).unwrap_or(Value::Null));
-                    this.push_onboarding_changed();
-                    this.refresh_idle_indicator_if_applicable();
-                    this.emit_model_prepare_started(&id, source, "load", false);
-                    let load_started = Instant::now();
-                    let stt_this = Arc::clone(&this);
-                    let load_id = id.clone();
-                    let preload_res =
-                        tokio::task::spawn_blocking(move || stt_this.stt.preload(&load_id)).await;
-                    let preload_ok = matches!(preload_res, Ok(Ok(_)));
-                    let preload_err_kind = match &preload_res {
-                        Ok(Ok(_)) => None,
-                        Ok(Err(e)) => {
-                            Some(AnalyticsSanitizer::classify_model_error_kind(&e.to_string()))
+                    match this.prepare_preload_after_download(&id, source, &cancel) {
+                        DownloadPreloadPlan::Skip => {}
+                        DownloadPreloadPlan::AlreadyLoaded => {
+                            this.mark_local_model_loaded();
                         }
-                        Err(_) => Some("load_failed"),
-                    };
-                    if let Ok(mut dl) = this.downloads.lock() {
-                        if dl.dictation_loading.as_ref().is_some_and(|(cur, _)| cur == &id) {
-                            dl.dictation_loading = None;
+                        DownloadPreloadPlan::Run {
+                            attempt_id,
+                            prefer_gpu,
+                        } => {
+                            this.push(
+                                "models.changed",
+                                serde_json::to_value(this.models_snapshot()).unwrap_or(Value::Null),
+                            );
+                            this.push_onboarding_changed();
+                            this.refresh_idle_indicator_if_applicable();
+                            this.run_preload_and_record(&id, source, attempt_id, prefer_gpu)
+                                .await;
                         }
-                        dl.dictation_source.remove(&id);
-                        match preload_res {
-                            Ok(Ok(_)) => {
-                                dl.dictation_status.insert(
-                                    id.clone(),
-                                    DownloadStatus {
-                                        progress: 1.0,
-                                        status_text: None,
-                                        error: None,
-                                        phase: DownloadPhase::Finalizing,
-                                    },
-                                );
-                            }
-                            Ok(Err(e)) => {
-                                dl.dictation_status.insert(
-                                    id.clone(),
-                                    DownloadStatus {
-                                        progress: 1.0,
-                                        status_text: None,
-                                        error: Some(e.to_string()),
-                                        phase: DownloadPhase::Finalizing,
-                                    },
-                                );
-                            }
-                            Err(e) => {
-                                dl.dictation_status.insert(
-                                    id.clone(),
-                                    DownloadStatus {
-                                        progress: 1.0,
-                                        status_text: None,
-                                        error: Some(e.to_string()),
-                                        phase: DownloadPhase::Finalizing,
-                                    },
-                                );
-                            }
+                        DownloadPreloadPlan::Failed(msg) => {
+                            let started = Instant::now();
+                            let kind = AnalyticsSanitizer::classify_model_error_kind(&msg);
+                            this.emit_model_prepare_started(&id, source, "load", false);
+                            this.emit_model_prepare_finished(
+                                &id,
+                                source,
+                                "load",
+                                false,
+                                false,
+                                started,
+                                Some(kind),
+                            );
                         }
-                    }
-                    this.emit_model_prepare_finished(
-                        &id,
-                        source,
-                        "load",
-                        false,
-                        false,
-                        load_started,
-                        preload_err_kind,
-                    );
-                    if preload_ok {
-                        this.mark_local_model_loaded();
                     }
                 }
                 Err(err) => {
                     let err_kind = AnalyticsSanitizer::classify_model_error_kind(&err.to_string());
-                    send_windows_toast(
-                        "Speech model download failed",
-                        &format!("Couldn't download {id}. {err}"),
-                        None,
-                    );
-                    if let Ok(mut dl) = this.downloads.lock() {
-                        dl.dictation_active.remove(&id);
-                        dl.dictation_source.remove(&id);
-                        dl.dictation_status.insert(
-                            id.clone(),
-                            DownloadStatus {
-                                progress: 0.0,
-                                status_text: None,
-                                error: Some(err.to_string()),
-                                phase: DownloadPhase::Preparing,
-                            },
+                    if !cancel.is_cancelled() {
+                        send_windows_toast(
+                            "Speech model download failed",
+                            &format!("Couldn't download {id}. {err}"),
+                            None,
                         );
+                    }
+                    if let Ok(mut dl) = this.downloads.lock() {
+                        if dl
+                            .dictation_active
+                            .get(&id)
+                            .is_some_and(|cur| cur.is_same(&cancel))
+                        {
+                            dl.dictation_active.remove(&id);
+                            dl.dictation_source.remove(&id);
+                            dl.dictation_status.insert(
+                                id.clone(),
+                                DownloadStatus {
+                                    progress: 0.0,
+                                    status_text: None,
+                                    error: Some(err.to_string()),
+                                    phase: DownloadPhase::Preparing,
+                                },
+                            );
+                        }
                     }
                     this.emit_model_prepare_finished(
                         &id,
@@ -2956,93 +3287,96 @@ impl AppState {
         });
     }
 
+    async fn run_preload_and_record(
+        self: &Arc<Self>,
+        id: &str,
+        source: indicator_policy::ModelPreparationSource,
+        attempt_id: u64,
+        prefer_gpu: Option<bool>,
+    ) -> bool {
+        self.emit_model_prepare_started(id, source, "load", false);
+        let load_started = Instant::now();
+        let display_name = dictation_model_spec(id)
+            .map(|s| s.display_name)
+            .unwrap_or(id);
+
+        let stt_this = Arc::clone(self);
+        let load_id = id.to_string();
+        let preload_res = onboarding_gate::preload_model_with_timeout(
+            onboarding_gate::MODEL_LOAD_TIMEOUT,
+            display_name,
+            move || match prefer_gpu {
+                Some(gpu) => stt_this.stt.preload_attempt(&load_id, attempt_id, gpu),
+                None => stt_this.stt.wait_for_attempt_timeout(
+                    &load_id,
+                    attempt_id,
+                    onboarding_gate::MODEL_LOAD_TIMEOUT,
+                ),
+            },
+        )
+        .await;
+        if preload_res.is_err() {
+            self.stt.cancel_preload_attempt(attempt_id);
+        }
+        let preload_ok = preload_res.is_ok();
+        let preload_err_kind = preload_res.as_ref().err().map(|(kind, _)| *kind);
+        let mut was_loading = false;
+        if let Ok(mut dl) = self.downloads.lock() {
+            was_loading = dl
+                .dictation_loading
+                .as_ref()
+                .is_some_and(|(cur, _)| cur == id)
+                && dl.dictation_loading_attempt == Some(attempt_id);
+            if was_loading {
+                dl.dictation_loading = None;
+                dl.dictation_loading_attempt = None;
+                dl.dictation_source.remove(id);
+                let error = preload_res.err().map(|(_, msg)| msg);
+                dl.dictation_status.insert(
+                    id.to_string(),
+                    DownloadStatus {
+                        progress: 1.0,
+                        status_text: None,
+                        error,
+                        phase: DownloadPhase::Finalizing,
+                    },
+                );
+            }
+        }
+        self.emit_model_prepare_finished(
+            id,
+            source,
+            "load",
+            false,
+            false,
+            load_started,
+            preload_err_kind,
+        );
+        if was_loading && preload_ok {
+            self.mark_local_model_loaded();
+        }
+        was_loading && preload_ok
+    }
+
     fn spawn_preload_model(
         self: &Arc<Self>,
         model_id: &str,
         source: indicator_policy::ModelPreparationSource,
     ) {
         let id = model_id.to_string();
-        if self.stt.is_loaded(&id) {
-            self.mark_local_model_loaded();
-            self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
-            self.push_onboarding_changed();
-            self.refresh_idle_indicator_if_applicable();
-            return;
-        }
-        {
+        let plan = {
             let mut dl = self.downloads.lock().expect("downloads lock poisoned");
-            if dl.dictation_active.contains_key(&id)
-                || dl
-                    .dictation_loading
-                    .as_ref()
-                    .is_some_and(|(cur, _)| cur == &id)
-            {
-                return;
-            }
-            dl.dictation_loading = Some((id.clone(), source));
-            dl.dictation_source.insert(id.clone(), source);
-        }
-        self.refresh_idle_indicator_if_applicable();
-
-        let stt_this = Arc::clone(self);
-        self.tokio_rt.spawn(async move {
-            stt_this.emit_model_prepare_started(&id, source, "load", false);
-            let load_started = Instant::now();
-            let load_id = id.clone();
-            let block_state = Arc::clone(&stt_this);
-            let res = tokio::task::spawn_blocking(move || block_state.stt.preload(&load_id)).await;
-            let ok = matches!(res, Ok(Ok(_)));
-            let err_kind = match &res {
-                Ok(Ok(_)) => None,
-                Ok(Err(e)) => Some(AnalyticsSanitizer::classify_model_error_kind(&e.to_string())),
-                Err(_) => Some("load_failed"),
-            };
-            if let Ok(mut dl) = stt_this.downloads.lock() {
-                if dl.dictation_loading.as_ref().is_some_and(|(cur, _)| cur == &id) {
-                    dl.dictation_loading = None;
+            if self.active_dictation_model_id() != id {
+                SpawnPreloadPlan::StaleSelection
+            } else {
+                let (plan, cancelled_other) = self.plan_preload_under_lock(&mut dl, &id, source);
+                if let Some(attempt_id) = cancelled_other {
+                    self.stt.cancel_preload_attempt(attempt_id);
                 }
-                dl.dictation_source.remove(&id);
-                if let Ok(Err(ref err)) = res {
-                    dl.dictation_status.insert(
-                        id.clone(),
-                        DownloadStatus {
-                            progress: 1.0,
-                            status_text: None,
-                            error: Some(err.to_string()),
-                            phase: DownloadPhase::Finalizing,
-                        },
-                    );
-                } else if ok {
-                    dl.dictation_status.insert(
-                        id.clone(),
-                        DownloadStatus {
-                            progress: 1.0,
-                            status_text: None,
-                            error: None,
-                            phase: DownloadPhase::Finalizing,
-                        },
-                    );
-                }
+                plan
             }
-            stt_this.emit_model_prepare_finished(
-                &id,
-                source,
-                "load",
-                false,
-                false,
-                load_started,
-                err_kind,
-            );
-            if ok {
-                stt_this.mark_local_model_loaded();
-            }
-            stt_this.push(
-                "models.changed",
-                serde_json::to_value(stt_this.models_snapshot()).unwrap_or(Value::Null),
-            );
-            stt_this.push_onboarding_changed();
-            stt_this.refresh_idle_indicator_if_applicable();
-        });
+        };
+        self.finish_spawn_preload_plan(id, source, plan);
     }
 
     pub fn preload_active_model_on_launch(self: &Arc<Self>) {
@@ -3061,14 +3395,41 @@ impl AppState {
         if dictation_model_spec(model_id).is_none() {
             return Err(anyhow!("Unknown dictation model: {model_id}"));
         }
-        self.settings.update(|s| {
-            s.selected_model_id = model_id.to_string();
-        })?;
-        self.push("models.changed", serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null));
-        self.push("onboarding.changed", serde_json::to_value(self.onboarding_snapshot_dto()).unwrap_or(Value::Null));
-        if is_dictation_model_downloaded(&self.paths.models_dir, model_id) {
-            self.spawn_preload_model(model_id, indicator_policy::ModelPreparationSource::Settings);
+        let plan = {
+            let mut dl = self.downloads.lock().expect("downloads lock poisoned");
+            let is_downloaded = is_dictation_model_downloaded(&self.paths.models_dir, model_id);
+            self.settings.update(|s| {
+                s.selected_model_id = model_id.to_string();
+            })?;
+            if is_downloaded {
+                let (plan, cancelled_other) = self.plan_preload_under_lock(
+                    &mut dl,
+                    model_id,
+                    indicator_policy::ModelPreparationSource::Settings,
+                );
+                if let Some(attempt_id) = cancelled_other {
+                    self.stt.cancel_preload_attempt(attempt_id);
+                }
+                Some(plan)
+            } else {
+                if let Some(attempt_id) = dl.cancel_other_loading(model_id) {
+                    self.stt.cancel_preload_attempt(attempt_id);
+                }
+                None
+            }
+        };
+        if let Some(plan) = plan {
+            self.finish_spawn_preload_plan(
+                model_id.to_string(),
+                indicator_policy::ModelPreparationSource::Settings,
+                plan,
+            );
         } else {
+            self.push(
+                "models.changed",
+                serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null),
+            );
+            self.push_onboarding_changed();
             self.refresh_idle_indicator_if_applicable();
         }
         Ok(())
@@ -3086,6 +3447,9 @@ impl AppState {
             dl.dictation_source.remove(model_id);
             if dl.dictation_loading.as_ref().is_some_and(|(cur, _)| cur == model_id) {
                 dl.dictation_loading = None;
+                if let Some(attempt_id) = dl.dictation_loading_attempt.take() {
+                    self.stt.cancel_preload_attempt(attempt_id);
+                }
             }
         }
         self.stt.unload_if(model_id);
@@ -3317,7 +3681,34 @@ impl AppState {
     }
 
     pub fn onboarding_snapshot_dto(&self) -> OnboardingSnapshotDTO {
-        let s = self.settings.snapshot();
+        let (s, model_id, downloaded, is_dl, is_loading, st) = match self.downloads.lock() {
+            Ok(d) => {
+                let s = self.settings.snapshot();
+                let model_id = if s.selected_model_id.is_empty() {
+                    crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
+                } else {
+                    s.selected_model_id.clone()
+                };
+                let downloaded = is_dictation_model_downloaded(&self.paths.models_dir, &model_id);
+                let is_dl = d.dictation_active.contains_key(&model_id);
+                let is_loading = d
+                    .dictation_loading
+                    .as_ref()
+                    .is_some_and(|(cur, _)| cur == &model_id);
+                let st = d.dictation_status.get(&model_id).cloned();
+                (s, model_id, downloaded, is_dl, is_loading, st)
+            }
+            Err(_) => {
+                let s = self.settings.snapshot();
+                let model_id = if s.selected_model_id.is_empty() {
+                    crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
+                } else {
+                    s.selected_model_id.clone()
+                };
+                let downloaded = is_dictation_model_downloaded(&self.paths.models_dir, &model_id);
+                (s, model_id, downloaded, false, false, None)
+            }
+        };
         let onb = self
             .onboarding
             .lock()
@@ -3340,30 +3731,18 @@ impl AppState {
         };
         let step_index = onboarding_gate::step_index(&step);
 
-        let model_id = if s.selected_model_id.is_empty() {
-            crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
-        } else {
-            s.selected_model_id.clone()
-        };
         let display_name = dictation_model_spec(&model_id)
             .map(|m| m.display_name.to_string())
             .unwrap_or_else(|| "Parakeet v3".to_string());
-        let downloaded = is_dictation_model_downloaded(&self.paths.models_dir, &model_id);
-        let dl = self
-            .downloads
-            .lock()
-            .ok()
-            .and_then(|d| {
-                let is_dl = d.dictation_active.contains_key(&model_id);
-                let st = d.dictation_status.get(&model_id).cloned();
-                Some((is_dl, st))
-            })
-            .unwrap_or((false, None));
-        let status_text = dl.1.as_ref().and_then(|v| v.status_text.clone());
-        let model_error = dl.1.as_ref().and_then(|v| v.error.clone());
+        let status_text = st
+            .as_ref()
+            .and_then(|v| v.status_text.clone())
+            .or_else(|| is_loading.then(|| onboarding_gate::LOADING_MODEL_STATUS.to_string()));
+        let model_error = st.as_ref().and_then(|v| v.error.clone());
+        let is_preparing = is_dl || is_loading;
         let ready = onboarding_gate::model_ready(
             downloaded,
-            dl.0,
+            is_preparing,
             status_text.as_deref(),
             model_error.as_deref(),
         );
@@ -3412,11 +3791,11 @@ impl AppState {
                 id: model_id,
                 display_name,
                 ready,
-                is_downloading: dl.0,
-                progress: if downloaded && !dl.0 {
+                is_downloading: is_preparing,
+                progress: if downloaded && !is_dl {
                     1.0
                 } else {
-                    dl.1.as_ref().map(|v| v.progress).unwrap_or(0.0)
+                    st.as_ref().map(|v| v.progress).unwrap_or(0.0)
                 },
                 status_text,
                 error: model_error.clone(),
@@ -4070,12 +4449,17 @@ impl AppState {
                 let wait_guard = SttWaitGuard(&self.dictation_waiting_stt);
                 let _lock = self.stt_lock.lock().expect("stt lock poisoned");
                 drop(wait_guard);
+                let cohere_style = if s.remove_fillers_enabled && s.remove_false_starts_enabled {
+                    crate::models::transcribe_ffi::TranscriptStyle::Clean
+                } else {
+                    crate::models::transcribe_ffi::TranscriptStyle::Verbatim
+                };
                 self.stt.transcribe_samples_with_options(
                     &model_id,
                     &capture.samples_16k,
                     lang,
                     &s.primed_languages,
-                    crate::models::transcribe_ffi::TranscriptStyle::Clean,
+                    cohere_style,
                 )?
             };
             let transcription_ms = stt_started.elapsed().as_millis() as u64;
@@ -4734,12 +5118,17 @@ impl AppState {
         } else {
             Some(s.transcription_language.as_str())
         };
+        let cohere_style = if s.remove_fillers_enabled && s.remove_false_starts_enabled {
+            crate::models::transcribe_ffi::TranscriptStyle::Clean
+        } else {
+            crate::models::transcribe_ffi::TranscriptStyle::Verbatim
+        };
         let out = self.stt.transcribe_wav_file_with_options(
             &target_model,
             wav_path,
             lang,
             &s.primed_languages,
-            crate::models::transcribe_ffi::TranscriptStyle::Clean,
+            cohere_style,
         )?;
         let timings: Vec<TranscriptTokenTiming> = out
             .tokens
@@ -7987,5 +8376,302 @@ mod tests {
         let after_finish: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
         assert_eq!(after_finish["lastSessionCleanExit"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preload_model_with_timeout_reports_load_timed_out_and_success() {
+        let timed_out = onboarding_gate::preload_model_with_timeout(
+            Duration::from_millis(25),
+            "Cohere Transcribe 2 Nano",
+            || {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(ExecutionBackend::Cpu)
+            },
+        )
+        .await;
+        assert!(matches!(
+            timed_out,
+            Err(("load_timed_out", ref msg)) if msg.contains("Cohere Transcribe 2 Nano")
+        ));
+
+        let succeeded = onboarding_gate::preload_model_with_timeout(
+            Duration::from_millis(250),
+            "Cohere Transcribe 2 Nano",
+            || Ok(ExecutionBackend::Cpu),
+        )
+        .await;
+        assert!(matches!(succeeded, Ok(ExecutionBackend::Cpu)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn models_snapshot_marks_loading_model_as_downloading_with_loading_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        let model_id = "parakeet-tdt-0.6b-v3";
+        let spec = dictation_model_spec(model_id).unwrap();
+        let model_dir = crate::models::model_dir_for(&state.paths.models_dir, model_id);
+        for f in &spec.files {
+            let p = model_dir.join(&f.relative_path);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, b"stub").unwrap();
+        }
+        state.settings.update(|s| {
+            s.selected_model_id = model_id.to_string();
+        }).unwrap();
+        {
+            let mut dl = state.downloads.lock().unwrap();
+            dl.dictation_loading = Some((
+                model_id.to_string(),
+                indicator_policy::ModelPreparationSource::Settings,
+            ));
+        }
+
+        let snap = state.models_snapshot();
+        let row = snap.dictation.iter().find(|m| m.id == model_id).unwrap();
+        assert!(row.is_active);
+        assert!(row.is_downloaded);
+        assert!(!row.is_loaded);
+        assert!(row.is_downloading);
+        assert_eq!(row.status_text.as_deref(), Some(onboarding_gate::LOADING_MODEL_STATUS));
+
+        let onb = state.onboarding_snapshot_dto();
+        assert!(!onb.model.ready);
+        assert!(onb.model.is_downloading);
+        assert_eq!(onb.model.status_text.as_deref(), Some(onboarding_gate::LOADING_MODEL_STATUS));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn older_download_completion_does_not_steal_slot_from_newer_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        let old_id = "cohere-transcribe-2-nano-q8";
+        let new_id = "parakeet-tdt-0.6b-v3";
+        let cancel_old = DownloadCancelToken::new();
+        {
+            let mut dl = state.downloads.lock().unwrap();
+            dl.dictation_active.insert(old_id.to_string(), cancel_old.clone());
+            dl.dictation_source.insert(
+                old_id.to_string(),
+                indicator_policy::ModelPreparationSource::Settings,
+            );
+        }
+        state
+            .settings
+            .update(|s| {
+                s.selected_model_id = new_id.to_string();
+            })
+            .unwrap();
+        let PreloadReservation::Start {
+            attempt_id: new_attempt,
+            ..
+        } = state.stt.reserve_or_join_preload(new_id).unwrap()
+        else {
+            panic!("expected Start reservation for newer model");
+        };
+        {
+            let mut dl = state.downloads.lock().unwrap();
+            dl.set_dictation_loading_state(
+                new_id,
+                indicator_policy::ModelPreparationSource::Settings,
+                new_attempt,
+            );
+        }
+
+        let plan = state.prepare_preload_after_download(
+            old_id,
+            indicator_policy::ModelPreparationSource::Settings,
+            &cancel_old,
+        );
+        assert_eq!(plan, DownloadPreloadPlan::Skip);
+
+        let dl = state.downloads.lock().unwrap();
+        assert!(!dl.dictation_active.contains_key(old_id));
+        assert!(!dl.dictation_source.contains_key(old_id));
+        assert_eq!(
+            dl.dictation_loading.as_ref().map(|(id, _)| id.as_str()),
+            Some(new_id)
+        );
+        assert_eq!(dl.dictation_loading_attempt, Some(new_attempt));
+        assert!(matches!(
+            state.stt.reserve_or_join_preload(new_id).unwrap(),
+            PreloadReservation::Join { attempt_id } if attempt_id == new_attempt
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn select_dictation_model_publishes_preparing_onboarding_snapshot_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        let model_id = "parakeet-tdt-0.6b-v3";
+        let spec = dictation_model_spec(model_id).unwrap();
+        let model_dir = crate::models::model_dir_for(&state.paths.models_dir, model_id);
+        for f in &spec.files {
+            let p = model_dir.join(&f.relative_path);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, b"stub").unwrap();
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let recorded = Arc::clone(&events);
+        state.set_host_sink(Some(Arc::new(move |ev| {
+            if let HostEvent::Push { name, payload, .. } = ev {
+                recorded.lock().unwrap().push((name, payload));
+            }
+        })));
+
+        state.select_dictation_model(model_id).unwrap();
+
+        let captured = events.lock().unwrap().clone();
+        let first_onb = captured
+            .iter()
+            .find(|(name, _)| name == "onboarding.changed")
+            .map(|(_, payload)| payload)
+            .expect("expected onboarding.changed push");
+        assert_eq!(first_onb["model"]["id"].as_str(), Some(model_id));
+        assert_eq!(first_onb["model"]["ready"].as_bool(), Some(false));
+        assert_eq!(first_onb["model"]["isDownloading"].as_bool(), Some(true));
+        assert_eq!(
+            first_onb["model"]["statusText"].as_str(),
+            Some(onboarding_gate::LOADING_MODEL_STATUS)
+        );
+
+        let first_models = captured
+            .iter()
+            .find(|(name, _)| name == "models.changed")
+            .map(|(_, payload)| payload)
+            .expect("expected models.changed push");
+        let row = first_models["dictation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"].as_str() == Some(model_id))
+            .unwrap();
+        assert_eq!(row["isActive"].as_bool(), Some(true));
+        assert_eq!(row["isDownloaded"].as_bool(), Some(true));
+        assert_eq!(row["isDownloading"].as_bool(), Some(true));
+        assert_eq!(
+            row["statusText"].as_str(),
+            Some(onboarding_gate::LOADING_MODEL_STATUS)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_download_progress_after_delete_does_not_reinsert_status_or_mark_downloading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        let model_id = "cohere-transcribe-2-nano-q8";
+        let stale_cancel = DownloadCancelToken::new();
+        {
+            let mut dl = state.downloads.lock().unwrap();
+            dl.dictation_active
+                .insert(model_id.to_string(), stale_cancel.clone());
+            dl.dictation_source.insert(
+                model_id.to_string(),
+                indicator_policy::ModelPreparationSource::Settings,
+            );
+            dl.dictation_status.insert(
+                model_id.to_string(),
+                DownloadStatus {
+                    progress: 0.25,
+                    status_text: Some("Downloading…".to_string()),
+                    error: None,
+                    phase: DownloadPhase::Downloading,
+                },
+            );
+        }
+
+        state.delete_dictation_model(model_id).unwrap();
+
+        let recorded = state.record_dictation_download_progress(
+            model_id,
+            &stale_cancel,
+            crate::models::DownloadProgress {
+                fraction: 0.5,
+                completed_bytes: 512,
+                total_bytes: 1024,
+                current_file: "model.gguf".to_string(),
+                status_text: "Downloading…".to_string(),
+                phase: DownloadPhase::Downloading,
+            },
+        );
+        assert!(!recorded);
+
+        let dl = state.downloads.lock().unwrap();
+        assert!(!dl.dictation_status.contains_key(model_id));
+        drop(dl);
+
+        let snap = state.models_snapshot();
+        let row = snap.dictation.iter().find(|m| m.id == model_id).unwrap();
+        assert!(!row.is_downloading);
+        assert!(row.status_text.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_select_dictation_model_never_publishes_torn_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        let model_a = "parakeet-tdt-0.6b-v3";
+        let model_b = "parakeet-ultra-0.6b";
+        for model_id in [model_a, model_b] {
+            let spec = dictation_model_spec(model_id).unwrap();
+            let model_dir = crate::models::model_dir_for(&state.paths.models_dir, model_id);
+            for f in &spec.files {
+                let p = model_dir.join(&f.relative_path);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&p, b"stub").unwrap();
+            }
+            assert!(is_dictation_model_downloaded(&state.paths.models_dir, model_id));
+        }
+        state.select_dictation_model(model_a).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let torn = Arc::new(AtomicBool::new(false));
+
+        let st_poll = Arc::clone(&state);
+        let stop_poll = Arc::clone(&stop);
+        let torn_poll = Arc::clone(&torn);
+        let poll_handle = std::thread::spawn(move || {
+            while !stop_poll.load(Ordering::Acquire) {
+                let onb = st_poll.onboarding_snapshot_dto();
+                if onb.model.ready && !st_poll.stt.is_loaded(&onb.model.id) {
+                    torn_poll.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        });
+
+        let st_a = Arc::clone(&state);
+        let t_a = std::thread::spawn(move || {
+            for _ in 0..25 {
+                let _ = st_a.select_dictation_model(model_a);
+            }
+        });
+        let st_b = Arc::clone(&state);
+        let t_b = std::thread::spawn(move || {
+            for _ in 0..25 {
+                let _ = st_b.select_dictation_model(model_b);
+            }
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        stop.store(true, Ordering::Release);
+        poll_handle.join().unwrap();
+
+        assert!(
+            !torn.load(Ordering::Acquire),
+            "concurrent select_dictation_model must never publish ready == true before loading state is recorded"
+        );
     }
 }

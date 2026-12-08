@@ -15,8 +15,11 @@ struct DictationPreviewTranscript {
     private var pending: [Word] = []
 
     var text: String {
-        [confirmed, pending.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)]
-            .filter { !$0.isEmpty }.joined(separator: " ")
+        let pendingText = pending.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !confirmed.isEmpty else { return pendingText }
+        guard !pendingText.isEmpty else { return confirmed }
+        let needsSpace = CohereTranscribe2Adapter.shouldInsertSpace(between: confirmed, and: pendingText)
+        return needsSpace ? "\(confirmed) \(pendingText)" : "\(confirmed)\(pendingText)"
     }
 
     mutating func update(tokens: [TranscriptTokenTiming], windowStart: Double) -> String {
@@ -24,7 +27,10 @@ struct DictationPreviewTranscript {
         for token in tokens where token.startTime.isFinite && token.endTime.isFinite && !token.token.isEmpty {
             let start = windowStart + token.startTime
             let end = windowStart + token.endTime
-            if words.isEmpty || token.token.first?.isWhitespace == true {
+            let startsNewWord = words.isEmpty
+                || token.token.first?.isWhitespace == true
+                || (token.token.first.map(CohereTranscribe2Adapter.isCJKCharacter) ?? false)
+            if startsNewWord {
                 words.append(Word(text: token.token, start: start, end: end))
             } else {
                 // Keep subword pieces and punctuation with their whole word,
@@ -39,7 +45,9 @@ struct DictationPreviewTranscript {
         for word in pending.prefix(while: { $0.start < windowStart }) {
             let value = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !value.isEmpty {
-                confirmed += (confirmed.isEmpty ? "" : " ") + value
+                let needsSpace = !confirmed.isEmpty
+                    && CohereTranscribe2Adapter.shouldInsertSpace(between: confirmed, and: value)
+                confirmed += (needsSpace ? " " : "") + value
             }
             confirmedThrough = max(confirmedThrough, word.end)
         }

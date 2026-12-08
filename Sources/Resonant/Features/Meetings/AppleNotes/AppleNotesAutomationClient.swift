@@ -52,6 +52,7 @@ enum AppleNotesError: LocalizedError, Sendable, Equatable {
 /// Transport abstraction so sync orchestration can be unit-tested without launching Apple Notes.
 protocol AppleNotesTransport: Sendable {
     func checkPermission() -> AppleNotesPermissionStatus
+    func checkPermissionAsync() async -> AppleNotesPermissionStatus
     func listAccounts() async throws -> [String]
     func upsertNote(
         meetingID: UUID,
@@ -67,6 +68,12 @@ protocol AppleNotesTransport: Sendable {
         accountName: String?
     ) async throws
     func openFolder(folderName: String, accountName: String?) async throws
+}
+
+extension AppleNotesTransport {
+    func checkPermissionAsync() async -> AppleNotesPermissionStatus {
+        checkPermission()
+    }
 }
 
 /// Live AppleScript bridge to macOS Apple Notes (`com.apple.Notes`).
@@ -131,6 +138,16 @@ final class LiveAppleNotesAutomationClient: AppleNotesTransport, @unchecked Send
             return .notesNotRunning
         default:
             return .notDetermined
+        }
+    }
+
+    /// Runs `AEDeterminePermissionToAutomateTarget` off the main thread because
+    /// Apple Events TCC queries can stall main-actor responsiveness (APPLE-IOS-ZZ).
+    func checkPermissionAsync() async -> AppleNotesPermissionStatus {
+        await withCheckedContinuation { continuation in
+            Self.scriptQueue.async {
+                continuation.resume(returning: self.checkPermission())
+            }
         }
     }
 

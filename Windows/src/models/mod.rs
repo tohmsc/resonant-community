@@ -27,6 +27,6 @@ pub use downloader::{
     ensure_disk_space_for_download,
 };
 pub use stt::{
-    ExecutionBackend, LocalSttEngine, SttTimedToken, TranscriptionOutput,
+    ExecutionBackend, LocalSttEngine, PreloadReservation, SttTimedToken, TranscriptionOutput,
     shared_ort_environment,
 };

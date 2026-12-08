@@ -129,6 +129,22 @@ describe("recommendDictationModels", () => {
     expect(r?.reason).toMatch(/Already on this Mac/);
   });
 
+  it("picks Nemotron Unified for locked Ukrainian and Cyrillic languages it explicitly prompts for", () => {
+    const uk = recommendDictationModels(DICTATION, "uk");
+    expect(uk?.model.id).toBe("nemotron-unified-multilingual-int8");
+    expect(uk?.reason).toMatch(/Prompts directly for Ukrainian/);
+    expect(uk?.alternatives[0]?.id).toBe("parakeet-ultra-0.6b");
+
+    const bg = recommendDictationModels(DICTATION, "bg");
+    expect(bg?.model.id).toBe("nemotron-unified-multilingual-int8");
+
+    const primedEnUk = recommendDictationModels(DICTATION, "uk", ["en", "uk"]);
+    expect(primedEnUk?.model.id).toBe("nemotron-unified-multilingual-int8");
+
+    const primedAutoUk = recommendDictationModels(DICTATION, "auto", ["en", "uk"]);
+    expect(primedAutoUk?.model.id).toBe("nemotron-unified-multilingual-int8");
+  });
+
   it("picks Qwen3 for Asian languages", () => {
     expect(recommendDictationModels(DICTATION, "ja")?.model.id).toBe("qwen3-asr-0.6b");
     expect(recommendDictationModels(DICTATION, "hi")?.model.id).toBe("qwen3-asr-0.6b");
@@ -215,6 +231,23 @@ describe("Cohere Transcribe 2 Best fit ranking", () => {
     const models = DICTATION_WITH_C2.map((m) => (m.id === "cohere-transcribe-2-q8" ? { ...m, isDownloaded: true } : m));
     expect(recommendDictationModels(models, "en")?.model.id).toBe("cohere-transcribe-2-q8");
     expect(recommendDictationModels(models, "ja")?.model.id).toBe("cohere-transcribe-2-q8");
+  });
+
+  it("ranks Cohere Transcribe 2 Nano (ANE) as a top alternative and prefers it when downloaded", () => {
+    const withAne = [
+      ...DICTATION_WITH_C2,
+      dm("cohere-transcribe-2-nano-ane", "Cohere Transcribe 2 Nano (ANE)", "14 languages · auto-detect · Neural Engine", COHERE2_14, "cohere"),
+    ];
+    const rec = recommendDictationModels(withAne, "en");
+    expect(rec?.model.id).toBe("cohere-transcribe-2-nano-q8");
+    expect(rec?.alternatives.map((m) => m.id)).toEqual(["cohere-transcribe-2-q8", "cohere-transcribe-2-nano-ane"]);
+
+    const withDownloadedAne = withAne.map((m) =>
+      m.id === "cohere-transcribe-2-nano-ane" ? { ...m, isDownloaded: true } : m,
+    );
+    const downloadedRec = recommendDictationModels(withDownloadedAne, "en");
+    expect(downloadedRec?.model.id).toBe("cohere-transcribe-2-nano-ane");
+    expect(downloadedRec?.reason).toContain("Apple Neural Engine");
   });
 
   it("keeps Qwen3 and Parakeet Ultra as Best fit for languages outside Cohere 2 coverage", () => {

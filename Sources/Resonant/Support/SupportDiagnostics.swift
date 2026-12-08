@@ -66,6 +66,7 @@ enum SupportDiagnostics {
     enum ExportOutcome: Equatable {
         case saved(URL)
         case cancelled
+        case alreadyPresenting
         case failed(String)
     }
 
@@ -131,33 +132,6 @@ enum SupportDiagnostics {
             windowMinutes: windowMinutes,
             redactedForHIPAA: false
         )
-    }
-
-    /// Presents a native `NSSavePanel` and writes the diagnostic report to the
-    /// user-chosen path with `0o600` permissions.
-    static func exportReportInteractively(windowMinutes: Int = 30) async -> ExportOutcome {
-        let report = await collectReport(windowMinutes: windowMinutes)
-        let panel = NSSavePanel()
-        panel.title = "Export Diagnostic Report"
-        panel.message = "Save sanitized Resonant diagnostics and recent logs to attach to a support request."
-        panel.prompt = "Export"
-        panel.allowedContentTypes = [.plainText]
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.nameFieldStringValue = defaultExportFilename(at: report.generatedAt)
-
-        NSApp.activate()
-        let response = panel.runModal()
-        guard response == .OK, let destinationURL = panel.url else {
-            return .cancelled
-        }
-
-        do {
-            try writeReport(report, to: destinationURL)
-            return .saved(destinationURL)
-        } catch {
-            return .failed(error.localizedDescription)
-        }
     }
 
     private nonisolated static let urlPattern = try! NSRegularExpression(

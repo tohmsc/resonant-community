@@ -248,7 +248,7 @@ function DictationLanguages({ s, onUpdate }: { s: FullSettings | null; onUpdate:
   const active = models?.dictation.find((m) => m.isActive) ?? null;
   const best = models ? recommendDictationModel(models.dictation, s?.transcriptionLanguage, primed) : null;
   const warning = dictationModelLanguageWarning(active, s?.transcriptionLanguage, best, primed);
-  return <LanguagePrimingSection s={s} onUpdate={onUpdate} warning={warning} />;
+  return <LanguagePrimingSection s={s} onUpdate={onUpdate} models={models?.dictation} warning={warning} />;
 }
 
 /** Automatic microphone priority: reorder, refresh, forget disconnected ones. */

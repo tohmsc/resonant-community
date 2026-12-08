@@ -111,6 +111,18 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window = nil
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let obj = notification.object as? NSWindow, obj !== window { return }
+        guard window?.isVisible == true, window?.occlusionState.contains(.visible) == true else { return }
+        bridge?.refreshIfMissedPushWhileHidden()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if let obj = notification.object as? NSWindow, obj !== window { return }
+        guard window?.isVisible == true, window?.occlusionState.contains(.visible) == true else { return }
+        bridge?.refreshIfMissedPushWhileHidden()
+    }
+
     private func tearDownBridge() {
         if let registeredContentController {
             registeredContentController.removeScriptMessageHandler(forName: WebMainWindow.scriptMessageHandlerName, contentWorld: .page)

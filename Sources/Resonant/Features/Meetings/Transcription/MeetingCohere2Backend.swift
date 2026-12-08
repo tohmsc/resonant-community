@@ -70,13 +70,15 @@ final class MeetingCohere2Backend: MeetingTranscriptionBackend, @unchecked Senda
         guard !AppTerminationGate.isTerminating else {
             throw CancellationError()
         }
-        let (handle, priorDetected) = stateLock.withLock { (self.handle, self.lastDetectedLanguage) }
-        guard let handle else {
+        let (initialHandle, priorDetected) = stateLock.withLock { (self.handle, self.lastDetectedLanguage) }
+        guard let initialHandle else {
             throw MeetingTranscriptionBackendError.notPrepared
         }
-        guard handle.isUsable else {
-            await tearDown()
-            throw MeetingTranscriptionBackendError.notPrepared
+        let handle: CohereTranscribe2Handle
+        if initialHandle.isUsable {
+            handle = initialHandle
+        } else {
+            handle = try await reacquireHandle(replacing: initialHandle)
         }
 
         let prepared = try TranscriberAudioSupport.preparedInput(samples)
@@ -99,10 +101,15 @@ final class MeetingCohere2Backend: MeetingTranscriptionBackend, @unchecked Senda
                 style: .verbatim
             )
         } catch {
-            if !handle.isUsable {
-                await tearDown()
+            guard !handle.isUsable, !(error is CancellationError), !AppTerminationGate.isTerminating else {
+                throw error
             }
-            throw error
+            let recovered = try await reacquireHandle(replacing: handle)
+            result = try await recovered.transcribe(
+                samples: prepared.preparedSamples,
+                languageHint: hint,
+                style: .verbatim
+            )
         }
 
         if let detected = CohereTranscribe2Adapter.normalizedBaseLanguageCode(result.detectedLanguage),
@@ -150,6 +157,49 @@ final class MeetingCohere2Backend: MeetingTranscriptionBackend, @unchecked Senda
         }
         guard shouldRelease else { return }
         await store.releaseCohere2(variant: variant)
+    }
+
+    /// Re-acquires a fresh shared handle if the current one became unusable (e.g. from
+    /// an unrelated dictation failure) so an active meeting keeps transcribing seamlessly.
+    private func reacquireHandle(replacing broken: CohereTranscribe2Handle) async throws -> CohereTranscribe2Handle {
+        let (tornDown, generation, hadRef): (Bool, UInt64, Bool) = stateLock.withLock {
+            if isTornDown { return (true, prepareGeneration, false) }
+            let wasHolding = holding
+            if handle === broken {
+                handle = nil
+                holding = false
+            }
+            return (false, prepareGeneration, wasHolding)
+        }
+        guard !tornDown else {
+            throw MeetingTranscriptionBackendError.notPrepared
+        }
+        await store.invalidateCohere2(variant: variant) { $0 === broken }
+        if hadRef {
+            await store.releaseCohere2(variant: variant)
+        }
+        guard !Task.isCancelled, !AppTerminationGate.isTerminating else {
+            throw CancellationError()
+        }
+        let fresh: CohereTranscribe2Handle
+        do {
+            fresh = try await store.acquireCohere2(variant: variant)
+        } catch {
+            throw error
+        }
+        let accepted = stateLock.withLock { () -> Bool in
+            guard !Task.isCancelled, !isTornDown, prepareGeneration == generation, fresh.isUsable else {
+                return false
+            }
+            handle = fresh
+            holding = true
+            return true
+        }
+        if !accepted {
+            await store.releaseCohere2(variant: variant)
+            throw Task.isCancelled ? CancellationError() : MeetingTranscriptionBackendError.notPrepared
+        }
+        return fresh
     }
 
     /// Resolves the language hint for a meeting segment without ever forcing the

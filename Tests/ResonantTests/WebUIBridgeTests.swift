@@ -308,6 +308,59 @@ final class WebUIBridgeTests: XCTestCase {
             XCTFail("Expected prep-only entry to fail meetings.continue")
         } catch {}
     }
+
+    func testMissedPushWhileWindowHiddenFlagTracksHiddenPushes() {
+        let bridge = WebUIBridge(appState: nil, surface: .main)
+        bridge.setVisible(true)
+        XCTAssertFalse(bridge.missedPushWhileWindowHidden)
+
+        bridge.push("models.changed", payload: ["ok": true])
+        XCTAssertTrue(bridge.missedPushWhileWindowHidden)
+
+        bridge.tearDown()
+        XCTAssertFalse(bridge.missedPushWhileWindowHidden)
+    }
+
+    func testEnsureActivePreparationStartedSynchronouslyMarksDownloadingInSnapshot() async throws {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let nano = StubBridgeTranscriber(id: "cohere-transcribe-2-nano-q8", isDownloaded: false, isLoaded: false)
+        nano.holdDownloadStream = stream
+        let registry = ModelRegistry(
+            adapters: [nano],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: nano.id, persistSelection: false)
+
+        let started = registry.ensureActivePreparationStarted(source: .settings)
+        XCTAssertTrue(started)
+
+        let snap = WebUIBridge.makeModelsSnapshot(
+            registry: registry,
+            activeMeetingBackend: .parakeet,
+            isMeetingRecording: false,
+            meetingDownloadingKind: nil,
+            meetingDownloadProgress: 0,
+            meetingDownloadError: nil,
+            roomSpeakerDownloaded: false,
+            roomSpeakerDownloading: false,
+            roomSpeakerProgress: 0,
+            roomSpeakerError: nil,
+            recordingSpeakerDownloaded: false,
+            recordingSpeakerDownloading: false,
+            recordingSpeakerProgress: 0,
+            recordingSpeakerError: nil,
+            meetingDownloadedLookup: { $0 == .parakeet }
+        )
+        XCTAssertTrue(snap.isDictationBusy)
+        let nanoRow = try XCTUnwrap(snap.dictation.first(where: { $0.id == nano.id }))
+        XCTAssertTrue(nanoRow.isDownloading)
+
+        continuation.finish()
+        while registry.isDownloading {
+            await Task.yield()
+        }
+    }
 }
 
 @MainActor
@@ -1178,6 +1231,7 @@ private final class StubBridgeTranscriber: Transcriber, @unchecked Sendable {
     let supportsAutoLanguageDetection = true
     var unloadCalls = 0
     var purgeCalls = 0
+    var holdDownloadStream: AsyncStream<Void>?
 
     init(id: String, isDownloaded: Bool = true, isLoaded: Bool = true) {
         self.id = id
@@ -1185,7 +1239,12 @@ private final class StubBridgeTranscriber: Transcriber, @unchecked Sendable {
         self.isLoaded = isLoaded
     }
 
-    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
+        if let stream = holdDownloadStream {
+            for await _ in stream {}
+        }
+        isDownloaded = true
+    }
     func load() async throws { isLoaded = true }
     func transcribe(audioURL: URL, language: String?) async throws -> String { "stub" }
     func transcribe(audioSamples: [Float], language: String?) async throws -> String { "stub" }

@@ -248,6 +248,21 @@ final class ZoomLocalRecordingsTests: XCTestCase {
         ledger.add(recordings[0].key)
         XCTAssertEqual(ledger.keys(), [recordings[0].key])
     }
+
+    @MainActor
+    func testExternalImporterStatusesReturnsSourcesAsynchronously() async {
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] },
+                lidStateProvider: { false },
+                observeHardware: false
+            )
+        )
+        let statuses = await appState.externalImporter.statuses()
+        XCTAssertEqual(statuses.count, ExternalImportSource.allCases.count)
+        XCTAssertEqual(Set(statuses.map(\.id)), Set(ExternalImportSource.allCases.map(\.rawValue)))
+        XCTAssertEqual(statuses.first?.id, ExternalImportSource.zoomLocal.rawValue)
+    }
 }
 
 final class AquaVoiceImportTests: XCTestCase {

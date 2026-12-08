@@ -375,8 +375,9 @@ final class WebUIBridgeLifecycleTests: XCTestCase {
         let gated: Set<RPCMethod> = [
             .authOAuth, .authPassword, .authVerifyEmail, .authResendVerification, .authSendCode, .authVerifyCode,
             .authClose, .authCancel, .companionMode, .windowZoom, .windowDrag,
+            .appExportDiagnostics, .meetingsImportAudio, .backupExportLocal, .backupImportLocal, .commandsPickFolder,
         ]
-        XCTAssertEqual(gated.count, 11)
+        XCTAssertEqual(gated.count, 16)
         XCTAssertEqual(Set(RPCMethod.allCases.filter(\.requiresCurrentVisibleGeneration)), gated)
     }
 

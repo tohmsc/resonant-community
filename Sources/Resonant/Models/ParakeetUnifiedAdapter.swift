@@ -114,7 +114,12 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
         try Task.checkCancellation()
     }
 
-    func unload() { lock.withLock { engine = nil } }
+    func unload() {
+        let releaseHandle = lock.withLock {
+            TranscriberAudioSupport.detachForOffMainRelease(&engine)
+        }
+        TranscriberAudioSupport.releaseOffMain(releaseHandle)
+    }
 
     func purgeDownloadedModel() {
         unload()

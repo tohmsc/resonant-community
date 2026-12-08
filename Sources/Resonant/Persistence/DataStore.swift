@@ -45,12 +45,15 @@ final class DataStore {
     /// a quarantine, so launch tells the user instead of leaving it a mystery.
     private(set) var quarantinedStoreBackupURL: URL?
 
+    private var inFlightSetupTask: Task<Void, Never>?
+
     /// Tests inject an isolated URL so persistence behavior can be exercised
     /// without sharing the user's application-support store.
     private let storeURLOverride: URL?
     /// Test seam executed after obsolete rows are staged for deletion but
     /// before the transaction saves. Throwing proves rollback/retry behavior.
     private let obsoletePunctuationRetirementPreSaveHook: (() throws -> Void)?
+    private let containerOpener: @Sendable (URL) async throws -> ModelContainer
     /// Test seam executed before `delete` / `performBackgroundWrite` commits.
     var preSaveHookForTesting: (@Sendable (_ operation: String) throws -> Void)?
     /// Test seam executed before `fetchChecked` reads from the main context.
@@ -69,25 +72,31 @@ final class DataStore {
 
     init(
         storeURLOverride: URL? = nil,
-        obsoletePunctuationRetirementPreSaveHook: (() throws -> Void)? = nil
+        obsoletePunctuationRetirementPreSaveHook: (() throws -> Void)? = nil,
+        containerOpener: (@Sendable (URL) async throws -> ModelContainer)? = nil
     ) {
         self.storeURLOverride = storeURLOverride
         self.obsoletePunctuationRetirementPreSaveHook = obsoletePunctuationRetirementPreSaveHook
+        self.containerOpener = containerOpener ?? { url in
+            try await Self.openContainerOffMain(at: url)
+        }
     }
 
-    private static let storeSchema = Schema([
-        DictationEntry.self,
-        MemoEntry.self,
-        DictionaryWord.self,
-        LearnedContextEntity.self,
-        LearnedStyleProfile.self,
-        LearnedFormatPreference.self,
-        DictationCorrectionEvent.self,
-        PersonalizationOutcome.self,
-        JournalDay.self,
-        MeetingEntry.self,
-        AmbientContextSnapshot.self,
-    ])
+    private nonisolated static func makeStoreSchema() -> Schema {
+        Schema([
+            DictationEntry.self,
+            MemoEntry.self,
+            DictionaryWord.self,
+            LearnedContextEntity.self,
+            LearnedStyleProfile.self,
+            LearnedFormatPreference.self,
+            DictationCorrectionEvent.self,
+            PersonalizationOutcome.self,
+            JournalDay.self,
+            MeetingEntry.self,
+            AmbientContextSnapshot.self,
+        ])
+    }
 
     nonisolated static func storeFamilyURLs(for storeURL: URL) -> [URL] {
         [
@@ -198,23 +207,55 @@ final class DataStore {
         print("[DataStore] \(logMessage): \(error)")
     }
 
+    nonisolated static func openContainerOffMain(at storeURL: URL) async throws -> ModelContainer {
+        try await Task.detached(priority: .userInitiated) {
+            do {
+                try FileManager.default.createDirectory(
+                    at: storeURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+            } catch {
+                // Let ModelContainer surface the underlying directory/open failure.
+            }
+            let schema = Self.makeStoreSchema()
+            let config = ModelConfiguration(
+                schema: schema,
+                url: storeURL,
+                allowsSave: true
+            )
+            return try ModelContainer(for: schema, configurations: config)
+        }.value
+    }
+
     func setup() async {
+        if let inFlightSetupTask {
+            await inFlightSetupTask.value
+            if isReady && !obsoletePunctuationRetirementCompleted {
+                retireObsoletePunctuationPreferences()
+            }
+            return
+        }
         guard !isReady else {
             if !obsoletePunctuationRetirementCompleted {
                 retireObsoletePunctuationPreferences()
             }
             return
         }
+        let task = Task { @MainActor [weak self] in
+            defer { self?.inFlightSetupTask = nil }
+            await self?.performSetup()
+        }
+        inFlightSetupTask = task
+        await task.value
+    }
+
+    private func performSetup() async {
         setupError = nil
         container = nil
+        let store = Self.resolvedStoreURL(override: storeURLOverride)
 
         do {
-            let config = ModelConfiguration(
-                schema: Self.storeSchema,
-                url: storeURL(),
-                allowsSave: true
-            )
-            container = try ModelContainer(for: Self.storeSchema, configurations: config)
+            container = try await containerOpener(store)
             isReady = true
             setupError = nil
             retireObsoletePunctuationPreferences()
@@ -228,19 +269,16 @@ final class DataStore {
             // Quarantine hides the user's whole history, so it is reserved for
             // a store that stays unopenable. A full disk or a momentary file
             // lock fails the same way and must leave the store where it is.
-            let store = storeURL()
-            guard !Self.volumeIsOutOfSpace(for: store) else {
+            let outOfSpace = await Task.detached(priority: .userInitiated) {
+                Self.volumeIsOutOfSpace(for: store)
+            }.value
+            guard !outOfSpace else {
                 print("[DataStore] Volume is out of space — leaving store in place")
                 return
             }
             try? await Task.sleep(for: .milliseconds(300))
             do {
-                let config = ModelConfiguration(
-                    schema: Self.storeSchema,
-                    url: store,
-                    allowsSave: true
-                )
-                container = try ModelContainer(for: Self.storeSchema, configurations: config)
+                container = try await containerOpener(store)
                 isReady = true
                 setupError = nil
                 retireObsoletePunctuationPreferences()
@@ -251,15 +289,12 @@ final class DataStore {
 
             // Attempt recovery: quarantine the main SQLite file plus WAL/SHM sidecars
             // before retrying with a fresh container.
-            quarantinedStoreBackupURL = Self.quarantineCorruptStoreFamily(at: store)
+            quarantinedStoreBackupURL = await Task.detached(priority: .userInitiated) {
+                Self.quarantineCorruptStoreFamily(at: store)
+            }.value
 
             do {
-                let config = ModelConfiguration(
-                    schema: Self.storeSchema,
-                    url: storeURL(),
-                    allowsSave: true
-                )
-                container = try ModelContainer(for: Self.storeSchema, configurations: config)
+                container = try await containerOpener(store)
                 isReady = true
                 setupError = nil
                 retireObsoletePunctuationPreferences()
@@ -1458,7 +1493,7 @@ final class DataStore {
         storeURL()
     }
 
-    private func storeURL() -> URL {
+    private nonisolated static func resolvedStoreURL(override storeURLOverride: URL?) -> URL {
         if let storeURLOverride { return storeURLOverride }
         guard let support = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
@@ -1467,9 +1502,15 @@ final class DataStore {
             // Fallback to temp directory — should never happen on macOS
             return FileManager.default.temporaryDirectory.appendingPathComponent("Resonant.store")
         }
-        let dir = support.appendingPathComponent("Resonant")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("Resonant.store")
+        return support.appendingPathComponent("Resonant").appendingPathComponent("Resonant.store")
+    }
+
+    private func storeURL() -> URL {
+        let url = Self.resolvedStoreURL(override: storeURLOverride)
+        if storeURLOverride == nil {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        return url
     }
 
     func resolvedAppSupportRoot() -> URL {

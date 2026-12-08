@@ -586,12 +586,12 @@ final class WorkspaceSyncEngine {
         let retentionCutoff = historyRetentionCutoff()
         let container = dataStore.container
         let smartLinks = smartLinkStore.links
-        let dictionaryWords = dictionaryStore.workspaceSnapshot()
+        let unsortedDictionaryWords = dictionaryStore.unsortedWorkspaceSnapshot()
         let standardizedURL = fileURL.standardizedFileURL
 
         // Fetch, serialize and write entirely off the main thread so SwiftData
-        // property faults, JSON serialization and releasing the full history
-        // don't block the UI.
+        // property faults, ICU word sorting, JSON serialization and releasing
+        // the full history don't block the UI.
         let summary: ExportSummary? = await Task.detached(priority: .utility) { [exportFence] in
             let collectStartedAt = ContinuousClock.now
             async let dictationDataTask = Self.exportedDictationData(container: container, cutoff: retentionCutoff)
@@ -606,7 +606,9 @@ final class WorkspaceSyncEngine {
             )
             let collectMilliseconds = DiagnosticTiming.milliseconds(from: collectStartedAt)
             settingsSnapshot.smartLinks = smartLinks
-            settingsSnapshot.dictionaryWords = dictionaryWords
+            settingsSnapshot.dictionaryWords = unsortedDictionaryWords.sorted {
+                $0.spoken.localizedCaseInsensitiveCompare($1.spoken) == .orderedAscending
+            }
             let settingsJSON = Self.workspaceSettingsJSON(
                 from: settingsSnapshot,
                 dictationHistory: dictationData.history,

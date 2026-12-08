@@ -375,14 +375,12 @@ final class BottomDictationPillController {
             backing: .buffered,
             defer: false
         )
-        panel.level = Self.panelWindowLevel
+        IndicatorOverlayWindowSupport.configureFloatingPanel(panel, level: Self.panelWindowLevel)
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
         panel.tabbingMode = .disallowed
-        panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
         panel.sharingType = .none // like the notch: never in screen shares
         panel.allowsUnconstrainedFrame = true
         panel.onSendEvent = { [weak self] event in
@@ -849,11 +847,11 @@ final class BottomDictationPillController {
                 }
             }
 
-            panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
-            panel.level = Self.panelWindowLevel
             let wasPanelVisible = panel.isVisible
-            if !wasPanelVisible {
-                panel.orderFrontRegardless()
+            if !wasPanelVisible || !panel.isOnActiveSpace {
+                IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelWindowLevel)
+            } else {
+                IndicatorOverlayWindowSupport.configureFloatingPanel(panel, level: Self.panelWindowLevel)
             }
 
             updateTrackingRect()
@@ -959,9 +957,7 @@ final class BottomDictationPillController {
             let pinnedDisplayId = appState.settingsManager.pinnedDisplayId
             repositionPanel(panel, pinnedDisplayId: pinnedDisplayId)
         }
-        panel.collectionBehavior = IndicatorOverlayWindowSupport.floatingCollectionBehavior
-        panel.level = Self.panelWindowLevel
-        panel.orderFrontRegardless()
+        IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelWindowLevel)
     }
 
     private func hasConnectedPinnedDisplay(_ pinnedDisplayId: Int?) -> Bool {
@@ -1264,8 +1260,7 @@ final class BottomDictationPillController {
                 preferredPointerDisplayID = pointerScreen.displayID
                 lastScreenDisplayID = pointerScreen.displayID
                 repositionPanel(panel, visibleFrame: pointerScreen.visibleFrame)
-                panel.level = Self.panelWindowLevel
-                panel.orderFrontRegardless()
+                IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelWindowLevel)
             }
         }
         let localRect = Self.pillRectInAppKitView(

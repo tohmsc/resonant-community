@@ -104,6 +104,8 @@ import { emailDomain } from "./components/PersonFace";
 import { CompanyScreen, isUnfiledRecentMeeting, PersonScreen, ProjectScreen, UnfiledScreen } from "./screens/Entity";
 import { HomeWelcome, SectionWelcome } from "./components/Welcome";
 import { isYoungVault } from "./welcome";
+import { buildFeedGroups, formatFeedTime, rowHoverMeta } from "./homeFeed";
+import { HomeFeedGroup } from "./components/HomeFeedGroup";
 import "./organize.css";
 import { WinCaption } from "./components/WinCaption";
 import { byPlatform, isWindowsPlatform, modShortcut, thisDevice } from "./platform";
@@ -117,19 +119,10 @@ const KIND_LABEL: Record<FeedKind, string> = { dictation: "Dictation", command: 
 
 // ── formatting ────────────────────────────────────────────────────────────
 
-const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+const time = formatFeedTime;
 
 /** "#hire" → "hire": a search for tags only. null when the query isn't a tag search. */
 const tagQuery = (q: string): string | null => (q.trim().startsWith("#") ? q.trim().replace(/^#+/, "").toLowerCase() : null);
-
-function dayLabel(iso: string): string {
-  const d = new Date(iso);
-  const start = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = Math.round((start(new Date()) - start(d)) / 86_400_000);
-  if (diff === 0) return "Today";
-  if (diff === 1) return "Yesterday";
-  return d.toLocaleDateString([], diff < 7 ? { weekday: "long" } : { weekday: "short", day: "numeric", month: "short" });
-}
 
 function duration(s: number | null): string {
   if (!s || s <= 0) return "";
@@ -143,13 +136,6 @@ function duration(s: number | null): string {
 function greeting(): string {
   const h = new Date().getHours();
   return h < 5 ? "Good evening" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
-}
-
-function subtitle(it: FeedItem): string {
-  const parts: string[] = [KIND_LABEL[it.kind]];
-  if ((it.kind === "dictation" || it.kind === "command") && it.wordCount) parts.push(it.wordCount === 1 ? "1 word" : `${it.wordCount} words`);
-  if (it.kind !== "dictation" && it.kind !== "command" && it.wordCount) parts.push(`${it.wordCount.toLocaleString()} words`);
-  return parts.join(" · ");
 }
 
 // ── pieces ────────────────────────────────────────────────────────────────
@@ -168,7 +154,6 @@ export function Row({
   allTags = [],
   selfEmails,
   showCompanyLabels = false,
-  hideFolderId,
   commandTargets,
   commandsEnabled,
   onOpenScope = () => undefined,
@@ -187,7 +172,6 @@ export function Row({
   allTags?: TagSummary[];
   selfEmails?: Set<string>;
   showCompanyLabels?: boolean;
-  hideFolderId?: string;
   commandTargets?: CommandTarget[];
   commandsEnabled?: boolean;
   onOpenScope?: (s: Scope) => void;
@@ -206,11 +190,14 @@ export function Row({
   const folder = isCommand && it.folderPath ? folderDisplay(it.folderPath) : null;
   const source = { bundleId: it.bundleId, url: it.url, appName: it.appName };
   const where = displayName(source);
-  const tags = it.tags ?? [];
-  const folderNames = (it.folderIds ?? [])
-    .filter((id) => id !== hideFolderId)
-    .map((id) => folders.find((f) => f.id === id)?.name)
-    .filter(Boolean) as string[];
+  const isNote = !isMeeting && !(it.kind === "memo" && Boolean(it.title));
+  const hoverMeta = rowHoverMeta({
+    kind: it.kind,
+    durationText: duration(it.durationSeconds),
+    wordCount: it.wordCount,
+    where,
+    botName: bot?.name ?? null,
+  });
 
   const [copied, setCopied] = useState(false);
   const [rerun, setRerun] = useState<{ state: "busy" | "ok" | "err"; text: string } | null>(null);
@@ -268,7 +255,7 @@ export function Row({
 
   return (
     <div
-      className={"row" + (open ? " open" : "")}
+      className={"row" + (isNote ? " row-note" : " row-titled") + (open ? " open" : "")}
       data-item-id={it.id}
       data-ctx="item"
       data-ctx-id={it.id}
@@ -281,14 +268,6 @@ export function Row({
         <span className="k">{bot ? <BotLogo id={bot.id} name={bot.name} preset={botTarget?.preset} size={16} /> : where ? <BrandMark source={source} fallback={<Icon />} /> : <Icon />}</span>
         <span className="w">
           <span className="ttl">{title}</span>
-          {/* one meta line: kind · size · projects · tags · passive suggestion hint */}
-          <span className="sub" data-time={time(it.date)}>
-            {bot && <span className="sub-bot"><Icons.command />{bot.name}</span>}
-            {folder && <span className="sub-folder sub-path" title={it.folderPath ?? undefined}><Icons.folder />{folder.name}</span>}
-            {subtitle(it)}
-            {folderNames.map((n) => <span key={n} className="sub-folder"><Icons.folder />{n}</span>)}
-            {tags.length > 0 && <span className="sub-tags">{tags.map((t) => `#${t}`).join(" ")}</span>}
-          </span>
         </span>
         <span className="row-right">
           {showCompanyLabels && dest && dest.companies.length > 0 && (
@@ -315,14 +294,14 @@ export function Row({
               )}
             </>
           )}
-          {(it.people?.length ?? 0) > 0 && <Faces people={it.people!} selfEmails={selfEmails} />}
-          {it.kind !== "dictation" && it.kind !== "command" && <span className="n">{duration(it.durationSeconds)}</span>}
         </span>
       </button>
       {/* Fixed rail: same buttons in the same places on every row. The meeting-only
           tag button sits first so copy, delete and ⋯ keep one x down the list.
           It opens the Organize popover (folders and tags), so the rail never changes width. */}
       <span className="row-acts">
+        {it.people && it.people.length > 0 && <Faces people={it.people} selfEmails={selfEmails} />}
+        {hoverMeta && <span className={"row-meta" + (hoverMeta.mono ? " mono" : "")}>{hoverMeta.text}</span>}
         {isCommand && canRunCommand && (
           <IconTip label={rerun?.state === "busy" ? "Sending…" : `Run again in ${bot?.name ?? "your agent"}`}>
             <button
@@ -1245,7 +1224,8 @@ export function App() {
       ));
     // "#hiring" searches tags only (prefix match); anything else searches everything, tags included.
     const tq = tagQuery(q);
-    const items = (snap?.items ?? []).filter((i) =>
+    if (!snap) return [];
+    const items = snap.items.filter((i) =>
       inScope(i) && (scope.type === "folder" || filter === "all" || i.kind === filter) &&
       (!q || (tq !== null ? !tq || (i.tags ?? []).some((t) => t.toLowerCase().startsWith(tq)) : i.text.toLowerCase().includes(q) || i.title.toLowerCase().includes(q) || (i.appName ?? "").toLowerCase().includes(q)
         || (displayName({ bundleId: i.bundleId, url: i.url, appName: i.appName }) ?? "").toLowerCase().includes(q)
@@ -1254,14 +1234,15 @@ export function App() {
         || (i.kind === "meeting" && meetingDestination(i, folders, allCompanies).companies.some(
           (c) => c.name.toLowerCase().includes(q) || c.domain.toLowerCase().includes(q)
         )))));
-    const out: { label: string; items: FeedItem[] }[] = [];
-    for (const it of items) {
-      const label = dayLabel(it.date);
-      const last = out[out.length - 1];
-      if (last?.label === label) last.items.push(it); else out.push({ label, items: [it] });
-    }
-    return out;
-  }, [snap, filter, query, scope, scopeCompany, projectMeetingIds, folders, allCompanies]);
+    const isHomeAllFeed = scope.type === "all" && filter === "all" && !q;
+    return buildFeedGroups({
+      items,
+      events: isHomeAllFeed ? meetings.data?.events : undefined,
+      live: isHomeAllFeed ? live : null,
+      nowMs: meetings.now,
+      groupHomeMeetings: isHomeAllFeed,
+    });
+  }, [snap, filter, query, scope, scopeCompany, projectMeetingIds, folders, allCompanies, meetings.data?.events, live, meetings.now]);
 
   const toggleProjectFolderExpand = useCallback((folderId: string) => {
     setCollapsedProjectFolders((prev) => {
@@ -2106,7 +2087,7 @@ export function App() {
       { id: "settings:diagnostics", group: "Actions", label: "Diagnostic report", icon: <Icons.pulse />, keywords: "settings diagnostics logs report bug", run: () => openSettings("diagnostics") },
       { id: "settings:check-setup", group: "Actions", label: "Check my setup", icon: <Icons.pulse />, keywords: "settings test mic paste microphone", run: () => openSettings("general", { anchor: "sec-check-my-setup" }) },
       { id: "help", group: "Actions", label: "Help & support", icon: <Icons.support />, keywords: "support contact feedback bug feature question", run: () => openSettings("general", { anchor: "sec-help" }) },
-      { id: "diagnostics", group: "Actions", label: "Export diagnostic report", icon: <Icons.download />, keywords: "logs bug", run: () => call("app.exportDiagnostics") },
+      { id: "diagnostics", group: "Actions", label: "Export diagnostic report", icon: <Icons.download />, keywords: "logs bug", run: () => void call("app.exportDiagnostics").catch((e: unknown) => flashSidebarRuleNotice({ message: e instanceof Error ? e.message : String(e) })) },
     );
     nav.forEach(([key, label, Icon]) => commands.push({ id: `nav:${key}`, group: "Go to", label, icon: <Icon />, run: () => goTo({ type: "all" }, key) }));
     folders.forEach((fo) => commands.push({ id: `folder:${fo.id}`, group: "Go to", label: fo.name, icon: <Icons.folder />, keywords: "folder", run: () => goTo({ type: "folder", id: fo.id }) }));
@@ -2348,7 +2329,7 @@ export function App() {
                     <Menu.Item className="mi" onClick={() => openSettings("general", { anchor: "sec-help" })}><Icons.support />Support &amp; Backup</Menu.Item>
                     <Menu.Item className="mi" onClick={() => call("vault.reveal")}><Icons.folder />Reveal Local Vault</Menu.Item>
                     <div className="msep" />
-                    <Menu.Item className="mi" onClick={() => call("app.exportDiagnostics")}>Export diagnostic report</Menu.Item>
+                    <Menu.Item className="mi" onClick={() => void call("app.exportDiagnostics").catch((e: unknown) => flashSidebarRuleNotice({ message: e instanceof Error ? e.message : String(e) }))}>Export diagnostic report</Menu.Item>
                   </Menu.Popup>
                 </Menu.Positioner>
               </Menu.Portal>
@@ -2371,7 +2352,7 @@ export function App() {
               onOpenMeetings={() => { setScope({ type: "all" }); setFilter("meeting"); }}
               audioRecording={recording}
               audioSource={audioSource}
-              audioStartedAt={recordingSince}
+              audioStartedAt={recordingSince} onError={(message) => flashSidebarRuleNotice({ message })}
             />
             <span className="tb-right">
               <button
@@ -2394,7 +2375,7 @@ export function App() {
               <WinCaption />
             </span>
           </div>
-          <div className="main-body">
+          <div className="main-body">{sidebarRuleNotice && (sideMode === "settings" || (!sidebarInline && !drawerOpen)) && <div className="nav-notice" role="status" style={{ position: "fixed", right: 16, bottom: 16, zIndex: 90, maxWidth: 360 }}><span className="nav-notice-t">{sidebarRuleNotice.message}</span>{sidebarRuleNotice.undo && <button type="button" className="nav-notice-btn" disabled={sidebarRuleNotice.undoBusy} onClick={() => { void handleUndoSidebarRuleNotice(); }}>Undo</button>}<button type="button" className="nav-notice-x" aria-label="Dismiss notification" onClick={() => setSidebarRuleNotice(null)}><Icons.x /></button></div>}
             <div
               className={
                 "content" +
@@ -2628,37 +2609,34 @@ export function App() {
                     </div>
                   )}
                   {groups.map((g) => (
-                    <div key={g.label}>
-                      <div className="group-h eyebrow"><span>{g.label}</span><span>{g.items.length}</span></div>
-                      <div className="rows">
-                        {g.items.map((it) => (
-                          <Row
-                            key={it.id}
-                            it={it}
-                            open={openId === it.id}
-                            onToggle={() => (it.kind === "meeting" ? openMeeting(it.id, "notes") : setOpenId(openId === it.id ? null : it.id))}
-                            onOpenTranscript={it.kind === "meeting" ? () => openMeeting(it.id, "transcript") : undefined}
-                            onAsk={it.kind === "meeting" && it.hasTranscript ? () => {
-                              openMeeting(it.id, "transcript");
-                              requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("resonant:focus-ask"))));
-                            } : undefined}
-                            folders={folders}
-                            companies={allCompanies}
-                            allTags={allTags}
-                            selfEmails={selfEmailSet}
-                            showCompanyLabels={scope.type === "folder"}
-                            hideFolderId={scope.type === "folder" ? scope.id : undefined}
-                            commandTargets={commandTargets ?? undefined}
-                            commandsEnabled={showCommands}
-                            onOpenScope={goTo}
-                            onNewFolder={(x) => setNewFolderFor(x)}
-                            onEditTags={(x) => setTagging(x)}
-                            onDelete={handleDeleteItem}
-                            onAutoTagged={load}
-                          />
-                        ))}
-                      </div>
-                    </div>
+                    <HomeFeedGroup
+                      key={g.key}
+                      group={g}
+                      now={meetings.now}
+                      live={live}
+                      busy={meetings.busy}
+                      recording={meetings.recording}
+                      onJoin={meetings.join}
+                      onRecord={(eventId) => { void meetings.record(eventId); }}
+                      onContinue={(id) => { void meetings.continueMeeting(id).then((err) => { if (err) flashSidebarRuleNotice({ message: err }); }); }}
+                      onOpenMeeting={(id) => openMeeting(id, "notes")}
+                      renderRow={(it) => (
+                        <Row
+                          key={it.id} it={it} open={openId === it.id}
+                          onToggle={() => (it.kind === "meeting" ? openMeeting(it.id, "notes") : setOpenId(openId === it.id ? null : it.id))}
+                          onOpenTranscript={it.kind === "meeting" ? () => openMeeting(it.id, "transcript") : undefined}
+                          onAsk={it.kind === "meeting" && it.hasTranscript ? () => {
+                            openMeeting(it.id, "transcript");
+                            requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("resonant:focus-ask"))));
+                          } : undefined}
+                          folders={folders} companies={allCompanies} allTags={allTags} selfEmails={selfEmailSet}
+                          showCompanyLabels={scope.type === "folder"}
+                          commandTargets={commandTargets ?? undefined} commandsEnabled={showCommands}
+                          onOpenScope={goTo} onNewFolder={(x) => setNewFolderFor(x)} onEditTags={(x) => setTagging(x)}
+                          onDelete={handleDeleteItem} onAutoTagged={load}
+                        />
+                      )}
+                    />
                   ))}
                 </section>
               )}

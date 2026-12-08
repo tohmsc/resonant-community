@@ -4,100 +4,198 @@ import FluidAudio
 import Foundation
 import os
 
-/// Wraps FluidAudio's Cohere Transcribe (cache-external CoreML) — encoder-decoder
-/// ASR with hard-coded language conditioning across 14 languages. FluidAudio
-/// handles long audio with overlapping windows and token-level stitching.
+/// Wraps FluidAudio's Core ML / Apple Neural Engine Cohere pipeline
+/// (`CoherePipeline`), supporting both legacy Cohere Transcribe (`03-2026`)
+/// and Cohere Transcribe 2 Nano (`2.0-nano`, 450M INT8 encoder + FP16 decoder).
 final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
+
+    enum Variant: String, CaseIterable, Sendable {
+        case march2026
+        case transcribe2NanoANE
+
+        var modelID: String {
+            switch self {
+            case .march2026: "cohere-transcribe-q8"
+            case .transcribe2NanoANE: "cohere-transcribe-2-nano-ane"
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .march2026: "Cohere Transcribe (Beta)"
+            case .transcribe2NanoANE: "Cohere Transcribe 2 Nano (ANE)"
+            }
+        }
+
+        var description: String {
+            switch self {
+            case .march2026: "14 languages · ANE · ~2 GB"
+            case .transcribe2NanoANE: "14 languages · auto-detect · Neural Engine · low RAM · ~530 MB"
+            }
+        }
+
+        var downloadSizeBytes: Int64 {
+            switch self {
+            case .march2026: 2_000_000_000
+            case .transcribe2NanoANE: 530_000_000
+            }
+        }
+
+        var modelURL: URL? {
+            switch self {
+            case .march2026: URL(string: "https://huggingface.co/FluidInference/cohere-transcribe-03-2026-coreml")
+            case .transcribe2NanoANE: URL(string: "https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml")
+            }
+        }
+
+        var cohereModel: CohereAsrConfig.Model {
+            switch self {
+            case .march2026: .transcribeMarch2026
+            case .transcribe2NanoANE: .transcribe2Nano
+            }
+        }
+
+        var repo: Repo { cohereModel.repo }
+
+        var supportsAutoLanguageDetection: Bool { cohereModel.detectsLanguage }
+
+        /// The 03-2026 repo places `vocab.json` at the repo root instead of `q8/`;
+        /// 2.0 Nano ships `q8/vocab.json` alongside its compiled bundles.
+        var needsRootVocabWorkaround: Bool { self == .march2026 }
+    }
 
     private static let log = Logger.resonant("CohereTranscribeAdapter")
 
-    let id = "cohere-transcribe-q8"
-    let displayName = "Cohere Transcribe (Beta)"
-    let description = "14 languages · ANE · ~2 GB"
-    let downloadSizeBytes: Int64 = 2_000_000_000
-    let modelURL: URL? = URL(string: "https://huggingface.co/FluidInference/cohere-transcribe-03-2026-coreml")
+    let variant: Variant
+    var id: String { variant.modelID }
+    var displayName: String { variant.displayName }
+    var description: String { variant.description }
+    var downloadSizeBytes: Int64 { variant.downloadSizeBytes }
+    var modelURL: URL? { variant.modelURL }
     let supportedLanguageCodes: Set<String> = [
         "en", "fr", "de", "es", "it", "pt", "nl",
         "pl", "el", "ar", "ja", "zh", "vi", "ko",
     ]
-    let supportsAutoLanguageDetection = false
+    var supportsAutoLanguageDetection: Bool { variant.supportsAutoLanguageDetection }
 
     private let lock = NSLock()
     private var pipeline: CoherePipeline?
     private var loadedModels: CoherePipeline.LoadedModels?
 
-    /// Cohere has no language-ID; pick a default when caller doesn't specify one.
+    /// Cohere 03-2026 has no language-ID; pick a default when caller doesn't specify one.
     /// English is the lowest-WER setting on the published benchmarks.
     private static let fallbackLanguage: CohereAsrConfig.Language = .english
+
+    init(variant: Variant = .march2026) {
+        self.variant = variant
+    }
 
     var isLoaded: Bool {
         lock.withLock { loadedModels != nil }
     }
 
     var isDownloaded: Bool {
-        let dir = Self.modelDirectory()
-        let fm = FileManager.default
-        return ModelNames.CohereTranscribe.requiredModels.allSatisfy {
-            let url = dir.appendingPathComponent($0)
-            if $0.hasSuffix(".mlmodelc") {
-                var isDirectory: ObjCBool = false
-                return fm.fileExists(atPath: url.path, isDirectory: &isDirectory)
-                    && isDirectory.boolValue
-                    && fm.fileExists(atPath: url.appendingPathComponent("coremldata.bin").path)
+        Self.isDownloaded(variant: variant)
+    }
+
+    var onDiskCacheBytes: Int64 {
+        let dir = Self.modelDirectory(for: variant)
+        guard let enumerator = FileManager.default.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey],
+            options: [],
+            errorHandler: nil
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey]) else {
+                continue
             }
-            return fm.fileExists(atPath: url.path)
+            if let allocated = values.totalFileAllocatedSize {
+                total += Int64(allocated)
+            } else if let size = values.fileSize {
+                total += Int64(size)
+            }
         }
+        return min(total, downloadSizeBytes)
     }
 
     var requiresDownload: Bool { true }
+    var preservesVerifiedDownloadOnLoadTimeout: Bool { variant == .transcribe2NanoANE }
+
+    static func isDownloaded(variant: Variant = .march2026) -> Bool {
+        let dir = modelDirectory(for: variant)
+        let fm = FileManager.default
+        return ModelNames.CohereTranscribe.requiredModels.allSatisfy { fileName in
+            let url = dir.appendingPathComponent(fileName)
+            if fileName.hasSuffix(".mlmodelc") {
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                      isDirectory.boolValue,
+                      fm.fileExists(atPath: url.appendingPathComponent("coremldata.bin").path)
+                else {
+                    return false
+                }
+                return fileExistsAndNonEmpty(url.appendingPathComponent("model.mil"), fileManager: fm)
+                    && fileExistsAndNonEmpty(url.appendingPathComponent("weights/weight.bin"), fileManager: fm)
+            }
+            return fileExistsAndNonEmpty(url, fileManager: fm)
+        }
+    }
 
     /// File-only download. Used by both the dictation `download(...)` flow
     /// and the meeting tab's downloader so neither path triggers a wasted
     /// `loadFromDisk()` against weights that the meeting `MeetingSharedModelStore`
     /// will load fresh anyway.
     static func downloadFilesOnly(
+        variant: Variant = .march2026,
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
     ) async throws {
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
-            // FluidAudio's ModelHub.download walks only the `q8/` subPath and then
-            // verifies every entry in `requiredModels` is on disk — including
-            // `vocab.json`, which lives at the repo root. Stage it first so
-            // the post-download check passes.
-            try await ensureVocabPresent()
+            if variant.needsRootVocabWorkaround {
+                // FluidAudio's ModelHub.download walks only the `q8/` subPath and then
+                // verifies every entry in `requiredModels` is on disk — including
+                // `vocab.json`, which lives at the repo root for 03-2026. Stage it first so
+                // the post-download check passes.
+                try await ensureVocabPresent(for: variant)
+            }
             let parent = parentDirectory()
-            try await ModelHub.download(.cohereTranscribeCoreml, to: parent) { progress in
+            ModelCacheBackupExclusion.excludeDirectory(parent)
+            try await ModelHub.download(variant.repo, to: parent) { progress in
                 onProgress(ModelDownloadProgress(progress))
             }
+            ModelCacheBackupExclusion.excludeDirectory(modelDirectory(for: variant))
         }
     }
 
     func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {
-        try await Self.downloadFilesOnly(onProgress: onProgress)
+        try await Self.downloadFilesOnly(variant: variant, onProgress: onProgress)
         onProgress(ModelDownloadProgress(fraction: 1.0, phase: .downloading))
     }
 
     func load() async throws {
         guard !isLoaded else { return }
+        guard isDownloaded else { throw TranscriberError.notDownloaded }
         try await loadFromDisk()
     }
 
     func transcribe(audioURL: URL, language: String? = nil) async throws -> String {
         if !isLoaded { try await load() }
         let prepared = try TranscriberAudioSupport.preparedInput(from: audioURL)
-        return try await runTranscription(samples: prepared.preparedSamples, language: language)
+        return try await runTranscription(prepared: prepared, language: language)
     }
 
     func transcribe(audioSamples: [Float], language: String? = nil) async throws -> String {
         if !isLoaded { try await load() }
-        let prepared = try TranscriberAudioSupport.preparedSamples(audioSamples)
-        return try await runTranscription(samples: prepared, language: language)
+        let prepared = try TranscriberAudioSupport.preparedInput(audioSamples)
+        return try await runTranscription(prepared: prepared, language: language)
     }
 
     func unload() {
-        lock.withLock {
-            pipeline = nil
-            loadedModels = nil
+        let releaseHandle = lock.withLock {
+            TranscriberAudioSupport.detachForOffMainRelease(&pipeline, &loadedModels)
         }
+        TranscriberAudioSupport.releaseOffMain(releaseHandle)
     }
 
     /// Without this the registry's load-failure recovery re-runs the same failing
@@ -105,32 +203,96 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
     /// from inside the app.
     func purgeDownloadedModel() {
         unload()
-        Self.log.info("Purging Cohere Transcribe cache")
-        try? FileManager.default.removeItem(at: Self.modelDirectory())
+        Self.log.info("Purging Cohere CoreML (\(self.variant.rawValue, privacy: .public)) cache")
+        try? FileManager.default.removeItem(at: Self.modelDirectory(for: variant))
+    }
+
+    // MARK: - Pure Helpers
+
+    static func resolvedCoreMLLanguage(
+        for variant: Variant,
+        language: String?,
+        durationSeconds: Double,
+        primedLanguages: [String]
+    ) -> CohereAsrConfig.Language? {
+        switch variant {
+        case .march2026:
+            return mapFixedLanguage(language, primedLanguages: primedLanguages)
+        case .transcribe2NanoANE:
+            guard let hint = CohereTranscribe2Adapter.resolvedLanguageHint(
+                language,
+                durationSeconds: durationSeconds,
+                primedLanguages: primedLanguages
+            ) else {
+                return nil
+            }
+            return CohereAsrConfig.Language(rawValue: hint)
+        }
+    }
+
+    static func resolvedCoreMLTranscriptMode(
+        for variant: Variant,
+        removeFillersEnabled: Bool,
+        removeFalseStartsEnabled: Bool
+    ) -> CohereAsrConfig.TranscriptMode {
+        guard variant.cohereModel.supportsTranscriptModes else {
+            return .verbatim
+        }
+        return (removeFillersEnabled && removeFalseStartsEnabled) ? .clean : .verbatim
+    }
+
+    static func resolvedCoreMLChunkingMode(
+        resolvedLanguage: CohereAsrConfig.Language?,
+        primedLanguages: [String]
+    ) -> CoherePipeline.ChunkingMode {
+        if resolvedLanguage == nil {
+            let hasSpacelessPrimed = primedLanguages.contains { raw in
+                guard let code = CohereTranscribe2Adapter.normalizedBaseLanguageCode(raw) else { return false }
+                return code == "ja" || code == "zh"
+            }
+            if hasSpacelessPrimed {
+                return .pauseAligned()
+            }
+        }
+        return .automatic
     }
 
     // MARK: - Internals
 
     private func loadFromDisk() async throws {
-        let dir = Self.modelDirectory()
+        try Task.checkCancellation()
+        let dir = Self.modelDirectory(for: variant)
         let models = try await CoherePipeline.loadModels(
             encoderDir: dir,
             decoderDir: dir,
-            vocabDir: dir
+            vocabDir: dir,
+            model: variant.cohereModel
         )
+        try Task.checkCancellation()
         let pipeline = CoherePipeline()
-        try await Self.warmUp(pipeline: pipeline, models: models)
+        try await Self.warmUp(pipeline: pipeline, models: models, variant: variant)
         lock.withLock {
             self.pipeline = pipeline
             self.loadedModels = models
         }
     }
 
-    private static func warmUp(pipeline: CoherePipeline, models: CoherePipeline.LoadedModels) async throws {
+    private static func warmUp(
+        pipeline: CoherePipeline,
+        models: CoherePipeline.LoadedModels,
+        variant: Variant
+    ) async throws {
         try Task.checkCancellation()
         let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
+        let mode: CohereAsrConfig.TranscriptMode = variant.cohereModel.supportsTranscriptModes ? .clean : .verbatim
         do {
-            _ = try await pipeline.transcribeLong(audio: silence, models: models, language: Self.mapLanguage(nil))
+            _ = try await pipeline.transcribe(
+                audio: silence,
+                models: models,
+                language: .english,
+                transcriptMode: mode,
+                maxNewTokens: 1
+            )
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -139,27 +301,61 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
         try Task.checkCancellation()
     }
 
-    private func runTranscription(samples: [Float], language: String?) async throws -> String {
+    private func runTranscription(
+        prepared: TranscriberAudioSupport.PreparedInput,
+        language: String?
+    ) async throws -> String {
         let (pipeline, models) = lock.withLock { (self.pipeline, self.loadedModels) }
         guard let pipeline, let models else {
             throw TranscriberError.notLoaded
         }
-        let lang = Self.mapLanguage(language)
+        let rawDurationSeconds = Double(prepared.originalSampleCount) / Double(DictationAudioAnalyzer.sampleRate)
+        let primedLanguages = Defaults[.primedLanguages]
+        let resolvedLanguage = Self.resolvedCoreMLLanguage(
+            for: variant,
+            language: language,
+            durationSeconds: rawDurationSeconds,
+            primedLanguages: primedLanguages
+        )
+        let transcriptMode = Self.resolvedCoreMLTranscriptMode(
+            for: variant,
+            removeFillersEnabled: Defaults[.removeFillersEnabled],
+            removeFalseStartsEnabled: Defaults[.removeFalseStartsEnabled]
+        )
+        let chunking = Self.resolvedCoreMLChunkingMode(
+            resolvedLanguage: resolvedLanguage,
+            primedLanguages: primedLanguages
+        )
 
-        let result = try await pipeline.transcribeLong(audio: samples, models: models, language: lang)
-        return result.text
+        let result = try await pipeline.transcribeLong(
+            audio: prepared.preparedSamples,
+            models: models,
+            language: resolvedLanguage,
+            transcriptMode: transcriptMode,
+            chunking: chunking,
+            skipSilentWindows: true
+        )
+        if result.cappedWindows > 0 {
+            Self.log.warning(
+                "Cohere CoreML (\(self.variant.rawValue, privacy: .public)) hit KV-cache cap on \(result.cappedWindows, privacy: .public) window(s)"
+            )
+        }
+        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func mapLanguage(_ language: String?) -> CohereAsrConfig.Language {
+    private static func mapFixedLanguage(
+        _ language: String?,
+        primedLanguages: [String]
+    ) -> CohereAsrConfig.Language {
         let candidate: String? = {
             if let language, !language.isEmpty, language.lowercased() != "auto" {
                 return language
             }
-            return Defaults[.primedLanguages].first
+            return primedLanguages.first
         }()
         guard let candidate, !candidate.isEmpty else { return fallbackLanguage }
         let normalized = candidate.lowercased()
-        let baseCode = normalized.split(separator: "-").first.map(String.init) ?? normalized
+        let baseCode = normalized.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? normalized
         return CohereAsrConfig.Language(rawValue: baseCode) ?? fallbackLanguage
     }
 
@@ -167,12 +363,18 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
         MLModelConfigurationUtils.defaultModelsDirectory()
     }
 
-    private static func modelDirectory() -> URL {
-        MLModelConfigurationUtils.defaultModelsDirectory(for: .cohereTranscribeCoreml)
+    static func modelDirectory(for variant: Variant = .march2026) -> URL {
+        MLModelConfigurationUtils.defaultModelsDirectory(for: variant.repo)
     }
 
-    private static func ensureVocabPresent() async throws {
-        let dir = modelDirectory()
+    private static func fileExistsAndNonEmpty(_ url: URL, fileManager: FileManager) -> Bool {
+        guard fileManager.fileExists(atPath: url.path) else { return false }
+        let attrs = try? fileManager.attributesOfItem(atPath: url.path)
+        return ((attrs?[.size] as? NSNumber)?.int64Value ?? 0) > 0
+    }
+
+    private static func ensureVocabPresent(for variant: Variant) async throws {
+        let dir = modelDirectory(for: variant)
         let dest = dir.appendingPathComponent(ModelNames.CohereTranscribe.vocab)
         if FileManager.default.fileExists(atPath: dest.path) { return }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

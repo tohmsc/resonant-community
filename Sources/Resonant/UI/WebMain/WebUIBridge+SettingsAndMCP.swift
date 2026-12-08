@@ -973,12 +973,8 @@ extension WebUIBridge {
             panel.canChooseFiles = false
             panel.allowsMultipleSelection = false
             panel.prompt = "Select Folder"
-            if let keyWindow = NSApp.keyWindow {
-                let response = await panel.beginSheetModal(for: keyWindow)
-                return FolderPickResultDTO(path: response == .OK ? panel.url?.path : nil)
-            }
-            let response = panel.runModal()
-            return FolderPickResultDTO(path: response == .OK ? panel.url?.path : nil)
+            let url = try await presentFilePanel(panel)
+            return FolderPickResultDTO(path: url?.path)
 
         case "commands.run":
             let p = try BridgeParams.decode(CommandRunParams.self, from: params, errorDescription: "commands.run needs prompt")

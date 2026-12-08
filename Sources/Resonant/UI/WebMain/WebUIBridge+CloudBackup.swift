@@ -66,7 +66,7 @@ extension WebUIBridge {
                 UTType(filenameExtension: "resonantbackup") ?? .json,
                 .json,
             ]
-            guard panel.runModal() == .OK, let url = panel.url else {
+            guard let url = try await presentFilePanel(panel) else {
                 return LocalBackupExportResultDTO(
                     ok: false,
                     cancelled: true,
@@ -98,7 +98,7 @@ extension WebUIBridge {
                 UTType(filenameExtension: "resonantbackup") ?? .json,
                 .json,
             ]
-            guard panel.runModal() == .OK, let url = panel.url else {
+            guard let url = try await presentFilePanel(panel) else {
                 return LocalBackupImportResultDTO(
                     ok: false,
                     cancelled: true,

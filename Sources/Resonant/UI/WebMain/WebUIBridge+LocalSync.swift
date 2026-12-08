@@ -84,6 +84,7 @@ extension WebUIBridge {
     func handleLocalSync(method: String, params: [String: Any]) async throws -> any Encodable {
         let appState = try requireAppState()
         let manager = appState.localMeetingSyncManager
+        await manager.ensureIdentityHydrated()
 
         switch method {
         case "localSync.status":
@@ -118,7 +119,7 @@ extension WebUIBridge {
             guard !trimmed.isEmpty else {
                 throw BridgeError(errorDescription: "localSync.unpairDevice requires a non-empty deviceId")
             }
-            manager.unpairDevice(deviceID: trimmed)
+            await manager.unpairDeviceAsync(deviceID: trimmed)
             return localSyncStatus(appState: appState)
 
         default:

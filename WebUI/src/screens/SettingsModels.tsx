@@ -195,7 +195,7 @@ export function ListSkeleton({ rows }: { rows: number }) {
 export function dictationAction(m: DictationModel, api: ModelsApi): ReactNode {
   const { models, pending, run } = api;
   const busy = models?.isDictationBusy ?? false;
-  if (m.isDownloading) return <span className="mdl-pct">{pct(m.downloadProgress)}</span>;
+  if (m.isDownloading) return <span className="mdl-pct">{m.isDownloaded ? "Loading…" : pct(m.downloadProgress)}</span>;
   const working = pending === `models.downloadDictation:${m.id}` || pending === `models.selectDictation:${m.id}`;
   if (m.isActive && m.error && !m.isLoaded) {
     return (
