@@ -1,3 +1,4 @@
+import AppKit
 import Defaults
 import Metal
 import XCTest
@@ -1072,6 +1073,695 @@ final class MicroDictationIndicatorTests: XCTestCase {
         WebUIBridge.applySettingsPatch(["pinnedDisplayId": NSNull()], to: settings)
         XCTAssertNil(settings.pinnedDisplayId)
     }
+
+    func testLeftMarginSliverAndGlassOrbRestoreClickThroughImmediatelyOnExit() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to host floating micro panel")
+        let settings = SettingsManager.shared
+        let savedStyle = settings.dictationIndicatorStyle
+        let savedOrbSize = settings.glassOrbSize
+        let savedOrbPosition = settings.glassOrbPosition
+        let savedModel = settings.selectedModelId
+        defer {
+            settings.dictationIndicatorStyle = savedStyle
+            settings.glassOrbSize = savedOrbSize
+            settings.glassOrbPosition = savedOrbPosition
+            settings.selectedModelId = savedModel
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MicroIndicatorClickThrough-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let stub = MicroStubTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")
+        let registry = ModelRegistry(
+            adapters: [stub],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: stub.id, persistSelection: false)
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            modelRegistry: registry,
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.memoManager.supportRootOverrideForTesting = root
+        appState.notchCoordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        defer { appState.shutdown() }
+
+        try await registry.prepareActive(source: .appLaunch)
+        settings.dictationIndicatorStyle = .leftMarginSliver
+        let controller = MicroDictationIndicatorController(
+            coordinator: appState.notchCoordinator,
+            appState: appState
+        )
+        var pointer = CGPoint(x: -10_000, y: -10_000)
+        var pressedButtons = 0
+        controller.pointerLocationProvider = { pointer }
+        controller.pressedMouseButtonsProvider = { pressedButtons }
+        controller.setup()
+        defer { controller.teardown() }
+
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+        for _ in 0..<40 where !(controller.isVisible && controller.presentationForTesting.isPresented) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(controller.isVisible, "micro panel must be visible when screen is present and model is loaded")
+        let panel = try XCTUnwrap(controller.panelForTesting)
+
+        // Hover sliver and wait past 110 ms widen delay -> panel becomes interactive.
+        pointer = CGPoint(x: panel.frame.minX + 2, y: panel.frame.midY)
+        controller.handlePointerMoveForTesting()
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertTrue(controller.presentationForTesting.isHovered)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertTrue(panel.acceptsMouseMovedEvents)
+
+        // Move pointer off the sliver: click-through must return immediately, not after 180 ms.
+        pointer = CGPoint(x: panel.frame.minX + 80, y: panel.frame.midY)
+        controller.handlePointerMoveForTesting()
+        XCTAssertTrue(panel.ignoresMouseEvents, "leaving sliver must restore click-through immediately")
+        XCTAssertFalse(panel.acceptsMouseMovedEvents)
+
+        // Switch to Glass Orb and verify halo outside orb circle stays click-through.
+        settings.dictationIndicatorStyle = .glassOrb
+        try await Task.sleep(for: .milliseconds(80))
+        let orbCenter = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        pointer = orbCenter
+        controller.handlePointerMoveForTesting()
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertTrue(panel.acceptsMouseMovedEvents)
+
+        let haloPoint = CGPoint(x: panel.frame.minX + 2, y: panel.frame.minY + 2)
+        pointer = haloPoint
+        controller.handlePointerMoveForTesting()
+        XCTAssertTrue(panel.ignoresMouseEvents, "transparent halo around Glass Orb must pass clicks through")
+        XCTAssertFalse(panel.acceptsMouseMovedEvents)
+
+        // External drag entering Glass Orb stays click-through until leftMouseUp.
+        pressedButtons = 1 << 0
+        pointer = orbCenter
+        controller.handlePointerEventForTesting(type: .leftMouseDragged)
+        XCTAssertTrue(panel.ignoresMouseEvents, "held external drag over Glass Orb must remain click-through")
+        // Delayed older .leftMouseUp / .otherMouseUp with live button held stays click-through.
+        controller.handlePointerEventForTesting(type: .leftMouseUp)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        pressedButtons = 1 << 3
+        controller.handlePointerEventForTesting(type: .otherMouseDragged, buttonNumber: 3)
+        controller.handlePointerEventForTesting(type: .otherMouseUp, buttonNumber: 3)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        // Legitimate release with briefly stale button bit re-arms stationary cursor once released.
+        pressedButtons = 1 << 0
+        controller.handlePointerEventForTesting(type: .leftMouseUp)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        pressedButtons = 0
+        let orbRearmDeadline = ContinuousClock().now + .milliseconds(200)
+        while ContinuousClock().now < orbRearmDeadline, panel.ignoresMouseEvents {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(panel.ignoresMouseEvents, "releasing external drag over Glass Orb re-arms mouse acceptance")
+
+        // Normal release (bit already cleared) re-arms synchronously.
+        pointer = haloPoint
+        controller.handlePointerMoveForTesting()
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        pressedButtons = 1 << 0
+        pointer = orbCenter
+        controller.handlePointerEventForTesting(type: .leftMouseDragged)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        pressedButtons = 0
+        controller.handlePointerEventForTesting(type: .leftMouseUp)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        // Hiding while an orb drag is active clears orbDrag and restores click-through.
+        pressedButtons = 1 << 0
+        controller.beginOrbDragForTesting()
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+        appState.notchCoordinator.setState(.idle)
+        for _ in 0..<40 where controller.presentationForTesting.isPresented {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
+    func testLeftMarginSliverIgnoresExternalDragAndQueuedMoveAfterDismissal() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to host floating micro panel")
+        let settings = SettingsManager.shared
+        let savedStyle = settings.dictationIndicatorStyle
+        let savedModel = settings.selectedModelId
+        let savedOrbPosition = settings.glassOrbPosition
+        defer {
+            settings.dictationIndicatorStyle = savedStyle
+            settings.selectedModelId = savedModel
+            settings.glassOrbPosition = savedOrbPosition
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SliverExternalDrag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let stub = MicroStubTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")
+        let registry = ModelRegistry(
+            adapters: [stub],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: stub.id, persistSelection: false)
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            modelRegistry: registry,
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.memoManager.supportRootOverrideForTesting = root
+        appState.notchCoordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        defer { appState.shutdown() }
+
+        try await registry.prepareActive(source: .appLaunch)
+        settings.dictationIndicatorStyle = .leftMarginSliver
+        let controller = MicroDictationIndicatorController(
+            coordinator: appState.notchCoordinator,
+            appState: appState
+        )
+        var pointer = CGPoint(x: -10_000, y: -10_000)
+        var pressedButtons = 0
+        controller.pointerLocationProvider = { pointer }
+        controller.pressedMouseButtonsProvider = { pressedButtons }
+        controller.setup()
+        defer { controller.teardown() }
+
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+        for _ in 0..<40 where !(controller.isVisible && controller.presentationForTesting.isPresented) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(controller.isVisible)
+        let panel = try XCTUnwrap(controller.panelForTesting)
+        let sliverPoint = CGPoint(x: panel.frame.minX + 2, y: panel.frame.midY)
+
+        // Holding an external drag across the sliver must not arm hover or accept clicks.
+        pressedButtons = 1 << 0
+        pointer = sliverPoint
+        controller.handlePointerEventForTesting(type: .leftMouseDragged)
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertFalse(controller.presentationForTesting.isHovered)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        // Delayed older .leftMouseUp with live button still held must not arm sliver hover.
+        controller.handlePointerEventForTesting(type: .leftMouseUp)
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertFalse(controller.presentationForTesting.isHovered)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        // Legitimate release whose monitor tick sees a briefly stale bit still arms sliver hover after dwell.
+        controller.handlePointerEventForTesting(type: .leftMouseUp)
+        pressedButtons = 0
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertTrue(controller.presentationForTesting.isHovered)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        // Queued pointer moves delivered after dismissal (during fade-out while isPresented == false)
+        // must leave the fading panel click-through.
+        pointer = CGPoint(x: panel.frame.minX + 80, y: panel.frame.midY)
+        controller.handlePointerMoveForTesting()
+        appState.notchCoordinator.setState(.idle)
+        for _ in 0..<40 where controller.presentationForTesting.isPresented {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertFalse(controller.presentationForTesting.isPresented)
+        pointer = sliverPoint
+        controller.handlePointerMoveForTesting()
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertFalse(controller.presentationForTesting.isHovered)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
+    func testGlassOrbQueuedDragPreservesReleaseAndWatchdogRecoversLostMouseUp() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to host floating micro panel")
+        let settings = SettingsManager.shared
+        let savedStyle = settings.dictationIndicatorStyle
+        let savedModel = settings.selectedModelId
+        let savedOrbPosition = settings.glassOrbPosition
+        defer {
+            settings.dictationIndicatorStyle = savedStyle
+            settings.selectedModelId = savedModel
+            settings.glassOrbPosition = savedOrbPosition
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OrbQueuedRelease-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let stub = MicroStubTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")
+        let registry = ModelRegistry(
+            adapters: [stub],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: stub.id, persistSelection: false)
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            modelRegistry: registry,
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.memoManager.supportRootOverrideForTesting = root
+        appState.notchCoordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        defer { appState.shutdown() }
+
+        try await registry.prepareActive(source: .appLaunch)
+        settings.dictationIndicatorStyle = .glassOrb
+        settings.glassOrbPosition = GlassOrbGeometry.defaultPosition
+        let controller = MicroDictationIndicatorController(
+            coordinator: appState.notchCoordinator,
+            appState: appState
+        )
+        var pointer = CGPoint(x: -10_000, y: -10_000)
+        var pressedButtons = 0
+        var pressCount = 0
+        controller.pointerLocationProvider = { pointer }
+        controller.pressedMouseButtonsProvider = { pressedButtons }
+        controller.reduceMotionProvider = { false }
+        controller.onOrbPressForTesting = { pressCount += 1 }
+        controller.setup()
+        defer { controller.teardown() }
+
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+        for _ in 0..<40 where !(controller.isVisible && controller.presentationForTesting.isPresented) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let panel = try XCTUnwrap(controller.panelForTesting)
+        let orbCenter = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        pointer = orbCenter
+        controller.handlePointerMoveForTesting()
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        let windowPoint = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2)
+        let downEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: windowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        pressedButtons = 1 << 0
+        panel.sendEvent(downEvent)
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+
+        // Queued drag arriving after physical release must NOT cancel orbDrag before mouseUp.
+        pressedButtons = 0
+        controller.handlePointerEventForTesting(type: .leftMouseDragged, isGlobal: false)
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+
+        let upEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: windowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        )!
+        panel.sendEvent(upEvent)
+        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertEqual(pressCount, 1)
+
+        // Truly lost mouseUp (no release event delivered) must recover via watchdog + grace without pointer moves.
+        pressedButtons = 1 << 0
+        controller.beginOrbDragForTesting()
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+        pointer = CGPoint(x: panel.frame.minX + 2, y: panel.frame.minY + 2)
+        pressedButtons = 0
+        let deadline = ContinuousClock().now + .milliseconds(600)
+        while ContinuousClock().now < deadline, controller.hasActiveOrbDragForTesting || !panel.ignoresMouseEvents {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
+    func testGlassOrbOlderGlobalMouseUpDoesNotCancelNewActivePress() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to host floating micro panel")
+        let settings = SettingsManager.shared
+        let savedStyle = settings.dictationIndicatorStyle
+        let savedModel = settings.selectedModelId
+        let savedOrbPosition = settings.glassOrbPosition
+        defer {
+            settings.dictationIndicatorStyle = savedStyle
+            settings.selectedModelId = savedModel
+            settings.glassOrbPosition = savedOrbPosition
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OrbGlobalMouseUp-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let stub = MicroStubTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")
+        let registry = ModelRegistry(
+            adapters: [stub],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: stub.id, persistSelection: false)
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            modelRegistry: registry,
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.memoManager.supportRootOverrideForTesting = root
+        appState.notchCoordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        defer { appState.shutdown() }
+
+        try await registry.prepareActive(source: .appLaunch)
+        settings.dictationIndicatorStyle = .glassOrb
+        settings.glassOrbPosition = GlassOrbGeometry.defaultPosition
+        let controller = MicroDictationIndicatorController(
+            coordinator: appState.notchCoordinator,
+            appState: appState
+        )
+        var pointer = CGPoint(x: -10_000, y: -10_000)
+        var pressedButtons = 0
+        var pressCount = 0
+        controller.pointerLocationProvider = { pointer }
+        controller.pressedMouseButtonsProvider = { pressedButtons }
+        controller.reduceMotionProvider = { false }
+        controller.onOrbPressForTesting = { pressCount += 1 }
+        controller.setup()
+        defer { controller.teardown() }
+
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+        for _ in 0..<40 where !(controller.isVisible && controller.presentationForTesting.isPresented) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let panel = try XCTUnwrap(controller.panelForTesting)
+        pointer = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        controller.handlePointerMoveForTesting()
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        let windowPoint = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2)
+        let downEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: windowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        pressedButtons = 1 << 0
+        panel.sendEvent(downEvent)
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+
+        // An older global .leftMouseUp task running after the new local press started must not
+        // arm the 80 ms recovery timer while button 0 is still held, so releasing at ~70 ms and
+        // receiving AppKit mouseUp ~20 ms later (~90 ms total) still completes the click.
+        controller.handlePointerEventForTesting(type: .leftMouseUp, isGlobal: true)
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(controller.hasPendingStaleOrbDragRecoveryForTesting, "held button must never arm recovery timer")
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(controller.hasPendingStaleOrbDragRecoveryForTesting)
+
+        // Even if live NSEvent.mouseLocation jumps +20 pt after physical release, a queued .leftMouseDragged
+        // near the click site must use event-time coordinates and NOT classify as an orb drag.
+        pressedButtons = 0
+        pointer = CGPoint(x: panel.frame.midX + 20, y: panel.frame.midY)
+        let queuedWindowPoint = CGPoint(x: windowPoint.x + 1, y: windowPoint.y)
+        let queuedDragEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: queuedWindowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        panel.sendEvent(queuedDragEvent)
+        controller.handlePointerEventForTesting(type: .leftMouseDragged, isGlobal: false)
+        XCTAssertTrue(controller.hasActiveOrbDragForTesting)
+        XCTAssertTrue(controller.hasPendingStaleOrbDragRecoveryForTesting)
+        XCTAssertFalse(controller.presentationForTesting.isDragging)
+
+        let upEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: queuedWindowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        )!
+        panel.sendEvent(upEvent)
+        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(controller.hasPendingStaleOrbDragRecoveryForTesting)
+        XCTAssertEqual(pressCount, 1)
+
+        // Contrast with a real >= 3 pt drag delivered through panel.sendEvent:
+        // 1) A trailing queued drag after release must NOT jump to post-release live pointer coordinates.
+        // 2) Pressing during the 200 ms snap-back settle animation must stop the animation so a 1 pt
+        //    queued drag still measures 1 pt and completes the click instead of converting to a drag.
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+        for _ in 0..<40 where !(controller.isVisible && controller.presentationForTesting.isPresented) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        pointer = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        controller.handlePointerMoveForTesting()
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        let dragStartPoint = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2)
+        let dragDownEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: dragStartPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        pressedButtons = 1 << 0
+        panel.sendEvent(dragDownEvent)
+
+        let realDragPoint = CGPoint(x: dragStartPoint.x + 24, y: dragStartPoint.y)
+        let realDragEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: realDragPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        panel.sendEvent(realDragEvent)
+        XCTAssertTrue(controller.presentationForTesting.isDragging)
+        let originAfterDrag1 = panel.frame.origin
+
+        pressedButtons = 0
+        pointer = CGPoint(x: panel.frame.midX + 200, y: panel.frame.midY + 200)
+        let trailingDragEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: realDragPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        panel.sendEvent(trailingDragEvent)
+        XCTAssertEqual(panel.frame.origin.x, originAfterDrag1.x, accuracy: 0.01)
+        XCTAssertEqual(panel.frame.origin.y, originAfterDrag1.y, accuracy: 0.01)
+
+        let realDragUpEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: realDragPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        )!
+        panel.sendEvent(realDragUpEvent)
+        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(controller.presentationForTesting.isDragging)
+        XCTAssertEqual(pressCount, 1)
+        XCTAssertEqual(settings.glassOrbPosition.x, GlassOrbGeometry.defaultPosition.x, accuracy: 0.01)
+
+        // Wait briefly into the 200 ms snap-back animation, then press again: settle animation must stop.
+        try await Task.sleep(for: .milliseconds(25))
+        pointer = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        controller.handlePointerMoveForTesting()
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        let settleDownPoint = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2)
+        let settleDownEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: settleDownPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        pressedButtons = 1 << 0
+        panel.sendEvent(settleDownEvent)
+        let stoppedOrigin = panel.frame.origin
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(panel.frame.origin.x, stoppedOrigin.x, accuracy: 0.01)
+        XCTAssertEqual(panel.frame.origin.y, stoppedOrigin.y, accuracy: 0.01)
+
+        pressedButtons = 0
+        let settleQueuedPoint = CGPoint(x: settleDownPoint.x + 1, y: settleDownPoint.y)
+        let settleQueuedDragEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: settleQueuedPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        panel.sendEvent(settleQueuedDragEvent)
+        XCTAssertFalse(controller.presentationForTesting.isDragging)
+
+        let settleUpEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: settleQueuedPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        )!
+        panel.sendEvent(settleUpEvent)
+        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertEqual(pressCount, 2)
+    }
+
+    func testMicroIndicatorCalloutIsClickThroughForActionlessIssuesAndInteractiveOnlyWithAction() {
+        let content = MicroIndicatorCalloutContent.issue(message: "Couldn't paste", subtype: .paste)
+        let actionlessIssue = notchIssuePresentation(
+            message: "Copied to clipboard — press ⌘V to paste.",
+            subtype: .paste
+        )
+        XCTAssertNil(actionlessIssue.actionLabel)
+        XCTAssertFalse(content.isInteractive(for: actionlessIssue))
+
+        let loadingModelIssue = notchIssuePresentation(
+            message: "Loading local model...",
+            subtype: .model
+        )
+        XCTAssertNil(loadingModelIssue.actionLabel)
+        XCTAssertFalse(content.isInteractive(for: loadingModelIssue))
+
+        let actionableIssue = notchIssuePresentation(
+            message: "Microphone permission required",
+            subtype: .microphone
+        )
+        XCTAssertNotNil(actionableIssue.actionLabel)
+        XCTAssertTrue(content.isInteractive(for: actionableIssue))
+
+        let controller = MicroIndicatorCalloutController()
+        defer { controller.teardown() }
+        let anchor = CGRect(x: 100, y: 100, width: 32, height: 32)
+
+        controller.sync(content, anchor: anchor, edge: .above, issue: actionlessIssue, onAction: {})
+        XCTAssertEqual(controller.panelForTesting?.ignoresMouseEvents, true)
+
+        controller.sync(content, anchor: anchor, edge: .above, issue: actionableIssue, onAction: {})
+        XCTAssertEqual(controller.panelForTesting?.ignoresMouseEvents, false)
+
+        controller.sync(.live("Hello world"), anchor: anchor, edge: .above, issue: nil, onAction: {})
+        XCTAssertEqual(controller.panelForTesting?.ignoresMouseEvents, true)
+    }
+}
+
+private final class MicroStubTranscriber: Transcriber, @unchecked Sendable {
+    let id: String
+    let displayName: String
+    let description = "Micro test transcriber"
+    let requiresDownload = true
+    let downloadSizeBytes: Int64 = 1
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = []
+    let supportsAutoLanguageDetection = true
+    var isDownloaded: Bool { true }
+    var isLoaded: Bool { true }
+
+    init(id: String, displayName: String) {
+        self.id = id
+        self.displayName = displayName
+    }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+    func load() async throws {}
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "" }
+    func unload() {}
+    func purgeDownloadedModel() {}
 }
 
 // MARK: - Memory whisper beside the caret

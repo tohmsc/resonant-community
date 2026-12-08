@@ -931,6 +931,20 @@ enum GlassCircleMenuContent: Equatable {
         }
     }
 
+    /// True when the drop renders clickable buttons or rows.
+    var isInteractive: Bool {
+        switch self {
+        case .root, .models, .mics, .meetingMenu, .meetingMics, .meetingStarting, .meetingSaved:
+            return true
+        case .issue(let issue):
+            return issue.isInteractive
+        case .whisper(let whisper):
+            return !whisper.whisper.actions(hovered: true).isEmpty
+        case .meetingBanner, .modelReady, .words:
+            return false
+        }
+    }
+
     var carriesVendorMark: Bool {
         switch self {
         case .root, .models:
@@ -1016,6 +1030,9 @@ final class GlassCircleHoverModel {
     @ObservationIgnored private var forgetScheduled = false
     @ObservationIgnored private var pauseScheduled = false
     @ObservationIgnored var reduceMotion = false
+    /// Notified whenever the drop opens, closes, or switches content so the owning
+    /// controller can re-sync window click-through without waiting for pointer movement.
+    @ObservationIgnored var onDropStateChanged: (() -> Void)?
 
     static let closeGrace: Duration = .milliseconds(50)
 
@@ -1023,10 +1040,11 @@ final class GlassCircleHoverModel {
         closeTask?.cancel()
         closeTask = nil
         let wasOpen = isOpen
+        let contentChanged = lastContent != content
         if pinned {
             isPinned = true
         }
-        if let lastContent, lastContent != content {
+        if let lastContent, contentChanged {
             // The same row, wider or narrower (your words arriving, a
             // whisper resolving or showing Undo): the drop eases to it.
             let isWordsResize: Bool = {
@@ -1050,18 +1068,24 @@ final class GlassCircleHoverModel {
             }
             isAnimating = true
         }
+        if !wasOpen || contentChanged {
+            onDropStateChanged?()
+        }
     }
 
     func setResting(_ content: GlassCircleMenuContent?) {
         let hadResting = restingContent != nil
         restingContent = content
-        guard hoveredKeys.isEmpty && !isPinned else { return }
         if let content {
+            guard !isPinned else { return }
             if !isOpen || lastContent != content {
                 open(content, pinned: false)
             }
-        } else if hadResting && isOpen {
-            close()
+        } else {
+            guard hoveredKeys.isEmpty && !isPinned else { return }
+            if hadResting && isOpen {
+                close()
+            }
         }
     }
 
@@ -1119,6 +1143,9 @@ final class GlassCircleHoverModel {
                 transitionStartedAt = Date.timeIntervalSinceReferenceDate
             }
             isAnimating = true
+        }
+        if wasOpen {
+            onDropStateChanged?()
         }
     }
 
@@ -1196,6 +1223,7 @@ final class GlassCircleHoverModel {
                 self.transitionStartedAt = Date.timeIntervalSinceReferenceDate
             }
             self.isAnimating = true
+            self.onDropStateChanged?()
         }
     }
 
@@ -1213,6 +1241,7 @@ final class GlassCircleHoverModel {
                 self.lastFrameTime = nil
                 self.transitionStartedAt = nil
                 self.isAnimating = false
+                self.onDropStateChanged?()
             }
         }
     }
@@ -1337,6 +1366,26 @@ final class GlassCirclePresentationModel {
     var meetingBannerDismissed: Bool = false
 
     let hoverModel = GlassCircleHoverModel()
+
+    struct ResolvedDropGeometry: Equatable {
+        var content: GlassCircleMenuContent?
+        var placement: GlassPillMenuPlacement?
+        var edge: GlassPillGooShape.DropEdge
+        var targetRectInPanelTopLeft: CGRect?
+
+        var interactiveTargetRectInPanelTopLeft: CGRect? {
+            guard let content, content.isInteractive else { return nil }
+            return targetRectInPanelTopLeft
+        }
+    }
+
+    private(set) var resolvedDesiredDrop: GlassCircleMenuContent? = nil
+    private(set) var resolvedDropGeometry = ResolvedDropGeometry(
+        content: nil,
+        placement: nil,
+        edge: .above,
+        targetRectInPanelTopLeft: nil
+    )
 
     var keepsOwnGlyph: Bool {
         if case .error = renderedState { return true }
@@ -1611,9 +1660,56 @@ final class GlassCirclePresentationModel {
         return nil
     }
 
+    /// Single source of truth for the drop content currently shown (used by both `GlassCircleView`
+    /// and `GlassCircleController` hit-testing so rendering and click-through never diverge).
+    var visibleDropContent: GlassCircleMenuContent? {
+        if let desired = resolvedDesiredDrop {
+            return desired
+        }
+        return hoverModel.isAnimating ? hoverModel.activeContent : nil
+    }
+
+    func refreshResolvedDropGeometry() {
+        let content = visibleDropContent
+        guard let content else {
+            resolvedDropGeometry = ResolvedDropGeometry(
+                content: nil,
+                placement: nil,
+                edge: edge,
+                targetRectInPanelTopLeft: nil
+            )
+            return
+        }
+        let resolvedEdge = effectiveEdge(for: content)
+        let placement = GlassCircleDropLayout.placement(
+            menuSize: content.size,
+            centred: content.isCentred,
+            lean: lean,
+            circleFrameOnScreen: circleFrameOnScreen,
+            visibleFrame: visibleFrame
+        )
+        let targetRect = GlassCircleDropLayout.panelTopLeftRect(
+            forRisingTarget: placement.target,
+            edge: resolvedEdge
+        )
+        resolvedDropGeometry = ResolvedDropGeometry(
+            content: content,
+            placement: placement,
+            edge: resolvedEdge,
+            targetRectInPanelTopLeft: targetRect
+        )
+    }
+
+    func clearResolvedDrop() {
+        resolvedDesiredDrop = nil
+        refreshResolvedDropGeometry()
+    }
+
     func syncHoverLifecycle(appState: AppState, reduceMotion: Bool) {
         hoverModel.reduceMotion = reduceMotion
         let desired = desiredDropContent(appState: appState)
+        resolvedDesiredDrop = desired
+        refreshResolvedDropGeometry()
         let pinned = hoverModel.isPinned
             || dropMode == .fullMenu
             || (isMeetingMenuPinned && meetingState?.isCapturing == true)
@@ -1634,6 +1730,7 @@ final class GlassCirclePresentationModel {
                 hoverModel.unpinAndClose()
             }
         }
+        refreshResolvedDropGeometry()
     }
 }
 
@@ -2281,16 +2378,20 @@ struct GlassCircleView: View {
 
     var body: some View {
         let palette = GlassPillPalette.resolve(surfaceStyle: presentation.surfaceStyle, colorScheme: colorScheme)
-        let desiredContent = presentation.desiredDropContent(appState: appState)
-        let renderContent = desiredContent ?? (presentation.hoverModel.isAnimating ? presentation.hoverModel.activeContent : nil)
-        let placement = renderContent.map { content in
-            GlassCircleDropLayout.placement(
-                menuSize: content.size,
-                centred: content.isCentred,
-                lean: presentation.lean,
-                circleFrameOnScreen: presentation.circleFrameOnScreen,
-                visibleFrame: presentation.visibleFrame
-            )
+        let renderContent = presentation.visibleDropContent
+        let dropGeometry = presentation.resolvedDropGeometry
+        let placement: GlassPillMenuPlacement? = if let renderContent {
+            dropGeometry.content == renderContent
+                ? dropGeometry.placement
+                : GlassCircleDropLayout.placement(
+                    menuSize: renderContent.size,
+                    centred: renderContent.isCentred,
+                    lean: presentation.lean,
+                    circleFrameOnScreen: presentation.circleFrameOnScreen,
+                    visibleFrame: presentation.visibleFrame
+                )
+        } else {
+            nil
         }
         let isOpen = presentation.hoverModel.isOpen && placement != nil
         let carriesSource = (renderContent?.carriesVendorMark == true) && !presentation.keepsOwnGlyph
@@ -2300,7 +2401,9 @@ struct GlassCircleView: View {
 
         ZStack {
             if let menuContent = renderContent, let placement {
-                let dropEdge = presentation.effectiveEdge(for: menuContent)
+                let dropEdge = dropGeometry.content == menuContent
+                    ? dropGeometry.edge
+                    : presentation.effectiveEdge(for: menuContent)
                 TimelineView(.animation(paused: !presentation.hoverModel.isAnimating)) { context in
                     let frame = presentation.hoverModel.frame(
                         toward: placement,
@@ -2378,7 +2481,7 @@ struct GlassCircleView: View {
         .opacity(circleVisibilityOpacity)
         .animation(reduceMotion ? .linear(duration: 0.14) : .spring(response: 0.26, dampingFraction: 0.70), value: presentation.isDragging)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: presentation.isPressing)
-        .onChange(of: desiredContent) { _, _ in
+        .onChange(of: presentation.dropMode) { _, _ in
             presentation.syncHoverLifecycle(appState: appState, reduceMotion: reduceMotion)
         }
         .onAppear {
@@ -3236,6 +3339,7 @@ struct GlassCircleView: View {
                         presentation.syncHoverLifecycle(appState: appState, reduceMotion: reduceMotion)
                     } else {
                         presentation.isHoverDropRequested = false
+                        presentation.clearResolvedDrop()
                         presentation.hoverModel.close()
                     }
                 }
@@ -3262,27 +3366,28 @@ struct GlassCircleView: View {
                 }
                 presentation.dropMode = .none
                 presentation.isHoverDropRequested = false
+                presentation.clearResolvedDrop()
                 presentation.hoverModel.close()
             },
             onOpenModels: {
                 presentation.dropMode = .models
-                let opts = GlassPillMenuProvider.modelOptions(appState: appState)
-                presentation.hoverModel.open(.models(opts), pinned: presentation.hoverModel.isPinned)
+                presentation.syncHoverLifecycle(appState: appState, reduceMotion: reduceMotion)
             },
             onOpenMics: {
                 presentation.dropMode = .mics
-                let opts = GlassPillMenuProvider.dictationMicOptions(appState: appState)
-                presentation.hoverModel.open(.mics(opts, pendingName: presentation.pendingMicName), pinned: presentation.hoverModel.isPinned)
+                presentation.syncHoverLifecycle(appState: appState, reduceMotion: reduceMotion)
             },
             onStartMeeting: {
                 presentation.dropMode = .none
                 presentation.isHoverDropRequested = false
+                presentation.clearResolvedDrop()
                 presentation.hoverModel.unpinAndClose()
                 Task { @MainActor in await appState.startMeetingRecording(startOrigin: .quickStart) }
             },
             onSwitchToPill: {
                 presentation.dropMode = .none
                 presentation.isHoverDropRequested = false
+                presentation.clearResolvedDrop()
                 presentation.hoverModel.unpinAndClose(immediately: true)
                 appState.settingsManager.glassCircleEnabled = false
                 AnalyticsManager.shared.syncLabsTelemetryProperties()
@@ -3291,20 +3396,22 @@ struct GlassCircleView: View {
                 if action != .flag {
                     presentation.dropMode = .none
                     presentation.isHoverDropRequested = false
+                    presentation.clearResolvedDrop()
                     presentation.hoverModel.unpinAndClose()
                 }
                 GlassPillMenuProvider.performMeetingQuickAction(appState: appState, action: action)
             },
             onOpenMeetingMics: {
                 presentation.dropMode = .meetingMics
-                let opts = GlassPillMenuProvider.meetingMicOptions(appState: appState, includeAuto: true, maxRows: GlassPillMenuContent.maxMeetingMicRows)
-                presentation.hoverModel.open(.meetingMics(opts, listeningFrom: presentation.listeningFrom), pinned: presentation.hoverModel.isPinned)
+                presentation.syncHoverLifecycle(appState: appState, reduceMotion: reduceMotion)
             },
             onCancelStartingMeeting: {
+                presentation.clearResolvedDrop()
                 presentation.hoverModel.close()
                 Task { @MainActor in await appState.stopMeetingRecording() }
             },
             onOpenSavedMeeting: {
+                presentation.clearResolvedDrop()
                 presentation.hoverModel.close()
                 appState.openActiveMeetingInMainWindow()
             },

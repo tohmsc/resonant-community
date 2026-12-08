@@ -43,6 +43,15 @@ enum MicroIndicatorCalloutContent: Equatable {
         if case .issue = self { return true }
         return false
     }
+
+    func isInteractive(for issue: NotchIssuePresentation?) -> Bool {
+        switch self {
+        case .issue:
+            return issue?.actionLabel != nil
+        case .live, .modelTransfer:
+            return false
+        }
+    }
 }
 
 /// Where the callout goes when the passive mic warning is also up. The
@@ -236,6 +245,8 @@ final class MicroIndicatorCalloutController {
     private var current: MicroIndicatorCalloutContent?
     private var lastFrame: CGRect = .zero
 
+    var panelForTesting: NSPanel? { panel }
+
     func sync(
         _ content: MicroIndicatorCalloutContent?,
         anchor: CGRect,
@@ -259,7 +270,7 @@ final class MicroIndicatorCalloutController {
         )
         let panel = ensurePanel(root)
         hostingView?.rootView = root
-        panel.ignoresMouseEvents = !content.isInteractive
+        panel.ignoresMouseEvents = !content.isInteractive(for: issue)
 
         let fitted = hostingView?.fittingSize ?? .zero
         let panelSize = CGSize(width: ceil(fitted.width), height: ceil(fitted.height))

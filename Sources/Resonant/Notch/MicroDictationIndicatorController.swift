@@ -13,9 +13,9 @@ private final class GlassOrbInteractionView: NSView {
         }
     }
     var onPress: (() -> Void)?
-    var onDragBegan: (() -> Void)?
-    var onDragMoved: (() -> Void)?
-    var onDragEnded: (() -> Void)?
+    var onDragBegan: ((NSEvent) -> Void)?
+    var onDragMoved: ((NSEvent) -> Void)?
+    var onDragEnded: ((NSEvent) -> Void)?
     var onPointerMoved: (() -> Void)?
 
     private var trackingArea: NSTrackingArea?
@@ -58,9 +58,9 @@ private final class GlassOrbInteractionView: NSView {
 
     override func mouseMoved(with event: NSEvent) { onPointerMoved?() }
     override func mouseExited(with event: NSEvent) { onPointerMoved?() }
-    override func mouseDown(with event: NSEvent) { onDragBegan?() }
-    override func mouseDragged(with event: NSEvent) { onDragMoved?() }
-    override func mouseUp(with event: NSEvent) { onDragEnded?() }
+    override func mouseDown(with event: NSEvent) { onDragBegan?(event) }
+    override func mouseDragged(with event: NSEvent) { onDragMoved?(event) }
+    override func mouseUp(with event: NSEvent) { onDragEnded?(event) }
 
     override func accessibilityPerformPress() -> Bool {
         guard isOrbInteractive else { return false }
@@ -102,6 +102,10 @@ final class MicroDictationIndicatorController {
     private var interactionView: GlassOrbInteractionView?
     private var orderOutTask: Task<Void, Never>?
     private var hoverDebounceTask: Task<Void, Never>?
+    private var interactiveWatchdogTask: Task<Void, Never>?
+    private var staleOrbDragRecoveryTask: Task<Void, Never>?
+    private var deferredMouseUpRecheckTask: Task<Void, Never>?
+    private static let staleOrbDragRecoveryGrace: Duration = .milliseconds(80)
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var isActive = false
@@ -117,9 +121,40 @@ final class MicroDictationIndicatorController {
     /// is on the indicator, so its mic tooltip shows.
     private var isPointerOnMicroIndicator = false
     private var orbDrag: OrbDrag?
+    private var orbSettleAnimationGeneration: UInt64 = 0
+    /// Where the pointer is on screen. Tests put it where they need it.
+    var pointerLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
+    var pressedMouseButtonsProvider: () -> Int = { NSEvent.pressedMouseButtons }
+    var reduceMotionProvider: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    var onOrbPressForTesting: (() -> Void)?
 
     var isVisible: Bool {
         panel?.isVisible ?? false
+    }
+
+    var panelForTesting: NSPanel? { panel }
+    var presentationForTesting: MicroIndicatorPresentationModel { presentation }
+    var hasActiveOrbDragForTesting: Bool { orbDrag != nil }
+    var hasPendingStaleOrbDragRecoveryForTesting: Bool { staleOrbDragRecoveryTask != nil }
+
+    func handlePointerMoveForTesting(immediateExit: Bool = false, anyMouseButtonDown: Bool? = nil) {
+        updatePointerHover(
+            at: pointerLocationProvider(),
+            immediateExit: immediateExit,
+            anyMouseButtonDown: anyMouseButtonDown
+        )
+    }
+
+    func handlePointerEventForTesting(
+        type: NSEvent.EventType,
+        buttonNumber: Int = 0,
+        isGlobal: Bool = true
+    ) {
+        handlePointerMonitorEvent(type: type, buttonNumber: buttonNumber, isGlobal: isGlobal)
+    }
+
+    func beginOrbDragForTesting() {
+        beginOrbDrag()
     }
 
     static func panelSize(
@@ -188,6 +223,8 @@ final class MicroDictationIndicatorController {
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
+        panel.acceptsMouseMovedEvents = false
+        panel.hidesOnDeactivate = false
         panel.tabbingMode = .disallowed
         panel.sharingType = .none
 
@@ -213,11 +250,12 @@ final class MicroDictationIndicatorController {
         let interaction = GlassOrbInteractionView(frame: container.bounds)
         interaction.autoresizingMask = [.width, .height]
         interaction.onPress = { [weak self] in self?.performOrbPress() }
-        interaction.onDragBegan = { [weak self] in self?.beginOrbDrag() }
-        interaction.onDragMoved = { [weak self] in self?.moveOrbDrag() }
-        interaction.onDragEnded = { [weak self] in self?.endOrbDrag() }
+        interaction.onDragBegan = { [weak self] event in self?.beginOrbDrag(with: event) }
+        interaction.onDragMoved = { [weak self] event in self?.moveOrbDrag(with: event) }
+        interaction.onDragEnded = { [weak self] _ in self?.endOrbDrag() }
         interaction.onPointerMoved = { [weak self] in
-            self?.updatePointerHover(at: NSEvent.mouseLocation, immediateExit: false)
+            guard let self else { return }
+            self.updatePointerHover(at: self.pointerLocationProvider(), immediateExit: false)
         }
         container.addSubview(interaction)
         panel.contentView = container
@@ -243,6 +281,12 @@ final class MicroDictationIndicatorController {
         orderOutTask = nil
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
+        interactiveWatchdogTask?.cancel()
+        interactiveWatchdogTask = nil
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = nil
+        staleOrbDragRecoveryTask?.cancel()
+        staleOrbDragRecoveryTask = nil
         anchorTracker.stop()
         MicroMicTooltipController.shared.hide()
         callout.teardown()
@@ -261,7 +305,10 @@ final class MicroDictationIndicatorController {
         presentation.hasModelTransfer = false
         presentation.isHovered = false
         presentation.isDragging = false
-        panel?.ignoresMouseEvents = true
+        setIgnoresMouseEvents(true)
+        if let panel {
+            stopOrbSettleAnimation(panel: panel)
+        }
         panel?.close()
         panel = nil
         containerView = nil
@@ -452,9 +499,13 @@ final class MicroDictationIndicatorController {
             let tracksMicHover = Self.showsMicOnHoverOnly(style) && phase.isVoiceReactive
             if tracksSliverHover || tracksOrbHover || tracksMicHover {
                 setPointerMonitorsInstalled(true)
-                updatePointerHover(at: NSEvent.mouseLocation, immediateExit: false)
+                updatePointerHover(at: pointerLocationProvider(), immediateExit: false)
                 if tracksSliverHover {
-                    setIgnoresMouseEvents(!presentation.isHovered)
+                    let canCaptureSliver = presentation.isPresented
+                        && presentation.isHovered
+                        && isPointerInSliver
+                        && (!panel.ignoresMouseEvents || pressedMouseButtonsProvider() == 0)
+                    setIgnoresMouseEvents(!canCaptureSliver)
                 }
             } else {
                 resetHover()
@@ -493,14 +544,27 @@ final class MicroDictationIndicatorController {
                               hasModelTransfer: self.presentation.hasModelTransfer
                           ) else { return }
                     self.presentation.isPresented = true
+                    let active = self.activeStyle
+                    let phaseNow = MicroIndicatorPhase.from(self.presentation.renderedState)
+                    if active == .glassOrb
+                        || (active == .leftMarginSliver && phaseNow.isVoiceReactive)
+                        || (Self.showsMicOnHoverOnly(active) && phaseNow.isVoiceReactive) {
+                        self.updatePointerHover(at: self.pointerLocationProvider(), immediateExit: false)
+                    }
                 }
             }
         } else {
+            if presentation.isPresented {
+                presentation.isPresented = false
+            }
             spaceObserver.stop()
             stopDynamicAnchorTracking()
-            resetHover()
+            staleOrbDragRecoveryTask?.cancel()
+            staleOrbDragRecoveryTask = nil
+            stopOrbSettleAnimation(panel: panel)
             orbDrag = nil
             presentation.isDragging = false
+            resetHover()
             interactionView?.isOrbInteractive = false
             MicroMicTooltipController.shared.hide()
             callout.hide()
@@ -509,9 +573,6 @@ final class MicroDictationIndicatorController {
             if isObservingScreenCache {
                 screenSnapshotsCache.stopObserving()
                 isObservingScreenCache = false
-            }
-            if presentation.isPresented {
-                presentation.isPresented = false
             }
 
             guard panel.isVisible else { return }
@@ -780,25 +841,28 @@ final class MicroDictationIndicatorController {
     }
 
     private func setPointerMonitorsInstalled(_ installed: Bool) {
+        let globalEvents = IndicatorOverlayWindowSupport.pointerMoveAndMouseUpEventMask
+        let localEvents = IndicatorOverlayWindowSupport.pointerMoveAndMouseUpEventMask.union(.mouseExited)
         if installed {
             if globalMouseMonitor == nil {
-                globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-                    matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.updatePointerHover(at: NSEvent.mouseLocation, immediateExit: false)
+                globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: globalEvents) { [weak self] event in
+                    let type = event.type
+                    let buttonNumber = event.buttonNumber
+                    MainActor.assumeIsolated {
+                        self?.handlePointerMonitorEvent(type: type, buttonNumber: buttonNumber, isGlobal: true)
                     }
                 }
             }
             if localMouseMonitor == nil {
-                localMouseMonitor = NSEvent.addLocalMonitorForEvents(
-                    matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .mouseExited]
-                ) { [weak self] event in
-                    self?.updatePointerHover(at: NSEvent.mouseLocation, immediateExit: false)
+                localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: localEvents) { [weak self] event in
+                    guard let self else { return event }
+                    self.handlePointerMonitorEvent(type: event.type, buttonNumber: event.buttonNumber, isGlobal: false)
                     return event
                 }
             }
         } else {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
             if let globalMouseMonitor {
                 NSEvent.removeMonitor(globalMouseMonitor)
                 self.globalMouseMonitor = nil
@@ -810,7 +874,90 @@ final class MicroDictationIndicatorController {
         }
     }
 
+    private func handlePointerMonitorEvent(type: NSEvent.EventType, buttonNumber: Int, isGlobal: Bool) {
+        let pressed = pressedMouseButtonsProvider()
+        if orbDrag != nil {
+            if type == .leftMouseUp {
+                // Never synchronously clear an active orbDrag on a mouse-up monitor event:
+                // local monitors run before GlassOrbInteractionView.mouseUp(with:), and an
+                // older global mouse-up can arrive after a new local press has started.
+                // Only start the grace timer once button 0 is actually released.
+                if (pressed & 1) == 0 {
+                    scheduleStaleOrbDragRecoveryIfNeeded()
+                }
+                return
+            }
+            updatePointerHover(
+                at: pointerLocationProvider(),
+                immediateExit: false,
+                anyMouseButtonDown: pressed != 0
+            )
+            return
+        }
+        if pressed == 0 {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
+        }
+        updatePointerHover(
+            at: pointerLocationProvider(),
+            immediateExit: false,
+            anyMouseButtonDown: pressed != 0
+        )
+        if let panel,
+           panel.ignoresMouseEvents,
+           IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+               for: type,
+               buttonNumber: buttonNumber,
+               currentPressedButtons: pressed
+           ) {
+            scheduleDeferredMouseUpRecheck()
+        }
+    }
+
+    private func scheduleDeferredMouseUpRecheck() {
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = Task { @MainActor [weak self] in
+            await IndicatorOverlayWindowSupport.recheckDeferredMouseUp(
+                isStillWaiting: { [weak self] in
+                    guard let self, let panel = self.panel else { return false }
+                    return panel.isVisible
+                        && self.presentation.isPresented
+                        && self.orbDrag == nil
+                        && panel.ignoresMouseEvents
+                },
+                pressedButtons: { [weak self] in
+                    self?.pressedMouseButtonsProvider() ?? 0
+                },
+                onReleased: { [weak self] in
+                    guard let self else { return }
+                    self.updatePointerHover(
+                        at: self.pointerLocationProvider(),
+                        immediateExit: false,
+                        anyMouseButtonDown: false
+                    )
+                }
+            )
+            guard let self, !Task.isCancelled else { return }
+            self.deferredMouseUpRecheckTask = nil
+        }
+    }
+
+    private func scheduleStaleOrbDragRecoveryIfNeeded() {
+        guard orbDrag != nil, staleOrbDragRecoveryTask == nil, (pressedMouseButtonsProvider() & 1) == 0 else { return }
+        staleOrbDragRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.staleOrbDragRecoveryGrace)
+            guard let self, !Task.isCancelled else { return }
+            self.staleOrbDragRecoveryTask = nil
+            guard self.orbDrag != nil, (self.pressedMouseButtonsProvider() & 1) == 0 else { return }
+            self.orbDrag = nil
+            self.presentation.isDragging = false
+            self.updatePointerHover(at: self.pointerLocationProvider(), immediateExit: false)
+        }
+    }
+
     private func resetHover() {
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = nil
         setPointerMonitorsInstalled(false)
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
@@ -825,14 +972,22 @@ final class MicroDictationIndicatorController {
         }
     }
 
-    private func updatePointerHover(at mouseLocation: CGPoint, immediateExit: Bool) {
+    private func updatePointerHover(
+        at mouseLocation: CGPoint,
+        immediateExit: Bool,
+        anyMouseButtonDown: Bool? = nil
+    ) {
         let style = activeStyle
         if style == .glassOrb {
-            updateOrbHover(at: mouseLocation)
+            updateOrbHover(at: mouseLocation, anyMouseButtonDown: anyMouseButtonDown)
         } else if Self.showsMicOnHoverOnly(style) {
             updateMicHover(at: mouseLocation, style: style)
         } else {
-            updateSliverHover(at: mouseLocation, immediateExit: immediateExit)
+            updateSliverHover(
+                at: mouseLocation,
+                immediateExit: immediateExit,
+                anyMouseButtonDown: anyMouseButtonDown
+            )
         }
     }
 
@@ -862,8 +1017,18 @@ final class MicroDictationIndicatorController {
         }
     }
 
-    private func updateOrbHover(at mouseLocation: CGPoint) {
-        guard orbDrag == nil else { return }
+    private func updateOrbHover(at mouseLocation: CGPoint, anyMouseButtonDown: Bool? = nil) {
+        let pressed = pressedMouseButtonsProvider()
+        let anyDown = anyMouseButtonDown ?? (pressed != 0)
+        if orbDrag != nil {
+            if (pressed & 1) == 0 {
+                scheduleStaleOrbDragRecoveryIfNeeded()
+            } else {
+                staleOrbDragRecoveryTask?.cancel()
+                staleOrbDragRecoveryTask = nil
+            }
+            return
+        }
         guard let panel, panel.isVisible, presentation.isPresented,
               activeStyle == .glassOrb else {
             if presentation.isHovered {
@@ -871,6 +1036,10 @@ final class MicroDictationIndicatorController {
                 MicroMicTooltipController.shared.endHover()
             }
             setIgnoresMouseEvents(true)
+            return
+        }
+        if panel.ignoresMouseEvents && anyDown {
+            // Never hijack an external drag (e.g. window resize/selection) passing across the orb.
             return
         }
         let inside = GlassOrbGeometry.contains(mouseLocation, panelFrame: panel.frame)
@@ -890,8 +1059,16 @@ final class MicroDictationIndicatorController {
         }
     }
 
-    private func updateSliverHover(at mouseLocation: CGPoint, immediateExit: Bool) {
-        guard activeStyle == .leftMarginSliver,
+    private func updateSliverHover(
+        at mouseLocation: CGPoint,
+        immediateExit: Bool,
+        anyMouseButtonDown: Bool? = nil
+    ) {
+        let anyDown = anyMouseButtonDown ?? (pressedMouseButtonsProvider() != 0)
+        guard let panel,
+              panel.isVisible,
+              presentation.isPresented,
+              activeStyle == .leftMarginSliver,
               MicroIndicatorPhase.from(presentation.renderedState).isVoiceReactive else {
             hoverDebounceTask?.cancel()
             hoverDebounceTask = nil
@@ -902,13 +1079,27 @@ final class MicroDictationIndicatorController {
             return
         }
 
+        if panel.ignoresMouseEvents && anyDown {
+            // Never arm or open the sliver while the user is dragging across from another window.
+            hoverDebounceTask?.cancel()
+            hoverDebounceTask = nil
+            if isPointerInSliver {
+                isPointerInSliver = false
+                MicroMicTooltipController.shared.endHover()
+            }
+            if presentation.isHovered {
+                presentation.isHovered = false
+            }
+            return
+        }
+
         let inside = sliverHitRectInScreen.contains(mouseLocation)
         guard isPointerInSliver != inside else { return }
         isPointerInSliver = inside
 
         // The mic tooltip follows the pointer at once; only the sliver's
         // widening is debounced, so a pass-by doesn't flick it open.
-        if inside, let panel {
+        if inside {
             // Beside the sliver at its widened width, pointing into the screen.
             let height = min(36, panel.frame.height)
             let anchor = CGRect(x: panel.frame.minX, y: panel.frame.midY - height / 2, width: 22, height: height)
@@ -923,10 +1114,17 @@ final class MicroDictationIndicatorController {
 
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
+        interactiveWatchdogTask?.cancel()
+        interactiveWatchdogTask = nil
+
+        if !inside {
+            // Restore click-through immediately when the pointer leaves the sliver,
+            // without waiting out the 180 ms visual collapse debounce.
+            setIgnoresMouseEvents(true)
+        }
 
         if immediateExit && !inside {
             presentation.isHovered = false
-            setIgnoresMouseEvents(true)
             return
         }
 
@@ -935,32 +1133,104 @@ final class MicroDictationIndicatorController {
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled else { return }
             self.hoverDebounceTask = nil
-            guard self.activeStyle == .leftMarginSliver,
+            guard let panel = self.panel,
+                  panel.isVisible,
+                  self.presentation.isPresented,
+                  self.activeStyle == .leftMarginSliver,
                   MicroIndicatorPhase.from(self.presentation.renderedState).isVoiceReactive else {
+                self.isPointerInSliver = false
                 self.presentation.isHovered = false
                 self.setIgnoresMouseEvents(true)
                 return
             }
-            self.presentation.isHovered = inside
-            self.setIgnoresMouseEvents(!inside)
+            if inside && panel.ignoresMouseEvents && self.pressedMouseButtonsProvider() != 0 {
+                self.isPointerInSliver = false
+                self.presentation.isHovered = false
+                self.setIgnoresMouseEvents(true)
+                return
+            }
+            let stillInside = inside && self.sliverHitRectInScreen.contains(self.pointerLocationProvider())
+            self.isPointerInSliver = stillInside
+            self.presentation.isHovered = stillInside
+            self.setIgnoresMouseEvents(!stillInside)
         }
     }
 
     private func setIgnoresMouseEvents(_ ignores: Bool) {
-        guard let panel, panel.ignoresMouseEvents != ignores else { return }
-        panel.ignoresMouseEvents = ignores
+        if ignores {
+            interactiveWatchdogTask?.cancel()
+            interactiveWatchdogTask = nil
+        } else {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
+        }
+        guard let panel else { return }
+        let changed = (panel.ignoresMouseEvents != ignores)
+        if changed {
+            panel.ignoresMouseEvents = ignores
+        }
+        if panel.acceptsMouseMovedEvents != !ignores {
+            panel.acceptsMouseMovedEvents = !ignores
+        }
+        if !ignores {
+            if changed {
+                interactionView?.updateTrackingAreas()
+            }
+            startInteractiveWatchdogIfNeeded()
+        }
+    }
+
+    private func startInteractiveWatchdogIfNeeded() {
+        guard interactiveWatchdogTask == nil else { return }
+        interactiveWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, !Task.isCancelled else { break }
+                guard let panel = self.panel,
+                      panel.isVisible,
+                      !panel.ignoresMouseEvents else {
+                    self.interactiveWatchdogTask = nil
+                    break
+                }
+                self.updatePointerHover(at: self.pointerLocationProvider(), immediateExit: false)
+            }
+        }
     }
 
     // MARK: - Glass Orb drag & press
 
-    private func beginOrbDrag() {
-        guard let panel, activeStyle == .glassOrb else { return }
-        orbDrag = OrbDrag(startMouse: NSEvent.mouseLocation, startOrigin: panel.frame.origin)
+    private func stopOrbSettleAnimation(panel: NSPanel) {
+        orbSettleAnimationGeneration &+= 1
+        let currentFrame = panel.frame
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().setFrame(currentFrame, display: false)
+        }
+        panel.setFrame(currentFrame, display: false)
     }
 
-    private func moveOrbDrag() {
+    private func beginOrbDrag(with event: NSEvent? = nil) {
+        guard let panel, activeStyle == .glassOrb else { return }
+        stopOrbSettleAnimation(panel: panel)
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = nil
+        staleOrbDragRecoveryTask?.cancel()
+        staleOrbDragRecoveryTask = nil
+        let startMouse = event.map {
+            IndicatorOverlayWindowSupport.eventScreenLocation($0, in: panel)
+        } ?? pointerLocationProvider()
+        orbDrag = OrbDrag(startMouse: startMouse, startOrigin: panel.frame.origin)
+        startInteractiveWatchdogIfNeeded()
+    }
+
+    private func moveOrbDrag(with event: NSEvent) {
         guard var drag = orbDrag, let panel else { return }
-        let mouse = NSEvent.mouseLocation
+        if drag.moved && (pressedMouseButtonsProvider() & 1) == 0 {
+            scheduleStaleOrbDragRecoveryIfNeeded()
+            return
+        }
+        let eventScreen = IndicatorOverlayWindowSupport.eventScreenLocation(event, in: panel)
+        let mouse = drag.moved ? pointerLocationProvider() : eventScreen
         let dx = mouse.x - drag.startMouse.x
         let dy = mouse.y - drag.startMouse.y
         if !drag.moved {
@@ -987,6 +1257,8 @@ final class MicroDictationIndicatorController {
     }
 
     private func endOrbDrag() {
+        staleOrbDragRecoveryTask?.cancel()
+        staleOrbDragRecoveryTask = nil
         guard let drag = orbDrag, let panel else { return }
         orbDrag = nil
         guard drag.moved else {
@@ -1016,19 +1288,30 @@ final class MicroDictationIndicatorController {
         settings.glassOrbPosition = snapped
 
         syncCallout(style: .glassOrb, panelFrame: CGRect(origin: target, size: size))
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if !GlassOrbGeometry.contains(pointerLocationProvider(), panelFrame: CGRect(origin: target, size: size)) {
+            setIgnoresMouseEvents(true)
+        }
+        if reduceMotionProvider() {
             panel.setFrameOrigin(target)
+            updateOrbHover(at: pointerLocationProvider())
         } else {
-            NSAnimationContext.runAnimationGroup { context in
+            orbSettleAnimationGeneration &+= 1
+            let generation = orbSettleAnimationGeneration
+            NSAnimationContext.runAnimationGroup({ context in
                 context.duration = 0.2
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
                 panel.animator().setFrame(NSRect(origin: target, size: size), display: true)
-            }
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.orbSettleAnimationGeneration == generation else { return }
+                    self.updateOrbHover(at: self.pointerLocationProvider())
+                }
+            })
         }
-        updateOrbHover(at: NSEvent.mouseLocation)
     }
 
     private func performOrbPress() {
+        onOrbPressForTesting?()
         guard MicroIndicatorPhase.from(coordinator.state).isVoiceReactive else { return }
         handleSliverAction()
     }

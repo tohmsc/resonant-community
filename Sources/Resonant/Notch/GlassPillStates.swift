@@ -333,6 +333,11 @@ struct GlassPillIssue: Equatable, Sendable {
     /// Keeps the drop open by default without needing pointer hover.
     var staysOpen: Bool = false
 
+    /// True when the issue drop renders a clickable control (fix button or dismiss button).
+    var isInteractive: Bool {
+        solution != nil || showsDismiss
+    }
+
     static func makeDetectedMeeting(
         title: String?,
         appName: String?,

@@ -24,45 +24,30 @@ final class NonActivatingPillPanel: NSPanel {
 }
 
 private final class PillTrackingContainerView: NSView {
-    var onPointerInsideChange: ((Bool) -> Void)?
-    /// The pointer moved inside the tracked rect, or left it.
+    /// The pointer entered, moved inside, or exited the panel bounds.
     var onPointerMoved: (() -> Void)?
-    /// Where the pointer is on screen. Tests put it where they need it.
-    var pointerLocation: () -> CGPoint = { NSEvent.mouseLocation }
 
     private var trackingArea: NSTrackingArea?
-    private var trackingRect: CGRect = .zero
-    private(set) var isPointerInside = false
 
-    func setTrackingRect(_ rect: CGRect) {
-        let shouldTrack = !rect.isEmpty && window?.isVisible == true
-        let hasArea = trackingArea != nil
-        guard rectsDiffer(trackingRect, rect) || hasArea != shouldTrack else { return }
-        trackingRect = rect
+    func refreshTrackingArea() {
         rebuildTrackingArea()
     }
-
-    func refreshTrackingArea(forceReport: Bool = false) {
-        rebuildTrackingArea(forceReport: forceReport)
-    }
-
-    func clearPointerInsideState() { isPointerInside = false }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         rebuildTrackingArea()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        rebuildTrackingArea()
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        reportPointerInside(true)
         onPointerMoved?()
     }
 
     override func mouseExited(with event: NSEvent) {
-        // An exit for a rect that has since grown under the pointer (a menu
-        // came out) is stale: it must not turn the panel click-through while
-        // the pointer is clearly still on the pill or its menu.
-        reportPointerInside(isPointerInTrackingRect(inset: 1), force: true)
         onPointerMoved?()
     }
 
@@ -70,51 +55,79 @@ private final class PillTrackingContainerView: NSView {
         onPointerMoved?()
     }
 
-    private func isPointerInTrackingRect(inset: CGFloat = 0) -> Bool {
-        guard !trackingRect.isEmpty, let window else { return false }
-        let mouseInWindow = window.convertPoint(fromScreen: pointerLocation())
-        return trackingRect.insetBy(dx: inset, dy: inset).contains(convert(mouseInWindow, from: nil))
-    }
-
-    private func rebuildTrackingArea(forceReport: Bool = false) {
+    private func rebuildTrackingArea() {
         if let trackingArea {
             removeTrackingArea(trackingArea)
             self.trackingArea = nil
         }
-        guard !trackingRect.isEmpty, let window, window.isVisible else {
-            reportPointerInside(false, force: forceReport)
-            return
-        }
+        guard let window, window.isVisible else { return }
 
-        let inside = isPointerInTrackingRect()
-        // Moves inside the rect too: they place the pointer on the pill's
-        // parts and its menu, also while another app is frontmost.
-        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .mouseMoved, .activeAlways]
-        if inside {
-            options.insert(.assumeInside)
-        }
+        // Track the entire panel while visible so moving out of the pill into
+        // transparent padding (even while another app is active) still fires
+        // exit/move callbacks and restores click-through immediately.
         let area = NSTrackingArea(
-            rect: trackingRect,
-            options: options,
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(area)
         trackingArea = area
-        reportPointerInside(inside, force: forceReport)
+    }
+}
+
+struct BottomPillHitRegion: Equatable, Sendable {
+    var pill: CGRect = .zero
+    var interactiveMenu: CGRect = .zero
+
+    var isEmpty: Bool { pill.isEmpty && interactiveMenu.isEmpty }
+
+    var boundingFrame: CGRect {
+        if pill.isEmpty { return interactiveMenu }
+        if interactiveMenu.isEmpty { return pill }
+        return pill.union(interactiveMenu)
     }
 
-    private func reportPointerInside(_ inside: Bool, force: Bool = false) {
-        guard force || isPointerInside != inside else { return }
-        isPointerInside = inside
-        onPointerInsideChange?(inside)
+    /// The vertical glass neck connecting `pill` and `interactiveMenu` along their horizontal
+    /// overlap only, so points under overhanging menu corners remain click-through.
+    var interactiveNeck: CGRect {
+        guard !pill.isEmpty, !interactiveMenu.isEmpty else { return .zero }
+        let overlapMinX = max(pill.minX, interactiveMenu.minX)
+        let overlapMaxX = min(pill.maxX, interactiveMenu.maxX)
+        guard overlapMaxX > overlapMinX else { return .zero }
+        if pill.minY >= interactiveMenu.maxY {
+            return CGRect(
+                x: overlapMinX,
+                y: interactiveMenu.maxY - 1,
+                width: overlapMaxX - overlapMinX,
+                height: (pill.minY - interactiveMenu.maxY) + 2
+            )
+        }
+        if interactiveMenu.minY >= pill.maxY {
+            return CGRect(
+                x: overlapMinX,
+                y: pill.maxY - 1,
+                width: overlapMaxX - overlapMinX,
+                height: (interactiveMenu.minY - pill.maxY) + 2
+            )
+        }
+        return .zero
     }
 
-    private func rectsDiffer(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
-        abs(lhs.minX - rhs.minX) > 0.5
-            || abs(lhs.minY - rhs.minY) > 0.5
-            || abs(lhs.width - rhs.width) > 0.5
-            || abs(lhs.height - rhs.height) > 0.5
+    func contains(_ canvasPoint: CGPoint, allowsMenu: Bool) -> Bool {
+        if !pill.isEmpty, pill.contains(canvasPoint) {
+            return true
+        }
+        if allowsMenu, !interactiveMenu.isEmpty {
+            if interactiveMenu.contains(canvasPoint) {
+                return true
+            }
+            let neck = interactiveNeck
+            if !neck.isEmpty, neck.contains(canvasPoint) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -180,12 +193,14 @@ final class BottomDictationPillController {
 
     private var panel: NonActivatingPillPanel?
     private var containerView: PillTrackingContainerView?
-    private var pillFrameInHost: CGRect = .zero
+    private var hitRegionInHost = BottomPillHitRegion()
     private var pillBodyFrameInHost: CGRect = .zero
     private var pillClampSizeInHost: CGSize = .zero
     private var isAnimatingPanelFrame = false
     private var panelAnimationToken = 0
     private var orderOutTask: Task<Void, Never>?
+    private var interactiveWatchdogTask: Task<Void, Never>?
+    private var deferredMouseUpRecheckTask: Task<Void, Never>?
     private var globalEntryMonitor: Any?
     private var localEntryMonitor: Any?
     private var isActive = false
@@ -205,6 +220,7 @@ final class BottomDictationPillController {
     private var isDispatchingSyntheticCancel = false
     /// Where the pointer is on screen. Tests put it where they need it.
     var pointerLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
+    var pressedMouseButtonsProvider: () -> Int = { NSEvent.pressedMouseButtons }
 
     nonisolated static var panelWindowLevel: NSWindow.Level {
         IndicatorOverlayWindowSupport.panelWindowLevel
@@ -322,43 +338,37 @@ final class BottomDictationPillController {
     struct PointerMoveOutcome: Equatable, Sendable {
         let ignoresMouseEvents: Bool
         let shouldRefreshTrackingArea: Bool
-        let shouldClearPointerInside: Bool
         let shouldHideTooltips: Bool
     }
 
     nonisolated static func evaluatePointerMove(
         currentlyIgnoringMouseEvents: Bool,
-        pointerInsidePill: Bool,
-        forcesInteractiveForError: Bool
+        pointerInsidePill: Bool
     ) -> PointerMoveOutcome {
         if currentlyIgnoringMouseEvents {
             if pointerInsidePill {
                 return PointerMoveOutcome(
                     ignoresMouseEvents: false,
                     shouldRefreshTrackingArea: true,
-                    shouldClearPointerInside: false,
                     shouldHideTooltips: false
                 )
             }
             return PointerMoveOutcome(
                 ignoresMouseEvents: true,
                 shouldRefreshTrackingArea: false,
-                shouldClearPointerInside: false,
                 shouldHideTooltips: false
             )
         } else {
-            if !pointerInsidePill && !forcesInteractiveForError {
+            if !pointerInsidePill {
                 return PointerMoveOutcome(
                     ignoresMouseEvents: true,
                     shouldRefreshTrackingArea: false,
-                    shouldClearPointerInside: true,
                     shouldHideTooltips: true
                 )
             }
             return PointerMoveOutcome(
                 ignoresMouseEvents: false,
                 shouldRefreshTrackingArea: false,
-                shouldClearPointerInside: !pointerInsidePill,
                 shouldHideTooltips: false
             )
         }
@@ -380,6 +390,8 @@ final class BottomDictationPillController {
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
+        panel.acceptsMouseMovedEvents = false
+        panel.hidesOnDeactivate = false
         panel.tabbingMode = .disallowed
         panel.sharingType = .none // like the notch: never in screen shares
         panel.allowsUnconstrainedFrame = true
@@ -389,26 +401,27 @@ final class BottomDictationPillController {
 
         let container = PillTrackingContainerView(frame: NSRect(origin: .zero, size: Self.panelSize))
         container.autoresizingMask = [.width, .height]
-        container.pointerLocation = { [weak self] in self?.pointerLocationProvider() ?? NSEvent.mouseLocation }
-        container.onPointerInsideChange = { [weak self] inside in
-            self?.syncIgnoresMouseEvents(pointerInside: inside)
-        }
         container.onPointerMoved = { [weak self] in
             self?.handlePointerMoved()
+        }
+
+        presentation.glassHover.onOpenStateChanged = { [weak self] in
+            self?.syncInteractiveMouseAcceptance()
         }
 
         let rootView = Self.pillRootView(
             coordinator: coordinator,
             presentation: presentation,
             appState: appState,
-            onPillFrameChange: { [weak self] frame in
-                self?.handlePillFrameChange(frame)
-            },
+            onPillFrameChange: { [weak self] _ in },
             onPillBodyFrameChange: { [weak self] frame in
                 self?.handlePillBodyFrameChange(frame)
             },
             onPillClampSizeChange: { [weak self] size in
                 self?.handlePillClampSizeChange(size)
+            },
+            onHitRegionChange: { [weak self] region in
+                self?.handleHitRegionChange(region)
             }
         )
 
@@ -443,7 +456,8 @@ final class BottomDictationPillController {
         alwaysShow: Bool = false,
         onPillFrameChange: @escaping (CGRect) -> Void = { _ in },
         onPillBodyFrameChange: @escaping (CGRect) -> Void = { _ in },
-        onPillClampSizeChange: @escaping (CGSize) -> Void = { _ in }
+        onPillClampSizeChange: @escaping (CGSize) -> Void = { _ in },
+        onHitRegionChange: @escaping (BottomPillHitRegion) -> Void = { _ in }
     ) -> some View {
         BottomDictationPill(
             coordinator: coordinator,
@@ -451,7 +465,8 @@ final class BottomDictationPillController {
             presentation: presentation,
             onPillFrameChange: onPillFrameChange,
             onPillBodyFrameChange: onPillBodyFrameChange,
-            onPillClampSizeChange: onPillClampSizeChange
+            onPillClampSizeChange: onPillClampSizeChange,
+            onHitRegionChange: onHitRegionChange
         )
         .environment(appState)
     }
@@ -470,6 +485,10 @@ final class BottomDictationPillController {
         isAnimatingPanelFrame = false
         orderOutTask?.cancel()
         orderOutTask = nil
+        interactiveWatchdogTask?.cancel()
+        interactiveWatchdogTask = nil
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = nil
         isObservingEnvironment = false
         spaceObserver.stop()
         if isObservingScreenCache {
@@ -494,15 +513,16 @@ final class BottomDictationPillController {
         presentation.renderedLearningHovered = false
         presentation.modelDownloadState = nil
         presentation.meetingState = nil
+        presentation.glassHover.onOpenStateChanged = nil
         presentation.glassHover.close(immediately: true)
-        containerView?.setTrackingRect(.zero)
-        setIgnoresMouseEvents(true)
         setEntryMonitorsInstalled(false)
+        setIgnoresMouseEvents(true)
+        containerView?.refreshTrackingArea()
         panel?.onSendEvent = nil
         panel?.close()
         panel = nil
         containerView = nil
-        pillFrameInHost = .zero
+        hitRegionInHost = BottomPillHitRegion()
         pillBodyFrameInHost = .zero
         pillClampSizeInHost = .zero
     }
@@ -660,8 +680,10 @@ final class BottomDictationPillController {
     }
 
     var panelForTesting: NSPanel? { panel }
+    var isPresentedForTesting: Bool { presentation.isPresented }
     var glassHoverForTesting: GlassPillHoverModel { presentation.glassHover }
-    var pillFrameInHostForTesting: CGRect { pillFrameInHost }
+    var pillFrameInHostForTesting: CGRect { hitRegionInHost.boundingFrame }
+    var hitRegionInHostForTesting: BottomPillHitRegion { hitRegionInHost }
     var pillBodyFrameInHostForTesting: CGRect { pillBodyFrameInHost }
     var menuDirectionForTesting: GlassPillGooShape.DropEdge { presentation.menuDirection }
     var isDraggingForTesting: Bool { presentation.isDragging }
@@ -855,12 +877,13 @@ final class BottomDictationPillController {
             }
 
             updateTrackingRect()
-            syncIgnoresMouseEvents(pointerInside: containerView?.isPointerInside ?? false)
+            syncInteractiveMouseAcceptance()
 
             if !presentation.isPresented {
                 if wasPanelVisible {
                     presentation.isPresented = true
                     updateTrackingRect()
+                    syncInteractiveMouseAcceptance()
                 } else {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.isActive else { return }
@@ -882,6 +905,7 @@ final class BottomDictationPillController {
                         else { return }
                         self.presentation.isPresented = true
                         self.updateTrackingRect()
+                        self.syncInteractiveMouseAcceptance()
                     }
                 }
             }
@@ -903,16 +927,17 @@ final class BottomDictationPillController {
             if coordinator.isLearningPromptHovered && coordinator.learningPromptSurface == .bottomPill {
                 coordinator.setLearningPromptHovered(false)
             }
-            containerView?.setTrackingRect(.zero)
-            setIgnoresMouseEvents(true)
-            setEntryMonitorsInstalled(false)
-            presentation.glassHover.close(immediately: true)
-            FloatingTooltipPresenter.shared.hideAll()
             if presentation.isPresented {
                 presentation.isPresented = false
             }
+            presentation.glassHover.close(immediately: true)
+            setEntryMonitorsInstalled(false)
+            setIgnoresMouseEvents(true)
+            containerView?.refreshTrackingArea()
+            FloatingTooltipPresenter.shared.hideAll()
 
             guard panel.isVisible else {
+                hitRegionInHost = BottomPillHitRegion()
                 presentation.renderedLearningPrompt = nil
                 presentation.renderedLearningCountdown = nil
                 presentation.renderedLearningHovered = false
@@ -926,8 +951,10 @@ final class BottomDictationPillController {
                     guard let self, !Task.isCancelled else { return }
                     self.orderOutTask = nil
                     guard !self.presentation.isPresented else { return }
+                    self.setIgnoresMouseEvents(true)
                     self.panel?.orderOut(nil)
-                    self.pillFrameInHost = .zero
+                    self.containerView?.refreshTrackingArea()
+                    self.hitRegionInHost = BottomPillHitRegion()
                     self.pillBodyFrameInHost = .zero
                     self.presentation.renderedLearningPrompt = nil
                     self.presentation.renderedLearningCountdown = nil
@@ -1125,6 +1152,7 @@ final class BottomDictationPillController {
             } else {
                 cancelInFlightPanelAnimation(on: panel, origin: placement.panelOrigin)
                 containerView?.refreshTrackingArea()
+                syncInteractiveMouseAcceptance()
             }
         } else {
             if isAnimatingPanelFrame {
@@ -1132,6 +1160,7 @@ final class BottomDictationPillController {
             }
             if didFlipDirection {
                 containerView?.refreshTrackingArea()
+                syncInteractiveMouseAcceptance()
             }
         }
     }
@@ -1139,8 +1168,9 @@ final class BottomDictationPillController {
     /// The pill on screen (or where it appears), so recovery hints come out of it, not the pointer.
     func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
         let edge: FloatingTooltipEdge = presentation.menuDirection == .below ? .below : .above
+        let bounding = hitRegionInHost.boundingFrame
         if let panel, let containerView, panel.isVisible {
-            let hostFrame = !pillBodyFrameInHost.isEmpty ? pillBodyFrameInHost : pillFrameInHost
+            let hostFrame = !pillBodyFrameInHost.isEmpty ? pillBodyFrameInHost : bounding
             if !hostFrame.isEmpty {
                 let local = Self.pillRectInAppKitView(
                     pillFrameInTopLeftHost: hostFrame,
@@ -1164,9 +1194,10 @@ final class BottomDictationPillController {
         )
     }
 
-    private func handlePillFrameChange(_ frame: CGRect) {
-        pillFrameInHost = frame
+    private func handleHitRegionChange(_ region: BottomPillHitRegion) {
+        hitRegionInHost = region
         updateTrackingRect()
+        syncInteractiveMouseAcceptance()
     }
 
     private func handlePillBodyFrameChange(_ frame: CGRect) {
@@ -1194,41 +1225,48 @@ final class BottomDictationPillController {
 
     private func updateTrackingRect() {
         guard let panel, let containerView else { return }
-        guard panel.isVisible, presentation.isPresented, !pillFrameInHost.isEmpty else {
-            containerView.setTrackingRect(.zero)
-            setIgnoresMouseEvents(!forcesInteractive)
+        guard panel.isVisible, presentation.isPresented, !hitRegionInHost.isEmpty else {
+            setIgnoresMouseEvents(true)
             setEntryMonitorsInstalled(false)
+            containerView.refreshTrackingArea()
             return
         }
 
-        let localRect = Self.pillRectInAppKitView(
-            pillFrameInTopLeftHost: pillFrameInHost,
-            containerHeight: containerView.bounds.height
-        )
-        containerView.setTrackingRect(localRect)
+        containerView.refreshTrackingArea()
         setEntryMonitorsInstalled(true)
     }
 
     /// A window with ignoresMouseEvents = true gets no tracking-area events,
     /// so the tracking area alone can never turn hover on. While the pill is
-    /// visible, global + local mouse-moved monitors detect when the pointer
-    /// enters the pill rect (whether Resonant is background or frontmost) and
-    /// flip the panel interactive + refresh the tracking area with `.assumeInside`,
-    /// and restore click-through if the pointer leaves without `mouseExited`.
+    /// visible, global + local mouse monitors detect when the pointer enters
+    /// the visible pill (whether Resonant is background or frontmost) and flip
+    /// the panel interactive + enable `acceptsMouseMovedEvents` + refresh the
+    /// full-panel tracking area, and restore click-through the moment it leaves.
     private func setEntryMonitorsInstalled(_ installed: Bool) {
+        let moveEvents = IndicatorOverlayWindowSupport.pointerMoveAndMouseUpEventMask
         if installed {
             if globalEntryMonitor == nil {
-                globalEntryMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.handlePointerMoved() }
+                globalEntryMonitor = NSEvent.addGlobalMonitorForEvents(matching: moveEvents) { [weak self] event in
+                    let type = event.type
+                    let buttonNumber = event.buttonNumber
+                    MainActor.assumeIsolated {
+                        self?.handlePointerEvent(type: type, buttonNumber: buttonNumber)
+                    }
                 }
             }
             if localEntryMonitor == nil {
-                localEntryMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-                    MainActor.assumeIsolated { self?.handlePointerMoved() }
+                localEntryMonitor = NSEvent.addLocalMonitorForEvents(matching: moveEvents) { [weak self] event in
+                    let type = event.type
+                    let buttonNumber = event.buttonNumber
+                    MainActor.assumeIsolated {
+                        self?.handlePointerEvent(type: type, buttonNumber: buttonNumber)
+                    }
                     return event
                 }
             }
         } else {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
             if let monitor = globalEntryMonitor {
                 NSEvent.removeMonitor(monitor)
                 globalEntryMonitor = nil
@@ -1240,11 +1278,49 @@ final class BottomDictationPillController {
         }
     }
 
+    func handlePointerEvent(type: NSEvent.EventType, buttonNumber: Int = 0) {
+        let pressed = pressedMouseButtonsProvider()
+        if pressed == 0 {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
+        }
+        handlePointerMoved(anyMouseButtonDown: pressed != 0)
+        if let panel,
+           panel.ignoresMouseEvents,
+           IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+               for: type,
+               buttonNumber: buttonNumber,
+               currentPressedButtons: pressed
+           ) {
+            scheduleDeferredMouseUpRecheck()
+        }
+    }
+
+    private func scheduleDeferredMouseUpRecheck() {
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = Task { @MainActor [weak self] in
+            await IndicatorOverlayWindowSupport.recheckDeferredMouseUp(
+                isStillWaiting: { [weak self] in
+                    guard let self, let panel = self.panel else { return false }
+                    return panel.isVisible && self.presentation.isPresented && panel.ignoresMouseEvents
+                },
+                pressedButtons: { [weak self] in
+                    self?.pressedMouseButtonsProvider() ?? 0
+                },
+                onReleased: { [weak self] in
+                    self?.handlePointerMoved(anyMouseButtonDown: false)
+                }
+            )
+            guard let self, !Task.isCancelled else { return }
+            self.deferredMouseUpRecheckTask = nil
+        }
+    }
+
     /// The pointer moved, anywhere on screen. Decides whether the panel
     /// takes the mouse, and tells the Glass layout where the pointer is.
-    func handlePointerMoved() {
+    func handlePointerMoved(anyMouseButtonDown: Bool? = nil) {
         guard pillDrag == nil else { return }
-        guard let panel, let containerView, let window = containerView.window else { return }
+        guard let panel, let containerView else { return }
         let mouseLocation = pointerLocationProvider()
         let screens = screenTopologyCache.value(for: true)
         let hasConnectedPinnedDisplay = appState.settingsManager.pinnedDisplayId.map { id in
@@ -1263,32 +1339,14 @@ final class BottomDictationPillController {
                 IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelWindowLevel)
             }
         }
-        let localRect = Self.pillRectInAppKitView(
-            pillFrameInTopLeftHost: pillFrameInHost,
-            containerHeight: containerView.bounds.height
-        )
-        let inside = !localRect.isEmpty
-            && window.convertToScreen(containerView.convert(localRect, to: nil)).contains(mouseLocation)
-        let outcome = Self.evaluatePointerMove(
-            currentlyIgnoringMouseEvents: panel.ignoresMouseEvents,
-            pointerInsidePill: inside,
-            forcesInteractiveForError: forcesInteractive
-        )
-        if outcome.shouldClearPointerInside {
-            containerView.clearPointerInsideState()
-        }
-        setIgnoresMouseEvents(outcome.ignoresMouseEvents)
-        if outcome.shouldHideTooltips {
-            FloatingTooltipPresenter.shared.hideAll()
-        }
-        if outcome.shouldRefreshTrackingArea {
-            containerView.refreshTrackingArea(forceReport: true)
-        }
+        let anyDown = anyMouseButtonDown ?? (pressedMouseButtonsProvider() != 0)
+        syncInteractiveMouseAcceptance(anyMouseButtonDown: anyDown)
+        let suppressingExternalDrag = panel.ignoresMouseEvents && anyDown
         // A part of the pill under the pointer opens its menu now, on the
         // same event that made the panel take the mouse; the menu's frame
-        // then joins `pillFrameInHost`, so the way up to its rows is inside.
+        // then joins `hitRegionInHost`, so the way up to its rows is inside.
         presentation.glassHover.pointerMoved(
-            to: panel.isVisible && presentation.isPresented
+            to: panel.isVisible && presentation.isPresented && !suppressingExternalDrag
                 ? Self.canvasPoint(
                     mouseInScreen: mouseLocation,
                     panelFrame: panel.frame,
@@ -1298,10 +1356,6 @@ final class BottomDictationPillController {
         )
     }
 
-    private var forcesInteractive: Bool {
-        forcesInteractiveForError || coordinator.showsLearningPromptInBottomPill
-    }
-
     /// The whisper the Glass layout is still taking back in. The classic
     /// card has no drop to return and no mark to pulse.
     private var glassWhisperAbsorption: NotchCoordinator.LearningWhisperAbsorption? {
@@ -1309,62 +1363,84 @@ final class BottomDictationPillController {
         return coordinator.learningWhisperAbsorptionForBottomPill
     }
 
-    private var forcesInteractiveForError: Bool {
-        if coordinator.activeModelStatus != nil {
-            return true
-        }
-        if presentation.modelDownloadState != nil,
-           appState.meetingBackendDownloader.activeKind == nil,
-           appState.fallbackDictationModelOption() != nil {
-            return true
-        }
-        if case .error(let message, let subtype) = coordinator.state {
-            if subtype == .paste {
-                return true
-            }
-            if subtype == .model, presentation.modelDownloadState != nil {
-                return appState.fallbackDictationModelOption() != nil
-            }
-            let issue = notchIssuePresentation(
-                message: message,
-                subtype: subtype,
-                offersRetry: appState.canRetryLastFailedDictation
-            )
-            if issue.actionLabel != nil {
-                return true
-            }
-            if let glassIssue = GlassPillMenuProvider.issue(
-                appState: appState,
-                state: coordinator.state,
-                downloadState: presentation.modelDownloadState,
-                meetingState: presentation.meetingState
-            ) {
-                return glassIssue.hasButtonRow
-            }
+    private func isPointerInsideInteractiveRegion(at screenPoint: CGPoint) -> Bool {
+        guard let panel,
+              let containerView,
+              panel.isVisible,
+              presentation.isPresented,
+              !hitRegionInHost.isEmpty,
+              panel.frame.contains(screenPoint) else {
             return false
         }
-        guard !NotchCoordinator.isDictationFlowState(coordinator.state) else { return false }
-        switch presentation.meetingState {
-        case .error:
-            return true
-        case .recording(_, _, let healthWarning, _):
-            return healthWarning != nil
-        case .starting, .saving, .saved, .none:
-            return false
-        }
+        let canvas = Self.canvasPoint(
+            mouseInScreen: screenPoint,
+            panelFrame: panel.frame,
+            containerHeight: containerView.bounds.height
+        )
+        return hitRegionInHost.contains(canvas, allowsMenu: presentation.glassHover.isOpen)
     }
 
-    private func syncIgnoresMouseEvents(pointerInside: Bool) {
+    func syncInteractiveMouseAcceptance(anyMouseButtonDown: Bool? = nil) {
         guard pillDrag == nil else { return }
-        setIgnoresMouseEvents(!(pointerInside || forcesInteractive))
+        guard let panel else { return }
+        let anyDown = anyMouseButtonDown ?? (pressedMouseButtonsProvider() != 0)
+        let inside = isPointerInsideInteractiveRegion(at: pointerLocationProvider())
+        if panel.ignoresMouseEvents && anyDown {
+            // Never hijack an external drag (e.g. window resize/text selection)
+            // as it passes over the indicator.
+            return
+        }
+        let outcome = Self.evaluatePointerMove(
+            currentlyIgnoringMouseEvents: panel.ignoresMouseEvents,
+            pointerInsidePill: inside
+        )
+        setIgnoresMouseEvents(outcome.ignoresMouseEvents)
+        if outcome.shouldHideTooltips {
+            FloatingTooltipPresenter.shared.hideAll()
+        }
+        if outcome.shouldRefreshTrackingArea {
+            containerView?.refreshTrackingArea()
+        }
     }
 
     private func setIgnoresMouseEvents(_ ignores: Bool) {
         if ignores {
             FloatingTooltipPresenter.shared.hideAll()
+            interactiveWatchdogTask?.cancel()
+            interactiveWatchdogTask = nil
+        } else {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
         }
-        guard let panel, panel.ignoresMouseEvents != ignores else { return }
-        panel.ignoresMouseEvents = ignores
+        guard let panel else { return }
+        let changed = (panel.ignoresMouseEvents != ignores)
+        if changed {
+            panel.ignoresMouseEvents = ignores
+        }
+        if panel.acceptsMouseMovedEvents != !ignores {
+            panel.acceptsMouseMovedEvents = !ignores
+        }
+        if !ignores {
+            if changed {
+                containerView?.refreshTrackingArea()
+            }
+            startInteractiveWatchdogIfNeeded()
+        }
+    }
+
+    private func startInteractiveWatchdogIfNeeded() {
+        guard interactiveWatchdogTask == nil else { return }
+        interactiveWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, !Task.isCancelled else { break }
+                guard let panel = self.panel, panel.isVisible, !panel.ignoresMouseEvents else {
+                    self.interactiveWatchdogTask = nil
+                    break
+                }
+                self.syncInteractiveMouseAcceptance()
+            }
+        }
     }
 
     // MARK: - Dragging
@@ -1423,7 +1499,7 @@ final class BottomDictationPillController {
                 )
             } else if !presentation.glassHover.isOpen {
                 Self.pillRectInAppKitView(
-                    pillFrameInTopLeftHost: pillFrameInHost,
+                    pillFrameInTopLeftHost: hitRegionInHost.pill,
                     containerHeight: containerView.bounds.height
                 )
             } else {
@@ -1602,8 +1678,7 @@ private struct BottomPillFramePreferenceKey: PreferenceKey {
     static let defaultValue: CGRect = .zero
 
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        // The pill, plus anything that grows out of it (the Glass layout's
-        // hover menu): the pointer counts as inside across all of it.
+        // Any interactive surface growing out of the pill (Glass menus/quick bar/issues).
         let next = nextValue()
         if !next.isEmpty {
             value = value.isEmpty ? next : value.union(next)
@@ -1611,13 +1686,13 @@ private struct BottomPillFramePreferenceKey: PreferenceKey {
     }
 }
 
-private struct BottomPillResolvedFrameKey: PreferenceKey {
-    static let defaultValue: CGRect = .zero
+private struct BottomPillResolvedHitRegionKey: PreferenceKey {
+    static let defaultValue = BottomPillHitRegion()
 
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+    static func reduce(value: inout BottomPillHitRegion, nextValue: () -> BottomPillHitRegion) {
         let next = nextValue()
         if !next.isEmpty {
-            value = value.isEmpty ? next : value.union(next)
+            value = next
         }
     }
 }
@@ -1802,6 +1877,7 @@ struct BottomDictationPill: View {
     var onPillFrameChange: (CGRect) -> Void = { _ in }
     var onPillBodyFrameChange: (CGRect) -> Void = { _ in }
     var onPillClampSizeChange: (CGSize) -> Void = { _ in }
+    var onHitRegionChange: (BottomPillHitRegion) -> Void = { _ in }
 
     /// Glass layout: which hover menu is out, and a mic picked from it.
     @State private var ownGlassHover = GlassPillHoverModel()
@@ -2168,20 +2244,20 @@ struct BottomDictationPill: View {
                     .backgroundPreferenceValue(BottomPillFramePreferenceKey.self) { localFrame in
                         GeometryReader { boxProxy in
                             let boxSize = boxProxy.size
-                            let resolved: CGRect = {
+                            let resolved: BottomPillHitRegion = {
                                 guard canvasSize.width > 0, canvasSize.height > 0, boxSize.width > 0, boxSize.height > 0 else {
-                                    return .zero
+                                    return BottomPillHitRegion()
                                 }
                                 let origin = Self.restingPillOrigin(
                                     canvasSize: canvasSize,
                                     boxSize: boxSize,
                                     menuDirection: menuDirection
                                 )
-                                let boxRect = CGRect(origin: .zero, size: boxSize)
-                                let combined = localFrame.isEmpty ? boxRect : boxRect.union(localFrame)
-                                return combined.offsetBy(dx: origin.x, dy: origin.y)
+                                let pillRect = CGRect(origin: origin, size: boxSize)
+                                let menuRect = localFrame.isEmpty ? .zero : localFrame.offsetBy(dx: origin.x, dy: origin.y)
+                                return BottomPillHitRegion(pill: pillRect, interactiveMenu: menuRect)
                             }()
-                            Color.clear.preference(key: BottomPillResolvedFrameKey.self, value: resolved)
+                            Color.clear.preference(key: BottomPillResolvedHitRegionKey.self, value: resolved)
                         }
                     }
                     .backgroundPreferenceValue(BottomPillBodyFramePreferenceKey.self) { localBodyFrame in
@@ -2230,8 +2306,9 @@ struct BottomDictationPill: View {
                     meetingState: displayedMeetingState
                 )
             )
-            .onPreferenceChange(BottomPillResolvedFrameKey.self) { frame in
-                onPillFrameChange(frame)
+            .onPreferenceChange(BottomPillResolvedHitRegionKey.self) { region in
+                onPillFrameChange(region.boundingFrame)
+                onHitRegionChange(region)
             }
             .onPreferenceChange(BottomPillResolvedBodyFrameKey.self) { frame in
                 onPillBodyFrameChange(frame)
@@ -2251,6 +2328,7 @@ struct BottomDictationPill: View {
                     onPillFrameChange(.zero)
                     onPillBodyFrameChange(.zero)
                     onPillClampSizeChange(.zero)
+                    onHitRegionChange(BottomPillHitRegion())
                     glassHover.close(immediately: true)
                 }
             }
@@ -3907,10 +3985,21 @@ struct BottomDictationPill: View {
                     }
                     .background {
                         GeometryReader { menuProxy in
-                            let frame = isOpen ? menuProxy.frame(in: .named(Self.pillLocalSpace)) : .zero
+                            let menuFrame = isOpen ? menuProxy.frame(in: .named(Self.pillLocalSpace)) : .zero
+                            let menuBodyFrame = isOpen
+                                ? CGRect(
+                                    x: menuFrame.minX,
+                                    y: pillMenuDirection == .below
+                                        ? menuFrame.minY + GlassPillMenuGeometry.gap
+                                        : menuFrame.minY,
+                                    width: menuFrame.width,
+                                    height: max(0, menuFrame.height - GlassPillMenuGeometry.gap)
+                                )
+                                : .zero
+                            let interactiveFrame = (isOpen && content.isInteractive) ? menuBodyFrame : .zero
                             Color.clear
-                                .preference(key: BottomPillFramePreferenceKey.self, value: frame)
-                                .preference(key: GlassPillPointerMapKey.self, value: GlassPillPointerMap(menu: frame))
+                                .preference(key: BottomPillFramePreferenceKey.self, value: interactiveFrame)
+                                .preference(key: GlassPillPointerMapKey.self, value: GlassPillPointerMap(menu: menuFrame))
                         }
                     }
                     .offset(

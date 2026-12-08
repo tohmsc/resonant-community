@@ -67,6 +67,68 @@ enum IndicatorOverlayWindowSupport {
         panel.orderFrontRegardless()
     }
 
+    nonisolated static let pointerMoveAndMouseUpEventMask: NSEvent.EventTypeMask = [
+        .mouseMoved,
+        .leftMouseDragged,
+        .rightMouseDragged,
+        .otherMouseDragged,
+        .leftMouseUp,
+        .rightMouseUp,
+        .otherMouseUp,
+    ]
+
+    static func eventScreenLocation(_ event: NSEvent, in panel: NSWindow?) -> CGPoint {
+        if let window = event.window ?? panel {
+            return window.convertPoint(toScreen: event.locationInWindow)
+        }
+        return event.locationInWindow
+    }
+
+    nonisolated static func releasedMouseButtonMask(
+        for eventType: NSEvent.EventType,
+        buttonNumber: Int = 0
+    ) -> Int {
+        switch eventType {
+        case .leftMouseUp:
+            return 1 << 0
+        case .rightMouseUp:
+            return 1 << 1
+        case .otherMouseUp:
+            return (buttonNumber >= 0 && buttonNumber < Int.bitWidth) ? (1 << buttonNumber) : 0
+        default:
+            return 0
+        }
+    }
+
+    nonisolated static func shouldDeferMouseUpRecheck(
+        for eventType: NSEvent.EventType,
+        buttonNumber: Int = 0,
+        currentPressedButtons: Int
+    ) -> Bool {
+        let releasedMask = releasedMouseButtonMask(for: eventType, buttonNumber: buttonNumber)
+        return releasedMask != 0 && (currentPressedButtons & releasedMask) != 0
+    }
+
+    static func recheckDeferredMouseUp(
+        isStillWaiting: @MainActor () -> Bool,
+        pressedButtons: @MainActor () -> Int,
+        onReleased: @MainActor () -> Void
+    ) async {
+        let delays: [Duration?] = [nil, .milliseconds(20), .milliseconds(40)]
+        for delay in delays {
+            if let delay {
+                try? await Task.sleep(for: delay)
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled, isStillWaiting() else { return }
+            if pressedButtons() == 0 {
+                onReleased()
+                return
+            }
+        }
+    }
+
     nonisolated static func screenIndex(
         forQuartzWindowBounds cgRect: CGRect,
         primaryScreenMaxY: CGFloat,

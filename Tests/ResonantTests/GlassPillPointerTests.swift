@@ -109,19 +109,17 @@ final class GlassPillPointerTests: XCTestCase {
         for inside in [false, true, true, true, true] {
             let outcome = BottomDictationPillController.evaluatePointerMove(
                 currentlyIgnoringMouseEvents: ignoring,
-                pointerInsidePill: inside,
-                forcesInteractiveForError: false
+                pointerInsidePill: inside
             )
             ignoring = outcome.ignoresMouseEvents
             XCTAssertEqual(ignoring, !inside)
         }
         let left = BottomDictationPillController.evaluatePointerMove(
             currentlyIgnoringMouseEvents: false,
-            pointerInsidePill: false,
-            forcesInteractiveForError: false
+            pointerInsidePill: false
         )
         XCTAssertTrue(left.ignoresMouseEvents, "clicks outside pass through again")
-        XCTAssertTrue(left.shouldClearPointerInside)
+        XCTAssertTrue(left.shouldHideTooltips)
     }
 
     // MARK: - Hover model
@@ -880,6 +878,308 @@ final class GlassPillPointerTests: XCTestCase {
             try await pill.settle { !pill.controller.isDraggingForTesting }
             XCTAssertGreaterThan(pill.panel.frame.origin.y, initialOrigin.y)
             XCTAssertEqual(settings.transcriptionLanguage, "es", "dragging from the chip must not trigger it")
+        }
+    }
+
+    func testEmptyRegionTwoCentimetersAboveClosedPillRemainsClickThroughAndTracksFullPanel() async throws {
+        try await withLivePill { pill in
+            let region = pill.controller.hitRegionInHostForTesting
+            XCTAssertFalse(region.pill.isEmpty)
+
+            // The tracking container must cover the full 600x210 panel so exiting
+            // the pill into transparent panel space fires mouseMoved/mouseExited.
+            let contentView = try XCTUnwrap(pill.panel.contentView)
+            XCTAssertTrue(contentView.trackingAreas.contains { $0.options.contains(.inVisibleRect) })
+
+            // ~2 cm (~80 pt) above the closed pill, well inside the 600x210 panel.
+            let twoCmAbove = CGPoint(x: region.pill.midX, y: max(8, region.pill.minY - 80))
+            pill.move(to: twoCmAbove)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+            XCTAssertFalse(pill.panel.acceptsMouseMovedEvents)
+
+            // Entering the pill accepts mouse events and enables mouse-moved tracking.
+            pill.move(to: CGPoint(x: region.pill.midX, y: region.pill.midY))
+            XCTAssertFalse(pill.panel.ignoresMouseEvents)
+            XCTAssertTrue(pill.panel.acceptsMouseMovedEvents)
+
+            // Moving back 2 cm above the closed pill immediately restores click-through.
+            pill.move(to: twoCmAbove)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+            XCTAssertFalse(pill.panel.acceptsMouseMovedEvents)
+        }
+    }
+
+    func testEmptySideCornersNonInteractiveWordsAndMenuCloseRestoreClickThroughImmediately() async throws {
+        try await withLivePill { pill in
+            let hover = pill.controller.glassHoverForTesting
+            let disc = try XCTUnwrap(hover.pointerMap.zones[.model])
+            let region = pill.controller.hitRegionInHostForTesting
+
+            // Open the interactive models menu.
+            pill.move(to: CGPoint(x: disc.midX, y: disc.midY))
+            try await pill.settle { !hover.pointerMap.menu.isEmpty }
+            let menu = hover.pointerMap.menu
+            XCTAssertFalse(pill.panel.ignoresMouseEvents)
+
+            // Side corner beside the pill under the menu overhang is NOT inside pill or menu.
+            let sideCorner = CGPoint(x: region.pill.minX - 10, y: region.pill.midY)
+            XCTAssertTrue(menu.minX < region.pill.minX, "menu overhangs the pill horizontally")
+            pill.move(to: sideCorner)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "empty corner beside pill must pass clicks through")
+
+            // Move up into the open menu row -> interactive; close menu without moving pointer -> immediately click-through.
+            let rowPoint = CGPoint(x: menu.midX, y: menu.minY + GlassPillMenuGeometry.padding + GlassPillMenuGeometry.rowHeight)
+            pill.move(to: CGPoint(x: disc.midX, y: disc.midY))
+            pill.move(to: rowPoint)
+            XCTAssertFalse(pill.panel.ignoresMouseEvents)
+            hover.close()
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "closing menu while pointer sits above pill must restore click-through immediately")
+
+            // Live words bubble is informational only and must stay click-through above the pill.
+            SettingsManager.shared.liveTranscriptPreviewEnabled = true
+            pill.coordinator.recordingLiveText = "Testing live words click through"
+            try await pill.settle { hover.isOpen && hover.zone == .waveform && !hover.pointerMap.menu.isEmpty }
+            let wordsMenu = hover.pointerMap.menu
+            let wordsPoint = CGPoint(x: wordsMenu.midX, y: wordsMenu.midY)
+            pill.move(to: wordsPoint)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "informational words drop stays click-through")
+            pill.move(to: CGPoint(x: region.pill.midX, y: region.pill.midY))
+            XCTAssertFalse(pill.panel.ignoresMouseEvents, "pill itself remains interactive")
+        }
+    }
+
+    func testNonGlassErrorPillDoesNotBlockTwoCentimetersAboveCard() async throws {
+        try await withLivePill { pill in
+            SettingsManager.shared.bottomPillLayout = .classic
+            pill.coordinator.setState(.error(message: "Microphone access needed", subtype: .microphone))
+            try await pill.settle {
+                !pill.controller.hitRegionInHostForTesting.pill.isEmpty
+                    && pill.controller.hitRegionInHostForTesting.pill.width >= 250
+            }
+            let card = pill.controller.hitRegionInHostForTesting.pill
+            let aboveCard = CGPoint(x: card.midX, y: max(4, card.minY - 75))
+            pill.move(to: aboveCard)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "error pill must not force the transparent 600x210 area above it to swallow clicks")
+
+            pill.move(to: CGPoint(x: card.midX, y: card.midY))
+            XCTAssertFalse(pill.panel.ignoresMouseEvents, "error card itself remains clickable")
+
+            pill.move(to: aboveCard)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+        }
+    }
+
+    func testBottomPillHitRegionExcludesGapUnderOverhangingMenu() {
+        let menuHeight = GlassPillMenuGeometry.menuHeight(rows: 3)
+        let menuOrigin = CGPoint(x: Self.pill.minX - GlassPillMenuGeometry.overhang, y: Self.pill.minY - GlassPillMenuGeometry.gap - menuHeight)
+        let menuBody = CGRect(x: menuOrigin.x, y: menuOrigin.y, width: GlassPillMenuGeometry.width, height: menuHeight)
+        let region = BottomPillHitRegion(pill: Self.pill, interactiveMenu: menuBody)
+
+        XCTAssertEqual(region.interactiveNeck.minX, Self.pill.minX, accuracy: 0.001)
+        XCTAssertEqual(region.interactiveNeck.maxX, Self.pill.maxX, accuracy: 0.001)
+
+        // Pill, menu body, and overlapping neck are hit-tested.
+        XCTAssertTrue(region.contains(CGPoint(x: Self.pill.midX, y: Self.pill.midY), allowsMenu: true))
+        XCTAssertTrue(region.contains(CGPoint(x: menuBody.midX, y: menuBody.midY), allowsMenu: true))
+        XCTAssertTrue(region.contains(CGPoint(x: Self.pill.midX, y: Self.pill.minY - GlassPillMenuGeometry.gap / 2), allowsMenu: true))
+
+        // Overhanging left & right gap points (between menu.maxY and pill.minY, outside pill X) are excluded.
+        let leftGap = CGPoint(x: Self.pill.minX - 6, y: Self.pill.minY - GlassPillMenuGeometry.gap / 2)
+        let rightGap = CGPoint(x: Self.pill.maxX + 6, y: Self.pill.minY - GlassPillMenuGeometry.gap / 2)
+        XCTAssertTrue(leftGap.x > menuBody.minX)
+        XCTAssertTrue(rightGap.x < menuBody.maxX)
+        XCTAssertFalse(region.contains(leftGap, allowsMenu: true))
+        XCTAssertFalse(region.contains(rightGap, allowsMenu: true))
+        XCTAssertFalse(region.contains(CGPoint(x: menuBody.midX, y: menuBody.midY), allowsMenu: false))
+
+        // Bidirectional neck when menu flips below the pill.
+        let belowOrigin = CGPoint(x: Self.pill.minX - GlassPillMenuGeometry.overhang, y: Self.pill.maxY + GlassPillMenuGeometry.gap)
+        let belowMenuBody = CGRect(x: belowOrigin.x, y: belowOrigin.y, width: GlassPillMenuGeometry.width, height: menuHeight)
+        let belowRegion = BottomPillHitRegion(pill: Self.pill, interactiveMenu: belowMenuBody)
+        XCTAssertEqual(belowRegion.interactiveNeck.minX, Self.pill.minX, accuracy: 0.001)
+        XCTAssertEqual(belowRegion.interactiveNeck.maxX, Self.pill.maxX, accuracy: 0.001)
+        XCTAssertTrue(belowRegion.contains(CGPoint(x: Self.pill.midX, y: Self.pill.maxY + GlassPillMenuGeometry.gap / 2), allowsMenu: true))
+        XCTAssertTrue(belowRegion.contains(CGPoint(x: belowMenuBody.midX, y: belowMenuBody.midY), allowsMenu: true))
+        XCTAssertFalse(belowRegion.contains(CGPoint(x: Self.pill.minX - 6, y: Self.pill.maxY + GlassPillMenuGeometry.gap / 2), allowsMenu: true))
+        XCTAssertFalse(belowRegion.contains(CGPoint(x: Self.pill.maxX + 6, y: Self.pill.maxY + GlassPillMenuGeometry.gap / 2), allowsMenu: true))
+    }
+
+    func testOverhangingMenuGapPassesClicksThroughAndHideDuringOpenMenuNeverReEnablesInput() async throws {
+        let switcher = MicSwitcherPopoverController.shared
+        let savedOptions = switcher.optionsProvider
+        switcher.optionsProvider = {
+            [
+                MicSwitcherOption(id: "built-in", name: "MacBook Pro Microphone", isSelected: true),
+                MicSwitcherOption(id: "usb-mic", name: "Studio Mic", isSelected: false),
+            ]
+        }
+        defer { switcher.optionsProvider = savedOptions }
+
+        try await withLivePill { pill in
+            let hover = pill.controller.glassHoverForTesting
+            let disc = try XCTUnwrap(hover.pointerMap.zones[.model])
+            let mic = try XCTUnwrap(hover.pointerMap.zones[.mic])
+
+            pill.move(to: CGPoint(x: disc.midX, y: disc.midY))
+            try await pill.settle {
+                hover.isOpen && hover.zone == .model && !pill.controller.hitRegionInHostForTesting.interactiveMenu.isEmpty
+            }
+
+            let leftRegion = pill.controller.hitRegionInHostForTesting
+            XCTAssertFalse(leftRegion.interactiveMenu.isEmpty)
+            XCTAssertLessThan(leftRegion.interactiveMenu.minX, leftRegion.pill.minX - 4)
+            let leftOverhangGap = CGPoint(
+                x: leftRegion.pill.minX - 4,
+                y: leftRegion.pill.minY - GlassPillMenuGeometry.gap / 2
+            )
+            XCTAssertTrue(leftOverhangGap.x > leftRegion.interactiveMenu.minX)
+            pill.move(to: leftOverhangGap)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "gap under left menu overhang must remain click-through")
+
+            // Open the .mic menu so the menu overhangs past the right edge of the pill.
+            pill.move(to: CGPoint(x: mic.midX, y: mic.midY))
+            try await pill.settle {
+                hover.isOpen
+                    && hover.zone == .mic
+                    && pill.controller.hitRegionInHostForTesting.interactiveMenu.maxX > pill.controller.hitRegionInHostForTesting.pill.maxX + 4
+            }
+            let rightRegion = pill.controller.hitRegionInHostForTesting
+            XCTAssertGreaterThan(rightRegion.interactiveMenu.maxX, rightRegion.pill.maxX + 4)
+            let rightOverhangGap = CGPoint(
+                x: rightRegion.pill.maxX + 4,
+                y: rightRegion.pill.minY - GlassPillMenuGeometry.gap / 2
+            )
+            XCTAssertTrue(rightOverhangGap.x < rightRegion.interactiveMenu.maxX)
+            pill.move(to: rightOverhangGap)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "gap under right menu overhang must remain click-through")
+
+            // Re-open menu on the disc so panel is actively interactive, then hide the pill.
+            pill.move(to: CGPoint(x: disc.midX, y: disc.midY))
+            try await pill.settle { hover.isOpen && !pill.panel.ignoresMouseEvents }
+            XCTAssertTrue(hover.isOpen)
+            XCTAssertFalse(pill.panel.ignoresMouseEvents)
+
+            pill.coordinator.setState(.idle)
+            try await pill.settle { !pill.controller.isPresentedForTesting }
+            XCTAssertFalse(pill.controller.isPresentedForTesting)
+            XCTAssertFalse(hover.isOpen)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "hiding while pointer sits over an open menu must keep click-through disabled immediately")
+        }
+    }
+
+    func testExternalDragReleaseOverBottomPillImmediatelyReArmsClickTarget() async throws {
+        try await withLivePill { pill in
+            var pressedButtons = 0
+            pill.controller.pressedMouseButtonsProvider = { pressedButtons }
+            let disc = try XCTUnwrap(pill.controller.glassHoverForTesting.pointerMap.zones[.model])
+
+            pressedButtons = 1 << 0
+            pill.pointer = pill.screenPoint(CGPoint(x: disc.midX, y: disc.midY))
+            pill.controller.handlePointerEvent(type: .leftMouseDragged)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "external drag over pill must not hijack the drag")
+
+            // Delayed older .leftMouseUp or .otherMouseUp while a newer button stays held must never
+            // re-enable interactivity during an active external drag.
+            pill.controller.handlePointerEvent(type: .leftMouseUp)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "delayed leftMouseUp with live button 0 held must remain click-through")
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+
+            pressedButtons = 1 << 3
+            pill.controller.handlePointerEvent(type: .otherMouseDragged, buttonNumber: 3)
+            pill.controller.handlePointerEvent(type: .otherMouseUp, buttonNumber: 3)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents, "delayed otherMouseUp with live button 3 held must remain click-through")
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+
+            // Legitimate release whose monitor tick sees a briefly stale bit still re-arms on a stationary cursor.
+            pressedButtons = 1 << 0
+            pill.controller.handlePointerEvent(type: .leftMouseUp)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+            pressedButtons = 0
+            try await pill.settle(timeout: .milliseconds(200)) { !pill.panel.ignoresMouseEvents }
+            XCTAssertFalse(pill.panel.ignoresMouseEvents, "releasing external drag over pill re-arms interactivity without moving pointer")
+
+            // Reset outside and confirm a normal release (bit already cleared) re-arms synchronously.
+            pill.move(to: CGPoint(x: 8, y: 8))
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+            pressedButtons = 1 << 0
+            pill.pointer = pill.screenPoint(CGPoint(x: disc.midX, y: disc.midY))
+            pill.controller.handlePointerEvent(type: .leftMouseDragged)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+            pressedButtons = 0
+            pill.controller.handlePointerEvent(type: .leftMouseUp)
+            XCTAssertFalse(pill.panel.ignoresMouseEvents)
+        }
+    }
+
+    func testBottomPillWindowServerRoutesClicksAbovePillToUnderlyingWindow() async throws {
+        try await withLivePill { pill in
+            let region = pill.controller.hitRegionInHostForTesting
+            let receiver = NSWindow(
+                contentRect: pill.panel.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            receiver.isReleasedWhenClosed = false
+            receiver.backgroundColor = NSColor(white: 0.1, alpha: 0.05)
+            receiver.isOpaque = false
+            receiver.hasShadow = false
+            receiver.ignoresMouseEvents = false
+            receiver.level = NSWindow.Level(rawValue: pill.panel.level.rawValue - 1)
+            receiver.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+            receiver.orderFrontRegardless()
+            defer {
+                receiver.orderOut(nil)
+                receiver.close()
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let twoCmAboveCanvas = CGPoint(x: region.pill.midX, y: max(8, region.pill.minY - 80))
+            let twoCmAboveScreen = pill.screenPoint(twoCmAboveCanvas)
+            let pillCenterCanvas = CGPoint(x: region.pill.midX, y: region.pill.midY)
+            let pillCenterScreen = pill.screenPoint(pillCenterCanvas)
+
+            // Verify baseline with the indicator ordered out so an indicator bug cannot skip the test.
+            pill.panel.orderOut(nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let baselineHit = NSWindow.windowNumber(at: twoCmAboveScreen, belowWindowWithWindowNumber: 0)
+            try XCTSkipUnless(
+                baselineHit == receiver.windowNumber,
+                "WindowServer screen test obscured by external overlay window (\(baselineHit) vs \(receiver.windowNumber))"
+            )
+            pill.panel.orderFrontRegardless()
+            pill.panel.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(150))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            pill.move(to: twoCmAboveCanvas)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: twoCmAboveScreen, belowWindowWithWindowNumber: 0),
+                receiver.windowNumber,
+                "WindowServer must route hits 80 pt above the pill to the underlying window when first shown"
+            )
+
+            pill.move(to: pillCenterCanvas)
+            XCTAssertFalse(pill.panel.ignoresMouseEvents)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: pillCenterScreen, belowWindowWithWindowNumber: 0),
+                pill.panel.windowNumber,
+                "WindowServer must route hits on the visible pill to the pill panel"
+            )
+
+            pill.move(to: twoCmAboveCanvas)
+            XCTAssertTrue(pill.panel.ignoresMouseEvents)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: twoCmAboveScreen, belowWindowWithWindowNumber: 0),
+                receiver.windowNumber,
+                "WindowServer must route hits 80 pt above the closed pill to the underlying window"
+            )
         }
     }
 

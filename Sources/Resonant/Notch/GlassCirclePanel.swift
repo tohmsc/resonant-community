@@ -13,4 +13,49 @@ final class GlassCirclePanel: NSPanel {
 
 final class GlassCircleContainerView: NSView {
     override var isFlipped: Bool { false }
+    var onPointerMoved: ((TimeInterval) -> Void)?
+
+    private var trackingArea: NSTrackingArea?
+
+    func refreshTrackingArea() {
+        rebuildTrackingArea()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        rebuildTrackingArea()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        rebuildTrackingArea()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onPointerMoved?(event.timestamp)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        onPointerMoved?(event.timestamp)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onPointerMoved?(event.timestamp)
+    }
+
+    private func rebuildTrackingArea() {
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+        guard let window, window.isVisible else { return }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
 }

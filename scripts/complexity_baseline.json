@@ -3706,9 +3706,9 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Indicators/IndicatorOverlayWindowSupport.swift": {
-      "lines": 268,
-      "branches": 37,
-      "try_optional": 1,
+      "lines": 330,
+      "branches": 48,
+      "try_optional": 2,
       "unchecked_sendable": 0,
       "for_testing": 0,
       "optional_bool": 0,
@@ -4434,12 +4434,12 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/BottomDictationPill.swift": {
-      "lines": 4880,
-      "branches": 705,
-      "try_optional": 1,
+      "lines": 4969,
+      "branches": 718,
+      "try_optional": 2,
       "unchecked_sendable": 0,
-      "for_testing": 7,
-      "optional_bool": 0,
+      "for_testing": 9,
+      "optional_bool": 2,
       "chained_nil_coalescing": 0,
       "string_any_dict": 0,
       "force_cast": 0,
@@ -4499,8 +4499,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/GlassCircle.swift": {
-      "lines": 3516,
-      "branches": 498,
+      "lines": 3623,
+      "branches": 513,
       "try_optional": 2,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -4525,12 +4525,12 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/GlassCircleController.swift": {
-      "lines": 1811,
-      "branches": 289,
-      "try_optional": 11,
+      "lines": 2103,
+      "branches": 340,
+      "try_optional": 13,
       "unchecked_sendable": 0,
-      "for_testing": 8,
-      "optional_bool": 1,
+      "for_testing": 15,
+      "optional_bool": 3,
       "chained_nil_coalescing": 1,
       "string_any_dict": 0,
       "force_cast": 0,
@@ -4551,8 +4551,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/GlassCirclePanel.swift": {
-      "lines": 16,
-      "branches": 0,
+      "lines": 61,
+      "branches": 3,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -4564,8 +4564,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/GlassDictationPill.swift": {
-      "lines": 4277,
-      "branches": 510,
+      "lines": 4299,
+      "branches": 516,
       "try_optional": 3,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -4655,7 +4655,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/GlassPillStates.swift": {
-      "lines": 995,
+      "lines": 1000,
       "branches": 91,
       "try_optional": 1,
       "unchecked_sendable": 0,
@@ -4720,12 +4720,12 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/MicroDictationIndicatorController.swift": {
-      "lines": 1061,
-      "branches": 194,
-      "try_optional": 2,
+      "lines": 1344,
+      "branches": 244,
+      "try_optional": 4,
       "unchecked_sendable": 0,
-      "for_testing": 0,
-      "optional_bool": 0,
+      "for_testing": 9,
+      "optional_bool": 4,
       "chained_nil_coalescing": 0,
       "string_any_dict": 0,
       "force_cast": 0,
@@ -4759,11 +4759,11 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/MicroIndicatorCallout.swift": {
-      "lines": 392,
-      "branches": 49,
+      "lines": 403,
+      "branches": 52,
       "try_optional": 0,
       "unchecked_sendable": 0,
-      "for_testing": 0,
+      "for_testing": 1,
       "optional_bool": 0,
       "chained_nil_coalescing": 0,
       "string_any_dict": 0,
@@ -4863,11 +4863,11 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/NotchWindowManager.swift": {
-      "lines": 1126,
-      "branches": 157,
+      "lines": 1193,
+      "branches": 166,
       "try_optional": 7,
       "unchecked_sendable": 0,
-      "for_testing": 1,
+      "for_testing": 6,
       "optional_bool": 1,
       "chained_nil_coalescing": 1,
       "string_any_dict": 1,

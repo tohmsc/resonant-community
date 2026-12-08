@@ -41,6 +41,10 @@ final class GlassCircleController {
     private var bannerCloseTask: Task<Void, Never>?
     private var modelReadyTask: Task<Void, Never>?
     var whisperSync = GlassCircleWhisperSync()
+    private var interactiveWatchdogTask: Task<Void, Never>?
+    private var staleDragRecoveryTask: Task<Void, Never>?
+    private var deferredMouseUpRecheckTask: Task<Void, Never>?
+    private static let staleDragRecoveryGrace: Duration = .milliseconds(80)
 
     private let spaceObserver = IndicatorSpaceTransitionObserver()
     private let screenTopologyCache: NotchScreenCache<Bool, [BottomDictationPillController.ScreenTopologyEntry]>
@@ -56,7 +60,12 @@ final class GlassCircleController {
     private var currentScreenDisplayID: CGDirectDisplayID?
 
     var pointerLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
+    var pressedMouseButtonsProvider: () -> Int = { NSEvent.pressedMouseButtons }
     var currentTimeProvider: () -> TimeInterval = { Date.timeIntervalSinceReferenceDate }
+    var eventUptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var fullScreenAppOnTopProvider: () -> Bool = {
+        FullScreenFrontmostDetector.isFullScreenAppOnTop() == true
+    }
     var hapticPerformer: () -> Void = {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
@@ -93,6 +102,11 @@ final class GlassCircleController {
     func setup() {
         guard !isActive else { return }
         isActive = true
+        presentation.hoverModel.onDropStateChanged = { [weak self] in
+            guard let self else { return }
+            self.presentation.refreshResolvedDropGeometry()
+            self.syncPanelMouseAcceptance()
+        }
         installNotificationObservers()
         observe()
         syncPresentation()
@@ -107,10 +121,14 @@ final class GlassCircleController {
         removeNotificationObservers()
         spaceObserver.stop()
         hideCommandReplyPanel()
+        presentation.hoverModel.onDropStateChanged = nil
+        presentation.clearResolvedDrop()
         presentation.hoverModel.close(immediately: true)
         presentation.isPresented = false
-        panel?.ignoresMouseEvents = true
+        cancelDragSession()
+        setIgnoresMouseEvents(true)
         panel?.orderOut(nil)
+        containerView?.refreshTrackingArea()
         panel?.close()
         panel = nil
         containerView = nil
@@ -178,7 +196,7 @@ final class GlassCircleController {
 
     func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
         let circleRect = currentCircleScreenRect()
-        let edge: FloatingTooltipEdge = activeDropEdge() == .below ? .below : .above
+        let edge: FloatingTooltipEdge = activeDropSnapshot().edge == .below ? .below : .above
         return (circleRect, edge)
     }
 
@@ -189,19 +207,67 @@ final class GlassCircleController {
     // MARK: - Testing Hooks
 
     var isPanelVisibleForTesting: Bool { panel?.isVisible ?? false }
+    var panelForTesting: NSPanel? { panel }
     var panelFrameForTesting: CGRect? { panel?.frame }
     var circleScreenRectForTesting: CGRect { currentCircleScreenRect() }
     var presentationModelForTesting: GlassCirclePresentationModel { presentation }
+    var hasActiveDragSessionForTesting: Bool { dragSession != nil }
+    var hasPendingStaleDragRecoveryForTesting: Bool { staleDragRecoveryTask != nil }
+    var hasPendingDeferredMouseUpRecheckForTesting: Bool { deferredMouseUpRecheckTask != nil }
+
+    func refreshFullscreenVisibilityForTesting() {
+        refreshFullscreenVisibility()
+    }
 
     func handlePointerMoveForTesting(
         screenPoint: CGPoint,
         timestamp: TimeInterval? = nil,
-        anyMouseButtonDown: Bool = false
+        anyMouseButtonDown: Bool? = nil
     ) {
         let originalProvider = pointerLocationProvider
         pointerLocationProvider = { screenPoint }
-        handlePointerMoved(atTimestamp: timestamp ?? currentTimeProvider(), anyMouseButtonDown: anyMouseButtonDown)
+        handlePointerMoved(
+            atTimestamp: timestamp ?? eventUptimeProvider(),
+            anyMouseButtonDown: anyMouseButtonDown ?? (pressedMouseButtonsProvider() != 0)
+        )
         pointerLocationProvider = originalProvider
+    }
+
+    func handlePointerEventForTesting(
+        type: NSEvent.EventType,
+        buttonNumber: Int = 0,
+        timestamp: TimeInterval? = nil,
+        isGlobal: Bool = true
+    ) {
+        handlePointerMonitorEvent(
+            type: type,
+            buttonNumber: buttonNumber,
+            timestamp: timestamp ?? eventUptimeProvider(),
+            isGlobal: isGlobal
+        )
+    }
+
+    func simulateDiscMouseDownForTesting(screenPoint: CGPoint? = nil) {
+        springTask?.cancel()
+        springTask = nil
+        flyThroughTask?.cancel()
+        flyThroughTask = nil
+        staleDragRecoveryTask?.cancel()
+        staleDragRecoveryTask = nil
+
+        let center = currentCircleScreenRect()
+        let startScreen = screenPoint ?? CGPoint(x: center.midX, y: center.midY)
+        dragSession = DragSession(
+            startMouseScreen: startScreen,
+            startCircleCenter: CGPoint(x: center.midX, y: center.midY),
+            moved: false,
+            lastMouseScreen: startScreen,
+            lastTimestamp: eventUptimeProvider()
+        )
+        presentation.isPressing = true
+        wakeInkImmediately()
+        startInteractiveWatchdogIfNeeded()
+        syncPanelMouseAcceptance()
     }
 
     func simulateClickForTesting() {
@@ -230,6 +296,7 @@ final class GlassCircleController {
         guard !appState.settingsManager.glassCirclePositionPinned else { return }
         presentation.dropMode = .none
         presentation.isHoverDropRequested = false
+        presentation.clearResolvedDrop()
         presentation.hoverModel.close(immediately: true)
         let targetScreen = activeDragScreen(forScreenPoint: end)
         let visible = targetScreen?.visibleFrame ?? presentation.visibleFrame
@@ -331,10 +398,16 @@ final class GlassCircleController {
 
         guard isActive && circleSelected else {
             presentation.isPresented = false
+            cancelDragSession()
+            presentation.dropMode = .none
+            presentation.isHoverDropRequested = false
+            presentation.clearResolvedDrop()
+            presentation.hoverModel.close(immediately: true)
             setPointerMonitorsInstalled(false)
             setOutsideClickMonitorInstalled(false)
-            panel?.ignoresMouseEvents = true
+            setIgnoresMouseEvents(true)
             panel?.orderOut(nil)
+            containerView?.refreshTrackingArea()
             hideCommandReplyPanel()
             return
         }
@@ -473,10 +546,16 @@ final class GlassCircleController {
         let ready = overlayReady || presentation.meetingPhase == .detecting || presentation.meetingState != nil
         guard shouldShow && ready else {
             presentation.isPresented = false
+            cancelDragSession()
+            presentation.dropMode = .none
+            presentation.isHoverDropRequested = false
+            presentation.clearResolvedDrop()
+            presentation.hoverModel.close(immediately: true)
             setPointerMonitorsInstalled(false)
             setOutsideClickMonitorInstalled(false)
-            panel?.ignoresMouseEvents = true
+            setIgnoresMouseEvents(true)
             panel?.orderOut(nil)
+            containerView?.refreshTrackingArea()
             hideCommandReplyPanel()
             return
         }
@@ -495,6 +574,7 @@ final class GlassCircleController {
                 panel,
                 level: BottomDictationPillController.panelWindowLevel
             )
+            containerView?.refreshTrackingArea()
         }
         spaceObserver.start(
             onTransition: { [weak self] in self?.repositionForDisplayChange() },
@@ -629,9 +709,17 @@ final class GlassCircleController {
         panel.sharingType = .none
         panel.animationBehavior = .none
         panel.ignoresMouseEvents = true
+        panel.acceptsMouseMovedEvents = false
 
         let container = GlassCircleContainerView(frame: NSRect(origin: .zero, size: GlassCircleMetrics.panelSize))
         container.wantsLayer = true
+        container.onPointerMoved = { [weak self] timestamp in
+            guard let self else { return }
+            self.handlePointerMoved(
+                atTimestamp: timestamp,
+                anyMouseButtonDown: self.pressedMouseButtonsProvider() != 0
+            )
+        }
 
         let root = GlassCircleRootView(
             coordinator: coordinator,
@@ -674,29 +762,42 @@ final class GlassCircleController {
     // MARK: - Pointer Tracking & Fly-Through
 
     private func setPointerMonitorsInstalled(_ installed: Bool) {
+        let moveEvents = IndicatorOverlayWindowSupport.pointerMoveAndMouseUpEventMask
         if installed {
             if globalMoveMonitor == nil {
-                globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: moveEvents) { [weak self] event in
+                    let type = event.type
+                    let buttonNumber = event.buttonNumber
+                    let timestamp = event.timestamp
                     MainActor.assumeIsolated {
-                        self?.handlePointerMoved(
-                            atTimestamp: event.timestamp,
-                            anyMouseButtonDown: NSEvent.pressedMouseButtons != 0
+                        self?.handlePointerMonitorEvent(
+                            type: type,
+                            buttonNumber: buttonNumber,
+                            timestamp: timestamp,
+                            isGlobal: true
                         )
                     }
                 }
             }
             if localMoveMonitor == nil {
-                localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: moveEvents) { [weak self] event in
+                    let type = event.type
+                    let buttonNumber = event.buttonNumber
+                    let timestamp = event.timestamp
                     MainActor.assumeIsolated {
-                        self?.handlePointerMoved(
-                            atTimestamp: event.timestamp,
-                            anyMouseButtonDown: NSEvent.pressedMouseButtons != 0
+                        self?.handlePointerMonitorEvent(
+                            type: type,
+                            buttonNumber: buttonNumber,
+                            timestamp: timestamp,
+                            isGlobal: false
                         )
                     }
                     return event
                 }
             }
         } else {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
             if let m = globalMoveMonitor {
                 NSEvent.removeMonitor(m)
                 globalMoveMonitor = nil
@@ -708,6 +809,71 @@ final class GlassCircleController {
             flyThroughTask?.cancel()
             flyThroughTask = nil
             flyThroughGuard.reset()
+        }
+    }
+
+    private func handlePointerMonitorEvent(
+        type: NSEvent.EventType,
+        buttonNumber: Int,
+        timestamp: TimeInterval,
+        isGlobal: Bool
+    ) {
+        let pressed = pressedMouseButtonsProvider()
+        if dragSession != nil {
+            if type == .leftMouseUp {
+                // Never synchronously clear an active dragSession on a mouse-up monitor event:
+                // local monitors run before GlassCircleDiscEventView.mouseUp(with:), and an
+                // older global mouse-up can arrive after a new local press has started.
+                // Only start the grace timer once button 0 is actually released.
+                if (pressed & 1) == 0 {
+                    scheduleStaleDragRecoveryIfNeeded()
+                }
+                return
+            }
+            handlePointerMoved(atTimestamp: timestamp, anyMouseButtonDown: pressed != 0)
+            return
+        }
+        if pressed == 0 {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
+        }
+        handlePointerMoved(atTimestamp: timestamp, anyMouseButtonDown: pressed != 0)
+        if let panel,
+           panel.ignoresMouseEvents,
+           IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+               for: type,
+               buttonNumber: buttonNumber,
+               currentPressedButtons: pressed
+           ) {
+            scheduleDeferredMouseUpRecheck()
+        }
+    }
+
+    private func scheduleDeferredMouseUpRecheck() {
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = Task { @MainActor [weak self] in
+            await IndicatorOverlayWindowSupport.recheckDeferredMouseUp(
+                isStillWaiting: { [weak self] in
+                    guard let self, let panel = self.panel else { return false }
+                    return panel.isVisible
+                        && self.presentation.isPresented
+                        && !self.isHiddenInFullscreen
+                        && self.dragSession == nil
+                        && panel.ignoresMouseEvents
+                },
+                pressedButtons: { [weak self] in
+                    self?.pressedMouseButtonsProvider() ?? 0
+                },
+                onReleased: { [weak self] in
+                    guard let self else { return }
+                    self.handlePointerMoved(
+                        atTimestamp: self.eventUptimeProvider(),
+                        anyMouseButtonDown: false
+                    )
+                }
+            )
+            guard let self, !Task.isCancelled else { return }
+            self.deferredMouseUpRecheckTask = nil
         }
     }
 
@@ -740,11 +906,11 @@ final class GlassCircleController {
         guard presentation.hoverModel.isPinned, let panel else { return }
         let mouseScreen = pointerLocationProvider()
         let topLeft = topLeftPointInPanel(fromScreen: mouseScreen, panelFrame: panel.frame)
-        let activeDropRect = activeDropRectInPanelTopLeft()
+        let dropSnapshot = activeDropSnapshot()
         if !GlassCirclePointerRegions.interactiveContains(
             pointInPanelTopLeft: topLeft,
-            dropRectInPanelTopLeft: activeDropRect,
-            edge: activeDropEdge()
+            dropRectInPanelTopLeft: dropSnapshot.targetRectInPanelTopLeft,
+            edge: dropSnapshot.edge
         ) {
             unpinMenu()
         }
@@ -755,15 +921,37 @@ final class GlassCircleController {
         presentation.isHoverDropRequested = false
         presentation.isMeetingMenuPinned = false
         presentation.hoverModel.unpinAndClose()
+        presentation.syncHoverLifecycle(
+            appState: appState,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
         setOutsideClickMonitorInstalled(false)
         syncPanelMouseAcceptance()
     }
 
+    private var isHiddenInFullscreen: Bool {
+        presentation.fullscreenIdleHidden && !presentation.hasActiveWorkOrOverlay
+    }
+
     func handlePointerMoved(
-        atTimestamp timestamp: TimeInterval = Date.timeIntervalSinceReferenceDate,
+        atTimestamp timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime,
         anyMouseButtonDown: Bool = false
     ) {
-        guard let panel, panel.isVisible, presentation.isPresented, dragSession == nil else { return }
+        guard let panel, panel.isVisible, presentation.isPresented else { return }
+        if dragSession != nil {
+            if (pressedMouseButtonsProvider() & 1) == 0 {
+                scheduleStaleDragRecoveryIfNeeded()
+            } else {
+                staleDragRecoveryTask?.cancel()
+                staleDragRecoveryTask = nil
+            }
+            return
+        }
+        if isHiddenInFullscreen {
+            cancelDragSession()
+            setIgnoresMouseEvents(true)
+            return
+        }
         let mouseScreen = pointerLocationProvider()
         let topLeft = topLeftPointInPanel(fromScreen: mouseScreen, panelFrame: panel.frame)
         let dx = topLeft.x - GlassCircleMetrics.circleCenterInPanel.x
@@ -806,7 +994,7 @@ final class GlassCircleController {
                 try? await Task.sleep(for: .seconds(delay))
                 guard let self, !Task.isCancelled else { return }
                 self.flyThroughTask = nil
-                guard NSEvent.pressedMouseButtons == 0,
+                guard self.pressedMouseButtonsProvider() == 0,
                       self.dragSession == nil,
                       let panel = self.panel else { return }
                 let nowScreen = self.pointerLocationProvider()
@@ -820,20 +1008,14 @@ final class GlassCircleController {
             flyThroughTask = nil
         }
 
-        let activeDropRect = activeDropRectInPanelTopLeft()
-        let dropEdge = activeDropEdge()
+        let initialSnapshot = activeDropSnapshot()
         let inKeepOpen = GlassCirclePointerRegions.keepOpenContains(
             pointInPanelTopLeft: topLeft,
-            dropRectInPanelTopLeft: activeDropRect,
-            edge: dropEdge
-        )
-        let inInteractive = GlassCirclePointerRegions.interactiveContains(
-            pointInPanelTopLeft: topLeft,
-            dropRectInPanelTopLeft: activeDropRect,
-            edge: dropEdge
+            dropRectInPanelTopLeft: initialSnapshot.targetRectInPanelTopLeft,
+            edge: initialSnapshot.edge
         )
 
-        syncWhisperHover(dropRect: activeDropRect, pointer: topLeft)
+        syncWhisperHover(dropRect: initialSnapshot.targetRectInPanelTopLeft, pointer: topLeft)
         presentation.hoverModel.pointerUpdated(insideKeepOpenRegion: inKeepOpen)
         if !inKeepOpen && !presentation.hoverModel.isPinned {
             presentation.isHoverDropRequested = false
@@ -843,7 +1025,7 @@ final class GlassCircleController {
                 reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             )
         }
-        panel.ignoresMouseEvents = !inInteractive
+        syncPanelMouseAcceptance(anyMouseButtonDown: anyMouseButtonDown)
     }
 
     private func openHoverDropIfAllowed() {
@@ -860,36 +1042,111 @@ final class GlassCircleController {
         syncPanelMouseAcceptance()
     }
 
-    private func activeDropContent() -> GlassCircleMenuContent? {
-        presentation.hoverModel.activeContent ?? presentation.desiredDropContent(appState: appState)
-    }
-
-    private func activeDropEdge() -> GlassPillGooShape.DropEdge {
-        presentation.effectiveEdge(for: activeDropContent())
-    }
-
-    private func activeDropRectInPanelTopLeft() -> CGRect? {
-        guard presentation.hoverModel.isOpen,
-              let content = activeDropContent() else {
-            return nil
+    private func activeDropSnapshot() -> GlassCirclePresentationModel.ResolvedDropGeometry {
+        guard presentation.hoverModel.isOpen else {
+            return GlassCirclePresentationModel.ResolvedDropGeometry(
+                content: nil,
+                placement: nil,
+                edge: presentation.edge,
+                targetRectInPanelTopLeft: nil
+            )
         }
-        return presentation.activeTargetRectInPanelTopLeft(for: content)
+        return presentation.resolvedDropGeometry
     }
 
-    private func syncPanelMouseAcceptance() {
-        guard let panel, panel.isVisible else { return }
+    private func scheduleStaleDragRecoveryIfNeeded() {
+        guard dragSession != nil, staleDragRecoveryTask == nil, (pressedMouseButtonsProvider() & 1) == 0 else { return }
+        staleDragRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.staleDragRecoveryGrace)
+            guard let self, !Task.isCancelled else { return }
+            self.staleDragRecoveryTask = nil
+            guard self.dragSession != nil, (self.pressedMouseButtonsProvider() & 1) == 0 else { return }
+            self.cancelDragSession()
+            self.syncPanelMouseAcceptance()
+        }
+    }
+
+    private func cancelDragSession() {
+        staleDragRecoveryTask?.cancel()
+        staleDragRecoveryTask = nil
+        guard dragSession != nil || presentation.isPressing || presentation.isDragging else { return }
+        dragSession = nil
+        presentation.isPressing = false
+        presentation.isDragging = false
+        presentation.dragVelocity = .zero
+    }
+
+    private func syncPanelMouseAcceptance(anyMouseButtonDown: Bool? = nil) {
+        let pressed = pressedMouseButtonsProvider()
+        let anyDown = anyMouseButtonDown ?? (pressed != 0)
+        guard let panel, panel.isVisible, presentation.isPresented, !isHiddenInFullscreen else {
+            cancelDragSession()
+            setIgnoresMouseEvents(true)
+            return
+        }
         if dragSession != nil {
-            panel.ignoresMouseEvents = false
+            if (pressed & 1) == 0 {
+                scheduleStaleDragRecoveryIfNeeded()
+            } else {
+                staleDragRecoveryTask?.cancel()
+                staleDragRecoveryTask = nil
+            }
+            setIgnoresMouseEvents(false)
+            return
+        }
+        if panel.ignoresMouseEvents && anyDown {
             return
         }
         let mouseScreen = pointerLocationProvider()
         let topLeft = topLeftPointInPanel(fromScreen: mouseScreen, panelFrame: panel.frame)
+        let dropSnapshot = activeDropSnapshot()
         let inInteractive = GlassCirclePointerRegions.interactiveContains(
             pointInPanelTopLeft: topLeft,
-            dropRectInPanelTopLeft: activeDropRectInPanelTopLeft(),
-            edge: activeDropEdge()
+            dropRectInPanelTopLeft: dropSnapshot.interactiveTargetRectInPanelTopLeft,
+            edge: dropSnapshot.edge
         )
-        panel.ignoresMouseEvents = !inInteractive
+        setIgnoresMouseEvents(!inInteractive)
+    }
+
+    private func setIgnoresMouseEvents(_ ignores: Bool) {
+        if ignores {
+            interactiveWatchdogTask?.cancel()
+            interactiveWatchdogTask = nil
+        } else {
+            deferredMouseUpRecheckTask?.cancel()
+            deferredMouseUpRecheckTask = nil
+        }
+        guard let panel else { return }
+        let changed = (panel.ignoresMouseEvents != ignores)
+        if changed {
+            panel.ignoresMouseEvents = ignores
+        }
+        if panel.acceptsMouseMovedEvents != !ignores {
+            panel.acceptsMouseMovedEvents = !ignores
+        }
+        if !ignores {
+            if changed {
+                containerView?.refreshTrackingArea()
+            }
+            startInteractiveWatchdogIfNeeded()
+        }
+    }
+
+    private func startInteractiveWatchdogIfNeeded() {
+        guard interactiveWatchdogTask == nil else { return }
+        interactiveWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, !Task.isCancelled else { break }
+                guard let panel = self.panel,
+                      panel.isVisible,
+                      !panel.ignoresMouseEvents else {
+                    self.interactiveWatchdogTask = nil
+                    break
+                }
+                self.syncPanelMouseAcceptance()
+            }
+        }
     }
 
     // MARK: - Click, Right-Click & Drag Handling
@@ -903,8 +1160,12 @@ final class GlassCircleController {
         springTask = nil
         flyThroughTask?.cancel()
         flyThroughTask = nil
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = nil
+        staleDragRecoveryTask?.cancel()
+        staleDragRecoveryTask = nil
 
-        let mouseScreen = NSEvent.mouseLocation
+        let mouseScreen = IndicatorOverlayWindowSupport.eventScreenLocation(event, in: panel)
         let center = currentCircleScreenRect()
         dragSession = DragSession(
             startMouseScreen: mouseScreen,
@@ -915,11 +1176,17 @@ final class GlassCircleController {
         )
         presentation.isPressing = true
         wakeInkImmediately()
+        startInteractiveWatchdogIfNeeded()
     }
 
     private func handleDiscMouseDragged(_ event: NSEvent) {
         guard var session = dragSession, let panel else { return }
-        let mouseScreen = NSEvent.mouseLocation
+        if session.moved && (pressedMouseButtonsProvider() & 1) == 0 {
+            scheduleStaleDragRecoveryIfNeeded()
+            return
+        }
+        let eventScreen = IndicatorOverlayWindowSupport.eventScreenLocation(event, in: panel)
+        let mouseScreen = session.moved ? pointerLocationProvider() : eventScreen
         let totalDx = mouseScreen.x - session.startMouseScreen.x
         let totalDy = mouseScreen.y - session.startMouseScreen.y
 
@@ -939,6 +1206,7 @@ final class GlassCircleController {
             presentation.dropMode = .none
             presentation.isHoverDropRequested = false
             presentation.isMeetingMenuPinned = false
+            presentation.clearResolvedDrop()
             presentation.hoverModel.unpinAndClose(immediately: true)
             setOutsideClickMonitorInstalled(false)
         }
@@ -977,16 +1245,22 @@ final class GlassCircleController {
     }
 
     private func handleDiscMouseUp(_ event: NSEvent) {
+        staleDragRecoveryTask?.cancel()
+        staleDragRecoveryTask = nil
         presentation.isPressing = false
-        guard let session = dragSession else { return }
+        guard let session = dragSession else {
+            syncPanelMouseAcceptance()
+            return
+        }
         dragSession = nil
 
         guard session.moved, let panel else {
-            let mouseScreen = NSEvent.mouseLocation
+            let mouseScreen = IndicatorOverlayWindowSupport.eventScreenLocation(event, in: panel)
             if !appState.settingsManager.glassCirclePositionPinned
                 || hypot(mouseScreen.x - session.startMouseScreen.x, mouseScreen.y - session.startMouseScreen.y) < GlassCircleGeometry.dragSlop {
                 performCircleClick()
             }
+            syncPanelMouseAcceptance()
             return
         }
 
@@ -1043,6 +1317,7 @@ final class GlassCircleController {
             }
             presentation.syncHoverLifecycle(appState: appState, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             syncIdleDimTimer()
+            syncPanelMouseAcceptance()
             return
         }
 
@@ -1063,6 +1338,7 @@ final class GlassCircleController {
                 reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             )
             self.syncIdleDimTimer()
+            self.syncPanelMouseAcceptance()
         }
     }
 
@@ -1171,8 +1447,10 @@ final class GlassCircleController {
         presentation.dropMode = .fullMenu
         presentation.isHoverDropRequested = true
         presentation.isMeetingMenuPinned = false
-        let content = presentation.rootMenuContent(isFullMenu: true)
-        presentation.hoverModel.open(content, pinned: true)
+        presentation.syncHoverLifecycle(
+            appState: appState,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
         setOutsideClickMonitorInstalled(true)
         syncPanelMouseAcceptance()
     }
@@ -1356,6 +1634,9 @@ final class GlassCircleController {
         let circleRect = GlassCircleGeometry.circleFrameOnScreen(panelOrigin: actualOrigin)
         updateDropPlacement(circleCenter: CGPoint(x: circleRect.midX, y: circleRect.midY), visibleFrame: visibleFrame, origin: actualOrigin, circleRect: circleRect)
         syncCommandReplyPanel()
+        if dragSession == nil {
+            syncPanelMouseAcceptance()
+        }
     }
 
     private func updateDropPlacement(
@@ -1369,6 +1650,7 @@ final class GlassCircleController {
         presentation.circleFrameOnScreen = circleRect
         presentation.edge = GlassCircleDropLayout.edge(circleCenter: circleCenter, visibleFrame: visibleFrame)
         presentation.lean = GlassCircleDropLayout.lean(circleCenter: circleCenter, visibleFrame: visibleFrame)
+        presentation.refreshResolvedDropGeometry()
     }
 
     private func currentCircleScreenRect() -> CGRect {
@@ -1420,13 +1702,17 @@ final class GlassCircleController {
     }
 
     private func refreshFullscreenVisibility() {
-        let onTop = FullScreenFrontmostDetector.isFullScreenAppOnTop() == true
+        let onTop = fullScreenAppOnTopProvider()
         let hidden = onTop && !presentation.hasActiveWorkOrOverlay
         if presentation.fullscreenIdleHidden != hidden {
             withAnimation(.easeOut(duration: 0.20)) {
                 presentation.fullscreenIdleHidden = hidden
             }
         }
+        if hidden {
+            cancelDragSession()
+        }
+        syncPanelMouseAcceptance()
     }
 
     private func syncCommandReplyPanel() {
@@ -1695,6 +1981,12 @@ final class GlassCircleController {
         modelReadyTask?.cancel()
         modelReadyTask = nil
         cancelWhisperMorph()
+        interactiveWatchdogTask?.cancel()
+        interactiveWatchdogTask = nil
+        deferredMouseUpRecheckTask?.cancel()
+        deferredMouseUpRecheckTask = nil
+        staleDragRecoveryTask?.cancel()
+        staleDragRecoveryTask = nil
     }
 
     private func isProcessingState(_ state: NotchOverlayState) -> Bool {

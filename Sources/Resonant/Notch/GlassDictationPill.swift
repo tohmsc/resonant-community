@@ -2532,6 +2532,9 @@ final class GlassPillHoverModel {
     /// words, streaming above the waveform as you speak). Hovering another
     /// part slides the drop over; leaving slides it back here.
     @ObservationIgnored private(set) var restingZone: GlassPillZone?
+    /// Notified whenever the menu opens, closes, or switches zones so the owning
+    /// controller can re-sync window click-through without waiting for pointer movement.
+    @ObservationIgnored var onOpenStateChanged: (() -> Void)?
 
     static let closeGrace: Duration = .milliseconds(50)
     private static let pointerKey = "pointer"
@@ -2614,6 +2617,7 @@ final class GlassPillHoverModel {
                 transitionStartedAt = Date.timeIntervalSinceReferenceDate
             }
             isAnimating = true
+            onOpenStateChanged?()
         }
     }
 
@@ -2669,6 +2673,9 @@ final class GlassPillHoverModel {
                 transitionStartedAt = Date.timeIntervalSinceReferenceDate
             }
             isAnimating = true
+        }
+        if wasOpen {
+            onOpenStateChanged?()
         }
     }
 
@@ -2798,6 +2805,7 @@ final class GlassPillHoverModel {
                     self.transitionStartedAt = Date.timeIntervalSinceReferenceDate
                 }
                 self.isAnimating = true
+                self.onOpenStateChanged?()
             }
         }
     }
@@ -3151,6 +3159,20 @@ enum GlassPillMenuContent: Equatable {
         }
     }
 
+    /// True when the drop contains clickable controls and should capture pointer events.
+    /// Purely informational drops (live words, hold hints, non-actionable whispers) stay click-through.
+    var isInteractive: Bool {
+        switch self {
+        case .models, .mics, .meetingMics, .meetingQuickBar:
+            return true
+        case .issue(let issue):
+            return issue.isInteractive
+        case .whisper(let whisper):
+            return !whisper.whisper.actions(hovered: true).isEmpty
+        case .words:
+            return false
+        }
+    }
     var size: CGSize {
         let width = GlassPillMenuGeometry.width
         switch self {

@@ -739,6 +739,871 @@ final class GlassCircleTests: XCTestCase {
         XCTAssertFalse(settings.isGlassCircleAtHome)
     }
 
+    func testGlassCircleClickThroughOutsideDiscAndSyncsAcrossMenuDragAndFullscreen() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleClickThrough")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+            settings.glassCirclePositionPinned = false
+            settings.liveTranscriptPreviewEnabled = true
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            var isFullScreen = false
+            controller.pointerLocationProvider = { pointer }
+            controller.fullScreenAppOnTopProvider = { isFullScreen }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+            let contentView = try XCTUnwrap(panel.contentView)
+            XCTAssertTrue(contentView.trackingAreas.contains { $0.options.contains(.inVisibleRect) })
+
+            let circleRect = controller.circleScreenRectForTesting
+            let discCenter = CGPoint(x: circleRect.midX, y: circleRect.midY)
+            // ~2 cm (~80 pt) above, below, and beside the circle inside the 578x442 panel.
+            let twoCmAbove = CGPoint(x: discCenter.x, y: discCenter.y + 80)
+            let besideDisc = CGPoint(x: discCenter.x + 80, y: discCenter.y)
+            XCTAssertTrue(panel.frame.contains(twoCmAbove))
+            XCTAssertTrue(panel.frame.contains(besideDisc))
+
+            pointer = twoCmAbove
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.0)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            XCTAssertFalse(panel.acceptsMouseMovedEvents)
+
+            // Entering disc captures pointer and turns on mouseMoved events.
+            pointer = discCenter
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.2)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            XCTAssertTrue(panel.acceptsMouseMovedEvents)
+
+            // Leaving into transparent panel margins restores click-through immediately.
+            pointer = besideDisc
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.3)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            XCTAssertFalse(panel.acceptsMouseMovedEvents)
+
+            // Pin full menu via right-click, hover inside menu, then unpin while stationary over the menu.
+            controller.simulateRightClickForTesting()
+            let menuRect = try XCTUnwrap(
+                controller.presentationModelForTesting.hoverModel.activeContent.map {
+                    let p = GlassCircleDropLayout.placement(
+                        menuSize: $0.size,
+                        centred: $0.isCentred,
+                        lean: controller.presentationModelForTesting.lean,
+                        circleFrameOnScreen: controller.circleScreenRectForTesting,
+                        visibleFrame: controller.presentationModelForTesting.visibleFrame
+                    )
+                    return GlassCircleDropLayout.screenRect(
+                        forRisingTarget: p.target,
+                        edge: controller.presentationModelForTesting.effectiveEdge(for: $0),
+                        panelOrigin: panel.frame.origin
+                    )
+                }
+            )
+            pointer = CGPoint(x: menuRect.midX, y: menuRect.midY)
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.4)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+
+            controller.simulateClickForTesting()
+            XCTAssertFalse(controller.presentationModelForTesting.hoverModel.isPinned)
+            XCTAssertTrue(panel.ignoresMouseEvents, "closing pinned menu while pointer stays above circle must immediately restore click-through")
+
+            // Informational .words drop during recording opens and stays click-through.
+            appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.2, elapsed: 1))
+            appState.notchCoordinator.recordingLiveText = "Words stay click through"
+            controller.presentationModelForTesting.isHoverDropRequested = false
+            controller.presentationModelForTesting.dropMode = .none
+            let wordsDeadline = ContinuousClock().now + .seconds(2)
+            while ContinuousClock().now < wordsDeadline {
+                if controller.presentationModelForTesting.hoverModel.isOpen,
+                   case .words(let shownWords, _) = controller.presentationModelForTesting.visibleDropContent,
+                   shownWords.contains("Words stay click through") {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertTrue(controller.presentationModelForTesting.hoverModel.isOpen, "resting .words drop must open once observation propagates")
+            let wordsContent = try XCTUnwrap(controller.presentationModelForTesting.visibleDropContent)
+            guard case .words(let shownWords, _) = wordsContent else {
+                XCTFail("Expected .words drop content, got \(wordsContent)")
+                return
+            }
+            XCTAssertTrue(shownWords.contains("Words stay click through"))
+            let wordsPlacement = GlassCircleDropLayout.placement(
+                menuSize: wordsContent.size,
+                centred: wordsContent.isCentred,
+                lean: controller.presentationModelForTesting.lean,
+                circleFrameOnScreen: controller.circleScreenRectForTesting,
+                visibleFrame: controller.presentationModelForTesting.visibleFrame
+            )
+            let wordsScreen = GlassCircleDropLayout.screenRect(
+                forRisingTarget: wordsPlacement.target,
+                edge: controller.presentationModelForTesting.effectiveEdge(for: wordsContent),
+                panelOrigin: panel.frame.origin
+            )
+            pointer = CGPoint(x: wordsScreen.midX, y: wordsScreen.midY)
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.6)
+            XCTAssertTrue(panel.ignoresMouseEvents, "non-interactive words drop must remain click-through")
+            appState.notchCoordinator.recordingLiveText = nil
+            appState.notchCoordinator.setState(.idle)
+            let idleDeadline = ContinuousClock().now + .seconds(2)
+            while ContinuousClock().now < idleDeadline {
+                if !controller.presentationModelForTesting.hoverModel.isOpen,
+                   controller.presentationModelForTesting.renderedState == .idle {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            // Dragging the circle away from the pointer leaves the old pointer spot click-through.
+            let oldCenter = CGPoint(x: controller.circleScreenRectForTesting.midX, y: controller.circleScreenRectForTesting.midY)
+            pointer = oldCenter
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.8)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            controller.simulateDragForTesting(
+                from: oldCenter,
+                to: CGPoint(x: oldCenter.x + 140, y: oldCenter.y + 100),
+                immediateSettle: true
+            )
+            XCTAssertTrue(panel.ignoresMouseEvents, "dragging circle away from pointer restores click-through immediately")
+
+            // Fullscreen idle-hidden circle never steals clicks over its hidden center.
+            controller.presentationModelForTesting.hoverModel.close(immediately: true)
+            controller.presentationModelForTesting.syncHoverMark(to: false)
+            isFullScreen = true
+            controller.refreshFullscreenVisibilityForTesting()
+            XCTAssertTrue(controller.presentationModelForTesting.fullscreenIdleHidden)
+            let newRect = controller.circleScreenRectForTesting
+            pointer = CGPoint(x: newRect.midX, y: newRect.midY)
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 2.0)
+            XCTAssertTrue(panel.ignoresMouseEvents, "fullscreen-hidden circle must stay click-through")
+        }
+    }
+
+    func testGlassCircleInterruptedPressClearsDragSessionOnHideAndLostMouseUp() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleInterruptedPress")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            var pressedButtons = 0
+            controller.pointerLocationProvider = { pointer }
+            controller.pressedMouseButtonsProvider = { pressedButtons }
+            controller.fullScreenAppOnTopProvider = { false }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+            let center = CGPoint(x: controller.circleScreenRectForTesting.midX, y: controller.circleScreenRectForTesting.midY)
+            let twoCmAbove = CGPoint(x: center.x, y: center.y + 80)
+
+            // Hiding the indicator mid-press clears dragSession/pressing state so re-showing stays click-through.
+            pointer = center
+            pressedButtons = 1 << 0
+            controller.simulateDiscMouseDownForTesting(screenPoint: center)
+            XCTAssertTrue(controller.hasActiveDragSessionForTesting)
+            XCTAssertTrue(controller.presentationModelForTesting.isPressing)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+
+            settings.glassCircleEnabled = false
+            let hideDeadline = ContinuousClock().now + .seconds(2)
+            while ContinuousClock().now < hideDeadline, controller.isPanelVisibleForTesting {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertFalse(controller.hasActiveDragSessionForTesting)
+            XCTAssertFalse(controller.presentationModelForTesting.isPressing)
+            XCTAssertFalse(controller.presentationModelForTesting.isDragging)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+
+            pointer = twoCmAbove
+            pressedButtons = 0
+            settings.glassCircleEnabled = true
+            let showDeadline = ContinuousClock().now + .seconds(2)
+            while ContinuousClock().now < showDeadline, !controller.isPanelVisibleForTesting {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertTrue(controller.isPanelVisibleForTesting)
+            XCTAssertTrue(panel.ignoresMouseEvents, "re-showing after interrupted press must not lock the panel interactive")
+
+            // Lost mouseUp recovery: when left mouse button bit drops to 0 with NO injected pointer move,
+            // the 100 ms watchdog + 80 ms grace clears dragSession and restores click-through.
+            let besideDisc = CGPoint(x: center.x + 80, y: center.y)
+            pointer = center
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.0)
+            pressedButtons = 1 << 0
+            controller.simulateDiscMouseDownForTesting(screenPoint: center)
+            XCTAssertTrue(controller.hasActiveDragSessionForTesting)
+
+            pointer = besideDisc
+            pressedButtons = 0
+            let lostReleaseDeadline = ContinuousClock().now + .milliseconds(600)
+            while ContinuousClock().now < lostReleaseDeadline,
+                  controller.hasActiveDragSessionForTesting || !panel.ignoresMouseEvents {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(controller.hasActiveDragSessionForTesting)
+            XCTAssertFalse(controller.presentationModelForTesting.isPressing)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+        }
+    }
+
+    func testGlassCircleQueuedDragAfterButtonReleaseDoesNotDropClick() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleQueuedDrag")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            var pressedButtons = 0
+            controller.pointerLocationProvider = { pointer }
+            controller.pressedMouseButtonsProvider = { pressedButtons }
+            controller.fullScreenAppOnTopProvider = { false }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+
+            appState.notchCoordinator.setState(.error(message: "Microphone permission required", subtype: .microphone))
+            let errorDeadline = ContinuousClock().now + .seconds(2)
+            while ContinuousClock().now < errorDeadline {
+                if case .error = controller.presentationModelForTesting.renderedState,
+                   controller.presentationModelForTesting.hoverModel.isOpen {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            guard case .error = controller.presentationModelForTesting.renderedState else {
+                XCTFail("Expected controller to sync error state")
+                return
+            }
+            XCTAssertFalse(controller.presentationModelForTesting.isFixDropSuppressed)
+
+            let center = CGPoint(x: controller.circleScreenRectForTesting.midX, y: controller.circleScreenRectForTesting.midY)
+            pointer = center
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.0)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+
+            let windowPoint = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2)
+            let downEvent = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: windowPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+            pressedButtons = 1 << 0
+            panel.sendEvent(downEvent)
+            XCTAssertTrue(controller.hasActiveDragSessionForTesting)
+
+            // Older global mouse-up arriving while the new press is held must not arm the 80 ms
+            // recovery timer, so releasing at ~70 ms with queued drag + late mouseUp ~20 ms
+            // later (~90 ms total) still completes the disc click.
+            controller.handlePointerEventForTesting(type: .leftMouseUp, isGlobal: true)
+            XCTAssertTrue(controller.hasActiveDragSessionForTesting)
+            XCTAssertFalse(controller.hasPendingStaleDragRecoveryForTesting, "held button must never arm recovery timer")
+            try await Task.sleep(for: .milliseconds(70))
+            XCTAssertTrue(controller.hasActiveDragSessionForTesting)
+            XCTAssertFalse(controller.hasPendingStaleDragRecoveryForTesting)
+
+            // Queued drag arriving after physical mouse release (even when live NSEvent.mouseLocation
+            // has jumped past the drag slop) must use event-time coordinates and NOT convert the click to a drag.
+            pressedButtons = 0
+            pointer = CGPoint(x: center.x + 20, y: center.y)
+            let queuedWindowPoint = CGPoint(x: windowPoint.x + 1, y: windowPoint.y)
+            let queuedDragEvent = NSEvent.mouseEvent(
+                with: .leftMouseDragged,
+                location: queuedWindowPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+            panel.sendEvent(queuedDragEvent)
+            controller.handlePointerEventForTesting(type: .leftMouseDragged, isGlobal: false)
+            XCTAssertTrue(controller.hasActiveDragSessionForTesting)
+            XCTAssertTrue(controller.hasPendingStaleDragRecoveryForTesting)
+            XCTAssertFalse(controller.presentationModelForTesting.isDragging)
+
+            let upEvent = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: queuedWindowPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 0
+            )!
+            panel.sendEvent(upEvent)
+            XCTAssertFalse(controller.hasActiveDragSessionForTesting)
+            XCTAssertFalse(controller.hasPendingStaleDragRecoveryForTesting)
+            XCTAssertFalse(controller.presentationModelForTesting.isDragging)
+            XCTAssertTrue(controller.presentationModelForTesting.isFixDropSuppressed, "queued drag before release must not swallow the disc click")
+
+            // Contrast with a real >= 4 pt drag delivered through panel.sendEvent: must classify as dragging,
+            // and a trailing queued drag after release must NOT jump to post-release live pointer coordinates.
+            pointer = center
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: ProcessInfo.processInfo.systemUptime)
+            let dragBaseTime = ProcessInfo.processInfo.systemUptime
+            let realDownEvent = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: windowPoint,
+                modifierFlags: [],
+                timestamp: dragBaseTime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+            pressedButtons = 1 << 0
+            panel.sendEvent(realDownEvent)
+            let realDragPoint = CGPoint(x: windowPoint.x + 12, y: windowPoint.y)
+            let realDragEvent = NSEvent.mouseEvent(
+                with: .leftMouseDragged,
+                location: realDragPoint,
+                modifierFlags: [],
+                timestamp: dragBaseTime + 0.016,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+            panel.sendEvent(realDragEvent)
+            XCTAssertTrue(controller.presentationModelForTesting.isDragging)
+            let frameAfterDrag1 = panel.frame
+            let velocityAfterDrag1 = controller.presentationModelForTesting.dragVelocity
+            XCTAssertGreaterThan(velocityAfterDrag1.x, 0)
+
+            pressedButtons = 0
+            pointer = CGPoint(x: center.x + 200, y: center.y + 150)
+            let trailingDragEvent = NSEvent.mouseEvent(
+                with: .leftMouseDragged,
+                location: realDragPoint,
+                modifierFlags: [],
+                timestamp: dragBaseTime + 0.032,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+            panel.sendEvent(trailingDragEvent)
+            XCTAssertEqual(panel.frame.origin.x, frameAfterDrag1.origin.x, accuracy: 0.01)
+            XCTAssertEqual(panel.frame.origin.y, frameAfterDrag1.origin.y, accuracy: 0.01)
+            XCTAssertEqual(controller.presentationModelForTesting.dragVelocity.x, velocityAfterDrag1.x, accuracy: 0.001)
+            XCTAssertEqual(controller.presentationModelForTesting.dragVelocity.y, velocityAfterDrag1.y, accuracy: 0.001)
+
+            let realDragUpEvent = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: realDragPoint,
+                modifierFlags: [],
+                timestamp: dragBaseTime + 0.048,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 0
+            )!
+            panel.sendEvent(realDragUpEvent)
+            XCTAssertFalse(controller.hasActiveDragSessionForTesting)
+            XCTAssertFalse(controller.presentationModelForTesting.isDragging)
+            XCTAssertEqual(settings.glassCirclePosition.y, 0.0, accuracy: 0.01)
+            XCTAssertLessThan(settings.glassCirclePosition.x, 0.75)
+        }
+    }
+
+    func testGlassCircleModelsMenuDoesNotReQueryIsDownloadedOnPointerMovesOrWatchdog() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleModelsCache")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let stubA = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let stubB = StubCircleTranscriber(id: "cohere-transcribe-q8", displayName: "Cohere Transcribe", downloaded: false, loaded: false)
+            let registry = ModelRegistry(
+                adapters: [stubA, stubB],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            controller.pointerLocationProvider = { pointer }
+            controller.fullScreenAppOnTopProvider = { false }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+
+            controller.presentationModelForTesting.dropMode = .models
+            controller.presentationModelForTesting.isHoverDropRequested = true
+            controller.presentationModelForTesting.syncHoverLifecycle(appState: appState, reduceMotion: true)
+            let openDeadline = ContinuousClock().now + .seconds(2)
+            while ContinuousClock().now < openDeadline {
+                if controller.presentationModelForTesting.hoverModel.isOpen,
+                   case .models = controller.presentationModelForTesting.visibleDropContent {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            guard case .models = controller.presentationModelForTesting.visibleDropContent else {
+                XCTFail("Expected .models drop content to be open")
+                return
+            }
+
+            let menuRect = GlassCircleDropLayout.screenRect(
+                forRisingTarget: try XCTUnwrap(controller.presentationModelForTesting.resolvedDropGeometry.placement?.target),
+                edge: controller.presentationModelForTesting.resolvedDropGeometry.edge,
+                panelOrigin: panel.frame.origin
+            )
+            pointer = CGPoint(x: menuRect.midX, y: menuRect.midY)
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.0)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+
+            try await Task.sleep(for: .milliseconds(40))
+            let readsAfterOpenA = stubA.isDownloadedReadCount
+            let readsAfterOpenB = stubB.isDownloadedReadCount
+
+            // Pointer moves inside the open menu and >= 2 watchdog ticks must not re-query isDownloaded.
+            for step in 0..<10 {
+                pointer = CGPoint(x: menuRect.midX + CGFloat(step % 3), y: menuRect.midY + CGFloat(step % 4))
+                controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.1 + Double(step) * 0.02)
+            }
+            try await Task.sleep(for: .milliseconds(250))
+
+            XCTAssertEqual(stubA.isDownloadedReadCount, readsAfterOpenA)
+            XCTAssertEqual(stubB.isDownloadedReadCount, readsAfterOpenB)
+        }
+    }
+
+    func testGlassCircleFastPassAcrossTrackingViewAndMonitorUsesSameClockAndRespectsFlyThroughDwell() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleFastPassClock")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            var pressedButtons = 0
+            controller.pointerLocationProvider = { pointer }
+            controller.pressedMouseButtonsProvider = { pressedButtons }
+            controller.fullScreenAppOnTopProvider = { false }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+            let center = CGPoint(x: controller.circleScreenRectForTesting.midX, y: controller.circleScreenRectForTesting.midY)
+
+            // Dispatch a tracking-view mouseMoved event outside the disc with system-uptime timestamp t0.
+            let t0 = ProcessInfo.processInfo.systemUptime
+            pointer = CGPoint(x: center.x - 30, y: center.y)
+            let trackingEvent = NSEvent.mouseEvent(
+                with: .mouseMoved,
+                location: CGPoint(x: panel.frame.width / 2 - 30, y: panel.frame.height / 2),
+                modifierFlags: [],
+                timestamp: t0,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 0,
+                pressure: 0
+            )!
+            panel.contentView?.mouseMoved(with: trackingEvent)
+
+            // Follow 5 ms later with a monitor event inside the disc (30 pt / 5 ms = 6000 pt/s >= 1400 pt/s).
+            pointer = center
+            controller.handlePointerEventForTesting(type: .mouseMoved, timestamp: t0 + 0.005, isGlobal: false)
+            XCTAssertFalse(
+                controller.presentationModelForTesting.hoverModel.isOpen,
+                "fast pass from tracking view into monitor must use the same clock and respect fly-through dwell"
+            )
+
+            // Pass through to the outside so the scheduled dwell cancels cleanly.
+            pointer = CGPoint(x: center.x + 80, y: center.y)
+            controller.handlePointerEventForTesting(type: .mouseMoved, timestamp: t0 + 0.010, isGlobal: false)
+
+            // Deferred mouse-up recheck outside the disc must also emit a system-uptime timestamp so a subsequent
+            // fast pass across the disc still computes real speed and triggers the fly-through dwell delay.
+            pointer = CGPoint(x: center.x - 120, y: center.y)
+            pressedButtons = 1 << 0
+            controller.handlePointerEventForTesting(type: .leftMouseUp, timestamp: ProcessInfo.processInfo.systemUptime, isGlobal: true)
+            XCTAssertTrue(controller.hasPendingDeferredMouseUpRecheckForTesting)
+
+            pressedButtons = 0
+            let deferredDeadline = ContinuousClock().now + .milliseconds(200)
+            while ContinuousClock().now < deferredDeadline, controller.hasPendingDeferredMouseUpRecheckForTesting {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertFalse(controller.hasPendingDeferredMouseUpRecheckForTesting)
+
+            pointer = center
+            controller.handlePointerEventForTesting(
+                type: .mouseMoved,
+                timestamp: ProcessInfo.processInfo.systemUptime + 0.010,
+                isGlobal: false
+            )
+            XCTAssertFalse(
+                controller.presentationModelForTesting.hoverModel.isOpen,
+                "fast pass onto disc after deferred mouse-up must use system uptime and respect fly-through dwell"
+            )
+
+            pointer = CGPoint(x: center.x + 80, y: center.y)
+            controller.handlePointerEventForTesting(
+                type: .mouseMoved,
+                timestamp: ProcessInfo.processInfo.systemUptime + 0.020,
+                isGlobal: false
+            )
+        }
+    }
+
+    func testGlassCircleDropHitTestingMatchesVisibleContentWhenModelReadySupersedesHoveredIssue() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleSupersedeDrop")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            controller.pointerLocationProvider = { pointer }
+            controller.fullScreenAppOnTopProvider = { false }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+
+            // Trigger an actionable .issue resting drop and hover it so hoveredKeys is non-empty.
+            appState.notchCoordinator.setState(.error(message: "Microphone permission required", subtype: .microphone))
+            let issueDeadline = ContinuousClock().now + .seconds(2)
+            while ContinuousClock().now < issueDeadline {
+                if controller.presentationModelForTesting.hoverModel.isOpen,
+                   case .issue = controller.presentationModelForTesting.visibleDropContent {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            guard case .issue(let issue) = controller.presentationModelForTesting.visibleDropContent else {
+                XCTFail("Expected actionable .issue drop content")
+                return
+            }
+            XCTAssertTrue(issue.isInteractive)
+
+            let issueContent = GlassCircleMenuContent.issue(issue)
+            let issuePlacement = GlassCircleDropLayout.placement(
+                menuSize: issueContent.size,
+                centred: issueContent.isCentred,
+                lean: controller.presentationModelForTesting.lean,
+                circleFrameOnScreen: controller.circleScreenRectForTesting,
+                visibleFrame: controller.presentationModelForTesting.visibleFrame
+            )
+            let issueRect = GlassCircleDropLayout.screenRect(
+                forRisingTarget: issuePlacement.target,
+                edge: controller.presentationModelForTesting.effectiveEdge(for: issueContent),
+                panelOrigin: panel.frame.origin
+            )
+            pointer = CGPoint(x: issueRect.midX, y: issueRect.midY)
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.0)
+            XCTAssertFalse(panel.ignoresMouseEvents, "hovered actionable issue drop must accept clicks")
+
+            // While still hovering over the drop, present .modelReady (non-interactive).
+            // Both visible content and controller hit-testing must immediately agree on .modelReady.
+            XCTAssertTrue(controller.presentModelReady(title: "Parakeet v3"))
+            guard case .modelReady = controller.presentationModelForTesting.visibleDropContent,
+                  case .modelReady = controller.presentationModelForTesting.hoverModel.activeContent else {
+                XCTFail("Expected visible and active drop content to switch to .modelReady")
+                return
+            }
+            XCTAssertTrue(panel.ignoresMouseEvents, "non-interactive .modelReady drop must immediately be click-through")
+        }
+    }
+
+    func testGlassCircleExternalDragReleaseOverDiscImmediatelyReArmsInteractivity() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleExternalDrag")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            var pressedButtons = 0
+            controller.pointerLocationProvider = { pointer }
+            controller.pressedMouseButtonsProvider = { pressedButtons }
+            controller.fullScreenAppOnTopProvider = { false }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+            let center = CGPoint(x: controller.circleScreenRectForTesting.midX, y: controller.circleScreenRectForTesting.midY)
+
+            // Dragging from another window onto the disc with left button held must not steal focus/clicks.
+            pointer = center
+            pressedButtons = 1 << 0
+            controller.handlePointerEventForTesting(type: .leftMouseDragged, timestamp: 1.0)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+
+            // Delayed older .leftMouseUp / .otherMouseUp while a live button stays held must not hijack the external drag.
+            controller.handlePointerEventForTesting(type: .leftMouseUp, timestamp: 1.1)
+            XCTAssertTrue(panel.ignoresMouseEvents, "delayed leftMouseUp with live button 0 held must remain click-through")
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertTrue(panel.ignoresMouseEvents)
+
+            pressedButtons = 1 << 3
+            controller.handlePointerEventForTesting(type: .otherMouseDragged, buttonNumber: 3, timestamp: 1.2)
+            controller.handlePointerEventForTesting(type: .otherMouseUp, buttonNumber: 3, timestamp: 1.3)
+            XCTAssertTrue(panel.ignoresMouseEvents, "delayed otherMouseUp with live button 3 held must remain click-through")
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertTrue(panel.ignoresMouseEvents)
+
+            // Legitimate release with briefly stale button bit re-arms stationary cursor once released.
+            pressedButtons = 1 << 0
+            controller.handlePointerEventForTesting(type: .leftMouseUp, timestamp: 1.4)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            pressedButtons = 0
+            let rearmDeadline = ContinuousClock().now + .milliseconds(200)
+            while ContinuousClock().now < rearmDeadline, panel.ignoresMouseEvents {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertFalse(panel.ignoresMouseEvents, "releasing external drag over disc must restore interactivity without extra mouse movement")
+
+            // Reset outside and confirm a normal release (bit already cleared) re-arms synchronously.
+            pointer = CGPoint(x: -10_000, y: -10_000)
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.5)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            pointer = center
+            pressedButtons = 1 << 0
+            controller.handlePointerEventForTesting(type: .leftMouseDragged, timestamp: 1.6)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            pressedButtons = 0
+            controller.handlePointerEventForTesting(type: .leftMouseUp, timestamp: 1.7)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+        }
+    }
+
+    func testGlassCircleWindowServerRoutesTransparentRegionToUnderlyingWindow() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let root = try makeTempDirectory("GlassCircleWindowServer")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubCircleTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = true
+            settings.glassCirclePosition = CGPoint(x: 0.5, y: 0.0)
+            settings.glassCirclePositionPinned = false
+
+            let controller = GlassCircleController(coordinator: appState.notchCoordinator, appState: appState)
+            var pointer = CGPoint(x: -10_000, y: -10_000)
+            controller.pointerLocationProvider = { pointer }
+            controller.fullScreenAppOnTopProvider = { false }
+            controller.setup()
+            defer { controller.teardown() }
+
+            try XCTSkipUnless(controller.isPanelVisibleForTesting, "no screen to host Glass Circle")
+            let panel = try XCTUnwrap(controller.panelForTesting)
+
+            let receiver = NSWindow(
+                contentRect: panel.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            receiver.isReleasedWhenClosed = false
+            receiver.backgroundColor = NSColor(white: 0.1, alpha: 0.05)
+            receiver.isOpaque = false
+            receiver.hasShadow = false
+            receiver.ignoresMouseEvents = false
+            receiver.level = NSWindow.Level(rawValue: panel.level.rawValue - 1)
+            receiver.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+            receiver.orderFrontRegardless()
+            defer {
+                receiver.orderOut(nil)
+                receiver.close()
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let center = CGPoint(x: controller.circleScreenRectForTesting.midX, y: controller.circleScreenRectForTesting.midY)
+            let twoCmAbove = CGPoint(x: center.x, y: center.y + 80)
+            let besideDisc = CGPoint(x: center.x + 80, y: center.y)
+            let outsideLeft = CGPoint(x: center.x - 80, y: center.y)
+
+            // Establish baseline with panel ordered out so a broken indicator cannot silently skip.
+            panel.orderOut(nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let baselineHit = NSWindow.windowNumber(at: twoCmAbove, belowWindowWithWindowNumber: 0)
+            try XCTSkipUnless(
+                baselineHit == receiver.windowNumber,
+                "WindowServer screen test obscured by external overlay window (\(baselineHit) vs \(receiver.windowNumber))"
+            )
+            panel.orderFrontRegardless()
+            panel.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(150))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            pointer = twoCmAbove
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.0)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: twoCmAbove, belowWindowWithWindowNumber: 0),
+                receiver.windowNumber,
+                "WindowServer must route hits 80 pt above the circle straight to the underlying window when first shown"
+            )
+
+            pointer = center
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.2)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: center, belowWindowWithWindowNumber: 0),
+                panel.windowNumber,
+                "WindowServer must route hits on the visible disc to the Glass Circle panel"
+            )
+
+            pointer = besideDisc
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.4)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: besideDisc, belowWindowWithWindowNumber: 0),
+                receiver.windowNumber,
+                "WindowServer must immediately route hits 80 pt beside the circle to the underlying window"
+            )
+
+            // Moving well outside the diagonal keep-open hull closes the hover drop and
+            // keeps both outsideLeft and twoCmAbove routing straight to the underlying window.
+            pointer = outsideLeft
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.6)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertFalse(
+                controller.presentationModelForTesting.hoverModel.isOpen,
+                "leaving keep-open hull must close hover drop"
+            )
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: outsideLeft, belowWindowWithWindowNumber: 0),
+                receiver.windowNumber,
+                "WindowServer must route hits outside the keep-open hull to the underlying window"
+            )
+
+            pointer = twoCmAbove
+            controller.handlePointerMoveForTesting(screenPoint: pointer, timestamp: 1.8)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(
+                NSWindow.windowNumber(at: twoCmAbove, belowWindowWithWindowNumber: 0),
+                receiver.windowNumber,
+                "WindowServer must route hits 80 pt above the closed circle straight to the underlying window"
+            )
+        }
+    }
+
     // MARK: - Local Test Helpers
 
     private func makeTempDirectory(_ prefix: String) throws -> URL {
@@ -783,6 +1648,7 @@ final class GlassCircleTests: XCTestCase {
         let glassCircleDisplayID = settings.glassCircleDisplayID
         let glassCirclePositionPinned = settings.glassCirclePositionPinned
         let pinnedDisplayId = settings.pinnedDisplayId
+        let liveTranscriptPreviewEnabled = settings.liveTranscriptPreviewEnabled
         defer {
             settings.dictationIndicatorStyle = indicatorStyle
             settings.dictationIndicatorAtBottom = indicatorAtBottom
@@ -793,6 +1659,7 @@ final class GlassCircleTests: XCTestCase {
             settings.glassCircleDisplayID = glassCircleDisplayID
             settings.glassCirclePositionPinned = glassCirclePositionPinned
             settings.pinnedDisplayId = pinnedDisplayId
+            settings.liveTranscriptPreviewEnabled = liveTranscriptPreviewEnabled
         }
         try await body(settings)
     }
@@ -809,7 +1676,14 @@ final class GlassCircleTests: XCTestCase {
         private let lock = NSLock()
         private var downloaded: Bool
         private var loaded: Bool
-        var isDownloaded: Bool { lock.withLock { downloaded } }
+        private var downloadedReads = 0
+        var isDownloadedReadCount: Int { lock.withLock { downloadedReads } }
+        var isDownloaded: Bool {
+            lock.withLock {
+                downloadedReads += 1
+                return downloaded
+            }
+        }
         var isLoaded: Bool { lock.withLock { loaded } }
         init(id: String, displayName: String, downloaded: Bool, loaded: Bool) {
             self.id = id; self.displayName = displayName; self.downloaded = downloaded; self.loaded = loaded

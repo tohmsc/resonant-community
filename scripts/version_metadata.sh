@@ -74,12 +74,7 @@ resonant_effective_update_check_interval() {
 }
 
 resonant_effective_automatic_downloads() {
-    local distribution="${1:-$(resonant_effective_distribution)}"
-    local default_value="false"
-    if [[ "$distribution" == "official" ]]; then
-        default_value="true"
-    fi
-    local raw_value="${RESONANT_AUTOMATICALLY_DOWNLOAD_UPDATES:-$default_value}"
+    local raw_value="${RESONANT_AUTOMATICALLY_DOWNLOAD_UPDATES:-true}"
     local normalized="${(L)raw_value}"
 
     case "$normalized" in
@@ -96,44 +91,16 @@ resonant_effective_automatic_downloads() {
     esac
 }
 
-resonant_effective_distribution() {
-    local info_plist_path="${1:-}"
-    local raw_value="${RESONANT_DISTRIBUTION:-}"
-    local normalized
-
-    if [[ -z "$raw_value" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        raw_value="$(resonant_read_plist_value "$info_plist_path" ResonantDistribution 2>/dev/null || true)"
-    fi
-
-    if [[ -z "$raw_value" ]]; then
-        print -r -- "community"
-        return 0
-    fi
-
-    normalized="${(L)raw_value}"
-    case "$normalized" in
-        community|official)
-            print -r -- "$normalized"
-            ;;
-        *)
-            echo "Error: RESONANT_DISTRIBUTION must be community or official" >&2
-            return 1
-            ;;
-    esac
-}
-
 resonant_effective_bundle_identifier() {
     local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
     local bundle_identifier="${RESONANT_BUNDLE_IDENTIFIER:-}"
-    local distribution="${2:-$(resonant_effective_distribution)}"
 
     if [[ -z "$bundle_identifier" ]]; then
-        case "$distribution:$release_build" in
-            community:1) bundle_identifier="org.resonant.community" ;;
-            community:*) bundle_identifier="org.resonant.community.dev" ;;
-            official:1) bundle_identifier="com.resonance.resonant" ;;
-            official:*) bundle_identifier="com.resonance.resonant.dev" ;;
-        esac
+        if [[ "$release_build" == "1" ]]; then
+            bundle_identifier="com.resonance.resonant"
+        else
+            bundle_identifier="com.resonance.resonant.dev"
+        fi
     fi
 
     if [[ ! "$bundle_identifier" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]]; then
@@ -147,15 +114,13 @@ resonant_effective_bundle_identifier() {
 resonant_effective_callback_scheme() {
     local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
     local callback_scheme="${RESONANT_CALLBACK_SCHEME:-}"
-    local distribution="${2:-$(resonant_effective_distribution)}"
 
     if [[ -z "$callback_scheme" ]]; then
-        case "$distribution:$release_build" in
-            community:1) callback_scheme="resonant-community" ;;
-            community:*) callback_scheme="resonant-community-dev" ;;
-            official:1) callback_scheme="resonantmac" ;;
-            official:*) callback_scheme="resonantmac-dev" ;;
-        esac
+        if [[ "$release_build" == "1" ]]; then
+            callback_scheme="resonantmac"
+        else
+            callback_scheme="resonantmac-dev"
+        fi
     fi
 
     if [[ ! "$callback_scheme" =~ ^[A-Za-z][A-Za-z0-9+.-]*$ ]]; then
@@ -168,11 +133,8 @@ resonant_effective_callback_scheme() {
 
 resonant_effective_legacy_callback_scheme() {
     local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
-    local distribution="${2:-$(resonant_effective_distribution)}"
 
-    if [[ "$distribution" == "community" ]]; then
-        print -r -- ""
-    elif [[ "$release_build" == "1" ]]; then
+    if [[ "$release_build" == "1" ]]; then
         print -r -- "resonant"
     else
         print -r -- "resonant-dev"
@@ -191,9 +153,7 @@ resonant_set_url_schemes() {
     /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string $bundle_identifier" "$plist_path" >/dev/null
     /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$plist_path" >/dev/null
     /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string $primary_scheme" "$plist_path" >/dev/null
-    if [[ -n "$secondary_scheme" ]]; then
-        /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string $secondary_scheme" "$plist_path" >/dev/null
-    fi
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string $secondary_scheme" "$plist_path" >/dev/null
 }
 
 resonant_effective_app_environment() {
@@ -229,8 +189,11 @@ resonant_default_convex_cloud_url() {
     local environment="$1"
 
     case "$environment" in
-        development|production)
-            print -r -- ""
+        development)
+            print -r -- "https://localhost.invalid"
+            ;;
+        production)
+            print -r -- "https://localhost.invalid"
             ;;
         *)
             echo "Error: unknown app environment '$environment'" >&2
@@ -243,8 +206,11 @@ resonant_default_auth_base_url() {
     local environment="$1"
 
     case "$environment" in
-        development|production)
-            print -r -- ""
+        development)
+            print -r -- "http://localhost:3000"
+            ;;
+        production)
+            print -r -- "https://www.onresonant.com"
             ;;
         *)
             echo "Error: unknown app environment '$environment'" >&2
@@ -255,7 +221,6 @@ resonant_default_auth_base_url() {
 
 resonant_effective_convex_cloud_url() {
     local environment="$1"
-    local info_plist_path="${2:-}"
     local override="${RESONANT_CONVEX_CLOUD_URL:-}"
 
     if [[ -n "$override" ]]; then
@@ -263,25 +228,11 @@ resonant_effective_convex_cloud_url() {
         return 0
     fi
 
-    if [[ "$environment" == "development" && -n "${RESONANT_DEV_CONVEX_CLOUD_URL:-}" ]]; then
-        print -r -- "$RESONANT_DEV_CONVEX_CLOUD_URL"
-        return 0
-    fi
-
-    if [[ -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        override="$(resonant_read_plist_value "$info_plist_path" ResonantConvexCloudURL 2>/dev/null || true)"
-        if [[ -n "$override" ]]; then
-            print -r -- "$override"
-            return 0
-        fi
-    fi
-
     resonant_default_convex_cloud_url "$environment"
 }
 
 resonant_effective_auth_base_url() {
     local environment="$1"
-    local info_plist_path="${2:-}"
     local override="${RESONANT_AUTH_BASE_URL:-}"
 
     if [[ -n "$override" ]]; then
@@ -289,182 +240,26 @@ resonant_effective_auth_base_url() {
         return 0
     fi
 
-    if [[ -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        override="$(resonant_read_plist_value "$info_plist_path" ResonantAuthBaseURL 2>/dev/null || true)"
-        if [[ -n "$override" ]]; then
-            print -r -- "$override"
-            return 0
-        fi
-    fi
-
     resonant_default_auth_base_url "$environment"
 }
 
-resonant_is_http_url() {
-    local url="$1"
-    local remainder authority
-
-    case "$url" in
-        http://*|https://*) ;;
-        *) return 1 ;;
-    esac
-
-    remainder="${url#*://}"
-    authority="${remainder%%/*}"
-    [[ -n "$authority" && "$authority" != *[[:space:]]* ]]
-}
-
-resonant_is_loopback_http_url() {
-    local url="$1"
-    case "$url" in
-        http://localhost|http://localhost/*|http://localhost:*|\
-        http://127.0.0.1|http://127.0.0.1/*|http://127.0.0.1:*|\
-        'http://[::1]'|'http://[::1]/'*|'http://[::1]:'*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-resonant_validate_hosted_services_config() {
-    local convex_cloud_url="$1"
-    local auth_base_url="$2"
-    local release_build="${3:-${RESONANT_RELEASE_BUILD:-0}}"
-    local distribution="${4:-$(resonant_effective_distribution)}"
-
-    if [[ -n "$convex_cloud_url" && -z "$auth_base_url" ]] || \
-       [[ -z "$convex_cloud_url" && -n "$auth_base_url" ]]; then
-        echo "Error: hosted services are an all-or-none configuration. Set both RESONANT_CONVEX_CLOUD_URL and RESONANT_AUTH_BASE_URL (or both matching Info.plist values), or leave both empty." >&2
-        return 1
-    fi
-
-    if [[ -n "$convex_cloud_url" ]] && ! resonant_is_http_url "$convex_cloud_url"; then
-        echo "Error: RESONANT_CONVEX_CLOUD_URL must be an http(s) URL" >&2
-        return 1
-    fi
-    if [[ -n "$auth_base_url" ]] && ! resonant_is_http_url "$auth_base_url"; then
-        echo "Error: RESONANT_AUTH_BASE_URL must be an http(s) URL" >&2
-        return 1
-    fi
-
-    if [[ -n "$convex_cloud_url" && "$convex_cloud_url" != https://* ]]; then
-        if [[ "$release_build" == "1" ]] || ! resonant_is_loopback_http_url "$convex_cloud_url"; then
-            echo "Error: hosted service URLs require HTTPS; plain HTTP is allowed only for loopback development." >&2
-            return 1
-        fi
-    fi
-    if [[ -n "$auth_base_url" && "$auth_base_url" != https://* ]]; then
-        if [[ "$release_build" == "1" ]] || ! resonant_is_loopback_http_url "$auth_base_url"; then
-            echo "Error: hosted service URLs require HTTPS; plain HTTP is allowed only for loopback development." >&2
-            return 1
-        fi
-    fi
-
-    if [[ "$distribution" == "official" && "$release_build" == "1" && -z "$convex_cloud_url" ]]; then
-        echo "Error: official release builds require explicit hosted services. Set RESONANT_CONVEX_CLOUD_URL and RESONANT_AUTH_BASE_URL; production endpoints are intentionally not stored in source." >&2
-        return 1
-    fi
-}
-
 resonant_effective_sentry_dsn() {
-    local info_plist_path="${1:-}"
     local dsn="${RESONANT_SENTRY_DSN:-${SENTRY_DSN:-}}"
-    if [[ -z "$dsn" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        dsn="$(resonant_read_plist_value "$info_plist_path" ResonantSentryDSN 2>/dev/null || true)"
-    fi
     print -r -- "$dsn"
 }
 
-resonant_effective_posthog_api_key() {
-    local info_plist_path="${1:-}"
-    local api_key="${RESONANT_POSTHOG_API_KEY:-${POSTHOG_API_KEY:-}}"
-    if [[ -z "$api_key" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        api_key="$(resonant_read_plist_value "$info_plist_path" ResonantPostHogAPIKey 2>/dev/null || true)"
-    fi
-    print -r -- "$api_key"
-}
-
-resonant_effective_posthog_host() {
-    local info_plist_path="${1:-}"
-    local host="${RESONANT_POSTHOG_HOST:-${POSTHOG_HOST:-}}"
-    if [[ -z "$host" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        host="$(resonant_read_plist_value "$info_plist_path" ResonantPostHogHost 2>/dev/null || true)"
-    fi
-    print -r -- "$host"
-}
-
-resonant_effective_sparkle_feed_url() {
-    local info_plist_path="${1:-}"
-    local feed_url="${RESONANT_SPARKLE_FEED_URL:-}"
-    if [[ -z "$feed_url" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        feed_url="$(resonant_read_plist_value "$info_plist_path" SUFeedURL 2>/dev/null || true)"
-    fi
-    print -r -- "$feed_url"
-}
-
-resonant_effective_sparkle_public_ed_key() {
-    local info_plist_path="${1:-}"
-    local public_key="${RESONANT_SPARKLE_PUBLIC_ED_KEY:-}"
-    if [[ -z "$public_key" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        public_key="$(resonant_read_plist_value "$info_plist_path" SUPublicEDKey 2>/dev/null || true)"
-    fi
-    print -r -- "$public_key"
-}
-
-resonant_validate_sparkle_runtime_config() {
-    local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
-    local distribution="${2:-$(resonant_effective_distribution)}"
-    local info_plist_path="${3:-}"
-    local feed_url public_key
-    feed_url="$(resonant_effective_sparkle_feed_url "$info_plist_path")"
-    public_key="$(resonant_effective_sparkle_public_ed_key "$info_plist_path")"
-
-    if [[ -n "$feed_url" && -z "$public_key" ]] || [[ -z "$feed_url" && -n "$public_key" ]]; then
-        echo "Error: Sparkle configuration is incomplete. Set both RESONANT_SPARKLE_FEED_URL and RESONANT_SPARKLE_PUBLIC_ED_KEY, or leave both empty." >&2
-        return 1
-    fi
-
-    if [[ "$distribution" == "official" && "$release_build" == "1" && -z "$feed_url" ]]; then
-        echo "Error: official release builds need RESONANT_SPARKLE_FEED_URL and RESONANT_SPARKLE_PUBLIC_ED_KEY so shipped apps can receive updates. Community builds leave these empty by default." >&2
-        return 1
-    fi
-}
-
-resonant_validate_posthog_runtime_config() {
-    local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
-    local distribution="${2:-$(resonant_effective_distribution)}"
-    local info_plist_path="${3:-}"
-    local require_api_key="${RESONANT_REQUIRE_POSTHOG_API_KEY:-}"
-
-    if [[ -z "$require_api_key" ]]; then
-        if [[ "$distribution" == "official" && "$release_build" == "1" ]]; then
-            require_api_key="true"
-        else
-            require_api_key="false"
-        fi
-    fi
-
-    if [[ "$require_api_key" == "true" && -z "$(resonant_effective_posthog_api_key "$info_plist_path")" ]]; then
-        echo "Error: set RESONANT_POSTHOG_API_KEY or POSTHOG_API_KEY so the packaged app reports analytics to the intended PostHog project (or export RESONANT_REQUIRE_POSTHOG_API_KEY=false to ship without analytics)." >&2
-        return 1
-    fi
-}
-
 resonant_effective_sentry_project() {
-    local info_plist_path="${1:-}"
     local project="${RESONANT_SENTRY_PROJECT:-${SENTRY_PROJECT:-}}"
-    if [[ -z "$project" && -n "$info_plist_path" && -f "$info_plist_path" ]]; then
-        project="$(resonant_read_plist_value "$info_plist_path" ResonantSentryProject 2>/dev/null || true)"
-    fi
     print -r -- "$project"
 }
 
 resonant_should_require_sentry_dsn() {
     local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
-    local distribution="${2:-$(resonant_effective_distribution)}"
     local raw_value="${RESONANT_REQUIRE_SENTRY_DSN:-}"
     local normalized
 
     if [[ -z "$raw_value" ]]; then
-        if [[ "$distribution" == "official" && "$release_build" == "1" ]]; then
+        if [[ "$release_build" == "1" ]]; then
             print -r -- "true"
         else
             print -r -- "false"
@@ -489,15 +284,65 @@ resonant_should_require_sentry_dsn() {
 
 resonant_validate_sentry_runtime_config() {
     local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
-    local distribution="${2:-$(resonant_effective_distribution)}"
-    local info_plist_path="${3:-}"
     local require_sentry_dsn sentry_dsn
 
-    require_sentry_dsn="$(resonant_should_require_sentry_dsn "$release_build" "$distribution")"
-    sentry_dsn="$(resonant_effective_sentry_dsn "$info_plist_path")"
+    require_sentry_dsn="$(resonant_should_require_sentry_dsn "$release_build")"
+    sentry_dsn="$(resonant_effective_sentry_dsn)"
 
     if [[ "$require_sentry_dsn" == "true" && -z "$sentry_dsn" ]]; then
         echo "Error: set RESONANT_SENTRY_DSN or SENTRY_DSN so the packaged app sends runtime events to the intended Sentry project." >&2
+        return 1
+    fi
+}
+
+resonant_effective_posthog_api_key() {
+    local api_key="${RESONANT_POSTHOG_API_KEY:-${POSTHOG_API_KEY:-}}"
+    print -r -- "$api_key"
+}
+
+resonant_effective_posthog_host() {
+    local host="${RESONANT_POSTHOG_HOST:-${POSTHOG_HOST:-}}"
+    print -r -- "$host"
+}
+
+resonant_should_require_posthog_api_key() {
+    local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
+    local raw_value="${RESONANT_REQUIRE_POSTHOG_API_KEY:-}"
+    local normalized
+
+    if [[ -z "$raw_value" ]]; then
+        if [[ "$release_build" == "1" ]]; then
+            print -r -- "true"
+        else
+            print -r -- "false"
+        fi
+        return 0
+    fi
+
+    normalized="${(L)raw_value}"
+    case "$normalized" in
+        1|true|yes)
+            print -r -- "true"
+            ;;
+        0|false|no|"")
+            print -r -- "false"
+            ;;
+        *)
+            echo "Error: RESONANT_REQUIRE_POSTHOG_API_KEY must be true/false" >&2
+            return 1
+            ;;
+    esac
+}
+
+resonant_validate_posthog_runtime_config() {
+    local release_build="${1:-${RESONANT_RELEASE_BUILD:-0}}"
+    local require_posthog_api_key posthog_api_key
+
+    require_posthog_api_key="$(resonant_should_require_posthog_api_key "$release_build")"
+    posthog_api_key="$(resonant_effective_posthog_api_key)"
+
+    if [[ "$require_posthog_api_key" == "true" && -z "$posthog_api_key" ]]; then
+        echo "Error: set RESONANT_POSTHOG_API_KEY or POSTHOG_API_KEY so the packaged app sends runtime events to PostHog." >&2
         return 1
     fi
 }
@@ -506,58 +351,40 @@ resonant_materialize_info_plist() {
     local source_plist_path="$1"
     local destination_plist_path="$2"
     local release_build="${3:-${RESONANT_RELEASE_BUILD:-0}}"
-    local version build_number update_check_interval automatically_downloads sentry_dsn sentry_project posthog_api_key posthog_host sparkle_feed_url sparkle_public_ed_key app_environment distribution convex_cloud_url auth_base_url bundle_identifier callback_scheme legacy_callback_scheme updates_enabled
+    local version build_number update_check_interval automatically_downloads sentry_dsn sentry_project posthog_api_key posthog_host app_environment convex_cloud_url auth_base_url bundle_identifier callback_scheme legacy_callback_scheme
 
-    distribution="$(resonant_effective_distribution "$source_plist_path")"
     version="$(resonant_effective_app_version "$source_plist_path")"
     build_number="$(resonant_effective_build_number "$source_plist_path" "$release_build")"
     update_check_interval="$(resonant_effective_update_check_interval)"
-    automatically_downloads="$(resonant_effective_automatic_downloads "$distribution")"
-    bundle_identifier="$(resonant_effective_bundle_identifier "$release_build" "$distribution")"
-    callback_scheme="$(resonant_effective_callback_scheme "$release_build" "$distribution")"
-    legacy_callback_scheme="$(resonant_effective_legacy_callback_scheme "$release_build" "$distribution")"
+    automatically_downloads="$(resonant_effective_automatic_downloads)"
+    bundle_identifier="$(resonant_effective_bundle_identifier "$release_build")"
+    callback_scheme="$(resonant_effective_callback_scheme "$release_build")"
+    legacy_callback_scheme="$(resonant_effective_legacy_callback_scheme "$release_build")"
     app_environment="$(resonant_effective_app_environment "$release_build")"
-    convex_cloud_url="$(resonant_effective_convex_cloud_url "$app_environment" "$source_plist_path")"
-    auth_base_url="$(resonant_effective_auth_base_url "$app_environment" "$source_plist_path")"
-    resonant_validate_hosted_services_config "$convex_cloud_url" "$auth_base_url" "$release_build" "$distribution" || return 1
-    resonant_validate_sentry_runtime_config "$release_build" "$distribution" "$source_plist_path" || return 1
-    sentry_dsn="$(resonant_effective_sentry_dsn "$source_plist_path")"
-    sentry_project="$(resonant_effective_sentry_project "$source_plist_path")"
-    resonant_validate_posthog_runtime_config "$release_build" "$distribution" "$source_plist_path" || return 1
-    posthog_api_key="$(resonant_effective_posthog_api_key "$source_plist_path")"
-    posthog_host="$(resonant_effective_posthog_host "$source_plist_path")"
-    resonant_validate_sparkle_runtime_config "$release_build" "$distribution" "$source_plist_path" || return 1
-    sparkle_feed_url="$(resonant_effective_sparkle_feed_url "$source_plist_path")"
-    sparkle_public_ed_key="$(resonant_effective_sparkle_public_ed_key "$source_plist_path")"
-    if [[ -n "$sparkle_feed_url" && -n "$sparkle_public_ed_key" ]]; then
-        updates_enabled="true"
-    else
-        updates_enabled="false"
-        automatically_downloads="false"
-    fi
+    convex_cloud_url="$(resonant_effective_convex_cloud_url "$app_environment")"
+    auth_base_url="$(resonant_effective_auth_base_url "$app_environment")"
+    resonant_validate_sentry_runtime_config "$release_build"
+    sentry_dsn="$(resonant_effective_sentry_dsn)"
+    sentry_project="$(resonant_effective_sentry_project)"
+    resonant_validate_posthog_runtime_config "$release_build"
+    posthog_api_key="$(resonant_effective_posthog_api_key)"
+    posthog_host="$(resonant_effective_posthog_host)"
 
     cp "$source_plist_path" "$destination_plist_path"
     resonant_upsert_plist_value "$destination_plist_path" CFBundleIdentifier string "$bundle_identifier"
     resonant_upsert_plist_value "$destination_plist_path" CFBundleShortVersionString string "$version"
     resonant_upsert_plist_value "$destination_plist_path" CFBundleVersion string "$build_number"
-    if [[ "$distribution" == "official" && "$release_build" == "1" ]]; then
-        resonant_upsert_plist_value "$destination_plist_path" CFBundleName string "Resonant"
-        resonant_upsert_plist_value "$destination_plist_path" CFBundleDisplayName string "Resonant"
-    elif [[ "$distribution" == "official" ]]; then
+    if [[ "$release_build" != "1" ]]; then
         resonant_upsert_plist_value "$destination_plist_path" CFBundleName string "Resonant Dev"
         resonant_upsert_plist_value "$destination_plist_path" CFBundleDisplayName string "Resonant Dev"
-    elif [[ "$release_build" == "1" ]]; then
-        resonant_upsert_plist_value "$destination_plist_path" CFBundleName string "Resonant Community"
-        resonant_upsert_plist_value "$destination_plist_path" CFBundleDisplayName string "Resonant Community"
     else
-        resonant_upsert_plist_value "$destination_plist_path" CFBundleName string "Resonant Community Dev"
-        resonant_upsert_plist_value "$destination_plist_path" CFBundleDisplayName string "Resonant Community Dev"
+        resonant_upsert_plist_value "$destination_plist_path" CFBundleName string "Resonant"
+        resonant_upsert_plist_value "$destination_plist_path" CFBundleDisplayName string "Resonant"
     fi
     resonant_set_url_schemes "$destination_plist_path" "$bundle_identifier" "$callback_scheme" "$legacy_callback_scheme"
-    resonant_upsert_plist_value "$destination_plist_path" SUEnableAutomaticChecks bool "$updates_enabled"
+    resonant_upsert_plist_value "$destination_plist_path" SUEnableAutomaticChecks bool true
     resonant_upsert_plist_value "$destination_plist_path" SUScheduledCheckInterval integer "$update_check_interval"
     resonant_upsert_plist_value "$destination_plist_path" SUAutomaticallyUpdate bool "$automatically_downloads"
-    resonant_upsert_plist_value "$destination_plist_path" ResonantDistribution string "$distribution"
     resonant_upsert_plist_value "$destination_plist_path" ResonantAppEnvironment string "$app_environment"
     resonant_upsert_plist_value "$destination_plist_path" ResonantConvexCloudURL string "$convex_cloud_url"
     resonant_upsert_plist_value "$destination_plist_path" ResonantAuthBaseURL string "$auth_base_url"
@@ -573,12 +400,6 @@ resonant_materialize_info_plist() {
     if [[ -n "$posthog_host" ]]; then
         resonant_upsert_plist_value "$destination_plist_path" ResonantPostHogHost string "$posthog_host"
     fi
-    if [[ -n "$sparkle_feed_url" ]]; then
-        resonant_upsert_plist_value "$destination_plist_path" SUFeedURL string "$sparkle_feed_url"
-    fi
-    if [[ -n "$sparkle_public_ed_key" ]]; then
-        resonant_upsert_plist_value "$destination_plist_path" SUPublicEDKey string "$sparkle_public_ed_key"
-    fi
 }
 
 # ─── Code-signing health checks ────────────────────────────────────────────────
@@ -588,11 +409,7 @@ resonant_materialize_info_plist() {
 # on every release (see release 0.1.82).
 
 resonant_expected_team_id() {
-    if [[ -z "${RESONANT_EXPECTED_TEAM_ID:-}" ]]; then
-        echo "Error: set RESONANT_EXPECTED_TEAM_ID for an official signed release." >&2
-        return 1
-    fi
-    print -r -- "$RESONANT_EXPECTED_TEAM_ID"
+    print -r -- "${RESONANT_EXPECTED_TEAM_ID:-T5FSXFJZ5B}"
 }
 
 # Custom keychain trust overrides on Apple CA certificates break codesign's
@@ -641,9 +458,6 @@ resonant_assert_team_signature() {
 # sign a scratch binary with the release identity and validate the result.
 resonant_assert_signing_identity_healthy() {
     local identity="$1"
-    if [[ "$identity" == "-" ]]; then
-        return 0
-    fi
     local scratch
     scratch="$(mktemp "${TMPDIR:-/tmp}/resonant-sign-probe.XXXXXX")"
     {

@@ -437,75 +437,52 @@ final class NotchRecordingMetaTests: XCTestCase {
     func testBottomPillPointerOutsideWhileInteractiveReturnsToClickThroughAndHidesTooltips() {
         let enterOutcome = BottomDictationPillController.evaluatePointerMove(
             currentlyIgnoringMouseEvents: true,
-            pointerInsidePill: true,
-            forcesInteractiveForError: false
+            pointerInsidePill: true
         )
         XCTAssertEqual(
             enterOutcome,
             BottomDictationPillController.PointerMoveOutcome(
                 ignoresMouseEvents: false,
                 shouldRefreshTrackingArea: true,
-                shouldClearPointerInside: false,
                 shouldHideTooltips: false
             )
         )
 
         let stayOutsideOutcome = BottomDictationPillController.evaluatePointerMove(
             currentlyIgnoringMouseEvents: true,
-            pointerInsidePill: false,
-            forcesInteractiveForError: false
+            pointerInsidePill: false
         )
         XCTAssertEqual(
             stayOutsideOutcome,
             BottomDictationPillController.PointerMoveOutcome(
                 ignoresMouseEvents: true,
                 shouldRefreshTrackingArea: false,
-                shouldClearPointerInside: false,
                 shouldHideTooltips: false
             )
         )
 
         let exitOutcome = BottomDictationPillController.evaluatePointerMove(
             currentlyIgnoringMouseEvents: false,
-            pointerInsidePill: false,
-            forcesInteractiveForError: false
+            pointerInsidePill: false
         )
         XCTAssertEqual(
             exitOutcome,
             BottomDictationPillController.PointerMoveOutcome(
                 ignoresMouseEvents: true,
                 shouldRefreshTrackingArea: false,
-                shouldClearPointerInside: true,
                 shouldHideTooltips: true
-            )
-        )
-
-        let errorOutsideOutcome = BottomDictationPillController.evaluatePointerMove(
-            currentlyIgnoringMouseEvents: false,
-            pointerInsidePill: false,
-            forcesInteractiveForError: true
-        )
-        XCTAssertEqual(
-            errorOutsideOutcome,
-            BottomDictationPillController.PointerMoveOutcome(
-                ignoresMouseEvents: false,
-                shouldRefreshTrackingArea: false,
-                shouldClearPointerInside: true,
-                shouldHideTooltips: false
             )
         )
 
         let stayInsideOutcome = BottomDictationPillController.evaluatePointerMove(
             currentlyIgnoringMouseEvents: false,
-            pointerInsidePill: true,
-            forcesInteractiveForError: false
+            pointerInsidePill: true
         )
         XCTAssertEqual(
             stayInsideOutcome,
             BottomDictationPillController.PointerMoveOutcome(
                 ignoresMouseEvents: false,
                 shouldRefreshTrackingArea: false,
-                shouldClearPointerInside: false,
                 shouldHideTooltips: false
             )
         )
@@ -751,4 +728,216 @@ final class NotchRecordingMetaTests: XCTestCase {
         XCTAssertEqual(meetingDownload?.progress, 0.65)
         XCTAssertEqual(meetingDownload?.isLoading, false)
     }
+
+    func testShouldDeferMouseUpRecheckOnlyWhenReleasedButtonIsStillPressed() {
+        XCTAssertFalse(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .leftMouseUp,
+                currentPressedButtons: 0
+            )
+        )
+        XCTAssertTrue(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .leftMouseUp,
+                currentPressedButtons: 1 << 0
+            )
+        )
+        XCTAssertFalse(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .leftMouseUp,
+                currentPressedButtons: 1 << 1
+            )
+        )
+        XCTAssertTrue(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .leftMouseUp,
+                currentPressedButtons: (1 << 0) | (1 << 1)
+            )
+        )
+        XCTAssertTrue(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .rightMouseUp,
+                currentPressedButtons: 1 << 1
+            )
+        )
+        XCTAssertTrue(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .otherMouseUp,
+                buttonNumber: 3,
+                currentPressedButtons: 1 << 3
+            )
+        )
+        XCTAssertFalse(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .otherMouseUp,
+                buttonNumber: 3,
+                currentPressedButtons: 1 << 0
+            )
+        )
+        XCTAssertFalse(
+            IndicatorOverlayWindowSupport.shouldDeferMouseUpRecheck(
+                for: .leftMouseDragged,
+                currentPressedButtons: 1 << 0
+            )
+        )
+    }
+
+    func testRecheckDeferredMouseUpReArmsOnClearAndIgnoresHeldButton() async {
+        var pressedButtons = 1 << 0
+        var waiting = true
+        var releasedCount = 0
+
+        await IndicatorOverlayWindowSupport.recheckDeferredMouseUp(
+            isStillWaiting: { waiting },
+            pressedButtons: { pressedButtons },
+            onReleased: { releasedCount += 1 }
+        )
+        XCTAssertEqual(releasedCount, 0)
+
+        let task = Task { @MainActor in
+            await IndicatorOverlayWindowSupport.recheckDeferredMouseUp(
+                isStillWaiting: { waiting },
+                pressedButtons: { pressedButtons },
+                onReleased: { releasedCount += 1 }
+            )
+        }
+        await Task.yield()
+        pressedButtons = 0
+        await task.value
+        XCTAssertEqual(releasedCount, 1)
+
+        waiting = false
+        pressedButtons = 0
+        releasedCount = 0
+        await IndicatorOverlayWindowSupport.recheckDeferredMouseUp(
+            isStillWaiting: { waiting },
+            pressedButtons: { pressedButtons },
+            onReleased: { releasedCount += 1 }
+        )
+        XCTAssertEqual(releasedCount, 0)
+    }
+
+    func testNotchRetractionStaleCompletionDoesNotBlankReopenedPanel() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "no screen to host NotchWindowManager")
+        let settings = SettingsManager.shared
+        let savedNotchHidden = settings.notchHidden
+        let savedIdleVisible = settings.notchIdleVisible
+        let savedStyle = settings.dictationIndicatorStyle
+        let savedMeetingStyle = settings.meetingIndicatorStyle
+        let savedOverlayMode = settings.overlayMode
+        let savedModel = settings.selectedModelId
+        defer {
+            settings.notchHidden = savedNotchHidden
+            settings.notchIdleVisible = savedIdleVisible
+            settings.dictationIndicatorStyle = savedStyle
+            settings.meetingIndicatorStyle = savedMeetingStyle
+            settings.overlayMode = savedOverlayMode
+            settings.selectedModelId = savedModel
+        }
+
+        settings.dictationIndicatorStyle = .notch
+        settings.notchHidden = false
+        settings.notchIdleVisible = false
+        settings.overlayMode = .panel
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchRetractionGen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let stub = NotchMetaStubTranscriber(id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3")
+        let registry = ModelRegistry(
+            adapters: [stub],
+            captureAnalytics: { _, _ in },
+            diskSpaceCheck: { _ in }
+        )
+        registry.select(id: stub.id, persistSelection: false)
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            modelRegistry: registry,
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.memoManager.supportRootOverrideForTesting = root
+        appState.notchCoordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        defer { appState.shutdown() }
+
+        try await registry.prepareActive(source: .appLaunch)
+        let notchManager = NotchWindowManager(coordinator: appState.notchCoordinator, appState: appState)
+        notchManager.disableDevelopmentScreenshotModeForTesting = true
+        notchManager.setup()
+        defer { notchManager.teardown() }
+
+        let panel = try XCTUnwrap(notchManager.panelForTesting)
+        for _ in 0..<25 {
+            try await Task.sleep(for: .milliseconds(20))
+            if panel.isVisible && panel.alphaValue == 0 {
+                break
+            }
+        }
+        XCTAssertEqual(panel.alphaValue, 0, accuracy: 0.01, "idle panel with notchIdleVisible = false should start retracted")
+        let retractedGeneration = notchManager.retractionAnimationGenerationForTesting
+
+        // Open notch for recording, wait until interactive & visible, then apply a stale completion.
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.3, elapsed: 1))
+        for _ in 0..<30 where !(panel.alphaValue == 1 && !panel.ignoresMouseEvents) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(panel.alphaValue, 1, accuracy: 0.01)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertGreaterThan(notchManager.retractionAnimationGenerationForTesting, retractedGeneration)
+
+        notchManager.applyRetractionCompletionForTesting(generation: retractedGeneration)
+        XCTAssertEqual(panel.alphaValue, 1, accuracy: 0.01, "stale retraction completion must never blank a reopened notch")
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        // Return to idle, let the retraction animation start (420 ms shrink delay), then reopen mid-animation.
+        appState.notchCoordinator.setState(.idle)
+        try await Task.sleep(for: .milliseconds(460))
+        appState.notchCoordinator.setState(.recording(mode: .dictation, level: 0.4, elapsed: 2))
+        try await Task.sleep(for: .milliseconds(320))
+        XCTAssertEqual(panel.alphaValue, 1, accuracy: 0.01, "reopening during slide-out must stay visible after animation finishes")
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        // When actually idle and retracted, applying the current generation does complete retraction.
+        appState.notchCoordinator.setState(.idle)
+        try await Task.sleep(for: .milliseconds(720))
+        notchManager.applyRetractionCompletionForTesting(
+            generation: notchManager.retractionAnimationGenerationForTesting
+        )
+        XCTAssertEqual(panel.alphaValue, 0, accuracy: 0.01)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+}
+
+private final class NotchMetaStubTranscriber: Transcriber, @unchecked Sendable {
+    let id: String
+    let displayName: String
+    let description = "Notch test transcriber"
+    let requiresDownload = true
+    let downloadSizeBytes: Int64 = 1
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = []
+    let supportsAutoLanguageDetection = true
+    var isDownloaded: Bool { true }
+    var isLoaded: Bool { true }
+
+    init(id: String, displayName: String) {
+        self.id = id
+        self.displayName = displayName
+    }
+
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+    func load() async throws {}
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "" }
+    func unload() {}
+    func purgeDownloadedModel() {}
 }

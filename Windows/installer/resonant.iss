@@ -2,7 +2,7 @@
 ; Built via Windows/scripts/package_windows.ps1
 
 #ifndef AppVersion
-  #define AppVersion "0.1.112"
+  #define AppVersion "0.1.113"
 #endif
 
 #ifndef DistDir

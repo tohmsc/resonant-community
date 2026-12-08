@@ -57,10 +57,11 @@ final class NotchWindowManager {
     /// down and skips its screen work, including through dark wakes.
     private var areScreensAsleep = false
     private var mouseLocationWhenScreensSlept: NSPoint?
+    var disableDevelopmentScreenshotModeForTesting = false
 
     private var usesDevelopmentScreenshotMode: Bool {
         #if DEBUG
-        AppEnvironment.current == .development
+        AppEnvironment.current == .development && !disableDevelopmentScreenshotModeForTesting
         #else
         false
         #endif
@@ -84,6 +85,7 @@ final class NotchWindowManager {
     private var lastContentSize: CGSize?
     private var lastObservedRetractablePresentation: Bool?
     private var suppressRedundantRetractedResizeOnce = false
+    private var retractionAnimationGeneration: UInt64 = 0
 
     /// Footprint of the most recent session-driven open notch (never hover
     /// home) — the shape the dismiss poof dissolves.
@@ -104,6 +106,24 @@ final class NotchWindowManager {
 
     var isPanelVisibleForTesting: Bool {
         panel?.isVisible ?? false
+    }
+    var panelForTesting: NSPanel? { panel }
+    var retractionAnimationGenerationForTesting: UInt64 { retractionAnimationGeneration }
+
+    func applyRetractionCompletionForTesting(generation: UInt64) {
+        guard let panel else { return }
+        completeRetractionIfCurrent(generation: generation, panel: panel)
+    }
+
+    private func completeRetractionIfCurrent(generation: UInt64, panel: NSPanel) {
+        guard generation == retractionAnimationGeneration,
+              isRetracted,
+              isRetractableCompactPresentation,
+              !isNotchOverlaySuppressed else {
+            return
+        }
+        setPanelMousePassThrough(panel, passThrough: true)
+        panel.alphaValue = 0
     }
 
     init(coordinator: NotchCoordinator, appState: AppState) {
@@ -261,6 +281,7 @@ final class NotchWindowManager {
         isSuppressed = suppressed
 
         if suppressed {
+            retractionAnimationGeneration &+= 1
             hoverTask?.cancel()
             hoverTask = nil
             hoverPollingTask?.cancel()
@@ -283,8 +304,10 @@ final class NotchWindowManager {
                 coordinator.homeHovered = false
             }
             FloatingTooltipPresenter.shared.hideAll()
+            setPanelMousePassThrough(panel, passThrough: true)
             panel.orderOut(nil)
         } else {
+            retractionAnimationGeneration &+= 1
             let overlayMode = appState.settingsManager.overlayMode
             let size = coordinator.preferredSize(for: overlayMode)
             let retractable = isRetractableCompactPresentation
@@ -300,6 +323,7 @@ final class NotchWindowManager {
 
             if shouldRetractWhenIdle && retractable {
                 suppressRedundantRetractedResizeOnce = false
+                setPanelMousePassThrough(panel, passThrough: true)
                 panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
                 panel.alphaValue = 0
                 if !isHiddenForMissionControl {
@@ -308,6 +332,7 @@ final class NotchWindowManager {
                 }
             } else if shouldRetractWhenIdle {
                 suppressRedundantRetractedResizeOnce = true
+                setPanelMousePassThrough(panel, passThrough: false)
                 panel.alphaValue = 1
                 panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
                 if !isHiddenForMissionControl {
@@ -322,6 +347,7 @@ final class NotchWindowManager {
                 }
             } else {
                 suppressRedundantRetractedResizeOnce = false
+                setPanelMousePassThrough(panel, passThrough: false)
                 panel.alphaValue = 1
                 panel.setFrame(panelFrame(screen: screen, size: size), display: true, animate: false)
                 if !isHiddenForMissionControl {
@@ -336,6 +362,7 @@ final class NotchWindowManager {
     }
 
     func teardown() {
+        retractionAnimationGeneration &+= 1
         hoverTask?.cancel()
         hoverPollingTask?.cancel()
         panelShrinkTask?.cancel()
@@ -634,10 +661,12 @@ final class NotchWindowManager {
 
                 if self.isRetracted {
                     // Slide panel down from above the screen edge, then show home.
+                    self.retractionAnimationGeneration &+= 1
                     let screen = self.targetScreen()
                     let size = CGSize(width: NotchSizes.idleOpenWidth, height: NotchSizes.idleOpenHeight)
                     self.lastContentSize = size
                     if let panel = self.panel {
+                        self.setPanelMousePassThrough(panel, passThrough: false)
                         panel.alphaValue = 1
                         panel.setFrame(self.retractedFrame(screen: screen, size: size), display: true, animate: false)
                         let normalFrame = self.panelFrame(screen: screen, size: size)
@@ -677,13 +706,16 @@ final class NotchWindowManager {
         // can trigger a re-entrant layout crash in NSHostingView (SIGABRT).
         DispatchQueue.main.async { [weak self] in
             guard let self, let panel = self.panel, !self.isNotchOverlaySuppressed else { return }
+            self.retractionAnimationGeneration &+= 1
             let screen = self.targetScreen()
             let size = self.lastContentSize ?? panel.frame.size
 
             if self.isRetracted && self.isRetractableCompactPresentation {
+                self.setPanelMousePassThrough(panel, passThrough: true)
                 self.setFrameIfNeeded(panel, self.retractedFrame(screen: screen, size: size), animate: false)
                 panel.alphaValue = 0
             } else {
+                self.setPanelMousePassThrough(panel, passThrough: false)
                 panel.alphaValue = 1
                 self.setFrameIfNeeded(panel, self.panelFrame(screen: screen, size: size), animate: false)
             }
@@ -758,9 +790,11 @@ final class NotchWindowManager {
 
         if isDock {
             FloatingTooltipPresenter.shared.hideAll()
+            setPanelMousePassThrough(panel, passThrough: true)
             panel.orderOut(nil)
         } else if !isNotchOverlaySuppressed {
             IndicatorOverlayWindowSupport.beforeOverlayPresentation?()
+            setPanelMousePassThrough(panel, passThrough: isRetracted && isRetractableCompactPresentation)
             panel.orderFrontRegardless()
         }
     }
@@ -822,6 +856,9 @@ final class NotchWindowManager {
             // Retract immediately if idle; if active the next resize call will
             // keep the panel visible until the session ends.
             if isRetractableCompactPresentation {
+                retractionAnimationGeneration &+= 1
+                let generation = retractionAnimationGeneration
+                setPanelMousePassThrough(panel, passThrough: true)
                 let size = coordinator.preferredSize(for: appState.settingsManager.overlayMode)
                 let frame = retractedFrame(screen: screen, size: size)
                 guard Self.framesDiffer(panel.frame, frame) else {
@@ -832,15 +869,26 @@ final class NotchWindowManager {
                     ctx.duration = 0.25
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                     panel.animator().setFrame(frame, display: true)
-                }, completionHandler: { [weak panel] in
-                    panel?.alphaValue = 0
+                }, completionHandler: { [weak self, weak panel] in
+                    Task { @MainActor [weak self, weak panel] in
+                        guard let self, let panel, self.panel === panel else { return }
+                        self.completeRetractionIfCurrent(generation: generation, panel: panel)
+                    }
                 })
             }
         } else {
             // Screen now has a hardware notch — restore normal position.
+            retractionAnimationGeneration &+= 1
+            setPanelMousePassThrough(panel, passThrough: false)
             panel.alphaValue = 1
             let size = coordinator.preferredSize(for: appState.settingsManager.overlayMode)
             setFrameIfNeeded(panel, panelFrame(screen: screen, size: size), animate: false)
+        }
+    }
+
+    private func setPanelMousePassThrough(_ panel: NSPanel, passThrough: Bool) {
+        if panel.ignoresMouseEvents != passThrough {
+            panel.ignoresMouseEvents = passThrough
         }
     }
 
@@ -902,6 +950,7 @@ final class NotchWindowManager {
         recordSessionFootprintIfOpen(size: size)
         panelShrinkTask?.cancel()
         panelShrinkTask = nil
+        retractionAnimationGeneration &+= 1
 
         let screen = targetScreen()
         let normalFrame = panelFrame(screen: screen, size: size)
@@ -914,14 +963,25 @@ final class NotchWindowManager {
                 // Retract: let SwiftUI shrink the content, then slide the panel up.
                 panelShrinkTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(420))
-                    guard let self, !Task.isCancelled, let panel = self.panel else { return }
+                    guard let self,
+                          !Task.isCancelled,
+                          let panel = self.panel,
+                          self.isRetracted,
+                          self.isRetractableCompactPresentation,
+                          !self.isNotchOverlaySuppressed else { return }
+                    self.retractionAnimationGeneration &+= 1
+                    let generation = self.retractionAnimationGeneration
+                    self.setPanelMousePassThrough(panel, passThrough: true)
                     let hidden = self.retractedFrame(screen: screen, size: size)
                     NSAnimationContext.runAnimationGroup({ ctx in
                         ctx.duration = 0.25
                         ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                         panel.animator().setFrame(hidden, display: true)
-                    }, completionHandler: { [weak panel] in
-                        panel?.alphaValue = 0
+                    }, completionHandler: { [weak self, weak panel] in
+                        Task { @MainActor [weak self, weak panel] in
+                            guard let self, let panel, self.panel === panel else { return }
+                            self.completeRetractionIfCurrent(generation: generation, panel: panel)
+                        }
                     })
                 }
                 return
@@ -929,6 +989,7 @@ final class NotchWindowManager {
 
             // Reveal: snap the panel to the correct size above the screen, then
             // animate it sliding down into view.
+            setPanelMousePassThrough(panel, passThrough: false)
             let isCurrentlyRetracted = panel.frame.origin.y >= screen.frame.maxY - 1
             if isCurrentlyRetracted {
                 panel.alphaValue = 1
@@ -948,6 +1009,7 @@ final class NotchWindowManager {
         }
 
         // --- Normal (non-retracted) path ---
+        setPanelMousePassThrough(panel, passThrough: false)
         let isExpanding = normalFrame.width > panel.frame.width + 1
             || normalFrame.height > panel.frame.height + 1
 
@@ -1063,6 +1125,8 @@ final class NotchWindowManager {
             else { return }
             self.panelShrinkTask?.cancel()
             self.panelShrinkTask = nil
+            self.retractionAnimationGeneration &+= 1
+            self.setPanelMousePassThrough(panel, passThrough: true)
             panel.alphaValue = 0
             let size = self.lastContentSize ?? self.coordinator.preferredSize(for: self.appState.settingsManager.overlayMode)
             panel.setFrame(self.retractedFrame(screen: self.targetScreen(), size: size), display: true, animate: false)
@@ -1076,6 +1140,7 @@ final class NotchWindowManager {
         lastPinnedDisplayId = appState.settingsManager.pinnedDisplayId
         targetScreenCache.invalidate()
         guard let panel, !isNotchOverlaySuppressed else { return }
+        retractionAnimationGeneration &+= 1
         let target = currentTargetScreen()
         let screen = target.screen
         let size = coordinator.preferredSize(for: appState.settingsManager.overlayMode)
@@ -1086,9 +1151,11 @@ final class NotchWindowManager {
         isRetracted = shouldRetractWhenIdle
 
         if shouldRetractWhenIdle && isRetractableCompactPresentation {
+            setPanelMousePassThrough(panel, passThrough: true)
             panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
             panel.alphaValue = 0
         } else {
+            setPanelMousePassThrough(panel, passThrough: false)
             panel.alphaValue = 1
             panel.setFrame(panelFrame(screen: screen, size: size), display: true, animate: false)
         }
