@@ -134,7 +134,7 @@ export function IndicatorsScreen({
   const wing = state.wing;
   // This version offers one indicator per wing: the Glass pill and its meeting tab.
   // The others are parked in code, so there is nothing to step through or pick.
-  const glassOnly = !isWindowsPlatform() && s?.glassOnlyIndicators === true;
+  const glassOnly = s?.glassOnlyIndicators === true;
   const list = glassOnly ? [wing === "dictation" ? "bottomPill" : "screenEdge"] : exhibitsIn(wing);
   const index = glassOnly ? 0 : wrapIndex(state.index[wing], list.length);
   const id = glassOnly ? list[0] : currentExhibit(state);

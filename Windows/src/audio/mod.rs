@@ -7,7 +7,8 @@ pub mod devices;
 pub mod loopback;
 
 pub use capture::{
-    AudioCaptureSession, CaptureConfig, CaptureLevelSnapshot, CaptureOutput, StreamingResampler,
+    AudioCaptureSession, CaptureConfig, CaptureLevelSnapshot, CaptureOutput, CaptureSampleBuffer,
+    StreamingResampler,
     TARGET_CHANNELS, TARGET_SAMPLE_RATE, compute_rms_and_db, decode_wasapi_bytes_to_mono_f32,
     downmix_to_mono, normalized_audio_power, perceptual_mic_level, read_wav_as_mono_16k,
     resample_linear, write_mono_wav,

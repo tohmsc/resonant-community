@@ -1060,6 +1060,12 @@ fn query_meetings(
             people_json: r.get(13)?,
         })
     }) else { return vec![]; };
+    let person_index = if attendee.is_some() {
+        let profiles = crate::db::list_person_profiles_conn(conn).unwrap_or_default();
+        crate::person_merges::PersonAliasIndex::from_profiles(profiles)
+    } else {
+        crate::person_merges::PersonAliasIndex::default()
+    };
     iter.flatten()
         .filter(|m| {
             if let Some(org) = organizer {
@@ -1068,7 +1074,25 @@ fn query_meetings(
                 }
             }
             if let Some(att) = attendee {
-                if !m.people_json.as_deref().unwrap_or("").to_ascii_lowercase().contains(&att.to_ascii_lowercase()) {
+                let raw_json = m.people_json.as_deref().unwrap_or("");
+                if raw_json.trim().is_empty() {
+                    return false;
+                }
+                let att_lower = att.trim().to_ascii_lowercase();
+                let parsed_hit = if let Ok(people) = serde_json::from_str::<Vec<crate::db::Person>>(raw_json) {
+                    people.iter().any(|p| {
+                        person_index.matches_person(att, p)
+                            || p.name
+                                .as_deref()
+                                .is_some_and(|n| n.to_ascii_lowercase().contains(&att_lower))
+                            || p.email
+                                .as_deref()
+                                .is_some_and(|e| e.to_ascii_lowercase().contains(&att_lower))
+                    })
+                } else {
+                    raw_json.to_ascii_lowercase().contains(&att_lower)
+                };
+                if !parsed_hit {
                     return false;
                 }
             }
@@ -1237,5 +1261,171 @@ mod tests {
         let res = WorkspaceTools::handle("get_personalization_memory", &args, Path::new("nonexistent.db"), None, true);
         assert!(res.is_error);
         assert!(res.error_message.unwrap().contains("HIPAA"));
+    }
+
+    #[test]
+    fn query_meetings_resolves_merged_person_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("ws.db");
+        let store = crate::db::DataStore::open(db_path.clone()).unwrap();
+        store
+            .run_org_tx(
+                |e| e,
+                |tx, _| {
+                    crate::db::upsert_person_profile_conn(
+                        tx,
+                        &crate::db::PersonProfileRecord {
+                            canonical_key: "alice@acme.com".into(),
+                            preferred_name: "Alice Smith".into(),
+                            emails: vec!["alice@acme.com".into(), "alice@personal.com".into()],
+                            alias_keys: vec!["alice personal".into(), "alice@personal.com".into()],
+                            updated_at: Utc::now().to_rfc3339(),
+                        },
+                    )?;
+                    Ok(((), false))
+                },
+            )
+            .unwrap();
+        let now_iso = Utc::now().to_rfc3339();
+        let mtg = crate::db::MeetingRecord {
+            id: "m-alias".into(),
+            title: "Project Sync".into(),
+            started_at: now_iso,
+            ended_at: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            duration_seconds: 300.0,
+            word_count: 50,
+            app_name: Some("Zoom".into()),
+            conferencing_url: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            calendar_account: None,
+            is_recurring: false,
+            summary: None,
+            enhanced_notes: None,
+            user_notes: None,
+            post_meeting_notes: None,
+            action_items: vec![],
+            bookmarks: vec![],
+            people: vec![crate::db::Person {
+                name: Some("Alice Personal".into()),
+                email: None,
+            }],
+            transcript_md: None,
+            refined_transcript_md: None,
+            speaker_aliases: HashMap::new(),
+            has_audio: false,
+            audio_path: None,
+            folder_id: None,
+            pinned: false,
+            template_id: None,
+            active_jsonl_path: None,
+            tags: vec![],
+            enhanced_notes_engine: None,
+            screen_scenes: Vec::new(),
+            calendar_event_id: None,
+        };
+        store.insert_meeting(&mtg).unwrap();
+        drop(store);
+
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let from_dt = Utc::now() - Duration::days(1);
+        let to_dt = Utc::now() + Duration::days(1);
+        let rows = query_meetings(&conn, &from_dt, &to_dt, None, Some("alice@acme.com"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "m-alias");
+    }
+
+    #[test]
+    fn query_meetings_alias_does_not_substring_match_unrelated_attendee_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("ws_sub.db");
+        let store = crate::db::DataStore::open(db_path.clone()).unwrap();
+        store
+            .run_org_tx(
+                |e| e,
+                |tx, _| {
+                    crate::db::upsert_person_profile_conn(
+                        tx,
+                        &crate::db::PersonProfileRecord {
+                            canonical_key: "ann@acme.com".into(),
+                            preferred_name: "Ann".into(),
+                            emails: vec!["ann@acme.com".into()],
+                            alias_keys: vec!["name:ann".into()],
+                            updated_at: Utc::now().to_rfc3339(),
+                        },
+                    )?;
+                    Ok(((), false))
+                },
+            )
+            .unwrap();
+        let now_iso = Utc::now().to_rfc3339();
+        let base = |id: &str, title: &str, people: Vec<crate::db::Person>| crate::db::MeetingRecord {
+            id: id.into(),
+            title: title.into(),
+            started_at: now_iso.clone(),
+            ended_at: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            duration_seconds: 120.0,
+            word_count: 10,
+            app_name: Some("Zoom".into()),
+            conferencing_url: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            calendar_account: None,
+            is_recurring: false,
+            summary: None,
+            enhanced_notes: None,
+            user_notes: None,
+            post_meeting_notes: None,
+            action_items: vec![],
+            bookmarks: vec![],
+            people,
+            transcript_md: None,
+            refined_transcript_md: None,
+            speaker_aliases: HashMap::new(),
+            has_audio: false,
+            audio_path: None,
+            folder_id: None,
+            pinned: false,
+            template_id: None,
+            active_jsonl_path: None,
+            tags: vec![],
+            enhanced_notes_engine: None,
+            screen_scenes: Vec::new(),
+            calendar_event_id: None,
+        };
+        store
+            .insert_meeting(&base(
+                "m-joanne",
+                "Joanne Sync",
+                vec![crate::db::Person {
+                    name: Some("Joanne".into()),
+                    email: Some("joanne@other.com".into()),
+                }],
+            ))
+            .unwrap();
+        store
+            .insert_meeting(&base(
+                "m-ann",
+                "Ann Sync",
+                vec![crate::db::Person {
+                    name: Some("Ann".into()),
+                    email: None,
+                }],
+            ))
+            .unwrap();
+        drop(store);
+
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let from_dt = Utc::now() - Duration::days(1);
+        let to_dt = Utc::now() + Duration::days(1);
+        let rows = query_meetings(&conn, &from_dt, &to_dt, None, Some("ann@acme.com"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "m-ann");
     }
 }

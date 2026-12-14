@@ -3,9 +3,12 @@ import Foundation
 struct MeetingAutoStopEvaluator {
     enum StopReason: String, Equatable, Sendable {
         case strongLifecycleEnd = "strong_lifecycle_end"
+        case strongLifecycleEndWithFarewell = "strong_lifecycle_end_farewell"
         case weakLifecycleInactivity = "weak_lifecycle_inactivity"
         case calendarInactivity = "calendar_inactivity"
         case trackedAppAudioEnded = "tracked_app_audio_ended"
+        case trackedAppAudioEndedWithFarewell = "tracked_app_audio_ended_farewell"
+        case aloneInCall = "alone_in_call"
         case continuousSilence = "continuous_silence"
     }
 
@@ -33,6 +36,11 @@ struct MeetingAutoStopEvaluator {
         let sustainedMicSilenceSeconds: TimeInterval?
         let isRoomMode: Bool
         let smartAutoStopEnabled: Bool
+        let recentAudioDeviceSwitch: Bool
+        let recentNetworkDrop: Bool
+        let hasMutualFarewell: Bool
+        let hasGlitchVeto: Bool
+        let aloneInCall: Bool
 
         init(
             lifecycleSignal: MeetingContextDetector.LifecycleSignal,
@@ -51,7 +59,12 @@ struct MeetingAutoStopEvaluator {
             sustainedSilenceSeconds: TimeInterval? = nil,
             sustainedMicSilenceSeconds: TimeInterval? = nil,
             isRoomMode: Bool = false,
-            smartAutoStopEnabled: Bool = false
+            smartAutoStopEnabled: Bool = false,
+            recentAudioDeviceSwitch: Bool = false,
+            recentNetworkDrop: Bool = false,
+            hasMutualFarewell: Bool = false,
+            hasGlitchVeto: Bool = false,
+            aloneInCall: Bool = false
         ) {
             self.lifecycleSignal = lifecycleSignal
             self.cameraActive = cameraActive
@@ -70,6 +83,11 @@ struct MeetingAutoStopEvaluator {
             self.sustainedMicSilenceSeconds = sustainedMicSilenceSeconds
             self.isRoomMode = isRoomMode
             self.smartAutoStopEnabled = smartAutoStopEnabled
+            self.recentAudioDeviceSwitch = recentAudioDeviceSwitch
+            self.recentNetworkDrop = recentNetworkDrop
+            self.hasMutualFarewell = hasMutualFarewell
+            self.hasGlitchVeto = hasGlitchVeto
+            self.aloneInCall = aloneInCall
         }
     }
 
@@ -88,16 +106,38 @@ struct MeetingAutoStopEvaluator {
     static let smartAudioDropSpeechGrace: TimeInterval = 30
     static let smartCalendarAudioDropSpeechGrace: TimeInterval = 15
     static let smartAudioDropNoUtteranceSilence: TimeInterval = 60
+    /// Accelerated farewell-backed and empty-room grace windows when Smart Auto-Stop is enabled.
+    static let farewellStrongPendingStopGrace: TimeInterval = 2
+    static let farewellAudioDropSpeechGrace: TimeInterval = 3
+    static let farewellAudioDropPendingGrace: TimeInterval = 5
+    static let aloneInCallSpeechGrace: TimeInterval = 20
+    static let aloneInCallFarewellSpeechGrace: TimeInterval = 5
+    static let aloneInCallGrace: TimeInterval = 20
+    static let reconnectingHoldGrace: TimeInterval = 60
 
     static func grace(for reason: StopReason) -> TimeInterval {
         switch reason {
         case .strongLifecycleEnd:
             return strongPendingStopGrace
+        case .strongLifecycleEndWithFarewell:
+            return farewellStrongPendingStopGrace
         case .weakLifecycleInactivity, .calendarInactivity, .trackedAppAudioEnded:
             return pendingStopGrace
+        case .trackedAppAudioEndedWithFarewell:
+            return farewellAudioDropPendingGrace
+        case .aloneInCall:
+            return aloneInCallGrace
         case .continuousSilence:
             return continuousSilenceGrace
         }
+    }
+
+    static func effectiveGrace(for reason: StopReason, snapshot: Snapshot) -> TimeInterval {
+        let baseGrace = grace(for: reason)
+        if snapshot.smartAutoStopEnabled && (snapshot.recentNetworkDrop || snapshot.hasGlitchVeto) {
+            return max(baseGrace, reconnectingHoldGrace)
+        }
+        return baseGrace
     }
 
     static func evaluate(_ snapshot: Snapshot) -> Decision {
@@ -113,7 +153,16 @@ struct MeetingAutoStopEvaluator {
         // The meeting window or app closed: stop after the rejoin buffer, even
         // while paused or with the camera on (closing the call ends it).
         if case .strongEndSignal = snapshot.lifecycleSignal {
-            return bufferedStop(.strongLifecycleEnd, snapshot)
+            let canFastFarewellStop = snapshot.smartAutoStopEnabled
+                && snapshot.hasMutualFarewell
+                && !snapshot.trackedAppHoldingMic
+                && snapshot.trackedAppProducingOutput != true
+                && !snapshot.recentNetworkDrop
+                && !snapshot.hasGlitchVeto
+            let reason: StopReason = canFastFarewellStop
+                ? .strongLifecycleEndWithFarewell
+                : .strongLifecycleEnd
+            return bufferedStop(reason, snapshot)
         }
 
         if snapshot.isPaused {
@@ -124,7 +173,20 @@ struct MeetingAutoStopEvaluator {
             return silenceDecision
         }
 
+        if snapshot.smartAutoStopEnabled,
+           snapshot.aloneInCall,
+           !snapshot.cameraActive,
+           !snapshot.recentAudioDeviceSwitch,
+           (snapshot.systemAudioSilent || snapshot.trackedAppProducingOutput == false),
+           hasAloneInCallQuietMic(snapshot) {
+            return bufferedStop(.aloneInCall, snapshot)
+        }
+
         if case .active = snapshot.lifecycleSignal {
+            return .keepRecording
+        }
+
+        if snapshot.smartAutoStopEnabled && snapshot.recentAudioDeviceSwitch {
             return .keepRecording
         }
 
@@ -134,9 +196,16 @@ struct MeetingAutoStopEvaluator {
         if snapshot.smartAutoStopEnabled,
            !snapshot.cameraActive,
            !snapshot.trackedAppHoldingMic,
-           snapshot.trackedAppProducingOutput == false,
-           hasSmartAudioDropQuietMic(snapshot) {
-            return bufferedStop(.trackedAppAudioEnded, snapshot)
+           snapshot.trackedAppProducingOutput == false {
+            if snapshot.hasMutualFarewell,
+               !snapshot.recentNetworkDrop,
+               !snapshot.hasGlitchVeto,
+               hasFarewellAudioDropQuietMic(snapshot) {
+                return bufferedStop(.trackedAppAudioEndedWithFarewell, snapshot)
+            }
+            if hasSmartAudioDropQuietMic(snapshot) {
+                return bufferedStop(.trackedAppAudioEnded, snapshot)
+            }
         }
 
         guard hasEndEvidence(snapshot) else {
@@ -156,7 +225,7 @@ struct MeetingAutoStopEvaluator {
 
     /// Stop once the rejoin buffer has run out; until then, a pending stop.
     static func bufferedStop(_ reason: StopReason, _ snapshot: Snapshot) -> Decision {
-        let requiredGrace = grace(for: reason)
+        let requiredGrace = effectiveGrace(for: reason, snapshot: snapshot)
         guard let pendingStopStartedAt = snapshot.pendingStopStartedAt else {
             return .pendingStop(reason)
         }
@@ -229,6 +298,41 @@ struct MeetingAutoStopEvaluator {
         }
         let silence = snapshot.sustainedSilenceSeconds ?? snapshot.continuousSilenceSeconds ?? 0
         return silence >= smartAudioDropNoUtteranceSilence
+    }
+
+    private static func hasFarewellAudioDropQuietMic(_ snapshot: Snapshot) -> Bool {
+        if let sinceMic = snapshot.secondsSinceLastMicUtterance {
+            if let micSilence = snapshot.sustainedMicSilenceSeconds {
+                return sinceMic >= farewellAudioDropSpeechGrace && micSilence >= farewellAudioDropSpeechGrace
+            }
+            return sinceMic >= farewellAudioDropSpeechGrace
+        }
+        if let micSilence = snapshot.sustainedMicSilenceSeconds {
+            return micSilence >= farewellAudioDropSpeechGrace
+        }
+        if let secondsSinceLastUtterance = snapshot.secondsSinceLastUtterance {
+            return secondsSinceLastUtterance >= farewellAudioDropSpeechGrace
+        }
+        return false
+    }
+
+    private static func hasAloneInCallQuietMic(_ snapshot: Snapshot) -> Bool {
+        let requiredQuiet = (snapshot.hasMutualFarewell && !snapshot.recentNetworkDrop && !snapshot.hasGlitchVeto)
+            ? aloneInCallFarewellSpeechGrace
+            : aloneInCallSpeechGrace
+        if let sinceMic = snapshot.secondsSinceLastMicUtterance {
+            return sinceMic >= requiredQuiet
+        }
+        if let since = snapshot.secondsSinceLastUtterance {
+            return since >= requiredQuiet
+        }
+        if let micSilence = snapshot.sustainedMicSilenceSeconds {
+            return micSilence >= requiredQuiet
+        }
+        if let sustained = snapshot.sustainedSilenceSeconds {
+            return sustained >= requiredQuiet
+        }
+        return (snapshot.continuousSilenceSeconds ?? 0) >= requiredQuiet
     }
 
     private static func hasEndEvidence(_ snapshot: Snapshot) -> Bool {

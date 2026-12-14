@@ -2825,6 +2825,8 @@ mod tests {
             active_jsonl_path: active_jsonl_path.map(String::from),
             tags: Vec::new(),
             enhanced_notes_engine: None,
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
         }
     }
 

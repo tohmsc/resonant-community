@@ -329,7 +329,7 @@ final class GlassCircleController {
 
             _ = coordinator.state
             _ = coordinator.recordingLocked
-            _ = coordinator.recordingLiveText
+            _ = coordinator.observedMicroCalloutTextTuple
             _ = coordinator.recordingMicInfo
             _ = coordinator.isAudioInputSilent
             _ = coordinator.commandAgentActivity
@@ -465,8 +465,8 @@ final class GlassCircleController {
         presentation.micFallback = coordinator.recordingMicInfo?.isFallback ?? false
         presentation.isLocked = coordinator.recordingLocked || settings.hotkeyMode == .toggle
         presentation.isPositionPinned = settings.glassCirclePositionPinned
-        presentation.liveTranscriptEnabled = settings.liveTranscriptPreviewEnabled
-        presentation.liveWords = coordinator.recordingLiveText
+        (presentation.liveTranscriptEnabled, presentation.liveWords) =
+            coordinator.glassCircleTranscriptChannel(liveTranscriptPreviewEnabled: settings.liveTranscriptPreviewEnabled)
         presentation.isNotesOpen = appState.meetingFloatingNotesController.isVisible
         presentation.meetingPhase = hostsMeeting ? companion.phase : .hidden
         presentation.meetingOrigin = companion.origin

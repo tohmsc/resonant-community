@@ -12,11 +12,43 @@ struct MeetingIntelligenceContext: Sendable {
     let enhancedNotes: String?
     let transcriptLines: [MeetingTranscriptLine]
     let bookmarks: [MeetingBookmark]
+    let screenScenes: [MeetingScreenScene]
+
+    init(
+        title: String,
+        startedAt: Date,
+        durationSeconds: TimeInterval,
+        appName: String?,
+        attendees: [String],
+        humanNotes: String,
+        enhancedNotes: String?,
+        transcriptLines: [MeetingTranscriptLine],
+        bookmarks: [MeetingBookmark],
+        screenScenes: [MeetingScreenScene] = []
+    ) {
+        self.title = title
+        self.startedAt = startedAt
+        self.durationSeconds = durationSeconds
+        self.appName = appName
+        self.attendees = attendees
+        self.humanNotes = humanNotes
+        self.enhancedNotes = enhancedNotes
+        self.transcriptLines = transcriptLines
+        self.bookmarks = bookmarks
+        self.screenScenes = screenScenes
+    }
 
     var plainTranscriptText: String {
-        transcriptLines
-            .map { "\($0.formattedTimestamp) \($0.speakerLabel): \($0.text)" }
-            .joined(separator: "\n")
+        if screenScenes.isEmpty {
+            return transcriptLines
+                .map { "\($0.formattedTimestamp) \($0.speakerLabel): \($0.text)" }
+                .joined(separator: "\n")
+        }
+        return MeetingScreenContextAnalyzer.formatInterleavedContext(
+            lines: transcriptLines,
+            scenes: screenScenes,
+            maxChars: 24_000
+        )
     }
 }
 
@@ -38,6 +70,7 @@ enum MeetingIntelligenceService {
                 humanNotes: context.humanNotes,
                 transcriptLines: context.transcriptLines,
                 bookmarks: context.bookmarks,
+                screenScenes: context.screenScenes,
                 template: template
             )
         )
@@ -62,7 +95,8 @@ enum MeetingIntelligenceService {
             You write crisp, scannable meeting notes.
             Output ONLY raw Markdown starting immediately with the first '##' heading; never add conversational preambles or closing follow-up questions.
             Use strictly '##' level-2 headings (never '#' or '###').
-            Start bullet points with a 1-4 word **bold lead-in:** followed by concise detail, with at most one nested sub-bullet level.
+            Start discussion bullets with a 1-4 word **bold lead-in:** followed by concise detail, with at most one nested sub-bullet level.
+            In action-item sections (such as Next Steps / Action Items / Follow-Ups): extract ONLY concrete future commitments or tasks with an actual deliverable; skip small talk, pleasantries, status updates, and hypotheticals. Start each task with an imperative verb, keep it self-contained (6-20 words), deduplicate across notes and transcript, and format as `- [ ] Owner — Task (due timing) [MM:SS]` (omit `Owner — ` if unknown and `(due ...)` if unstated; never wrap the task in a bold topic lead-in). If no concrete action items exist, write `*No action items.*`.
             Cite real [MM:SS] timestamps from the transcript on key bullets; never invent facts, people, decisions, or timestamps absent from the notes or transcript.
             """
             if let enhanced = await directAIEnhancer(instructions, promptInput),
@@ -74,7 +108,12 @@ enum MeetingIntelligenceService {
                ) {
                 return MeetingEnhancedNotes(
                     markdown: validated,
-                    actionItems: localBaseline.actionItems,
+                    actionItems: resolvedActionItems(
+                        fromValidatedMarkdown: validated,
+                        template: template,
+                        context: context,
+                        localBaseline: localBaseline
+                    ),
                     summaryLine: firstSummarySentence(from: validated) ?? localBaseline.summaryLine,
                     engineName: enhanced.engineLabel,
                     templateID: template.id,
@@ -102,7 +141,12 @@ enum MeetingIntelligenceService {
                ) {
                 return MeetingEnhancedNotes(
                     markdown: refined,
-                    actionItems: localBaseline.actionItems,
+                    actionItems: resolvedActionItems(
+                        fromValidatedMarkdown: refined,
+                        template: template,
+                        context: context,
+                        localBaseline: localBaseline
+                    ),
                     summaryLine: localBaseline.summaryLine,
                     engineName: "Apple Intelligence (On-Device)",
                     templateID: template.id,
@@ -131,7 +175,12 @@ enum MeetingIntelligenceService {
                ) {
                 return MeetingEnhancedNotes(
                     markdown: cloudText,
-                    actionItems: localBaseline.actionItems,
+                    actionItems: resolvedActionItems(
+                        fromValidatedMarkdown: cloudText,
+                        template: template,
+                        context: context,
+                        localBaseline: localBaseline
+                    ),
                     summaryLine: firstSummarySentence(from: cloudText) ?? localBaseline.summaryLine,
                     engineName: "Cloud AI",
                     templateID: template.id,
@@ -157,7 +206,12 @@ enum MeetingIntelligenceService {
            ) {
             return MeetingEnhancedNotes(
                 markdown: refined,
-                actionItems: localBaseline.actionItems,
+                actionItems: resolvedActionItems(
+                    fromValidatedMarkdown: refined,
+                    template: template,
+                    context: context,
+                    localBaseline: localBaseline
+                ),
                 summaryLine: localBaseline.summaryLine,
                 engineName: "Apple Intelligence (On-Device)",
                 templateID: template.id,
@@ -187,7 +241,8 @@ enum MeetingIntelligenceService {
             humanNotes: context.humanNotes,
             enhancedNotes: context.enhancedNotes,
             transcriptLines: context.transcriptLines,
-            bookmarks: context.bookmarks
+            bookmarks: context.bookmarks,
+            screenScenes: context.screenScenes
         )
         let localResult = LocalMeetingQAEngine.answer(
             question: resolvedQuestion,
@@ -661,35 +716,56 @@ enum MeetingIntelligenceService {
         return text
     }
 
+    private static func resolvedActionItems(
+        fromValidatedMarkdown markdown: String,
+        template: MeetingTemplate,
+        context: MeetingIntelligenceContext,
+        localBaseline: MeetingEnhancedNotes
+    ) -> [MeetingActionItem] {
+        let parsed = MeetingActionItemExtractor.extractFromMarkdown(
+            markdown,
+            template: template,
+            transcriptLines: context.transcriptLines,
+            attendees: context.attendees
+        )
+        let templateHasActionSection = template.sections.contains { $0.kind == .actionItems }
+        if parsed.isEmpty && !templateHasActionSection {
+            return localBaseline.actionItems
+        }
+        return parsed
+    }
+
     private static func buildCloudEnhancementTranscript(
         context: MeetingIntelligenceContext,
         template: MeetingTemplate,
         localBaseline: MeetingEnhancedNotes
     ) -> String {
         let templateSections = template.promptSectionList
+        let attendeesLine = context.attendees.isEmpty
+            ? ""
+            : "\nAttendees: \(context.attendees.joined(separator: ", "))"
         return """
         Enhance these meeting notes using the "\(template.name)" template.
         Rules:
         - Preserve human-written jottings as primary bold anchors and cite [MM:SS] timestamps.
         - Include every decision, update, blocker, question, and action item from Human notes directly inside the matching template section; never omit them.
         - When the template starts with an Overview/Summary section, write 2-3 concise sentences (max ~60 words, no bullets).
-        - Make bulleted sections easy to scan: open each top-level bullet with a 1-4 word **bold lead-in:** followed by concise detail (<= 22 words), with at most one nested sub-bullet level (`  - `) for brief context.
+        - Make discussion bullets easy to scan: open each top-level bullet with a 1-4 word **bold lead-in:** followed by concise detail (<= 22 words), with at most one nested sub-bullet level (`  - `) for brief context.
         - Cite at most one real `[MM:SS]` timestamp at the end of key bullets and action items, using only timestamps present in the transcript.
-        - Format action items concisely as `- [ ] Owner — task [MM:SS]` (or `- [ ] task [MM:SS]` if owner is unknown).
+        - Action items quality rules: extract ONLY genuine, concrete future commitments or tasks with an actual deliverable; ignore conversational pleasantries, hypotheticals, negated statements, and completed past updates. Start each task with a clear imperative verb, keep it self-contained (6-20 words), merge duplicate mentions across notes and transcript, and never add a bold topic lead-in on action items. Format strictly as `- [ ] Owner — Task (due timing) [MM:SS]`, omitting `Owner — ` when unknown (never guess behind generic `Speaker N`) and omitting `(due ...)` when no deadline was stated. If no concrete action items were agreed, write `*No action items.*`.
         - Use strictly `## ` level-2 headings (never `#` or `###`).
         \(template.promptHeadingRule)
         - Never write dangling cross-references to omitted or unrendered sections (such as "covered above" or "anchored notes above"). Every section must be self-contained.
         Sections:
         \(templateSections)
 
+        Meeting title: \(context.title)\(attendeesLine)
+
         Human notes:
         \(context.humanNotes.isEmpty ? "(None)" : context.humanNotes)
 
         Local summary reference:
         \(localBaseline.summaryLine)
-
-        On-device baseline draft:
-        \(localBaseline.markdown)
 
         Transcript:
         \(context.plainTranscriptText)

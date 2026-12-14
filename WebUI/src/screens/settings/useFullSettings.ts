@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { call, type FullSettings } from "../../bridge";
+import { invalidatePersonPhotos } from "../../components/faceIcons";
 import { announceSettingsChanged } from "../../hotkeys";
 import { ensureSpeakerModels } from "../SettingsModels";
 
@@ -40,6 +41,7 @@ export function useFullSettings() {
       try {
         const next = await call("settings.update", { patch });
         if (seq === updateSeq.current) setS(next);
+        if ("peopleGravatarLookupEnabled" in patch) invalidatePersonPhotos();
         announceSettingsChanged();
       } catch (e) {
         if (seq === updateSeq.current) {

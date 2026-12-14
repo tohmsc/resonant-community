@@ -257,8 +257,8 @@ struct NotchContentView: View {
                 notice: notice,
                 isHotMic: coordinator.isHotMicActive,
                 hotMicLiveText: coordinator.hotMicLiveText,
-                recordingLiveText: coordinator.recordingLiveText,
-                recordingHint: coordinator.recordingHint,
+                recordingLiveText: coordinator.effectiveNotchRecordingLiveText,
+                recordingHint: coordinator.effectiveRecordingHint,
                 recordingSelectionLabel: coordinator.recordingSelectionLabel,
                 recordingHold: recordingHoldLabel,
                 recordingHotkey: hotkeyName,
@@ -407,11 +407,11 @@ struct NotchContentView: View {
     private var statusText: String {
         switch coordinator.state {
         case .recording(let mode, _, _):
-            if let liveText = coordinator.recordingLiveText?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let liveText = coordinator.effectiveNotchRecordingLiveText?.trimmingCharacters(in: .whitespacesAndNewlines),
                !liveText.isEmpty {
                 return liveText
             }
-            if let recordingHint = coordinator.recordingHint {
+            if let recordingHint = coordinator.effectiveRecordingHint {
                 return recordingHint
             }
             if mode == .dictation, let selectionLabel = coordinator.recordingSelectionLabel {
@@ -440,7 +440,7 @@ struct NotchContentView: View {
         case .command(let stage):
             switch stage {
             case .listening:
-                return "Listening for command..."
+                return coordinator.commandListeningStatusText
             case .thinking(let status):
                 return status
             case .result(let text, _):

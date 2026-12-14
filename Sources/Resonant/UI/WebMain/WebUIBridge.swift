@@ -61,6 +61,8 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     nonisolated(unsafe) private(set) var micLevelTimer: Timer?
     nonisolated(unsafe) private(set) var meetingLevelTimer: Timer?
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
+    private var lastPushedPhotosVersion: UInt64 = 0
+    private var lastPushedSuggestionVersion: UInt64 = 0
 
     init(appState: AppState?, surface: Surface) {
         self.appState = appState
@@ -184,13 +186,16 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         case .homeSnapshot, .settingsGet, .settingsSet, .uiSetSidebarPrefs,
              .itemCopy, .itemDelete,
              .appExportDiagnostics, .appOpenCommunity, .appReady, .windowDrag, .windowZoom,
-             .importSources, .importRun, .iconsDomains, .iconsNative,
+             .importSources, .importRun, .iconsDomains, .iconsPeople, .iconsNative,
              .appUpdateState, .appCheckForUpdates, .appRelaunchForUpdate:
             return try await handleHomeAndFeed(rpc, params: params)
         case .meetingsToday, .meetingsRecord, .meetingsJoinAndRecord, .meetingsContinue, .meetingsDismiss, .meetingsStop,
              .meetingsJoin, .meetingsStartRoom, .meetingsKeepRecording, .meetingsPause, .meetingsBookmark,
              .meetingsSelectMic, .meetingsAudioSettings, .meetingsRecipes, .meetingsSaveRecipe, .meetingsDeleteRecipe,
-             .meetingsAsk, .meetingsNotes, .meetingsFileSaved, .companionMode, .memoRecord, .memoStop:
+             .meetingsAsk, .meetingsNotes, .meetingsFileSaved,
+             .meetingsCaptureScreenNow, .meetingsScreenImage, .meetingsRequestScreenPermission,
+             .meetingsSetScreenCapturePaused,
+             .companionMode, .memoRecord, .memoStop:
             return try await handleMeetings(rpc, params: params)
         case .meetingsDetail:
             return try await meetingDetail(params: params)
@@ -215,6 +220,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
              .orgRemoveFromFolder, .orgSetTags, .orgAutoTag,
              .orgRenameTag, .orgDeleteTag,
              .orgSetPersonCompany, .orgAddCompanyDomain, .orgRemoveCompanyDomain, .orgUndoCompanyLink, .orgMergeCompanies,
+             .orgMergePeople, .orgUndoMergePeople, .orgUnmergePersonAlias, .orgDismissPersonMerge,
              .orgSetSelf, .orgHideEntity,
              .orgAddRule, .orgRemoveRule, .orgSetEntityRule, .orgUndoEntityRule,
              .orgDismissFilingSuggestion, .orgDismissRuleOffer, .orgDismissPersonLink,
@@ -233,6 +239,18 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
              .commandsWebhooksList, .commandsWebhooksSave, .commandsWebhooksDelete, .commandsWebhooksTest,
              .commandsPairingStart, .commandsPairingPending, .commandsPairingCancel:
             return try await handleSettingsAndMCP(method: rpc.rawValue, params: params)
+        case .mcpRemoteStatus:
+            return try handleRemoteMCPStatus()
+        case .mcpRemoteConfigure:
+            let p = try BridgeParams.decode(RemoteMCPConfigureParams.self, from: params)
+            return try handleRemoteMCPConfigure(p)
+        case .mcpRemoteRotateToken:
+            return try handleRemoteMCPRotateToken()
+        case .mcpRemoteRotatePairingCode:
+            return try handleRemoteMCPRotatePairingCode()
+        case .mcpRemoteRevokeClient:
+            let p = try BridgeParams.decode(RemoteMCPRevokeClientParams.self, from: params)
+            return try handleRemoteMCPRevokeClient(p)
         case .backupExportLocal, .backupImportLocal, .supportSubmit:
             return try await handleCloudBackup(method: rpc.rawValue, params: params)
         case .appleNotesStatus, .appleNotesConfigure, .appleNotesSyncAll, .appleNotesSyncMeeting,
@@ -243,7 +261,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
             return try await handleLocalSync(method: rpc.rawValue, params: params)
         case .modelsList, .modelsSelectDictation, .modelsDownloadDictation, .modelsDeleteDictation,
              .modelsSelectMeeting, .modelsDownloadMeeting, .modelsDownloadSpeaker, .modelsEnsureSpeakers,
-             .voiceStatus, .voiceEnrollStart, .voiceEnrollSave, .voiceEnrollCancel,
+             .voiceStatus, .voiceMergeSuggestions, .voiceEnrollStart, .voiceEnrollSave, .voiceEnrollCancel,
              .voiceDeleteProfile, .voiceResetVoiceprints:
             return try await handleModels(method: rpc.rawValue, params: params)
         case .aiStatus, .aiUpdate, .aiClearKey, .aiTest:
@@ -392,10 +410,36 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
             }
             notificationTokens.append(token)
         }
-        if topics.contains(.feed) { observeFeed(generation: generation) }
+        if topics.contains(.feed) {
+            observeFeed(generation: generation)
+            observePersonPhotos(generation: generation)
+            let suggestionToken = NotificationCenter.default.addObserver(
+                forName: .voiceMergeSuggestionsInvalidated,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.lifecycle.isCurrent(generation: generation), let appState = self.appState else { return }
+                    let version = appState.voiceprintSuggestionService.invalidationVersion
+                    if self.push("voice.suggestionsChanged", payload: nil) {
+                        self.lastPushedSuggestionVersion = version
+                    }
+                }
+            }
+            notificationTokens.append(suggestionToken)
+        }
         if topics.contains(.recording) { observeRecording(generation: generation) }
         if topics.contains(.meetings) { observeMeetings(generation: generation) }
-        if topics.contains(.mcp) { observeMCP(generation: generation) }
+        if topics.contains(.mcp) {
+            observeMCP(generation: generation)
+            let token = NotificationCenter.default.addObserver(forName: .remoteMCPStateChanged, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.lifecycle.isCurrent(generation: generation), let appState = self.appState else { return }
+                    self.push("mcp.remoteChanged", payload: self.remoteMCPStatus(appState: appState))
+                }
+            }
+            notificationTokens.append(token)
+        }
         if topics.contains(.models) { observeModels(generation: generation) }
         if topics.contains(.updates) { observeUpdates(generation: generation) }
         if topics.contains(.onboarding) { observeOnboarding(generation: generation) }
@@ -460,6 +504,22 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         }
     }
 
+    private func observePersonPhotos(generation: UInt64) {
+        guard lifecycle.isCurrent(generation: generation), let appState else { return }
+        withObservationTracking {
+            _ = appState.personAvatarManager.photosVersion
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.lifecycle.isCurrent(generation: generation), let appState = self.appState else { return }
+                let version = appState.personAvatarManager.photosVersion
+                if self.push("icons.peopleChanged", payload: nil) {
+                    self.lastPushedPhotosVersion = version
+                }
+                self.observePersonPhotos(generation: generation)
+            }
+        }
+    }
+
     private func observeRecording(generation: UInt64) {
         guard lifecycle.isCurrent(generation: generation), let appState else { return }
         withObservationTracking {
@@ -512,6 +572,9 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
                 _ = manager.notepad.processingStages
                 // Notes typed in one window (main or floating panel) reach the other.
                 _ = manager.notepad.liveNotes
+                _ = manager.screenShareActive
+                _ = manager.screenSharePresenter
+                _ = manager.liveScreenScenes.count
             }
         } onChange: { [weak self] in
             Task { @MainActor in
@@ -559,10 +622,23 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
             missedPushWhileWindowHidden = false
         }
         let topics = lifecycle.activeTopics
-        if topics.contains(.feed) { push("feed.changed", payload: nil) }
+        if topics.contains(.feed) {
+            push("feed.changed", payload: nil)
+            let photosVersion = appState.personAvatarManager.photosVersion
+            if photosVersion != lastPushedPhotosVersion, push("icons.peopleChanged", payload: nil) {
+                lastPushedPhotosVersion = photosVersion
+            }
+            let suggestionVersion = appState.voiceprintSuggestionService.invalidationVersion
+            if suggestionVersion != lastPushedSuggestionVersion, push("voice.suggestionsChanged", payload: nil) {
+                lastPushedSuggestionVersion = suggestionVersion
+            }
+        }
         if topics.contains(.meetings) { push("meeting.changed", payload: nil) }
         if topics.contains(.recording) { push("recording.changed", payload: recordingState(of: appState)) }
-        if topics.contains(.mcp) { push("mcp.changed", payload: mcpStatus(appState: appState)) }
+        if topics.contains(.mcp) {
+            push("mcp.changed", payload: mcpStatus(appState: appState))
+            push("mcp.remoteChanged", payload: remoteMCPStatus(appState: appState))
+        }
         if topics.contains(.models) { push("models.changed", payload: modelsSnapshot(appState: appState)) }
         if topics.contains(.updates) { push("update.changed", payload: appUpdateState(appState: appState)) }
         if topics.contains(.onboarding) { push("onboarding.changed", payload: makeOnboardingSnapshot(appState: appState)) }
@@ -697,13 +773,15 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     }
 
     /// Sends an event to the page while the surface is visible on screen.
-    func push(_ name: String, payload: (any Encodable)?) {
-        guard lifecycle.isVisible else { return }
+    @discardableResult
+    func push(_ name: String, payload: (any Encodable)?) -> Bool {
+        guard lifecycle.isVisible else { return false }
         guard webView?.window?.isVisible == true else {
             missedPushWhileWindowHidden = true
-            return
+            return false
         }
         deliver(name, payload: payload)
+        return true
     }
 
     /// Sends an event regardless of visibility (a hidden page still needs to
@@ -786,6 +864,10 @@ extension WebUIBridge {
         case meetingsRenameSpeaker = "meetings.renameSpeaker"
         case meetingsRegenerateNotes = "meetings.regenerateNotes"
         case meetingsImportAudio = "meetings.importAudio"
+        case meetingsCaptureScreenNow = "meetings.captureScreenNow"
+        case meetingsScreenImage = "meetings.screenImage"
+        case meetingsRequestScreenPermission = "meetings.requestScreenPermission"
+        case meetingsSetScreenCapturePaused = "meetings.setScreenCapturePaused"
         case templatesList = "templates.list"
         case templatesSave = "templates.save"
         case templatesDelete = "templates.delete"
@@ -798,6 +880,7 @@ extension WebUIBridge {
         case importSources = "import.sources"
         case importRun = "import.run"
         case iconsDomains = "icons.domains"
+        case iconsPeople = "icons.people"
         case iconsNative = "icons.native"
         case orgCreateFolder = "org.createFolder"
         case orgRenameFolder = "org.renameFolder"
@@ -813,6 +896,10 @@ extension WebUIBridge {
         case orgRemoveCompanyDomain = "org.removeCompanyDomain"
         case orgUndoCompanyLink = "org.undoCompanyLink"
         case orgMergeCompanies = "org.mergeCompanies"
+        case orgMergePeople = "org.mergePeople"
+        case orgUndoMergePeople = "org.undoMergePeople"
+        case orgUnmergePersonAlias = "org.unmergePersonAlias"
+        case orgDismissPersonMerge = "org.dismissPersonMerge"
         case orgSetSelf = "org.setSelf"
         case orgHideEntity = "org.hideEntity"
         case orgAddRule = "org.addRule"
@@ -863,6 +950,11 @@ extension WebUIBridge {
         case backupImportLocal = "backup.importLocal"
         case supportSubmit = "support.submit"
         case mcpOpenClient = "mcp.openClient"
+        case mcpRemoteStatus = "mcp.remoteStatus"
+        case mcpRemoteConfigure = "mcp.remoteConfigure"
+        case mcpRemoteRotateToken = "mcp.remoteRotateToken"
+        case mcpRemoteRotatePairingCode = "mcp.remoteRotatePairingCode"
+        case mcpRemoteRevokeClient = "mcp.remoteRevokeClient"
         case memoRecord = "memo.record"
         case memoStop = "memo.stop"
         case modelsEnsureSpeakers = "models.ensureSpeakers"
@@ -897,6 +989,7 @@ extension WebUIBridge {
         case accountSignOut = "account.signOut"
         case onboardingReopen = "onboarding.reopen"
         case voiceStatus = "voice.status"
+        case voiceMergeSuggestions = "voice.mergeSuggestions"
         case voiceEnrollStart = "voice.enrollStart"
         case voiceEnrollSave = "voice.enrollSave"
         case voiceEnrollCancel = "voice.enrollCancel"
@@ -963,6 +1056,8 @@ extension WebUIBridge {
         case .meetingsImportAudio: ("meetings", "import_audio")
         case .meetingsRevealFile: ("meetings", "reveal_file")
         case .meetingsBookmark: ("meetings", "bookmark")
+        case .meetingsCaptureScreenNow: ("meetings", "capture_screen_now")
+        case .meetingsSetScreenCapturePaused: ("meetings", "set_screen_capture_paused")
         case .meetingsStartRoom: ("meetings", "start_room")
         case .meetingsJoinAndRecord: ("meetings", "join_and_record")
         case .meetingsContinue: ("meetings", "continue")
@@ -973,8 +1068,16 @@ extension WebUIBridge {
         case .orgAutoTag: ("organization", "auto_tag")
         case .orgAddRule: ("organization", "add_rule")
         case .orgMergeCompanies: ("organization", "merge_companies")
+        case .orgMergePeople: ("organization", "merge_people")
+        case .orgUndoMergePeople: ("organization", "undo_merge_people")
+        case .orgUnmergePersonAlias: ("organization", "unmerge_person_alias")
+        case .orgDismissPersonMerge: ("organization", "dismiss_person_merge")
         case .mcpSetEnabled: ("mcp", "toggle")
         case .mcpRegister: ("mcp", "register_client")
+        case .mcpRemoteConfigure: ("mcp", "configure_remote")
+        case .mcpRemoteRotateToken: ("mcp", "rotate_token")
+        case .mcpRemoteRotatePairingCode: ("mcp", "rotate_pairing_code")
+        case .mcpRemoteRevokeClient: ("mcp", "revoke_client")
         case .appleNotesConfigure: ("apple_notes", "configure")
         case .appleNotesSyncAll: ("apple_notes", "sync_all")
         case .localSyncSetEnabled: ("local_sync", "toggle")

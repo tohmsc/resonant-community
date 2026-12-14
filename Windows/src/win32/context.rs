@@ -50,6 +50,16 @@ pub struct CaretAnchor {
     pub height: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusedControlIdentity {
+    pub focus_hwnd: isize,
+    pub uia_native_hwnd: isize,
+    pub control_type: i32,
+    pub automation_id: String,
+    pub class_name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveWindowContext {
@@ -60,10 +70,61 @@ pub struct ActiveWindowContext {
     pub exe_path: Option<PathBuf>,
     pub window_title: String,
     pub selected_text: Option<String>,
+    #[serde(default)]
+    pub selected_text_unsafe_for_replacement: bool,
     pub surrounding_text: Option<String>,
     pub url_hint: Option<String>,
     pub caret_rect: Option<CaretAnchor>,
+    #[serde(default)]
+    pub focused_control: Option<FocusedControlIdentity>,
     pub is_excluded: bool,
+}
+
+/// Upper bound on UIA `GetText` reads for live selection verification (UTF-16 code units).
+/// Selections larger than this, or spanning multiple disjoint ranges, are treated as unsafe
+/// for destructive selection replacement so tails can never be truncated.
+pub const MAX_SAFE_SELECTION_CHARS: i32 = 65_536;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextSelectionRead {
+    Complete(String),
+    UnsafeForReplacement { preview: Option<String> },
+    Empty,
+}
+
+pub(crate) fn classify_uia_selection(
+    range_count: i32,
+    utf16_units: Option<&[u16]>,
+    max_safe_units: usize,
+) -> TextSelectionRead {
+    if range_count <= 0 {
+        return TextSelectionRead::Empty;
+    }
+    let preview_from = |units: &[u16]| -> Option<String> {
+        let len = units.len().min(4096);
+        let s = String::from_utf16_lossy(&units[..len]);
+        (!s.trim().is_empty()).then_some(s)
+    };
+    if range_count > 1 {
+        return TextSelectionRead::UnsafeForReplacement {
+            preview: utf16_units.and_then(preview_from),
+        };
+    }
+    // One range exists but its text can't be read: there may be a selection to damage.
+    let Some(units) = utf16_units else {
+        return TextSelectionRead::UnsafeForReplacement { preview: None };
+    };
+    if units.len() > max_safe_units {
+        return TextSelectionRead::UnsafeForReplacement {
+            preview: preview_from(units),
+        };
+    }
+    let s = String::from_utf16_lossy(units);
+    if s.trim().is_empty() {
+        TextSelectionRead::Empty
+    } else {
+        TextSelectionRead::Complete(s)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +241,32 @@ pub fn active_caret_point(hwnd_raw: isize) -> Option<IndicatorPoint> {
     }
 }
 
+/// Returns the focused child HWND reported by `GetGUIThreadInfo` for `hwnd_raw`
+/// (or the current foreground window when `hwnd_raw == 0`), or `0` if unavailable.
+pub(crate) fn window_focus_hwnd(hwnd_raw: isize) -> isize {
+    let hwnd = if hwnd_raw != 0 {
+        HWND(hwnd_raw as *mut std::ffi::c_void)
+    } else {
+        unsafe { GetForegroundWindow() }
+    };
+    if hwnd.is_invalid() {
+        return 0;
+    }
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid == 0 {
+        return 0;
+    }
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(tid, &mut gui) }.is_ok() {
+        gui.hwndFocus.0 as isize
+    } else {
+        0
+    }
+}
+
 pub fn hwnd_window_title(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -213,6 +300,9 @@ pub fn friendly_app_name_from_exe(exe_name: &str) -> String {
         "windowsterminal" | "wt" => "Windows Terminal".to_string(),
         "outlook" | "olk" => "Outlook".to_string(),
         "winword" => "Microsoft Word".to_string(),
+        "excel" => "Microsoft Excel".to_string(),
+        "powerpnt" => "Microsoft PowerPoint".to_string(),
+        "onenote" => "Microsoft OneNote".to_string(),
         "notion" => "Notion".to_string(),
         "obsidian" => "Obsidian".to_string(),
         _ => {
@@ -274,15 +364,16 @@ fn uia_element_belongs_to_hwnd(
     false
 }
 
-fn read_uia_focus_info(
+fn with_focused_uia_element<T>(
     expected_hwnd: HWND,
     expected_pid: u32,
-) -> (Option<String>, Option<String>, Option<CaretAnchor>) {
+    f: impl FnOnce(&IUIAutomationElement) -> T,
+) -> Option<T> {
     if expected_hwnd.is_invalid()
         || expected_pid == 0
         || unsafe { GetForegroundWindow() } != expected_hwnd
     {
-        return (None, None, None);
+        return None;
     }
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -295,92 +386,245 @@ fn read_uia_focus_info(
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _guard = ComGuard(hr.is_ok());
 
-    let Ok(uia): windows::core::Result<IUIAutomation> =
-        (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-    else {
-        return (None, None, None);
-    };
-
-    let Ok(elem) = (unsafe { uia.GetFocusedElement() }) else {
-        return (None, None, None);
-    };
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let elem = unsafe { uia.GetFocusedElement() }.ok()?;
 
     // Require both matching PID and a provable HWND/ancestor chain owned by `expected_hwnd`.
     let ok_pid = unsafe { elem.CurrentProcessId() }
         .ok()
         .is_some_and(|p| p > 0 && p as u32 == expected_pid);
     if !ok_pid || !uia_element_belongs_to_hwnd(&uia, &elem, expected_hwnd) {
-        return (None, None, None);
+        return None;
     }
 
-    let caret_rect = unsafe { elem.CurrentBoundingRectangle() }.ok().and_then(|r: RECT| {
-        if r.right > r.left && r.bottom > r.top {
-            Some(CaretAnchor {
-                x: r.left,
-                y: r.top,
-                width: r.right - r.left,
-                height: r.bottom - r.top,
-            })
+    let out = f(&elem);
+    if unsafe { GetForegroundWindow() } != expected_hwnd {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_text_pattern_selection_detailed(elem: &IUIAutomationElement) -> TextSelectionRead {
+    let Ok(unk) = (unsafe { elem.GetCurrentPattern(UIA_TextPatternId) }) else {
+        return TextSelectionRead::Empty;
+    };
+    let Ok(text_pat) = unk.cast::<IUIAutomationTextPattern>() else {
+        return TextSelectionRead::Empty;
+    };
+    let Ok(ranges) = (unsafe { text_pat.GetSelection() }) else {
+        return TextSelectionRead::Empty;
+    };
+    let len = unsafe { ranges.Length() }.unwrap_or(0);
+    if len <= 0 {
+        return TextSelectionRead::Empty;
+    }
+    let first_bstr = unsafe { ranges.GetElement(0) }.ok().and_then(|first| {
+        let cap = if len == 1 {
+            MAX_SAFE_SELECTION_CHARS + 1
         } else {
-            None
-        }
+            4096
+        };
+        unsafe { first.GetText(cap) }.ok()
     });
+    classify_uia_selection(
+        len,
+        first_bstr.as_ref().map(|b| &**b),
+        MAX_SAFE_SELECTION_CHARS as usize,
+    )
+}
 
-    let mut selected_text: Option<String> = None;
-    let mut surrounding_text: Option<String> = None;
+/// Re-reads the live UIA text selection for `expected_hwnd`/`expected_pid` without
+/// falling back to `DocumentRange` (returns `None` if focus moved, unreadable, multi-range,
+/// or oversized beyond [`MAX_SAFE_SELECTION_CHARS`]).
+pub fn read_live_selected_text(expected_hwnd: isize, expected_pid: u32) -> Option<String> {
+    if expected_hwnd == 0 || expected_pid == 0 {
+        return None;
+    }
+    let hwnd = HWND(expected_hwnd as *mut std::ffi::c_void);
+    with_focused_uia_element(hwnd, expected_pid, |elem| {
+        match read_text_pattern_selection_detailed(elem) {
+            TextSelectionRead::Complete(s) => Some(s),
+            TextSelectionRead::UnsafeForReplacement { .. } | TextSelectionRead::Empty => None,
+        }
+    })
+    .flatten()
+}
 
-    if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_TextPatternId) } {
-        if let Ok(text_pat) = unk.cast::<IUIAutomationTextPattern>() {
-            if let Ok(ranges) = unsafe { text_pat.GetSelection() } {
-                if unsafe { ranges.Length() }.unwrap_or(0) > 0 {
-                    if let Ok(first) = unsafe { ranges.GetElement(0) } {
-                        if let Ok(bstr) = unsafe { first.GetText(4096) } {
-                            let s = String::from_utf16_lossy(&bstr);
-                            if !s.trim().is_empty() {
-                                selected_text = Some(s);
-                            }
+fn read_focused_control_identity(
+    expected_hwnd: HWND,
+    elem: &IUIAutomationElement,
+) -> FocusedControlIdentity {
+    let focus_hwnd = window_focus_hwnd(expected_hwnd.0 as isize);
+    let uia_native_hwnd = unsafe { elem.CurrentNativeWindowHandle() }
+        .ok()
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    let control_type = unsafe { elem.CurrentControlType() }.map(|c| c.0).unwrap_or(0);
+    let automation_id = unsafe { elem.CurrentAutomationId() }
+        .ok()
+        .map(|b| String::from_utf16_lossy(&b))
+        .unwrap_or_default();
+    let class_name = unsafe { elem.CurrentClassName() }
+        .ok()
+        .map(|b| String::from_utf16_lossy(&b))
+        .unwrap_or_default();
+    FocusedControlIdentity {
+        focus_hwnd,
+        uia_native_hwnd,
+        control_type,
+        automation_id,
+        class_name,
+    }
+}
+
+/// Reads the live UIA focused-control identity for `expected_hwnd`/`expected_pid`,
+/// returning `None` if foreground focus changed or UIA inspection failed.
+pub fn read_live_focused_control(
+    expected_hwnd: isize,
+    expected_pid: u32,
+) -> Option<FocusedControlIdentity> {
+    if expected_hwnd == 0 || expected_pid == 0 {
+        return None;
+    }
+    let hwnd = HWND(expected_hwnd as *mut std::ffi::c_void);
+    with_focused_uia_element(hwnd, expected_pid, |elem| {
+        read_focused_control_identity(hwnd, elem)
+    })
+}
+
+/// Where the user was when they pressed the trigger: the foreground window and its focused
+/// child. Holds no content, so it is captured even when app context is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerTarget {
+    pub hwnd: isize,
+    pub focus_hwnd: isize,
+}
+
+pub fn capture_trigger_target() -> Option<TriggerTarget> {
+    let hwnd = unsafe { GetForegroundWindow() }.0 as isize;
+    (hwnd != 0).then(|| TriggerTarget {
+        hwnd,
+        focus_hwnd: window_focus_hwnd(hwnd),
+    })
+}
+
+/// Whether `live` is still the window and field `expected` was captured in. An unknown
+/// original target never matches, so Enter is not pressed somewhere unverified. Windows may not
+/// report the focused child; then `control_verified` (a matching UIA control) has to vouch for it.
+pub fn trigger_target_matches(
+    expected: Option<TriggerTarget>,
+    live: Option<TriggerTarget>,
+    control_verified: bool,
+) -> bool {
+    match (expected, live) {
+        (Some(exp), Some(live)) if exp.hwnd == live.hwnd => {
+            if exp.focus_hwnd == 0 {
+                control_verified
+            } else {
+                exp.focus_hwnd == live.focus_hwnd
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Compares control identity. `class_name` is left out: browsers and Electron apps report the HTML
+/// class list there, which changes once text is inserted (e.g. an editor's "blank" class).
+pub fn focused_control_matches(
+    expected: Option<&FocusedControlIdentity>,
+    live: Option<&FocusedControlIdentity>,
+) -> bool {
+    match expected {
+        Some(exp) => live.is_some_and(|live| {
+            live.focus_hwnd == exp.focus_hwnd
+                && live.uia_native_hwnd == exp.uia_native_hwnd
+                && live.control_type == exp.control_type
+                && live.automation_id == exp.automation_id
+        }),
+        None => true,
+    }
+}
+
+fn read_uia_focus_info(
+    expected_hwnd: HWND,
+    expected_pid: u32,
+) -> (
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<CaretAnchor>,
+    Option<FocusedControlIdentity>,
+) {
+    with_focused_uia_element(expected_hwnd, expected_pid, |elem| {
+        let focused_control = Some(read_focused_control_identity(expected_hwnd, elem));
+        let caret_rect = unsafe { elem.CurrentBoundingRectangle() }
+            .ok()
+            .and_then(|r: RECT| {
+                if r.right > r.left && r.bottom > r.top {
+                    Some(CaretAnchor {
+                        x: r.left,
+                        y: r.top,
+                        width: r.right - r.left,
+                        height: r.bottom - r.top,
+                    })
+                } else {
+                    None
+                }
+            });
+
+        let (selected_text, selected_text_unsafe) = match read_text_pattern_selection_detailed(elem)
+        {
+            TextSelectionRead::Complete(s) => (Some(s), false),
+            TextSelectionRead::UnsafeForReplacement { preview } => (preview, true),
+            TextSelectionRead::Empty => (None, false),
+        };
+        let mut surrounding_text: Option<String> = None;
+
+        if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_TextPatternId) } {
+            if let Ok(text_pat) = unk.cast::<IUIAutomationTextPattern>() {
+                if let Ok(doc) = unsafe { text_pat.DocumentRange() } {
+                    if let Ok(bstr) = unsafe { doc.GetText(2048) } {
+                        let s = String::from_utf16_lossy(&bstr);
+                        if !s.trim().is_empty() {
+                            surrounding_text = Some(s);
                         }
                     }
                 }
             }
-            if let Ok(doc) = unsafe { text_pat.DocumentRange() } {
-                if let Ok(bstr) = unsafe { doc.GetText(2048) } {
-                    let s = String::from_utf16_lossy(&bstr);
-                    if !s.trim().is_empty() {
-                        surrounding_text = Some(s);
+        }
+
+        if surrounding_text.is_none() {
+            if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
+                if let Ok(val_pat) = unk.cast::<IUIAutomationValuePattern>() {
+                    if let Ok(bstr) = unsafe { val_pat.CurrentValue() } {
+                        let s = String::from_utf16_lossy(&bstr);
+                        if !s.trim().is_empty() {
+                            surrounding_text = Some(s.chars().take(2048).collect());
+                        }
                     }
                 }
             }
         }
-    }
 
-    if surrounding_text.is_none() {
-        if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
-            if let Ok(val_pat) = unk.cast::<IUIAutomationValuePattern>() {
-                if let Ok(bstr) = unsafe { val_pat.CurrentValue() } {
-                    let s = String::from_utf16_lossy(&bstr);
-                    if !s.trim().is_empty() {
-                        surrounding_text = Some(s.chars().take(2048).collect());
-                    }
+        if surrounding_text.is_none() {
+            if let Ok(name) = unsafe { elem.CurrentName() } {
+                let s = String::from_utf16_lossy(&name);
+                if !s.trim().is_empty() && s.len() <= 512 {
+                    surrounding_text = Some(s);
                 }
             }
         }
-    }
 
-    if surrounding_text.is_none() {
-        if let Ok(name) = unsafe { elem.CurrentName() } {
-            let s = String::from_utf16_lossy(&name);
-            if !s.trim().is_empty() && s.len() <= 512 {
-                surrounding_text = Some(s);
-            }
-        }
-    }
-
-    if unsafe { GetForegroundWindow() } != expected_hwnd {
-        return (None, None, None);
-    }
-
-    (selected_text, surrounding_text, caret_rect)
+        (
+            selected_text,
+            selected_text_unsafe,
+            surrounding_text,
+            caret_rect,
+            focused_control,
+        )
+    })
+    .unwrap_or((None, false, None, None, None))
 }
 
 /// Captures active foreground window metadata + UIA text selection & caret rect.
@@ -411,10 +655,16 @@ pub fn capture_active_window_context(
     };
     let excluded = is_excluded_app(&bundle_id, &app_name, excluded_ids);
 
-    let (selected_text, surrounding_text, caret_rect) = if !excluded && include_uia_text {
+    let (
+        selected_text,
+        selected_text_unsafe_for_replacement,
+        surrounding_text,
+        caret_rect,
+        focused_control,
+    ) = if !excluded && include_uia_text {
         read_uia_focus_info(hwnd, pid)
     } else {
-        (None, None, None)
+        (None, false, None, None, None)
     };
 
     let url_hint = if !excluded {
@@ -431,9 +681,11 @@ pub fn capture_active_window_context(
         exe_path,
         window_title: if excluded { String::new() } else { window_title },
         selected_text,
+        selected_text_unsafe_for_replacement,
         surrounding_text,
         url_hint,
         caret_rect,
+        focused_control,
         is_excluded: excluded,
     }
 }
@@ -567,5 +819,104 @@ mod tests {
     fn friendly_names_map_cleanly() {
         assert_eq!(friendly_app_name_from_exe("Code.exe"), "VS Code");
         assert_eq!(friendly_app_name_from_exe("msedge.exe"), "Microsoft Edge");
+    }
+
+    #[test]
+    fn uia_selection_classification_rejects_multirange_and_oversized() {
+        assert_eq!(classify_uia_selection(0, None, 100), TextSelectionRead::Empty);
+        assert_eq!(
+            classify_uia_selection(1, None, 100),
+            TextSelectionRead::UnsafeForReplacement { preview: None }
+        );
+        // A bare caret reads as an empty range, which is safe.
+        assert_eq!(classify_uia_selection(1, Some(&[]), 100), TextSelectionRead::Empty);
+
+        let blank: Vec<u16> = "   \r\n\t ".encode_utf16().collect();
+        assert_eq!(
+            classify_uia_selection(1, Some(&blank), 100),
+            TextSelectionRead::Empty
+        );
+
+        let five_k: Vec<u16> = "a".repeat(5_000).encode_utf16().collect();
+        assert_eq!(
+            classify_uia_selection(1, Some(&five_k), MAX_SAFE_SELECTION_CHARS as usize),
+            TextSelectionRead::Complete("a".repeat(5_000))
+        );
+
+        let exact_cap: Vec<u16> = "b".repeat(MAX_SAFE_SELECTION_CHARS as usize)
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            classify_uia_selection(1, Some(&exact_cap), MAX_SAFE_SELECTION_CHARS as usize),
+            TextSelectionRead::Complete("b".repeat(MAX_SAFE_SELECTION_CHARS as usize))
+        );
+
+        let oversized: Vec<u16> = "c".repeat(MAX_SAFE_SELECTION_CHARS as usize + 1)
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            classify_uia_selection(1, Some(&oversized), MAX_SAFE_SELECTION_CHARS as usize),
+            TextSelectionRead::UnsafeForReplacement {
+                preview: Some("c".repeat(4096)),
+            }
+        );
+
+        let multi: Vec<u16> = "hello".encode_utf16().collect();
+        assert_eq!(
+            classify_uia_selection(2, Some(&multi), MAX_SAFE_SELECTION_CHARS as usize),
+            TextSelectionRead::UnsafeForReplacement {
+                preview: Some("hello".to_string()),
+            }
+        );
+        assert_eq!(
+            classify_uia_selection(2, None, MAX_SAFE_SELECTION_CHARS as usize),
+            TextSelectionRead::UnsafeForReplacement { preview: None }
+        );
+    }
+
+    #[test]
+    fn trigger_target_must_be_known_and_unchanged() {
+        let at = |hwnd, focus_hwnd| Some(TriggerTarget { hwnd, focus_hwnd });
+        assert!(trigger_target_matches(at(1, 2), at(1, 2), false));
+        assert!(!trigger_target_matches(at(1, 0), at(1, 5), false));
+        assert!(trigger_target_matches(at(1, 0), at(1, 5), true));
+        assert!(!trigger_target_matches(at(1, 2), at(1, 3), true));
+        assert!(!trigger_target_matches(at(1, 2), at(9, 2), true));
+        assert!(!trigger_target_matches(None, at(1, 2), true));
+        assert!(!trigger_target_matches(at(1, 2), None, true));
+    }
+
+    #[test]
+    fn focused_control_identity_detects_intra_window_focus_drift() {
+        let base = FocusedControlIdentity {
+            focus_hwnd: 1001,
+            uia_native_hwnd: 1001,
+            control_type: 50004,
+            automation_id: "BodyEditor".into(),
+            class_name: "_WwG".into(),
+        };
+        assert!(focused_control_matches(Some(&base), Some(&base)));
+        assert!(!focused_control_matches(Some(&base), None));
+
+        let restyled = FocusedControlIdentity {
+            class_name: "ql-editor".into(),
+            ..base.clone()
+        };
+        assert!(focused_control_matches(Some(&base), Some(&restyled)));
+
+        let shifted_control = FocusedControlIdentity {
+            automation_id: "SearchBox".into(),
+            ..base.clone()
+        };
+        assert!(!focused_control_matches(Some(&base), Some(&shifted_control)));
+
+        let shifted_child_hwnd = FocusedControlIdentity {
+            focus_hwnd: 1002,
+            ..base.clone()
+        };
+        assert!(!focused_control_matches(
+            Some(&base),
+            Some(&shifted_child_hwnd)
+        ));
     }
 }

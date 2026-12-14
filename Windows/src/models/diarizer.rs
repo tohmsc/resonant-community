@@ -367,7 +367,7 @@ fn mel_to_hz(mel: f32) -> f32 {
     700.0 * (10.0f32.powf(mel / 2595.0) - 1.0)
 }
 
-fn l2_normalize(vec: &mut [f32]) {
+pub(crate) fn l2_normalize(vec: &mut [f32]) {
     let norm = vec.iter().map(|&v| v * v).sum::<f32>().sqrt();
     if norm > 1e-8 {
         for v in vec.iter_mut() {
@@ -410,6 +410,34 @@ pub struct SpeakerVoiceprint {
     pub updated_at: String,
 }
 
+/// Sample-weighted mean of the embeddings that share one size, plus which entries went into it.
+/// Voiceprints from a different model can't be averaged, so they are left out and must not be
+/// counted. `preferred_dim` (the surviving person's own size) wins over the first one found.
+pub(crate) fn combine_embeddings(
+    entries: &[(&[f32], usize)],
+    preferred_dim: Option<usize>,
+) -> (Vec<f32>, Vec<bool>) {
+    let dim = preferred_dim
+        .filter(|&d| d > 0)
+        .or_else(|| entries.iter().map(|(e, _)| e.len()).find(|&d| d > 0))
+        .unwrap_or(0);
+    let used: Vec<bool> = entries
+        .iter()
+        .map(|(e, _)| dim > 0 && e.len() == dim)
+        .collect();
+    let mut mean = vec![0.0f32; dim];
+    for ((emb, samples), _) in entries.iter().zip(&used).filter(|(_, used)| **used) {
+        let weight = (*samples).max(1) as f32;
+        for (dst, src) in mean.iter_mut().zip(emb.iter()) {
+            *dst += src * weight;
+        }
+    }
+    if dim > 0 {
+        l2_normalize(&mut mean);
+    }
+    (mean, used)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VoiceprintVaultFile {
@@ -445,10 +473,20 @@ struct EnrollmentInner {
 
 /// Manages local Voice ID enrollment (`voice.enrollStart` / `voice.enrollSave` / `voice.enrollCancel`),
 /// the user's own voice profile, and learned speaker voiceprints stored locally on disk.
+#[derive(Debug, Clone)]
+pub struct VaultMergeUndoSnapshot {
+    pub primary_key: String,
+    pub source_keys: Vec<String>,
+    pub previous_entries: Vec<SpeakerVoiceprint>,
+    pub had_primary_before: bool,
+    pub post_merge_primary: SpeakerVoiceprint,
+}
+
 #[derive(Clone)]
 pub struct VoiceEnrollmentManager {
     profile_dir: PathBuf,
     inner: Arc<Mutex<EnrollmentInner>>,
+    vault_lock: Arc<Mutex<()>>,
 }
 
 impl VoiceEnrollmentManager {
@@ -460,6 +498,7 @@ impl VoiceEnrollmentManager {
                 session: None,
                 started_at: None,
             })),
+            vault_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -495,6 +534,12 @@ impl VoiceEnrollmentManager {
     }
 
     fn save_vault(&self, voiceprints: &[SpeakerVoiceprint]) -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
         std::fs::create_dir_all(&self.profile_dir)?;
         let payload = VoiceprintVaultFile {
             version: 1,
@@ -504,10 +549,30 @@ impl VoiceEnrollmentManager {
         let tmp = self.profile_dir.join("voiceprints.json.tmp");
         std::fs::write(&tmp, json)?;
         let dest = self.vault_path();
-        if dest.exists() {
-            let _ = std::fs::remove_file(&dest);
+        let tmp_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dest_w: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(tmp_w.as_ptr()),
+                PCWSTR(dest_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if let Err(err) = moved {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow!(
+                "Failed to atomically replace {}: {err}",
+                dest.display()
+            ));
         }
-        std::fs::rename(&tmp, &dest)?;
         Ok(())
     }
 
@@ -662,6 +727,10 @@ impl VoiceEnrollmentManager {
         email: Option<&str>,
         samples_16k: &[f32],
     ) -> Result<SpeakerVoiceprint> {
+        let _vault_guard = self
+            .vault_lock
+            .lock()
+            .map_err(|_| anyhow!("VoiceEnrollmentManager vault mutex poisoned"))?;
         let embedding = extract_acoustic_voiceprint(samples_16k)?;
         let speech_secs = samples_16k.len() as f64 / TARGET_SAMPLE_RATE as f64;
         let (mut list, is_corrupt) = self.load_vault();
@@ -736,11 +805,263 @@ impl VoiceEnrollmentManager {
 
     /// Removes all learned participant voiceprints (`voice.resetVoiceprints`).
     pub fn clear_voiceprints(&self) -> Result<()> {
+        let _vault_guard = self
+            .vault_lock
+            .lock()
+            .map_err(|_| anyhow!("VoiceEnrollmentManager vault mutex poisoned"))?;
         let path = self.vault_path();
         if path.exists() {
             std::fs::remove_file(&path)
                 .with_context(|| format!("Failed to delete {}", path.display()))?;
         }
+        Ok(())
+    }
+
+    fn key_variants(raw: &str) -> HashSet<String> {
+        crate::person_merges::person_key_variants(raw)
+            .into_iter()
+            .collect()
+    }
+
+    fn matches_any_variant(vp: &SpeakerVoiceprint, variants: &HashSet<String>) -> bool {
+        crate::person_merges::voiceprint_belongs_to(
+            &vp.person_key,
+            vp.email.as_deref(),
+            &vp.display_name,
+            variants,
+        )
+    }
+
+    /// Acquires exclusive ownership of the local voiceprint vault across multi-store transactions.
+    pub fn lock_vault_exclusive(&self) -> Result<VaultExclusiveGuard<'_>> {
+        let lock = self
+            .vault_lock
+            .lock()
+            .map_err(|_| anyhow!("VoiceEnrollmentManager vault mutex poisoned"))?;
+        Ok(VaultExclusiveGuard {
+            mgr: self,
+            _lock: lock,
+        })
+    }
+
+    /// Merges any learned speaker voiceprints belonging to `primary_key` or `source_keys`
+    /// into a single canonical voiceprint under `primary_key`. Returns `Some(snapshot)`
+    /// for reversible undo if any voiceprint changed, or `None` if no matching voiceprints exist.
+    pub fn merge_voiceprints(
+        &self,
+        primary_key: &str,
+        source_keys: &[String],
+        display_name: Option<&str>,
+    ) -> Result<Option<VaultMergeUndoSnapshot>> {
+        self.lock_vault_exclusive()?
+            .merge_voiceprints(primary_key, source_keys, display_name)
+    }
+
+    fn merge_voiceprints_locked(
+        &self,
+        primary_key: &str,
+        source_keys: &[String],
+        display_name: Option<&str>,
+    ) -> Result<Option<VaultMergeUndoSnapshot>> {
+        let norm_primary = primary_key.trim().to_ascii_lowercase();
+        if norm_primary.is_empty() {
+            return Ok(None);
+        }
+        let (vault, is_corrupt) = self.load_vault();
+        if is_corrupt {
+            return Err(anyhow!("Voiceprint vault is unreadable"));
+        }
+        if vault.is_empty() {
+            return Ok(None);
+        }
+
+        let primary_vars = Self::key_variants(&norm_primary);
+        let mut source_vars = HashSet::new();
+        let mut clean_sources = Vec::new();
+        for s in source_keys {
+            let sn = s.trim().to_ascii_lowercase();
+            if !sn.is_empty() && sn != norm_primary {
+                clean_sources.push(sn.clone());
+                source_vars.extend(Self::key_variants(&sn));
+            }
+        }
+        if source_vars.is_empty() {
+            return Ok(None);
+        }
+
+        let mut matched: Vec<SpeakerVoiceprint> = Vec::new();
+        let mut untouched: Vec<SpeakerVoiceprint> = Vec::with_capacity(vault.len());
+        let mut had_primary_before = false;
+        let mut had_source_match = false;
+        for vp in vault {
+            let is_primary = Self::matches_any_variant(&vp, &primary_vars);
+            let is_source = Self::matches_any_variant(&vp, &source_vars);
+            if is_primary || is_source {
+                if is_primary {
+                    had_primary_before = true;
+                }
+                if is_source {
+                    had_source_match = true;
+                }
+                matched.push(vp);
+            } else {
+                untouched.push(vp);
+            }
+        }
+
+        if matched.is_empty()
+            || (!had_source_match && matched.len() == 1 && matched[0].person_key == norm_primary)
+        {
+            return Ok(None);
+        }
+
+        matched.sort_by(|a, b| a.person_key.cmp(&b.person_key));
+        let primary_before = matched
+            .iter()
+            .find(|v| v.person_key == norm_primary)
+            .or_else(|| matched.iter().find(|v| Self::matches_any_variant(v, &primary_vars)));
+        let (combined_emb, used) = combine_embeddings(
+            &matched
+                .iter()
+                .map(|v| (v.embedding.as_slice(), v.sample_count))
+                .collect::<Vec<_>>(),
+            primary_before.map(|v| v.embedding.len()),
+        );
+        let (total_samples, total_secs) = matched
+            .iter()
+            .zip(&used)
+            .filter(|(_, used)| **used)
+            .fold((0usize, 0.0f64), |(n, secs), (v, _)| {
+                (n.saturating_add(v.sample_count), secs + v.total_speech_secs)
+            });
+        let chosen_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| primary_before.map(|v| v.display_name.clone()))
+            .or_else(|| {
+                matched
+                    .iter()
+                    .find(|v| !v.display_name.trim().is_empty())
+                    .map(|v| v.display_name.clone())
+            })
+            .unwrap_or_else(|| norm_primary.clone());
+        let chosen_email = if norm_primary.contains('@') && !norm_primary.starts_with("name:") {
+            Some(norm_primary.clone())
+        } else {
+            primary_before
+                .and_then(|v| v.email.clone())
+                .or_else(|| matched.iter().find_map(|v| v.email.clone()))
+        };
+
+        let merged_vp = SpeakerVoiceprint {
+            person_key: norm_primary.clone(),
+            display_name: chosen_name,
+            email: chosen_email,
+            embedding: combined_emb,
+            sample_count: total_samples.max(1),
+            total_speech_secs: total_secs,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+
+        let mut next_vault = untouched;
+        next_vault.push(merged_vp.clone());
+        self.save_vault(&next_vault)?;
+
+        Ok(Some(VaultMergeUndoSnapshot {
+            primary_key: norm_primary,
+            source_keys: clean_sources,
+            previous_entries: matched,
+            had_primary_before,
+            post_merge_primary: merged_vp,
+        }))
+    }
+
+    fn can_restore_snapshot_in_vault(
+        vault: &[SpeakerVoiceprint],
+        snap: &VaultMergeUndoSnapshot,
+    ) -> bool {
+        let source_vars: HashSet<String> = snap
+            .source_keys
+            .iter()
+            .flat_map(|s| Self::key_variants(s))
+            .collect();
+        let primary_vars = Self::key_variants(&snap.primary_key);
+        let mut found_primary = false;
+        for vp in vault {
+            if Self::matches_any_variant(vp, &source_vars)
+                && !Self::matches_any_variant(vp, &primary_vars)
+            {
+                return false;
+            }
+            // Something learned since the merge took back a key that undo has to restore.
+            if vp.person_key != snap.primary_key
+                && snap.previous_entries.iter().any(|prev| prev.person_key == vp.person_key)
+            {
+                return false;
+            }
+            if vp.person_key == snap.primary_key {
+                if vp != &snap.post_merge_primary {
+                    return false;
+                }
+                found_primary = true;
+            }
+        }
+        found_primary
+    }
+
+    /// Whether `vp` is one of the exact entries `snap` covers. Never by name or email: undo must
+    /// not remove somebody else who happens to share one.
+    fn is_snapshot_entry(snap: &VaultMergeUndoSnapshot, vp: &SpeakerVoiceprint) -> bool {
+        vp.person_key == snap.primary_key
+            || snap.previous_entries.iter().any(|prev| prev.person_key == vp.person_key)
+    }
+
+    pub fn can_restore_merge_snapshot(&self, snap: &VaultMergeUndoSnapshot) -> bool {
+        let Ok(guard) = self.lock_vault_exclusive() else {
+            return false;
+        };
+        guard.can_restore_merge_snapshot(snap)
+    }
+
+    /// Restores `voiceprints.json` back to `snap.previous_entries` if nothing modified
+    /// the merged voiceprint since `merge_voiceprints` ran. Returns `Ok(false)` if refused.
+    pub fn restore_merge_snapshot(&self, snap: &VaultMergeUndoSnapshot) -> Result<bool> {
+        self.lock_vault_exclusive()?.restore_merge_snapshot(snap)
+    }
+
+    fn restore_merge_snapshot_locked(&self, snap: &VaultMergeUndoSnapshot) -> Result<bool> {
+        let (vault, is_corrupt) = self.load_vault();
+        if is_corrupt || !Self::can_restore_snapshot_in_vault(&vault, snap) {
+            return Ok(false);
+        }
+        let mut rebuilt: Vec<SpeakerVoiceprint> = vault
+            .into_iter()
+            .filter(|vp| !Self::is_snapshot_entry(snap, vp))
+            .collect();
+        rebuilt.extend(snap.previous_entries.iter().cloned());
+        self.save_vault(&rebuilt)?;
+        Ok(true)
+    }
+
+    /// Re-applies `snap.post_merge_primary` if an atomic undo restored the vault but
+    /// SQLite failed to commit afterward.
+    pub fn reapply_post_merge_snapshot(&self, snap: &VaultMergeUndoSnapshot) -> Result<()> {
+        self.lock_vault_exclusive()?
+            .reapply_post_merge_snapshot(snap)
+    }
+
+    fn reapply_post_merge_snapshot_locked(&self, snap: &VaultMergeUndoSnapshot) -> Result<()> {
+        let (vault, is_corrupt) = self.load_vault();
+        if is_corrupt {
+            return Err(anyhow!("Voiceprint vault is unreadable"));
+        }
+        let mut rebuilt: Vec<SpeakerVoiceprint> = vault
+            .into_iter()
+            .filter(|vp| !Self::is_snapshot_entry(snap, vp))
+            .collect();
+        rebuilt.push(snap.post_merge_primary.clone());
+        self.save_vault(&rebuilt)?;
         Ok(())
     }
 
@@ -787,6 +1108,37 @@ impl VoiceEnrollmentManager {
             speaker_model_ready,
             selected_input_device_available,
         }
+    }
+}
+
+/// Exclusive vault lock guard keeping `voiceprints.json` locked across SQLite transactions.
+pub struct VaultExclusiveGuard<'a> {
+    mgr: &'a VoiceEnrollmentManager,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl VaultExclusiveGuard<'_> {
+    pub fn merge_voiceprints(
+        &self,
+        primary_key: &str,
+        source_keys: &[String],
+        display_name: Option<&str>,
+    ) -> Result<Option<VaultMergeUndoSnapshot>> {
+        self.mgr
+            .merge_voiceprints_locked(primary_key, source_keys, display_name)
+    }
+
+    pub fn can_restore_merge_snapshot(&self, snap: &VaultMergeUndoSnapshot) -> bool {
+        let (vault, is_corrupt) = self.mgr.load_vault();
+        !is_corrupt && VoiceEnrollmentManager::can_restore_snapshot_in_vault(&vault, snap)
+    }
+
+    pub fn restore_merge_snapshot(&self, snap: &VaultMergeUndoSnapshot) -> Result<bool> {
+        self.mgr.restore_merge_snapshot_locked(snap)
+    }
+
+    pub fn reapply_post_merge_snapshot(&self, snap: &VaultMergeUndoSnapshot) -> Result<()> {
+        self.mgr.reapply_post_merge_snapshot_locked(snap)
     }
 }
 
@@ -886,5 +1238,128 @@ mod tests {
         assert_eq!(grouped[0].3, "Hello team");
         assert_eq!(grouped[1].0, "Speaker 2");
         assert_eq!(grouped[1].3, "Hi");
+    }
+
+    #[test]
+    fn undo_leaves_an_unrelated_person_with_the_same_name_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = VoiceEnrollmentManager::new(dir.path().to_path_buf());
+        let vp = |key: &str, email: Option<&str>| SpeakerVoiceprint {
+            person_key: key.into(),
+            display_name: "Alex".into(),
+            email: email.map(str::to_string),
+            embedding: vec![1.0, 0.0],
+            sample_count: 1,
+            total_speech_secs: 3.0,
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        let before = vec![
+            vp("legacy-17", None),
+            vp("alex@work.com", Some("alex@work.com")),
+            vp("name:alex", Some("alex@home.com")),
+        ];
+        mgr.save_vault(&before).unwrap();
+        let snap = mgr
+            .merge_voiceprints("alex@work.com", &["alex@home.com".into()], None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.previous_entries.len(), 2);
+        assert!(mgr.restore_merge_snapshot(&snap).unwrap());
+        let mut keys: Vec<String> =
+            mgr.load_vault().0.into_iter().map(|v| v.person_key).collect();
+        keys.sort();
+        assert_eq!(keys, ["alex@work.com", "legacy-17", "name:alex"]);
+        mgr.reapply_post_merge_snapshot(&snap).unwrap();
+        assert!(mgr.load_vault().0.iter().any(|v| v.person_key == "legacy-17"));
+    }
+
+    #[test]
+    fn combining_skips_embeddings_of_another_size() {
+        let (a, b, old) = (vec![1.0f32, 0.0], vec![0.0f32, 1.0], vec![1.0f32; 3]);
+        let entries = [(old.as_slice(), 9), (a.as_slice(), 1), (b.as_slice(), 1)];
+        let (mean, used) = combine_embeddings(&entries, Some(2));
+        assert_eq!(used, vec![false, true, true]);
+        assert!((mean[0] - mean[1]).abs() < 1e-6 && mean.len() == 2);
+        // Without a known primary size the first usable embedding decides.
+        assert_eq!(combine_embeddings(&entries, None).1, vec![true, false, false]);
+        assert_eq!(combine_embeddings(&[(&[], 4)], Some(0)), (vec![], vec![false]));
+    }
+
+    #[test]
+    fn merge_and_restore_voiceprints_checks_drift_before_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = VoiceEnrollmentManager::new(dir.path().to_path_buf());
+        let alice_work = synthetic_voice(190.0, 3.0);
+        let alice_personal = synthetic_voice(195.0, 3.0);
+
+        mgr.learn_speaker_voiceprint("alice@work.com", "Alice", Some("alice@work.com"), &alice_work)
+            .unwrap();
+        mgr.learn_speaker_voiceprint("alice@gmail.com", "Alice G", Some("alice@gmail.com"), &alice_personal)
+            .unwrap();
+
+        let snap = mgr
+            .merge_voiceprints(
+                "alice@work.com",
+                &["alice@gmail.com".to_string()],
+                Some("Alice Smith"),
+            )
+            .unwrap()
+            .expect("expected voiceprint merge snapshot");
+        assert_eq!(mgr.status(true, true, false, true).voiceprint_count, 1);
+        assert!(mgr.can_restore_merge_snapshot(&snap));
+
+        // Undo restores both exact voiceprints.
+        assert!(mgr.restore_merge_snapshot(&snap).unwrap());
+        assert_eq!(mgr.status(true, true, false, true).voiceprint_count, 2);
+
+        // Merge again, then mutate the primary voiceprint -> undo must refuse without corrupting!
+        let snap2 = mgr
+            .merge_voiceprints(
+                "alice@work.com",
+                &["alice@gmail.com".to_string()],
+                Some("Alice Smith"),
+            )
+            .unwrap()
+            .unwrap();
+        mgr.learn_speaker_voiceprint("alice@work.com", "Alice Smith", Some("alice@work.com"), &alice_work)
+            .unwrap();
+        assert!(!mgr.can_restore_merge_snapshot(&snap2));
+        assert!(!mgr.restore_merge_snapshot(&snap2).unwrap());
+        assert_eq!(mgr.status(true, true, false, true).voiceprint_count, 1);
+    }
+
+    #[test]
+    fn save_vault_atomically_replaces_existing_file_and_keeps_original_on_move_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = VoiceEnrollmentManager::new(dir.path().to_path_buf());
+        let bob = synthetic_voice(510.0, 2.0);
+        mgr.learn_speaker_voiceprint("bob@acme.com", "Bob", Some("bob@acme.com"), &bob)
+            .unwrap();
+        let alice = synthetic_voice(210.0, 2.0);
+        mgr.learn_speaker_voiceprint("alice@acme.com", "Alice", Some("alice@acme.com"), &alice)
+            .unwrap();
+        assert_eq!(mgr.status(true, true, false, true).voiceprint_count, 2);
+        assert!(!dir.path().join("voiceprints.json.tmp").exists());
+
+        // Exclusive guard keeps vault lock held cleanly through merge and undo restore.
+        let snap = {
+            let guard = mgr.lock_vault_exclusive().unwrap();
+            let s = guard
+                .merge_voiceprints("alice@acme.com", &["bob@acme.com".into()], Some("Team"))
+                .unwrap()
+                .unwrap();
+            assert!(guard.can_restore_merge_snapshot(&s));
+            assert!(guard.restore_merge_snapshot(&s).unwrap());
+            s
+        };
+        assert_eq!(snap.previous_entries.len(), 2);
+        assert_eq!(mgr.status(true, true, false, true).voiceprint_count, 2);
+
+        // When replacement fails (destination is a directory), MoveFileExW fails without orphan .tmp.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_mgr = VoiceEnrollmentManager::new(bad_dir.path().to_path_buf());
+        std::fs::create_dir_all(bad_dir.path().join("voiceprints.json")).unwrap();
+        assert!(bad_mgr.save_vault(&[]).is_err());
+        assert!(!bad_dir.path().join("voiceprints.json.tmp").exists());
     }
 }

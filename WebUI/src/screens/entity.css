@@ -15,16 +15,43 @@
 .ent-dom:hover .ent-dom-x, .ent-dom-x:focus-visible { opacity: 1; }
 .ent-dom-x:hover { background: var(--line); color: var(--ink); }
 .ent-dom-x:focus-visible { outline: 1.5px solid var(--ink); }
-.ent-add-dom { opacity: 0; transition: opacity .12s; }
-.ent-head:hover .ent-add-dom, .ent-add-dom:focus-visible, .ent-sub:has([data-popup-open]) .ent-add-dom { opacity: 1; }
+/* Header edit actions (Change / Set company, Merge…, + Add domain, Add to
+   project) carry .ent-acts. At rest the line is facts only; the actions fade
+   in when the header is hovered, holds keyboard focus, or has a popup open.
+   `order` keeps them at the trailing edge, so the space they hold while hidden
+   is the end of the line, never a hole inside it. Without hover (touch) they
+   stay visible in quiet ink. */
+.ent-sub { position: relative; }
+.ent-sub .ent-co-chip { margin-right: var(--s-1); }
+.ent-sub :is(.ent-acts, .md-sep:has(+ .ent-acts)) { order: 1; }
+.ent-sub span.ent-acts { display: inline-flex; align-items: center; gap: var(--s-3); }
+.ent-sub > .ent-acts:not(:first-child) { margin-left: var(--s-1); }
+.ent-sub > .ent-acts ~ .ent-acts { margin-left: 0; }
+.ent-sub :is(.md-link.ent-acts, .ent-acts .md-link) { color: var(--ink-3); }
+.ent-sub :is(.md-link.ent-acts, .ent-acts .md-link):is(:hover, [data-popup-open]) { color: var(--ink); }
+@media (hover: hover) {
+  @container feed (width > 520px) {
+    .ent-sub :is(.ent-acts:not(:first-child), .md-sep:has(+ .ent-acts)) { opacity: 0; transition: opacity .14s ease-out; }
+    .ent-head:is(:hover, :focus-within) .ent-sub :is(.ent-acts, .md-sep), .ent-sub:has([data-popup-open]) :is(.ent-acts, .md-sep) { opacity: 1; }
+  }
+}
+@media (prefers-reduced-motion: reduce) { .ent-sub :is(.ent-acts, .md-sep) { transition: none; } }
 .ent-co-chip { display: inline-flex; align-items: center; gap: 5px; }
 
-.ent-stats { display: grid; grid-template-columns: repeat(4, max-content); column-gap: var(--s-10); row-gap: var(--s-3); margin: var(--s-6) 0 0; padding-bottom: var(--s-4); box-shadow: inset 0 -1px 0 var(--line); }
+/* No rule under the stats: the space around them does the grouping, and the
+   timeline toolbar below keeps the page's one hairline. */
+.ent-stats { display: grid; grid-template-columns: repeat(4, max-content); column-gap: var(--s-10); row-gap: var(--s-3); margin: var(--s-6) 0 0; }
 .ent-stats > div { min-width: 0; }
 .ent-stats dt { color: var(--ink-3); }
 .ent-stats dd { margin: var(--s-1) 0 0; font: 500 15px/20px var(--sans); color: var(--ink); font-variant-numeric: tabular-nums; }
+/* Small view: four across while they fit, then an even 2×2; sections close up
+   a step so the meetings stay near the top. */
 @container feed (max-width: 520px) {
-  .ent-stats { grid-template-columns: repeat(2, minmax(0, max-content)); column-gap: var(--s-8); }
+  .ent-head { column-gap: var(--s-3); }
+  .ent-stats { grid-template-columns: repeat(4, auto); justify-content: space-between; column-gap: var(--s-4); margin-top: var(--s-5); }
+}
+@container feed (max-width: 400px) {
+  .ent-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); justify-content: stretch; }
 }
 
 .ent-rule-offer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin-top: var(--s-4); padding: var(--s-2) var(--s-3); border-radius: 8px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; color: var(--ink-2); }
@@ -57,8 +84,12 @@
 .h1-co.tile { display: inline-grid; place-items: center; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line-2); }
 .h1-co.letter { display: inline-grid; place-items: center; background: var(--bg-3); color: var(--ink-2); font: 600 15px/1 var(--sans); }
 
-/* Often-with pill strip (Person page) */
-.often-pills { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+/* Often-with strip (Person page): faces and names with no outline at rest, so
+   the meetings below stay the heaviest thing on the page. The pill shape
+   returns on hover. Pulled left by the pill's inset to sit on the column edge. */
+.often-pills { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-2); margin-left: calc(-1 * var(--s-1)); }
+.often-pills .md-pill { box-shadow: none; }
+@media (hover: hover) { .often-pills .md-pill:hover { background: var(--line); } }
 
 /* Upcoming NEXT event card */
 .ent-next { display: flex; align-items: center; gap: var(--s-3); margin-top: var(--s-5); padding: var(--s-2) var(--s-3); border-radius: 10px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
@@ -72,6 +103,17 @@
 .ent-tools { display: inline-flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
 .ent-tools .md-search input { transition: width .15s ease-out; }
 .ent-tools .md-search input:focus { width: 200px; }
+.ent-tools .btn { max-width: 180px; }
+.ent-filter-l { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container feed (max-width: 520px) {
+  .ent-sec, .ent-bar { margin-top: var(--s-6); }
+  .ent-bar { flex-wrap: wrap; row-gap: var(--s-2); }
+  .ent-bar .md-h { flex: none; }
+  .ent-tools { flex: 1 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+  .ent-tools .md-search { flex: 1 1 140px; min-width: 140px; max-width: none; }
+  .ent-tools .md-search input, .ent-tools .md-search input:focus { flex: 1; min-width: 0; width: 0; }
+  .ent-tools .btn { flex: 0 1 auto; min-width: 0; max-width: min(180px, 100%); }
+}
 
 /* Timeline rows (.row.mrow extends .row from styles.css) */
 .row.mrow .row-hit { min-height: calc(var(--row-h) + var(--s-2)); align-items: center; }

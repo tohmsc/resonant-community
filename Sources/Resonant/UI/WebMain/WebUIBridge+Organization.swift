@@ -294,12 +294,15 @@ extension WebUIBridge {
         let name: String
         let email: String?
         let domain: String?
+        var emails: [String] = []
+        var aliasKeys: [String] = []
         var companyId: String? = nil
         var companyName: String? = nil
         var viaLink: Bool = false
         var isSelf: Bool = false
         let count: Int
         let lastAt: String
+        var mergeSuggestion: VoiceMergeSuggestionDTO? = nil
     }
 
     struct CompanyMemberSummary: Encodable, Equatable {
@@ -499,9 +502,15 @@ extension WebUIBridge {
             if !targetPersonKeys.isEmpty {
                 for person in item.people {
                     let key = person.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if !key.isEmpty, targetPersonKeys.contains(key) { return true }
-                    if let email = OrganizationStore.normalizeEmail(person.email), targetPersonKeys.contains(email) {
-                        return true
+                    if !key.isEmpty {
+                        let canonicalKey = orgStore.canonicalPersonKey(for: key)
+                        if targetPersonKeys.contains(key) || targetPersonKeys.contains(canonicalKey) { return true }
+                    }
+                    if let email = OrganizationStore.normalizeEmail(person.email) {
+                        let canonicalEmail = orgStore.canonicalPersonKey(for: email)
+                        if targetPersonKeys.contains(email) || targetPersonKeys.contains(canonicalEmail) {
+                            return true
+                        }
                     }
                 }
             }
@@ -534,7 +543,8 @@ extension WebUIBridge {
         peopleLimit: Int = 500,
         companyLimit: Int? = nil,
         sidebarOrder: SidebarOrderSnapshot = .default,
-        allItemDates: [String: String] = [:]
+        allItemDates: [String: String] = [:],
+        personMergeSuggestionsByKey: [String: VoiceMergeSuggestionDTO] = [:]
     ) {
         let orgStore = orgStore ?? OrganizationStore(fileURL: nil)
         let meetingItems = snapshot.items.filter { $0.kind == "meeting" }
@@ -674,7 +684,8 @@ extension WebUIBridge {
             limit: peopleLimit,
             mode: sidebarOrder.sort.people,
             customOrder: sidebarOrder.customOrder.people,
-            hidden: hiddenPeople
+            hidden: hiddenPeople,
+            personMergeSuggestionsByKey: personMergeSuggestionsByKey
         )
         snapshot.companies = companies(
             in: snapshot.items,
@@ -695,7 +706,8 @@ extension WebUIBridge {
             orgStore: orgStore,
             limit: Int.max,
             mode: .az,
-            only: hiddenPeople
+            only: hiddenPeople,
+            personMergeSuggestionsByKey: personMergeSuggestionsByKey
         )
         snapshot.hiddenCompanies = hiddenCompanies.isEmpty ? [] : companies(
             in: snapshot.items,
@@ -823,7 +835,7 @@ extension WebUIBridge {
             var domains: [String]
             var name: String
             var count: Int
-            var membersByKey: [String: (person: MeetingPerson, viaLink: Bool, count: Int)]
+            var membersByKey: [String: (person: MeetingPerson, primaryKeyPerson: MeetingPerson?, viaLink: Bool, count: Int)]
             var last: String
             var folderCounts: [String: Int]
             var unfiledCount: Int
@@ -838,26 +850,32 @@ extension WebUIBridge {
         for item in items where item.kind == "meeting" {
             let uniquePeople = Set(item.people)
             var companyIDs: Set<String> = []
-            var membersByCompany: [String: [String: (person: MeetingPerson, viaLink: Bool)]] = [:]
+            var membersByCompany: [String: [String: (person: MeetingPerson, primaryKeyPerson: MeetingPerson?, viaLink: Bool)]] = [:]
             var resolvedByID: [String: OrganizationStore.ResolvedCompany] = [:]
             var genericPeople: [MeetingPerson] = []
             var hasUnlinkedCorporate = false
 
             for p in uniquePeople {
                 if orgStore.isSelf(p, selfEmails: selfEmails) { continue }
-                let hidden = orgStore.isHiddenPerson(key: p.key)
+                let canonicalMemberKey = p.key.isEmpty ? "" : orgStore.canonicalPersonKey(for: p.key)
+                let hidden = orgStore.isHiddenPerson(key: p.key) || (!canonicalMemberKey.isEmpty && orgStore.isHiddenPerson(key: canonicalMemberKey))
                 guard let email = OrganizationStore.normalizeEmail(p.email) else { continue }
                 if let co = companyByEmail[email] {
                     companyIDs.insert(co.id)
                     resolvedByID[co.id] = co
-                    if !hidden && !p.key.isEmpty {
+                    if !hidden && !canonicalMemberKey.isEmpty {
+                        let isPrimaryMatch = OrganizationStore.normalizedPersonKey(p.key) == canonicalMemberKey
                         var byKey = membersByCompany[co.id] ?? [:]
-                        if let existing = byKey[p.key] {
+                        if var existing = byKey[canonicalMemberKey] {
                             if existing.person.name == nil, p.name != nil {
-                                byKey[p.key] = (p, co.viaLink)
+                                existing.person = p
                             }
+                            if isPrimaryMatch, (existing.primaryKeyPerson?.name == nil || p.name != nil) {
+                                existing.primaryKeyPerson = p
+                            }
+                            byKey[canonicalMemberKey] = existing
                         } else {
-                            byKey[p.key] = (p, co.viaLink)
+                            byKey[canonicalMemberKey] = (p, isPrimaryMatch ? p : nil, co.viaLink)
                         }
                         membersByCompany[co.id] = byKey
                     }
@@ -893,9 +911,16 @@ extension WebUIBridge {
                         if entry.person.name == nil, memberInfo.person.name != nil {
                             entry.person = memberInfo.person
                         }
+                        if entry.primaryKeyPerson == nil, let pkPerson = memberInfo.primaryKeyPerson {
+                            entry.primaryKeyPerson = pkPerson
+                        } else if let pkPerson = memberInfo.primaryKeyPerson,
+                                  entry.primaryKeyPerson?.name == nil,
+                                  pkPerson.name != nil {
+                            entry.primaryKeyPerson = pkPerson
+                        }
                         bucket.membersByKey[memberKey] = entry
                     } else {
-                        bucket.membersByKey[memberKey] = (memberInfo.person, memberInfo.viaLink, 1)
+                        bucket.membersByKey[memberKey] = (memberInfo.person, memberInfo.primaryKeyPerson, memberInfo.viaLink, 1)
                     }
                 }
                 if item.date > bucket.last { bucket.last = item.date }
@@ -964,12 +989,15 @@ extension WebUIBridge {
                 guard let norm = OrganizationStore.normalizeEmail(memberEmail) else { continue }
                 let mp = MeetingPerson(name: nil, email: norm)
                 guard !mp.key.isEmpty,
-                      !orgStore.isSelf(mp, selfEmails: selfEmails),
+                      !orgStore.isSelf(mp, selfEmails: selfEmails) else { continue }
+                let canonicalMemberKey = orgStore.canonicalPersonKey(for: mp.key)
+                guard !canonicalMemberKey.isEmpty,
                       !orgStore.isHiddenPerson(key: mp.key),
-                      bucket.membersByKey[mp.key] == nil else { continue }
+                      !orgStore.isHiddenPerson(key: canonicalMemberKey),
+                      bucket.membersByKey[canonicalMemberKey] == nil else { continue }
                 let memberDomain = mp.domain?.lowercased()
                 let viaLink = memberDomain.map { !record.domains.contains($0) } ?? true
-                bucket.membersByKey[mp.key] = (mp, viaLink, 0)
+                bucket.membersByKey[canonicalMemberKey] = (mp, nil, viaLink, 0)
             }
             byCompanyID[record.id] = bucket
         }
@@ -984,13 +1012,33 @@ extension WebUIBridge {
                let fname = liveFolders[topFolder.key] {
                 ruleOffer = RuleOfferDTO(folderId: topFolder.key, folderName: fname, unfiledCount: bucket.unfiledCount)
             }
-            let members = bucket.membersByKey.values
-                .map { entry in
-                    CompanyMemberSummary(
-                        key: entry.person.key,
-                        name: entry.person.displayName,
-                        email: entry.person.email,
-                        domain: entry.person.domain,
+            let members = bucket.membersByKey
+                .map { canonicalKey, entry -> CompanyMemberSummary in
+                    let personRecord = orgStore.personRecord(for: canonicalKey)
+                    let canonicalEmail = OrganizationStore.normalizeEmail(personRecord?.primaryEmail)
+                        ?? (canonicalKey.contains("@") && !canonicalKey.hasPrefix("name:") ? canonicalKey : nil)
+                        ?? OrganizationStore.normalizeEmail(entry.person.email)
+                    let canonicalName: String = {
+                        if let pref = personRecord?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !pref.isEmpty {
+                            return pref
+                        }
+                        if let pkPerson = entry.primaryKeyPerson, pkPerson.name != nil {
+                            return pkPerson.displayName
+                        }
+                        if entry.person.name != nil {
+                            return entry.person.displayName
+                        }
+                        if let canonicalEmail {
+                            return MeetingPerson(name: nil, email: canonicalEmail).displayName
+                        }
+                        return entry.person.displayName
+                    }()
+                    let canonicalDomain = canonicalEmail.flatMap { MeetingPerson(name: nil, email: $0).domain } ?? entry.person.domain
+                    return CompanyMemberSummary(
+                        key: canonicalKey,
+                        name: canonicalName,
+                        email: canonicalEmail ?? entry.person.email,
+                        domain: canonicalDomain,
                         viaLink: entry.viaLink,
                         count: entry.count
                     )
@@ -1060,7 +1108,7 @@ extension WebUIBridge {
         )
     }
 
-    /// Everyone you've met with.
+    /// Everyone you've met with (grouped by merged canonical person identity).
     static func people(
         in items: [Item],
         selfEmails: Set<String>,
@@ -1070,39 +1118,160 @@ extension WebUIBridge {
         mode: SidebarSortMode = .count,
         customOrder: [String] = [],
         hidden: Set<String> = [],
-        only: Set<String>? = nil
+        only: Set<String>? = nil,
+        personMergeSuggestionsByKey: [String: VoiceMergeSuggestionDTO] = [:]
     ) -> [PersonSummary] {
-        var byKey: [String: (person: MeetingPerson, count: Int, last: String)] = [:]
+        struct PersonBucket {
+            let key: String
+            var primaryPerson: MeetingPerson
+            var primaryKeyPerson: MeetingPerson?
+            var preferredName: String?
+            var primaryEmail: String?
+            var emails: Set<String>
+            var aliasKeys: Set<String>
+            var meetingIDs: Set<String>
+            var last: String
+        }
+
+        var byKey: [String: PersonBucket] = [:]
         for item in items where item.kind == "meeting" {
             for p in Set(item.people) where !p.key.isEmpty && !orgStore.isSelf(p, selfEmails: selfEmails) && !orgStore.isHiddenPerson(key: p.key) {
-                if var entry = byKey[p.key] {
-                    entry.count += 1
+                let rawKeyLower = OrganizationStore.normalizedPersonKey(p.key)
+                let canonicalKey = orgStore.canonicalPersonKey(for: rawKeyLower)
+                let personRecord = orgStore.personRecord(for: canonicalKey)
+                let emailNorm = OrganizationStore.normalizeEmail(p.email)
+
+                if var entry = byKey[canonicalKey] {
+                    entry.meetingIDs.insert(item.id)
                     if item.date > entry.last { entry.last = item.date }
-                    if entry.person.name == nil, p.name != nil { entry.person = p }
-                    byKey[p.key] = entry
+                    if rawKeyLower == canonicalKey {
+                        if entry.primaryKeyPerson == nil || (entry.primaryKeyPerson?.name == nil && p.name != nil) {
+                            entry.primaryKeyPerson = p
+                        }
+                    }
+                    if entry.primaryPerson.name == nil, p.name != nil {
+                        entry.primaryPerson = p
+                    }
+                    if rawKeyLower != canonicalKey {
+                        entry.aliasKeys.insert(rawKeyLower)
+                    }
+                    if let emailNorm {
+                        entry.emails.insert(emailNorm)
+                        if rawKeyLower == canonicalKey && entry.primaryEmail == nil {
+                            entry.primaryEmail = emailNorm
+                        }
+                    }
+                    byKey[canonicalKey] = entry
                 } else {
-                    byKey[p.key] = (p, 1, item.date)
+                    var emails = Set<String>()
+                    if let emailNorm { emails.insert(emailNorm) }
+                    if let recEmail = personRecord?.primaryEmail?.lowercased(), !recEmail.isEmpty {
+                        emails.insert(recEmail)
+                    }
+                    var aliases = Set<String>()
+                    if rawKeyLower != canonicalKey {
+                        aliases.insert(rawKeyLower)
+                    }
+                    if let personRecord {
+                        for alias in personRecord.aliasKeys {
+                            let clean = OrganizationStore.normalizedPersonKey(alias)
+                            if !clean.isEmpty && clean != canonicalKey {
+                                aliases.insert(clean)
+                                if clean.contains("@") && !clean.hasPrefix("name:") {
+                                    emails.insert(clean)
+                                }
+                            }
+                        }
+                    }
+                    let normalizedRecordPrimary = OrganizationStore.normalizeEmail(personRecord?.primaryEmail)
+                    let aliasVariants = Set(aliases.flatMap { OrganizationStore.personKeyVariants(for: $0) })
+                    let recordPrimaryEmail = normalizedRecordPrimary.flatMap {
+                        aliasVariants.contains($0) ? nil : $0
+                    }
+                    let effectivePrimaryEmail = recordPrimaryEmail
+                        ?? ((canonicalKey.contains("@") && !canonicalKey.hasPrefix("name:"))
+                            ? canonicalKey
+                            : (rawKeyLower == canonicalKey ? emailNorm : nil))
+                    byKey[canonicalKey] = PersonBucket(
+                        key: canonicalKey,
+                        primaryPerson: p,
+                        primaryKeyPerson: rawKeyLower == canonicalKey ? p : nil,
+                        preferredName: personRecord?.displayName,
+                        primaryEmail: effectivePrimaryEmail,
+                        emails: emails,
+                        aliasKeys: aliases,
+                        meetingIDs: [item.id],
+                        last: item.date
+                    )
                 }
             }
         }
-        let hiddenLower = Set(hidden.map { $0.lowercased() })
-        let onlyLower = only.map { Set($0.map { $0.lowercased() }) }
+        let hiddenLower = Set(hidden.flatMap { OrganizationStore.personKeyVariants(for: $0) })
+        let onlyLower = only.map { Set($0.flatMap { OrganizationStore.personKeyVariants(for: $0) }) }
         let summaries = byKey.values.compactMap { entry -> PersonSummary? in
-            let keyLower = entry.person.key.lowercased()
-            if hiddenLower.contains(keyLower) { return nil }
-            if let onlyLower, !onlyLower.contains(keyLower) { return nil }
-            let email = OrganizationStore.normalizeEmail(entry.person.email)
-            let resolved = email.flatMap { companyByEmail[$0] }
+            let allKeysForEntry = Set(OrganizationStore.personKeyVariants(for: entry.key))
+                .union(entry.aliasKeys.flatMap { OrganizationStore.personKeyVariants(for: $0) })
+                .union(entry.emails)
+            if !allKeysForEntry.isDisjoint(with: hiddenLower) { return nil }
+            if let onlyLower, allKeysForEntry.isDisjoint(with: onlyLower) { return nil }
+
+            let primaryEmail = entry.primaryEmail ?? entry.primaryKeyPerson?.email ?? entry.emails.sorted().first
+            let emailNorm = OrganizationStore.normalizeEmail(primaryEmail)
+            let resolved = emailNorm.flatMap { companyByEmail[$0] }
+                ?? entry.emails.sorted().compactMap { companyByEmail[$0] }.first
+            let orderedEmails: [String] = {
+                var list: [String] = []
+                if let emailNorm { list.append(emailNorm) }
+                for other in entry.emails.sorted() where other != emailNorm {
+                    list.append(other)
+                }
+                return list
+            }()
+            let displayName: String = {
+                if let pref = entry.preferredName?.trimmingCharacters(in: .whitespacesAndNewlines), !pref.isEmpty {
+                    return pref
+                }
+                if let primaryKeyPerson = entry.primaryKeyPerson, primaryKeyPerson.name != nil {
+                    return primaryKeyPerson.displayName
+                }
+                if entry.primaryPerson.name != nil {
+                    return entry.primaryPerson.displayName
+                }
+                if let emailNorm {
+                    return MeetingPerson(name: nil, email: emailNorm).displayName
+                }
+                return entry.primaryPerson.displayName
+            }()
+            let domain = emailNorm.flatMap { MeetingPerson(name: nil, email: $0).domain } ?? entry.primaryPerson.domain
+            let suggestion: VoiceMergeSuggestionDTO? = {
+                for variant in OrganizationStore.personKeyVariants(for: entry.key) {
+                    if let direct = personMergeSuggestionsByKey[variant] {
+                        return direct
+                    }
+                }
+                for aliasKey in entry.aliasKeys.sorted() {
+                    for variant in OrganizationStore.personKeyVariants(for: aliasKey) {
+                        if let aliasMatch = personMergeSuggestionsByKey[variant] {
+                            return aliasMatch
+                        }
+                    }
+                }
+                return entry.emails.compactMap { personMergeSuggestionsByKey[$0] }.first
+            }()
+
             return PersonSummary(
-                key: entry.person.key,
-                name: entry.person.displayName,
-                email: entry.person.email,
-                domain: entry.person.domain,
+                key: entry.key,
+                name: displayName,
+                email: primaryEmail,
+                domain: domain,
+                emails: orderedEmails,
+                aliasKeys: entry.aliasKeys.sorted(),
                 companyId: resolved?.id,
                 companyName: resolved?.name,
                 viaLink: resolved?.viaLink ?? false,
-                count: entry.count,
-                lastAt: entry.last
+                count: entry.meetingIDs.count,
+                lastAt: entry.last,
+                mergeSuggestion: suggestion
             )
         }
         return sortSidebarItems(
@@ -1137,11 +1306,100 @@ extension WebUIBridge {
         let tags: [String]
     }
 
+    struct OrgMergePeopleResult: Encodable {
+        let ok: Bool
+        var primaryKey: String? = nil
+        var mergedKeys: [String] = []
+        var consumedKeys: [String] = []
+        var undoToken: String? = nil
+    }
+
+    struct OrgUndoMergePeopleResult: Encodable {
+        let ok: Bool
+        let primaryKey: String?
+        let restored: Bool
+    }
+
+    struct OrgUnmergePersonAliasResult: Encodable {
+        let ok: Bool
+        let changed: Bool
+    }
+
+    private struct MergePeopleParams: Decodable {
+        var primaryKey: String
+        var sourceKeys: [String]
+        var displayName: String?
+        var rejectedKeys: [String]?
+    }
+
+    private struct UndoMergePeopleParams: Decodable {
+        var undoToken: String
+    }
+
+    private struct UnmergePersonAliasParams: Decodable {
+        var primaryKey: String
+        var aliasKey: String
+    }
+
+    private struct DismissPersonMergeParams: Decodable {
+        var keys: [String]
+    }
+
     func handleOrganization(method: String, params: [String: Any]) async throws -> any Encodable {
         let appState = try requireAppState()
         await appState.localMeetingSyncManager.ensureIdentityHydrated()
         if method == RPCMethod.orgAutoTag.rawValue {
             return try handleAutoTag(params: params, appState: appState)
+        }
+        switch method {
+        case RPCMethod.orgMergePeople.rawValue:
+            let p = try BridgeParams.decode(MergePeopleParams.self, from: params)
+            let outcome = try await appState.mergePersonIdentities(
+                primaryKey: p.primaryKey,
+                sourceKeys: p.sourceKeys,
+                displayName: p.displayName,
+                rejectedKeys: p.rejectedKeys ?? []
+            )
+            push("voice.enrollState", payload: voiceStatusSnapshot(appState: appState))
+            push("feed.changed", payload: nil)
+            return OrgMergePeopleResult(
+                ok: true,
+                primaryKey: outcome.primaryKey,
+                mergedKeys: outcome.mergedKeys,
+                consumedKeys: outcome.consumedKeys,
+                undoToken: outcome.undoToken
+            )
+
+        case RPCMethod.orgUndoMergePeople.rawValue:
+            let p = try BridgeParams.decode(UndoMergePeopleParams.self, from: params)
+            let outcome = try await appState.undoPersonMerge(undoToken: p.undoToken)
+            push("voice.enrollState", payload: voiceStatusSnapshot(appState: appState))
+            push("feed.changed", payload: nil)
+            return OrgUndoMergePeopleResult(
+                ok: true,
+                primaryKey: outcome.primaryKey,
+                restored: outcome.restored
+            )
+
+        case RPCMethod.orgUnmergePersonAlias.rawValue:
+            let p = try BridgeParams.decode(UnmergePersonAliasParams.self, from: params)
+            let changed = try await appState.unmergePersonAlias(
+                primaryKey: p.primaryKey,
+                aliasKey: p.aliasKey
+            )
+            push("voice.enrollState", payload: voiceStatusSnapshot(appState: appState))
+            push("feed.changed", payload: nil)
+            return OrgUnmergePersonAliasResult(ok: true, changed: changed)
+
+        case RPCMethod.orgDismissPersonMerge.rawValue:
+            let p = try BridgeParams.decode(DismissPersonMergeParams.self, from: params)
+            try await appState.dismissPersonMergeSuggestion(keys: p.keys)
+            push("voice.enrollState", payload: voiceStatusSnapshot(appState: appState))
+            push("feed.changed", payload: nil)
+            return OrgMergePeopleResult(ok: true)
+
+        default:
+            break
         }
         let detectedSelfEmails: Set<String>
         if method == RPCMethod.orgSetEntityRule.rawValue && params["applyToExisting"] != nil {

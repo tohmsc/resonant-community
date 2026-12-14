@@ -288,6 +288,20 @@ class RepoInvariantsTests(unittest.TestCase):
             self._clip_fixture(root)
             self.assertEqual(invariants.check_indicator_clips(root), [])
 
+    def test_indicator_clip_source_hash_ignores_crlf_checkouts(self) -> None:
+        clipsource = invariants._indicator_clipsource()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._clip_fixture(root)
+            source = root / clipsource.SOURCE_FILES[0]
+            lf = source.read_bytes().replace(b"\r\n", b"\n") + b"struct Pill {}\nlet x = 1\n"
+            source.write_bytes(lf)
+            lf_digest = clipsource.source_hash(root)
+            source.write_bytes(lf.replace(b"\n", b"\r\n"))  # what core.autocrlf=true checks out on Windows
+            self.assertEqual(clipsource.source_hash(root), lf_digest)
+            source.write_bytes(lf + b"// real change\n")
+            self.assertNotEqual(clipsource.source_hash(root), lf_digest)
+
     def test_rejects_indicator_clip_drift_budgets_inlining_and_stale_sources(self) -> None:
         clipsource = invariants._indicator_clipsource()
         with tempfile.TemporaryDirectory() as tmp:

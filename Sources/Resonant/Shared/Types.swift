@@ -521,7 +521,12 @@ struct TranscriptionResult: Sendable {
     let styleApplicationProvenance: StyleApplicationProvenance
     let recordingURL: URL?
     let selectedText: String?
+    let rawSelectedText: String?
     let selectedRange: SelectionRange?
+
+    var exactSelectedText: String? {
+        rawSelectedText ?? selectedText
+    }
     let targetApp: String?
     let targetBundleId: String?
     let windowTitle: String?
@@ -557,6 +562,7 @@ struct TranscriptionResult: Sendable {
         styleApplicationProvenance: StyleApplicationProvenance = .none,
         recordingURL: URL?,
         selectedText: String?,
+        rawSelectedText: String? = nil,
         selectedRange: SelectionRange?,
         targetApp: String?,
         targetBundleId: String?,
@@ -585,6 +591,7 @@ struct TranscriptionResult: Sendable {
         self.styleApplicationProvenance = styleApplicationProvenance
         self.recordingURL = recordingURL
         self.selectedText = selectedText
+        self.rawSelectedText = rawSelectedText
         self.selectedRange = selectedRange
         self.targetApp = targetApp
         self.targetBundleId = targetBundleId

@@ -425,8 +425,10 @@ final class CohereTranscribe2AdapterTests: XCTestCase {
         )
         let meetingByID = Dictionary(uniqueKeysWithValues: snapshot.meeting.map { ($0.id, $0) })
         XCTAssertEqual(meetingByID["cohere2Nano"]?.sharesMemory, true)
+        XCTAssertEqual(meetingByID["cohere2Nano"]?.isDefault, true)
         XCTAssertEqual(meetingByID["cohere2"]?.sharesMemory, true)
         XCTAssertEqual(meetingByID["parakeet"]?.sharesMemory, true)
+        XCTAssertEqual(meetingByID["parakeet"]?.isDefault, false)
         XCTAssertEqual(meetingByID["qwen3"]?.sharesMemory, false)
 
         #if arch(arm64)
@@ -649,5 +651,69 @@ final class CohereTranscribe2AdapterTests: XCTestCase {
         XCTAssertTrue(CohereTranscribe2Adapter(variant: .large).preservesVerifiedDownloadOnLoadTimeout)
         XCTAssertTrue(CohereTranscribeAdapter(variant: .transcribe2NanoANE).preservesVerifiedDownloadOnLoadTimeout)
         XCTAssertFalse(CohereTranscribeAdapter(variant: .march2026).preservesVerifiedDownloadOnLoadTimeout)
+    }
+
+    func testResolvedCPUThreadCountPrefersPerfLevel0AndClamps() {
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedCPUThreadCount(
+                perfLevel0PhysicalCores: 4,
+                physicalCores: 8,
+                activeProcessorCount: 8
+            ),
+            4
+        )
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedCPUThreadCount(
+                perfLevel0PhysicalCores: nil,
+                physicalCores: 6,
+                activeProcessorCount: 12
+            ),
+            6
+        )
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedCPUThreadCount(
+                perfLevel0PhysicalCores: 0,
+                physicalCores: nil,
+                activeProcessorCount: 12
+            ),
+            8
+        )
+        XCTAssertEqual(
+            CohereTranscribe2Adapter.resolvedCPUThreadCount(
+                perfLevel0PhysicalCores: nil,
+                physicalCores: nil,
+                activeProcessorCount: 0
+            ),
+            1
+        )
+        XCTAssertTrue((1...8).contains(CohereTranscribe2Adapter.optimalCPUThreadCount()))
+    }
+
+    func testIsSilentAudioRejectsSilenceAndPreservesQuietSpeech() {
+        XCTAssertTrue(CohereTranscribe2Adapter.isSilentAudio([]))
+        XCTAssertTrue(CohereTranscribe2Adapter.isSilentAudio([Float](repeating: 0, count: 32_000)))
+        XCTAssertTrue(CohereTranscribe2Adapter.isSilentAudio([Float](repeating: 1e-4, count: 16_000)))
+        XCTAssertTrue(CohereTranscribe2Adapter.isSilentAudio([Float](repeating: 0, count: 160)))
+        XCTAssertFalse(CohereTranscribe2Adapter.isSilentAudio([Float](repeating: 0.002, count: 160)))
+
+        var singleSampleClick = [Float](repeating: 0, count: 32_000)
+        singleSampleClick[8_000] = 0.002
+        XCTAssertTrue(CohereTranscribe2Adapter.isSilentAudio(singleSampleClick))
+
+        var loudSingleClick = [Float](repeating: 0, count: 32_000)
+        loudSingleClick[8_000] = 0.5
+        XCTAssertTrue(CohereTranscribe2Adapter.isSilentAudio(loudSingleClick))
+
+        var longQuietBurst = [Float](repeating: 0, count: 160_000)
+        for index in 40_000..<41_600 {
+            longQuietBurst[index] = 0.002
+        }
+        XCTAssertFalse(CohereTranscribe2Adapter.isSilentAudio(longQuietBurst))
+
+        var trailingQuietBurst = [Float](repeating: 0, count: 32_100)
+        for index in (trailingQuietBurst.count - 320)..<trailingQuietBurst.count {
+            trailingQuietBurst[index] = 0.002
+        }
+        XCTAssertFalse(CohereTranscribe2Adapter.isSilentAudio(trailingQuietBurst))
     }
 }

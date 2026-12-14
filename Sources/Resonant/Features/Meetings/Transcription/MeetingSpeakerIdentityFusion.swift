@@ -263,6 +263,9 @@ enum MeetingSpeakerIdentityFusion {
         var voiceprintByKey: [String: MeetingVoiceprintVault.SpeakerVoiceprint] = [:]
         for vp in storedVoiceprints {
             voiceprintByKey[vp.personKey] = vp
+            for aliasKey in vp.allPersonKeys {
+                voiceprintByKey[aliasKey] = voiceprintByKey[aliasKey] ?? vp
+            }
             let lowerName = vp.displayName.lowercased()
             if voiceprintByLowerName.index(forKey: lowerName) == nil {
                 voiceprintByLowerName[lowerName] = vp
@@ -273,6 +276,9 @@ enum MeetingSpeakerIdentityFusion {
 
         func canonicalVoiceprint(for candidate: MeetingVoiceprintVault.CandidatePerson) -> MeetingVoiceprintVault.SpeakerVoiceprint? {
             if let direct = voiceprintByKey[candidate.personKey] { return direct }
+            if let email = candidate.email?.lowercased(), let byEmail = voiceprintByKey[email] {
+                return byEmail
+            }
             let lowerName = candidate.displayName.lowercased()
             if let byName = voiceprintByKey["name:\(lowerName)"] { return byName }
             if let entry = voiceprintByLowerName[lowerName], let unique = entry { return unique }
@@ -446,8 +452,7 @@ enum MeetingSpeakerIdentityFusion {
         }
         let targetName = candidate.displayName.lowercased()
         for other in storedVoiceprints {
-            let isSame = other.personKey == candidate.personKey
-                || (candidate.email != nil && other.email?.lowercased() == candidate.email?.lowercased())
+            let isSame = other.matches(candidate: candidate)
                 || (candidate.email == nil && other.displayName.lowercased() == targetName)
             guard !isSame else { continue }
             if MeetingVoiceprintVault.similarity(embedding: normalized, to: other)

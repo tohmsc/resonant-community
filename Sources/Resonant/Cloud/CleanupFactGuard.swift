@@ -10,9 +10,7 @@ enum CleanupFactGuard {
         result: String,
         forbiddenContextTerms: [String] = []
     ) -> String? {
-        if introducesURLOrDomain(original: original, result: result) {
-            return "url-inserted"
-        }
+        if introducesURLOrDomain(original: original, result: result) { return "url-inserted" }
         if !forbiddenContextTerms.isEmpty,
            introducesUnspokenContextEntity(
                original: original,
@@ -21,15 +19,11 @@ enum CleanupFactGuard {
            ) {
             return "context-entity-inserted"
         }
-        if introducesNumber(original: original, result: result) {
-            return "number-changed"
+        if let numericDrift = numberOrCurrencyRejectionReason(original: original, result: result) {
+            return numericDrift
         }
-        if dropsOnlyNegation(original: original, result: result) {
-            return "negation-dropped"
-        }
-        if splitsName(original: original, result: result) {
-            return "name-split"
-        }
+        if dropsOnlyNegation(original: original, result: result) { return "negation-dropped" }
+        if splitsName(original: original, result: result) { return "name-split" }
         return nil
     }
 

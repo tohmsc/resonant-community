@@ -221,10 +221,36 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/App/AppState+PersonMerges.swift": {
+      "lines": 823,
+      "branches": 105,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/App/AppState+RunawayGuard.swift": {
+      "lines": 1483,
+      "branches": 238,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/App/AppState.swift": {
-      "lines": 19438,
-      "branches": 3383,
-      "try_optional": 57,
+      "lines": 19828,
+      "branches": 3440,
+      "try_optional": 56,
       "unchecked_sendable": 0,
       "for_testing": 86,
       "optional_bool": 17,
@@ -520,8 +546,21 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/Cloud/CleanupFactGuard+Currency.swift": {
+      "lines": 1210,
+      "branches": 197,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/Cloud/CleanupFactGuard.swift": {
-      "lines": 439,
+      "lines": 433,
       "branches": 74,
       "try_optional": 1,
       "unchecked_sendable": 0,
@@ -534,12 +573,12 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Cloud/CloudBackupClient.swift": {
-      "lines": 314,
+      "lines": 341,
       "branches": 27,
       "try_optional": 1,
       "unchecked_sendable": 0,
       "for_testing": 0,
-      "optional_bool": 2,
+      "optional_bool": 3,
       "chained_nil_coalescing": 0,
       "string_any_dict": 0,
       "force_cast": 0,
@@ -573,7 +612,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Cloud/CloudProcessingSupport.swift": {
-      "lines": 4529,
+      "lines": 4527,
       "branches": 639,
       "try_optional": 13,
       "unchecked_sendable": 0,
@@ -950,8 +989,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Dictation/AudioRecorder.swift": {
-      "lines": 1860,
-      "branches": 305,
+      "lines": 1879,
+      "branches": 308,
       "try_optional": 10,
       "unchecked_sendable": 3,
       "for_testing": 0,
@@ -1015,8 +1054,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Dictation/DictationCaptureSink.swift": {
-      "lines": 871,
-      "branches": 133,
+      "lines": 912,
+      "branches": 142,
       "try_optional": 4,
       "unchecked_sendable": 1,
       "for_testing": 5,
@@ -1080,9 +1119,9 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Dictation/DictationManager.swift": {
-      "lines": 1270,
-      "branches": 183,
-      "try_optional": 7,
+      "lines": 1279,
+      "branches": 178,
+      "try_optional": 4,
       "unchecked_sendable": 0,
       "for_testing": 2,
       "optional_bool": 0,
@@ -1157,9 +1196,35 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/Dictation/DictationQuietSpeechRecovery.swift": {
+      "lines": 447,
+      "branches": 54,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/Dictation/DictationRestartThrottlePolicy.swift": {
       "lines": 63,
       "branches": 4,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Dictation/DictationRunawayGuard.swift": {
+      "lines": 497,
+      "branches": 78,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -1184,8 +1249,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Dictation/DictationStreaming.swift": {
-      "lines": 270,
-      "branches": 63,
+      "lines": 274,
+      "branches": 64,
       "try_optional": 0,
       "unchecked_sendable": 1,
       "for_testing": 0,
@@ -1275,8 +1340,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/AI/AIEngineService.swift": {
-      "lines": 1349,
-      "branches": 297,
+      "lines": 1640,
+      "branches": 345,
       "try_optional": 4,
       "unchecked_sendable": 0,
       "for_testing": 1,
@@ -1613,7 +1678,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/HotMic/HotMicManager.swift": {
-      "lines": 660,
+      "lines": 644,
       "branches": 117,
       "try_optional": 6,
       "unchecked_sendable": 0,
@@ -1794,6 +1859,19 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/Features/MCP/MCPHTTPServer.swift": {
+      "lines": 1220,
+      "branches": 221,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/Features/MCP/MCPManager.swift": {
       "lines": 888,
       "branches": 159,
@@ -1803,6 +1881,19 @@
       "optional_bool": 0,
       "chained_nil_coalescing": 4,
       "string_any_dict": 21,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/MCP/MCPOAuth.swift": {
+      "lines": 1007,
+      "branches": 163,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
       "force_cast": 0,
       "force_try": 0,
       "review_round_comments": 0
@@ -1841,6 +1932,19 @@
       "for_testing": 0,
       "optional_bool": 0,
       "chained_nil_coalescing": 5,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/MCP/MCPTunnelManager.swift": {
+      "lines": 952,
+      "branches": 153,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
       "string_any_dict": 0,
       "force_cast": 0,
       "force_try": 0,
@@ -2055,7 +2159,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Intelligence/AppleFoundationModelProvider.swift": {
-      "lines": 239,
+      "lines": 240,
       "branches": 33,
       "try_optional": 0,
       "unchecked_sendable": 1,
@@ -2068,8 +2172,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Intelligence/LocalMeetingNoteSynthesizer.swift": {
-      "lines": 894,
-      "branches": 106,
+      "lines": 848,
+      "branches": 104,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2081,8 +2185,21 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Intelligence/LocalMeetingQAEngine.swift": {
-      "lines": 322,
-      "branches": 61,
+      "lines": 408,
+      "branches": 77,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/Intelligence/MeetingActionItemExtractor.swift": {
+      "lines": 1235,
+      "branches": 186,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2107,8 +2224,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Intelligence/MeetingIntelligenceService.swift": {
-      "lines": 708,
-      "branches": 83,
+      "lines": 784,
+      "branches": 85,
       "try_optional": 2,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2133,8 +2250,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingActiveSpeakerObserver.swift": {
-      "lines": 620,
-      "branches": 103,
+      "lines": 789,
+      "branches": 126,
       "try_optional": 1,
       "unchecked_sendable": 1,
       "for_testing": 0,
@@ -2146,8 +2263,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingAudioSignalSource.swift": {
-      "lines": 693,
-      "branches": 70,
+      "lines": 709,
+      "branches": 71,
       "try_optional": 0,
       "unchecked_sendable": 1,
       "for_testing": 0,
@@ -2159,8 +2276,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingAutoStopEvaluator.swift": {
-      "lines": 278,
-      "branches": 73,
+      "lines": 382,
+      "branches": 93,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2172,7 +2289,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingAutoStopShadowTracker.swift": {
-      "lines": 274,
+      "lines": 287,
       "branches": 47,
       "try_optional": 0,
       "unchecked_sendable": 0,
@@ -2250,8 +2367,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingContextDetector.swift": {
-      "lines": 2526,
-      "branches": 529,
+      "lines": 2841,
+      "branches": 588,
       "try_optional": 4,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2263,7 +2380,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingContinuationSupport.swift": {
-      "lines": 768,
+      "lines": 777,
       "branches": 99,
       "try_optional": 0,
       "unchecked_sendable": 0,
@@ -2275,10 +2392,36 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/Features/Meetings/MeetingExternalCommitCoordinator.swift": {
+      "lines": 80,
+      "branches": 6,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/Features/Meetings/MeetingListSupport.swift": {
       "lines": 89,
       "branches": 9,
       "try_optional": 1,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/MeetingNetworkDropMonitor.swift": {
+      "lines": 74,
+      "branches": 9,
+      "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
       "optional_bool": 0,
@@ -2315,8 +2458,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingRecorderManager.swift": {
-      "lines": 3073,
-      "branches": 431,
+      "lines": 3196,
+      "branches": 441,
       "try_optional": 18,
       "unchecked_sendable": 3,
       "for_testing": 31,
@@ -2353,9 +2496,22 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/Features/Meetings/MeetingTranscriptClosureDetector.swift": {
+      "lines": 188,
+      "branches": 22,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/Features/Meetings/MeetingTranscriptSupport.swift": {
-      "lines": 667,
-      "branches": 137,
+      "lines": 724,
+      "branches": 146,
       "try_optional": 1,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2367,8 +2523,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingWebhookOutbox.swift": {
-      "lines": 276,
-      "branches": 30,
+      "lines": 292,
+      "branches": 31,
       "try_optional": 2,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2380,7 +2536,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/MeetingWebhookSender.swift": {
-      "lines": 593,
+      "lines": 605,
       "branches": 62,
       "try_optional": 1,
       "unchecked_sendable": 0,
@@ -2406,8 +2562,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Models/MeetingMarkdownExporter.swift": {
-      "lines": 433,
-      "branches": 67,
+      "lines": 442,
+      "branches": 69,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2419,7 +2575,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Models/MeetingModels.swift": {
-      "lines": 518,
+      "lines": 521,
       "branches": 81,
       "try_optional": 0,
       "unchecked_sendable": 0,
@@ -2445,8 +2601,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Models/MeetingRichExportBuilder.swift": {
-      "lines": 517,
-      "branches": 77,
+      "lines": 527,
+      "branches": 79,
       "try_optional": 3,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2510,9 +2666,48 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/PeopleDirectory.swift": {
-      "lines": 656,
-      "branches": 97,
+      "lines": 905,
+      "branches": 145,
       "try_optional": 13,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/ScreenContext/MeetingScreenContextAnalyzer.swift": {
+      "lines": 954,
+      "branches": 145,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/ScreenContext/MeetingScreenContextModels.swift": {
+      "lines": 359,
+      "branches": 75,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/ScreenContext/MeetingScreenContextObserver.swift": {
+      "lines": 845,
+      "branches": 162,
+      "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
       "optional_bool": 0,
@@ -2718,8 +2913,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/Transcription/MeetingSpeakerIdentityFusion.swift": {
-      "lines": 593,
-      "branches": 93,
+      "lines": 598,
+      "branches": 95,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2848,10 +3043,62 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Meetings/VoiceProfile/MeetingVoiceprintVault.swift": {
-      "lines": 1217,
-      "branches": 229,
+      "lines": 2776,
+      "branches": 498,
       "try_optional": 12,
       "unchecked_sendable": 2,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 2,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/VoiceProfile/VoiceprintIdentityMatcher+Clustering.swift": {
+      "lines": 207,
+      "branches": 42,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/VoiceProfile/VoiceprintIdentityMatcher.swift": {
+      "lines": 1321,
+      "branches": 153,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/VoiceProfile/VoiceprintLexicalMatcher.swift": {
+      "lines": 263,
+      "branches": 54,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Features/Meetings/VoiceProfile/VoiceprintSuggestionService.swift": {
+      "lines": 753,
+      "branches": 75,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
       "for_testing": 0,
       "optional_bool": 0,
       "chained_nil_coalescing": 1,
@@ -2926,8 +3173,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Memory/MemoryIdentityResolver.swift": {
-      "lines": 1655,
-      "branches": 232,
+      "lines": 1686,
+      "branches": 241,
       "try_optional": 1,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -2939,8 +3186,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Memory/MemoryOverridesStore.swift": {
-      "lines": 165,
-      "branches": 18,
+      "lines": 214,
+      "branches": 23,
       "try_optional": 2,
       "unchecked_sendable": 1,
       "for_testing": 0,
@@ -3082,7 +3329,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Organization/MeetingAutoFiler.swift": {
-      "lines": 285,
+      "lines": 298,
       "branches": 48,
       "try_optional": 1,
       "unchecked_sendable": 0,
@@ -3095,8 +3342,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Organization/OrganizationStore.swift": {
-      "lines": 1646,
-      "branches": 342,
+      "lines": 2202,
+      "branches": 438,
       "try_optional": 3,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -3121,8 +3368,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Features/Organization/SidebarOrderStore.swift": {
-      "lines": 495,
-      "branches": 125,
+      "lines": 526,
+      "branches": 133,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -3745,7 +3992,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Indicators/VisualizationAdapters.swift": {
-      "lines": 445,
+      "lines": 444,
       "branches": 58,
       "try_optional": 0,
       "unchecked_sendable": 0,
@@ -4005,13 +4252,13 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Input/PasteManager.swift": {
-      "lines": 5188,
-      "branches": 807,
+      "lines": 5592,
+      "branches": 849,
       "try_optional": 6,
       "unchecked_sendable": 0,
       "for_testing": 1,
       "optional_bool": 0,
-      "chained_nil_coalescing": 6,
+      "chained_nil_coalescing": 7,
       "string_any_dict": 0,
       "force_cast": 2,
       "force_try": 1,
@@ -4030,6 +4277,19 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/Input/SelectionReplacementSafety.swift": {
+      "lines": 87,
+      "branches": 9,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/Input/SmartInsertionSpacing.swift": {
       "lines": 308,
       "branches": 59,
@@ -4044,8 +4304,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Models/CohereTranscribe2Adapter.swift": {
-      "lines": 1660,
-      "branches": 268,
+      "lines": 1746,
+      "branches": 283,
       "try_optional": 1,
       "unchecked_sendable": 3,
       "for_testing": 0,
@@ -4070,8 +4330,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Models/FluidAudioAdapter.swift": {
-      "lines": 687,
-      "branches": 106,
+      "lines": 676,
+      "branches": 103,
       "try_optional": 3,
       "unchecked_sendable": 1,
       "for_testing": 0,
@@ -4226,7 +4486,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Models/Qwen3/Qwen3AsrConfig.swift": {
-      "lines": 164,
+      "lines": 160,
       "branches": 63,
       "try_optional": 0,
       "unchecked_sendable": 0,
@@ -4239,8 +4499,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Models/Qwen3/Qwen3AsrManager.swift": {
-      "lines": 582,
-      "branches": 30,
+      "lines": 522,
+      "branches": 29,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -4252,9 +4512,22 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Models/Qwen3/Qwen3AsrModels.swift": {
-      "lines": 324,
-      "branches": 41,
+      "lines": 315,
+      "branches": 39,
       "try_optional": 2,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
+    "Sources/Resonant/Models/Qwen3/Qwen3AsrPromptBuilder.swift": {
+      "lines": 79,
+      "branches": 7,
+      "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
       "optional_bool": 0,
@@ -4304,7 +4577,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Models/Qwen3AudioAdapter.swift": {
-      "lines": 132,
+      "lines": 130,
       "branches": 10,
       "try_optional": 1,
       "unchecked_sendable": 1,
@@ -4434,8 +4707,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/BottomDictationPill.swift": {
-      "lines": 4969,
-      "branches": 718,
+      "lines": 4926,
+      "branches": 712,
       "try_optional": 2,
       "unchecked_sendable": 0,
       "for_testing": 9,
@@ -4486,7 +4759,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/CursorPasteHintController.swift": {
-      "lines": 843,
+      "lines": 849,
       "branches": 75,
       "try_optional": 3,
       "unchecked_sendable": 0,
@@ -4720,7 +4993,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/MicroDictationIndicatorController.swift": {
-      "lines": 1344,
+      "lines": 1343,
       "branches": 244,
       "try_optional": 4,
       "unchecked_sendable": 0,
@@ -4811,8 +5084,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Notch/NotchCoordinator.swift": {
-      "lines": 1292,
-      "branches": 303,
+      "lines": 1289,
+      "branches": 301,
       "try_optional": 5,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -5110,8 +5383,8 @@
       "review_round_comments": 2
     },
     "Sources/Resonant/Persistence/Models.swift": {
-      "lines": 648,
-      "branches": 38,
+      "lines": 660,
+      "branches": 39,
       "try_optional": 10,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -5188,7 +5461,7 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Settings/SettingsManager.swift": {
-      "lines": 2996,
+      "lines": 3083,
       "branches": 288,
       "try_optional": 5,
       "unchecked_sendable": 2,
@@ -5253,8 +5526,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Shared/Types.swift": {
-      "lines": 725,
-      "branches": 174,
+      "lines": 732,
+      "branches": 175,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -5435,8 +5708,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Support/SupportDiagnostics.swift": {
-      "lines": 409,
-      "branches": 55,
+      "lines": 509,
+      "branches": 64,
       "try_optional": 1,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -5444,7 +5717,7 @@
       "chained_nil_coalescing": 0,
       "string_any_dict": 0,
       "force_cast": 0,
-      "force_try": 5,
+      "force_try": 7,
       "review_round_comments": 0
     },
     "Sources/Resonant/Support/SystemLoadMonitor.swift": {
@@ -5474,8 +5747,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/Support/TextInputTargetProfile.swift": {
-      "lines": 306,
-      "branches": 61,
+      "lines": 336,
+      "branches": 53,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6085,8 +6358,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge+Ask.swift": {
-      "lines": 217,
-      "branches": 30,
+      "lines": 251,
+      "branches": 34,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6124,12 +6397,12 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge+CloudBackup.swift": {
-      "lines": 224,
-      "branches": 28,
+      "lines": 237,
+      "branches": 30,
       "try_optional": 0,
       "unchecked_sendable": 0,
       "for_testing": 0,
-      "optional_bool": 0,
+      "optional_bool": 1,
       "chained_nil_coalescing": 0,
       "string_any_dict": 2,
       "force_cast": 0,
@@ -6137,8 +6410,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge+HomeAndFeed.swift": {
-      "lines": 959,
-      "branches": 141,
+      "lines": 982,
+      "branches": 143,
       "try_optional": 20,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6176,8 +6449,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge+MeetingDetail.swift": {
-      "lines": 1021,
-      "branches": 157,
+      "lines": 1078,
+      "branches": 170,
       "try_optional": 3,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6189,8 +6462,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge+Meetings.swift": {
-      "lines": 738,
-      "branches": 119,
+      "lines": 816,
+      "branches": 130,
       "try_optional": 2,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6202,8 +6475,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge+Models.swift": {
-      "lines": 702,
-      "branches": 116,
+      "lines": 708,
+      "branches": 117,
       "try_optional": 1,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6228,13 +6501,13 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge+Organization.swift": {
-      "lines": 2097,
-      "branches": 413,
+      "lines": 2355,
+      "branches": 458,
       "try_optional": 1,
       "unchecked_sendable": 0,
       "for_testing": 0,
       "optional_bool": 2,
-      "chained_nil_coalescing": 2,
+      "chained_nil_coalescing": 3,
       "string_any_dict": 3,
       "force_cast": 0,
       "force_try": 0,
@@ -6253,9 +6526,22 @@
       "force_try": 0,
       "review_round_comments": 0
     },
+    "Sources/Resonant/UI/WebMain/WebUIBridge+RemoteMCP.swift": {
+      "lines": 185,
+      "branches": 19,
+      "try_optional": 0,
+      "unchecked_sendable": 0,
+      "for_testing": 0,
+      "optional_bool": 0,
+      "chained_nil_coalescing": 0,
+      "string_any_dict": 0,
+      "force_cast": 0,
+      "force_try": 0,
+      "review_round_comments": 0
+    },
     "Sources/Resonant/UI/WebMain/WebUIBridge+SettingsAndMCP.swift": {
-      "lines": 1862,
-      "branches": 315,
+      "lines": 1880,
+      "branches": 319,
       "try_optional": 3,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6280,8 +6566,8 @@
       "review_round_comments": 0
     },
     "Sources/Resonant/UI/WebMain/WebUIBridge.swift": {
-      "lines": 1114,
-      "branches": 413,
+      "lines": 1217,
+      "branches": 455,
       "try_optional": 2,
       "unchecked_sendable": 0,
       "for_testing": 0,
@@ -6295,16 +6581,16 @@
   },
   "webui": {
     "WebUI/src/App.tsx": {
-      "lines": 2726,
+      "lines": 2733,
       "as_assertions": 8,
       "non_null_assertions": 6,
-      "chained_nil_coalescing": 17,
+      "chained_nil_coalescing": 15,
       "swallowed_catch": 15,
       "use_state": 54,
       "any": 0
     },
     "WebUI/src/brands.ts": {
-      "lines": 220,
+      "lines": 223,
       "as_assertions": 0,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 1,
@@ -6313,7 +6599,7 @@
       "any": 0
     },
     "WebUI/src/bridge.ts": {
-      "lines": 1705,
+      "lines": 1954,
       "as_assertions": 4,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 0,
@@ -6358,7 +6644,7 @@
       "any": 0
     },
     "WebUI/src/components/AppLogo.tsx": {
-      "lines": 136,
+      "lines": 134,
       "as_assertions": 1,
       "non_null_assertions": 3,
       "chained_nil_coalescing": 4,
@@ -6465,8 +6751,17 @@
       "use_state": 0,
       "any": 0
     },
+    "WebUI/src/components/LanguageChips.tsx": {
+      "lines": 59,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 1,
+      "any": 0
+    },
     "WebUI/src/components/LanguagePriming.tsx": {
-      "lines": 240,
+      "lines": 362,
       "as_assertions": 0,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 0,
@@ -6484,12 +6779,39 @@
       "any": 0
     },
     "WebUI/src/components/MCPModal.tsx": {
-      "lines": 436,
+      "lines": 439,
       "as_assertions": 1,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 3,
       "swallowed_catch": 0,
       "use_state": 12,
+      "any": 0
+    },
+    "WebUI/src/components/MCPRemoteSection.tsx": {
+      "lines": 567,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 7,
+      "any": 0
+    },
+    "WebUI/src/components/MCPRemoteSnippets.tsx": {
+      "lines": 311,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 1,
+      "any": 0
+    },
+    "WebUI/src/components/MakerLogo.tsx": {
+      "lines": 8,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 0,
       "any": 0
     },
     "WebUI/src/components/Mark.tsx": {
@@ -6519,8 +6841,26 @@
       "use_state": 9,
       "any": 0
     },
+    "WebUI/src/components/MeetingScreenTimeline.tsx": {
+      "lines": 469,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 7,
+      "any": 0
+    },
+    "WebUI/src/components/MergePersonPopover.tsx": {
+      "lines": 188,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 7,
+      "any": 0
+    },
     "WebUI/src/components/Organize.tsx": {
-      "lines": 2603,
+      "lines": 2613,
       "as_assertions": 7,
       "non_null_assertions": 4,
       "chained_nil_coalescing": 0,
@@ -6529,12 +6869,30 @@
       "any": 0
     },
     "WebUI/src/components/PersonFace.tsx": {
-      "lines": 123,
-      "as_assertions": 1,
-      "non_null_assertions": 4,
-      "chained_nil_coalescing": 1,
-      "swallowed_catch": 1,
-      "use_state": 2,
+      "lines": 111,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 0,
+      "any": 0
+    },
+    "WebUI/src/components/PersonIdentity.tsx": {
+      "lines": 86,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 3,
+      "any": 0
+    },
+    "WebUI/src/components/PersonMergeCard.tsx": {
+      "lines": 325,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 5,
       "any": 0
     },
     "WebUI/src/components/PersonalizationControls.tsx": {
@@ -6591,6 +6949,24 @@
       "use_state": 1,
       "any": 0
     },
+    "WebUI/src/components/faceIcons.ts": {
+      "lines": 285,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 2,
+      "any": 0
+    },
+    "WebUI/src/components/faceIdentity.ts": {
+      "lines": 99,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 0,
+      "any": 0
+    },
     "WebUI/src/homeFeed.ts": {
       "lines": 233,
       "as_assertions": 0,
@@ -6619,7 +6995,7 @@
       "any": 0
     },
     "WebUI/src/indicatorMuseum.ts": {
-      "lines": 371,
+      "lines": 384,
       "as_assertions": 4,
       "non_null_assertions": 1,
       "chained_nil_coalescing": 0,
@@ -6636,8 +7012,17 @@
       "use_state": 0,
       "any": 0
     },
+    "WebUI/src/meetingActionItems.ts": {
+      "lines": 151,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 0,
+      "any": 0
+    },
     "WebUI/src/meetings.tsx": {
-      "lines": 224,
+      "lines": 241,
       "as_assertions": 0,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 1,
@@ -6664,11 +7049,20 @@
       "any": 0
     },
     "WebUI/src/mockBridge.ts": {
-      "lines": 3483,
-      "as_assertions": 83,
+      "lines": 4301,
+      "as_assertions": 82,
       "non_null_assertions": 27,
-      "chained_nil_coalescing": 6,
+      "chained_nil_coalescing": 5,
       "swallowed_catch": 1,
+      "use_state": 0,
+      "any": 0
+    },
+    "WebUI/src/mockRemoteMcp.ts": {
+      "lines": 245,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
       "use_state": 0,
       "any": 0
     },
@@ -6682,7 +7076,7 @@
       "any": 0
     },
     "WebUI/src/modelRecommend.ts": {
-      "lines": 347,
+      "lines": 355,
       "as_assertions": 0,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 0,
@@ -6695,6 +7089,15 @@
       "as_assertions": 0,
       "non_null_assertions": 2,
       "chained_nil_coalescing": 1,
+      "swallowed_catch": 0,
+      "use_state": 0,
+      "any": 0
+    },
+    "WebUI/src/personIdentity.ts": {
+      "lines": 397,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
       "swallowed_catch": 0,
       "use_state": 0,
       "any": 0
@@ -6745,8 +7148,8 @@
       "any": 0
     },
     "WebUI/src/screens/Companion.tsx": {
-      "lines": 615,
-      "as_assertions": 7,
+      "lines": 463,
+      "as_assertions": 5,
       "non_null_assertions": 1,
       "chained_nil_coalescing": 4,
       "swallowed_catch": 1,
@@ -6763,10 +7166,10 @@
       "any": 0
     },
     "WebUI/src/screens/Entity.tsx": {
-      "lines": 1607,
+      "lines": 1562,
       "as_assertions": 1,
       "non_null_assertions": 3,
-      "chained_nil_coalescing": 4,
+      "chained_nil_coalescing": 1,
       "swallowed_catch": 0,
       "use_state": 12,
       "any": 0
@@ -6790,7 +7193,7 @@
       "any": 0
     },
     "WebUI/src/screens/Labs.tsx": {
-      "lines": 128,
+      "lines": 129,
       "as_assertions": 0,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 0,
@@ -6808,12 +7211,12 @@
       "any": 0
     },
     "WebUI/src/screens/MeetingDetail.tsx": {
-      "lines": 2281,
+      "lines": 2441,
       "as_assertions": 7,
       "non_null_assertions": 16,
       "chained_nil_coalescing": 8,
       "swallowed_catch": 3,
-      "use_state": 39,
+      "use_state": 40,
       "any": 0
     },
     "WebUI/src/screens/MeetingIndicatorPicker.tsx": {
@@ -6853,7 +7256,7 @@
       "any": 0
     },
     "WebUI/src/screens/SettingsModels.tsx": {
-      "lines": 450,
+      "lines": 502,
       "as_assertions": 2,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 0,
@@ -6871,12 +7274,12 @@
       "any": 0
     },
     "WebUI/src/screens/SpeechModels.tsx": {
-      "lines": 732,
+      "lines": 770,
       "as_assertions": 0,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 2,
       "swallowed_catch": 0,
-      "use_state": 5,
+      "use_state": 4,
       "any": 0
     },
     "WebUI/src/screens/Vault.tsx": {
@@ -6907,7 +7310,7 @@
       "any": 0
     },
     "WebUI/src/screens/settings/Dictation.tsx": {
-      "lines": 304,
+      "lines": 330,
       "as_assertions": 0,
       "non_null_assertions": 1,
       "chained_nil_coalescing": 1,
@@ -6916,7 +7319,7 @@
       "any": 0
     },
     "WebUI/src/screens/settings/General.tsx": {
-      "lines": 459,
+      "lines": 481,
       "as_assertions": 0,
       "non_null_assertions": 1,
       "chained_nil_coalescing": 0,
@@ -6934,12 +7337,21 @@
       "any": 0
     },
     "WebUI/src/screens/settings/Meetings.tsx": {
-      "lines": 1170,
+      "lines": 1240,
       "as_assertions": 1,
       "non_null_assertions": 1,
       "chained_nil_coalescing": 2,
       "swallowed_catch": 6,
       "use_state": 24,
+      "any": 0
+    },
+    "WebUI/src/screens/settings/VoiceMergeSettings.tsx": {
+      "lines": 123,
+      "as_assertions": 0,
+      "non_null_assertions": 0,
+      "chained_nil_coalescing": 0,
+      "swallowed_catch": 0,
+      "use_state": 2,
       "any": 0
     },
     "WebUI/src/screens/settings/shared.tsx": {
@@ -6952,7 +7364,7 @@
       "any": 0
     },
     "WebUI/src/screens/settings/useFullSettings.ts": {
-      "lines": 55,
+      "lines": 57,
       "as_assertions": 1,
       "non_null_assertions": 0,
       "chained_nil_coalescing": 0,

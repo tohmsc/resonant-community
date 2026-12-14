@@ -212,6 +212,7 @@ final class MeetingEntry {
     var enhancedNotesEngine: String?
     var actionItemsJSON: String?
     var bookmarksJSON: String?
+    var screenScenesJSON: String?
     var chatHistoryJSON: String?
     var isPinned: Bool?
     var syncUpdatedAt: Date?
@@ -248,6 +249,7 @@ final class MeetingEntry {
          enhancedNotesEngine: String? = nil,
          actionItemsJSON: String? = nil,
          bookmarksJSON: String? = nil,
+         screenScenesJSON: String? = nil,
          chatHistoryJSON: String? = nil,
          isPinned: Bool? = nil,
          syncUpdatedAt: Date? = nil,
@@ -290,6 +292,7 @@ final class MeetingEntry {
         self.enhancedNotesEngine = enhancedNotesEngine
         self.actionItemsJSON = actionItemsJSON
         self.bookmarksJSON = bookmarksJSON
+        self.screenScenesJSON = screenScenesJSON
         self.chatHistoryJSON = chatHistoryJSON
         self.isPinned = isPinned
         self.syncUpdatedAt = syncUpdatedAt
@@ -323,6 +326,15 @@ final class MeetingEntry {
         }
         set {
             bookmarksJSON = newValue.isEmpty ? nil : encodeJSONCodable(newValue)
+        }
+    }
+
+    var screenScenes: [MeetingScreenScene] {
+        get {
+            decodeJSONCodable(screenScenesJSON, as: [MeetingScreenScene].self) ?? []
+        }
+        set {
+            screenScenesJSON = newValue.isEmpty ? nil : encodeJSONCodable(newValue)
         }
     }
 

@@ -318,7 +318,7 @@ export function LinkPersonPopover({
                       disabled={busy}
                       onClick={() => pickPerson(p)}
                     >
-                      <PersonFace className="face nav-face" name={p.name} email={p.email} letters={2} />
+                      <PersonFace className="face nav-face" name={p.name} email={p.email} aliasEmails={p.emails} seed={p.key} letters={2} />
                       <span className="pop-n">{p.name}</span>
                       {p.domain && <small>{p.domain}</small>}
                     </button>

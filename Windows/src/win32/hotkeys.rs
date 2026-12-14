@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -12,12 +12,65 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 const SCAN_ALTGR_SYNTHETIC_LCTRL: u32 = 0x21D;
+pub const DOUBLE_TAP_MIN_GAP_MS: u64 = 25;
+pub const DOUBLE_TAP_MAX_GAP_MS: u64 = 380;
+pub const RECENT_TYPING_SPACE_WINDOW_MS: u64 = 350;
+pub const LOCK_CHORD_GRACE_MS: u64 = 250;
+const TIMER_BOUNCE_CHECK_ID: usize = 1;
+const WM_APP_ARM_BOUNCE_TIMER: u32 = WM_APP + 10;
+const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
+
+static TYPING_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Monotonic milliseconds (+1 sentinel so `0` means no physical key recorded yet).
+static LAST_PHYSICAL_TYPING_MS: AtomicU64 = AtomicU64::new(0);
+
+fn typing_now_ms() -> u64 {
+    let epoch = TYPING_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+fn is_modifier_or_function_trigger_vk(vk: u32) -> bool {
+    vk == VK_SHIFT.0 as u32
+        || vk == VK_LSHIFT.0 as u32
+        || vk == VK_RSHIFT.0 as u32
+        || vk == VK_CONTROL.0 as u32
+        || vk == VK_LCONTROL.0 as u32
+        || vk == VK_RCONTROL.0 as u32
+        || vk == VK_MENU.0 as u32
+        || vk == VK_LMENU.0 as u32
+        || vk == VK_RMENU.0 as u32
+        || vk == VK_LWIN.0 as u32
+        || vk == VK_RWIN.0 as u32
+        || vk == VK_CAPITAL.0 as u32
+        || (VK_F13.0 as u32..=VK_F24.0 as u32).contains(&vk)
+}
+
+fn record_physical_key_event(vk: u32, key_is_down: bool, is_injected: bool) {
+    if key_is_down && !is_injected && !is_modifier_or_function_trigger_vk(vk) {
+        LAST_PHYSICAL_TYPING_MS.store(typing_now_ms(), Ordering::Release);
+    }
+}
+
+/// Returns the monotonic millisecond timestamp of the last non-injected physical keydown (0 if none).
+pub fn last_physical_key_ms() -> u64 {
+    LAST_PHYSICAL_TYPING_MS.load(Ordering::Acquire)
+}
+
+/// Returns `true` if a physical non-modifier keydown occurred within `window_ms` (lock-free).
+pub fn is_user_actively_typing(window_ms: u64) -> bool {
+    let last = LAST_PHYSICAL_TYPING_MS.load(Ordering::Acquire);
+    if last == 0 {
+        return false;
+    }
+    let now = typing_now_ms();
+    now.saturating_sub(last) <= window_ms
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -298,6 +351,8 @@ pub enum CaptureTriggerAction {
     EndCommand,
     LockHandsFree,
     CancelDictation,
+    /// Esc while a menu is open over the Glass Pill: close it and keep recording.
+    CloseIndicatorMenu,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -306,7 +361,10 @@ pub struct KeyInput {
     pub shift_down: bool,
     pub ctrl_down: bool,
     pub space_pressed: bool,
+    pub space_released: bool,
     pub escape_pressed: bool,
+    pub intervening_key_down: bool,
+    pub non_trigger_modifier_down: bool,
 }
 
 /// Exact port of `CaptureTriggerStateMachine.swift` + Voice Memo, Spacebar lock, and Escape cancel.
@@ -319,10 +377,15 @@ pub struct CaptureTriggerStateMachine {
     memo_active: bool,
     suppress_trigger_until_released: bool,
     hold_started_at: Option<Instant>,
+    pending_hold_release_at: Option<Instant>,
     last_tap_at: Option<Instant>,
+    last_typing_key_at: Option<Instant>,
+    bare_space_pressed_for_lock_arm: bool,
+    space_chord_arm_deadline: Option<Instant>,
     locked_hands_free: bool,
     toggle_active: bool,
     recording_active: bool,
+    indicator_menu_open: bool,
 }
 
 impl CaptureTriggerStateMachine {
@@ -334,9 +397,15 @@ impl CaptureTriggerStateMachine {
         self.memo_active = false;
         self.suppress_trigger_until_released = false;
         self.hold_started_at = None;
+        self.pending_hold_release_at = None;
+        self.last_tap_at = None;
+        self.last_typing_key_at = None;
+        self.bare_space_pressed_for_lock_arm = false;
+        self.space_chord_arm_deadline = None;
         self.locked_hands_free = false;
         self.toggle_active = false;
         self.recording_active = false;
+        self.indicator_menu_open = false;
     }
 
     pub fn set_toggle_active(&mut self, active: bool) {
@@ -345,7 +414,83 @@ impl CaptureTriggerStateMachine {
         if !active {
             self.locked_hands_free = false;
             self.memo_active = false;
+            self.hold_started_at = None;
+            self.pending_hold_release_at = None;
+            self.disarm_space_chord();
+            self.indicator_menu_open = false;
         }
+    }
+
+    pub fn has_pending_hold_release(&self) -> bool {
+        self.pending_hold_release_at.is_some()
+    }
+
+    fn disarm_space_chord(&mut self) {
+        self.bare_space_pressed_for_lock_arm = false;
+        self.space_chord_arm_deadline = None;
+    }
+
+    fn disarm_space_chord_if_idle_or_locked(&mut self) {
+        if self.locked_hands_free || (!self.trigger_down && !self.recording_active) {
+            self.disarm_space_chord();
+        }
+    }
+
+    /// Confirms any pending key-bounce hold release once `DOUBLE_TAP_MIN_GAP_MS` (25 ms) has elapsed.
+    pub fn poll_timeouts(
+        &mut self,
+        cfg: &CaptureTriggerConfig,
+        now: Instant,
+    ) -> Vec<CaptureTriggerAction> {
+        let mut actions = Vec::new();
+        if let Some(released_at) = self.pending_hold_release_at {
+            if !self.trigger_down
+                && now.saturating_duration_since(released_at)
+                    >= Duration::from_millis(DOUBLE_TAP_MIN_GAP_MS)
+            {
+                self.pending_hold_release_at = None;
+                if cfg.mode == HotkeyMode::Hold
+                    && !self.locked_hands_free
+                    && self.hold_started_at.take().is_some()
+                {
+                    self.recording_active = false;
+                    actions.push(CaptureTriggerAction::StopDictation);
+                }
+            }
+        }
+        if self.space_chord_arm_deadline.is_some_and(|d| now >= d) {
+            self.space_chord_arm_deadline = None;
+        }
+        actions
+    }
+
+    /// Locks the capture in progress without a key press (a click on the pill), leaving the
+    /// machine as Space-to-lock does: letting go of the trigger no longer stops anything.
+    /// Returns false when there is nothing left to lock, e.g. the trigger was just released.
+    pub fn lock_hands_free(&mut self) -> bool {
+        if self.locked_hands_free {
+            return true;
+        }
+        if !self.recording_active {
+            return false;
+        }
+        // The trigger already came up (release is only buffered for key bounce): too late to lock.
+        if self.pending_hold_release_at.is_some() && !self.trigger_down {
+            return false;
+        }
+        self.locked_hands_free = true;
+        self.hold_started_at = None;
+        self.pending_hold_release_at = None;
+        self.disarm_space_chord();
+        self.memo_chord_down = false;
+        self.command_chord_down = false;
+        self.command_chord_started_command = false;
+        self.suppress_trigger_until_released = self.trigger_down;
+        true
+    }
+
+    pub fn set_indicator_menu_open(&mut self, open: bool) {
+        self.indicator_menu_open = open;
     }
 
     pub fn process_key_state(
@@ -359,9 +504,7 @@ impl CaptureTriggerStateMachine {
             KeyInput {
                 trigger_down,
                 shift_down,
-                ctrl_down: false,
-                space_pressed: false,
-                escape_pressed: false,
+                ..Default::default()
             },
             cfg,
             now,
@@ -377,13 +520,35 @@ impl CaptureTriggerStateMachine {
     ) -> (Vec<CaptureTriggerAction>, bool) {
         let mut actions = Vec::new();
 
+        // Expire any elapsed bounce release first if non-trigger input arrived after >=25 ms.
+        if let Some(released_at) = self.pending_hold_release_at {
+            if !input.trigger_down
+                && now.saturating_duration_since(released_at)
+                    >= Duration::from_millis(DOUBLE_TAP_MIN_GAP_MS)
+            {
+                actions.extend(self.poll_timeouts(cfg, now));
+            }
+        }
+
+        if self.space_chord_arm_deadline.is_some_and(|d| now >= d) {
+            self.space_chord_arm_deadline = None;
+        }
+
+        // The first Esc closes a menu open over the pill; only the next one cancels.
+        if input.escape_pressed && self.indicator_menu_open {
+            self.indicator_menu_open = false;
+            actions.push(CaptureTriggerAction::CloseIndicatorMenu);
+            return (actions, true);
+        }
+
         // Global Esc cancels any active dictation / memo / command / hands-free session.
         if input.escape_pressed
             && (self.recording_active
                 || self.locked_hands_free
                 || self.toggle_active
                 || self.memo_active
-                || self.command_chord_down)
+                || self.command_chord_down
+                || self.pending_hold_release_at.is_some())
         {
             self.command_chord_down = false;
             self.command_chord_started_command = false;
@@ -393,11 +558,28 @@ impl CaptureTriggerStateMachine {
             self.toggle_active = false;
             self.recording_active = false;
             self.hold_started_at = None;
+            self.pending_hold_release_at = None;
             self.last_tap_at = None;
+            self.disarm_space_chord();
             self.suppress_trigger_until_released = input.trigger_down;
             self.trigger_down = input.trigger_down;
             actions.push(CaptureTriggerAction::CancelDictation);
             return (actions, true);
+        }
+
+        if input.intervening_key_down {
+            self.last_typing_key_at = Some(now);
+            self.disarm_space_chord();
+            if !self.trigger_down {
+                self.last_tap_at = None;
+            }
+        }
+
+        if input.non_trigger_modifier_down {
+            self.disarm_space_chord_if_idle_or_locked();
+            if !self.trigger_down {
+                self.last_tap_at = None;
+            }
         }
 
         // Spacebar while holding trigger (or holding trigger+Ctrl Memo chord) locks hands-free.
@@ -413,11 +595,50 @@ impl CaptureTriggerStateMachine {
         if can_space_lock {
             self.locked_hands_free = true;
             self.hold_started_at = None;
+            self.pending_hold_release_at = None;
             self.memo_chord_down = false;
+            self.disarm_space_chord();
             self.suppress_trigger_until_released = input.trigger_down;
             self.trigger_down = input.trigger_down;
             actions.push(CaptureTriggerAction::LockHandsFree);
             return (actions, true);
+        }
+
+        // Track bare Space down/up when idle for Space-then-Trigger reverse chord (suppressed right after typing).
+        if input.space_pressed && !input.trigger_down {
+            if self.pending_hold_release_at.is_some() {
+                self.last_tap_at = None;
+                self.disarm_space_chord();
+            } else if cfg.mode == HotkeyMode::Hold
+                && cfg.hold_lock_enabled
+                && !cfg.uses_space()
+                && !self.locked_hands_free
+                && !self.suppress_trigger_until_released
+            {
+                let is_recent_typing = self.last_typing_key_at.is_some_and(|t| {
+                    now.saturating_duration_since(t)
+                        <= Duration::from_millis(RECENT_TYPING_SPACE_WINDOW_MS)
+                });
+                self.space_chord_arm_deadline = None;
+                self.bare_space_pressed_for_lock_arm = !is_recent_typing;
+            } else {
+                self.disarm_space_chord();
+            }
+        }
+        if input.space_released {
+            if self.bare_space_pressed_for_lock_arm
+                && cfg.mode == HotkeyMode::Hold
+                && cfg.hold_lock_enabled
+                && !input.trigger_down
+                && !self.trigger_down
+                && !self.locked_hands_free
+            {
+                self.space_chord_arm_deadline =
+                    Some(now + Duration::from_millis(LOCK_CHORD_GRACE_MS));
+            } else {
+                self.space_chord_arm_deadline = None;
+            }
+            self.bare_space_pressed_for_lock_arm = false;
         }
 
         // Next trigger press while locked stops dictation or memo cleanly (once trigger was released).
@@ -431,6 +652,8 @@ impl CaptureTriggerStateMachine {
             self.toggle_active = false;
             self.recording_active = false;
             self.memo_chord_down = false;
+            self.pending_hold_release_at = None;
+            self.disarm_space_chord();
             self.suppress_trigger_until_released = true;
             if self.memo_active {
                 self.memo_active = false;
@@ -452,6 +675,8 @@ impl CaptureTriggerStateMachine {
                     self.trigger_down = true;
                     self.suppress_trigger_until_released = true;
                     self.hold_started_at = None;
+                    self.pending_hold_release_at = None;
+                    self.disarm_space_chord();
                     actions.push(CaptureTriggerAction::StartMemo);
                     return (actions, false);
                 }
@@ -478,6 +703,8 @@ impl CaptureTriggerStateMachine {
                     self.trigger_down = true;
                     self.suppress_trigger_until_released = true;
                     self.hold_started_at = None;
+                    self.pending_hold_release_at = None;
+                    self.disarm_space_chord();
                     actions.push(CaptureTriggerAction::StartOrToggleCommand);
                     return (actions, false);
                 }
@@ -507,6 +734,7 @@ impl CaptureTriggerStateMachine {
 
             match cfg.mode {
                 HotkeyMode::Toggle => {
+                    self.disarm_space_chord();
                     self.toggle_active = !self.toggle_active;
                     self.recording_active = self.toggle_active;
                     actions.push(if self.toggle_active {
@@ -516,11 +744,41 @@ impl CaptureTriggerStateMachine {
                     });
                 }
                 HotkeyMode::Hold => {
+                    // Key-bounce rescue: a rapid <25ms release+re-press continues the active hold
+                    // seamlessly instead of stopping or double-tap locking.
+                    if let Some(released_at) = self.pending_hold_release_at.take() {
+                        let gap = now.saturating_duration_since(released_at);
+                        if gap < Duration::from_millis(DOUBLE_TAP_MIN_GAP_MS) {
+                            self.last_tap_at = None;
+                            return (actions, false);
+                        }
+                        self.hold_started_at = None;
+                        self.recording_active = false;
+                    }
+
+                    // Space-then-Trigger reverse lock chord when Space is held or in 250ms grace.
+                    let space_armed = cfg.hold_lock_enabled
+                        && !cfg.uses_space()
+                        && (self.bare_space_pressed_for_lock_arm
+                            || self.space_chord_arm_deadline.is_some_and(|d| now < d));
+                    self.disarm_space_chord();
+                    if space_armed {
+                        self.locked_hands_free = true;
+                        self.recording_active = true;
+                        self.hold_started_at = None;
+                        self.last_tap_at = None;
+                        actions.push(CaptureTriggerAction::LockHandsFree);
+                        return (actions, false);
+                    }
+
                     if cfg.double_tap_lock_enabled {
                         if let Some(prev) = self.last_tap_at {
-                            if now.duration_since(prev) <= Duration::from_millis(380) {
+                            if now.saturating_duration_since(prev)
+                                <= Duration::from_millis(DOUBLE_TAP_MAX_GAP_MS)
+                            {
                                 self.locked_hands_free = true;
                                 self.recording_active = true;
+                                self.hold_started_at = None;
                                 self.last_tap_at = None;
                                 actions.push(CaptureTriggerAction::LockHandsFree);
                                 return (actions, false);
@@ -535,11 +793,12 @@ impl CaptureTriggerStateMachine {
             }
         } else if !input.trigger_down && self.trigger_down {
             self.trigger_down = false;
-            if cfg.mode == HotkeyMode::Hold && !self.locked_hands_free {
-                if self.hold_started_at.take().is_some() {
-                    self.recording_active = false;
-                    actions.push(CaptureTriggerAction::StopDictation);
-                }
+            if cfg.mode == HotkeyMode::Hold
+                && !self.locked_hands_free
+                && self.hold_started_at.is_some()
+            {
+                // Buffer release for 25 ms to rescue key switch bounce before stopping capture.
+                self.pending_hold_release_at = Some(now);
             }
         }
 
@@ -553,9 +812,28 @@ struct HookSharedState {
     tx: mpsc::UnboundedSender<CaptureTriggerAction>,
     modifiers: std::sync::Mutex<ModifierState>,
     pressed_hotkey_vks: std::sync::Mutex<bool>,
+    hook_thread_id: AtomicU32,
 }
 
 static HOOK_STATE: std::sync::OnceLock<Arc<HookSharedState>> = std::sync::OnceLock::new();
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        x if x == VK_SHIFT.0 as u32
+            || x == VK_LSHIFT.0 as u32
+            || x == VK_RSHIFT.0 as u32
+            || x == VK_CONTROL.0 as u32
+            || x == VK_LCONTROL.0 as u32
+            || x == VK_RCONTROL.0 as u32
+            || x == VK_MENU.0 as u32
+            || x == VK_LMENU.0 as u32
+            || x == VK_RMENU.0 as u32
+            || x == VK_LWIN.0 as u32
+            || x == VK_RWIN.0 as u32
+            || x == VK_CAPITAL.0 as u32
+    )
+}
 
 unsafe extern "system" fn low_level_keyboard_proc(
     n_code: i32,
@@ -571,6 +849,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 let vk = kb.vkCode;
                 let scan_code = kb.scanCode;
                 let key_is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_injected = (kb.flags.0 & LLKHF_INJECTED_FLAG) != 0;
+                record_physical_key_event(vk, key_is_down, is_injected);
                 let cfg = state.config.read().map(|g| g.clone()).unwrap_or_default();
 
                 let mods = {
@@ -580,11 +860,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     m.update_from_vk(vk, scan_code, key_is_down);
                     let space_pressed =
                         key_is_down && vk == VK_SPACE.0 as u32 && !prev_space;
+                    let space_released =
+                        !key_is_down && vk == VK_SPACE.0 as u32 && prev_space;
                     let escape_pressed =
                         key_is_down && vk == VK_ESCAPE.0 as u32 && !prev_esc;
-                    (*m, space_pressed, escape_pressed)
+                    (*m, space_pressed, space_released, escape_pressed)
                 };
-                let (mod_state, space_pressed, escape_pressed) = mods;
+                let (mod_state, space_pressed, space_released, escape_pressed) = mods;
 
                 let matches_any = cfg.primary.matches_state(vk, key_is_down, mod_state)
                     || cfg
@@ -605,21 +887,48 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     next
                 };
 
-                let (actions, swallow) = {
+                let is_synthetic_altgr =
+                    vk == VK_LCONTROL.0 as u32 && scan_code == SCAN_ALTGR_SYNTHETIC_LCTRL;
+                let is_trigger_vk = matches_trigger_family(vk, &cfg) || is_synthetic_altgr;
+                let is_space_or_esc =
+                    vk == VK_SPACE.0 as u32 || vk == VK_ESCAPE.0 as u32;
+                let non_trigger_modifier_down =
+                    key_is_down && !is_trigger_vk && !is_space_or_esc && is_modifier_vk(vk);
+                let intervening_key_down =
+                    key_is_down && !is_trigger_vk && !is_space_or_esc && !is_modifier_vk(vk);
+
+                let (actions, swallow, needs_bounce_timer) = {
                     let mut machine = state.machine.lock().unwrap();
-                    machine.process_input(
+                    let (acts, sw) = machine.process_input(
                         KeyInput {
                             trigger_down: next_down,
                             shift_down: mod_state.shift(),
                             ctrl_down: mod_state.ctrl(),
                             space_pressed,
+                            space_released,
                             escape_pressed,
+                            intervening_key_down,
+                            non_trigger_modifier_down,
                         },
                         &cfg,
                         Instant::now(),
-                    )
+                    );
+                    (acts, sw, machine.has_pending_hold_release())
                 };
                 swallow_key = swallow;
+                if needs_bounce_timer {
+                    let tid = state.hook_thread_id.load(Ordering::Relaxed);
+                    if tid != 0 {
+                        unsafe {
+                            let _ = PostThreadMessageW(
+                                tid,
+                                WM_APP_ARM_BOUNCE_TIMER,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
                 for act in actions {
                     let _ = state.tx.send(act);
                 }
@@ -695,38 +1004,79 @@ impl HotkeyListenerHandle {
         initial_config: CaptureTriggerConfig,
     ) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<CaptureTriggerAction>)> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let hook_thread_id = Arc::new(AtomicU32::new(0));
         let shared = Arc::new(HookSharedState {
             config: RwLock::new(initial_config),
             machine: std::sync::Mutex::new(CaptureTriggerStateMachine::default()),
             tx,
             modifiers: std::sync::Mutex::new(ModifierState::default()),
             pressed_hotkey_vks: std::sync::Mutex::new(false),
+            hook_thread_id: AtomicU32::new(0),
         });
         let _ = HOOK_STATE.set(shared.clone());
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let stop_clone = stop_flag.clone();
-        let tid_clone = thread_id.clone();
+        let shared_for_thread = shared.clone();
+        let tid_clone = hook_thread_id.clone();
 
         let join = std::thread::Builder::new()
             .name("resonant-hotkey-hook".to_string())
             .spawn(move || unsafe {
                 let tid = windows::Win32::System::Threading::GetCurrentThreadId();
                 tid_clone.store(tid, Ordering::SeqCst);
+                shared_for_thread.hook_thread_id.store(tid, Ordering::SeqCst);
 
                 let hmod = GetModuleHandleW(None).ok().map(|h| HINSTANCE(h.0));
                 let hook: Option<HHOOK> =
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0).ok();
 
                 let mut msg = MSG::default();
+                let mut bounce_timer_id: usize = 0;
                 while !stop_clone.load(Ordering::SeqCst)
                     && GetMessageW(&mut msg, None, 0, 0).as_bool()
                 {
+                    if msg.message == WM_APP_ARM_BOUNCE_TIMER {
+                        let new_id = SetTimer(
+                            None,
+                            if bounce_timer_id != 0 {
+                                bounce_timer_id
+                            } else {
+                                TIMER_BOUNCE_CHECK_ID
+                            },
+                            DOUBLE_TAP_MIN_GAP_MS as u32,
+                            None,
+                        );
+                        if new_id != 0 {
+                            bounce_timer_id = new_id;
+                        }
+                        continue;
+                    }
+                    if msg.message == WM_TIMER && bounce_timer_id != 0 && msg.wParam.0 == bounce_timer_id {
+                        let _ = KillTimer(None, bounce_timer_id);
+                        bounce_timer_id = 0;
+                        let cfg = shared_for_thread
+                            .config
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let actions = shared_for_thread
+                            .machine
+                            .lock()
+                            .map(|mut m| m.poll_timeouts(&cfg, Instant::now()))
+                            .unwrap_or_default();
+                        for act in actions {
+                            let _ = shared_for_thread.tx.send(act);
+                        }
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
+                if bounce_timer_id != 0 {
+                    let _ = KillTimer(None, bounce_timer_id);
+                }
                 if let Some(h) = hook {
                     let _ = UnhookWindowsHookEx(h);
                 }
@@ -736,7 +1086,7 @@ impl HotkeyListenerHandle {
             Self {
                 shared,
                 stop_flag,
-                thread_id,
+                thread_id: hook_thread_id,
                 join: Some(join),
             },
             rx,
@@ -761,6 +1111,21 @@ impl HotkeyListenerHandle {
     pub fn sync_recording_active(&self, active: bool) {
         if let Ok(mut m) = self.shared.machine.lock() {
             m.set_toggle_active(active);
+        }
+    }
+
+    /// See [`CaptureTriggerStateMachine::lock_hands_free`].
+    pub fn lock_hands_free(&self) -> bool {
+        self.shared
+            .machine
+            .lock()
+            .map(|mut m| m.lock_hands_free())
+            .unwrap_or(false)
+    }
+
+    pub fn set_indicator_menu_open(&self, open: bool) {
+        if let Ok(mut m) = self.shared.machine.lock() {
+            m.set_indicator_menu_open(open);
         }
     }
 }
@@ -795,8 +1160,18 @@ mod tests {
         );
         assert_eq!(
             sm.process_key_state(false, false, &cfg, t0 + Duration::from_millis(300)),
+            Vec::<CaptureTriggerAction>::new()
+        );
+        assert!(sm.has_pending_hold_release());
+        assert_eq!(
+            sm.poll_timeouts(&cfg, t0 + Duration::from_millis(324)),
+            Vec::<CaptureTriggerAction>::new()
+        );
+        assert_eq!(
+            sm.poll_timeouts(&cfg, t0 + Duration::from_millis(325)),
             vec![CaptureTriggerAction::StopDictation]
         );
+        assert!(!sm.has_pending_hold_release());
     }
 
     #[test]
@@ -833,6 +1208,10 @@ mod tests {
         );
         assert_eq!(
             sm.process_key_state(false, false, &cfg, t0 + Duration::from_millis(50)),
+            Vec::<CaptureTriggerAction>::new()
+        );
+        assert_eq!(
+            sm.poll_timeouts(&cfg, t0 + Duration::from_millis(75)),
             vec![CaptureTriggerAction::StopDictation]
         );
         assert_eq!(
@@ -990,6 +1369,67 @@ mod tests {
     }
 
     #[test]
+    fn clicking_to_lock_survives_the_trigger_release_and_next_tap_stops() {
+        let cfg = CaptureTriggerConfig::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let held = KeyInput { trigger_down: true, ..Default::default() };
+        let memo = KeyInput { ctrl_down: true, ..held };
+        let command = KeyInput { shift_down: true, ..held };
+        for (press, stop) in [
+            (held, CaptureTriggerAction::StopDictation),
+            (memo, CaptureTriggerAction::StopMemo),
+            (command, CaptureTriggerAction::StopDictation),
+        ] {
+            let mut sm = CaptureTriggerStateMachine::default();
+            assert_eq!(sm.process_input(press, &cfg, t0).0.len(), 1);
+            assert!(sm.lock_hands_free());
+            // Every key of the chord comes up, in either order, and the recording goes on.
+            assert!(sm.process_input(held, &cfg, at(300)).0.is_empty());
+            assert!(sm.process_input(KeyInput::default(), &cfg, at(350)).0.is_empty());
+            assert!(sm.lock_hands_free(), "locking twice changes nothing");
+            assert_eq!(sm.process_input(held, &cfg, at(2000)).0, vec![stop]);
+        }
+    }
+
+    #[test]
+    fn clicking_to_lock_does_nothing_once_the_trigger_was_released() {
+        let mut sm = CaptureTriggerStateMachine::default();
+        let cfg = CaptureTriggerConfig::default();
+        let t0 = Instant::now();
+        let _ = sm.process_key_state(true, false, &cfg, t0);
+        let _ = sm.process_key_state(false, false, &cfg, t0 + Duration::from_millis(300));
+        assert!(!sm.lock_hands_free());
+        // The next press is an ordinary new dictation.
+        assert_eq!(
+            sm.process_key_state(true, false, &cfg, t0 + Duration::from_secs(2)),
+            vec![CaptureTriggerAction::StartDictation]
+        );
+    }
+
+    #[test]
+    fn escape_closes_an_open_indicator_menu_before_it_cancels() {
+        let mut sm = CaptureTriggerStateMachine::default();
+        let cfg = CaptureTriggerConfig::default();
+        let t0 = Instant::now();
+        let esc = KeyInput { trigger_down: true, escape_pressed: true, ..Default::default() };
+        let _ = sm.process_key_state(true, false, &cfg, t0);
+        sm.set_indicator_menu_open(true);
+        assert_eq!(
+            sm.process_input(esc, &cfg, t0 + Duration::from_millis(100)),
+            (vec![CaptureTriggerAction::CloseIndicatorMenu], true)
+        );
+        assert_eq!(
+            sm.process_input(esc, &cfg, t0 + Duration::from_millis(400)),
+            (vec![CaptureTriggerAction::CancelDictation], true)
+        );
+        // A recording that ended takes its menu with it.
+        sm.set_indicator_menu_open(true);
+        sm.set_toggle_active(false);
+        assert_eq!(sm.process_input(KeyInput { trigger_down: false, ..esc }, &cfg, t0 + Duration::from_secs(1)), (vec![], false));
+    }
+
+    #[test]
     fn memo_disabled_when_control_is_trigger() {
         let mut cfg = CaptureTriggerConfig::default();
         cfg.primary = HotkeyTrigger::from_wire("rightCtrl");
@@ -1019,5 +1459,198 @@ mod tests {
         assert!(mods.ctrl());
         mods.update_from_vk(VK_LCONTROL.0 as u32, 0x1D, false);
         assert!(!mods.ctrl());
+    }
+
+    #[test]
+    fn sub_25ms_key_bounce_rescues_hold_instead_of_stopping_or_locking() {
+        let mut sm = CaptureTriggerStateMachine::default();
+        let cfg = CaptureTriggerConfig {
+            double_tap_lock_enabled: true,
+            hold_lock_enabled: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        assert_eq!(
+            sm.process_key_state(true, false, &cfg, t0),
+            vec![CaptureTriggerAction::StartDictation]
+        );
+        // Transient contact release + re-press 12 ms later (< 25 ms): rescues hold!
+        assert_eq!(
+            sm.process_key_state(false, false, &cfg, t0 + Duration::from_millis(100)),
+            Vec::<CaptureTriggerAction>::new()
+        );
+        assert_eq!(
+            sm.process_key_state(true, false, &cfg, t0 + Duration::from_millis(112)),
+            Vec::<CaptureTriggerAction>::new()
+        );
+        assert!(!sm.locked_hands_free);
+        assert!(sm.hold_started_at.is_some());
+
+        // Real release later stops cleanly instead of staying locked.
+        assert_eq!(
+            sm.process_key_state(false, false, &cfg, t0 + Duration::from_millis(300)),
+            Vec::<CaptureTriggerAction>::new()
+        );
+        assert_eq!(
+            sm.poll_timeouts(&cfg, t0 + Duration::from_millis(325)),
+            vec![CaptureTriggerAction::StopDictation]
+        );
+        assert!(!sm.locked_hands_free);
+    }
+
+    #[test]
+    fn deliberate_double_tap_at_26ms_gap_locks_hands_free() {
+        let mut sm = CaptureTriggerStateMachine::default();
+        let cfg = CaptureTriggerConfig {
+            double_tap_lock_enabled: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        assert_eq!(
+            sm.process_key_state(true, false, &cfg, t0),
+            vec![CaptureTriggerAction::StartDictation]
+        );
+        assert!(sm
+            .process_key_state(false, false, &cfg, t0 + Duration::from_millis(100))
+            .is_empty());
+        assert_eq!(
+            sm.process_key_state(true, false, &cfg, t0 + Duration::from_millis(126)),
+            vec![CaptureTriggerAction::LockHandsFree]
+        );
+        assert!(sm.locked_hands_free);
+    }
+
+    #[test]
+    fn space_chord_typing_suppression_and_disarm_when_idle_or_locked() {
+        let cfg = CaptureTriggerConfig::default();
+
+        // 1. Intervening key during 250 ms Space grace disarms the reverse lock chord.
+        let mut sm = CaptureTriggerStateMachine::default();
+        let t0 = Instant::now();
+        let _ = sm.process_input(
+            KeyInput {
+                space_pressed: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0,
+        );
+        let _ = sm.process_input(
+            KeyInput {
+                space_released: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(40),
+        );
+        let _ = sm.process_input(
+            KeyInput {
+                intervening_key_down: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(80),
+        );
+        let (acts, _) = sm.process_input(
+            KeyInput {
+                trigger_down: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(120),
+        );
+        assert_eq!(acts, vec![CaptureTriggerAction::StartDictation]);
+        assert!(!sm.locked_hands_free);
+
+        // 2. Recent typing (< 350 ms) prevents Space from arming lock chord.
+        let mut sm2 = CaptureTriggerStateMachine::default();
+        let _ = sm2.process_input(
+            KeyInput {
+                intervening_key_down: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0,
+        );
+        let _ = sm2.process_input(
+            KeyInput {
+                space_pressed: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(100),
+        );
+        let _ = sm2.process_input(
+            KeyInput {
+                space_released: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(140),
+        );
+        let (acts2, _) = sm2.process_input(
+            KeyInput {
+                trigger_down: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(180),
+        );
+        assert_eq!(acts2, vec![CaptureTriggerAction::StartDictation]);
+        assert!(!sm2.locked_hands_free);
+
+        // 3. After > 350 ms pause, Space release + Trigger within 250 ms locks hands-free.
+        let (acts3, _) = sm2.process_input(
+            KeyInput {
+                trigger_down: false,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(260),
+        );
+        assert!(acts3.is_empty());
+        let _ = sm2.poll_timeouts(&cfg, t0 + Duration::from_millis(290));
+        let _ = sm2.process_input(
+            KeyInput {
+                space_pressed: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(700),
+        );
+        let _ = sm2.process_input(
+            KeyInput {
+                space_released: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(740),
+        );
+        let (acts4, _) = sm2.process_input(
+            KeyInput {
+                trigger_down: true,
+                ..Default::default()
+            },
+            &cfg,
+            t0 + Duration::from_millis(820),
+        );
+        assert_eq!(acts4, vec![CaptureTriggerAction::LockHandsFree]);
+        assert!(sm2.locked_hands_free);
+    }
+
+    #[test]
+    fn physical_typing_tracker_ignores_modifiers_and_injected_keys() {
+        LAST_PHYSICAL_TYPING_MS.store(0, Ordering::SeqCst);
+        assert!(!is_user_actively_typing(350));
+
+        // Modifiers and injected keys must not count as active physical typing.
+        record_physical_key_event(VK_LSHIFT.0 as u32, true, false);
+        record_physical_key_event(0x41, true, true);
+        assert!(!is_user_actively_typing(350));
+
+        // Physical 'A' keydown sets recent typing activity; keyup leaves it recent.
+        record_physical_key_event(0x41, true, false);
+        assert!(is_user_actively_typing(350));
+        LAST_PHYSICAL_TYPING_MS.store(0, Ordering::SeqCst);
     }
 }

@@ -322,6 +322,7 @@ final class MenuBarGlyphVisualizationAdapter: IndicatorVisualizationAdapter {
     private let appState: AppState
     private var glyphView: MenuBarMicroGlyphView?
     private var isGlyphAttached = false
+    let runawayCallout = MicroIndicatorCalloutController()
 
     var isVisible: Bool {
         isGlyphAttached
@@ -345,18 +346,14 @@ final class MenuBarGlyphVisualizationAdapter: IndicatorVisualizationAdapter {
         }
 
         let basePhase = MenuBarMicroGlyphView.Phase.from(snapshot.overlayState)
-        let phase: MenuBarMicroGlyphView.Phase = (basePhase == .idle && snapshot.modelTransfer != nil)
-            ? .processing
-            : basePhase
+        let phase: MenuBarMicroGlyphView.Phase = (basePhase == .idle && snapshot.modelTransfer != nil) ? .processing : basePhase
 
         guard phase != .idle else {
             deactivate(restoreIcon: true)
             return
         }
 
-        guard let host = appState.menuBarGlyphHost else {
-            return
-        }
+        guard let host = appState.menuBarGlyphHost else { return }
 
         let glyph = ensureGlyphView()
         let isLocked = snapshot.isRecordingLocked
@@ -388,6 +385,7 @@ final class MenuBarGlyphVisualizationAdapter: IndicatorVisualizationAdapter {
         case .idle, .processing, .done, .error:
             MicroMicTooltipController.shared.hide()
         }
+        syncRunawayWarningCallout(for: phase, coordinator: coordinator)
     }
 
     func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
@@ -432,6 +430,7 @@ final class MenuBarGlyphVisualizationAdapter: IndicatorVisualizationAdapter {
 
     private func deactivate(restoreIcon: Bool) {
         glyphView?.stop()
+        runawayCallout.hide()
         if isGlyphAttached {
             isGlyphAttached = false
             MicroMicTooltipController.shared.hide()

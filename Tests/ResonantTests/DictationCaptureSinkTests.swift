@@ -711,6 +711,64 @@ final class DictationCaptureSinkTests: XCTestCase {
             XCTAssertEqual(try readInt16Samples(url), ramp(1..<481))
         }
     }
+
+    func testFinishMirrorsCanonicalSamplesMatchingDiskCAF() throws {
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = DictationCaptureSink()
+
+        sink.arm()
+        sink.append(ramp(0..<800), arrivalUptime: 10.0)
+        let token = try sink.beginRecording(to: url)
+        sink.append(ramp(800..<2_400), arrivalUptime: 10.1)
+
+        let summary = try XCTUnwrap(sink.finish(token))
+        let mirrored = try XCTUnwrap(summary.canonicalSamples)
+        let decoded = try DictationAudioAnalyzer.loadMono16kSamples(from: url)
+
+        XCTAssertEqual(mirrored.count, 2_400)
+        XCTAssertEqual(mirrored.count, decoded.count)
+        for index in mirrored.indices {
+            XCTAssertEqual(mirrored[index], decoded[index], accuracy: 1e-4)
+        }
+    }
+
+    func testFinishTrimsCanonicalSamplesToEffectiveEndUptime() throws {
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = DictationCaptureSink()
+
+        sink.arm()
+        sink.append(ramp(1..<1_601), arrivalUptime: 100.10)
+        let token = try sink.beginRecording(to: url)
+        sink.append(ramp(1_601..<3_201), arrivalUptime: 100.20)
+
+        let summary = try XCTUnwrap(sink.finish(token, effectiveEndUptime: 100.10))
+        let mirrored = try XCTUnwrap(summary.canonicalSamples)
+        let decoded = try DictationAudioAnalyzer.loadMono16kSamples(from: url)
+
+        XCTAssertEqual(summary.frameCount, 2_400)
+        XCTAssertEqual(mirrored.count, 2_400)
+        XCTAssertEqual(mirrored.count, decoded.count)
+        for index in mirrored.indices {
+            XCTAssertEqual(mirrored[index], decoded[index], accuracy: 1e-4)
+        }
+    }
+
+    func testFinishDropsCanonicalSamplesWhenOverInMemoryCap() throws {
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = DictationCaptureSink(maximumInMemorySamples: 1_500)
+
+        let token = try sink.beginRecording(to: url)
+        sink.append(ramp(0..<1_000), arrivalUptime: 10.0)
+        sink.append(ramp(1_000..<2_000), arrivalUptime: 10.1)
+
+        let summary = try XCTUnwrap(sink.finish(token))
+        XCTAssertNil(summary.canonicalSamples)
+        XCTAssertEqual(summary.frameCount, 2_000)
+        XCTAssertEqual(try readInt16Samples(url), ramp(0..<2_000))
+    }
 }
 
 private final class LockedBool: @unchecked Sendable {

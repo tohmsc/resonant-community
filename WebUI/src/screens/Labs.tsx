@@ -15,11 +15,12 @@ export type LabsFlag =
   | "labsSmartAutoStopEnabled";
 
 /** The beta flags, in the order Labs lists them. */
-export const LABS_FLAGS: readonly { key: LabsFlag; title: string; description: string; windows?: boolean }[] = [
+export const LABS_FLAGS: readonly { key: LabsFlag; title: string; description: string; windows?: boolean; windowsDescription?: string }[] = [
   {
     key: "labsAllIndicatorsEnabled",
     title: "Additional indicators",
     description: "Unlock all nine dictation indicators (Top Notch/Bar, Glass Orb, Caret Dot, Bezel Slit, and more), classic Bottom Pill layouts, and the Top Notch meeting indicator in Indicator.",
+    windows: true,
   },
   {
     key: "glassPillClearGlass",
@@ -27,9 +28,10 @@ export const LABS_FLAGS: readonly { key: LabsFlag; title: string; description: s
     description: "Uses clear refractive glass with adaptive ink for the dictation pill and hover menus instead of dark glass.",
   },
   {
-    key: "glassCircleEnabled",
+    key: "glassCircleEnabled", windows: true,
     title: "Glass Circle",
     description: "Shrinks the Glass Pill to a single circle you can drag anywhere on screen. Live words, models, microphones and meetings come out of it. Reset its position from the menu bar.",
+    windowsDescription: "Shrinks the Glass Pill to a single circle you can drag anywhere on screen. Live words, models, microphones and meetings come out of it. Reset its position from the tray icon’s Dictation indicator menu.",
   },
   {
     key: "liveFieldStreamingEnabled",
@@ -37,15 +39,14 @@ export const LABS_FLAGS: readonly { key: LabsFlag; title: string; description: s
     description: "Types words into the focused text field as you speak and cleans them up when you finish. In apps that don’t allow this, words appear next to the cursor.",
   },
   {
-    key: "labsMeetingTagsEnabled",
+    key: "labsMeetingTagsEnabled", windows: true,
     title: "Meeting tags",
     description: "Show #tags and tag controls on meetings and in the organize menu.",
   },
   {
-    key: "labsSmartAutoStopEnabled",
+    key: "labsSmartAutoStopEnabled", windows: true,
     title: "Smart meeting auto-stop",
     description: "Uses per-app microphone and audio-output detection, speech-gated silence tracking, and reason-aware countdowns to stop recordings cleanly without being tripped by other computer audio.",
-    windows: true,
   },
 ];
 
@@ -103,7 +104,7 @@ export function LabsSection({
                 <span className="mdl-tag beta">Beta</span>
               </span>
             }
-            description={f.description}
+            description={(onWindows && f.windowsDescription) || f.description}
           >
             <Switch.Root
               className="sw"

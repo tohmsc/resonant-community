@@ -15,6 +15,8 @@ enum SupportDiagnostics {
 
     static let exportDisclosure = "Exports system metadata and recent sanitized app logs to a local text file you can inspect before sharing. Never includes your dictations."
 
+    nonisolated static let maxAttachmentUTF8Bytes = 200_000
+
     struct LogEntry: Sendable, Equatable {
         let timestamp: Date
         let category: String
@@ -61,6 +63,67 @@ enum SupportDiagnostics {
             lines.append("")
             return lines.joined(separator: "\n")
         }
+
+        /// Formats the report for automatic support upload, guaranteeing the UTF-8
+        /// payload never exceeds `maxUTF8Bytes` while preserving the full summary
+        /// header and the most recent log entries.
+        nonisolated func attachmentText(maxUTF8Bytes: Int = SupportDiagnostics.maxAttachmentUTF8Bytes) -> String {
+            let limit = max(0, maxUTF8Bytes)
+            guard limit > 0 else { return "" }
+            let full = formattedText()
+            if full.utf8.count <= limit {
+                return full
+            }
+
+            let isoFormatter = ISO8601DateFormatter()
+            isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+            let headerLines: [String] = [
+                "Resonant Diagnostic Report",
+                "Generated: \(isoFormatter.string(from: generatedAt))",
+                "Log window: last \(windowMinutes) minutes",
+                "",
+                "=== System & App Summary ===",
+                summary,
+                "",
+                "=== Recent App Logs (subsystem: \(Logger.resonantSubsystem)) ===",
+                "(Earlier log entries omitted to fit \(limit) byte support upload limit.)",
+            ]
+            let header = headerLines.joined(separator: "\n") + "\n"
+            let headerBytes = header.utf8.count
+            guard headerBytes < limit else {
+                return Self.utf8Prefix(full, maxBytes: limit)
+            }
+
+            var remaining = limit - headerBytes - 1 // trailing newline
+            var tailLines: [String] = []
+            for entry in entries.reversed() {
+                let timestamp = isoFormatter.string(from: entry.timestamp)
+                let line = "[\(timestamp)] [\(entry.level)] [\(entry.category)] \(entry.message)"
+                let lineBytes = line.utf8.count + 1
+                if lineBytes > remaining {
+                    break
+                }
+                tailLines.append(line)
+                remaining -= lineBytes
+            }
+            tailLines.reverse()
+            return header + tailLines.joined(separator: "\n") + "\n"
+        }
+
+        private nonisolated static func utf8Prefix(_ text: String, maxBytes: Int) -> String {
+            var bytes = 0
+            var end = text.startIndex
+            for idx in text.indices {
+                let charBytes = text[idx].utf8.count
+                if bytes + charBytes > maxBytes {
+                    break
+                }
+                bytes += charBytes
+                end = text.index(after: idx)
+            }
+            return String(text[..<end])
+        }
     }
 
     enum ExportOutcome: Equatable {
@@ -70,20 +133,42 @@ enum SupportDiagnostics {
         case failed(String)
     }
 
+    nonisolated static func diagnosticIdentifiers(
+        hipaaMode: Bool,
+        crashDiagnosticsEnabled: Bool,
+        analyticsEnabled: Bool,
+        sentryUserID: String?,
+        posthogDistinctID: String?
+    ) -> (sentry: String, posthog: String) {
+        guard !hipaaMode else { return ("off", "off") }
+        let sentry = crashDiagnosticsEnabled ? (sentryUserID ?? "off") : "off"
+        let posthog = analyticsEnabled ? (posthogDistinctID ?? "off") : "off"
+        return (sentry, posthog)
+    }
+
     static func summary() -> String {
         let settings = SettingsManager.shared
         let memoryGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded())
         let updateChannel = settings.betaTesterEnabled ? "beta" : "stable"
         let dockMode = settings.showInDock ? "dock+menubar" : "menubar-only"
+        let primed = settings.primedLanguages.isEmpty ? "none" : settings.primedLanguages.joined(separator: ",")
+        let ids = diagnosticIdentifiers(
+            hipaaMode: settings.hipaaMode,
+            crashDiagnosticsEnabled: settings.crashDiagnosticsEnabled,
+            analyticsEnabled: settings.analyticsEnabled,
+            sentryUserID: SentryManager.shared.diagnosticsUserID,
+            posthogDistinctID: AnalyticsManager.shared.distinctId
+        )
         return """
         App: \(AppRuntime.appVersion) (\(AppRuntime.buildNumber)), channel \(updateChannel), mode \(dockMode)
         macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
         Mac: \(hardwareModel() ?? "unknown"), \(memoryGB) GB
         Model: \(settings.selectedModelId)
+        Language: \(settings.transcriptionLanguage) (primed: \(primed))
         Microphone: \(microphoneSelectionLabel(settings.microphoneSelection))
         Permissions: mic \(mark(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)), accessibility \(mark(AXIsProcessTrusted())), input monitoring \(mark(CGPreflightListenEventAccess()))
-        Sentry user: \(SentryManager.shared.diagnosticsUserID ?? "off")
-        PostHog id: \(AnalyticsManager.shared.distinctId ?? "off")
+        Sentry user: \(ids.sentry)
+        PostHog id: \(ids.posthog)
         """
     }
 
@@ -229,6 +314,19 @@ enum SupportDiagnostics {
         pattern: #"(?i)\bclock:\s*[^,)\n]+"#
     )
 
+    /// Legacy microphone failure logs containing the device display name.
+    private nonisolated static let microphoneStatusDevicePattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(Microphone (?:delivering digital silence|unresponsive after restarts))\s*:\s*(.+)$"#,
+        options: [.anchorsMatchLines]
+    )
+
+    /// Legacy paste candidate logs containing focused field accessibility title/placeholder values.
+    /// Redacts the entire `title=...,placeholder=...` tail (including commas and newlines).
+    private nonisolated static let pasteFieldValuePattern = try! NSRegularExpression(
+        pattern: #"(?i)\btitle=.*,placeholder=[\s\S]*$"#,
+        options: [.dotMatchesLineSeparators]
+    )
+
     /// The account name in a home-directory path.
     private nonisolated static let homeDirectoryPattern = try! NSRegularExpression(
         pattern: #"/Users/[^/\s"']+"#
@@ -252,6 +350,8 @@ enum SupportDiagnostics {
         message = replaceMatches(of: labelledSpokenTextPattern, in: message, with: "$1: \(placeholder)")
         message = replaceMatches(of: namedDeviceValuePattern, in: message, with: "$1=\(placeholder)")
         message = replaceMatches(of: clockDevicePattern, in: message, with: "clock: \(placeholder)")
+        message = replaceMatches(of: microphoneStatusDevicePattern, in: message, with: "$1: \(placeholder)")
+        message = replaceMatches(of: pasteFieldValuePattern, in: message, with: "title=\(placeholder),placeholder=\(placeholder)")
         message = replaceMatches(of: homeDirectoryPattern, in: message, with: "/Users/\(placeholder)")
         return message
     }

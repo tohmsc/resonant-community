@@ -33,6 +33,7 @@ import "../screens.css";
 import "./speech-models.css";
 import { thisDevice } from "../platform";
 import { SettingsNavRow, SettingsSection } from "../components/SettingsLayout";
+import { LanguageChips, sortLanguagesForDisplay, useLanguagesDisclosure } from "../components/LanguageChips";
 
 // Settings › Speech Models.
 //  1. Your setup: the language you speak, the one recommended setup for it,
@@ -60,12 +61,44 @@ function formatMB(mb: number): string {
   return mb >= 1000 ? `${(mb / 1000).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`;
 }
 
-/** A model's languages as labels, the spoken one first, then A–Z. */
-function languageNames(m: AnyModel, lang: string): string[] {
-  const codes = Array.from(new Set((m.supportedLanguages ?? []).map((c) => normalizeLanguage(c))));
-  return codes
-    .sort((a, b) => (a === lang ? -1 : b === lang ? 1 : languageLabel(a).localeCompare(languageLabel(b))))
-    .map((c) => languageLabel(c));
+/** A model's languages as labels: the ones you dictate in first (in `targets` order), then A–Z. */
+export function languageNames(m: AnyModel, targets: readonly string[]): string[] {
+  return sortLanguagesForDisplay(m.supportedLanguages ?? [], targets).map((c) => languageLabel(c));
+}
+
+/** The "25 languages ›" disclosure for a model's language chips (none for one language). */
+const useLanguageDisclosure = (m: AnyModel | null, idPrefix: string) =>
+  useLanguagesDisclosure(m?.supportedLanguages, `${idPrefix}-${m?.id ?? "none"}`);
+
+function LanguagesButton({
+  m,
+  open,
+  detailId,
+  text,
+  onToggle,
+}: {
+  m: AnyModel;
+  open: boolean;
+  detailId: string;
+  /** The face; defaults to the coverage ("25 languages"). */
+  text?: string;
+  onToggle: () => void;
+}) {
+  const summary = languageSummary(m);
+  return (
+    <button
+      type="button"
+      className="cat-langs-btn"
+      aria-label={`${summary} for ${modelName(m)}`}
+      data-tip={text ? `${open ? "Hide" : "Show"} the ${summary} ${modelName(m)} understands` : undefined}
+      aria-expanded={open}
+      aria-controls={open ? detailId : undefined}
+      onClick={onToggle}
+    >
+      {text ?? summary}
+      <span className={"sm-chev" + (open ? " open" : "")} aria-hidden="true"><Icons.chev /></span>
+    </button>
+  );
 }
 
 /** "English", "18 languages", or "—" when the app doesn't know. */
@@ -132,6 +165,24 @@ function Switcher({
   );
 }
 
+/** A slot's meta line ("25 languages · ~500 MB · Ready"), then a quiet "Languages ›"
+ *  that unfolds every language the model understands, yours first. */
+function SlotMeta({ kind, model, meta, targets }: { kind: string; model: AnyModel | null; meta: string; targets: readonly string[] }) {
+  const langs = useLanguageDisclosure(model, `sm-slot-langs-${kind.toLowerCase()}`);
+  const expandable = model !== null && langs.expandable;
+  return (
+    <>
+      <span className="sm-slot-meta">
+        <small>{meta}</small>
+        {expandable && <LanguagesButton m={model} open={langs.open} detailId={langs.detailId} text="Languages" onToggle={langs.toggle} />}
+      </span>
+      {expandable && langs.open && (
+        <LanguageChips codes={model.supportedLanguages ?? []} targets={targets} className="sm-slot-langs" id={langs.detailId} />
+      )}
+    </>
+  );
+}
+
 /** One job on the controller: which model does it, its state, and a switcher. */
 export function SlotRow({
   kind,
@@ -141,6 +192,7 @@ export function SlotRow({
   progress,
   error,
   switcher,
+  targets = [],
 }: {
   kind: string;
   model: AnyModel | null;
@@ -149,6 +201,8 @@ export function SlotRow({
   progress: number | null;
   error?: string | null;
   switcher: ReactNode;
+  /** Languages you dictate in: they lead the chip strip, filled. */
+  targets?: readonly string[];
 }) {
   return (
     <div className="sm-slot">
@@ -160,7 +214,7 @@ export function SlotRow({
           {isBest && <span className="mdl-tag best is-active">Best fit</span>}
           {model && isBetaName(model) && <span className="mdl-tag beta">Beta</span>}
         </b>
-        <small>{meta}</small>
+        <SlotMeta kind={kind} model={model} meta={meta} targets={targets} />
         {progress !== null && (
           <span className="mdl-bar" role="progressbar" aria-label={`${kind} model download`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
             <span style={{ width: pct(progress) }} />
@@ -209,14 +263,12 @@ export function CatalogRow({
   progress: { value: number; text?: string | null } | null;
   error?: string | null;
 }) {
-  const [open, setOpen] = useState(false);
+  const langs = useLanguageDisclosure(m, "cat-langs");
   const name = modelName(m);
-  const names = languageNames(m, lang);
-  const fits = lang === "auto" || modelSupportsLanguage(m, lang);
-  const missing = effectiveTargetLanguages(lang, primedLanguages).filter((c) => !modelSupportsLanguage(m, c));
+  const targets = effectiveTargetLanguages(lang, primedLanguages);
+  const missing = targets.filter((c) => !modelSupportsLanguage(m, c));
   const off = unavailable(m);
   const released = formatReleased(releasedOn(m.id));
-  const detailId = `cat-langs-${m.id}`;
   const desc = off ?? cleanDescription(m.description);
 
   return (
@@ -233,18 +285,8 @@ export function CatalogRow({
         <small className="cat-meta-narrow">{released} · {m.sizeLabel}</small>
       </div>
       <span className="cat-langs-cell">
-        {names.length > 1 ? (
-          <button
-            type="button"
-            className="cat-langs-btn"
-            aria-label={`${languageSummary(m)} for ${name}`}
-            aria-expanded={open}
-            aria-controls={open ? detailId : undefined}
-            onClick={() => setOpen((o) => !o)}
-          >
-            {languageSummary(m)}
-            <span className={"sm-chev" + (open ? " open" : "")} aria-hidden="true"><Icons.chev /></span>
-          </button>
+        {langs.expandable ? (
+          <LanguagesButton m={m} open={langs.open} detailId={langs.detailId} onToggle={langs.toggle} />
         ) : (
           <span className="cat-langs-one">{languageSummary(m)}</span>
         )}
@@ -253,13 +295,7 @@ export function CatalogRow({
       <span className="mdl-size">{m.sizeLabel}</span>
       <span className="mdl-act">{action}</span>
       <span className="mdl-rm-cell">{remove}</span>
-      {open && (
-        <p className="cat-langs" id={detailId}>
-          {names.map((n, i) => (
-            <span key={n} className={i === 0 && lang !== "auto" && fits ? "on" : undefined}>{n}</span>
-          ))}
-        </p>
-      )}
+      {langs.open && <LanguageChips codes={m.supportedLanguages ?? []} targets={targets} className="cat-langs" id={langs.detailId} />}
       {progress && (
         <div className="mdl-prog" role="progressbar" aria-label={`${name} download`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.value * 100)}>
           <span className="mdl-bar"><span style={{ width: pct(progress.value) }} /></span>
@@ -667,6 +703,7 @@ export function SpeechModelsScreen({ onBack, onOpenLanguages }: {
                   meta={dictMeta}
                   progress={activeDict?.isDownloading ? activeDict.downloadProgress : null}
                   error={activeDict?.error}
+                  targets={targets}
                   switcher={
                     <Switcher
                       label="Dictation model"
@@ -686,6 +723,7 @@ export function SpeechModelsScreen({ onBack, onOpenLanguages }: {
                   meta={meetMeta}
                   progress={switching?.isDownloading ? switching.downloadProgress : null}
                   error={activeMeet?.error}
+                  targets={targets}
                   switcher={
                     <Switcher
                       label="Meeting transcription model"

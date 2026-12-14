@@ -24,6 +24,7 @@ final class AudioRecorder: NSObject {
 
     /// Instant-on: a warm session stays open and delivering between captures.
     private let isLowLatencyModeEnabled: @MainActor () -> Bool
+    var shouldRetainWarmSession: @MainActor () -> Bool = { true }
 
     init(isLowLatencyModeEnabled: @escaping @MainActor () -> Bool = { SettingsManager.shared.lowLatencyMode }) {
         self.isLowLatencyModeEnabled = isLowLatencyModeEnabled
@@ -105,6 +106,7 @@ final class AudioRecorder: NSObject {
     /// Rebuilds of the last capture made because it delivered only exact
     /// zeros, for telemetry. Reset on next start.
     private(set) var lastCaptureDigitalSilenceRestartCount: Int = 0
+    private var lastCaptureCanonicalSamples: (url: URL, samples: [Float])?
 
     private var warmHealthMonitor: Task<Void, Never>?
     private var warmReadySinceUptime: TimeInterval?
@@ -499,6 +501,7 @@ final class AudioRecorder: NSObject {
         lastCaptureDigitalSilenceRestartCount = 0
         lastCaptureHadNonZeroAudio = nil
         lastPreRollRecoveredMilliseconds = 0
+        lastCaptureCanonicalSamples = nil
 
         // A completed context stays installed so late stop/cancel callers can still join
         // its cached terminal operation. It is retired only when the next start begins.
@@ -953,6 +956,7 @@ final class AudioRecorder: NSObject {
         do {
             let result = try await sharedFinalization(for: context)
             if context.cancellationRequested {
+                lastCaptureCanonicalSamples = nil
                 throw CancellationError()
             }
             switch result {
@@ -1055,6 +1059,7 @@ final class AudioRecorder: NSObject {
             cleanupCaptureResources(context, deleteRecording: false, keepSessionWarm: true)
             retirePreRoll()
             if context.cancellationRequested {
+                lastCaptureCanonicalSamples = nil
                 streamingAudio.reset()
                 deleteRecordingIfNeeded(context, url: url ?? context.outputURL)
                 markTerminalIfCurrent(context)
@@ -1063,6 +1068,7 @@ final class AudioRecorder: NSObject {
             markTerminalIfCurrent(context)
             return .finished(url)
         } catch {
+            lastCaptureCanonicalSamples = nil
             streamingAudio.reset()
             retirePreRoll()
             cleanupCaptureResources(
@@ -1284,7 +1290,20 @@ final class AudioRecorder: NSObject {
                 summary.writeFailure ?? "the microphone delivered no audio"
             )
         }
+        if let samples = summary.canonicalSamples {
+            lastCaptureCanonicalSamples = (url: summary.url, samples: samples)
+        }
         return summary.url
+    }
+
+    /// Consumes buffered 16 kHz mono samples from the latest finished capture matching `url`,
+    /// avoiding a stop-time disk read and CAF decode when the recording fit in memory.
+    func consumeCanonicalSamples(for url: URL) -> [Float]? {
+        defer { lastCaptureCanonicalSamples = nil }
+        guard let cached = lastCaptureCanonicalSamples, cached.url == url else {
+            return nil
+        }
+        return cached.samples
     }
 
     /// Waits until a buffer that arrived after the stop request has committed both
@@ -1427,6 +1446,7 @@ final class AudioRecorder: NSObject {
         }
 
         if deleteRecording {
+            lastCaptureCanonicalSamples = nil
             deleteRecordingIfNeeded(context, url: context.outputURL)
         }
     }
@@ -1444,15 +1464,14 @@ final class AudioRecorder: NSObject {
         source: DictationPreviewAudioSource
     ) -> Bool {
         guard isLowLatencyModeEnabled(),
+              shouldRetainWarmSession(),
               context.backend == .captureSession,
               warmSessionIntent == nil,
               !context.backendRestartInFlight,
               context.didObserveNonZeroAudio else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         let secondsSinceLastDelivery = captureSink.lastDeliveryUptime.map { now - $0 }
-        guard CaptureStallPolicy.isWarmSessionDelivering(
-            secondsSinceLastDelivery: secondsSinceLastDelivery
-        ) else { return false }
+        guard CaptureStallPolicy.isWarmSessionDelivering(secondsSinceLastDelivery: secondsSinceLastDelivery) else { return false }
         guard let enabledSince = source.enabledSinceUptime else { return true }
         let silence = CaptureStallPolicy.secondsOfDigitalSilence(
             secondsSinceSessionStart: now - max(enabledSince, context.lastRestartUptime ?? 0),

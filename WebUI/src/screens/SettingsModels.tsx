@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { call, onPush, type DictationModel, type MeetingModel, type ModelsSnapshot } from "../bridge";
 import { Icons } from "../components/Icons";
-import { ModelMakerLogo, inferMaker, isModelMaker } from "../components/BrandLogos";
+import { MakerLogo } from "../components/MakerLogo";
 import { effectiveTargetLanguages, languageCoverage, languageLabel, normalizeLanguage, recommendMeetingModel } from "../modelRecommend";
 import { thisDevice } from "../platform";
 import "./speech-models.css";
 import { SettingsSection } from "../components/SettingsLayout";
+import { LanguageChips, useLanguagesDisclosure } from "../components/LanguageChips";
 
 // Settings › Speech Models (every dictation and meeting model) and the focused
 // transcription card on Settings › Meetings. Every model runs on this Mac,
@@ -83,13 +84,10 @@ export function cleanDescription(description: string): string {
     .join(" · ");
 }
 
+export { MakerLogo };
+
 export const pct = (p: number) => `${Math.round(Math.max(0, Math.min(1, p)) * 100)}%`;
 
-/** The maker's official logo for a model (Swift's `maker`, else inferred from its name). */
-export function MakerLogo({ model, size = 18 }: { model: { id: string; displayName: string; maker?: string }; size?: number }) {
-  const maker = isModelMaker(model.maker) ? model.maker : inferMaker(model.id, model.displayName);
-  return <span className="mdl-logo" aria-hidden="true"><ModelMakerLogo maker={maker ?? model.displayName} size={size} /></span>;
-}
 
 export function InUse() {
   return <span className="set-badge on"><span className="set-dot" aria-hidden="true" />In use</span>;
@@ -99,6 +97,39 @@ export function RemoveButton({ label, disabled, onClick }: { label: string; disa
   return (
     <button type="button" className="mdl-rm" aria-label={label} data-tip={label} disabled={disabled} onClick={onClick}>
       <Icons.trash />
+    </button>
+  );
+}
+
+/** "25 languages": plain text, or a quiet button that unfolds the language chips. */
+function ModelCoverage({
+  coverage,
+  name,
+  expandable,
+  open,
+  detailId,
+  onToggle,
+}: {
+  coverage: string;
+  name: string;
+  expandable: boolean;
+  open: boolean;
+  detailId: string;
+  onToggle: () => void;
+}) {
+  if (!expandable) return <span className="mdl-cov">{coverage}</span>;
+  return (
+    <button
+      type="button"
+      className="mdl-cov mdl-cov-btn"
+      aria-label={`${coverage} for ${name}`}
+      aria-expanded={open}
+      aria-controls={open ? detailId : undefined}
+      data-tip={`${open ? "Hide" : "Show"} the ${coverage} ${name} understands`}
+      onClick={onToggle}
+    >
+      {coverage}
+      <span className={"sm-chev" + (open ? " open" : "")} aria-hidden="true"><Icons.chev /></span>
     </button>
   );
 }
@@ -120,6 +151,8 @@ export function ModelRow({
   logo,
   recommended,
   coverage,
+  supportedLanguages,
+  targets,
 }: {
   name: string;
   tags?: string[];
@@ -137,7 +170,12 @@ export function ModelRow({
   recommended?: boolean;
   /** "English only", "25 languages". */
   coverage?: string;
+  /** With more than one, the coverage unfolds into the language chips. */
+  supportedLanguages?: readonly string[];
+  /** Languages you dictate in: they lead the chips, filled. */
+  targets?: readonly string[];
 }) {
+  const langs = useLanguagesDisclosure(coverage ? supportedLanguages : null, useId());
   return (
     <li className={"mdl" + (active ? " active" : "") + (unavailable ? " off" : "") + (logo ? " has-logo" : "") + (recommended ? " rec" : "")} aria-current={active ? "true" : undefined}>
       {logo}
@@ -148,7 +186,16 @@ export function ModelRow({
           {tags?.map((t) => <span className={t === "Beta" ? "mdl-tag beta" : "mdl-tag"} key={t}>{t}</span>)}
         </b>
         <small className="mdl-desc">
-          {coverage && <span className="mdl-cov">{coverage}</span>}
+          {coverage && (
+            <ModelCoverage
+              coverage={coverage}
+              name={name}
+              expandable={langs.expandable}
+              open={langs.open}
+              detailId={langs.detailId}
+              onToggle={langs.toggle}
+            />
+          )}
           {coverage && description && <span aria-hidden="true"> · </span>}
           {description}
         </small>
@@ -157,6 +204,7 @@ export function ModelRow({
       <span className="mdl-size">{size}</span>
       <span className="mdl-act">{action}</span>
       <span className="mdl-rm-cell">{remove}</span>
+      {langs.open && <LanguageChips codes={supportedLanguages ?? []} targets={targets} className="mdl-langs" id={langs.detailId} />}
       {progress && (
         <div className="mdl-prog" role="progressbar" aria-label={`${name} download`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.value * 100)}>
           <span className="mdl-bar"><span style={{ width: pct(progress.value) }} /></span>
@@ -271,7 +319,7 @@ export function meetingAction(m: MeetingModel, api: ModelsApi): ReactNode {
 }
 
 /** A dictation model row with logo, coverage and remove button. */
-export function DictationModelRow({ m, api, recommended }: { m: DictationModel; api: ModelsApi; recommended?: boolean }) {
+export function DictationModelRow({ m, api, recommended, targets }: { m: DictationModel; api: ModelsApi; recommended?: boolean; targets?: readonly string[] }) {
   const { name, beta } = splitName(m.displayName);
   const busy = api.models?.isDictationBusy ?? false;
   return (
@@ -280,6 +328,8 @@ export function DictationModelRow({ m, api, recommended }: { m: DictationModel; 
       logo={<MakerLogo model={m} />}
       recommended={recommended}
       coverage={languageCoverage(m)}
+      supportedLanguages={m.supportedLanguages}
+      targets={targets}
       tags={beta ? ["Beta"] : undefined}
       description={cleanDescription(m.description)}
       size={m.sizeLabel}
@@ -301,7 +351,7 @@ export function DictationModelRow({ m, api, recommended }: { m: DictationModel; 
 }
 
 /** A meeting transcription model row with logo and coverage. */
-export function MeetingModelRow({ m, api, recommended }: { m: MeetingModel; api: ModelsApi; recommended?: boolean }) {
+export function MeetingModelRow({ m, api, recommended, targets }: { m: MeetingModel; api: ModelsApi; recommended?: boolean; targets?: readonly string[] }) {
   const { name, beta } = splitName(m.displayName);
   const tags = [
     ...(beta ? ["Beta"] : []),
@@ -314,6 +364,8 @@ export function MeetingModelRow({ m, api, recommended }: { m: MeetingModel; api:
       logo={<MakerLogo model={m} />}
       recommended={recommended}
       coverage={languageCoverage(m)}
+      supportedLanguages={m.supportedLanguages}
+      targets={targets}
       tags={tags}
       description={m.unavailableReason ?? m.description}
       note={m.isActive && m.note ? m.note : null}
@@ -381,7 +433,7 @@ export function MeetingModelsCards({ language, primedLanguages, onOpenSpeechMode
         <>
           {active && (
             <ul className="mdl-list with-logo">
-              <MeetingModelRow m={active} api={api} recommended={checked && recIsActive} />
+              <MeetingModelRow m={active} api={api} recommended={checked && recIsActive} targets={targets} />
             </ul>
           )}
 
@@ -437,7 +489,7 @@ export function MeetingModelsCards({ language, primedLanguages, onOpenSpeechMode
               {showAll && (
                 <ul className="mdl-list with-logo">
                   {others.map((m) => (
-                    <MeetingModelRow key={m.id} m={m} api={api} recommended={checked && rec?.model.id === m.id} />
+                    <MeetingModelRow key={m.id} m={m} api={api} recommended={checked && rec?.model.id === m.id} targets={targets} />
                   ))}
                 </ul>
               )}

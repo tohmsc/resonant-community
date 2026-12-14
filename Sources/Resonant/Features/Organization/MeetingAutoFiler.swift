@@ -60,7 +60,8 @@ enum MeetingAutoFiler {
         companyByEmail: [String: OrganizationStore.ResolvedCompany] = [:],
         excludedCompanyEmails: Set<String> = [],
         ownDomains own: Set<String>,
-        handled: Set<String>
+        handled: Set<String>,
+        canonicalPersonKey: (String) -> String = { $0 }
     ) -> [PlannedFile] {
         let liveFolderIDs = Set(folders.map(\.id))
         guard !liveFolderIDs.isEmpty else { return [] }
@@ -96,7 +97,8 @@ enum MeetingAutoFiler {
                 titleRules: titleRules,
                 companyByEmail: companyByEmail,
                 excludedCompanyEmails: excludedCompanyEmails,
-                ownDomains: own
+                ownDomains: own,
+                canonicalPersonKey: canonicalPersonKey
             ) {
                 out.append(PlannedFile(itemID: meeting.itemID, folderID: folderID, reason: "rule"))
                 continue
@@ -123,16 +125,27 @@ enum MeetingAutoFiler {
         titleRules: [Rule],
         companyByEmail: [String: OrganizationStore.ResolvedCompany],
         excludedCompanyEmails: Set<String>,
-        ownDomains: Set<String>
+        ownDomains: Set<String>,
+        canonicalPersonKey: (String) -> String
     ) -> String? {
         if !personRules.isEmpty {
             let keys = Set(meeting.people.flatMap { person -> [String] in
                 var list: [String] = []
-                if !person.key.isEmpty { list.append(person.key.lowercased()) }
-                if let email = person.email?.lowercased() { list.append(email) }
+                if !person.key.isEmpty {
+                    let k = person.key.lowercased()
+                    list.append(k)
+                    list.append(canonicalPersonKey(k).lowercased())
+                }
+                if let email = person.email?.lowercased() {
+                    list.append(email)
+                    list.append(canonicalPersonKey(email).lowercased())
+                }
                 return list
             })
-            if let hit = personRules.first(where: { keys.contains($0.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }) {
+            if let hit = personRules.first(where: {
+                let normRule = $0.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return keys.contains(normRule) || keys.contains(canonicalPersonKey(normRule).lowercased())
+            }) {
                 return hit.folderID
             }
         }

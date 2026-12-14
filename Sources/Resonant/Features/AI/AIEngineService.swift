@@ -1346,4 +1346,295 @@ enum AIEngineService {
         }
         return text
     }
+
+    @MainActor
+    static func completeWithImage(
+        system: String,
+        user: String,
+        imageBase64: String,
+        mimeType: String = "image/png",
+        task: AITaskKind,
+        settings: SettingsManager,
+        maxTokens: Int = 500,
+        session: URLSession? = nil
+    ) async -> (text: String, engineLabel: String)? {
+        guard !Task.isCancelled, !settings.hipaaMode, settings.aiProcessingModeEnum != .offline else { return nil }
+        let capabilities = await probeCapabilities(settings: settings, allowCache: true, session: session)
+        let currentMode = settings.aiProcessingModeEnum
+        guard !Task.isCancelled, !settings.hipaaMode, currentMode != .offline else { return nil }
+        let resolved = AIEngineResolver.resolve(mode: currentMode, task: task, capabilities: capabilities)
+
+        func tryBYOKVision() async -> (String, String)? {
+            let mode = settings.aiProcessingModeEnum
+            guard !Task.isCancelled, !settings.hipaaMode, mode == .auto || mode == .byok else { return nil }
+            let provider = settings.aiBYOKProviderEnum
+            let baseURL = settings.aiBYOKBaseURL
+            let byokKey = settings.byokAPIKey(for: provider, customBaseURL: baseURL)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !byokKey.isEmpty else { return nil }
+            let byokModel = settings.aiBYOKModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveModel = byokModel.isEmpty ? provider.defaultModel : byokModel
+            guard !effectiveModel.isEmpty else { return nil }
+            let label = "\(provider.displayName) · \(effectiveModel)"
+            if provider == .anthropic {
+                do {
+                    let text = try await callAnthropicVision(
+                        apiKey: byokKey,
+                        model: effectiveModel,
+                        system: system,
+                        user: user,
+                        imageBase64: imageBase64,
+                        mimeType: mimeType,
+                        maxTokens: maxTokens,
+                        session: session
+                    )
+                    return (text, label)
+                } catch {
+                    return nil
+                }
+            }
+            let endpoint = provider.resolvedEndpointURL(customBaseURL: baseURL)
+            guard LocalAIMeetingRefiner.isAllowedEndpointURL(endpoint) else { return nil }
+            do {
+                let text = try await callOpenAICompatibleVision(
+                    endpointURL: endpoint,
+                    apiKey: byokKey,
+                    model: effectiveModel,
+                    system: system,
+                    user: user,
+                    imageBase64: imageBase64,
+                    mimeType: mimeType,
+                    maxTokens: maxTokens,
+                    session: session
+                )
+                return (text, label)
+            } catch {
+                return nil
+            }
+        }
+
+        func tryLocalAIVision() async -> (String, String)? {
+            let mode = settings.aiProcessingModeEnum
+            guard !Task.isCancelled,
+                  !settings.hipaaMode,
+                  mode == .auto || mode == .localAI,
+                  capabilities.localAIReachable,
+                  LocalAIMeetingRefiner.isAllowedEndpointURL(capabilities.localAIEndpointURL) else {
+                return nil
+            }
+            let configuredModel = settings.localAIModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveModel = configuredModel.isEmpty
+                ? (capabilities.detectedLocalModels.first ?? capabilities.localAIPreset.defaultModel)
+                : configuredModel
+            guard !effectiveModel.isEmpty else { return nil }
+            let key = settings.localAIAPIKey(forEndpoint: capabilities.localAIEndpointURL)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveKey = key.isEmpty ? nil : key
+            do {
+                let text = try await callOpenAICompatibleVision(
+                    endpointURL: capabilities.localAIEndpointURL,
+                    apiKey: effectiveKey,
+                    model: effectiveModel,
+                    system: system,
+                    user: user,
+                    imageBase64: imageBase64,
+                    mimeType: mimeType,
+                    maxTokens: maxTokens,
+                    session: session
+                )
+                return (text, "\(capabilities.localAIPreset.displayName) · \(effectiveModel)")
+            } catch {
+                return nil
+            }
+        }
+
+        switch resolved.engineId {
+        case "byok":
+            if let hit = await tryBYOKVision() { return hit }
+            return await tryLocalAIVision()
+        case "local_ai":
+            if let hit = await tryLocalAIVision() { return hit }
+            return await tryBYOKVision()
+        default:
+            if let hit = await tryBYOKVision() { return hit }
+            return await tryLocalAIVision()
+        }
+    }
+
+    private static func callAnthropicVision(
+        apiKey: String,
+        model: String,
+        system: String,
+        user: String,
+        imageBase64: String,
+        mimeType: String,
+        maxTokens: Int,
+        session: URLSession? = nil
+    ) async throws -> String {
+        guard let url = URL(string: AIBYOKProvider.anthropic.defaultBaseURL) else {
+            throw ServiceError.invalidEndpoint
+        }
+        struct ImageSource: Encodable {
+            let type: String
+            let media_type: String
+            let data: String
+        }
+        struct ContentBlock: Encodable {
+            let type: String
+            let text: String?
+            let source: ImageSource?
+        }
+        struct Message: Encodable {
+            let role: String
+            let content: [ContentBlock]
+        }
+        struct Payload: Encodable {
+            let model: String
+            let max_tokens: Int
+            let system: String
+            let messages: [Message]
+        }
+        let body = Payload(
+            model: model,
+            max_tokens: max(64, maxTokens),
+            system: system,
+            messages: [
+                Message(
+                    role: "user",
+                    content: [
+                        ContentBlock(
+                            type: "image",
+                            text: nil,
+                            source: ImageSource(type: "base64", media_type: mimeType, data: imageBase64)
+                        ),
+                        ContentBlock(type: "text", text: user, source: nil),
+                    ]
+                )
+            ]
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, response) = try await (session ?? completionSession).data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw ServiceError.httpError(status, safeHTTPStatusMessage(status: status))
+        }
+        struct AnthropicResponse: Decodable {
+            struct Block: Decodable {
+                let type: String?
+                let text: String?
+            }
+            let content: [Block]?
+        }
+        let decoded = try JSONDecoder().decode(AnthropicResponse.self, from: data)
+        let text = (decoded.content ?? [])
+            .filter { $0.type == "text" }
+            .compactMap(\.text)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw ServiceError.emptyResponse }
+        return text
+    }
+
+    private static func callOpenAICompatibleVision(
+        endpointURL: String,
+        apiKey: String?,
+        model: String,
+        system: String,
+        user: String,
+        imageBase64: String,
+        mimeType: String,
+        maxTokens: Int,
+        session: URLSession? = nil
+    ) async throws -> String {
+        guard let url = LocalAIMeetingRefiner.chatCompletionsURL(from: endpointURL) else {
+            throw ServiceError.invalidEndpoint
+        }
+        struct ImageURLRef: Encodable {
+            let url: String
+        }
+        struct ContentPart: Encodable {
+            let type: String
+            let text: String?
+            let image_url: ImageURLRef?
+        }
+        struct UserMessage: Encodable {
+            let role: String
+            let content: [ContentPart]
+        }
+        struct SystemMessage: Encodable {
+            let role: String
+            let content: String
+        }
+        struct EncodableMessage: Encodable {
+            let system: SystemMessage?
+            let user: UserMessage?
+
+            func encode(to encoder: Encoder) throws {
+                if let system {
+                    try system.encode(to: encoder)
+                } else if let user {
+                    try user.encode(to: encoder)
+                }
+            }
+        }
+        struct Payload: Encodable {
+            let model: String
+            let temperature: Double
+            let max_tokens: Int
+            let messages: [EncodableMessage]
+        }
+        let dataURI = "data:\(mimeType);base64,\(imageBase64)"
+        let body = Payload(
+            model: model,
+            temperature: 0.15,
+            max_tokens: max(64, maxTokens),
+            messages: [
+                EncodableMessage(system: SystemMessage(role: "system", content: system), user: nil),
+                EncodableMessage(
+                    system: nil,
+                    user: UserMessage(
+                        role: "user",
+                        content: [
+                            ContentPart(type: "text", text: user, image_url: nil),
+                            ContentPart(type: "image_url", text: nil, image_url: ImageURLRef(url: dataURI)),
+                        ]
+                    )
+                ),
+            ]
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, response) = try await (session ?? completionSession).data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw ServiceError.httpError(status, safeHTTPStatusMessage(status: status))
+        }
+        struct ChatResponse: Decodable {
+            struct Choice: Decodable {
+                struct Message: Decodable { let content: String? }
+                let message: Message?
+            }
+            let choices: [Choice]?
+        }
+        let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
+        guard let text = decoded.choices?.first?.message?.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            throw ServiceError.emptyResponse
+        }
+        return text
+    }
 }

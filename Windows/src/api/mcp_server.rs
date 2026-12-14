@@ -7,11 +7,13 @@ use std::path::PathBuf;
 #[derive(Debug, Deserialize)]
 pub struct JSONRPCRequest {
     #[allow(dead_code)]
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    method: String,
-    params: Option<Value>,
+    pub jsonrpc: Option<String>,
+    pub id: Option<Value>,
+    pub method: String,
+    pub params: Option<Value>,
 }
+
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 #[derive(Debug, Serialize)]
 pub struct JSONRPCResponse {
@@ -113,25 +115,54 @@ impl MCPServer {
     }
 
     pub fn dispatch(&self, req: &JSONRPCRequest) -> Option<JSONRPCResponse> {
+        self.dispatch_with_protocol(req, "2024-11-05", false)
+    }
+
+    pub fn dispatch_http(&self, req: &JSONRPCRequest) -> Option<JSONRPCResponse> {
+        self.dispatch_with_protocol(req, "2025-03-26", true)
+    }
+
+    fn dispatch_with_protocol(
+        &self,
+        req: &JSONRPCRequest,
+        default_protocol_version: &str,
+        negotiate_protocol: bool,
+    ) -> Option<JSONRPCResponse> {
+        if req.method.starts_with("notifications/") {
+            return None;
+        }
         let id = req.id.clone().unwrap_or(Value::Null);
-        match req.method.as_str() {
-            "initialize" => Some(JSONRPCResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "resonant", "version": "1.0.0" }
-                })),
-                error: None,
-            }),
-            "notifications/initialized" => None,
-            "ping" => Some(JSONRPCResponse {
+        let resp = match req.method.as_str() {
+            "initialize" => {
+                let requested = req
+                    .params
+                    .as_ref()
+                    .and_then(|v| v.get("protocolVersion"))
+                    .and_then(Value::as_str);
+                let negotiated = if negotiate_protocol {
+                    requested
+                        .filter(|v| SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(v))
+                        .unwrap_or(default_protocol_version)
+                } else {
+                    default_protocol_version
+                };
+                JSONRPCResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({
+                        "protocolVersion": negotiated,
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": { "name": "resonant", "version": "1.0.0" }
+                    })),
+                    error: None,
+                }
+            }
+            "ping" => JSONRPCResponse {
                 jsonrpc: "2.0",
                 id,
                 result: Some(json!({})),
                 error: None,
-            }),
+            },
             "tools/list" => {
                 let tools: Vec<Value> = WorkspaceTools::all_tools()
                     .into_iter()
@@ -143,29 +174,37 @@ impl MCPServer {
                         })
                     })
                     .collect();
-                Some(JSONRPCResponse {
+                JSONRPCResponse {
                     jsonrpc: "2.0",
                     id,
                     result: Some(json!({ "tools": tools })),
                     error: None,
-                })
+                }
             }
             "tools/call" => {
                 let Some(params) = req.params.as_ref().and_then(|v| v.as_object()) else {
-                    return Some(JSONRPCResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: None,
-                        error: Some(json!({ "code": -32602, "message": "Invalid params" })),
-                    });
+                    return if req.id.is_none() && negotiate_protocol {
+                        None
+                    } else {
+                        Some(JSONRPCResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: None,
+                            error: Some(json!({ "code": -32602, "message": "Invalid params" })),
+                        })
+                    };
                 };
                 let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
-                    return Some(JSONRPCResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: None,
-                        error: Some(json!({ "code": -32602, "message": "Missing tool name" })),
-                    });
+                    return if req.id.is_none() && negotiate_protocol {
+                        None
+                    } else {
+                        Some(JSONRPCResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: None,
+                            error: Some(json!({ "code": -32602, "message": "Missing tool name" })),
+                        })
+                    };
                 };
                 let args = params
                     .get("arguments")
@@ -181,7 +220,7 @@ impl MCPServer {
                     live_hipaa,
                 );
                 let formatted = serde_json::to_string_pretty(&res.payload).unwrap_or_default();
-                Some(JSONRPCResponse {
+                JSONRPCResponse {
                     jsonrpc: "2.0",
                     id,
                     result: Some(json!({
@@ -189,15 +228,19 @@ impl MCPServer {
                         "isError": res.is_error
                     })),
                     error: None,
-                })
+                }
             }
-            _ => Some(JSONRPCResponse {
+            _ => JSONRPCResponse {
                 jsonrpc: "2.0",
                 id,
                 result: None,
                 error: Some(json!({ "code": -32601, "message": "Method not found" })),
-            }),
+            },
+        };
+        if req.id.is_none() && negotiate_protocol {
+            return None;
         }
+        Some(resp)
     }
 }
 

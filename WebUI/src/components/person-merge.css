@@ -1,0 +1,224 @@
+/* Person identity merging: PersonMergeCard, MergePersonPopover, alias pills,
+   the merge / unmerge notice, and the Settings › Voice ID lists. Monochrome;
+   confidence is plain text, never an icon. */
+
+/* ── merge card ─────────────────────────────────────────────────────────── */
+/* At rest the card answers three things: who looks like one person, which
+   profile is kept, and what to do. Everything else waits for intent:
+     row hover / keyboard focus → that row's stats and "Make primary"
+     "Why these match"          → reasons and pair evidence
+     Merge hover / focus        → "Keeps …" preview of the result
+   Revealed parts sit at a trailing edge and fade in place, so nothing moves
+   and nothing leaves a hole. Without hover (touch) they simply stay visible. */
+.pmc { container: pmc / inline-size; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; border-radius: 10px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); padding: var(--s-4); }
+.pmc > * { grid-column: 1 / -1; }
+.pmc.compact { margin-top: var(--s-6); padding-block: var(--s-3); }
+
+.pmc-h { grid-row: 1; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--s-3); }
+.pmc-q { flex: 1; min-width: 0; margin: 0; font: 600 14px/20px var(--sans); color: var(--ink); text-wrap: balance; }
+.pmc-tier { flex: none; font: 12px/20px var(--sans); color: var(--ink-3); white-space: nowrap; }
+
+.pmc-list { grid-row: 2; list-style: none; margin: var(--s-2) 0 0; padding: 0; }
+.pmc-m { display: grid; grid-template-columns: 20px 32px minmax(0, 1fr) auto; column-gap: var(--s-3); align-items: center; padding: 6px var(--s-2); margin: 0 calc(-1 * var(--s-2)); border-radius: 6px; transition: opacity .15s ease-out, background-color .12s ease-out; }
+@media (hover: hover) { .pmc-m:hover { background: var(--bg-3); } }
+.pmc-m.off { opacity: .55; }
+.pmc-m.off .pmc-name { text-decoration: line-through; text-decoration-color: var(--ink-3); }
+
+.pmc-check { position: relative; grid-area: 1 / 1 / span 2 / auto; display: grid; place-items: center; width: 20px; height: 20px; }
+.pmc-check input { position: absolute; inset: -6px; margin: 0; opacity: 0; cursor: default; }
+.pmc-box { width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); color: var(--on-fill); transition: background-color .12s ease-out, box-shadow .12s ease-out, scale .12s ease-out; }
+.pmc-box .ico { width: 12px; height: 12px; }
+.pmc-check input:checked + .pmc-box, .pmc-box.on { background: var(--fill); box-shadow: none; }
+.pmc-check input:active:not(:disabled) + .pmc-box { scale: .9; }
+.pmc-check input:focus-visible + .pmc-box { outline: 2px solid var(--ink); outline-offset: 2px; }
+.pmc-box.sm { width: 14px; height: 14px; border-radius: 3.5px; }
+.pmc-box.sm .ico { width: 10px; height: 10px; color: var(--on-fill); }
+
+.face.pmc-face { flex: none; width: 32px; height: 32px; margin: 0; font-size: 11px; box-shadow: none; }
+.pmc-m .face.pmc-face { grid-area: 1 / 2 / span 2 / auto; }
+.pmc-m-w { display: contents; }
+.pmc-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 13px; color: var(--ink); }
+.pmc-m .pmc-name { grid-area: 1 / 3; line-height: 20px; }
+/* Second line: the emails, then the stats in whatever room is left. The stats
+   never claim a line of their own, so hiding them cannot leave an empty one. */
+.pmc-m-d { grid-area: 2 / 3; display: flex; align-items: flex-end; min-width: 0; font-size: 12px; line-height: 18px; color: var(--ink-2); }
+.pmc-m-e { flex: 0 1 auto; min-width: 0; display: flex; flex-wrap: wrap; column-gap: var(--s-2); -webkit-user-select: text; user-select: text; }
+.pmc-m-e > span { min-width: 0; overflow-wrap: anywhere; }
+/* Each stat carries its middot in its own left padding, and the line is
+   shifted and clipped by that padding, so it never starts on a dot. It is one
+   line tall and wraps: a stat that does not fit drops out whole instead of
+   being cut mid-word. */
+.pmc-m-meta, .vm-vp-meta { --dot: 14px; display: flex; flex-wrap: wrap; font: 11px/18px var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.pmc-m-meta { flex: 1 1 0; min-width: 0; height: 18px; overflow: hidden; margin-left: calc(var(--s-3) - var(--dot)); clip-path: inset(0 0 0 var(--dot)); }
+.pmc-m-meta:only-child { margin-left: calc(-1 * var(--dot)); }
+:is(.pmc-m-meta, .vm-vp-meta) > span { position: relative; padding-left: var(--dot); white-space: nowrap; }
+:is(.pmc-m-meta, .vm-vp-meta) > span::before { content: "·"; position: absolute; left: 0; width: var(--dot); text-align: center; }
+
+/* "Primary" is a soft filled tag, always there. "Make primary" is the same
+   slot on the other rows, shown with the row. */
+.pmc-prim { position: relative; grid-area: 1 / 4 / span 2 / auto; display: inline-flex; align-items: center; height: var(--chip); padding: 0 var(--s-2); border-radius: 12px; font: 500 11.5px/1 var(--sans); color: var(--ink-3); transition: opacity .14s ease-out, background-color .12s ease-out, color .12s ease-out; }
+.pmc-prim input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: default; }
+.pmc-prim:hover:not(.on):has(input:not(:disabled)) { color: var(--ink); background: var(--line); }
+.pmc-prim.on { color: var(--ink); background: var(--line); }
+.pmc-m.off .pmc-prim { visibility: hidden; }
+.pmc-prim:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+.pmc-why { display: contents; }
+.pmc-why-t { all: unset; grid-area: 4 / 1; justify-self: start; display: inline-flex; align-items: center; gap: 6px; height: var(--ctl-sm); padding: 0 var(--s-2); margin: var(--s-2) 0 0 calc(-1 * var(--s-2)); border-radius: 6px; font: 500 12px var(--sans); color: var(--ink-2); transition: color .12s ease-out, background-color .12s ease-out; }
+.pmc-why-t:hover { color: var(--ink); background: var(--line); }
+.pmc-why-t:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.pmc-why-t .ico { width: 12px; height: 12px; color: var(--ink-3); transition: rotate .15s ease-out; }
+.pmc-why-t[aria-expanded="true"] .ico { rotate: 180deg; }
+.pmc-why-n { font: 11px var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.pmc-why-b { grid-area: 5 / 1 / auto / -1; margin-top: var(--s-2); animation: pmc-in .16s ease-out; }
+@keyframes pmc-in { from { opacity: 0; translate: 0 -4px; } }
+
+.pmc-reasons { list-style: none; margin: 0 0 var(--s-2); padding: 0; font-size: 12.5px; line-height: 18px; color: var(--ink-2); text-wrap: pretty; }
+.pmc-reasons:empty, .pmc-pairs:empty { display: none; }
+.pmc-pairs { list-style: none; margin: 0; padding: 0; border-radius: 8px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+.pmc-pairs li { padding: var(--s-2) var(--s-3); }
+.pmc-pairs li + li { box-shadow: inset 0 1px 0 var(--line); }
+.pmc-pair-h { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: var(--s-3); }
+.pmc-pair-n { min-width: 0; font-size: 12.5px; color: var(--ink); overflow-wrap: anywhere; }
+.pmc-pair-rule { font: 11px var(--mono); color: var(--ink-3); }
+.pmc-pair-stats { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-3); margin-top: var(--s-h); font: 11.5px/16px var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.pmc-pair-why { margin: var(--s-h) 0 0; font-size: 12px; line-height: 16px; color: var(--ink-3); }
+
+.pmc-err { grid-row: 3; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin: var(--s-2) 0 0; padding: var(--s-2) var(--s-3); border-radius: 8px; font-size: 12.5px; line-height: 18px; color: var(--live-text); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
+.pmc-err > span { flex: 1; min-width: 0; }
+.pmc-err .md-link { color: var(--ink-2); }
+
+.pmc-f { position: relative; grid-area: 4 / 2; display: flex; align-items: center; justify-content: flex-end; gap: var(--s-2); min-width: 0; margin-top: var(--s-2); }
+.pmc-f-note { flex: 1; min-width: 0; text-align: right; font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pmc-f-note.warn { color: var(--ink-2); }
+
+/* Hover and keyboard reveal. Clicking a checkbox is not :focus-visible, so a
+   row does not stay lit after the pointer has moved on. */
+@media (hover: hover) {
+  .pmc-m-meta:not(:only-child), .pmc-prim:not(.on), .pmc-why-n, .pmc-f-note:not(.warn) { opacity: 0; transition: opacity .14s ease-out; }
+  .pmc-m:is(:hover, :has(:focus-visible)) :is(.pmc-m-meta, .pmc-prim),
+  .pmc-why-t:is(:hover, :focus-visible, [aria-expanded="true"]) .pmc-why-n,
+  .pmc-f:has(.btn.p:is(:hover, :focus-visible)) .pmc-f-note { opacity: 1; }
+}
+/* No hover to preview with: the "Keeps …" line is for screen readers only. */
+@media (hover: none) {
+  .pmc-f-note:not(.warn) { position: absolute; left: 0; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pmc-why-b { animation: none; }
+  .pmc-m, .pmc-m-meta, .pmc-prim, .pmc-why-n, .pmc-f-note, .pmc-why-t .ico { transition: none; }
+}
+
+/* Small card (a 390px window, a narrow settings column). Same two-line rows;
+   the email line runs the full width under the name, the confidence sits
+   under the question, and the actions get a row of their own. */
+@container pmc (max-width: 460px) {
+  .pmc-tier { flex-basis: 100%; line-height: 18px; }
+  .pmc-m { grid-template-columns: 20px 28px minmax(0, 1fr) auto; column-gap: var(--s-2); }
+  .pmc-m .face.pmc-face { width: 28px; height: 28px; font-size: 10px; }
+  .pmc-prim { grid-area: 1 / 4; }
+  .pmc-m-d { grid-column: 3 / -1; }
+  .pmc-why-t { grid-column: 1 / -1; }
+  .pmc-f { grid-area: 6 / 1 / auto / -1; flex-wrap: wrap; margin-top: var(--s-3); }
+  .pmc-f .btn { flex: 1; }
+  .pmc-f-note:not(.warn) { position: absolute; left: 0; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+  .pmc-f-note.warn { flex-basis: 100%; text-align: left; white-space: normal; }
+}
+
+/* ── manual merge popover ───────────────────────────────────────────────── */
+.menu.pop-link.pop-merge { width: min(340px, calc(100vw - 24px)); }
+.pop-merge :is(button.mi, label.mi) { all: unset; box-sizing: border-box; position: relative; width: 100%; display: flex; align-items: center; gap: var(--s-2); min-height: 40px; padding: var(--s-1) var(--s-2); border-radius: 6px; cursor: default; }
+.pop-merge :is(button.mi, label.mi):hover { background: var(--line); }
+.pop-merge button.mi:focus-visible, .pop-merge label.mi:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: -2px; }
+.pop-merge button.mi[aria-pressed="true"], .pop-merge label.mi.on { background: var(--bg-2); }
+.pop-merge label.mi input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: default; }
+.pop-merge .mi .face { flex: none; }
+.pop-merge .pop-n { display: flex; flex-direction: column; font-size: 13px; line-height: 17px; text-align: left; }
+.pop-merge-n, .pop-merge-e { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop-merge-e { font-size: 12px; line-height: 15px; color: var(--ink-3); }
+.pop-merge .mi small { flex: none; margin-left: var(--s-1); font: 11.5px var(--sans); white-space: nowrap; }
+/* "Similar name" explains the sort order; it shows with the row you point at.
+   "Current" on the review step is a fact and stays. */
+@media (hover: hover) {
+  .pop-merge .mi[aria-pressed] small { opacity: 0; transition: opacity .14s ease-out; }
+  .pop-merge .mi[aria-pressed]:is(:hover, :focus-visible) small { opacity: 1; }
+}
+.pop-merge-foot { align-items: center; flex-wrap: wrap; }
+.pop-merge-count { margin-right: auto; font-size: 12px; color: var(--ink-3); }
+
+/* ── alias pills (Person header, learned profiles) ──────────────────────── */
+.pm-aliases { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) 6px; margin-top: var(--s-2); }
+.pm-aliases-l { font-size: 12px; color: var(--ink-3); margin-right: var(--s-h); }
+.pm-alias { display: inline-flex; align-items: center; gap: 2px; height: var(--chip); max-width: 100%; padding: 0 var(--s-h) 0 var(--s-2); border-radius: 12px; font: 12px var(--sans); color: var(--ink-2); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); transition: opacity .15s ease-out; }
+.pm-alias.busy { opacity: .5; }
+.pm-alias-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; -webkit-user-select: text; user-select: text; }
+.pm-alias-x { all: unset; flex: none; width: 20px; height: 20px; border-radius: 10px; display: grid; place-items: center; color: var(--ink-3); }
+.pm-alias-x .ico { width: 10px; height: 10px; }
+.pm-alias-x:hover:not(:disabled) { color: var(--ink); background: var(--line-2); }
+.pm-alias-x:focus-visible { outline: 1.5px solid var(--ink); }
+/* Dedicated trailing slot keeps pill width steady while keeping address text
+   selectable and separate from the Unmerge hit target. */
+@media (hover: hover) {
+  .pm-alias-x { opacity: 0; pointer-events: none; transition: opacity .14s ease-out; }
+  .pm-alias:hover .pm-alias-x, .pm-alias-x:focus-visible { opacity: 1; pointer-events: auto; }
+}
+@media (prefers-reduced-motion: reduce) { .pm-alias-x, .pop-merge .mi small { transition: none; } }
+.pm-aliases-err { flex-basis: 100%; font-size: 12px; color: var(--live-text); }
+
+/* ── notice with Undo ───────────────────────────────────────────────────── */
+.pm-notice { display: flex; align-items: center; gap: var(--s-2); margin-top: var(--s-4); padding: 0 var(--s-1) 0 var(--s-3); min-height: var(--ctl); border-radius: 8px; font-size: 12.5px; color: var(--ink); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line-2); animation: pmc-in .16s ease-out; }
+.pm-notice > .ico { flex: none; width: 14px; height: 14px; color: var(--ink-2); }
+.pm-notice.err { color: var(--live-text); }
+.pm-notice-t { flex: 1; min-width: 0; overflow-wrap: anywhere; padding-block: 6px; }
+.pm-notice .md-link { flex: none; font-weight: 500; }
+.pm-notice-x { all: unset; flex: none; width: var(--ctl-sm); height: var(--ctl-sm); border-radius: 6px; display: grid; place-items: center; color: var(--ink-3); }
+.pm-notice-x .ico { width: 12px; height: 12px; }
+.pm-notice-x:hover { color: var(--ink); background: var(--line); }
+.pm-notice-x:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) { .pm-notice { animation: none; } }
+
+/* ── Settings › Voice ID blocks ─────────────────────────────────────────── */
+.vm-notice { margin: var(--s-2) 0; }
+.vm-block { padding: var(--s-3) 0 var(--s-4); box-shadow: inset 0 1px 0 var(--line); }
+.vm-h b { display: block; font-weight: 500; }
+.vm-h small { display: block; max-width: 60ch; margin-top: var(--s-h); font-size: 12px; line-height: 1.4; color: var(--ink-3); }
+.vm-cards { display: grid; gap: var(--s-3); margin-top: var(--s-3); }
+.vm-block > .pmc-err { margin-top: 0; }
+/* Learned speakers: a plain roster of face, name and email. A row's numbers
+   show when you point at it; focusing the list with the keyboard shows them
+   for every row at once. */
+.vm-vps { container: vm-vps / inline-size; list-style: none; margin: var(--s-2) 0 0; padding: 0; border-radius: 6px; }
+.vm-vps:focus-visible { outline: 2px solid var(--ink); outline-offset: var(--s-1); }
+.vm-vp { display: flex; align-items: flex-start; gap: var(--s-3); padding: 6px 0; }
+.vm-vp-w { flex: 1; min-width: 0; }
+.vm-vp-n { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--s-2); min-height: 32px; align-content: center; }
+.vm-vp-e { min-width: 0; font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
+.vm-vp .pm-aliases { margin: 0 0 var(--s-h); }
+/* Wide: three right-aligned stat columns that line up down the list. */
+.vm-vp-meta { flex: none; flex-wrap: nowrap; height: 32px; align-items: center; }
+.vm-vp-meta > span { min-width: 11ch; text-align: right; }
+.vm-vp-meta > span::before { content: none; }
+.vm-vp-meta > span:nth-child(2) { min-width: 8ch; }
+@media (hover: hover) {
+  @container vm-vps (width > 520px) {
+    .vm-vp-meta { opacity: 0; transition: opacity .14s ease-out; }
+    .vm-vp:is(:hover, :focus-within) .vm-vp-meta, .vm-vps:focus-visible .vm-vp-meta { opacity: 1; }
+  }
+}
+@media (prefers-reduced-motion: reduce) { .vm-vp-meta { transition: none; } }
+/* Narrow: face beside name, email, then a dedicated wrapping stat line so
+   long names never clip stats and touch users can read every figure. */
+@container vm-vps (max-width: 520px) {
+  .vm-vp { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 0 var(--s-3); align-items: start; }
+  .vm-vp-w, .vm-vp-n { display: contents; }
+  .vm-vp .face.pmc-face { grid-area: 1 / 1 / span 2 / auto; margin-top: var(--s-h); }
+  .vm-vp .pmc-name { grid-area: 1 / 2; line-height: 20px; }
+  .vm-vp-e { grid-area: 2 / 2; line-height: 18px; }
+  .vm-vp-meta { grid-area: 3 / 2; flex-wrap: wrap; justify-content: flex-start; height: auto; margin-left: calc(-1 * var(--dot)); clip-path: inset(0 0 0 var(--dot)); }
+  .vm-vp-meta > span, .vm-vp-meta > span:nth-child(2) { min-width: 0; text-align: left; }
+  .vm-vp-meta > span::before { content: "·"; }
+  .vm-vp .pm-aliases { grid-area: 4 / 2; margin: var(--s-1) 0 0; }
+}
+
+/* ── Person header ──────────────────────────────────────────────────────── */
+.ent-head-w .pm-aliases { margin-top: var(--s-2); }

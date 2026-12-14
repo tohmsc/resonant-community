@@ -67,6 +67,11 @@ pub async fn handle(
             Ok(serde_json::to_value(state.models_snapshot())?)
         }
         "voice.status" => Ok(serde_json::to_value(state.voice_status_dto())?),
+        "voice.mergeSuggestions" => Ok(serde_json::json!({
+            "suggestions": [],
+            "voiceprints": [],
+            "contactsAuthorized": false
+        })),
         "voice.enrollStart" => {
             let (_, routing) = state.resolve_mic_routing();
             let uid = routing.resolved_device.map(|d| d.id);
@@ -110,6 +115,7 @@ pub async fn handle(
                 .clear_voiceprints()
                 .map_err(|e| BridgeError::new(e.to_string()))?;
             let _ = state.store.clear_voiceprints();
+            state.person_merges.invalidate_undo_snapshots();
             let dto = state.voice_status_dto();
             state.push("voice.enrollState", serde_json::to_value(&dto)?);
             Ok(serde_json::to_value(dto)?)

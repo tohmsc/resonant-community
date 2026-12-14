@@ -2484,10 +2484,304 @@ final class MeetingContextDetectorTests: XCTestCase {
         return condition()
     }
 
+    func testDetectMeetingMarksPreJoinLobbyAndDisablesAutoStart() {
+        var lobbyContext = ContextExtractor.Context()
+        lobbyContext.appName = "Google Chrome"
+        lobbyContext.bundleId = "com.google.Chrome"
+        lobbyContext.windowTitle = "Meet - abc-defg-hij"
+        lobbyContext.browserURL = "https://meet.google.com/abc-defg-hij"
+        lobbyContext.visibleTextSnippets = ["Ready to join?", "Ask to join"]
+
+        let lobbyMeeting = MeetingContextDetector.detectMeeting(from: lobbyContext)
+        XCTAssertTrue(lobbyMeeting?.isPreJoinLobby == true)
+        XCTAssertTrue(lobbyMeeting?.autoStartEligible == false)
+        if let lobbyMeeting {
+            XCTAssertFalse(MeetingContextDetector.shouldAutoStart(lobbyMeeting))
+        } else {
+            XCTFail("Expected lobby meeting detection")
+        }
+
+        var liveContext = lobbyContext
+        liveContext.visibleTextSnippets = ["Leave call", "Mute", "Participants (3)"]
+        let liveMeeting = MeetingContextDetector.detectMeeting(from: liveContext)
+        XCTAssertTrue(liveMeeting?.isPreJoinLobby == false)
+        XCTAssertTrue(liveMeeting?.autoStartEligible == true)
+        if let liveMeeting {
+            XCTAssertTrue(MeetingContextDetector.shouldAutoStart(liveMeeting))
+        } else {
+            XCTFail("Expected live meeting detection")
+        }
+    }
+
+    func testShouldAutoStartPrecedenceForLiveCalendarOnlyAndLobbyMeetings() {
+        let liveMeet = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Weekly sync",
+            browserURL: "https://meet.google.com/abc-defg-hij",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        XCTAssertTrue(MeetingContextDetector.shouldAutoStart(liveMeet))
+
+        let calendarPlaceholder = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: MeetingContextDetector.calendarOnlyBundleID, name: "Google Meet"),
+            windowTitle: "Weekly sync",
+            browserURL: "https://meet.google.com/abc-defg-hij",
+            calendarHint: MeetingCalendarHint(
+                id: "evt-1",
+                title: "Weekly sync",
+                startDate: Date(),
+                endDate: Date().addingTimeInterval(1800),
+                conferencingURL: "https://meet.google.com/abc-defg-hij",
+                calendarName: "Work",
+                searchableText: "weekly sync google meet"
+            ),
+            autoStartEligible: true
+        )
+        XCTAssertFalse(MeetingContextDetector.shouldAutoStart(calendarPlaceholder))
+
+        let preJoin = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: false,
+            isPreJoinLobby: true
+        )
+        XCTAssertFalse(MeetingContextDetector.shouldAutoStart(preJoin))
+    }
+
+    func testActiveSpeakerParserExtractsParticipantCountAndCallSurface() {
+        let aloneCandidates = [
+            MeetingActiveSpeakerParser.AXTextCandidate(
+                role: "AXButton",
+                title: "Leave call",
+                value: nil,
+                description: nil,
+                help: nil
+            ),
+            MeetingActiveSpeakerParser.AXTextCandidate(
+                role: "AXStaticText",
+                title: "Participants (1)",
+                value: nil,
+                description: nil,
+                help: nil
+            ),
+        ]
+        let count = MeetingActiveSpeakerParser.extractParticipantCount(from: aloneCandidates)
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(
+            MeetingActiveSpeakerParser.classifyCallSurface(from: aloneCandidates, participantCount: count),
+            .aloneInCall
+        )
+
+        let liveCandidates = [
+            MeetingActiveSpeakerParser.AXTextCandidate(
+                role: "AXButton",
+                title: "Mute",
+                value: nil,
+                description: nil,
+                help: nil
+            ),
+            MeetingActiveSpeakerParser.AXTextCandidate(
+                role: "AXStaticText",
+                title: "3 participants",
+                value: nil,
+                description: nil,
+                help: nil
+            ),
+        ]
+        let liveCount = MeetingActiveSpeakerParser.extractParticipantCount(from: liveCandidates)
+        XCTAssertEqual(liveCount, 3)
+        XCTAssertEqual(
+            MeetingActiveSpeakerParser.classifyCallSurface(from: liveCandidates, participantCount: liveCount),
+            .inCall
+        )
+
+        let postCallCandidates = [
+            MeetingActiveSpeakerParser.AXTextCandidate(
+                role: "AXStaticText",
+                title: "You left the meeting",
+                value: nil,
+                description: nil,
+                help: nil
+            ),
+        ]
+        XCTAssertEqual(
+            MeetingActiveSpeakerParser.classifyCallSurface(from: postCallCandidates, participantCount: nil),
+            .postCall
+        )
+    }
+
+    func testDetectorReportsRecentAudioDeviceSwitchFromAudioSource() {
+        let settings = SettingsManager.shared
+        let audioSource = MockMeetingAudioSignalSource()
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: settings,
+            audioSignalSource: audioSource,
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+
+        let switchAt = Date(timeIntervalSince1970: 10_000)
+        XCTAssertFalse(detector.hadRecentAudioDeviceSwitch(within: 8, now: switchAt))
+
+        audioSource.setTopologyChangeAt(switchAt)
+        XCTAssertTrue(detector.hadRecentAudioDeviceSwitch(within: 8, now: switchAt.addingTimeInterval(5)))
+        XCTAssertFalse(detector.hadRecentAudioDeviceSwitch(within: 8, now: switchAt.addingTimeInterval(10)))
+    }
+
+    func testBestCalendarHintDisambiguatesBackToBackCallsAndRejectsConflictingRooms() {
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+
+        let earlyMeetHint = MeetingCalendarHint(
+            id: "evt-1000",
+            title: "10am Google Meet",
+            startDate: now.addingTimeInterval(-1800),
+            endDate: now.addingTimeInterval(-10),
+            conferencingURL: "https://meet.google.com/aaa-bbbb-ccc",
+            searchableText: "10am google meet"
+        )
+        let nextMeetHint = MeetingCalendarHint(
+            id: "evt-1030",
+            title: "10:30 Google Meet",
+            startDate: now.addingTimeInterval(-10),
+            endDate: now.addingTimeInterval(1800),
+            conferencingURL: "https://meet.google.com/xyz-uvwx-rst",
+            searchableText: "10:30 google meet"
+        )
+        let detectedNextMeet = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet - xyz-uvwx-rst",
+            browserURL: "https://meet.google.com/xyz-uvwx-rst",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        XCTAssertEqual(
+            MeetingContextDetector.bestCalendarHint(
+                for: detectedNextMeet,
+                hints: [earlyMeetHint, nextMeetHint],
+                now: now
+            )?.id,
+            "evt-1030"
+        )
+
+        // Different Meet room URL on same host must not match the earlier calendar event.
+        let unscheduledMeet = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet - qrs-tuvw-xyz",
+            browserURL: "https://meet.google.com/qrs-tuvw-xyz",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let activeEarlyHint = MeetingCalendarHint(
+            id: "evt-1000-active",
+            title: "Google Meet Call",
+            startDate: now.addingTimeInterval(-300),
+            endDate: now.addingTimeInterval(1500),
+            conferencingURL: "https://meet.google.com/aaa-bbbb-ccc",
+            searchableText: "google meet call"
+        )
+        XCTAssertNil(
+            MeetingContextDetector.bestCalendarHint(
+                for: unscheduledMeet,
+                hints: [activeEarlyHint],
+                now: now
+            )
+        )
+
+        // Back-to-back native Zoom calls without room URLs break ties by uncompleted & closest start.
+        let earlyZoom = MeetingCalendarHint(
+            id: "zoom-a",
+            title: "Zoom Sync A",
+            startDate: now.addingTimeInterval(-1800),
+            endDate: now.addingTimeInterval(120),
+            conferencingURL: nil,
+            searchableText: "zoom sync a"
+        )
+        let nextZoom = MeetingCalendarHint(
+            id: "zoom-b",
+            title: "Zoom Sync B",
+            startDate: now.addingTimeInterval(15),
+            endDate: now.addingTimeInterval(1800),
+            conferencingURL: nil,
+            searchableText: "zoom sync b"
+        )
+        let genericZoom = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        XCTAssertEqual(
+            MeetingContextDetector.bestCalendarHint(
+                for: genericZoom,
+                hints: [earlyZoom, nextZoom],
+                now: now,
+                completedEventIDs: ["zoom-a"]
+            )?.id,
+            "zoom-b"
+        )
+    }
+
+    func testIsSameCallDetectsConflictingRoomURLsAndDistinctNativeTitles() {
+        let meetA = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Weekly sync",
+            browserURL: "https://meet.google.com/aaa-bbbb-ccc",
+            calendarHint: MeetingCalendarHint(
+                id: "same-evt",
+                title: "Weekly sync",
+                startDate: Date(),
+                endDate: Date().addingTimeInterval(1800),
+                conferencingURL: "https://meet.google.com/aaa-bbbb-ccc",
+                searchableText: "weekly sync google meet"
+            ),
+            autoStartEligible: true
+        )
+        let meetB = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Weekly sync",
+            browserURL: "https://meet.google.com/xyz-uvwx-rst",
+            calendarHint: meetA.calendarHint,
+            autoStartEligible: true
+        )
+        XCTAssertFalse(meetA.isSameCall(as: meetB))
+
+        let teamsA = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.microsoft.teams2", name: "Microsoft Teams"),
+            windowTitle: "Design Review | Microsoft Teams",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let teamsB = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.microsoft.teams2", name: "Microsoft Teams"),
+            windowTitle: "1:1 Sync | Microsoft Teams",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let teamsGeneric = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.microsoft.teams2", name: "Microsoft Teams"),
+            windowTitle: "Microsoft Teams",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        XCTAssertFalse(teamsA.isSameCall(as: teamsB))
+        XCTAssertTrue(teamsA.isSameCall(as: teamsGeneric))
+    }
+
     private final class MockMeetingAudioSignalSource: MeetingAudioSignalSource, @unchecked Sendable {
         private let lock = NSLock()
         private var active: Bool
         private var processes: [String]
+        private var topologyChangeAt: Date?
         private let signalContinuation: AsyncStream<Bool>.Continuation
         private let processContinuation: AsyncStream<[String]>.Continuation
 
@@ -2513,6 +2807,14 @@ final class MeetingContextDetectorTests: XCTestCase {
 
         func currentActiveProcessBundleIDs() -> [String] {
             lock.withLock { processes }
+        }
+
+        func lastDeviceTopologyChangeAt() -> Date? {
+            lock.withLock { topologyChangeAt }
+        }
+
+        func setTopologyChangeAt(_ date: Date?) {
+            lock.withLock { topologyChangeAt = date }
         }
 
         func emitProcesses(_ bundleIDs: [String]) {

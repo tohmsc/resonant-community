@@ -93,6 +93,28 @@ final class FluidAudio018ModelsTests: XCTestCase {
         XCTAssertEqual(FluidAudioAdapter.Variant.parakeetV3.repo, .parakeetV3)
     }
 
+    func testParakeetV3AndUltraSupportAll25EuropeanLanguagesIncludingDutch() {
+        let unifiedCodes = NemotronUnifiedAdapter().supportedLanguageCodes
+        let expectedEuropeanCodes = [
+            "nl", "en", "da", "el", "et", "fi", "hu", "lt", "lv", "mt", "sv",
+        ]
+        for adapter in [FluidAudioAdapter(variant: .parakeetV3), FluidAudioAdapter(variant: .parakeetUltra)] {
+            XCTAssertEqual(adapter.supportedLanguageCodes.count, 25, adapter.id)
+            XCTAssertEqual(adapter.supportedLanguageCodes, unifiedCodes, adapter.id)
+            for code in expectedEuropeanCodes {
+                XCTAssertTrue(adapter.supportedLanguageCodes.contains(code), "\(adapter.id) should support \(code)")
+            }
+        }
+
+        XCTAssertNil(FluidAudioLanguageHint.map(nil))
+        XCTAssertNil(FluidAudioLanguageHint.map(""))
+        XCTAssertNil(FluidAudioLanguageHint.map("auto"))
+        XCTAssertNil(FluidAudioLanguageHint.map("  AUTO  "))
+        XCTAssertEqual(FluidAudioLanguageHint.map("en-US"), FluidAudioLanguageHint.map("en"))
+        XCTAssertEqual(FluidAudioLanguageHint.map("nl-NL"), FluidAudioLanguageHint.map("nl"))
+        XCTAssertEqual(FluidAudioLanguageHint.map("nl_BE"), FluidAudioLanguageHint.map("nl"))
+    }
+
     @MainActor
     func testParakeetUltraMeetingBackendRegistration() {
         XCTAssertEqual(MeetingBackendKind.parakeetUltra.displayName, "Parakeet Ultra")

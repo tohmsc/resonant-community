@@ -14,6 +14,7 @@ final class MeetingContextDetector {
         let calendarHint: MeetingCalendarHint?
         let autoStartEligible: Bool
         let isMicOnlyFallback: Bool
+        let isPreJoinLobby: Bool
 
         init(
             app: MeetingApp,
@@ -21,7 +22,8 @@ final class MeetingContextDetector {
             browserURL: String?,
             calendarHint: MeetingCalendarHint?,
             autoStartEligible: Bool,
-            isMicOnlyFallback: Bool = false
+            isMicOnlyFallback: Bool = false,
+            isPreJoinLobby: Bool = false
         ) {
             self.app = app
             self.windowTitle = windowTitle
@@ -29,6 +31,7 @@ final class MeetingContextDetector {
             self.calendarHint = calendarHint
             self.autoStartEligible = autoStartEligible
             self.isMicOnlyFallback = isMicOnlyFallback
+            self.isPreJoinLobby = isPreJoinLobby
         }
 
         func replacingCalendarHint(_ calendarHint: MeetingCalendarHint?) -> DetectedMeeting {
@@ -38,7 +41,8 @@ final class MeetingContextDetector {
                 browserURL: browserURL,
                 calendarHint: calendarHint,
                 autoStartEligible: autoStartEligible,
-                isMicOnlyFallback: isMicOnlyFallback
+                isMicOnlyFallback: isMicOnlyFallback,
+                isPreJoinLobby: isPreJoinLobby
             )
         }
 
@@ -90,6 +94,11 @@ final class MeetingContextDetector {
         /// a different calendar event, meeting link, or call provider in the
         /// same browser is a new call. Without either, the same app counts as the same call.
         func isSameCall(as other: DetectedMeeting) -> Bool {
+            if let a = MeetingContextDetector.normalizedLifecycleURL(browserURL ?? calendarHint?.conferencingURL),
+               let b = MeetingContextDetector.normalizedLifecycleURL(other.browserURL ?? other.calendarHint?.conferencingURL),
+               a != b {
+                return false
+            }
             if let a = calendarHint?.id.trimmedNilIfEmpty, let b = other.calendarHint?.id.trimmedNilIfEmpty {
                 return a.caseInsensitiveCompare(b) == .orderedSame
             }
@@ -100,6 +109,13 @@ final class MeetingContextDetector {
             if !isMicOnlyFallback && !other.isMicOnlyFallback,
                !isCalendarOnly && !other.isCalendarOnly,
                app.name.caseInsensitiveCompare(other.app.name) != .orderedSame {
+                return false
+            }
+            if !isMicOnlyFallback && !other.isMicOnlyFallback,
+               !isCalendarOnly && !other.isCalendarOnly,
+               let titleA = MeetingContextDetector.normalizedDistinctCallTitle(windowTitle),
+               let titleB = MeetingContextDetector.normalizedDistinctCallTitle(other.windowTitle),
+               titleA != titleB {
                 return false
             }
             return true
@@ -122,6 +138,7 @@ final class MeetingContextDetector {
     }
 
     var onMeetingDetected: ((DetectedMeeting) async -> Void)?
+    var onMeetingPrimed: ((DetectedMeeting) async -> Void)?
     var onDetectedMeetingCleared: (() async -> Void)?
     var onMeetingJoined: ((DetectedMeeting) async -> Void)?
     var onLifecycleMeetingUpdated: ((DetectedMeeting) async -> Void)?
@@ -179,17 +196,21 @@ final class MeetingContextDetector {
     private var cameraSignalTask: Task<Void, Never>?
     private var pendingDetectionTask: Task<Void, Never>?
     private var pendingAudioDetectionTask: Task<Void, Never>?
+    private var pendingImmediateLifecycleTask: Task<Void, Never>?
     private var lifecycleTrackingState: LifecycleTrackingState?
     private var lifecyclePollingTask: Task<Void, Never>?
+    private var latestActiveSpeakerHint: MeetingActiveSpeakerObserver.LifecycleHint?
     /// Bumped whenever tracking starts or stops, so an evaluation that was
     /// suspended across that change can tell its result is out of date.
     private var lifecycleGeneration = 0
     private let runningApplications: RunningApplicationsProvider
     private let audioDetectionDebounceNanoseconds: UInt64
     private var lastPromptSignature: String?
+    private var lastPrimedSignature: String?
     private var lastPromptedAt: Date?
     private var recordedPromptSignature: String?
     private var dismissedPromptState: DismissedPromptState?
+    private var recentlyCompletedCalendarEventIDs: [String: Date] = [:]
     private var isMicrophoneActive = false
     private(set) var isCameraActive = false
     private var isMicrophoneDetectionReady = false
@@ -209,7 +230,8 @@ final class MeetingContextDetector {
 
     private static let settleDelay: UInt64 = 900_000_000
     private static let browserEventSettleDelay: UInt64 = 150_000_000
-    private nonisolated static let audioDetectionDebounce: UInt64 = 3_000_000_000
+    private nonisolated static let audioDetectionDebounce: UInt64 = 1_500_000_000
+    private static let immediateLifecycleSettleDelay: UInt64 = 250_000_000
     private static let repromptCooldown: TimeInterval = 15 * 60
     private static let dismissedPromptFallbackDuration: TimeInterval = 2 * 60 * 60
     private static let lifecyclePollInterval: UInt64 = 6_000_000_000
@@ -303,10 +325,7 @@ final class MeetingContextDetector {
             guard let self else { return }
             for await bundleIDs in audioSignalSource.activeOutputProcessBundleIDSignals {
                 guard !Task.isCancelled else { break }
-                self.activeOutputProcessBundleIDs = bundleIDs
-                self.observedLifecycleAudioCanonicalBundleIDs.formUnion(
-                    Self.canonicalCallAppBundleIDs(from: bundleIDs)
-                )
+                await self.handleActiveOutputProcessesChanged(bundleIDs)
             }
         }
 
@@ -348,6 +367,8 @@ final class MeetingContextDetector {
         pendingDetectionTask = nil
         pendingAudioDetectionTask?.cancel()
         pendingAudioDetectionTask = nil
+        pendingImmediateLifecycleTask?.cancel()
+        pendingImmediateLifecycleTask = nil
         setCurrentMeeting(nil)
         stopLifecycleTracking()
         isMicrophoneActive = false
@@ -356,6 +377,8 @@ final class MeetingContextDetector {
         activeMicProcessBundleIDs = []
         activeOutputProcessBundleIDs = []
         observedLifecycleAudioCanonicalBundleIDs = []
+        lastPrimedSignature = nil
+        recentlyCompletedCalendarEventIDs.removeAll()
 
         if let appSwitchObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(appSwitchObserver)
@@ -415,6 +438,9 @@ final class MeetingContextDetector {
 
     func beginLifecycleTracking(for meeting: DetectedMeeting) {
         lifecycleGeneration &+= 1
+        pendingImmediateLifecycleTask?.cancel()
+        pendingImmediateLifecycleTask = nil
+        latestActiveSpeakerHint = nil
         observedLifecycleAudioCanonicalBundleIDs =
             Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs)
             .union(Self.canonicalCallAppBundleIDs(from: activeOutputProcessBundleIDs))
@@ -425,9 +451,102 @@ final class MeetingContextDetector {
     func stopLifecycleTracking() {
         lifecyclePollingTask?.cancel()
         lifecyclePollingTask = nil
+        pendingImmediateLifecycleTask?.cancel()
+        pendingImmediateLifecycleTask = nil
         lifecycleGeneration &+= 1
         lifecycleTrackingState = nil
+        latestActiveSpeakerHint = nil
         observedLifecycleAudioCanonicalBundleIDs = []
+    }
+
+    private static let completedCalendarEventRetention: TimeInterval = 2 * 60 * 60
+
+    private nonisolated static let genericCallWindowTitles: Set<String> = [
+        "zoom",
+        "zoom meeting",
+        "zoom workplace",
+        "microsoft teams",
+        "teams",
+        "google meet",
+        "meet",
+        "webex",
+        "slack",
+        "slack huddle",
+        "huddle",
+        "discord",
+        "call",
+        "meeting",
+    ]
+
+    func recordCompletedMeeting(_ meeting: DetectedMeeting?, now: Date = Date()) {
+        pruneExpiredCompletedCalendarEvents(now: now)
+        guard let eventID = meeting?.calendarHint?.id.trimmedNilIfEmpty?.lowercased() else {
+            return
+        }
+        recentlyCompletedCalendarEventIDs[eventID] = now
+    }
+
+    private func activeCompletedCalendarEventIDs(now: Date = Date()) -> Set<String> {
+        pruneExpiredCompletedCalendarEvents(now: now)
+        return Set(recentlyCompletedCalendarEventIDs.keys)
+    }
+
+    private func pruneExpiredCompletedCalendarEvents(now: Date) {
+        recentlyCompletedCalendarEventIDs = recentlyCompletedCalendarEventIDs.filter { _, recordedAt in
+            let age = now.timeIntervalSince(recordedAt)
+            return age >= 0 && age <= Self.completedCalendarEventRetention
+        }
+    }
+
+    nonisolated static func normalizedDistinctCallTitle(_ rawTitle: String?) -> String? {
+        guard let trimmed = rawTitle?.trimmedNilIfEmpty else { return nil }
+        let normalized = normalizedText(trimmed)
+        guard !normalized.isEmpty, !genericCallWindowTitles.contains(normalized) else {
+            return nil
+        }
+        return normalized
+    }
+
+    func handleActiveSpeakerLifecycleHint(_ hint: MeetingActiveSpeakerObserver.LifecycleHint) {
+        let previousSurface = latestActiveSpeakerHint?.surfaceState
+        latestActiveSpeakerHint = hint
+        guard lifecycleTrackingState != nil else { return }
+        if !hint.windowVerified
+            || hint.surfaceState == .postCall
+            || hint.surfaceState == .aloneInCall
+            || (previousSurface == .aloneInCall && hint.surfaceState == .inCall) {
+            scheduleImmediateLifecycleEvaluation()
+        }
+    }
+
+    var isAloneInTrackedCall: Bool {
+        latestActiveSpeakerHint?.surfaceState == .aloneInCall
+    }
+
+    func hadRecentAudioDeviceSwitch(within window: TimeInterval = 8, now: Date = Date()) -> Bool {
+        let source = audioSignalSource ?? injectedAudioSignalSource
+        guard let changedAt = source?.lastDeviceTopologyChangeAt() else { return false }
+        let elapsed = now.timeIntervalSince(changedAt)
+        return elapsed >= 0 && elapsed <= window
+    }
+
+    private func scheduleImmediateLifecycleEvaluation(
+        delayNanoseconds: UInt64 = MeetingContextDetector.immediateLifecycleSettleDelay
+    ) {
+        guard lifecycleTrackingState != nil else { return }
+        pendingImmediateLifecycleTask?.cancel()
+        pendingImmediateLifecycleTask = Task { [weak self] in
+            if delayNanoseconds > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: delayNanoseconds)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.lifecycleTrackingState != nil else { return }
+            self.pendingImmediateLifecycleTask = nil
+            await self.evaluateTrackedMeeting()
+        }
     }
 
     func refreshLifecycleTracking() async {
@@ -526,6 +645,7 @@ final class MeetingContextDetector {
 
     func clearPromptCooldown() {
         lastPromptSignature = nil
+        lastPrimedSignature = nil
         lastPromptedAt = nil
         recordedPromptSignature = nil
     }
@@ -535,8 +655,13 @@ final class MeetingContextDetector {
         pendingBrowserEventTask?.cancel()
         pendingBrowserEventTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.browserEventSettleDelay)
-            guard !Task.isCancelled else { return }
-            await self?.evaluate(app)
+            guard !Task.isCancelled, let self else { return }
+            await self.evaluate(app)
+            if let tracked = self.lifecycleTrackingState?.meeting,
+               let bundleID = app.bundleIdentifier,
+               tracked.app.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame {
+                self.scheduleImmediateLifecycleEvaluation()
+            }
         }
     }
 
@@ -587,13 +712,35 @@ final class MeetingContextDetector {
         log.info("extracted browserHost=\(browserHost, privacy: .public)")
         if let detectedMeeting = Self.detectMeeting(from: context) {
             log.info("detectMeeting=yes bundle=\(detectedMeeting.app.bundleID, privacy: .public) eligible=\(detectedMeeting.autoStartEligible)")
-            let matchedHint = Self.bestCalendarHint(for: detectedMeeting, hints: await activeCalendarHints())
+            let matchedHint = Self.bestCalendarHint(
+                for: detectedMeeting,
+                hints: await activeCalendarHints(),
+                completedEventIDs: activeCompletedCalendarEventIDs()
+            )
             let enrichedMeeting = detectedMeeting.replacingCalendarHint(matchedHint)
             setCurrentMeeting(enrichedMeeting)
-            if settingsManager.meetingRecordingEnabled,
-               settingsManager.meetingJoinPromptEnabled,
-               Self.shouldPromptImmediately(enrichedMeeting) {
-                await deliverPromptIfNeeded(for: enrichedMeeting)
+            if settingsManager.meetingRecordingEnabled {
+                if enrichedMeeting.isPreJoinLobby {
+                    await deliverPrimedIfNeeded(for: enrichedMeeting)
+                    if settingsManager.meetingJoinPromptEnabled,
+                       !settingsManager.meetingAutoStartEnabled,
+                       Self.shouldPromptImmediately(enrichedMeeting) {
+                        await deliverPromptIfNeeded(for: enrichedMeeting)
+                    }
+                } else if settingsManager.meetingAutoStartEnabled,
+                          Self.shouldAutoStart(enrichedMeeting),
+                          isMicrophoneDetectionReady
+                              || isCameraActive
+                              || Self.isBundleIDHoldingMicrophone(
+                                  enrichedMeeting.app.bundleID,
+                                  activeMicProcessBundleIDs: activeMicProcessBundleIDs
+                              ) {
+                    await onMeetingJoined?(enrichedMeeting)
+                } else if settingsManager.meetingJoinPromptEnabled,
+                          !settingsManager.meetingAutoStartEnabled,
+                          Self.shouldPromptImmediately(enrichedMeeting) {
+                    await deliverPromptIfNeeded(for: enrichedMeeting)
+                }
             }
         } else {
             log.info("detectMeeting=no")
@@ -624,7 +771,12 @@ final class MeetingContextDetector {
     /// Camera activation is a high-confidence meeting signal — no debounce, immediate scan.
     private func handleCameraSignal(_ isActive: Bool) async {
         isCameraActive = isActive
-        guard isActive else { return }
+        guard isActive else {
+            if lifecycleTrackingState != nil {
+                scheduleImmediateLifecycleEvaluation()
+            }
+            return
+        }
 
         guard settingsManager.meetingRecordingEnabled,
               settingsManager.meetingJoinPromptEnabled || settingsManager.meetingAutoStartEnabled
@@ -654,10 +806,20 @@ final class MeetingContextDetector {
     }
 
     private func handleActiveMicProcessesChanged(_ bundleIDs: [String]) async {
+        let wasTrackedHoldingMic = lifecycleTrackingState.map {
+            Self.isBundleIDHoldingMicrophone($0.meeting.app.bundleID, activeMicProcessBundleIDs: activeMicProcessBundleIDs)
+        } ?? false
         let previousCallApps = Self.canonicalCallAppBundleIDs(from: activeMicProcessBundleIDs)
         let newCallApps = Self.canonicalCallAppBundleIDs(from: bundleIDs)
         activeMicProcessBundleIDs = bundleIDs
         observedLifecycleAudioCanonicalBundleIDs.formUnion(newCallApps)
+
+        let isTrackedHoldingMicNow = lifecycleTrackingState.map {
+            Self.isBundleIDHoldingMicrophone($0.meeting.app.bundleID, activeMicProcessBundleIDs: bundleIDs)
+        } ?? false
+        if wasTrackedHoldingMic && !isTrackedHoldingMicNow {
+            scheduleImmediateLifecycleEvaluation()
+        }
 
         if newCallApps.isEmpty {
             await clearMicOnlyCurrentMeetingIfNeeded()
@@ -684,7 +846,14 @@ final class MeetingContextDetector {
         if !addedCallApps.isEmpty {
             pendingAudioDetectionTask?.cancel()
             pendingAudioDetectionTask = nil
-            scheduleAudioDetectionDebounce()
+            if let currentMeeting,
+               !currentMeeting.isPreJoinLobby,
+               Self.shouldAutoStart(currentMeeting),
+               Self.isBundleIDHoldingMicrophone(currentMeeting.app.bundleID, activeMicProcessBundleIDs: bundleIDs) {
+                await finishAudioDetectionDebounce()
+            } else {
+                scheduleAudioDetectionDebounce()
+            }
         } else if currentMicFallbackReleased {
             if isMicrophoneDetectionReady {
                 await scanRunningApplicationsForActiveMeeting()
@@ -693,6 +862,21 @@ final class MeetingContextDetector {
                 }
             } else if pendingAudioDetectionTask == nil {
                 scheduleAudioDetectionDebounce()
+            }
+        }
+    }
+
+    private func handleActiveOutputProcessesChanged(_ bundleIDs: [String]) async {
+        let previousOutputApps = Self.canonicalCallAppBundleIDs(from: activeOutputProcessBundleIDs)
+        let newOutputApps = Self.canonicalCallAppBundleIDs(from: bundleIDs)
+        activeOutputProcessBundleIDs = bundleIDs
+        observedLifecycleAudioCanonicalBundleIDs.formUnion(newOutputApps)
+
+        if let tracked = lifecycleTrackingState?.meeting {
+            let lowered = tracked.app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let trackedCanonical = Self.canonicalCallAppBundleID(forMicProcessBundleID: lowered) ?? lowered
+            if previousOutputApps.contains(trackedCanonical) && !newOutputApps.contains(trackedCanonical) {
+                scheduleImmediateLifecycleEvaluation()
             }
         }
     }
@@ -737,6 +921,7 @@ final class MeetingContextDetector {
         let perEventAutoRecord = isMarkedForAutoRecord(preferredBundleID: preferredBundleID)
         guard settingsManager.meetingJoinPromptEnabled || settingsManager.meetingAutoStartEnabled || perEventAutoRecord else { return }
         let calendarHints = await activeCalendarHints()
+        let completedEventIDs = activeCompletedCalendarEventIDs()
         let contextDetected = await detectMeetingAcrossRunningApplications(
             preferredBundleID: preferredBundleID,
             calendarHints: calendarHints
@@ -746,7 +931,8 @@ final class MeetingContextDetector {
         let micFallbackMeeting = (contextDetected == nil && isMicrophoneDetectionReady)
             ? Self.detectMeetingFromActiveMicProcesses(
                 activeMicProcessBundleIDs,
-                calendarHints: calendarHints
+                calendarHints: calendarHints,
+                completedEventIDs: completedEventIDs
             )
             : nil
         guard let detectedMeeting =
@@ -763,6 +949,14 @@ final class MeetingContextDetector {
 
         setCurrentMeeting(detectedMeeting)
 
+        if detectedMeeting.isPreJoinLobby {
+            await deliverPrimedIfNeeded(for: detectedMeeting)
+            if settingsManager.meetingJoinPromptEnabled && !settingsManager.meetingAutoStartEnabled {
+                await deliverPromptIfNeeded(for: detectedMeeting)
+            }
+            return
+        }
+
         let matchedEventAutoRecord = isMarkedForAutoRecord(eventID: detectedMeeting.calendarHint?.id)
 
         if matchedEventAutoRecord {
@@ -774,11 +968,17 @@ final class MeetingContextDetector {
             } else if detectedMeeting.isMicOnlyFallback, settingsManager.meetingJoinPromptEnabled {
                 await deliverPromptIfNeeded(for: detectedMeeting)
             }
-        } else if settingsManager.meetingJoinPromptEnabled {
-            await deliverPromptIfNeeded(for: detectedMeeting)
         } else if settingsManager.meetingAutoStartEnabled && Self.shouldAutoStart(detectedMeeting) {
             await onMeetingJoined?(detectedMeeting)
+        } else if settingsManager.meetingJoinPromptEnabled {
+            await deliverPromptIfNeeded(for: detectedMeeting)
         }
+    }
+
+    private func deliverPrimedIfNeeded(for detectedMeeting: DetectedMeeting) async {
+        guard lastPrimedSignature != detectedMeeting.promptSignature else { return }
+        lastPrimedSignature = detectedMeeting.promptSignature
+        await onMeetingPrimed?(detectedMeeting)
     }
 
     private func isMarkedForAutoRecord(eventID: String?) -> Bool {
@@ -820,7 +1020,11 @@ final class MeetingContextDetector {
                 continue
             }
 
-            let matchedHint = Self.bestCalendarHint(for: detectedMeeting, hints: calendarHints)
+            let matchedHint = Self.bestCalendarHint(
+                for: detectedMeeting,
+                hints: calendarHints,
+                completedEventIDs: activeCompletedCalendarEventIDs()
+            )
             let enrichedMeeting = detectedMeeting.replacingCalendarHint(matchedHint)
             let score = matchedHint.map { Self.calendarMatchScore(for: detectedMeeting, hint: $0) } ?? 0
 
@@ -1085,12 +1289,22 @@ final class MeetingContextDetector {
             browserTabMatch: browserTabMatch
         )
 
+        if latestActiveSpeakerHint?.windowVerified == true,
+           latestActiveSpeakerHint?.surfaceState == .postCall {
+            await requestTrackedMeetingEnd(tracking.meeting, signal: .strongEndSignal)
+            return
+        }
+
         switch signal {
         case .active(let updatedMeeting):
             tracking.meeting = Self.mergeCalendarHint(from: tracking.meeting, into: updatedMeeting)
             tracking.weakEndSignalCount = 0
             lifecycleTrackingState = tracking
-            await onLifecycleMeetingUpdated?(tracking.meeting)
+            if latestActiveSpeakerHint?.surfaceState == .aloneInCall, shouldEndTrackedMeeting != nil {
+                await requestTrackedMeetingEnd(tracking.meeting, signal: .active(tracking.meeting))
+            } else {
+                await onLifecycleMeetingUpdated?(tracking.meeting)
+            }
         case .ambiguous:
             if Self.calendarSuggestsMeetingEnded(tracking.meeting, now: Date()) {
                 await requestTrackedMeetingEnd(tracking.meeting, signal: .weakEndSignal)
@@ -1423,7 +1637,8 @@ final class MeetingContextDetector {
     /// Always sets `autoStartEligible = false` so the Meeting Companion asks without forcing a recording.
     static func detectMeetingFromActiveMicProcesses(
         _ rawBundleIDs: [String],
-        calendarHints: [MeetingCalendarHint]
+        calendarHints: [MeetingCalendarHint],
+        completedEventIDs: Set<String> = []
     ) -> DetectedMeeting? {
         let canonical = canonicalCallAppBundleIDs(from: rawBundleIDs)
         guard !canonical.isEmpty else { return nil }
@@ -1446,7 +1661,11 @@ final class MeetingContextDetector {
             autoStartEligible: false,
             isMicOnlyFallback: true
         )
-        let matchedHint = bestCalendarHint(for: baseMeeting, hints: calendarHints)
+        let matchedHint = bestCalendarHint(
+            for: baseMeeting,
+            hints: calendarHints,
+            completedEventIDs: completedEventIDs
+        )
         return DetectedMeeting(
             app: baseMeeting.app,
             windowTitle: nil,
@@ -1495,19 +1714,63 @@ final class MeetingContextDetector {
 
     static func bestCalendarHint(
         for detectedMeeting: DetectedMeeting,
-        hints: [MeetingCalendarHint]
+        hints: [MeetingCalendarHint],
+        now: Date = Date(),
+        completedEventIDs: Set<String> = []
     ) -> MeetingCalendarHint? {
         var bestHint: MeetingCalendarHint?
         var bestScore = 0
 
         for hint in hints {
             let score = calendarMatchScore(for: detectedMeeting, hint: hint)
-            guard score > bestScore else { continue }
-            bestScore = score
-            bestHint = hint
+            guard score > 0 else { continue }
+            if score > bestScore {
+                bestScore = score
+                bestHint = hint
+            } else if score == bestScore,
+                      let currentBest = bestHint,
+                      shouldPreferCalendarHint(
+                          hint,
+                          over: currentBest,
+                          now: now,
+                          completedEventIDs: completedEventIDs
+                      ) {
+                bestHint = hint
+            }
         }
 
         return bestHint
+    }
+
+    private static func shouldPreferCalendarHint(
+        _ candidate: MeetingCalendarHint,
+        over current: MeetingCalendarHint,
+        now: Date,
+        completedEventIDs: Set<String>
+    ) -> Bool {
+        let candidateCompleted = completedEventIDs.contains(
+            candidate.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+        let currentCompleted = completedEventIDs.contains(
+            current.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+        if candidateCompleted != currentCompleted {
+            return !candidateCompleted
+        }
+
+        let candidateOngoing = candidate.endDate > now
+        let currentOngoing = current.endDate > now
+        if candidateOngoing != currentOngoing {
+            return candidateOngoing
+        }
+
+        let candidateDistance = abs(candidate.startDate.timeIntervalSince(now))
+        let currentDistance = abs(current.startDate.timeIntervalSince(now))
+        if abs(candidateDistance - currentDistance) > 1 {
+            return candidateDistance < currentDistance
+        }
+
+        return candidate.startDate > current.startDate
     }
 
     static func calendarMatchScore(for detectedMeeting: DetectedMeeting, hint: MeetingCalendarHint) -> Int {
@@ -1518,11 +1781,21 @@ final class MeetingContextDetector {
         var score = 0
 
         if let browserURL = detectedMeeting.browserURL,
-           let conferencingURL = hint.conferencingURL,
-           let browserHost = normalizedHost(from: browserURL),
-           let hintHost = normalizedHost(from: conferencingURL),
-           browserHostsMatch(browserHost, hintHost) {
-            score += 8
+           let conferencingURL = hint.conferencingURL {
+            if let normalizedBrowserURL = normalizedLifecycleURL(browserURL),
+               let normalizedHintURL = normalizedLifecycleURL(conferencingURL) {
+                if normalizedBrowserURL == normalizedHintURL {
+                    score += 30
+                } else if let browserHost = normalizedHost(from: browserURL),
+                          let hintHost = normalizedHost(from: conferencingURL),
+                          browserHostsMatch(browserHost, hintHost) {
+                    return 0
+                }
+            } else if let browserHost = normalizedHost(from: browserURL),
+                      let hintHost = normalizedHost(from: conferencingURL),
+                      browserHostsMatch(browserHost, hintHost) {
+                score += 8
+            }
         }
 
         if providerTerms.contains(where: hintText.contains) {
@@ -1562,9 +1835,10 @@ final class MeetingContextDetector {
     }
 
     static func shouldAutoStart(_ meeting: DetectedMeeting) -> Bool {
-        // Per-process mic fallback is strictly ask-only (never forces auto-recording,
-        // even when a calendar event with a conferencing URL matches the provider name).
-        guard !meeting.isMicOnlyFallback else { return false }
+        // Per-process mic fallback and calendar-only placeholders are strictly ask-only.
+        guard !meeting.isMicOnlyFallback, !meeting.isCalendarOnly, !meeting.isPreJoinLobby else {
+            return false
+        }
 
         if let hint = meeting.calendarHint,
            hint.conferencingURL?.trimmedNilIfEmpty != nil,
@@ -1636,31 +1910,35 @@ final class MeetingContextDetector {
                 return nil
             }
 
+            let isLobby = looksLikePreJoinLobby(in: context)
             return DetectedMeeting(
                 app: MeetingApp(bundleID: context.bundleId, name: meetingName),
                 windowTitle: context.windowTitle.trimmedNilIfEmpty,
                 browserURL: context.browserURL.trimmedNilIfEmpty,
                 calendarHint: nil,
-                autoStartEligible: browserAutoStartEligible(
+                autoStartEligible: isLobby ? false : browserAutoStartEligible(
                     host: host,
                     context: context,
                     evidence: evidence
-                )
+                ),
+                isPreJoinLobby: isLobby
             )
         }
 
         if let meetingName = browserMessagingCallName(host: host),
            looksLikeMessagingCall(in: context, evidence: evidence) {
+            let isLobby = looksLikePreJoinLobby(in: context)
             return DetectedMeeting(
                 app: MeetingApp(bundleID: context.bundleId, name: meetingName),
                 windowTitle: context.windowTitle.trimmedNilIfEmpty,
                 browserURL: context.browserURL.trimmedNilIfEmpty,
                 calendarHint: nil,
-                autoStartEligible: browserAutoStartEligible(
+                autoStartEligible: isLobby ? false : browserAutoStartEligible(
                     host: host,
                     context: context,
                     evidence: evidence
-                )
+                ),
+                isPreJoinLobby: isLobby
             )
         }
 
@@ -2014,14 +2292,51 @@ final class MeetingContextDetector {
         context: ContextExtractor.Context,
         autoStartEligible: Bool
     ) -> DetectedMeeting {
-        DetectedMeeting(
+        let isLobby = looksLikePreJoinLobby(in: context)
+        return DetectedMeeting(
             app: MeetingApp(bundleID: context.bundleId, name: name),
             windowTitle: context.windowTitle.trimmedNilIfEmpty,
             browserURL: context.browserURL.trimmedNilIfEmpty,
             calendarHint: nil,
-            autoStartEligible: autoStartEligible
+            autoStartEligible: isLobby ? false : autoStartEligible,
+            isPreJoinLobby: isLobby
         )
     }
+
+    static func looksLikePreJoinLobby(in context: ContextExtractor.Context) -> Bool {
+        if hasActiveMessagingCallControls(in: context) {
+            return false
+        }
+        let activeInCallPhrases = [
+            "leave call",
+            "end call",
+            "leave huddle",
+            "share screen",
+            "screen share",
+            "present now",
+            "raise hand",
+            "participants",
+            "return to call",
+            "call in progress",
+            "disconnect",
+        ]
+        let evidence = normalizedText(
+            ([context.windowTitle] + context.visibleTextSnippets).joined(separator: " ")
+        )
+        if containsAny(evidence, keywords: activeInCallPhrases) {
+            return false
+        }
+        return containsAny(evidence, keywords: preJoinLobbyPhrases)
+    }
+
+    private static let preJoinLobbyPhrases = [
+        "ready to join",
+        "ask to join",
+        "join now",
+        "waiting for the host",
+        "waiting for host",
+        "choose your audio and video",
+    ]
 
     private static func nativeAutoStartEligible(bundleID: String, evidence: String) -> Bool {
         let providerKeywords: [String]

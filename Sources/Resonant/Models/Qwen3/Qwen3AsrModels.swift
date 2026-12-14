@@ -171,16 +171,7 @@ struct Qwen3AsrModels: Sendable {
         }
 
         let data = try Data(contentsOf: vocabPath)
-        guard let stringToId = try JSONSerialization.jsonObject(with: data) as? [String: Int] else {
-            throw Qwen3AsrError.invalidVocabulary
-        }
-
-        // Invert: token string -> token ID becomes token ID -> token string
-        var idToString: [Int: String] = [:]
-        idToString.reserveCapacity(stringToId.count)
-        for (token, id) in stringToId {
-            idToString[id] = token
-        }
+        let idToString = try Qwen3AsrPromptBuilder.parseVocabulary(from: data)
         logger.info("Loaded vocabulary: \(idToString.count) tokens")
         return idToString
     }

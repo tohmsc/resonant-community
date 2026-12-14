@@ -69,6 +69,29 @@ enum LocalMeetingQAEngine {
         let enhancedNotes: String?
         let transcriptLines: [MeetingTranscriptLine]
         let bookmarks: [MeetingBookmark]
+        let screenScenes: [MeetingScreenScene]
+
+        init(
+            title: String,
+            startedAt: Date,
+            durationSeconds: TimeInterval,
+            attendees: [String],
+            humanNotes: String,
+            enhancedNotes: String?,
+            transcriptLines: [MeetingTranscriptLine],
+            bookmarks: [MeetingBookmark],
+            screenScenes: [MeetingScreenScene] = []
+        ) {
+            self.title = title
+            self.startedAt = startedAt
+            self.durationSeconds = durationSeconds
+            self.attendees = attendees
+            self.humanNotes = humanNotes
+            self.enhancedNotes = enhancedNotes
+            self.transcriptLines = transcriptLines
+            self.bookmarks = bookmarks
+            self.screenScenes = screenScenes
+        }
     }
 
     static func answer(
@@ -131,7 +154,35 @@ enum LocalMeetingQAEngine {
             return !anchorTokens.intersection(queryTokens).isEmpty
         }
 
-        guard !topTranscriptMatches.isEmpty || !matchingNoteAnchors.isEmpty else {
+        // Score shared screen scenes (OCR, titles, visual summaries, extracted entities)
+        var screenMatches: [(scene: MeetingScreenScene, score: Double)] = []
+        let lowerQuestion = resolvedQuestion.lowercased()
+        for scene in context.screenScenes {
+            let haystack = [
+                scene.title,
+                scene.presenter ?? "",
+                scene.visualSummary ?? "",
+                scene.keyPoints.joined(separator: " "),
+                scene.ocrText,
+                scene.entities.urls.joined(separator: " "),
+                scene.entities.filesAndTickets.joined(separator: " "),
+                scene.entities.metrics.joined(separator: " ")
+            ].joined(separator: " ")
+            let sceneTokens = LocalMeetingNoteSynthesizer.normalizedTokens(haystack)
+            let overlap = queryTokens.intersection(sceneTokens).count
+            guard overlap > 0 else { continue }
+            var score = Double(overlap) / Double(max(1, queryTokens.count))
+            if haystack.lowercased().contains(lowerQuestion) {
+                score += 2.0
+            }
+            screenMatches.append((scene, score))
+        }
+        let topScreenMatches = screenMatches
+            .sorted { $0.score > $1.score }
+            .prefix(2)
+            .map { $0.scene }
+
+        guard !topTranscriptMatches.isEmpty || !matchingNoteAnchors.isEmpty || !topScreenMatches.isEmpty else {
             return (
                 answer: "I couldn't find any mention of \"\(resolvedQuestion)\" in the transcript or your notes.",
                 citations: []
@@ -145,20 +196,44 @@ enum LocalMeetingQAEngine {
                 responseLines.append("- **\(anchor)**")
             }
         }
-
         if !topTranscriptMatches.isEmpty {
             if !responseLines.isEmpty { responseLines.append("") }
-            responseLines.append("From the meeting transcript:")
-            for match in topTranscriptMatches {
-                responseLines.append("- **\(match.speakerLabel)** \(match.formattedTimestamp): \(match.text)")
+            for line in topTranscriptMatches {
+                responseLines.append("- **\(line.speakerLabel)** \(line.formattedTimestamp): \(line.text)")
             }
         }
-
-        let citations = topTranscriptMatches.map {
+        if !topScreenMatches.isEmpty {
+            if !responseLines.isEmpty { responseLines.append("") }
+            responseLines.append("Shared screens:")
+            for scene in topScreenMatches {
+                let tag = scene.presenter ?? scene.kind.displayLabel
+                let ts = "[\(MeetingScreenContextAnalyzer.formatTimestamp(scene.startedAtSeconds))]"
+                let detail: String
+                if let vis = scene.visualSummary, !vis.isEmpty {
+                    detail = vis
+                } else if let kp = scene.keyPoints.first, !kp.isEmpty {
+                    detail = kp
+                } else {
+                    detail = scene.title
+                }
+                responseLines.append("- **Screen · \(tag)** \(ts): \(scene.title) — \(String(detail.prefix(160)))")
+            }
+        }
+        var citations = topTranscriptMatches.map {
             MeetingTimestampCitation(
                 timestampSeconds: $0.offsetSeconds,
                 speakerLabel: $0.speakerLabel,
                 excerpt: $0.text
+            )
+        }
+        for scene in topScreenMatches {
+            let tag = scene.presenter ?? scene.kind.displayLabel
+            citations.append(
+                MeetingTimestampCitation(
+                    timestampSeconds: scene.startedAtSeconds,
+                    speakerLabel: "Screen · \(tag)",
+                    excerpt: scene.visualSummary ?? scene.title
+                )
             )
         }
         return (responseLines.joined(separator: "\n"), citations)
@@ -294,11 +369,22 @@ enum LocalMeetingQAEngine {
                 attendees: context.attendees,
                 humanNotes: context.humanNotes,
                 transcriptLines: context.transcriptLines,
-                bookmarks: context.bookmarks
+                bookmarks: context.bookmarks,
+                screenScenes: context.screenScenes
             )
         )
-        let citations = context.transcriptLines.prefix(4).map {
+        var citations = context.transcriptLines.prefix(3).map {
             MeetingTimestampCitation(timestampSeconds: $0.offsetSeconds, speakerLabel: $0.speakerLabel, excerpt: $0.text)
+        }
+        if citations.isEmpty, let firstScreen = context.screenScenes.first {
+            let tag = firstScreen.presenter ?? firstScreen.kind.displayLabel
+            citations.append(
+                MeetingTimestampCitation(
+                    timestampSeconds: firstScreen.startedAtSeconds,
+                    speakerLabel: "Screen · \(tag)",
+                    excerpt: firstScreen.title
+                )
+            )
         }
         return (synthesis.markdown, Array(citations))
     }

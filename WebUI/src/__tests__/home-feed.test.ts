@@ -594,4 +594,130 @@ describe("Homepage All view DOM integration", () => {
     expect(host.querySelectorAll("[data-feed-split]")).toHaveLength(0);
     expect([...host.querySelectorAll(".row")].map((r) => r.getAttribute("data-item-id"))).toEqual(["t-dict", "t-mtg"]);
   });
+
+  it("clears a Person-page merge card immediately when voice.suggestionsChanged arrives and ignores stale/failed reloads", async () => {
+    window.history.replaceState(null, "", "/?person=alex%40acme.com");
+    const staleSuggestion = {
+      id: "sg-contacts",
+      recommendedPrimaryKey: "alex@acme.com",
+      confidence: 0.92,
+      confidenceTier: "high",
+      acousticSimilarity: null,
+      reasons: ["Same Contacts card"],
+      members: [
+        { key: "alex@acme.com", displayName: "Alex Chen", email: "alex@acme.com", hasVoiceprint: false, speechSeconds: 0, meetingCount: 1, isPrimaryRecommended: true, similarityToPrimary: null, aliasEmails: [], sampleCount: 0 },
+        { key: "alex@gmail.com", displayName: "Alex C.", email: "alex@gmail.com", hasVoiceprint: false, speechSeconds: 0, meetingCount: 1, isPrimaryRecommended: false, similarityToPrimary: null, aliasEmails: [], sampleCount: 0 },
+      ],
+      pairwise: [],
+    };
+    const baseSnapshot: HomeSnapshot = {
+      firstName: "Thomas",
+      wordsToday: 0,
+      counts: { dictation: 0, meeting: 1, memo: 0, command: 0 },
+      items: [
+        makeItem({
+          id: "m-alex",
+          kind: "meeting",
+          title: "Alex Sync",
+          date: localIso(0, 9, 0),
+          people: [{ name: "Alex Chen", email: "alex@acme.com" }],
+        }),
+      ],
+      folders: [],
+      templates: [],
+      rules: [],
+      people: [{
+        key: "alex@acme.com",
+        name: "Alex Chen",
+        email: "alex@acme.com",
+        domain: "acme.com",
+        count: 1,
+        lastAt: localIso(0, 9, 0),
+        mergeSuggestion: staleSuggestion,
+      }],
+      companies: [],
+      hiddenPeople: [],
+      hiddenCompanies: [],
+      tags: [],
+      selfEmails: [],
+      ownDomains: ["resonant.ai"],
+      sidebarCollapsedSections: [],
+      sidebarHiddenShortcuts: [],
+      sidebarOrder: DEFAULT_SIDEBAR_ORDER,
+      isRecording: false,
+      recordingStartedAt: null,
+    };
+
+    let resolveStaleSnapshot!: (value: string) => void;
+    let rejectRevokedReload!: (reason?: unknown) => void;
+    let snapshotCall = 0;
+
+    window.webkit = {
+      messageHandlers: {
+        resonant: {
+          postMessage: vi.fn(async (body: unknown) => {
+            const method = typeof body === "object" && body !== null && "method" in body ? body.method : "";
+            switch (method) {
+              case "home.snapshot": {
+                snapshotCall += 1;
+                if (snapshotCall === 1) return JSON.stringify(baseSnapshot);
+                if (snapshotCall === 2) {
+                  return await new Promise<string>((resolve) => { resolveStaleSnapshot = resolve; });
+                }
+                return await new Promise<string>((_resolve, reject) => { rejectRevokedReload = reject; });
+              }
+              case "meetings.today":
+                return JSON.stringify({ calendarAccess: true, events: [], live: null });
+              case "settings.full":
+                return JSON.stringify({ hotkeyTrigger: "fn", hotkeyTriggerLabel: "fn", hotkeyMode: "hold", hotkeyShortcutsLegend: [] });
+              case "mcp.status":
+                return JSON.stringify({ enabled: false, active: false, scriptPath: null, registeredClients: [], configJson: "", codexToml: "", claudeCliCommand: "" });
+              case "app.updateState":
+                return JSON.stringify({ available: false, version: null, displayVersion: null, phase: null, title: null, subtitle: null, canRelaunch: false });
+              case "commands.targets":
+              case "commands.webhooks.list":
+              case "icons.domains":
+              case "icons.people":
+                return JSON.stringify({});
+              default:
+                return JSON.stringify({ ok: true });
+            }
+          }),
+        },
+      },
+    };
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+    expect(host.querySelector(".pmc")).not.toBeNull();
+
+    // Start an older reload before revocation, then push voice.suggestionsChanged.
+    await act(async () => {
+      window.__resonantPush?.("feed.changed", null);
+    });
+    expect(snapshotCall).toBe(2);
+
+    await act(async () => {
+      window.__resonantPush?.("voice.suggestionsChanged", null);
+    });
+    expect(snapshotCall).toBe(3);
+    // Card clears immediately without waiting for the new reload.
+    expect(host.querySelector(".pmc")).toBeNull();
+
+    // Resolving the superseded snapshot with the old suggestion does not bring the card back.
+    await act(async () => {
+      resolveStaleSnapshot(JSON.stringify(baseSnapshot));
+    });
+    await flush();
+    expect(host.querySelector(".pmc")).toBeNull();
+
+    // Failing the post-revocation reload leaves the suggestion card cleared.
+    await act(async () => {
+      rejectRevokedReload(new Error("reload failed"));
+    });
+    await flush();
+    expect(host.querySelector(".pmc")).toBeNull();
+  });
 });

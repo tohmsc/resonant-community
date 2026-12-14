@@ -175,6 +175,7 @@ extension WebUIBridge {
         let saveAudioEnabled: Bool
         let speakerModelReady: Bool
         let selectedInputDeviceAvailable: Bool
+        var mergeSuggestionCount: Int = 0
     }
 
     private struct ModelIDParams: Decodable {
@@ -324,6 +325,9 @@ extension WebUIBridge {
             voiceEnrollmentController?.refresh()
             return voiceStatusSnapshot(appState: appState)
 
+        case "voice.mergeSuggestions":
+            return await appState.voiceMergeOverview()
+
         case "voice.enrollStart":
             SpeakerModelDownloadTracker.shared.ensureAllDownloaded()
             await appState.audioInputDeviceManager.refresh()
@@ -400,6 +404,7 @@ extension WebUIBridge {
         let count = vault.voiceprintCount
         let corrupt = vault.isVaultCorrupt
         let levelNormalized = controller.map { Self.perceptualMicLevel($0.level) } ?? 0
+        let suggestionCount = Set(appState.voiceprintSuggestionService.cachedSuggestionsByPersonKey().values.map(\.id)).count
         return VoiceProfileStatusDTO(
             hasVoiceProfile: hasProfile,
             isRecording: controller?.isRecording ?? false,
@@ -415,7 +420,8 @@ extension WebUIBridge {
             learningEnabled: appState.settingsManager.meetingVoiceprintLearningEnabled,
             saveAudioEnabled: appState.settingsManager.saveAudioEnabled,
             speakerModelReady: MeetingSpeakerDiarizer.isDownloaded(),
-            selectedInputDeviceAvailable: preferredVoiceEnrollmentDeviceUID(appState: appState) != nil
+            selectedInputDeviceAvailable: preferredVoiceEnrollmentDeviceUID(appState: appState) != nil,
+            mergeSuggestionCount: suggestionCount
         )
     }
 
@@ -581,7 +587,7 @@ extension WebUIBridge {
                 description: meetingBackendDescription(kind),
                 sizeLabel: MeetingBackendDownloader.downloadSizeText(kind),
                 isActive: isActive,
-                isDefault: kind == .parakeet,
+                isDefault: kind == .cohere2Nano,
                 isDownloaded: isDownloaded,
                 isDownloading: isDownloadingThis,
                 downloadProgress: progress,

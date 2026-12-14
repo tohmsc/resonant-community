@@ -438,6 +438,7 @@ struct CompletedMeetingSession: Sendable {
     let recordingURL: URL?
     let shouldDeleteRecordingAfterSave: Bool
     let bookmarks: [MeetingBookmark]
+    let screenScenes: [MeetingScreenScene]
     let selectedTemplateID: String?
     let pausedDurationSeconds: TimeInterval
     /// True when this session came from local offline iPhone sync transcription.
@@ -466,6 +467,7 @@ struct CompletedMeetingSession: Sendable {
         recordingURL: URL?,
         shouldDeleteRecordingAfterSave: Bool,
         bookmarks: [MeetingBookmark] = [],
+        screenScenes: [MeetingScreenScene] = [],
         selectedTemplateID: String? = nil,
         pausedDurationSeconds: TimeInterval = 0,
         isOfflineSyncOnly: Bool = false,
@@ -490,6 +492,7 @@ struct CompletedMeetingSession: Sendable {
         self.recordingURL = recordingURL
         self.shouldDeleteRecordingAfterSave = shouldDeleteRecordingAfterSave
         self.bookmarks = bookmarks
+        self.screenScenes = screenScenes
         self.selectedTemplateID = selectedTemplateID
         self.pausedDurationSeconds = max(0, pausedDurationSeconds)
         self.isOfflineSyncOnly = isOfflineSyncOnly

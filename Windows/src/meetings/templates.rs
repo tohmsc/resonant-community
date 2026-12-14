@@ -174,6 +174,27 @@ impl MeetingTemplate {
             .collect::<Vec<_>>()
             .join("\n")
     }
+
+    pub fn uses_topic_headings(&self) -> bool {
+        self.sections.iter().any(|s| s.kind == SectionKind::Topics)
+    }
+
+    pub fn prompt_heading_rule(&self) -> String {
+        if self.uses_topic_headings() {
+            let fixed: Vec<String> = self
+                .sections
+                .iter()
+                .filter(|s| s.kind != SectionKind::Topics)
+                .map(|s| format!("\"{}\"", s.title))
+                .collect();
+            format!(
+                "- Start with one '## ' heading per main topic discussed (usually 3 to 6), each named after the topic itself, never generic (\"Discussion\", \"Overview\"). Under each, write bullets that open with a **bold lead-in**, with nested bullets for detail. Then end with these headings exactly: {}. Do not repeat an action item outside its action-items section.",
+                fixed.join(", ")
+            )
+        } else {
+            "- Output ONLY the listed template section headings; do not invent extra sections (such as \"Additional Notes\") or repeat an action item outside its action-items section.".to_string()
+        }
+    }
 }
 
 pub struct MeetingTemplateStore {

@@ -369,7 +369,7 @@ final class MicroDictationIndicatorController {
             if isReady && style.usesFloatingMicroPanel {
                 _ = coordinator.state
                 _ = coordinator.recordingMicInfo
-                _ = coordinator.recordingLiveText
+                _ = coordinator.observedMicroCalloutTextTuple
                 _ = coordinator.activePasteRecovery
                 _ = MicSwitcherPopoverController.shared.isPresented
                 _ = settings.onboardingCompleted
@@ -681,10 +681,9 @@ final class MicroDictationIndicatorController {
 
     private func syncCallout(style: DictationIndicatorStyle, panelFrame: CGRect) {
         let state = coordinator.state
-        var content = MicroIndicatorCalloutContent.resolve(
-            state: state,
+        var content = MicroIndicatorCalloutContent.resolveForCoordinator(
+            coordinator,
             style: style,
-            liveText: coordinator.recordingLiveText,
             modelTransfer: currentModelTransferState()
         )
         // The mic card takes the indicator's open side while it is up.

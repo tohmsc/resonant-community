@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { call } from "../bridge";
-import { resolveBrand, type Brand, type BrandSource } from "../brands";
+import { resolveBrand, WORDMARK_BRAND_IDS, type Brand, type BrandSource } from "../brands";
 
 // Native app icons come from Swift (NSWorkspace) as PNG data URLs, fetched in
 // one batch per frame and cached for the session. `null` = not installed.
@@ -67,8 +67,6 @@ export function luminance(hex: string): number {
   return 0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255);
 }
 
-/** Simple Icons that are wordmarks and blur at 16px; the app icon reads better. */
-const WORDMARK = new Set(["zoom", "zohomail", "zohomeeting", "kik", "line"]);
 /** Site icons that are the bare mark on transparent, so they beat the app's tiled icon. */
 const BARE_IMAGE = new Set(["slack", "teams", "outlook", "vscode", "spark", "linkedin", "chatgpt", "codex"]);
 /** Site icons that are a black mark on transparent: drawn in the text colour so they survive dark mode. */
@@ -82,7 +80,7 @@ const MONO_IMAGE = new Set(["chatgpt", "codex"]);
 export function BrandMark({ source, size = 16, fallback = null }: { source: BrandSource; size?: number; fallback?: React.ReactNode }) {
   const brand = resolveBrand(source);
   const siteBrand = brand && source.url && brand.hosts?.length && !(source.bundleId && brand.bundleIds?.includes(source.bundleId.toLowerCase()));
-  const glyph = brand?.icon && !WORDMARK.has(brand.id) ? brand.icon : undefined;
+  const glyph = brand?.icon && !WORDMARK_BRAND_IDS.has(brand.id) ? brand.icon : undefined;
   const candidates = glyph ? [] : siteBrand ? brand!.bundleIds ?? [] : [...(source.bundleId ? [source.bundleId.toLowerCase()] : []), ...(brand?.bundleIds ?? [])];
   const native = useNativeIcon([...new Set(candidates)]);
   const label = brand?.name ?? source.appName ?? "";

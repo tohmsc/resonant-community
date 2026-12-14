@@ -4939,4 +4939,285 @@ final class SidebarOrderTests: XCTestCase {
         )
         XCTAssertEqual(replayFut.changed, false)
     }
+
+    func testPersonMergeUnmergeDismissAutoFilerAndBackwardsCompatibleStateDecode() throws {
+        let orgDir = FileManager.default.temporaryDirectory.appendingPathComponent("org-person-merge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: orgDir) }
+        let orgStore = OrganizationStore(fileURL: orgDir.appendingPathComponent("org.json"))
+        let folderA = "folder-acme"
+
+        _ = try orgStore.addRule(folderId: folderA, kind: .person, value: "alex@newco.com")
+        try orgStore.setPersonHidden(key: "alex@newco.com", hidden: true)
+
+        let mergeRes = try orgStore.mergePeople(
+            primaryKey: "alex@acme.com",
+            sourceKeys: ["alex@newco.com", "alex.chen@gmail.com"],
+            displayName: "Alex Chen",
+            rejectedKeys: ["alex@stranger.com"]
+        )
+        XCTAssertEqual(mergeRes.primaryKey, "alex@acme.com")
+        XCTAssertEqual(Set(mergeRes.consumedKeys), ["alex@newco.com", "alex.chen@gmail.com"])
+        XCTAssertEqual(Set(mergeRes.mergedKeys), ["alex@acme.com", "alex@newco.com", "alex.chen@gmail.com"])
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex@newco.com"), "alex@acme.com")
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex.chen@gmail.com"), "alex@acme.com")
+        XCTAssertTrue(orgStore.allPersonKeys(for: "alex@newco.com").contains("alex.chen@gmail.com"))
+        XCTAssertEqual(orgStore.state.rules.first?.value, "alex@acme.com", "Merged source rules migrate to primary")
+        XCTAssertFalse(orgStore.state.hiddenPeople.contains("alex@newco.com"), "Visible primary un-hides merged alias")
+        XCTAssertTrue(orgStore.state.dismissedPersonMerges.contains("alex@acme.com|alex@stranger.com"))
+
+        let candidates = [
+            MeetingAutoFiler.Candidate(
+                itemID: "m-alias",
+                title: "Sync",
+                people: [MeetingPerson(name: "Alex Chen", email: "alex.chen@gmail.com")],
+                folderID: nil
+            )
+        ]
+        let plan = MeetingAutoFiler.plan(
+            meetings: candidates,
+            folders: [MeetingAutoFiler.Folder(id: folderA, name: "Acme Rollout")],
+            rules: orgStore.state.rules.map { MeetingAutoFiler.Rule(id: $0.id, folderID: $0.folderId, kind: $0.kind, value: $0.value) },
+            ownDomains: [],
+            handled: [],
+            canonicalPersonKey: { orgStore.canonicalPersonKey(for: $0) }
+        )
+        XCTAssertEqual(plan.count, 1)
+        XCTAssertEqual(plan.first?.folderID, folderA)
+
+        XCTAssertTrue(try orgStore.unmergePersonAlias(primaryKey: "alex@acme.com", aliasKey: "alex@newco.com"))
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex@newco.com"), "alex@newco.com")
+        XCTAssertTrue(orgStore.state.dismissedPersonMerges.contains("alex@acme.com|alex@newco.com"))
+
+        try orgStore.dismissPersonMerge(keys: ["sam@a.com", "sam@b.com"])
+        XCTAssertTrue(orgStore.state.dismissedPersonMerges.contains("sam@a.com|sam@b.com"))
+
+        // Backwards compatibility: older org JSON without `people` or `dismissedPersonMerges` must decode cleanly.
+        let legacyJSON = #"{"companies":[],"rules":[],"selfEmails":[],"notSelfEmails":[],"hiddenPeople":[],"dismissedFilingSuggestions":[],"dismissedRuleOffers":[],"dismissedPersonLinks":[]}"#
+        let decodedLegacy = try JSONDecoder().decode(OrganizationStore.State.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decodedLegacy.people.isEmpty)
+        XCTAssertTrue(decodedLegacy.dismissedPersonMerges.isEmpty)
+    }
+
+    func testPersonMergeTargetedUndoPreservesNewRulesAndNormalizesNameOnlyKeys() throws {
+        let orgDir = FileManager.default.temporaryDirectory.appendingPathComponent("org-person-undo-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: orgDir) }
+        let orgStore = OrganizationStore(fileURL: orgDir.appendingPathComponent("org.json"))
+
+        _ = try orgStore.addRule(folderId: "folder-a", kind: .person, value: "alex@newco.com")
+        let mergeRes = try orgStore.mergePeople(
+            primaryKey: "alex@acme.com",
+            sourceKeys: ["alex@newco.com"],
+            displayName: "Alex Chen"
+        )
+        let delta = try XCTUnwrap(mergeRes.undoDelta)
+
+        // Add unrelated rule after merge; Undo must restore alex@newco.com without deleting bob@other.com.
+        _ = try orgStore.addRule(folderId: "folder-b", kind: .person, value: "bob@other.com")
+        XCTAssertTrue(try orgStore.undoPersonMerge(delta))
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex@newco.com"), "alex@newco.com")
+        XCTAssertTrue(orgStore.state.rules.contains(where: { $0.value == "alex@newco.com" && $0.folderId == "folder-a" }))
+        XCTAssertTrue(orgStore.state.rules.contains(where: { $0.value == "bob@other.com" && $0.folderId == "folder-b" }))
+
+        // Re-applying delta restores merge cleanly while preserving bob@other.com.
+        XCTAssertTrue(try orgStore.reapplyPersonMerge(delta))
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex@newco.com"), "alex@acme.com")
+        XCTAssertTrue(orgStore.state.rules.contains(where: { $0.value == "bob@other.com" && $0.folderId == "folder-b" }))
+
+        // Unmerge delta + undoUnmergePersonAlias + dismiss undo + canonicalEnrollmentTarget.
+        let unmergeRes = try orgStore.unmergePersonAliasWithDelta(primaryKey: "alex@acme.com", aliasKey: "alex@newco.com")
+        XCTAssertTrue(unmergeRes.changed)
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex@newco.com"), "alex@newco.com")
+        let uDelta = try XCTUnwrap(unmergeRes.undoDelta)
+        XCTAssertTrue(try orgStore.undoUnmergePersonAlias(uDelta))
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex@newco.com"), "alex@acme.com")
+        let target = OrganizationStore.canonicalEnrollmentTarget(
+            forKey: "alex@newco.com",
+            displayName: "Alex C.",
+            email: "alex@newco.com",
+            records: orgStore.state.people
+        )
+        XCTAssertEqual(target?.personKey, "alex@acme.com")
+
+        let addedDismiss = try orgStore.dismissPersonMerge(keys: ["sam@a.com", "sam@b.com"])
+        XCTAssertEqual(addedDismiss, ["sam@a.com|sam@b.com"])
+        try orgStore.undoDismissPersonMerge(addedPairs: addedDismiss)
+        XCTAssertFalse(orgStore.state.dismissedPersonMerges.contains("sam@a.com|sam@b.com"))
+
+        // Name-only keys normalize equivalently across name:pat and pat.
+        _ = try orgStore.mergePeople(primaryKey: "pat@acme.com", sourceKeys: ["name:pat"], displayName: "Pat")
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "pat"), "pat@acme.com")
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "name:pat"), "pat@acme.com")
+        try orgStore.setPersonHidden(key: "bob", hidden: true)
+        XCTAssertTrue(orgStore.isHiddenPerson(key: "name:bob"))
+    }
+
+    func testNameOnlyPrimaryMergeDeterministicSummaryAndCleanUnmerge() throws {
+        let orgDir = FileManager.default.temporaryDirectory.appendingPathComponent("org-name-primary-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: orgDir) }
+        let orgStore = OrganizationStore(fileURL: orgDir.appendingPathComponent("org.json"))
+
+        _ = try orgStore.mergePeople(
+            primaryKey: "alex chen",
+            sourceKeys: ["alex@acme.com"],
+            displayName: "Alex Chen"
+        )
+        let recordAfterMerge = try XCTUnwrap(orgStore.personRecord(for: "alex chen"))
+        XCTAssertNil(recordAfterMerge.primaryEmail, "Merging an email alias into a name-only primary must not store the alias in primaryEmail")
+        XCTAssertEqual(recordAfterMerge.aliasKeys, ["alex@acme.com"])
+
+        let aliasMeeting = WebUIBridge.Item(
+            id: "m-alias-first",
+            kind: "meeting",
+            title: "Alias First",
+            text: "",
+            date: "2026-12-10T10:00:00Z",
+            appName: "Zoom",
+            bundleId: nil,
+            url: nil,
+            durationSeconds: 60,
+            wordCount: 10,
+            people: [MeetingPerson(name: "Alex", email: "alex@acme.com")]
+        )
+        let nameOnlyMeeting = WebUIBridge.Item(
+            id: "m-name-second",
+            kind: "meeting",
+            title: "Name Only",
+            text: "",
+            date: "2026-12-09T10:00:00Z",
+            appName: "Zoom",
+            bundleId: nil,
+            url: nil,
+            durationSeconds: 60,
+            wordCount: 10,
+            people: [MeetingPerson(name: "Alex Chen", email: nil)]
+        )
+
+        let summaryAliasFirst = try XCTUnwrap(WebUIBridge.people(
+            in: [aliasMeeting, nameOnlyMeeting],
+            selfEmails: [],
+            companyByEmail: [:],
+            orgStore: orgStore,
+            limit: 10
+        ).first)
+        let summaryNameFirst = try XCTUnwrap(WebUIBridge.people(
+            in: [nameOnlyMeeting, aliasMeeting],
+            selfEmails: [],
+            companyByEmail: [:],
+            orgStore: orgStore,
+            limit: 10
+        ).first)
+
+        for summary in [summaryAliasFirst, summaryNameFirst] {
+            XCTAssertEqual(summary.key, "alex chen")
+            XCTAssertEqual(summary.email, "alex@acme.com")
+            XCTAssertEqual(summary.emails, ["alex@acme.com"])
+            XCTAssertEqual(summary.aliasKeys, ["alex@acme.com"])
+        }
+
+        XCTAssertTrue(try orgStore.unmergePersonAlias(primaryKey: "alex chen", aliasKey: "alex@acme.com"))
+        XCTAssertNil(orgStore.personRecord(for: "alex chen"))
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "alex@acme.com"), "alex@acme.com")
+    }
+
+    func testVaultRollbackConcurrentModificationSurfacesRollbackFailed() throws {
+        let vaultRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("org-vault-rollback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: vaultRoot) }
+        let vault = MeetingVoiceprintVault(rootURL: vaultRoot)
+
+        var vecA = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        vecA[0] = 1.0
+        var vecB = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        vecB[1] = 1.0
+        var vecC = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        vecC[0] = 1.0
+        vecC[2] = 0.1
+        let m1 = UUID(), m2 = UUID(), mConcurrent = UUID()
+
+        XCTAssertTrue(try vault.enrollOrUpdate(displayName: "Alice", email: "a@acme.com", embedding: vecA, speechSeconds: 15, sourceMeetingID: m1))
+        XCTAssertTrue(try vault.enrollOrUpdate(displayName: "Bob", email: "b@newco.com", embedding: vecB, speechSeconds: 20, sourceMeetingID: m2))
+        let (_, undoOpt) = try vault.mergeVoiceprints(primaryKey: "a@acme.com", sourceKeys: ["b@newco.com"])
+        let undo = try XCTUnwrap(undoOpt)
+
+        // Concurrent enrollment modifies the merged profile after merge but before rollback.
+        XCTAssertTrue(try vault.enrollOrUpdate(
+            displayName: "Alice",
+            email: "a@acme.com",
+            embedding: vecC,
+            speechSeconds: 18,
+            sourceMeetingID: mConcurrent,
+            allowOutlierOverride: true
+        ))
+
+        XCTAssertThrowsError(
+            try AppState.executeRollbackSteps(
+                [("voiceprint vault", {
+                    try AppState.restoreVaultSnapshotOrThrow(vault, snapshot: undo)
+                })],
+                originalError: OrganizationError.saveFailed
+            )
+        ) { error in
+            guard case OrganizationError.rollbackFailed(let details) = error else {
+                return XCTFail("Expected OrganizationError.rollbackFailed, got \(error)")
+            }
+            XCTAssertTrue(details.contains("voiceprint vault"), "Expected failure details to name 'voiceprint vault', got: \(details)")
+        }
+
+        // Newer concurrent sample remains protected inside the merged voiceprint.
+        let current = try XCTUnwrap(vault.voiceprint(forPersonKey: "a@acme.com"))
+        XCTAssertTrue(current.contributions?.contains(where: { $0.meetingID == mConcurrent }) == true)
+    }
+
+    func testUnmergePromotedVaultKeyResolvesOwningOrganizationRecord() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("org-unmerge-promoted-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let orgStore = OrganizationStore(fileURL: dir.appendingPathComponent("org.json"))
+
+        // Name-only Org record owns the merged alias while Vault later promotes primary to sam@acme.com.
+        _ = try orgStore.mergePeople(
+            primaryKey: "sam",
+            sourceKeys: ["sam@old.com"],
+            displayName: "Sam"
+        )
+        XCTAssertNil(orgStore.personRecord(for: "sam@acme.com"))
+
+        let resolvedWithoutDirect = AppState.resolvedOrgUnmergePrimaryKey(
+            primaryKey: "sam@acme.com",
+            aliasKey: "sam@old.com",
+            orgStore: orgStore
+        )
+        XCTAssertEqual(resolvedWithoutDirect, "sam")
+
+        // Even if a separate sam@acme.com record exists without the alias, still resolve "sam" as owner.
+        _ = try orgStore.mergePeople(
+            primaryKey: "sam@acme.com",
+            sourceKeys: ["sam@other.com"],
+            displayName: "Sam Work"
+        )
+        XCTAssertNotNil(orgStore.personRecord(for: "sam@acme.com"))
+        let resolvedWithSeparateDirect = AppState.resolvedOrgUnmergePrimaryKey(
+            primaryKey: "sam@acme.com",
+            aliasKey: "sam@old.com",
+            orgStore: orgStore
+        )
+        XCTAssertEqual(resolvedWithSeparateDirect, "sam")
+
+        let unmerged = try orgStore.unmergePersonAliasWithDelta(
+            primaryKey: resolvedWithSeparateDirect,
+            aliasKey: "sam@old.com",
+            dismissPair: true,
+            notify: false
+        )
+        XCTAssertTrue(unmerged.changed)
+        XCTAssertNil(orgStore.personRecord(for: "sam"))
+        XCTAssertEqual(orgStore.canonicalPersonKey(for: "sam@old.com"), "sam@old.com")
+
+        // Once unmerged, resolution falls back to the requested primary key rather than returning aliasKey.
+        let resolvedAfterUnmerge = AppState.resolvedOrgUnmergePrimaryKey(
+            primaryKey: "sam@acme.com",
+            aliasKey: "sam@old.com",
+            orgStore: orgStore
+        )
+        XCTAssertEqual(resolvedAfterUnmerge, "sam@acme.com")
+    }
 }

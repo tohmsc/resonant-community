@@ -89,11 +89,19 @@ struct MeetingAutoStopShadowTracker: Equatable, Sendable {
         recordSpeechActivity(micUtteranceAt: timestamp, anyUtteranceAt: timestamp)
     }
 
+    private static func isStrongLifecycleEndReason(_ reason: MeetingAutoStopEvaluator.StopReason?) -> Bool {
+        reason == .strongLifecycleEnd || reason == .strongLifecycleEndWithFarewell
+    }
+
+    private static func isTrackedAppAudioEndedReason(_ reason: MeetingAutoStopEvaluator.StopReason?) -> Bool {
+        reason == .trackedAppAudioEnded || reason == .trackedAppAudioEndedWithFarewell
+    }
+
     mutating func recordSpeechActivity(micUtteranceAt: Date?, anyUtteranceAt: Date?) {
         if let micUtteranceAt,
            lastRecordedMicSpeechAt.map({ abs(micUtteranceAt.timeIntervalSince($0)) >= 0.001 }) ?? true {
             lastRecordedMicSpeechAt = micUtteranceAt
-            if firstWouldStopReason == .trackedAppAudioEnded {
+            if Self.isTrackedAppAudioEndedReason(firstWouldStopReason) {
                 maybeCountPostStopSpeech(at: micUtteranceAt)
             }
         }
@@ -101,7 +109,7 @@ struct MeetingAutoStopShadowTracker: Equatable, Sendable {
         if let combinedTimestamp,
            lastRecordedAnySpeechAt.map({ abs(combinedTimestamp.timeIntervalSince($0)) >= 0.001 }) ?? true {
             lastRecordedAnySpeechAt = combinedTimestamp
-            if firstWouldStopReason != .trackedAppAudioEnded {
+            if !Self.isTrackedAppAudioEndedReason(firstWouldStopReason) {
                 maybeCountPostStopSpeech(at: combinedTimestamp)
             }
         }
@@ -123,12 +131,12 @@ struct MeetingAutoStopShadowTracker: Equatable, Sendable {
         now: Date,
         failsafeOnly: Bool = false
     ) {
-        let inferredSpeechAge: TimeInterval? = firstWouldStopReason == .trackedAppAudioEnded
+        let inferredSpeechAge: TimeInterval? = Self.isTrackedAppAudioEndedReason(firstWouldStopReason)
             ? snapshot.secondsSinceLastMicUtterance
             : (snapshot.secondsSinceLastUtterance ?? snapshot.secondsSinceLastMicUtterance)
         if let lastUtteranceSeconds = inferredSpeechAge {
             let inferredUtteranceAt = now.addingTimeInterval(-max(0, lastUtteranceSeconds))
-            if firstWouldStopReason == .trackedAppAudioEnded {
+            if Self.isTrackedAppAudioEndedReason(firstWouldStopReason) {
                 if lastRecordedMicSpeechAt.map({ inferredUtteranceAt > $0.addingTimeInterval(0.25) }) ?? true {
                     recordSpeechActivity(micUtteranceAt: inferredUtteranceAt, anyUtteranceAt: nil)
                 }
@@ -142,7 +150,7 @@ struct MeetingAutoStopShadowTracker: Equatable, Sendable {
         guard firstWouldStopAt == nil else { return }
 
         let effectiveSignal: MeetingContextDetector.LifecycleSignal
-        if !failsafeOnly, pendingReason == .strongLifecycleEnd {
+        if !failsafeOnly, Self.isStrongLifecycleEndReason(pendingReason) {
             if case .active = snapshot.lifecycleSignal {
                 effectiveSignal = snapshot.lifecycleSignal
             } else {
@@ -154,7 +162,7 @@ struct MeetingAutoStopShadowTracker: Equatable, Sendable {
 
         let effectivePendingStart: Date? = {
             guard let pendingStartedAt else { return nil }
-            if !failsafeOnly, case .strongEndSignal = effectiveSignal, pendingReason != .strongLifecycleEnd {
+            if !failsafeOnly, case .strongEndSignal = effectiveSignal, !Self.isStrongLifecycleEndReason(pendingReason) {
                 return nil
             }
             if failsafeOnly && pendingReason != .continuousSilence {
@@ -180,7 +188,12 @@ struct MeetingAutoStopShadowTracker: Equatable, Sendable {
             sustainedSilenceSeconds: snapshot.sustainedSilenceSeconds,
             sustainedMicSilenceSeconds: snapshot.sustainedMicSilenceSeconds,
             isRoomMode: snapshot.isRoomMode,
-            smartAutoStopEnabled: true
+            smartAutoStopEnabled: true,
+            recentAudioDeviceSwitch: snapshot.recentAudioDeviceSwitch,
+            recentNetworkDrop: snapshot.recentNetworkDrop,
+            hasMutualFarewell: snapshot.hasMutualFarewell,
+            hasGlitchVeto: snapshot.hasGlitchVeto,
+            aloneInCall: snapshot.aloneInCall
         )
 
         let decision = MeetingAutoStopEvaluator.evaluate(shadowSnapshot)

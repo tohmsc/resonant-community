@@ -253,4 +253,195 @@ final class CleanupFactGuardTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - Currencies
+
+    func testRejectsCurrencySwapsAndInventedCurrencySymbols() {
+        let cases: [(original: String, result: String)] = [
+            // Euro converted to USD and bare numbers stamped with $ in mixed-currency planning
+            // (matches the real post-ITN input where digits are identical and introducesNumber passes).
+            (
+                "Let's do some quick planning. Client A, €190,000. 15,000 of which is paid, 15,000 due in 2 weeks. Vendor B, 6,000 US dollar. Vendor C, 2,000 US dollar. Client D, €4,000.",
+                "Let's do some quick planning. Client A, $190,000. $15,000 of which is paid, $15,000 due in 2 weeks. Vendor B, $6,000. Vendor C, $2,000. Client D, €4,000."
+            ),
+            // Bare amount turned into $ when the only mentioned currency is Euro.
+            (
+                "Remove 15% from the total and 2,000 for assistance in part 1. Everything should be converted back to Euro.",
+                "Remove 15% from the total and $2,000 for assistance in part 1. Everything should be converted back to Euro."
+            ),
+            // Standalone "Euro" cannot back stamping € onto an unrelated bare number.
+            (
+                "Remove 15% from the total and 2,000 for assistance. Everything should be converted back to Euro.",
+                "Remove 15% from the total and €2,000 for assistance. Everything should be converted back to Euro."
+            ),
+            // Cross-swap between two amounts with identical per-currency totals.
+            (
+                "Client A is €100,000 and Vendor B is $6,000.",
+                "Client A is $100,000 and Vendor B is €6,000."
+            ),
+            // Direct single-amount currency swaps.
+            ("It costs €50.", "It costs $50."),
+            ("It costs £20.", "It costs $20."),
+            ("It costs CHF 500.", "It costs €500."),
+            ("It costs 500 yen.", "It costs 500 CNY."),
+            ("It costs 50 pounds.", "It costs $50."),
+            // Regional dollar qualifier stripped to bare $.
+            ("The invoice is 50 Canadian dollars.", "The invoice is $50."),
+            ("The invoice is 50 Australian dollars.", "The invoice is $50."),
+            // Explicit currency dropped without self-correction.
+            ("It costs €50.", "It costs 50."),
+            ("Send $1,000 tomorrow.", "Send 1,000 tomorrow."),
+            // Subunit cannot back a whole-unit dollar amount.
+            ("Pricing is two cents per task.", "Pricing is $2 per task."),
+            // Singular article in "a euro account" cannot back inventing €2,000.
+            ("Pay two thousand into a euro account.", "Pay €2,000 into an account."),
+            // "$10 - 20%" does not authorize turning 20% into $20.
+            ("Discount is $10 - 20% off.", "Discount is $10 - $20 off."),
+            // Whole units cannot silently become cents at face value (100x price drop).
+            ("Shipping is 50 dollars per shipment.", "Shipping is 50 cents per shipment."),
+            // Currencies cannot swap across payees even with identical amounts or spelled amounts.
+            ("Paris office owes €500 and London office owes £500.", "Paris office owes £500 and London office owes €500."),
+            ("Charge the client fifty euros and budget twenty dollars for delivery.", "Charge the client $50 and budget €20 for delivery."),
+            // Bare comma after an invoice/reference number must not turn it into a price (even with "or").
+            ("Please look at invoice 123, 50 dollars for delivery on Monday.", "Please look at invoice $123, $50 for delivery on Monday."),
+            ("Please look at invoice 123, 40 or 50 dollars for delivery on Monday.", "Please look at invoice $123, $40 or $50 for delivery on Monday."),
+            // Weight-context pounds cannot become GBP (even with "costs" in another subclause); payment-context pounds cannot lose their unit.
+            ("The package weighs 180 pounds.", "The package weighs £180."),
+            ("The package weighs 50 pounds and costs extra to ship.", "The package weighs £50 and costs extra to ship."),
+            ("The contractor charges 50 pounds for each hour.", "The contractor charges 50 for each hour."),
+            // Real CAD price in a server/upgrade sentence must not be treated as a software version.
+            ("The upgrade is CAD 500 for the server.", "The upgrade is 500 for the server."),
+            // Suffix dollar sign added to a bare number must be rejected.
+            ("Pay 50 before Friday.", "Pay 50$ before Friday."),
+            ("Pay 50 before Friday.", "Pay 50 $ before Friday."),
+        ]
+
+        for sample in cases {
+            XCTAssertEqual(
+                CleanupFactGuard.rejectionReason(original: sample.original, result: sample.result),
+                "currency-changed",
+                "Expected currency-changed for: \(sample.result)"
+            )
+        }
+
+        // Value, magnitude, decimal, and sign losses on the same currency (or adjacent quantities) must be rejected.
+        let valueDriftCases: [(original: String, result: String)] = [
+            ("Two cents per request.", "$0.99 per request."),
+            ("The construction budget is $5 million.", "The construction budget is $5."),
+            ("The budget is EUR 5 Millionen.", "The budget is EUR 5."),
+            ("The account balance is -$500.", "The account balance is $500."),
+            ("Pricing is between ten and twenty euros.", "Pricing is between €10 and €99."),
+            ("API cost is $0.125 per request.", "API cost is $125 per request."),
+            ("Shipping is $50 for two boxes.", "Shipping is $50 for 20 boxes."),
+            ("We raised two point five million dollars.", "We raised $5,000,000."),
+        ]
+        for sample in valueDriftCases {
+            XCTAssertEqual(
+                CleanupFactGuard.rejectionReason(original: sample.original, result: sample.result),
+                "number-changed",
+                "Expected number-changed for: \(sample.result)"
+            )
+        }
+    }
+
+    func testAllowsLegitimateCurrencyNormalizationAndNonCurrencyTerms() {
+        let cases: [(original: String, result: String)] = [
+            ("Client A, 190,000 euro. Vendor B, 6,000 US dollar.", "Client A, €190,000. Vendor B, $6,000."),
+            ("Client A, 190,000 euro.", "Client A, 190,000 €."),
+            ("Client A, 190,000 euro.", "Client A, EUR 190,000."),
+            ("Vendor B, 6,000 US dollar.", "Vendor B, $6,000 USD."),
+            ("The invoice is 50 Canadian dollars.", "The invoice is CA$50."),
+            ("The invoice is 50 Canadian dollars.", "The invoice is $50 CAD."),
+            ("The invoice is 50 Australian dollars.", "The invoice is $50 AUD."),
+            ("We spend fifteen dollars a day.", "We spend $15 a day."),
+            ("Revenue hit five million euros.", "Revenue hit €5,000,000."),
+            ("The construction budget is $5 million.", "The construction budget is $5M."),
+            ("The construction budget is $5 million.", "The construction budget is $5,000,000."),
+            ("The account balance is -$500.", "The account balance is $-500."),
+            ("The account balance is minus 500 dollars.", "The account balance is -$500."),
+            ("Budget is 100k euros.", "Budget is €100k."),
+            ("Pricing is 10 to 20 dollars.", "Pricing is $10 to $20."),
+            ("Pricing is 10-20 dollars.", "Pricing is $10-$20."),
+            ("Pricing is 10, 20, or 30 euros.", "Pricing is €10, €20, or €30."),
+            ("Pricing is $10 to 20.", "Pricing is $10 to $20."),
+            ("Pricing is between ten and twenty euros.", "Pricing is between €10 and €20."),
+            ("We quoted two hundred and fifty dollars.", "We quoted $250."),
+            ("We raised two point five million dollars.", "We raised $2,500,000."),
+            ("Performance at two cents per task.", "Performance at $0.02 per task."),
+            ("API cost is $0.125 per request.", "API cost is $0.125 per request."),
+            ("Fee is 50 cents.", "Fee is $0.50."),
+            ("Total is five dollars and fifty cents.", "Total is $5.50."),
+            ("Total is 1.500,50 euros.", "Total is €1,500.50."),
+            ("There is a 50-dollar fee.", "There is a $50 fee."),
+            ("It costs 50 dollars.", "It costs 50 $."),
+            ("It costs 50 dollars.", "It costs 50$."),
+            ("It costs fifty kronor.", "It costs SEK 50."),
+            ("It costs 50 pounds.", "It costs £50."),
+            ("The contractor charges 50 pounds for each hour.", "The contractor charges £50 for each hour."),
+            ("The package weighs 180 pounds.", "The package weighs 180 lbs."),
+            ("The package weighs 50 pounds and costs extra to ship.", "The package weighs 50 lbs and costs extra to ship."),
+            ("I weigh 180 pounds.", "I weigh 180 lbs."),
+            ("It costs 500 yen.", "It costs ¥500."),
+            ("It costs 500 yuan.", "It costs ¥500."),
+            ("Pay in euros euros tomorrow.", "Pay in euros tomorrow."),
+            ("One dollar a day.", "$1 a day."),
+            ("The 12,000 tax is Canadian. The 3,000 is Euro.", "The 12,000 tax is Canadian. The 3,000 is Euro."),
+            // Non-currency tech / version / English terms must never false-positive.
+            ("Please upgrade the production server to PHP version 8 before shipping the module.", "Please upgrade the production server to PHP 8 before shipping the module."),
+            ("Check $PATH and $HOME in PHP or CAD with SGD and TRY AGAIN.", "Check $PATH and $HOME in PHP or CAD with SGD and TRY AGAIN."),
+            ("Don't pound the table or buck the trend.", "Do not pound the table or buck the trend."),
+        ]
+
+        for sample in cases {
+            XCTAssertNil(
+                CleanupFactGuard.rejectionReason(original: sample.original, result: sample.result),
+                "Unexpected rejection for: \(sample.result)"
+            )
+        }
+        XCTAssertFalse(CleanupFactGuard.changesCurrency(original: "A dollar a day.", result: "$1 a day."))
+    }
+
+    func testCurrencySelfCorrectionScopesAbandonedClausesOnly() {
+        let validSpelled = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "Charge them fifty euros, no wait, sixty dollars for the workshop.",
+            result: "Charge them $60 for the workshop."
+        )
+        XCTAssertTrue(validSpelled.accepted, "Reason: \(validSpelled.reason ?? "nil")")
+
+        let validDigits = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "Charge them 50 euros, no wait, 60 dollars for the workshop.",
+            result: "Charge them $60 for the workshop."
+        )
+        XCTAssertTrue(validDigits.accepted, "Reason: \(validDigits.reason ?? "nil")")
+
+        // Same-sentence non-monetary self-correction must preserve the earlier currency.
+        let sameSentenceDateCorrection = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "Pay €500 on Monday, no wait, Tuesday.",
+            result: "Pay €500 on Tuesday."
+        )
+        XCTAssertTrue(sameSentenceDateCorrection.accepted, "Reason: \(sameSentenceDateCorrection.reason ?? "nil")")
+
+        // Keeping the abandoned currency from before "no wait" must be rejected.
+        let keptAbandonedCurrency = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "Charge them fifty euros, no wait, sixty dollars for the workshop.",
+            result: "Charge them €60 for the workshop."
+        )
+        XCTAssertFalse(keptAbandonedCurrency.accepted)
+        XCTAssertEqual(keptAbandonedCurrency.reason, "currency-changed")
+
+        // An unrelated self-correction must not allow dropping an earlier sentence's currency.
+        let unrelatedCorrection = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "The venue deposit is €500. Let's book Monday, no wait, Tuesday.",
+            result: "The venue deposit is 500. Let's book Tuesday."
+        )
+        XCTAssertFalse(unrelatedCorrection.accepted)
+        XCTAssertEqual(unrelatedCorrection.reason, "currency-changed")
+
+        let swappedCorrection = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "Charge them fifty euros, no wait, sixty euros for the workshop.",
+            result: "Charge them $60 for the workshop."
+        )
+        XCTAssertFalse(swappedCorrection.accepted)
+        XCTAssertEqual(swappedCorrection.reason, "currency-changed")
+    }
 }

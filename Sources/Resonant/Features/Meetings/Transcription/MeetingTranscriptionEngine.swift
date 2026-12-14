@@ -1401,11 +1401,11 @@ final class MeetingTranscriptionEngine {
                     self.didWarnSilentMic = true
                     let deviceName = self.micCaptureSource?.displayName ?? "your microphone"
                     let message = DictationMicrophoneGuidance.silentMicrophoneMessage(deviceName: deviceName)
-                    self.log.warning("Microphone delivering digital silence: \(deviceName, privacy: .public)")
+                    self.log.warning("Microphone delivering digital silence")
                     self.onMicrophoneSilent?(message)
                 case .fatalUnresponsive:
                     let deviceName = self.micCaptureSource?.displayName ?? "your microphone"
-                    self.log.error("Microphone unresponsive after restarts: \(deviceName, privacy: .public)")
+                    self.log.error("Microphone unresponsive after restarts")
                     self.onFatalError?("Not receiving audio from \(deviceName). Check your microphone and try again.")
                     return
                 }

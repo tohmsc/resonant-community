@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { call, type FullSettings } from "../../bridge";
+import { call, type DictationModel, type FullSettings, type ModelsSnapshot } from "../../bridge";
 import { Icons } from "../../components/Icons";
 import { Keys, chordName } from "../../components/Keys";
 import { LanguagePrimingSection } from "../../components/LanguagePriming";
@@ -12,10 +12,10 @@ import {
   SettingsSection,
 } from "../../components/SettingsLayout";
 import { displayKeyLabel, hotkeyInfo } from "../../hotkeys";
-import { dictationModelLanguageWarning, recommendDictationModel } from "../../modelRecommend";
+import { dictationModelLanguageWarning, languageCoverage, recommendDictationModel } from "../../modelRecommend";
 import { byPlatform, localizeCopy, modShortcut, thisDevice } from "../../platform";
 import type { SettingsPage, SettingsView } from "../../settingsNav";
-import { useModels } from "../SettingsModels";
+import { splitName, useModels } from "../SettingsModels";
 import { WritingAdvanced, WritingStyleRow } from "../Writing";
 import { MicCheck, SettingsError, SettingsSelect, ToggleRow, useMicTest } from "./shared";
 import { errorText, useFullSettings, type UpdateSettings } from "./useFullSettings";
@@ -112,7 +112,7 @@ export function DictationSettings({
           {mic.testing && <div className="sl-inline"><MicCheck level={mic.level?.level ?? 0} status={mic.level?.status} /></div>}
         </SettingsSection>
 
-        <DictationLanguages s={s} onUpdate={update} />
+        <DictationLanguages s={s} onUpdate={update} onOpenSpeechModels={() => onNavigate("speech-models")} />
 
         <SettingsSection title="Words" description="The model that hears you, and how your words are written.">
           <div id="sec-speech-model">
@@ -234,21 +234,47 @@ export function DictationSettings({
   );
 }
 
-/** The dictation model in use, for the Speech model row. */
-function ActiveModelName() {
-  const { models } = useModels();
-  const active = models?.dictation.find((m) => m.isActive) ?? models?.dictation.find((m) => m.id === models.activeDictationModelId);
-  return <>{active?.displayName ?? ""}</>;
+/** The dictation model in use (its active flag, else the snapshot's active id). */
+function activeDictationModel(models: ModelsSnapshot | null): DictationModel | undefined {
+  if (!models) return undefined;
+  const byFlag = models.dictation.find((m) => m.isActive);
+  return byFlag ?? models.dictation.find((m) => m.id === models.activeDictationModelId);
 }
 
-/** Settings › Dictation › Languages, with a warning when the dictation model in use can't cover them. */
-function DictationLanguages({ s, onUpdate }: { s: FullSettings | null; onUpdate: UpdateSettings }) {
+/** The dictation model in use and what it covers, for the Speech model row: "Parakeet v3 · 25 languages". */
+function ActiveModelName() {
+  const { models } = useModels();
+  const active = activeDictationModel(models);
+  if (!active) return null;
+  return <>{[splitName(active.displayName).name, languageCoverage(active)].filter(Boolean).join(" · ")}</>;
+}
+
+/** Settings › Dictation › Languages: the model in use and its languages, with a
+ *  warning when it can't cover the ones you dictate in. */
+function DictationLanguages({
+  s,
+  onUpdate,
+  onOpenSpeechModels,
+}: {
+  s: FullSettings | null;
+  onUpdate: UpdateSettings;
+  onOpenSpeechModels?: () => void;
+}) {
   const { models } = useModels();
   const primed = s?.primedLanguages;
-  const active = models?.dictation.find((m) => m.isActive) ?? null;
+  const active = activeDictationModel(models);
   const best = models ? recommendDictationModel(models.dictation, s?.transcriptionLanguage, primed) : null;
   const warning = dictationModelLanguageWarning(active, s?.transcriptionLanguage, best, primed);
-  return <LanguagePrimingSection s={s} onUpdate={onUpdate} models={models?.dictation} warning={warning} />;
+  return (
+    <LanguagePrimingSection
+      s={s}
+      onUpdate={onUpdate}
+      models={models?.dictation}
+      activeModel={active}
+      onOpenSpeechModels={onOpenSpeechModels}
+      warning={warning}
+    />
+  );
 }
 
 /** Automatic microphone priority: reorder, refresh, forget disconnected ones. */

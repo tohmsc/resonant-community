@@ -523,4 +523,12 @@ final class SettingsManagerTests: XCTestCase {
         XCTAssertEqual(settings.cycleActiveLanguage(), "de")
         XCTAssertEqual(settings.cycleActiveLanguage(), "auto")
     }
+
+    func testSelectedModelIdDefaultIsCohereTranscribe2NanoQ8() {
+        XCTAssertEqual(Defaults.Keys.selectedModelId.defaultValue, "cohere-transcribe-2-nano-q8")
+        XCTAssertEqual(
+            Defaults.Keys.meetingTranscriptionBackend.defaultValue,
+            MeetingBackendKind.cohere2Nano.rawValue
+        )
+    }
 }

@@ -5,6 +5,7 @@
 // ships in the production bundle (WebUIBundle/index.html).
 
 import { getProjectMeetings, mergeTagLists, topicTags } from "./organization";
+import { mockRemoteMcpCall } from "./mockRemoteMcp";
 import type {
   AIBYOKProvider,
   AIEngineResolution,
@@ -30,6 +31,7 @@ import type {
   MCPClientInfo,
   MCPStatus,
   MeetingDetail,
+  MeetingScreenScene,
   MeetingTemplateDTO,
   MeetingsToday,
   ModelsSnapshot,
@@ -43,10 +45,16 @@ import type {
   ProjectTemplateSummary,
   CompanySummary,
   FilingRuleDTO,
+  LearnedVoiceprintDTO,
+  MergePeopleResult,
   QuickSettings,
   SmartLinkDTO,
   Suggestion,
   VaultInfo,
+  VoiceMergeMemberDTO,
+  VoiceMergeOverviewDTO,
+  VoiceMergePairEvidenceDTO,
+  VoiceMergeSuggestionDTO,
   VoiceProfileStatus,
   WebhookDeliveryDTO,
   AudioSource,
@@ -98,6 +106,9 @@ export const MOCK_SNAPSHOT: HomeSnapshot = {
     { id: "8", kind: "dictation", title: "", text: "Landing Friday, dinner Saturday works.", date: today(10, 15), appName: "Telegram", bundleId: "ru.keepcoder.Telegram", url: null, durationSeconds: 3, wordCount: 6 },
     { id: "9", kind: "meeting", title: "Investor update — Q4", text: "", notesPreview: null, hasNotes: false, hasTranscript: true, date: today(9, 0), appName: "Zoom", bundleId: null, url: null, durationSeconds: 1800, wordCount: 4100, people: [{ name: "Nik Weber", email: "nik@speedinvest.com" }, { name: "Lena Ortiz", email: "lena@oldendorff.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
     { id: "10", kind: "meeting", title: "Design review — monochrome canvas", text: "", notesPreview: "Aligned on monochrome hairline surfaces and 4px grid tokens.", hasNotes: true, hasTranscript: true, date: yesterday(16, 0), appName: "Teams", bundleId: null, url: null, durationSeconds: 1800, wordCount: 3900, people: [{ name: "Lena Ortiz", email: "lena@oldendorff.com" }, { name: "Marc Ruiz", email: "marc@oldendorff.com" }, { name: "Sara Lindqvist", email: "sara@linear.app" }, { name: "Paula Chen", email: "paula@stripe.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
+    { id: "13", kind: "meeting", title: "Alex <> Thomas — Acme rollout", text: "", notesPreview: "Agreed to pilot SSO and speaker labels with Acme's onboarding cohort.", hasNotes: true, hasTranscript: true, date: yesterday(15, 10), appName: "Google Meet", bundleId: null, url: null, durationSeconds: 2100, wordCount: 4450, people: [{ name: "Alex Chen", email: "alex@acme.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
+    { id: "14", kind: "meeting", title: "Advisory check-in (NewCo)", text: "", notesPreview: "Reviewed pricing tiers for NewCo launch.", hasNotes: true, hasTranscript: true, date: yesterday(14, 20), appName: "Zoom", bundleId: null, url: null, durationSeconds: 1620, wordCount: 3180, people: [{ name: "Alex C.", email: "alex@newco.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
+    { id: "15", kind: "meeting", title: "Coffee & catch-up", text: "", notesPreview: null, hasNotes: false, hasTranscript: true, date: yesterday(10, 45), appName: "Google Meet", bundleId: null, url: null, durationSeconds: 1200, wordCount: 2450, people: [{ name: "Alex Chen", email: "alex.chen@gmail.com" }, { name: "Thomas", email: "thomas@supercenter.app" }] },
     { id: "11", kind: "dictation", title: "", text: "Move the hole into the notch and keep the dot rings as the mark.", date: yesterday(11, 20), appName: "Claude", bundleId: "com.anthropic.claudefordesktop", url: null, durationSeconds: 7, wordCount: 15 },
     { id: "12", kind: "dictation", title: "", text: "Thanks for the intro, looping in Sara.", date: yesterday(10, 5), appName: "Mail", bundleId: "com.apple.mail", url: null, durationSeconds: 3, wordCount: 7 },
     { id: "c1", kind: "command", title: "", text: "Create a new PR with all the uncommitted changes in the UI branch and summarize the visual fixes.", date: today(13, 45), appName: "Claude Code", bundleId: "claude-code", url: null, folderPath: "~/Code/resonant", durationSeconds: 8, wordCount: 17 },
@@ -107,7 +118,14 @@ export const MOCK_SNAPSHOT: HomeSnapshot = {
 
 const minutesFromNow = (m: number) => new Date(Date.now() + m * 60_000).toISOString();
 
-const mockLive = { paused: false, micUid: null as string | null, recordingOverride: false, continuingId: null as string | null };
+const mockLive: {
+  paused: boolean;
+  screenCapturePaused: boolean;
+  micUid: string | null;
+  recordingOverride: boolean;
+  continuingId: string | null;
+} = { paused: false, screenCapturePaused: false, micUid: null, recordingOverride: false, continuingId: null };
+let mockCapturedScenes: MeetingScreenScene[] = [];
 const mockMics = [{ uid: "builtin", name: "MacBook Pro Microphone" }, { uid: "airpods", name: "AirPods Pro" }, { uid: "shure", name: "Shure MV7+" }];
 const mockDisplays: DisplayOption[] = [
   { id: 1, name: "Built-in Retina Display", isPrimary: true },
@@ -131,7 +149,9 @@ function mockMeetings(): MeetingsToday {
             status: mockLive.paused ? "Paused" : "Recording locally", micName, systemAudio: true, audioHealth: null,
             paused: mockLive.paused, activeSeconds: 726, clockStartedAt: minutesFromNow(-12.1), mics: mockMics, micUid: mockLive.micUid, activeMicUid,
             meetingId: mockLive.continuingId ?? "2", eventId: continuingItem ? null : "e2",
-            notes: continuingItem?.notesPreview ?? "- Mic step is where people drop\n- Show the live level before the first dictation" }
+            notes: continuingItem?.notesPreview ?? "- Mic step is where people drop\n- Show the live level before the first dictation",
+            screenContextEnabled: true, screenShareActive: true, screenCapturePaused: mockLive.screenCapturePaused, screenSharePresenter: "Sara Lindqvist",
+            screenSceneCount: 1 + mockCapturedScenes.length }
         : live === "processing"
           ? { phase: "processing" as const, meetingId: "2", title: "Weekly with Nik — onboarding drop-off", appName: "Google Meet", startedAt: null, status: "Writing up",
               processing: [{ title: "Finishing transcript", state: "complete" as const }, { title: "Naming speakers", state: "active" as const }, { title: "Summary and actions", state: "pending" as const }] }
@@ -182,6 +202,12 @@ const PROJECT_TEMPLATES: ProjectTemplateSummary[] = [
   { id: "engineering", name: "Product & Eng", hint: "Design reviews, architecture and sprints", suggestedKeywords: ["standup", "sprint", "architecture", "design review", "retro"] },
   { id: "leadership", name: "Team & Strategy", hint: "Planning, OKRs and leadership syncs", suggestedKeywords: ["roadmap", "strategy", "okr", "all hands", "leadership"] },
 ];
+interface MockPersonMergeRecord {
+  aliasKeys: string[];
+  emails: string[];
+  displayName?: string;
+}
+
 const mockDeletedIds = new Set<string>();
 const mockOrg: {
   folders: { id: string; name: string; itemIDs: string[]; origin: string }[];
@@ -193,6 +219,8 @@ const mockOrg: {
   dismissedFiling: Set<string>;
   dismissedRuleOffers: Set<string>;
   dismissedPersonLinks: Set<string>;
+  personMerges: Map<string, MockPersonMergeRecord>;
+  dismissedPersonMerges: Set<string>;
   filedReason: Record<string, string>;
   sidebarCollapsedSections: string[];
   sidebarHiddenShortcuts: string[];
@@ -210,6 +238,8 @@ const mockOrg: {
       dismissedFiling: new Set(),
       dismissedRuleOffers: new Set(),
       dismissedPersonLinks: new Set(),
+      personMerges: new Map(),
+      dismissedPersonMerges: new Set(),
       filedReason: {},
       sidebarCollapsedSections: [],
       sidebarHiddenShortcuts: [],
@@ -224,12 +254,301 @@ const mockOrg: {
       dismissedFiling: new Set(),
       dismissedRuleOffers: new Set(),
       dismissedPersonLinks: new Set(),
+      personMerges: new Map(),
+      dismissedPersonMerges: new Set(),
       filedReason: {},
       sidebarCollapsedSections: [],
       sidebarHiddenShortcuts: [],
     };
 let mockCompanyGraphRevision = 0;
 let mockRuleSeq = 0;
+let mockPersonUndoSeq = 0;
+
+interface MockPersonMergeUndo {
+  primaryKey: string;
+  prevPersonMerges: Map<string, MockPersonMergeRecord>;
+  prevRules: FilingRuleDTO[];
+  prevHiddenPeople: string[];
+  prevSidebarHiddenPeople: string[];
+  prevDismissedMerges: string[];
+  prevVoiceprints: LearnedVoiceprintDTO[];
+}
+const mockPersonMergeUndos = new Map<string, MockPersonMergeUndo>();
+
+interface MockPairSeed {
+  left: string;
+  right: string;
+  similarity: number;
+  lowerQuartile: number;
+  zScore: number;
+  margin: number;
+  confidence: number;
+  rule: string;
+  reasons: string[];
+}
+
+const INITIAL_MOCK_VOICEPRINTS: LearnedVoiceprintDTO[] = [
+  {
+    personKey: "alex@acme.com",
+    displayName: "Alex Chen",
+    email: "alex@acme.com",
+    aliasEmails: [],
+    aliasKeys: [],
+    speechSeconds: 142,
+    sampleCount: 6,
+    meetingCount: 1,
+    lastUpdatedAt: yesterday(15, 10),
+  },
+  {
+    personKey: "alex@newco.com",
+    displayName: "Alex C.",
+    email: "alex@newco.com",
+    aliasEmails: [],
+    aliasKeys: [],
+    speechSeconds: 68,
+    sampleCount: 3,
+    meetingCount: 1,
+    lastUpdatedAt: yesterday(14, 20),
+  },
+  {
+    personKey: "alex.chen@gmail.com",
+    displayName: "Alex Chen",
+    email: "alex.chen@gmail.com",
+    aliasEmails: [],
+    aliasKeys: [],
+    speechSeconds: 41,
+    sampleCount: 2,
+    meetingCount: 1,
+    lastUpdatedAt: yesterday(10, 45),
+  },
+  {
+    personKey: "nik@speedinvest.com",
+    displayName: "Nik Weber",
+    email: "nik@speedinvest.com",
+    aliasEmails: [],
+    aliasKeys: [],
+    speechSeconds: 210,
+    sampleCount: 8,
+    meetingCount: 2,
+    lastUpdatedAt: today(13, 58),
+  },
+  {
+    personKey: "lena@oldendorff.com",
+    displayName: "Lena Ortiz",
+    email: "lena@oldendorff.com",
+    aliasEmails: [],
+    aliasKeys: [],
+    speechSeconds: 118,
+    sampleCount: 5,
+    meetingCount: 2,
+    lastUpdatedAt: today(9, 0),
+  },
+  {
+    personKey: "paula@stripe.com",
+    displayName: "Paula Chen",
+    email: "paula@stripe.com",
+    aliasEmails: [],
+    aliasKeys: [],
+    speechSeconds: 95,
+    sampleCount: 4,
+    meetingCount: 1,
+    lastUpdatedAt: today(8, 30),
+  },
+];
+
+const MOCK_NIK_AVATAR_SVG =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#27272a"/><stop offset="100%" stop-color="#52525b"/></linearGradient></defs><rect width="64" height="64" fill="url(#g)"/><circle cx="32" cy="24" r="11" fill="#f4f4f5"/><path d="M13 56c2-11 10-17 19-17s17 6 19 17z" fill="#e4e4e7"/></svg>',
+  );
+
+function mockPeopleAvatarsFor(rawParams: unknown): Record<string, string> {
+  if (!rawParams || typeof rawParams !== "object") return {};
+  const emailEntry = Object.entries(rawParams).find(([k]) => k === "emails");
+  const emails = emailEntry ? mockStringListParam(emailEntry[1]) : [];
+  const out: Record<string, string> = {};
+  for (const raw of emails) {
+    const clean = raw.trim().toLowerCase();
+    if (clean === "nik@speedinvest.com") out[clean] = MOCK_NIK_AVATAR_SVG;
+  }
+  return out;
+}
+
+let mockVoiceprints: LearnedVoiceprintDTO[] = INITIAL_MOCK_VOICEPRINTS.map((vp) => ({
+  ...vp,
+  aliasEmails: [...vp.aliasEmails],
+  aliasKeys: [...vp.aliasKeys],
+}));
+
+const MOCK_ALEX_PAIR_SEEDS: MockPairSeed[] = [
+  {
+    left: "alex@acme.com",
+    right: "alex@newco.com",
+    similarity: 0.89,
+    lowerQuartile: 0.84,
+    zScore: 3.1,
+    margin: 1.9,
+    confidence: 0.94,
+    rule: "Voice + 1:1 + Name",
+    reasons: ["Voice similarity 89%", "Same person across two domains", "Confirmed 1-on-1 segments"],
+  },
+  {
+    left: "alex@acme.com",
+    right: "alex.chen@gmail.com",
+    similarity: 0.85,
+    lowerQuartile: 0.81,
+    zScore: 2.7,
+    margin: 1.6,
+    confidence: 0.90,
+    rule: "Voice + Full Name",
+    reasons: ["Voice similarity 85%", "Exact full name match (Alex Chen)"],
+  },
+  {
+    left: "alex@newco.com",
+    right: "alex.chen@gmail.com",
+    similarity: 0.84,
+    lowerQuartile: 0.79,
+    zScore: 2.5,
+    margin: 1.4,
+    confidence: 0.87,
+    rule: "Voice + Initial + Name",
+    reasons: ["Voice similarity 84%", "Shared surname & initial match"],
+  },
+];
+
+function mockMergePairKey(a: string, b: string): string {
+  const na = a.trim().toLowerCase();
+  const nb = b.trim().toLowerCase();
+  return na < nb ? `${na}|${nb}` : `${nb}|${na}`;
+}
+
+function canonicalMockPersonKey(rawKey: string): string {
+  const norm = rawKey.trim().toLowerCase();
+  if (!norm) return "";
+  if (mockOrg.personMerges.has(norm)) return norm;
+  for (const [primary, rec] of mockOrg.personMerges.entries()) {
+    const aliases = rec.aliasKeys.map((k) => k.trim().toLowerCase());
+    const emails = rec.emails.map((e) => e.trim().toLowerCase());
+    if (aliases.includes(norm) || emails.includes(norm)) return primary;
+  }
+  return norm;
+}
+
+function collectMockPersonEmails(key: string): string[] {
+  const canon = canonicalMockPersonKey(key);
+  const out: string[] = [];
+  const pushEmail = (raw?: string | null) => {
+    const norm = raw ? raw.trim().toLowerCase() : "";
+    if (norm.includes("@") && !out.includes(norm)) out.push(norm);
+  };
+  pushEmail(canon);
+  const rec = mockOrg.personMerges.get(canon);
+  if (rec) {
+    for (const e of rec.emails) pushEmail(e);
+    for (const a of rec.aliasKeys) pushEmail(a);
+  }
+  return out;
+}
+
+function cloneMockPersonMerges(): Map<string, MockPersonMergeRecord> {
+  const copy = new Map<string, MockPersonMergeRecord>();
+  for (const [k, v] of mockOrg.personMerges.entries()) {
+    copy.set(k, { aliasKeys: [...v.aliasKeys], emails: [...v.emails], displayName: v.displayName });
+  }
+  return copy;
+}
+
+function buildAlexSuggestion(activeAlexMembers: LearnedVoiceprintDTO[]): VoiceMergeSuggestionDTO | null {
+  if (activeAlexMembers.length < 2) return null;
+  const activeKeys = new Set(activeAlexMembers.map((m) => m.personKey.toLowerCase()));
+  const validPairs: VoiceMergePairEvidenceDTO[] = MOCK_ALEX_PAIR_SEEDS
+    .filter((seed) =>
+      activeKeys.has(seed.left)
+      && activeKeys.has(seed.right)
+      && !mockOrg.dismissedPersonMerges.has(mockMergePairKey(seed.left, seed.right)))
+    .map((seed) => ({
+      leftKey: seed.left,
+      rightKey: seed.right,
+      similarity: seed.similarity,
+      lowerQuartileSimilarity: seed.lowerQuartile,
+      zScore: seed.zScore,
+      margin: seed.margin,
+      confidence: seed.confidence,
+      rule: seed.rule,
+      reasons: [...seed.reasons],
+    }));
+
+  const connectedKeys = new Set<string>();
+  for (const p of validPairs) {
+    connectedKeys.add(p.leftKey);
+    connectedKeys.add(p.rightKey);
+  }
+  const clusterMembers = activeAlexMembers.filter((m) => connectedKeys.has(m.personKey.toLowerCase()));
+  if (clusterMembers.length < 2) return null;
+
+  const sortedVps = [...clusterMembers].sort(
+    (a, b) => b.sampleCount - a.sampleCount || b.speechSeconds - a.speechSeconds,
+  );
+  const primaryVp = sortedVps.at(0);
+  if (!primaryVp) return null;
+
+  const primaryKey = primaryVp.personKey.toLowerCase();
+  const members: VoiceMergeMemberDTO[] = sortedVps.map((vp) => {
+    const key = vp.personKey.toLowerCase();
+    const isPrimary = key === primaryKey;
+    const pairToPrimary = isPrimary
+      ? undefined
+      : validPairs.find((p) =>
+          (p.leftKey === primaryKey && p.rightKey === key) || (p.rightKey === primaryKey && p.leftKey === key));
+    return {
+      key: vp.personKey,
+      displayName: vp.displayName,
+      email: vp.email,
+      hasVoiceprint: true,
+      speechSeconds: vp.speechSeconds,
+      meetingCount: vp.meetingCount,
+      isPrimaryRecommended: isPrimary,
+      similarityToPrimary: isPrimary ? null : (pairToPrimary ? pairToPrimary.similarity : 0.84),
+      aliasEmails: [...vp.aliasEmails],
+      sampleCount: vp.sampleCount,
+    };
+  });
+  const sims = validPairs.map((p) => p.similarity).filter((v): v is number => v != null);
+  const avgSim = sims.length > 0 ? Number((sims.reduce((acc, v) => acc + v, 0) / sims.length).toFixed(2)) : null;
+  return {
+    id: members.map((m) => m.key).sort().join("|"),
+    recommendedPrimaryKey: primaryVp.personKey,
+    confidence: validPairs.reduce((acc, p) => Math.max(acc, p.confidence), 0.87),
+    confidenceTier: "high",
+    acousticSimilarity: avgSim,
+    reasons: [
+      `Voice match across ${members.length} profiles`,
+      "Full name match (Alex Chen)",
+      "1-on-1 meeting evidence",
+    ],
+    members,
+    pairwise: validPairs,
+  };
+}
+
+function buildMockVoiceMergeOverview(): VoiceMergeOverviewDTO {
+  const vpByKey = new Map(mockVoiceprints.map((v) => [v.personKey.toLowerCase(), v]));
+  const activeAlexMembers: LearnedVoiceprintDTO[] = [];
+  for (const k of ["alex@acme.com", "alex@newco.com", "alex.chen@gmail.com"]) {
+    const vp = vpByKey.get(k);
+    if (vp && canonicalMockPersonKey(k) === k) activeAlexMembers.push(vp);
+  }
+  const alexSuggestion = buildAlexSuggestion(activeAlexMembers);
+  return {
+    suggestions: alexSuggestion ? [alexSuggestion] : [],
+    voiceprints: mockVoiceprints.map((vp) => ({
+      ...vp,
+      aliasEmails: [...vp.aliasEmails],
+      aliasKeys: [...vp.aliasKeys],
+    })),
+    contactsAuthorized: true,
+  };
+}
 let mockSidebarOrder: SidebarOrder = normalizeSidebarOrder(DEFAULT_SIDEBAR_ORDER);
 const PERSONAL = new Set(["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "icloud.com", "me.com", "proton.me", "protonmail.com", "yahoo.com", "hey.com", "fastmail.com"]);
 const domainOf = (e: string | null) => (e && e.includes("@") ? e.split("@")[1].toLowerCase() : null);
@@ -301,9 +620,9 @@ function bareMockCompanyKey(key: string): string {
 
 function mockPersonRuleKey(p: { name?: string | null; email?: string | null }): string {
   const email = p.email?.trim().toLowerCase();
-  if (email) return email;
+  if (email) return canonicalMockPersonKey(email);
   const name = p.name?.trim().toLowerCase();
-  return name || "";
+  return name ? canonicalMockPersonKey(name) : "";
 }
 
 function mockCompanyRuleKeys(raw: string): Set<string> {
@@ -440,6 +759,195 @@ function matchesSidebarHiddenCompany(
   return false;
 }
 
+interface MockPersonAcc {
+  key: string;
+  name: string;
+  email: string | null;
+  domain: string | null;
+  emails: string[];
+  aliasKeys: Set<string>;
+  meetingIds: Set<string>;
+  lastAt: string;
+}
+
+function indexMockSuggestions(suggestions: VoiceMergeSuggestionDTO[]): Map<string, VoiceMergeSuggestionDTO> {
+  const byKey = new Map<string, VoiceMergeSuggestionDTO>();
+  const addKey = (raw: string | null | undefined, suggestion: VoiceMergeSuggestionDTO) => {
+    const k = raw ? raw.toLowerCase() : "";
+    if (k && !byKey.has(k)) byKey.set(k, suggestion);
+  };
+  for (const s of suggestions) {
+    addKey(s.recommendedPrimaryKey, s);
+    for (const m of s.members) {
+      addKey(m.key, s);
+      addKey(m.email, s);
+    }
+  }
+  return byKey;
+}
+
+function findPersonSuggestion(acc: MockPersonAcc, byKey: Map<string, VoiceMergeSuggestionDTO>): VoiceMergeSuggestionDTO | null {
+  const direct = byKey.get(acc.key);
+  if (direct) return direct;
+  for (const alias of acc.aliasKeys) {
+    const hit = byKey.get(alias);
+    if (hit) return hit;
+  }
+  for (const em of acc.emails) {
+    const hit = byKey.get(em);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function normalizeMockEmail(raw: string | null | undefined): string {
+  return raw ? raw.trim().toLowerCase() : "";
+}
+
+function isMockSelfIdentity(norm: string, canonical: string): boolean {
+  return mockOrg.selfEmails.includes(norm) || mockOrg.selfEmails.some((s) => canonicalMockPersonKey(s) === canonical);
+}
+
+function updateMockPersonAcc(existing: MockPersonAcc, norm: string, canonical: string, itemId: string, itemDate: string): void {
+  if (!existing.emails.includes(norm)) existing.emails.push(norm);
+  if (norm !== canonical) existing.aliasKeys.add(norm);
+  existing.meetingIds.add(itemId);
+  if (itemDate > existing.lastAt) existing.lastAt = itemDate;
+}
+
+function createMockPersonAcc(
+  norm: string,
+  canonical: string,
+  displayName: string | null,
+  rawEmail: string | null,
+  item: { id: string; date: string },
+): MockPersonAcc {
+  const rec = mockOrg.personMerges.get(canonical);
+  const emails = collectMockPersonEmails(canonical);
+  if (!emails.includes(norm)) emails.push(norm);
+  const aliasKeys = new Set<string>(rec ? rec.aliasKeys.map((a) => a.toLowerCase()) : []);
+  if (norm !== canonical) aliasKeys.add(norm);
+  const preferredName = rec?.displayName ? rec.displayName.trim() : "";
+  const primaryEmail = emails.at(0) ?? rawEmail;
+  return {
+    key: canonical,
+    name: preferredName || displayName || canonical,
+    email: primaryEmail,
+    domain: domainOf(canonical) ?? domainOf(primaryEmail),
+    emails,
+    aliasKeys,
+    meetingIds: new Set([item.id]),
+    lastAt: item.date,
+  };
+}
+
+function addParticipantToMockPeople(
+  peopleAcc: Map<string, MockPersonAcc>,
+  participant: { name: string | null; email: string | null },
+  item: { id: string; date: string },
+  hiddenPeopleSet: Set<string>,
+): void {
+  const norm = normalizeMockEmail(participant.email);
+  if (!norm) return;
+  const canonical = canonicalMockPersonKey(norm);
+  if (isMockSelfIdentity(norm, canonical) || hiddenPeopleSet.has(canonical)) return;
+
+  const existing = peopleAcc.get(canonical);
+  if (existing) {
+    updateMockPersonAcc(existing, norm, canonical, item.id, item.date);
+    return;
+  }
+  peopleAcc.set(canonical, createMockPersonAcc(norm, canonical, participant.name, participant.email, item));
+}
+
+function buildMockPersonSummary(
+  acc: MockPersonAcc,
+  own: Set<string>,
+  suggestionByKey: Map<string, VoiceMergeSuggestionDTO>,
+): PersonSummary {
+  const co = resolveMockCompany(acc.email, own);
+  return {
+    key: acc.key,
+    name: acc.name,
+    email: acc.email,
+    domain: acc.domain,
+    emails: acc.emails,
+    aliasKeys: [...acc.aliasKeys].sort(),
+    companyId: co ? co.id : null,
+    companyName: co ? co.name : null,
+    viaLink: co ? co.viaLink : false,
+    count: acc.meetingIds.size,
+    lastAt: acc.lastAt,
+    mergeSuggestion: findPersonSuggestion(acc, suggestionByKey),
+  };
+}
+
+function collectMockPeople(
+  items: { id: string; date: string; people?: { name: string | null; email: string | null }[] }[],
+  own: Set<string>,
+  suggestionByKey: Map<string, VoiceMergeSuggestionDTO>,
+): Map<string, PersonSummary> {
+  const hiddenPeopleSet = new Set(mockOrg.hiddenPeople.map((k) => canonicalMockPersonKey(k)));
+  const peopleAcc = new Map<string, MockPersonAcc>();
+  for (const it of items) {
+    if (!it.people) continue;
+    for (const p of it.people) addParticipantToMockPeople(peopleAcc, p, it, hiddenPeopleSet);
+  }
+  const people = new Map<string, PersonSummary>();
+  for (const acc of peopleAcc.values()) people.set(acc.key, buildMockPersonSummary(acc, own, suggestionByKey));
+  return people;
+}
+
+function resolveMemberName(
+  mergedInfo: PersonSummary | undefined,
+  participantName: string | null,
+  norm: string,
+): string {
+  if (mergedInfo && mergedInfo.name) return mergedInfo.name;
+  const trimmed = participantName ? participantName.trim() : "";
+  if (trimmed) return trimmed;
+  return norm.split("@").at(0) || norm;
+}
+
+function isVisibleMockParticipant(rawNorm: string, cid: string, own: Set<string>, seenInMeeting: Set<string>): { norm: string; viaLink: boolean } | null {
+  if (!rawNorm) return null;
+  const norm = canonicalMockPersonKey(rawNorm);
+  if (!norm || mockOrg.selfEmails.includes(norm) || mockOrg.hiddenPeople.includes(norm)) return null;
+  const resolved = resolveMockCompany(rawNorm, own);
+  if (!resolved || resolved.id !== cid || seenInMeeting.has(norm)) return null;
+  return { norm, viaLink: resolved.viaLink };
+}
+
+function addMockCompanyParticipant(
+  membersByKey: Map<string, CompanyMemberSummary>,
+  seenInMeeting: Set<string>,
+  participant: { name: string | null; email: string | null },
+  cid: string,
+  own: Set<string>,
+  people: Map<string, PersonSummary>,
+): void {
+  const checked = isVisibleMockParticipant(normalizeMockEmail(participant.email), cid, own, seenInMeeting);
+  if (!checked) return;
+  seenInMeeting.add(checked.norm);
+
+  const existing = membersByKey.get(checked.norm);
+  const mergedInfo = people.get(checked.norm);
+  const name = resolveMemberName(mergedInfo, participant.name, checked.norm);
+  if (existing) {
+    existing.count += 1;
+    if (!existing.name && name) existing.name = name;
+    return;
+  }
+  membersByKey.set(checked.norm, {
+    key: checked.norm,
+    name,
+    email: mergedInfo ? mergedInfo.email : participant.email,
+    domain: domainOf(checked.norm),
+    viaLink: checked.viaLink,
+    count: 1,
+  });
+}
+
 function mockOrganize(): HomeSnapshot {
   const own = new Set(mockOrg.selfEmails.map((e) => domainOf(e)).filter((d): d is string => !!d && !PERSONAL.has(d)));
   const sidebarHiddenPeople = new Set((mockSidebarOrder.hidden?.people ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean));
@@ -508,18 +1016,9 @@ function mockOrganize(): HomeSnapshot {
     // Only existing projects, like Swift: Companies already groups a company with no project.
     if (hits.length) it.suggestions = hits.slice(0, 2).map((h) => ({ kind: "folder", folderID: h.f.id, name: h.f.name, reason: `${h.n === 1 ? "1 meeting" : h.n + " meetings"} match this project` }));
   }
-  const people = new Map<string, PersonSummary>();
-  for (const it of items) for (const p of it.people ?? []) {
-    const norm = p.email?.toLowerCase();
-    if (!norm || mockOrg.selfEmails.includes(norm) || mockOrg.hiddenPeople.includes(norm)) continue;
-    const co = resolveMockCompany(norm, own);
-    const e = people.get(norm);
-    people.set(norm, e ? { ...e, count: e.count + 1, lastAt: it.date > e.lastAt ? it.date : e.lastAt } : {
-      key: norm, name: p.name ?? norm, email: p.email, domain: domainOf(norm),
-      companyId: co?.id ?? null, companyName: co?.name ?? null, viaLink: co?.viaLink ?? false,
-      count: 1, lastAt: it.date,
-    });
-  }
+  const mergeOverview = buildMockVoiceMergeOverview();
+  const suggestionByKey = indexMockSuggestions(mergeOverview.suggestions);
+  const people = collectMockPeople(items, own, suggestionByKey);
   const companies = new Map<string, Omit<CompanySummary, "members"> & { membersByKey: Map<string, CompanyMemberSummary> }>();
   for (const it of items) {
     if (it.kind !== "meeting") continue;
@@ -532,26 +1031,7 @@ function mockOrganize(): HomeSnapshot {
       cur.count += 1;
       const seenInMeeting = new Set<string>();
       for (const p of it.people ?? []) {
-        const norm = p.email?.trim().toLowerCase();
-        if (!norm || mockOrg.selfEmails.includes(norm) || mockOrg.hiddenPeople.includes(norm)) continue;
-        const resolved = resolveMockCompany(norm, own);
-        if (!resolved || resolved.id !== cid || seenInMeeting.has(norm)) continue;
-        seenInMeeting.add(norm);
-        const existing = cur.membersByKey.get(norm);
-        const name = p.name?.trim() ? p.name : (norm.split("@")[0] ?? norm);
-        if (existing) {
-          existing.count += 1;
-          if (!existing.name && name) existing.name = name;
-        } else {
-          cur.membersByKey.set(norm, {
-            key: norm,
-            name,
-            email: p.email,
-            domain: domainOf(norm),
-            viaLink: resolved.viaLink,
-            count: 1,
-          });
-        }
+        addMockCompanyParticipant(cur.membersByKey, seenInMeeting, p, cid, own, people);
       }
       if (it.date > cur.lastAt) cur.lastAt = it.date;
       companies.set(cid, cur);
@@ -645,6 +1125,238 @@ function mockOrganize(): HomeSnapshot {
     sidebarOrder: normalizeSidebarOrder(mockSidebarOrder),
   };
 }
+function mockStringParam(val: unknown): string {
+  return typeof val === "string" ? val.trim() : "";
+}
+
+function mockStringListParam(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item !== "string") continue;
+    const norm = item.trim().toLowerCase();
+    if (norm) out.push(norm);
+  }
+  return out;
+}
+
+function mergeMockVoiceprints(
+  primaryKey: string,
+  consumedSet: Set<string>,
+  displayName: string | undefined,
+): void {
+  const primaryVp = mockVoiceprints.find((v) => v.personKey.toLowerCase() === primaryKey);
+  const consumedVps = mockVoiceprints.filter((v) => consumedSet.has(v.personKey.toLowerCase()));
+  if (!primaryVp || consumedVps.length === 0) return;
+
+  const nextEmails = [...primaryVp.aliasEmails];
+  const nextKeys = [...primaryVp.aliasKeys];
+  let addSeconds = 0;
+  let addSamples = 0;
+  let addMeetings = 0;
+  const pushEmail = (em: string | null) => {
+    if (em && em !== primaryVp.email && !nextEmails.includes(em)) nextEmails.push(em);
+  };
+  for (const vp of consumedVps) {
+    addSeconds += vp.speechSeconds;
+    addSamples += vp.sampleCount;
+    addMeetings += vp.meetingCount;
+    pushEmail(vp.email);
+    for (const ae of vp.aliasEmails) pushEmail(ae);
+    if (!nextKeys.includes(vp.personKey)) nextKeys.push(vp.personKey);
+    for (const ak of vp.aliasKeys) if (!nextKeys.includes(ak)) nextKeys.push(ak);
+  }
+  mockVoiceprints = mockVoiceprints
+    .filter((v) => !consumedSet.has(v.personKey.toLowerCase()))
+    .map((v) => v.personKey.toLowerCase() === primaryKey
+      ? {
+          ...v,
+          displayName: displayName || v.displayName,
+          aliasEmails: nextEmails,
+          aliasKeys: nextKeys,
+          speechSeconds: v.speechSeconds + addSeconds,
+          sampleCount: v.sampleCount + addSamples,
+          meetingCount: v.meetingCount + addMeetings,
+        }
+      : v);
+}
+
+function appendUniqueStrings(target: string[], additions: string[], exclude?: string): void {
+  for (const item of additions) {
+    if (item !== exclude && !target.includes(item)) target.push(item);
+  }
+}
+
+function absorbMockPersonSources(
+  primaryKey: string,
+  uniqueSources: string[],
+  rawDisplayName: string | undefined,
+): { mergedKeys: string[]; consumedKeys: string[]; record: MockPersonMergeRecord } {
+  const existingPrimary: MockPersonMergeRecord = mockOrg.personMerges.get(primaryKey) ?? {
+    aliasKeys: [],
+    emails: primaryKey.includes("@") ? [primaryKey] : [],
+    displayName: undefined,
+  };
+  const mergedKeys: string[] = [];
+  const consumedKeys: string[] = [];
+  for (const src of uniqueSources) {
+    const srcRec = mockOrg.personMerges.get(src);
+    const srcEmails = srcRec ? srcRec.emails : (src.includes("@") ? [src] : []);
+    const allSrcKeys = srcRec ? [src, ...srcRec.aliasKeys] : [src];
+    appendUniqueStrings(existingPrimary.aliasKeys, allSrcKeys, primaryKey);
+    appendUniqueStrings(existingPrimary.emails, srcEmails);
+    mockOrg.personMerges.delete(src);
+    mergedKeys.push(src);
+    consumedKeys.push(src);
+  }
+  if (rawDisplayName) existingPrimary.displayName = rawDisplayName;
+  mockOrg.personMerges.set(primaryKey, existingPrimary);
+  return { mergedKeys, consumedKeys, record: existingPrimary };
+}
+
+function migrateMockPersonRulesAndVisibility(primaryKey: string, consumedSet: Set<string>): void {
+  mockOrg.rules = mockOrg.rules.map((r) =>
+    r.kind === "person" && consumedSet.has(r.value.trim().toLowerCase()) ? { ...r, value: primaryKey } : r);
+  if (mockOrg.hiddenPeople.includes(primaryKey)) return;
+  mockOrg.hiddenPeople = mockOrg.hiddenPeople.filter((k) => !consumedSet.has(canonicalMockPersonKey(k)));
+  const prevHidden = mockSidebarOrder.hidden;
+  mockSidebarOrder = {
+    ...mockSidebarOrder,
+    hidden: {
+      companies: prevHidden ? [...prevHidden.companies] : [],
+      people: prevHidden ? prevHidden.people.filter((k) => !consumedSet.has(canonicalMockPersonKey(k))) : [],
+    },
+  };
+}
+
+function updateMockDismissedAfterMerge(
+  primaryKey: string,
+  mergedKeys: string[],
+  record: MockPersonMergeRecord,
+  rejectedKeys: string[],
+): void {
+  const mergedGroup = new Set([
+    primaryKey,
+    ...record.aliasKeys.map((k) => k.toLowerCase()),
+    ...record.emails.map((e) => e.toLowerCase()),
+  ]);
+  const toDelete: string[] = [];
+  for (const pair of mockOrg.dismissedPersonMerges) {
+    const [a, b] = pair.split("|");
+    if (a && b && mergedGroup.has(a) && mergedGroup.has(b)) toDelete.push(pair);
+  }
+  for (const pair of toDelete) mockOrg.dismissedPersonMerges.delete(pair);
+  for (const rk of rejectedKeys) {
+    mockOrg.dismissedPersonMerges.add(mockMergePairKey(primaryKey, rk));
+    for (const src of mergedKeys) mockOrg.dismissedPersonMerges.add(mockMergePairKey(src, rk));
+  }
+}
+
+function captureMockPersonUndo(primaryKey: string): Omit<MockPersonMergeUndo, "primaryKey"> & { primaryKey: string } {
+  const prevHidden = mockSidebarOrder.hidden;
+  return {
+    primaryKey,
+    prevPersonMerges: cloneMockPersonMerges(),
+    prevRules: mockOrg.rules.map((r) => ({ ...r })),
+    prevHiddenPeople: [...mockOrg.hiddenPeople],
+    prevSidebarHiddenPeople: prevHidden ? [...prevHidden.people] : [],
+    prevDismissedMerges: [...mockOrg.dismissedPersonMerges],
+    prevVoiceprints: mockVoiceprints.map((vp) => ({ ...vp, aliasEmails: [...vp.aliasEmails], aliasKeys: [...vp.aliasKeys] })),
+  };
+}
+
+function applyMockMergePeople(p: Record<string, unknown>): MergePeopleResult | { ok: false } {
+  const rawPrimary = mockStringParam(p.primaryKey).toLowerCase();
+  const rawSources = mockStringListParam(p.sourceKeys);
+  const rawDisplayName = mockStringParam(p.displayName) || undefined;
+  const rejectedKeys = mockStringListParam(p.rejectedKeys);
+  const primaryKey = canonicalMockPersonKey(rawPrimary);
+  if (!primaryKey) return { ok: false };
+  const uniqueSources = [...new Set(rawSources.map((k) => canonicalMockPersonKey(k)).filter((k) => k && k !== primaryKey))];
+  if (uniqueSources.length === 0) return { ok: true, primaryKey, mergedKeys: [], consumedKeys: [], undoToken: null };
+
+  const undoSnap = captureMockPersonUndo(primaryKey);
+  const { mergedKeys, consumedKeys, record } = absorbMockPersonSources(primaryKey, uniqueSources, rawDisplayName);
+  const consumedSet = new Set(consumedKeys);
+  migrateMockPersonRulesAndVisibility(primaryKey, consumedSet);
+  mergeMockVoiceprints(primaryKey, consumedSet, rawDisplayName);
+  updateMockDismissedAfterMerge(primaryKey, mergedKeys, record, rejectedKeys);
+
+  const undoToken = `pm-undo-${++mockPersonUndoSeq}`;
+  mockPersonMergeUndos.set(undoToken, undoSnap);
+  mockCompanyGraphRevision += 1;
+  return { ok: true, primaryKey, mergedKeys, consumedKeys, undoToken };
+}
+
+function applyMockUndoMergePeople(p: Record<string, unknown>) {
+  const undoToken = mockStringParam(p.undoToken);
+  const snap = mockPersonMergeUndos.get(undoToken);
+  if (!snap) return { ok: false, primaryKey: null, restored: false };
+  mockPersonMergeUndos.delete(undoToken);
+  mockOrg.personMerges = snap.prevPersonMerges;
+  mockOrg.rules = snap.prevRules;
+  mockOrg.hiddenPeople = snap.prevHiddenPeople;
+  mockOrg.dismissedPersonMerges = new Set(snap.prevDismissedMerges);
+  mockSidebarOrder = {
+    ...mockSidebarOrder,
+    hidden: {
+      companies: [...(mockSidebarOrder.hidden?.companies ?? [])],
+      people: [...snap.prevSidebarHiddenPeople],
+    },
+  };
+  mockVoiceprints = snap.prevVoiceprints;
+  mockCompanyGraphRevision += 1;
+  return { ok: true, primaryKey: snap.primaryKey, restored: true };
+}
+
+function applyMockUnmergePersonAlias(p: Record<string, unknown>) {
+  const rawPrimary = mockStringParam(p.primaryKey).toLowerCase();
+  const rawAlias = mockStringParam(p.aliasKey).toLowerCase();
+  const primaryKey = canonicalMockPersonKey(rawPrimary);
+  const rec = mockOrg.personMerges.get(primaryKey);
+  if (!rec) return { ok: true, changed: false };
+
+  const aliasEmail = rawAlias.includes("@") ? rawAlias : "";
+  const nextAliases = rec.aliasKeys.filter((k) => k.toLowerCase() !== rawAlias);
+  const nextEmails = aliasEmail ? rec.emails.filter((e) => e.toLowerCase() !== aliasEmail) : [...rec.emails];
+  const changed = nextAliases.length !== rec.aliasKeys.length || nextEmails.length !== rec.emails.length;
+  if (!changed) return { ok: true, changed: false };
+
+  if (nextAliases.length === 0) mockOrg.personMerges.delete(primaryKey);
+  else mockOrg.personMerges.set(primaryKey, { ...rec, aliasKeys: nextAliases, emails: nextEmails });
+
+  mockOrg.dismissedPersonMerges.add(mockMergePairKey(primaryKey, rawAlias));
+  const restoredSeed = INITIAL_MOCK_VOICEPRINTS.find((v) => v.personKey.toLowerCase() === rawAlias);
+  mockVoiceprints = mockVoiceprints.map((vp) => {
+    if (vp.personKey.toLowerCase() !== primaryKey) return vp;
+    return {
+      ...vp,
+      aliasKeys: vp.aliasKeys.filter((k) => k.toLowerCase() !== rawAlias),
+      aliasEmails: vp.aliasEmails.filter((e) => e.toLowerCase() !== rawAlias),
+      speechSeconds: restoredSeed ? Math.max(20, vp.speechSeconds - restoredSeed.speechSeconds) : vp.speechSeconds,
+      sampleCount: restoredSeed ? Math.max(1, vp.sampleCount - restoredSeed.sampleCount) : vp.sampleCount,
+      meetingCount: restoredSeed ? Math.max(1, vp.meetingCount - restoredSeed.meetingCount) : vp.meetingCount,
+    };
+  });
+  if (restoredSeed && !mockVoiceprints.some((v) => v.personKey.toLowerCase() === rawAlias)) {
+    mockVoiceprints.push({ ...restoredSeed, aliasEmails: [], aliasKeys: [] });
+  }
+  mockCompanyGraphRevision += 1;
+  return { ok: true, changed: true };
+}
+
+function applyMockDismissPersonMerge(p: Record<string, unknown>) {
+  const keys = mockStringListParam(p.keys);
+  for (let i = 0; i < keys.length; i++) {
+    for (let j = i + 1; j < keys.length; j++) {
+      const ki = keys[i];
+      const kj = keys[j];
+      if (ki && kj) mockOrg.dismissedPersonMerges.add(mockMergePairKey(ki, kj));
+    }
+  }
+  return { ok: true };
+}
+
 function mockOrgApply(method: string, p: Record<string, unknown>): unknown {
   if ((method === "org.addToFolder" || method === "org.removeFromFolder" || method === "org.createFolder") && p.itemId) mockAutoFiled.add(String(p.itemId));
   const f = (id: unknown) => mockOrg.folders.find((x) => x.id === id);
@@ -1074,6 +1786,14 @@ function mockOrgApply(method: string, p: Record<string, unknown>): unknown {
       if (changed) mockCompanyGraphRevision += 1;
       return { ok: true, companyId: removalId, changed };
     }
+    case "org.mergePeople":
+      return applyMockMergePeople(p);
+    case "org.undoMergePeople":
+      return applyMockUndoMergePeople(p);
+    case "org.unmergePersonAlias":
+      return applyMockUnmergePersonAlias(p);
+    case "org.dismissPersonMerge":
+      return applyMockDismissPersonMerge(p);
     case "org.mergeCompanies": {
       const fromId = String(p.fromId ?? "").trim();
       const intoId = String(p.intoId ?? "").trim();
@@ -1458,6 +2178,14 @@ function mockOrgApply(method: string, p: Record<string, unknown>): unknown {
   return { ok: false };
 }
 
+function mockVoiceStatusSnapshot(): VoiceProfileStatus {
+  return {
+    ...mockVoiceStatus,
+    voiceprintCount: mockVoiceprints.length,
+    mergeSuggestionCount: buildMockVoiceMergeOverview().suggestions.length,
+  };
+}
+
 let mockSettings: QuickSettings = { showInDock: true, launchAtLogin: true, betaUpdates: true, dictationAtBottom: true };
 
 const MOCK_DEEP_LINK_IDS = new Set([
@@ -1632,6 +2360,11 @@ let mockFullSettings: FullSettings = {
   meetingWebhookEnabled: false,
   meetingWebhookURL: "",
   meetingWebhookSecret: "",
+  meetingScreenContextEnabled: true,
+  meetingScreenContextMode: "auto_share",
+  meetingScreenContextVisualAI: "diagrams",
+  meetingScreenContextSaveThumbnails: true,
+  screenRecordingAuthorized: true,
   peopleGravatarLookupEnabled: true,
   selfEmails: ["thomas@supercenter.app"],
   detectedSelfEmails: ["thomas@supercenter.app"],
@@ -1884,9 +2617,9 @@ function setOnboarding(next: OnboardingSnapshot) {
 const MB = 1_000_000;
 const sizeLabel = (bytes: number) => (bytes <= 0 ? "Built-in" : bytes >= 1_000 * MB ? `~${(bytes / (1_000 * MB)).toFixed(1)} GB` : `~${Math.round(bytes / MB)} MB`);
 const LANGS_EN = ["en"];
-const LANGS_EU_18 = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "uk", "sv", "da", "fi", "nb", "cs", "ro", "el", "hu"];
-const LANGS_EU_25 = [...LANGS_EU_18, "bg", "hr", "et", "lt", "lv", "sk", "sl"];
-const LANGS_QWEN_30 = [...LANGS_EU_18, "zh", "ja", "ko", "ar", "hi", "vi", "th", "id", "tr", "ms", "yue", "fa"];
+// Language lists from the model cards: NVIDIA Parakeet v3 / Ultra (25), Qwen3 ASR (30).
+const LANGS_EU_25 = ["bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk"];
+const LANGS_QWEN_30 = ["ar", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fil", "fr", "hi", "hu", "id", "it", "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi", "yue", "zh"];
 const LANGS_COHERE_14 = ["en", "es", "fr", "de", "it", "pt", "ja", "zh", "ko", "ar", "nl", "pl", "ru", "tr"];
 const LANGS_COHERE_2_14 = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
 
@@ -1914,7 +2647,7 @@ let mockModels: ModelsSnapshot = {
   activeDictationModelId: "parakeet-tdt-0.6b-v3",
   isDictationBusy: false,
   dictation: [
-    dictationModel("parakeet-tdt-0.6b-v3", "Parakeet v3", "Best accuracy · Apple Neural Engine · ~500 MB", 500 * MB, LANGS_EU_18, true, "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml", "nvidia"),
+    dictationModel("parakeet-tdt-0.6b-v3", "Parakeet v3", "Best accuracy · 25 languages · Apple Neural Engine · ~500 MB", 500 * MB, LANGS_EU_25, true, "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml", "nvidia"),
     dictationModel("parakeet-ultra-0.6b", "Parakeet Ultra", "Higher-accuracy Parakeet · 25 languages · Apple Neural Engine · ~630 MB", 630 * MB, LANGS_EU_25, true, "https://huggingface.co/FluidInference/parakeet-ultra-coreml", "nvidia"),
     dictationModel("parakeet-unified-en-1120", "Parakeet Unified (English)", "Best English streaming · transcribes while you speak · Apple Neural Engine", 650 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/parakeet-unified-en-coreml", "nvidia"),
     dictationModel("nemotron-streaming-en-1120", "Nemotron Streaming (Beta)", "English · transcribes while you speak · Apple Neural Engine", 650 * MB, LANGS_EN, false, "https://huggingface.co/FluidInference/nemotron-streaming-coreml", "nvidia"),
@@ -1933,7 +2666,7 @@ let mockModels: ModelsSnapshot = {
   isMeetingRecording: false,
   isMeetingDownloading: false,
   meeting: [
-    { id: "parakeet", displayName: "Parakeet TDT v3", description: "Best latency (~5 s captions). Shares weights with dictation.", sizeLabel: "~500 MB", isActive: true, isDefault: true, isDownloaded: true, isDownloading: false, downloadProgress: 1, sharesMemory: true, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EU_18 },
+    { id: "parakeet", displayName: "Parakeet TDT v3", description: "Best latency (~5 s captions). Shares weights with dictation.", sizeLabel: "~500 MB", isActive: true, isDefault: true, isDownloaded: true, isDownloading: false, downloadProgress: 1, sharesMemory: true, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EU_25 },
     { id: "parakeetUltra", displayName: "Parakeet Ultra", description: "Higher accuracy across English and 25 languages at Parakeet speed.", sizeLabel: "~630 MB", isActive: false, isDefault: false, isDownloaded: true, isDownloading: false, downloadProgress: 1, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EU_25 },
     { id: "nemotron35Lite", displayName: "Nemotron 3.5 Transcribe Lite", description: "Ultra-fast English with 40 ms word timings on Apple Silicon.", sizeLabel: "~1.3 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "nvidia", supportedLanguages: LANGS_EN },
     { id: "qwen3", displayName: "Qwen3 ASR", description: "30 languages with strong multilingual accuracy (~7 s caption lag).", sizeLabel: "~1.7 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "qwen", supportedLanguages: LANGS_QWEN_30 },
@@ -2336,6 +3069,10 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
   if (method.startsWith("models.")) {
     await new Promise((r) => setTimeout(r, 60));
     return method === "models.list" ? mockModels : mockModelsCall(method, String((params as { id?: string } | undefined)?.id ?? ""));
+  }
+  if (method.startsWith("mcp.remote")) {
+    await new Promise((r) => setTimeout(r, 60));
+    return mockRemoteMcpCall(method, params);
   }
   switch (method) {
     case "home.snapshot":
@@ -3093,22 +3830,25 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
         failureType: null,
       };
     case "voice.status":
-      return mockVoiceStatus;
+      return mockVoiceStatusSnapshot();
+    case "voice.mergeSuggestions":
+      return buildMockVoiceMergeOverview();
     case "voice.enrollStart":
       mockVoiceStatus = { ...mockVoiceStatus, isRecording: true, elapsed: 4.5, progress: 0.375, canStopAndSave: true, level: 0.52 };
-      return mockVoiceStatus;
+      return mockVoiceStatusSnapshot();
     case "voice.enrollSave":
       mockVoiceStatus = { ...mockVoiceStatus, isRecording: false, hasVoiceProfile: true, elapsed: 0, progress: 1, canStopAndSave: false };
-      return mockVoiceStatus;
+      return mockVoiceStatusSnapshot();
     case "voice.enrollCancel":
       mockVoiceStatus = { ...mockVoiceStatus, isRecording: false, elapsed: 0, progress: 0, canStopAndSave: false };
-      return mockVoiceStatus;
+      return mockVoiceStatusSnapshot();
     case "voice.deleteProfile":
       mockVoiceStatus = { ...mockVoiceStatus, hasVoiceProfile: false };
-      return mockVoiceStatus;
+      return mockVoiceStatusSnapshot();
     case "voice.resetVoiceprints":
-      mockVoiceStatus = { ...mockVoiceStatus, voiceprintCount: 0, isVaultCorrupt: false };
-      return mockVoiceStatus;
+      mockVoiceprints = [];
+      mockVoiceStatus = { ...mockVoiceStatus, voiceprintCount: 0, mergeSuggestionCount: 0, isVaultCorrupt: false };
+      return mockVoiceStatusSnapshot();
     case "smartLinks.list":
       return mockSmartLinks;
     case "smartLinks.add": {
@@ -3362,8 +4102,54 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
     case "meetings.revealFile":
     case "meetings.openAudio":
       return { ok: true };
+    case "meetings.captureScreenNow": {
+      const rawLabel =
+        params && typeof params === "object" && "label" in params
+          ? Reflect.get(params, "label")
+          : undefined;
+      const labelText = typeof rawLabel === "string" ? rawLabel.trim() : "";
+      const scene = {
+        id: `sc-${Date.now()}`,
+        startedAtSeconds: 150,
+        endedAtSeconds: 150,
+        dwellSeconds: 0,
+        presenter: "Sara Lindqvist",
+        captureSource: "manual" as const,
+        appName: "Google Meet",
+        kind: "slide" as const,
+        title: labelText || "Onboarding Drop-Off Funnel",
+        ocrText: "Step 2 Mic Permission: 34% drop-off\nAction: Add live input meter before first capture",
+        visualSummary: "Funnel chart showing sharpest user drop-off during microphone permission setup.",
+        keyPoints: ["34% drop-off at microphone setup", "Live level meter targets +18% activation"],
+        entities: { urls: [], filesAndTickets: ["ENG-412"], metrics: ["34%", "+18%"], terms: ["Mic"] },
+        changeScore: 1,
+        frameCount: 1,
+        hasThumbnail: true,
+      };
+      mockCapturedScenes = [...mockCapturedScenes, scene];
+      queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
+      return { ok: true, scene };
+    }
+    case "meetings.screenImage": {
+      const transparentPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAFklEQVR42mNgGAWjYBSMAggAAAQQAAHpAAH5h0yPAAAAAElFTkSuQmCC";
+      return { dataUrl: transparentPng };
+    }
+    case "meetings.requestScreenPermission":
+      mockFullSettings = { ...mockFullSettings, screenRecordingAuthorized: true };
+      return { authorized: true };
+    case "meetings.setScreenCapturePaused": {
+      const pausedVal =
+        params && typeof params === "object" && "paused" in params
+          ? Boolean(Reflect.get(params, "paused"))
+          : false;
+      mockLive.screenCapturePaused = pausedVal;
+      queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
+      return { ok: true, paused: pausedVal };
+    }
     case "icons.domains":
       return {};
+    case "icons.people":
+      return mockPeopleAvatarsFor(params);
     case "meetings.pause":
       mockLive.paused = !mockLive.paused;
       return mockMeetings();
@@ -3428,13 +4214,16 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
         entryCount: 4,
         message: "Restored settings and 4 dictionary entries from Resonant-Backup.resonantbackup.",
       };
-    case "support.submit":
+    case "support.submit": {
+      const p = (params ?? {}) as { includeDiagnostics?: boolean };
       return {
         ok: true,
         ticketId: "sup_mock_001",
         state: "webhook_dispatched",
         t3Dispatched: true,
+        diagnosticsAttached: p.includeDiagnostics !== false,
       };
+    }
     case "icons.native": {
       // Outside the Mac app there are no installed-app icons, so brand glyphs show.
       // Screenshot tooling may preload real icons on window.__mockNativeIcons.
@@ -3479,5 +4268,34 @@ function mockMeetingDetail(id: string): MeetingDetail {
     enhancedNotesEngine: mockEnhancedEngineByMeeting[id] ?? mockResolve("meetings").label,
     isEnhancingNotes: false,
     canContinue: true,
+    screenScenes: [
+      {
+        id: "sc-demo-1",
+        startedAtSeconds: 22,
+        endedAtSeconds: 95,
+        dwellSeconds: 73,
+        presenter: "Sara Lindqvist",
+        captureSource: "remote_share",
+        appName: "Google Meet",
+        kind: "dashboard",
+        title: "Onboarding Activation Funnel — Q3",
+        ocrText: "Mic step drop-off: 34%\nFirst dictation completion: 61% -> 82% target\nTracking ticket ENG-412\nhttps://metrics.internal/onboarding",
+        visualSummary: "Bar breakdown comparing drop-off per onboarding step, peaking at the silent mic permission modal.",
+        keyPoints: [
+          "34% drop-off occurs before first dictation completes",
+          "Adding live waveform feedback projected to recover +18%"
+        ],
+        entities: {
+          urls: ["https://metrics.internal/onboarding"],
+          filesAndTickets: ["ENG-412"],
+          metrics: ["34%", "61%", "82%", "+18%"],
+          terms: ["Onboarding", "Dictation"]
+        },
+        changeScore: 0.72,
+        frameCount: 2,
+        hasThumbnail: true,
+      },
+      ...mockCapturedScenes,
+    ],
   };
 }

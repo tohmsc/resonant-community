@@ -131,7 +131,8 @@ enum AppleFoundationModelProvider {
             - Include every decision, update, blocker, question, and action item from Human notes directly inside the matching template section; never omit them.
             \(template.promptHeadingRule)
             - Never write dangling cross-references to omitted or unrendered sections (such as "covered above" or "anchored notes above"). Every section must be self-contained.
-            - Keep existing [MM:SS] timestamp citations accurate and preserve action item checkboxes (- [ ]).
+            - Keep existing [MM:SS] timestamp citations accurate.
+            - For action items: extract ONLY genuine future commitments or tasks (skip small talk, hypotheticals, and completed past updates), start each task with an imperative verb, keep it self-contained, deduplicate across notes and transcript, and format as `- [ ] Owner — Task (due timing) [MM:SS]` (omitting `Owner — ` if unknown and `(due ...)` if unstated; never add a bold topic lead-in). Do not copy non-commitment bullets or checkboxes from the draft; if none exist, write `*No action items.*`.
             - Do not invent facts absent from the notes or transcript excerpt.
 
             Meeting title: \(title)

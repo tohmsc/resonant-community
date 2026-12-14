@@ -131,6 +131,15 @@ final class MeetingWebhookSender {
         self.activeSessionProvider = activeSessionProvider
     }
 
+    /// Drops what is still queued for a meeting that resumed before deferred dispatch.
+    func dropPendingForMeeting(_ meetingID: UUID) async {
+        _ = await outbox.dropPending(
+            forMeetingID: meetingID.uuidString,
+            reason: "Meeting resumed before webhook delivery."
+        )
+        drainSleepTask?.cancel()
+    }
+
     /// Drops what is still queued for a session that ended.
     func dropPendingForEndedSession(_ endedSessionID: UUID) async {
         await outbox.dropPending(ownedBy: endedSessionID, reason: Self.ownerSessionEndedReason)
@@ -197,9 +206,9 @@ final class MeetingWebhookSender {
     func enqueueCompleted(
         session: CompletedMeetingSession,
         entrySnapshot: EntrySnapshot,
-        webhookURL: String
-,
-        ownerSessionID: UUID? = nil
+        webhookURL: String,
+        ownerSessionID: UUID? = nil,
+        deferSeconds: TimeInterval = 0
     ) async {
         await enqueue(
             event: .completed,
@@ -213,7 +222,8 @@ final class MeetingWebhookSender {
             entrySnapshot: entrySnapshot,
             summaryOverride: nil,
             webhookURL: webhookURL,
-            ownerSessionID: ownerSessionID
+            ownerSessionID: ownerSessionID,
+            deferSeconds: deferSeconds
         )
     }
 
@@ -221,9 +231,9 @@ final class MeetingWebhookSender {
         session: CompletedMeetingSession,
         entrySnapshot: EntrySnapshot,
         webhookURL: String,
-        summary: String
-,
-        ownerSessionID: UUID? = nil
+        summary: String,
+        ownerSessionID: UUID? = nil,
+        deferSeconds: TimeInterval = 0
     ) async {
         await enqueue(
             event: .summaryReady,
@@ -237,7 +247,8 @@ final class MeetingWebhookSender {
             entrySnapshot: entrySnapshot,
             summaryOverride: summary,
             webhookURL: webhookURL,
-            ownerSessionID: ownerSessionID
+            ownerSessionID: ownerSessionID,
+            deferSeconds: deferSeconds
         )
     }
 
@@ -299,7 +310,8 @@ final class MeetingWebhookSender {
         entrySnapshot: EntrySnapshot,
         summaryOverride: String?,
         webhookURL: String,
-        ownerSessionID: UUID? = nil
+        ownerSessionID: UUID? = nil,
+        deferSeconds: TimeInterval = 0
     ) async {
         guard validate(webhookURL: webhookURL) else { return }
         // With session tracking, only the meeting's own signed-in account
@@ -365,7 +377,7 @@ final class MeetingWebhookSender {
             lastError: nil,
             lastStatusCode: nil,
             lastAttemptAt: nil,
-            nextAttemptAt: Date(),
+            nextAttemptAt: Date().addingTimeInterval(max(0, deferSeconds)),
             ownerSessionID: ownerSessionID
         )
 

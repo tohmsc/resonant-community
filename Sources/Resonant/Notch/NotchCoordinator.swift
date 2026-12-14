@@ -207,6 +207,7 @@ final class NotchCoordinator {
         }
     }
     var recordingHint: String?
+    var runawayWarningHint: String?
     /// Word count of the text highlighted when dictation started, when selection
     /// transform is active. Cleared when recording ends.
     var recordingSelectionWordCount: Int?
@@ -319,6 +320,7 @@ final class NotchCoordinator {
     @ObservationIgnored var onCopyCommandReply: (() -> Void)?
     @ObservationIgnored var onPasteCommandReply: (() -> Void)?
     @ObservationIgnored var onOpenCommandReply: ((String?) -> Void)?
+    @ObservationIgnored var canPresentHotMicState: (() -> Bool)?
 
     func presentLearningPrompt(
         _ prompt: WordLearningPrompt,
@@ -617,7 +619,7 @@ final class NotchCoordinator {
         switch structuralState {
         case .idle:                          return ""
         case .recording(let mode, _, _):
-            if let recordingHint {
+            if let recordingHint = effectiveRecordingHint {
                 return recordingHint
             }
             if mode == .dictation, let recordingSelectionLabel {
@@ -638,7 +640,7 @@ final class NotchCoordinator {
         case .hotMic:                       return "Hot mic"
         case .command(let stage):
             switch stage {
-            case .listening:          return "Listening for command…"
+            case .listening:          return effectiveRecordingHint ?? "Listening for command…"
             case .thinking(let status): return status
             case .result(let text, _): return text
             }
@@ -837,20 +839,21 @@ final class NotchCoordinator {
     }
 
     private func display(_ request: NotchPresentationRequest) {
+        let effectiveState = (request.state.isHotMic && canPresentHotMicState?() == false) ? .idle : request.state
         // Keep any existing auto-dismiss countdown intact only for high-frequency
         // meter updates in the same structural state; explicit re-presentations
         // always cancel prior timers so `setState(.notice(n))` clears `showNotice`.
         let preservesTimerForLiveMeterUpdate = request.autoDismiss == nil
-            && Self.isLiveMeterState(request.state)
-            && Self.normalizedStructuralState(request.state) == structuralState
+            && Self.isLiveMeterState(effectiveState)
+            && Self.normalizedStructuralState(effectiveState) == structuralState
         if !preservesTimerForLiveMeterUpdate {
             autoDismissTask?.cancel()
             autoDismissTask = nil
         }
-        commitState(request.state)
+        commitState(effectiveState)
 
         if let autoDismiss = request.autoDismiss {
-            scheduleAutoDismiss(autoDismiss, expectedState: request.state)
+            scheduleAutoDismiss(autoDismiss, expectedState: effectiveState)
         }
     }
 
@@ -998,7 +1001,7 @@ final class NotchCoordinator {
     private var hasRecordingTextAboveMeta: Bool {
         guard case .recording = state else { return false }
         return recordingLiveText?.trimmedNilIfEmpty != nil
-            || recordingHint?.trimmedNilIfEmpty != nil
+            || effectiveRecordingHint?.trimmedNilIfEmpty != nil
             || recordingSelectionLabel != nil
     }
 
@@ -1060,17 +1063,11 @@ final class NotchCoordinator {
                 lastIssue = nil // a new recording supersedes the last problem
             }
 
-            if case .recording = new {
-                // Preserve lock state, hint, selection badge, and live text across recording updates.
-            } else {
-                recordingLocked = false
-                recordingHint = nil
-                recordingSelectionWordCount = nil
-                recordingLiveText = nil
-            }
+            updateRecordingTransientState(for: new)
         } else {
             recordingLocked = false
             recordingHint = nil
+            runawayWarningHint = nil
             recordingSelectionWordCount = nil
             recordingLiveText = nil
             recordingMicInfo = nil

@@ -144,6 +144,32 @@ struct SupportRequestPayload: Encodable, Equatable, Sendable {
     let source: String
     let appVersion: String?
     let macosVersion: String?
+    let diagnosticsFilename: String?
+    let diagnosticsReport: String?
+
+    init(
+        email: String?,
+        name: String?,
+        kind: String,
+        severity: String?,
+        message: String,
+        source: String,
+        appVersion: String?,
+        macosVersion: String?,
+        diagnosticsFilename: String? = nil,
+        diagnosticsReport: String? = nil
+    ) {
+        self.email = email
+        self.name = name
+        self.kind = kind
+        self.severity = severity
+        self.message = message
+        self.source = source
+        self.appVersion = appVersion
+        self.macosVersion = macosVersion
+        self.diagnosticsFilename = diagnosticsFilename
+        self.diagnosticsReport = diagnosticsReport
+    }
 }
 
 struct SupportRequestReceipt: Decodable, Equatable, Sendable {
@@ -151,6 +177,7 @@ struct SupportRequestReceipt: Decodable, Equatable, Sendable {
     let ticketId: String
     let state: String
     let t3Dispatched: Bool
+    let diagnosticsAttached: Bool?
 }
 
 enum CloudBackupClientError: LocalizedError, Equatable, Sendable {

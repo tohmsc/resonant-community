@@ -130,21 +130,17 @@ final class DictationCaptureSink: @unchecked Sendable {
         let hasNonZeroAudio: Bool
         /// True when `effectiveEndUptime` trimmed a non-empty capture down to zero frames.
         let trimmedToEmpty: Bool
+        /// Normalized 16 kHz mono samples buffered during recording when within
+        /// `maximumInMemorySamples`, eliminating stop-time CAF re-reads.
+        let canonicalSamples: [Float]?
 
         init(
-            url: URL,
-            frameCount: Int,
-            preRollFrameCount: Int,
-            writeFailure: String?,
-            hasNonZeroAudio: Bool,
-            trimmedToEmpty: Bool = false
+            url: URL, frameCount: Int, preRollFrameCount: Int,
+            writeFailure: String?, hasNonZeroAudio: Bool, trimmedToEmpty: Bool = false, canonicalSamples: [Float]? = nil
         ) {
-            self.url = url
-            self.frameCount = frameCount
-            self.preRollFrameCount = preRollFrameCount
-            self.writeFailure = writeFailure
-            self.hasNonZeroAudio = hasNonZeroAudio
-            self.trimmedToEmpty = trimmedToEmpty
+            self.url = url; self.frameCount = frameCount; self.preRollFrameCount = preRollFrameCount
+            self.writeFailure = writeFailure; self.hasNonZeroAudio = hasNonZeroAudio; self.trimmedToEmpty = trimmedToEmpty
+            self.canonicalSamples = canonicalSamples
         }
     }
 
@@ -161,17 +157,20 @@ final class DictationCaptureSink: @unchecked Sendable {
     private static let retainedTrackedChunkBoundaries = 512
 
     private let maximumRetainedSamples: Int
+    private let maximumInMemorySamples: Int
 
     // Lock hierarchy: `ioLock` → `stateLock` → `streamingBuffer.lock`. Never reverse.
-    // `ioLock` guards disk writer mutations and flushes ONLY; `stateLock` guards
-    // in-memory pre-roll, stats, and streaming synchronization so `arm()` and
-    // `disarm()` never block on disk I/O.
+    // `ioLock` guards disk writer mutations, the bounded in-memory PCM mirror, and
+    // flushes ONLY; `stateLock` guards pre-roll, stats, and streaming synchronization so
+    // `arm()` and `disarm()` never block on disk I/O.
     private let ioLock = NSLock()
     private var writer: DictationCAFWriter?
     private var recordingToken: UInt64?
     private var preRollFrameCount = 0
     private var writeFailure: String?
     private var writtenFrameCount = 0
+    private var inMemoryPCM: [Int16] = []
+    private var inMemoryPCMOverflowed = false
     nonisolated(unsafe) var onBeforeDiskWriteForTesting: (@Sendable () -> Void)?
     private var chunkBoundaries: [ChunkBoundary] = []
     private var droppedChunkBoundaries = false
@@ -203,10 +202,16 @@ final class DictationCaptureSink: @unchecked Sendable {
     private var keptNonZeroAudio = false
     private var squaredSumSinceLastRead: Double = 0
     private var sampleCountSinceLastRead = 0
+    private var peakKeptPowerDb: Float = -160
 
-    init(maximumRetainedSamples: Int = DictationCaptureSink.defaultMaximumRetainedSamples) {
+    init(
+        maximumRetainedSamples: Int = DictationCaptureSink.defaultMaximumRetainedSamples,
+        maximumInMemorySamples: Int = TranscriberAudioSupport.maximumInMemorySampleCount
+    ) {
         precondition(maximumRetainedSamples > 0)
+        precondition(maximumInMemorySamples >= 0)
         self.maximumRetainedSamples = maximumRetainedSamples
+        self.maximumInMemorySamples = maximumInMemorySamples
     }
 
     /// True from `arm()` or `beginRecording` until the capture ends or the arm expires.
@@ -242,17 +247,16 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// True once the audio kept since `arm()` or `beginRecording` held a
     /// non-zero sample. Reset when the capture ends.
     var currentCaptureHasNonZeroAudio: Bool { stateLock.withLock { keptNonZeroAudio } }
+    /// Loudest chunk power (dBFS) observed since `arm()` or `beginRecording`.
+    var currentCapturePeakPowerDb: Float { stateLock.withLock { peakKeptPowerDb } }
 
     /// Average power of the audio kept since the previous call, in dBFS.
     func consumeAveragePower() -> Float {
         stateLock.withLock {
-            defer {
-                squaredSumSinceLastRead = 0
-                sampleCountSinceLastRead = 0
-            }
-            guard sampleCountSinceLastRead > 0, squaredSumSinceLastRead > 0 else { return -160 }
-            let meanSquare = squaredSumSinceLastRead / Double(sampleCountSinceLastRead)
-            return max(-160, Float(10 * log10(meanSquare)))
+            let power = Self.powerDb(squaredSum: squaredSumSinceLastRead, sampleCount: sampleCountSinceLastRead)
+            squaredSumSinceLastRead = 0
+            sampleCountSinceLastRead = 0
+            return power
         }
     }
 
@@ -385,12 +389,7 @@ final class DictationCaptureSink: @unchecked Sendable {
 
                 if let buffer = streamingBuffer, buffer.isEnabled {
                     if alreadyForwarded < capturedPreRoll.count {
-                        appendSliceToStream(
-                            capturedPreRoll,
-                            from: alreadyForwarded,
-                            to: buffer,
-                            uptime: firstKeptUptime ?? now
-                        )
+                        appendSliceToStream(capturedPreRoll, from: alreadyForwarded, to: buffer, uptime: firstKeptUptime ?? now)
                     }
                     streamingSyncedForRecording = true
                 } else if !streamingDisabledForCapture {
@@ -408,6 +407,14 @@ final class DictationCaptureSink: @unchecked Sendable {
                 try newWriter.flush()
             } catch {
                 writeFailure = error.localizedDescription
+            }
+            if writeFailure == nil, preRoll.count <= maximumInMemorySamples {
+                inMemoryPCM = preRoll
+                inMemoryPCM.reserveCapacity(min(maximumInMemorySamples, max(preRoll.count, 32_000)))
+                inMemoryPCMOverflowed = false
+            } else {
+                inMemoryPCM.removeAll(keepingCapacity: false)
+                inMemoryPCMOverflowed = true
             }
             preRollFrameCount = preRoll.count
             writtenFrameCount = newWriter.frameCount
@@ -477,25 +484,40 @@ final class DictationCaptureSink: @unchecked Sendable {
                 return
             }
             let squaredSum = Self.normalizedSquaredSum(chunk)
+            let chunkPowerDb = Self.powerDb(squaredSum: squaredSum, sampleCount: chunk.count)
             stateLock.withLock {
                 guard armed else { return }
                 squaredSumSinceLastRead += squaredSum
                 sampleCountSinceLastRead += chunk.count
+                peakKeptPowerDb = max(peakKeptPowerDb, chunkPowerDb)
             }
         case .recording(let targetToken):
             let squaredSum = hasSignal ? Self.normalizedSquaredSum(chunk) : 0
+            let chunkPowerDb = Self.powerDb(squaredSum: squaredSum, sampleCount: chunk.count)
             ioLock.withLock {
                 guard let writer, recordingToken == targetToken, writeFailure == nil else {
                     return
                 }
+                // Publish peak before disk I/O so concurrent timeout checks see it.
+                stateLock.withLock { peakKeptPowerDb = max(peakKeptPowerDb, chunkPowerDb) }
                 do {
                     try writer.append(chunk)
                     writtenFrameCount = writer.frameCount
                     if chunk.count > 0 {
                         appendChunkBoundaryLocked(frameEnd: writtenFrameCount, arrivalUptime: arrivalUptime)
                     }
+                    if !inMemoryPCMOverflowed {
+                        if chunk.count <= maximumInMemorySamples - inMemoryPCM.count {
+                            inMemoryPCM.append(contentsOf: chunk)
+                        } else {
+                            inMemoryPCM.removeAll(keepingCapacity: false)
+                            inMemoryPCMOverflowed = true
+                        }
+                    }
                 } catch {
                     writeFailure = error.localizedDescription
+                    inMemoryPCM.removeAll(keepingCapacity: false)
+                    inMemoryPCMOverflowed = true
                     return
                 }
 
@@ -583,13 +605,24 @@ final class DictationCaptureSink: @unchecked Sendable {
             let finalFrameCount = writer.frameCount
             let finalPreRollFrameCount = min(preRollFrameCount, finalFrameCount)
             let trimmedToEmpty = effectiveEndUptime != nil && originalFrameCount > 0 && finalFrameCount == 0
+            let canonicalSamples: [Float]?
+            if failure == nil, !inMemoryPCMOverflowed, finalFrameCount > 0, inMemoryPCM.count >= finalFrameCount {
+                canonicalSamples = inMemoryPCM.withUnsafeBufferPointer { full in
+                    guard let base = full.baseAddress else { return [] }
+                    let prefix = UnsafeBufferPointer(start: base, count: finalFrameCount)
+                    return DictationStreamingAudioBuffer.convertInt16ToCanonicalFloat(prefix)
+                }
+            } else {
+                canonicalSamples = nil
+            }
             let summary = Summary(
                 url: writer.url,
                 frameCount: finalFrameCount,
                 preRollFrameCount: finalPreRollFrameCount,
                 writeFailure: failure,
                 hasNonZeroAudio: stateLock.withLock { keptNonZeroAudio },
-                trimmedToEmpty: trimmedToEmpty
+                trimmedToEmpty: trimmedToEmpty,
+                canonicalSamples: canonicalSamples
             )
             resetRecordingLocked(resetStreamingBuffer: false)
             return summary
@@ -672,6 +705,8 @@ final class DictationCaptureSink: @unchecked Sendable {
         preRollFrameCount = 0
         writtenFrameCount = 0
         writeFailure = nil
+        inMemoryPCM.removeAll(keepingCapacity: false)
+        inMemoryPCMOverflowed = false
         chunkBoundaries.removeAll(keepingCapacity: false)
         droppedChunkBoundaries = false
         stateLock.withLock {
@@ -715,6 +750,7 @@ final class DictationCaptureSink: @unchecked Sendable {
         keptNonZeroAudio = false
         squaredSumSinceLastRead = 0
         sampleCountSinceLastRead = 0
+        peakKeptPowerDb = -160
     }
 
     /// Call with `stateLock` held.
@@ -742,6 +778,11 @@ final class DictationCaptureSink: @unchecked Sendable {
     private func isExpiredLocked(at uptime: TimeInterval) -> Bool {
         guard !recording, let armExpiry else { return false }
         return uptime > armExpiry
+    }
+
+    private static func powerDb(squaredSum: Double, sampleCount: Int) -> Float {
+        guard sampleCount > 0, squaredSum > 0 else { return -160 }
+        return max(-160, Float(10 * log10(squaredSum / Double(sampleCount))))
     }
 
     /// Sum of squares with samples scaled to ±1.

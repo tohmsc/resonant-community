@@ -164,7 +164,7 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         win.toolbarStyle = .unified
         win.titlebarSeparatorStyle = .none
         win.tabbingMode = .disallowed
-        win.minSize = CGSize(width: 720, height: 560)
+        win.contentMinSize = CGSize(width: 390, height: 560)
         win.backgroundColor = .windowBackgroundColor
         win.center()
         win.setFrameAutosaveName(Self.windowFrameAutosaveName)

@@ -324,29 +324,6 @@
       "count": 2
     }
   },
-  "src/components/PersonFace.tsx": {
-    "max-depth": {
-      "count": 2
-    },
-    "react/set-state-in-effect": {
-      "count": 2
-    },
-    "typescript/consistent-type-assertions": {
-      "count": 1
-    },
-    "typescript/no-floating-promises": {
-      "count": 1
-    },
-    "typescript/no-misused-promises": {
-      "count": 1
-    },
-    "typescript/no-non-null-assertion": {
-      "count": 12
-    },
-    "typescript/no-unnecessary-type-assertion": {
-      "count": 10
-    }
-  },
   "src/components/PersonalizationControls.tsx": {
     "typescript/no-misused-promises": {
       "count": 2
@@ -469,13 +446,13 @@
       "count": 15
     },
     "max-depth": {
-      "count": 39
+      "count": 35
     },
     "max-lines": {
       "count": 1
     },
     "typescript/consistent-type-assertions": {
-      "count": 83
+      "count": 82
     },
     "typescript/no-base-to-string": {
       "count": 24
@@ -614,16 +591,13 @@
   },
   "src/screens/Companion.tsx": {
     "complexity": {
-      "count": 6
-    },
-    "max-lines": {
-      "count": 1
+      "count": 5
     },
     "react/set-state-in-effect": {
       "count": 3
     },
     "typescript/consistent-type-assertions": {
-      "count": 7
+      "count": 5
     },
     "typescript/no-misused-promises": {
       "count": 4
@@ -632,7 +606,7 @@
       "count": 1
     },
     "typescript/no-unnecessary-condition": {
-      "count": 6
+      "count": 5
     }
   },
   "src/screens/DictationIndicatorPicker.tsx": {
@@ -642,7 +616,7 @@
   },
   "src/screens/Entity.tsx": {
     "complexity": {
-      "count": 8
+      "count": 7
     },
     "max-lines": {
       "count": 1

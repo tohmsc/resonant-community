@@ -52,16 +52,20 @@ final class DictationStreamingAudioBuffer: @unchecked Sendable {
         }
     }
     /// Converts 16-bit little-endian PCM to canonical Float32 (`Float(s) / 32_768`,
-    /// exact power-of-two scaling) and appends to the bounded streaming queue.
+    /// exact power-of-two scaling).
+    static func convertInt16ToCanonicalFloat(_ chunk: UnsafeBufferPointer<Int16>) -> [Float] {
+        guard let base = chunk.baseAddress, !chunk.isEmpty else { return [] }
+        var canonical = [Float](repeating: 0, count: chunk.count)
+        vDSP_vflt16(base, 1, &canonical, 1, vDSP_Length(chunk.count))
+        var scale: Float = 1.0 / 32_768.0
+        vDSP_vsmul(canonical, 1, &scale, &canonical, 1, vDSP_Length(chunk.count))
+        return canonical
+    }
+
+    /// Converts 16-bit little-endian PCM to canonical Float32 and appends to the bounded streaming queue.
     func appendInt16(_ chunk: UnsafeBufferPointer<Int16>, uptime: TimeInterval) {
         guard !chunk.isEmpty else { return }
-        var canonical = [Float](repeating: 0, count: chunk.count)
-        if let base = chunk.baseAddress {
-            vDSP_vflt16(base, 1, &canonical, 1, vDSP_Length(chunk.count))
-            var scale: Float = 1.0 / 32_768.0
-            vDSP_vsmul(canonical, 1, &scale, &canonical, 1, vDSP_Length(chunk.count))
-        }
-        append(canonical, uptime: uptime)
+        append(Self.convertInt16ToCanonicalFloat(chunk), uptime: uptime)
     }
     func invalidate() {
         lock.withLock {

@@ -10,6 +10,7 @@ protocol MeetingAudioSignalSource: Sendable {
     var activeOutputProcessBundleIDSignals: AsyncStream<[String]> { get }
     func currentActiveOutputProcessBundleIDs() -> [String]
     var supportsPerProcessAudioInspection: Bool { get }
+    func lastDeviceTopologyChangeAt() -> Date?
 }
 
 extension MeetingAudioSignalSource {
@@ -31,6 +32,10 @@ extension MeetingAudioSignalSource {
 
     var supportsPerProcessAudioInspection: Bool {
         false
+    }
+
+    func lastDeviceTopologyChangeAt() -> Date? {
+        nil
     }
 }
 
@@ -62,6 +67,7 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     private var lastEmittedRunningUIDs: [String] = []
     private var lastEmittedActiveProcessBundleIDs: [String] = []
     private var lastEmittedActiveOutputProcessBundleIDs: [String] = []
+    private var lastTopologyChangeAt: Date?
     private var isObservingProcessList = false
     private var pollTimer: DispatchSourceTimer?
 
@@ -177,6 +183,12 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         }
     }
 
+    func lastDeviceTopologyChangeAt() -> Date? {
+        listenerQueue.sync {
+            lastTopologyChangeAt
+        }
+    }
+
     private static let listenerCallback: AudioObjectPropertyListenerProc = {
         _, numberAddresses, addresses, clientData in
         guard let clientData else { return kAudioHardwareNoError }
@@ -240,6 +252,10 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
 
         let removed = deviceIDs.filter { !newSet.contains($0) }
         let added = refreshedDeviceIDs.filter { !oldSet.contains($0) }
+
+        if emitIfChanged && (!added.isEmpty || !removed.isEmpty) {
+            lastTopologyChangeAt = Date()
+        }
 
         removeRunningListeners(for: removed)
         addRunningListeners(for: added)

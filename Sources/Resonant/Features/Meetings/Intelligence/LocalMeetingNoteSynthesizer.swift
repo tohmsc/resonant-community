@@ -120,6 +120,7 @@ enum LocalMeetingNoteSynthesizer {
         let humanNotes: String
         let transcriptLines: [MeetingTranscriptLine]
         let bookmarks: [MeetingBookmark]
+        let screenScenes: [MeetingScreenScene]
         let template: MeetingTemplate
 
         init(
@@ -130,6 +131,7 @@ enum LocalMeetingNoteSynthesizer {
             humanNotes: String,
             transcriptLines: [MeetingTranscriptLine],
             bookmarks: [MeetingBookmark] = [],
+            screenScenes: [MeetingScreenScene] = [],
             template: MeetingTemplate = MeetingTemplate.builtInTemplates[0]
         ) {
             self.title = title
@@ -139,6 +141,7 @@ enum LocalMeetingNoteSynthesizer {
             self.humanNotes = humanNotes
             self.transcriptLines = transcriptLines
             self.bookmarks = bookmarks
+            self.screenScenes = screenScenes
             self.template = template
         }
     }
@@ -164,14 +167,6 @@ enum LocalMeetingNoteSynthesizer {
         "blocked", "blocker", "risk", "concern", "worried", "issue", "problem",
         "delay", "delayed", "waiting on", "dependency", "bottleneck", "failing",
         "stuck", "slowed", "challenge", "hard to", "cannot", "can't"
-    ]
-
-    private static let actionLeadPhrases: [String] = [
-        "action item", "next step", "todo", "to-do", "to do", "follow up",
-        "follow-up", "i will", "i'll", "we will", "we'll", "we need to",
-        "need to", "should", "must", "can you", "please send", "share the",
-        "schedule ", "create a", "update the", "review the", "fix the", "draft ",
-        "send ", "prepare ", "own ", "take a look"
     ]
 
     static func synthesize(_ input: Input) -> MeetingEnhancedNotes {
@@ -274,6 +269,35 @@ enum LocalMeetingNoteSynthesizer {
                 }
             }
             markdownParts.append(bookmarkLines.joined(separator: "\n"))
+        }
+
+        if !input.screenScenes.isEmpty {
+            var screenLines: [String] = ["## Shared Screens"]
+            for scene in input.screenScenes.prefix(8) {
+                let ts = MeetingScreenContextAnalyzer.formatTimestamp(scene.startedAtSeconds)
+                let whoTag: String
+                if let who = scene.presenter?.trimmingCharacters(in: .whitespacesAndNewlines), !who.isEmpty {
+                    whoTag = " · \(who)"
+                } else {
+                    whoTag = ""
+                }
+                let detail: String
+                if let vis = scene.visualSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !vis.isEmpty {
+                    detail = vis
+                } else if let kp = scene.keyPoints.first?.trimmingCharacters(in: .whitespacesAndNewlines), !kp.isEmpty {
+                    detail = kp
+                } else if let firstLine = scene.ocrText.split(separator: "\n").first {
+                    detail = String(firstLine).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    detail = ""
+                }
+                if detail.isEmpty || detail == scene.title {
+                    screenLines.append("- [\(ts)] **\(scene.title)** [\(scene.kind.displayLabel)]\(whoTag)")
+                } else {
+                    screenLines.append("- [\(ts)] **\(scene.title)** [\(scene.kind.displayLabel)]\(whoTag): \(String(detail.prefix(160)))")
+                }
+            }
+            markdownParts.append(screenLines.joined(separator: "\n"))
         }
 
         let markdown = markdownParts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -493,9 +517,13 @@ enum LocalMeetingNoteSynthesizer {
         _ anchor: String,
         actionItems: [MeetingActionItem]
     ) -> Bool {
-        let stripped = anchor
-            .replacingOccurrences(of: "[ ]", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = strippingCategoryPrefix(
+            from: anchor
+                .replacingOccurrences(of: "[ ]", with: "")
+                .replacingOccurrences(of: "[x]", with: "")
+                .replacingOccurrences(of: "[X]", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         guard !stripped.isEmpty else { return false }
         let stem = normalizedTokens(stripped).sorted().joined(separator: " ")
         return actionItems.contains { item in
@@ -604,52 +632,11 @@ enum LocalMeetingNoteSynthesizer {
         lines: [MeetingTranscriptLine],
         attendees: [String] = []
     ) -> [MeetingActionItem] {
-        var items: [MeetingActionItem] = []
-        var seenNormalized = Set<String>()
-
-        func addItem(_ text: String, defaultOwner: String?, timestamp: TimeInterval?) {
-            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard cleaned.split(separator: " ").count >= 3 else { return }
-            let stem = normalizedTokens(cleaned).sorted().joined(separator: " ")
-            guard !stem.isEmpty, !seenNormalized.contains(stem) else { return }
-            seenNormalized.insert(stem)
-
-            let owner = inferOwner(in: cleaned, defaultSpeaker: defaultOwner, attendees: attendees)
-            let due = inferDueDate(in: cleaned)
-            items.append(MeetingActionItem(
-                text: cleaned,
-                owner: owner,
-                dueDate: due,
-                isCompleted: false,
-                sourceTimestamp: timestamp
-            ))
-        }
-
-        // First scan human anchors marked with task intent
-        for anchor in humanAnchors {
-            let lower = anchor.lowercased()
-            if actionLeadPhrases.contains(where: { lower.contains($0) }) || lower.hasPrefix("[ ]") {
-                let stripped = anchor.replacingOccurrences(of: "[ ]", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                addItem(stripped, defaultOwner: nil, timestamp: nil)
-            }
-        }
-
-        // Then scan transcript sentences
-        for line in lines {
-            for sentence in splitSentences(line.text) {
-                let lower = sentence.lowercased()
-                let isActionable = actionLeadPhrases.contains(where: { lower.contains($0) })
-                guard isActionable else { continue }
-                // Avoid turning pure questions without assignment into tasks
-                if sentence.hasSuffix("?") && !lower.contains("can you") && !lower.contains("could you") {
-                    continue
-                }
-                addItem(conciseSentence(from: sentence, maxLength: 160), defaultOwner: line.speakerLabel, timestamp: line.offsetSeconds)
-            }
-        }
-
-        return Array(items.prefix(12))
+        MeetingActionItemExtractor.extractLocal(
+            humanAnchors: humanAnchors,
+            lines: lines,
+            attendees: attendees
+        )
     }
 
     // MARK: - Linguistic Helpers
@@ -856,39 +843,6 @@ enum LocalMeetingNoteSynthesizer {
     }
 
     private static func conciseSentence(from text: String, maxLength: Int) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > maxLength else { return trimmed }
-        let idx = trimmed.index(trimmed.startIndex, offsetBy: maxLength)
-        return String(trimmed[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-    }
-
-    private static func inferOwner(
-        in sentence: String,
-        defaultSpeaker: String?,
-        attendees: [String]
-    ) -> String? {
-        let lower = sentence.lowercased()
-        for attendee in attendees where !attendee.isEmpty {
-            let firstName = attendee.split(separator: " ").first.map(String.init) ?? attendee
-            if lower.contains(firstName.lowercased()) {
-                return attendee
-            }
-        }
-        if lower.hasPrefix("i'll ") || lower.hasPrefix("i will ") || lower.contains(" i'll ") || lower.contains(" i will ") {
-            return defaultSpeaker
-        }
-        return defaultSpeaker
-    }
-
-    private static func inferDueDate(in sentence: String) -> String? {
-        let lower = sentence.lowercased()
-        let patterns = [
-            "tomorrow", "today", "eod", "end of day", "end of week", "this week", "next week",
-            "by monday", "by tuesday", "by wednesday", "by thursday", "by friday"
-        ]
-        for pattern in patterns where lower.contains(pattern) {
-            return pattern.capitalized
-        }
-        return nil
+        MeetingActionItemExtractor.wordBoundaryTruncate(text, maxLength: maxLength)
     }
 }

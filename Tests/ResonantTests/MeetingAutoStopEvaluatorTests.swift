@@ -634,6 +634,122 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
         )
     }
 
+    func testSmartV2AcceleratesStrongEndAndAudioDropAfterMutualFarewell() {
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        let strongPending = makeSnapshot(
+            lifecycleSignal: .strongEndSignal,
+            recordingDuration: 60,
+            pendingStopStartedAt: nil,
+            now: now,
+            trackedAppHoldingMic: false,
+            trackedAppProducingOutput: false,
+            smartAutoStopEnabled: true,
+            hasMutualFarewell: true
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(strongPending),
+            .pendingStop(.strongLifecycleEndWithFarewell)
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.effectiveGrace(for: .strongLifecycleEndWithFarewell, snapshot: strongPending),
+            2
+        )
+
+        let strongFired = makeSnapshot(
+            lifecycleSignal: .strongEndSignal,
+            recordingDuration: 60,
+            pendingStopStartedAt: now.addingTimeInterval(-2.1),
+            now: now,
+            trackedAppHoldingMic: false,
+            trackedAppProducingOutput: false,
+            smartAutoStopEnabled: true,
+            hasMutualFarewell: true
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(strongFired),
+            .stop(.strongLifecycleEndWithFarewell)
+        )
+
+        let audioDropFarewell = makeSnapshot(
+            lifecycleSignal: .ambiguous,
+            cameraActive: false,
+            systemAudioSilent: false,
+            secondsSinceLastUtterance: 0.5,
+            secondsSinceLastMicUtterance: 3.5,
+            recordingDuration: 120,
+            pendingStopStartedAt: now.addingTimeInterval(-5.1),
+            now: now,
+            trackedAppHoldingMic: false,
+            trackedAppProducingOutput: false,
+            sustainedMicSilenceSeconds: 3.5,
+            smartAutoStopEnabled: true,
+            hasMutualFarewell: true
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(audioDropFarewell),
+            .stop(.trackedAppAudioEndedWithFarewell)
+        )
+    }
+
+    func testSmartV2VetoesDeviceSwitchHoldsNetworkOrGlitchAndDetectsAloneInCall() {
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        let headsetSwap = makeSnapshot(
+            lifecycleSignal: .weakEndSignal,
+            cameraActive: false,
+            systemAudioSilent: true,
+            secondsSinceLastUtterance: 40,
+            secondsSinceLastMicUtterance: 40,
+            recordingDuration: 120,
+            trackedAppHoldingMic: false,
+            trackedAppProducingOutput: false,
+            sustainedMicSilenceSeconds: 40,
+            smartAutoStopEnabled: true,
+            recentAudioDeviceSwitch: true,
+            hasMutualFarewell: true
+        )
+        XCTAssertEqual(MeetingAutoStopEvaluator.evaluate(headsetSwap), .keepRecording)
+
+        let networkDropStrong = makeSnapshot(
+            lifecycleSignal: .strongEndSignal,
+            recordingDuration: 120,
+            pendingStopStartedAt: now.addingTimeInterval(-20),
+            now: now,
+            trackedAppHoldingMic: false,
+            trackedAppProducingOutput: false,
+            smartAutoStopEnabled: true,
+            recentNetworkDrop: true,
+            hasMutualFarewell: true
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(networkDropStrong),
+            .pendingStop(.strongLifecycleEnd)
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.effectiveGrace(for: .strongLifecycleEnd, snapshot: networkDropStrong),
+            60
+        )
+
+        let aloneInCallSnapshot = makeSnapshot(
+            lifecycleSignal: .active(meeting()),
+            cameraActive: false,
+            systemAudioSilent: false,
+            secondsSinceLastMicUtterance: 21,
+            recordingDuration: 180,
+            pendingStopStartedAt: now.addingTimeInterval(-21),
+            now: now,
+            trackedAppHoldingMic: true,
+            trackedAppProducingOutput: false,
+            smartAutoStopEnabled: true,
+            aloneInCall: true
+        )
+        XCTAssertEqual(
+            MeetingAutoStopEvaluator.evaluate(aloneInCallSnapshot),
+            .stop(.aloneInCall)
+        )
+    }
+
     private func makeSnapshot(
         lifecycleSignal: MeetingContextDetector.LifecycleSignal,
         cameraActive: Bool = false,
@@ -650,7 +766,12 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
         sustainedSilenceSeconds: TimeInterval? = nil,
         sustainedMicSilenceSeconds: TimeInterval? = nil,
         isRoomMode: Bool = false,
-        smartAutoStopEnabled: Bool = false
+        smartAutoStopEnabled: Bool = false,
+        recentAudioDeviceSwitch: Bool = false,
+        recentNetworkDrop: Bool = false,
+        hasMutualFarewell: Bool = false,
+        hasGlitchVeto: Bool = false,
+        aloneInCall: Bool = false
     ) -> MeetingAutoStopEvaluator.Snapshot {
         MeetingAutoStopEvaluator.Snapshot(
             lifecycleSignal: lifecycleSignal,
@@ -668,7 +789,12 @@ final class MeetingAutoStopEvaluatorTests: XCTestCase {
             sustainedSilenceSeconds: sustainedSilenceSeconds,
             sustainedMicSilenceSeconds: sustainedMicSilenceSeconds,
             isRoomMode: isRoomMode,
-            smartAutoStopEnabled: smartAutoStopEnabled
+            smartAutoStopEnabled: smartAutoStopEnabled,
+            recentAudioDeviceSwitch: recentAudioDeviceSwitch,
+            recentNetworkDrop: recentNetworkDrop,
+            hasMutualFarewell: hasMutualFarewell,
+            hasGlitchVeto: hasGlitchVeto,
+            aloneInCall: aloneInCall
         )
     }
 

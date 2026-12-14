@@ -180,7 +180,11 @@ export function GeneralSettings({
             </SettingsRow>
           </SettingsSection>
 
-          <SettingsSection id="sec-diagnostic-report" title="Diagnostic report" description="Only if support asks for it.">
+          <SettingsSection
+            id="sec-diagnostic-report"
+            title="Diagnostic report"
+            description="Attached automatically when you contact support, or export a local copy here."
+          >
             <SettingsRow title="Export diagnostic report" description="A text file to attach to a support request. You choose where it’s saved; nothing is sent.">
               <button className="btn s sm" type="button" onClick={() => void exportDiagnostics()}>
                 {diagSent ? <><Icons.check />Exported</> : "Export…"}
@@ -421,6 +425,10 @@ function SupportRequestForm() {
             />
           </label>
 
+          <small>
+            Sanitized diagnostic report (system info, model &amp; recent app logs — never your dictations) is attached automatically.
+          </small>
+
           <div className="set-end">
             {supportMsg.trim().length > 0 && supportMsg.trim().length < 3 && (
               <small>Add a bit more detail before sending.</small>
@@ -436,9 +444,20 @@ function SupportRequestForm() {
                     severity: supportKind === "bug" ? "should-fix" : undefined,
                     message: supportMsg.trim(),
                     email: supportEmail.trim(),
+                    includeDiagnostics: true,
                   });
                   setSupportMsg("");
-                  setSupportNotice({ kind: "ok", text: `Sent — we got your request (${receipt.ticketId}).` });
+                  setSupportNotice({
+                    kind: "ok",
+                    text: receipt.state === "savedLocally"
+                      ? byPlatform(
+                          `Saved locally (${receipt.ticketId}) — export diagnostics below or email team@onresonant.com.`,
+                          `Couldn’t reach Resonant, so your request was saved on this PC (${receipt.ticketId}). Email team@onresonant.com and mention that ID so we can follow up.`,
+                        )
+                      : receipt.diagnosticsAttached
+                        ? `Sent with diagnostics — we got your request (${receipt.ticketId}).`
+                        : `Sent — we got your request (${receipt.ticketId}).`,
+                  });
                 })
               }
             >

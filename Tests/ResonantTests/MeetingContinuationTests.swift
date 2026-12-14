@@ -723,6 +723,63 @@ final class MeetingContinuationTests: XCTestCase {
         XCTAssertNil(MeetingContinuationMatcher.match(target: staleTarget, in: [withSavedURL]))
     }
 
+    func testBackToBackCleanExitAndConflictingURLsDoNotAutoMerge() {
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+        let priorID = UUID()
+
+        // Tier 1: matching calendarEventID with conflicting conferencing URLs must never merge.
+        let calCandidate = MeetingContinuationMatcher.Candidate(
+            id: priorID,
+            title: "Morning Meet",
+            startedAt: now.addingTimeInterval(-1_800),
+            endedAt: now.addingTimeInterval(-60),
+            scheduledStartAt: now.addingTimeInterval(-1_800),
+            scheduledEndAt: now,
+            calendarEventID: "cal-evt-shared",
+            conferencingURL: "https://meet.google.com/aaa-bbbb-ccc",
+            detectedApp: "Google Chrome"
+        )
+        let conflictingURLTarget = MeetingContinuationMatcher.Target(
+            calendarEventID: "cal-evt-shared",
+            scheduledStartAt: now.addingTimeInterval(-1_800),
+            conferencingURL: "https://meet.google.com/xyz-uvwx-rst",
+            detectedAppName: "Google Chrome",
+            now: now
+        )
+        XCTAssertNil(
+            MeetingContinuationMatcher.match(target: conflictingURLTarget, in: [calCandidate]),
+            "Distinct room URLs must never auto-merge through Tier 1 calendar matching"
+        )
+
+        // Tier 4: back-to-back native Zoom call within 5 minutes after a clean farewell stop
+        // stays a .rejoin suggestion instead of promoting to .strong auto-merge.
+        let zoomCandidate = MeetingContinuationMatcher.Candidate(
+            id: priorID,
+            title: "10am Zoom",
+            startedAt: now.addingTimeInterval(-1_800),
+            endedAt: now.addingTimeInterval(-90),
+            conferencingURL: nil,
+            detectedApp: "Zoom"
+        )
+        let cleanExitTarget = MeetingContinuationMatcher.Target(
+            detectedAppName: "Zoom",
+            lastAutoStoppedMeetingID: priorID,
+            lastAutoStopWasCleanExit: true,
+            now: now
+        )
+        let cleanExitMatch = MeetingContinuationMatcher.match(target: cleanExitTarget, in: [zoomCandidate])
+        XCTAssertEqual(cleanExitMatch?.strength, .rejoin)
+
+        let crashOrAmbiguousTarget = MeetingContinuationMatcher.Target(
+            detectedAppName: "Zoom",
+            lastAutoStoppedMeetingID: priorID,
+            lastAutoStopWasCleanExit: false,
+            now: now
+        )
+        let crashMatch = MeetingContinuationMatcher.match(target: crashOrAmbiguousTarget, in: [zoomCandidate])
+        XCTAssertEqual(crashMatch?.strength, .strong)
+    }
+
     @MainActor
     func testArchiveWriterAtomicallyPreservesAudioAndRelocksOriginalOnFailure() async throws {
         let root = tempDir.appendingPathComponent("archive-atomic", isDirectory: true)

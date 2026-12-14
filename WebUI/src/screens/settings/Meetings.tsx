@@ -28,6 +28,7 @@ import { byPlatform, isWindowsPlatform, localizeCopy, thisDevice } from "../../p
 import { ensureSpeakerModels } from "../SettingsModels";
 import { SettingsError, SettingsSelect, ToggleRow } from "./shared";
 import { errorText, useFullSettings } from "./useFullSettings";
+import { VoiceMergeSettings } from "./VoiceMergeSettings";
 
 /** Settings › Meetings. On the page: Record meetings, Start (Ask, Automatically,
  *  Off), the calendar, the default note template and After a meeting. The rest
@@ -257,6 +258,74 @@ export function MeetingsSettings({ onBack }: { onBack?: () => void }) {
             <ToggleRow s={s} k="meetingAutoOpenFloatingNotes" update={update} title="Floating notes while recording" description="A small notes window opens beside your call. Only you can see it." />
           </SettingsSection>
 
+          <SettingsSection title="Screen context" description="Capture shared slides, code, diagrams, and documents from calls into meeting notes and Q&A.">
+            <ToggleRow s={s} k="meetingScreenContextEnabled" update={update} title="Capture shared screen context" description="Detect active screen shares and index scene transitions on-device." />
+            <SettingsRow title="Capture mode" description="When visual scene transitions are sampled during a meeting.">
+              <SettingsSelect
+                label="Capture mode"
+                disabled={!s || !s.meetingScreenContextEnabled}
+                value={s?.meetingScreenContextMode ?? "auto_share"}
+                onChange={(v) => {
+                  if (v === "remote_only" || v === "auto_share" || v === "call_window" || v === "manual") {
+                    void update({ meetingScreenContextMode: v });
+                  }
+                }}
+              >
+                <option value="auto_share">Auto on screen share</option>
+                <option value="remote_only">Others’ screen shares only</option>
+                <option value="call_window">Call window &amp; shares</option>
+                <option value="manual">Manual capture only</option>
+              </SettingsSelect>
+            </SettingsRow>
+            <SettingsRow title="Visual AI analysis" description="Use your configured vision model to interpret diagrams, charts, and UI states (off in HIPAA mode).">
+              <SettingsSelect
+                label="Visual AI analysis"
+                disabled={!s || !s.meetingScreenContextEnabled || Boolean(s.hipaaMode)}
+                value={s?.meetingScreenContextVisualAI ?? "diagrams"}
+                onChange={(v) => {
+                  if (v === "off" || v === "diagrams" || v === "all") {
+                    void update({ meetingScreenContextVisualAI: v });
+                  }
+                }}
+              >
+                <option value="diagrams">Diagrams &amp; dense visuals</option>
+                <option value="all">All scene changes</option>
+                <option value="off">On-device OCR only</option>
+              </SettingsSelect>
+            </SettingsRow>
+            <ToggleRow
+              s={s}
+              k="meetingScreenContextSaveThumbnails"
+              update={update}
+              disabled={!s || !s.meetingScreenContextEnabled || Boolean(s.hipaaMode)}
+              title="Save scene thumbnails"
+              description="Keep local PNG thumbnails beside each captured scene (off in HIPAA mode)."
+            />
+            {byPlatform(
+              !s?.screenRecordingAuthorized ? (
+                <SettingsRow
+                  title="Screen Recording permission"
+                  description="macOS Screen Recording access lets Resonant capture shared call pixels locally."
+                >
+                  <button
+                    type="button"
+                    className="btn s sm"
+                    onClick={() => {
+                      void call("meetings.requestScreenPermission").then((res) => {
+                        if (res.authorized) {
+                          void update({ meetingScreenContextEnabled: true });
+                        }
+                      });
+                    }}
+                  >
+                    Grant access
+                  </button>
+                </SettingsRow>
+              ) : null,
+              null,
+            )}
+          </SettingsSection>
+
           <SettingsSection title="Summaries" description="What the AI writes once a meeting finishes.">
             <ToggleRow s={s} k="meetingSummarizationEnabled" update={update} title="Generate AI meeting summaries" description="Structured summaries and action items once a meeting finishes." />
             <SettingsRow title="Summary detail" description="How detailed generated summaries are.">
@@ -366,6 +435,7 @@ export function MeetingsSettings({ onBack }: { onBack?: () => void }) {
             <SettingsRow title="Learned speaker voiceprints" description={`Clear all saved speaker embeddings from ${thisDevice()}.`}>
               <button type="button" className="btn s sm" onClick={() => void call("voice.resetVoiceprints").then(setVoice)}>Reset voiceprints</button>
             </SettingsRow>
+            {!isWindowsPlatform() && <VoiceMergeSettings voice={voice} />}
           </SettingsSection>
 
           <SettingsSection title="Post-meeting webhooks" description="Send finished meetings to a URL you choose.">

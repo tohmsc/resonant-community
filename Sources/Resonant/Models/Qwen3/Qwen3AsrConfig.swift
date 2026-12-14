@@ -53,6 +53,9 @@ enum Qwen3AsrConfig {
     static let audioEndTokenId = 151_670
     static let audioTokenId = 151_676
     static let asrTextTokenId = 151_704
+    /// BPE token ID for `"language"` in Qwen3's vocabulary, used in the
+    /// assistant forced-language prefix `language {EnglishName}<asr_text>`.
+    static let languagePrefixTokenId = 11_528
     static let eosTokenIds: Set<Int> = [151_645, 151_643]
 
     // MARK: Chat Template Tokens
@@ -145,19 +148,12 @@ enum Qwen3AsrConfig {
             }
         }
 
-        /// Initialize from ISO code or English name.
+        /// Initialize from ISO code (including regional subtags like "nl-NL") or English name.
         init?(from string: String) {
-            let lowercased = string.lowercased()
-            // Try ISO code first
-            if let lang = Language(rawValue: lowercased) {
-                self = lang
-                return
-            }
-            // Try English name
-            if let lang = Language.allCases.first(where: { $0.englishName.lowercased() == lowercased }) {
-                self = lang
-                return
-            }
+            let lowercased = string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let base = String(lowercased.prefix(while: { $0 != "-" && $0 != "_" }))
+            if let lang = Language(rawValue: base) { self = lang; return }
+            if let lang = Language.allCases.first(where: { $0.englishName.lowercased() == lowercased }) { self = lang; return }
             return nil
         }
     }

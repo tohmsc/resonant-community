@@ -48,6 +48,7 @@ const COHERE2_SUPPORTED_LANGUAGES: &[&str] = &[
 const SHORT_CLIP_AUTO_DETECT_THRESHOLD_SECS: f64 = 4.0;
 const MIN_PREPARED_SAMPLES: usize = 16_000;
 const PREFERRED_LEADING_PADDING_SAMPLES: usize = 1_920;
+pub(crate) const SILENCE_PEAK_FRAME_RMS_THRESHOLD: f32 = 3e-4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptStyle {
@@ -507,9 +508,6 @@ impl Cohere2Model {
 
         for (start, end) in &ranges {
             let slice = &prepared.samples[*start..*end];
-            if ranges.len() > 1 && rms_energy(slice) < 1e-5 {
-                continue;
-            }
             let chunk_duration = slice.len() as f64 / TARGET_SAMPLE_RATE as f64;
             let effective_hint = if let Some(explicit) = hint.as_deref() {
                 Some(explicit.to_string())
@@ -629,6 +627,7 @@ impl Cohere2Model {
             let mut session_params = unsafe { std::mem::zeroed::<TranscribeSessionParams>() };
             // SAFETY: valid pointer matching verified ABI size.
             unsafe { (self.api.session_params_init)(&mut session_params) };
+            session_params.n_threads = crate::models::stt::optimal_cpu_thread_count() as c_int;
 
             let mut candidate_session: *mut TranscribeSession = std::ptr::null_mut();
             // SAFETY: `candidate_model` is non-null and valid.
@@ -684,6 +683,14 @@ impl Cohere2Model {
         style: TranscriptStyle,
         remaining_depth: usize,
     ) -> Result<ChunkResult> {
+        if is_silent_audio(slice) {
+            return Ok(ChunkResult {
+                text: String::new(),
+                detected_language: None,
+                words: Vec::new(),
+                was_truncated: false,
+            });
+        }
         let initial = self.execute_chunk_with_cpu_fallback(slice, language_hint, style)?;
         if !initial.was_truncated {
             return Ok(initial);
@@ -1120,6 +1127,59 @@ pub fn join_chunk_texts(parts: &[String]) -> String {
     combined
 }
 
+fn frame_mean_square_excluding_peak(slice: &[f32]) -> f32 {
+    let mut sum_sq = 0.0f64;
+    let mut max_sq = 0.0f64;
+    let mut finite_count = 0usize;
+    for &s in slice {
+        if s.is_finite() {
+            let sq = (s as f64) * (s as f64);
+            sum_sq += sq;
+            if sq > max_sq {
+                max_sq = sq;
+            }
+            finite_count += 1;
+        }
+    }
+    if finite_count == 0 {
+        return 0.0;
+    }
+    if finite_count == 1 {
+        return sum_sq as f32;
+    }
+    ((sum_sq - max_sq) / (finite_count - 1) as f64) as f32
+}
+
+/// Returns `true` when every 20 ms window sits below `SILENCE_PEAK_FRAME_RMS_THRESHOLD`
+/// (~-70 dBFS) after excluding each window's single largest sample, blocking digital
+/// silence and isolated clicks while keeping quiet whispers.
+pub(crate) fn is_silent_audio(samples: &[f32]) -> bool {
+    if samples.is_empty() {
+        return true;
+    }
+    let sample_rate = TARGET_SAMPLE_RATE as usize;
+    let frame_size = (sample_rate / 50).max(1);
+    let hop_size = (sample_rate / 100).max(1);
+    let threshold_sq = SILENCE_PEAK_FRAME_RMS_THRESHOLD * SILENCE_PEAK_FRAME_RMS_THRESHOLD;
+    if samples.len() < frame_size {
+        return frame_mean_square_excluding_peak(samples) < threshold_sq;
+    }
+    let mut offset = 0usize;
+    while offset + frame_size <= samples.len() {
+        if frame_mean_square_excluding_peak(&samples[offset..offset + frame_size]) >= threshold_sq {
+            return false;
+        }
+        offset += hop_size;
+    }
+    let tail_start = samples.len() - frame_size;
+    if tail_start > offset - hop_size
+        && frame_mean_square_excluding_peak(&samples[tail_start..]) >= threshold_sq
+    {
+        return false;
+    }
+    true
+}
+
 fn rms_energy(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -1288,6 +1348,55 @@ mod tests {
             "expected split in silent gap, got {}",
             ranges[0].1
         );
+    }
+
+    #[test]
+    fn is_silent_audio_rejects_silence_and_preserves_quiet_speech() {
+        assert!(is_silent_audio(&[]));
+        assert!(is_silent_audio(&vec![0.0f32; 32_000]));
+        assert!(is_silent_audio(&vec![1e-4f32; 16_000]));
+        assert!(is_silent_audio(&vec![0.0f32; 160]));
+        assert!(!is_silent_audio(&vec![0.002f32; 160]));
+
+        let mut single_click = vec![0.0f32; 32_000];
+        single_click[8_000] = 0.002;
+        assert!(is_silent_audio(&single_click));
+
+        let mut loud_single_click = vec![0.0f32; 32_000];
+        loud_single_click[8_000] = 0.5;
+        assert!(is_silent_audio(&loud_single_click));
+
+        let mut long_quiet_burst = vec![0.0f32; 160_000];
+        for sample in &mut long_quiet_burst[40_000..41_600] {
+            *sample = 0.002;
+        }
+        assert!(!is_silent_audio(&long_quiet_burst));
+
+        let mut trailing_quiet_burst = vec![0.0f32; 32_100];
+        let start = trailing_quiet_burst.len() - 320;
+        for sample in &mut trailing_quiet_burst[start..] {
+            *sample = 0.002;
+        }
+        assert!(!is_silent_audio(&trailing_quiet_burst));
+    }
+
+    #[test]
+    fn is_silent_audio_handles_non_finite_and_single_sample_edge_cases() {
+        assert!(is_silent_audio(&vec![f32::NAN; 640]));
+        assert!(is_silent_audio(&vec![f32::INFINITY; 640]));
+        assert!(is_silent_audio(&vec![f32::NEG_INFINITY; 160]));
+
+        let mut nan_with_click = vec![0.0f32; 640];
+        nan_with_click[10] = f32::NAN;
+        nan_with_click[11] = 0.5;
+        nan_with_click[400] = f32::INFINITY;
+        assert!(is_silent_audio(&nan_with_click));
+
+        assert!(!is_silent_audio(&[0.002f32]));
+        assert!(is_silent_audio(&[1e-4f32]));
+
+        assert!(is_silent_audio(&vec![2.99e-4f32; 320]));
+        assert!(!is_silent_audio(&vec![SILENCE_PEAK_FRAME_RMS_THRESHOLD; 320]));
     }
 
     #[test]

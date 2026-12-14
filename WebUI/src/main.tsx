@@ -67,7 +67,7 @@ const floatingCaption = windows && (view === "auth" || view === "onboarding" || 
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    {floatingCaption && <WinCaption floating maximizable={false} />}
+    {floatingCaption && <WinCaption placement="floating" maximizable={false} />}
     {view === "auth" ? <SignIn />
       : view === "onboarding" ? <Onboarding />
       : view === "billing" ? <BillingScreen />

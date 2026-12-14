@@ -31,7 +31,7 @@ extension Defaults.Keys {
     static let hotkeyDoubleTapLockEnabled = Key<Bool>("hotkeyDoubleTapLockEnabled", default: false, suite: AppDefaults.suite)
 
     // Model
-    static let selectedModelId       = Key<String>("selectedModelId", default: "parakeet-tdt-0.6b-v3", suite: AppDefaults.suite)
+    static let selectedModelId       = Key<String>("selectedModelId", default: "cohere-transcribe-2-nano-q8", suite: AppDefaults.suite)
     static let transcriptionLanguage = Key<String>("transcriptionLanguage", default: "auto", suite: AppDefaults.suite)
     static let primedLanguages       = Key<[String]>("primedLanguages", default: [], suite: AppDefaults.suite)
 
@@ -130,7 +130,7 @@ extension Defaults.Keys {
     static let meetingSaveAudio          = Key<Bool>("meetingSaveAudio",          default: true, suite: AppDefaults.suite)
     static let meetingUseSelectedMicrophone = Key<Bool>("meetingUseSelectedMicrophone", default: false, suite: AppDefaults.suite)
     static let meetingProcessScopedTapsEnabled = Key<Bool>("meetingProcessScopedTapsEnabled", default: false, suite: AppDefaults.suite)
-    static let meetingTranscriptionBackend = Key<String>("meetingTranscriptionBackend", default: MeetingBackendKind.parakeet.rawValue, suite: AppDefaults.suite)
+    static let meetingTranscriptionBackend = Key<String>("meetingTranscriptionBackend", default: MeetingBackendKind.cohere2Nano.rawValue, suite: AppDefaults.suite)
     static let meetingEnhancementMode    = Key<String>("meetingEnhancementMode",    default: MeetingEnhancementMode.automatic.rawValue, suite: AppDefaults.suite)
     static let meetingDefaultTemplateID  = Key<String>("meetingDefaultTemplateID",  default: MeetingTemplate.topicsTemplateID, suite: AppDefaults.suite)
     static let meetingAutoOpenEnhancedNotes = Key<Bool>("meetingAutoOpenEnhancedNotes", default: true, suite: AppDefaults.suite)
@@ -138,6 +138,10 @@ extension Defaults.Keys {
     // Where a recording meeting shows itself on this Mac's screen; never synced.
     static let meetingIndicatorStyle     = Key<String>("meetingIndicatorStyle",     default: MeetingIndicatorStyle.defaultStyle.rawValue, suite: AppDefaults.suite)
     static let meetingWebhookURL         = Key<String>("meetingWebhookURL",        default: "", suite: AppDefaults.suite)
+    static let meetingScreenContextEnabled = Key<Bool>("meetingScreenContextEnabled", default: false, suite: AppDefaults.suite)
+    static let meetingScreenContextMode    = Key<String>("meetingScreenContextMode",    default: ScreenContextMode.autoShare.rawValue, suite: AppDefaults.suite)
+    static let meetingScreenContextVisualAI = Key<String>("meetingScreenContextVisualAI", default: ScreenContextVisualAIMode.off.rawValue, suite: AppDefaults.suite)
+    static let meetingScreenContextSaveThumbnails = Key<Bool>("meetingScreenContextSaveThumbnails", default: true, suite: AppDefaults.suite)
     static let meetingWebhookEnabled     = Key<Bool>("meetingWebhookEnabled",      default: false, suite: AppDefaults.suite)
     static let meetingTranscriptEmailEnabled = Key<Bool>("meetingTranscriptEmailEnabled", default: false, suite: AppDefaults.suite)
     // Legacy storage only. Runtime reads/writes migrate this value to Keychain.
@@ -159,6 +163,10 @@ extension Defaults.Keys {
 
     // MCP
     static let mcpServerEnabled          = Key<Bool>("mcpServerEnabled",          default: false, suite: AppDefaults.suite)
+    static let remoteMCPEnabled          = Key<Bool>("remoteMCPEnabled",          default: false, suite: AppDefaults.suite)
+    static let remoteMCPMode             = Key<String>("remoteMCPMode",           default: "cloudflare_quick", suite: AppDefaults.suite)
+    static let remoteMCPCustomURL        = Key<String>("remoteMCPCustomURL",      default: "", suite: AppDefaults.suite)
+    static let remoteMCPSecretPathEnabled = Key<Bool>("remoteMCPSecretPathEnabled", default: false, suite: AppDefaults.suite)
 
     // Local API
     static let localAPIEnabled           = Key<Bool>("localAPIEnabled",           default: false, suite: AppDefaults.suite)
@@ -469,6 +477,10 @@ final class SettingsManager {
         "meetingWebhookURL",
         "meetingWebhookEnabled",
         "meetingTranscriptEmailEnabled",
+        "meetingScreenContextEnabled",
+        "meetingScreenContextMode",
+        "meetingScreenContextVisualAI",
+        "meetingScreenContextSaveThumbnails",
         "meetingTimelineHiddenEventIDs",
         "meetingTimelineIgnoredEventIDs",
         "meetingTimelineAutoRecordEventIDs",
@@ -479,6 +491,10 @@ final class SettingsManager {
         "appleNotesAccountName",
         "appleNotesIncludeTranscript",
         "mcpServerEnabled",
+        "remoteMCPEnabled",
+        "remoteMCPMode",
+        "remoteMCPCustomURL",
+        "remoteMCPSecretPathEnabled",
         "localAPIEnabled",
         "localPhoneSyncEnabled",
         // "byokEnabled",
@@ -1585,6 +1601,34 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
         }
     }
+    var meetingScreenContextEnabled: Bool {
+        didSet {
+            Defaults[.meetingScreenContextEnabled] = meetingScreenContextEnabled
+            NotificationCenter.default.post(name: .meetingScreenContextChanged, object: nil)
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
+    var meetingScreenContextMode: String {
+        didSet {
+            Defaults[.meetingScreenContextMode] = meetingScreenContextMode
+            NotificationCenter.default.post(name: .meetingScreenContextChanged, object: nil)
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
+    var meetingScreenContextVisualAI: String {
+        didSet {
+            Defaults[.meetingScreenContextVisualAI] = meetingScreenContextVisualAI
+            NotificationCenter.default.post(name: .meetingScreenContextChanged, object: nil)
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
+    var meetingScreenContextSaveThumbnails: Bool {
+        didSet {
+            Defaults[.meetingScreenContextSaveThumbnails] = meetingScreenContextSaveThumbnails
+            NotificationCenter.default.post(name: .meetingScreenContextChanged, object: nil)
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
     var meetingUseCalendarHints: Bool {
         didSet {
             Defaults[.meetingUseCalendarHints] = meetingUseCalendarHints
@@ -1762,6 +1806,30 @@ final class SettingsManager {
         didSet {
             Defaults[.mcpServerEnabled] = mcpServerEnabled
             NotificationCenter.default.post(name: .mcpServerEnabledChanged, object: nil)
+        }
+    }
+    var remoteMCPEnabled: Bool {
+        didSet {
+            Defaults[.remoteMCPEnabled] = remoteMCPEnabled
+            NotificationCenter.default.post(name: .remoteMCPSettingsChanged, object: nil)
+        }
+    }
+    var remoteMCPMode: String {
+        didSet {
+            Defaults[.remoteMCPMode] = remoteMCPMode
+            NotificationCenter.default.post(name: .remoteMCPSettingsChanged, object: nil)
+        }
+    }
+    var remoteMCPCustomURL: String {
+        didSet {
+            Defaults[.remoteMCPCustomURL] = remoteMCPCustomURL
+            NotificationCenter.default.post(name: .remoteMCPSettingsChanged, object: nil)
+        }
+    }
+    var remoteMCPSecretPathEnabled: Bool {
+        didSet {
+            Defaults[.remoteMCPSecretPathEnabled] = remoteMCPSecretPathEnabled
+            NotificationCenter.default.post(name: .remoteMCPSettingsChanged, object: nil)
         }
     }
 
@@ -2107,13 +2175,17 @@ final class SettingsManager {
         meetingJoinPromptEnabled = Defaults[.meetingJoinPromptEnabled]
         meetingAutoStartEnabled  = Defaults[.meetingAutoStartEnabled]
         meetingAutoStopEnabled   = Defaults[.meetingAutoStopEnabled]
+        meetingScreenContextEnabled = Defaults[.meetingScreenContextEnabled]
+        meetingScreenContextMode = Defaults[.meetingScreenContextMode]
+        meetingScreenContextVisualAI = Defaults[.meetingScreenContextVisualAI]
+        meetingScreenContextSaveThumbnails = Defaults[.meetingScreenContextSaveThumbnails]
         meetingUseCalendarHints  = Defaults[.meetingUseCalendarHints]
         meetingSaveAudio         = Defaults[.meetingSaveAudio]
         meetingVoiceprintLearningEnabled = Defaults[.meetingVoiceprintLearningEnabled]
         meetingUseSelectedMicrophone = Defaults[.meetingUseSelectedMicrophone]
         meetingProcessScopedTapsEnabled = Defaults[.meetingProcessScopedTapsEnabled]
-        let persistedBackend = MeetingBackendKind(rawValue: Defaults[.meetingTranscriptionBackend]) ?? .parakeet
-        meetingTranscriptionBackend = persistedBackend.isAvailable ? persistedBackend : .parakeet
+        let persistedBackend = MeetingBackendKind(rawValue: Defaults[.meetingTranscriptionBackend]) ?? .cohere2Nano
+        meetingTranscriptionBackend = persistedBackend.isAvailable ? persistedBackend : .cohere2Nano
         meetingEnhancementMode   = MeetingEnhancementMode(rawValue: Defaults[.meetingEnhancementMode]) ?? .automatic
         meetingDefaultTemplateID = Defaults[.meetingDefaultTemplateID]
         meetingAutoOpenEnhancedNotes = Defaults[.meetingAutoOpenEnhancedNotes]
@@ -2136,6 +2208,10 @@ final class SettingsManager {
         appleNotesAccountName    = Defaults[.appleNotesAccountName]
         appleNotesIncludeTranscript = Defaults[.appleNotesIncludeTranscript]
         mcpServerEnabled         = Defaults[.mcpServerEnabled]
+        remoteMCPEnabled         = Defaults[.remoteMCPEnabled]
+        remoteMCPMode            = Defaults[.remoteMCPMode]
+        remoteMCPCustomURL       = Defaults[.remoteMCPCustomURL]
+        remoteMCPSecretPathEnabled = Defaults[.remoteMCPSecretPathEnabled]
         localAPIEnabled          = Defaults[.localAPIEnabled]
         localPhoneSyncEnabled    = Defaults[.localPhoneSyncEnabled]
         // byokEnabled              = Defaults[.byokEnabled]
@@ -2290,6 +2366,10 @@ final class SettingsManager {
         Defaults[.meetingJoinPromptEnabled] = meetingJoinPromptEnabled
         Defaults[.meetingAutoStartEnabled] = meetingAutoStartEnabled
         Defaults[.meetingAutoStopEnabled] = meetingAutoStopEnabled
+        Defaults[.meetingScreenContextEnabled] = meetingScreenContextEnabled
+        Defaults[.meetingScreenContextMode] = meetingScreenContextMode
+        Defaults[.meetingScreenContextVisualAI] = meetingScreenContextVisualAI
+        Defaults[.meetingScreenContextSaveThumbnails] = meetingScreenContextSaveThumbnails
         Defaults[.meetingUseCalendarHints] = meetingUseCalendarHints
         Defaults[.meetingSaveAudio] = meetingSaveAudio
         Defaults[.meetingVoiceprintLearningEnabled] = meetingVoiceprintLearningEnabled
@@ -2315,6 +2395,10 @@ final class SettingsManager {
         Defaults[.appleNotesAccountName] = appleNotesAccountName
         Defaults[.appleNotesIncludeTranscript] = appleNotesIncludeTranscript
         Defaults[.mcpServerEnabled] = mcpServerEnabled
+        Defaults[.remoteMCPEnabled] = remoteMCPEnabled
+        Defaults[.remoteMCPMode] = remoteMCPMode
+        Defaults[.remoteMCPCustomURL] = remoteMCPCustomURL
+        Defaults[.remoteMCPSecretPathEnabled] = remoteMCPSecretPathEnabled
         Defaults[.localAPIEnabled] = localAPIEnabled
         Defaults[.localPhoneSyncEnabled] = localPhoneSyncEnabled
         // Defaults[.byokEnabled] = byokEnabled
@@ -2974,12 +3058,15 @@ extension Notification.Name {
     static let meetingJoinPromptEnabledChanged = Notification.Name("meetingJoinPromptEnabledChanged")
     static let meetingAutoStartEnabledChanged = Notification.Name("meetingAutoStartEnabledChanged")
     static let meetingAutoStopEnabledChanged = Notification.Name("meetingAutoStopEnabledChanged")
+    static let meetingScreenContextChanged = Notification.Name("meetingScreenContextChanged")
     static let meetingIndicatorStyleChanged = Notification.Name("meetingIndicatorStyleChanged")
     static let meetingCalendarHintsEnabledChanged = Notification.Name("meetingCalendarHintsEnabledChanged")
     static let meetingTimelineAutoRecordEventIDsChanged = Notification.Name("meetingTimelineAutoRecordEventIDsChanged")
     static let appleNotesSyncSettingsChanged = Notification.Name("appleNotesSyncSettingsChanged")
     static let appleNotesSyncStateChanged = Notification.Name("appleNotesSyncStateChanged")
     static let mcpServerEnabledChanged = Notification.Name("mcpServerEnabledChanged")
+    static let remoteMCPSettingsChanged = Notification.Name("remoteMCPSettingsChanged")
+    static let remoteMCPStateChanged = Notification.Name("remoteMCPStateChanged")
     static let localAPIEnabledChanged = Notification.Name("localAPIEnabledChanged")
     static let localPhoneSyncEnabledChanged = Notification.Name("localPhoneSyncEnabledChanged")
     static let localSyncStateChanged = Notification.Name("localSyncStateChanged")

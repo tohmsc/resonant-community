@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,14 +17,15 @@ use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 use crate::app_state::{AppState, HostEvent, IndicatorVisualState, Surface, SurfaceTarget};
 use crate::audio::enumerate_capture_devices;
 use crate::meetings::{CompanionMode, MeetingPhase};
+use crate::models::catalog::is_dictation_model_downloaded;
 use crate::ui::bridge::{extract_params, is_allowed_origin};
 use crate::ui::tray::{TrayAction, TrayController, TrayMenuContext};
 use crate::win32::shell::open_url;
 use crate::win32::window_chrome::{
-    apply_window_chrome, is_windows_11, is_windows_dark_mode,
-    monitor_work_area_for_display_or_active_context, monitor_work_area_for_hwnd,
-    install_frameless_window_chrome, restore_or_focus_hwnd,
-    set_exclude_from_capture, set_topmost_noactivate, set_window_click_through,
+    apply_window_chrome, install_frameless_window_chrome, install_session_power_listener,
+    is_windows_11, is_windows_dark_mode, monitor_work_area_for_display_or_active_context,
+    monitor_work_area_for_hwnd, restore_or_focus_hwnd, set_exclude_from_capture,
+    set_session_end_handler, set_topmost_noactivate, set_window_click_through,
     show_hwnd_noactivate, show_window_system_menu, subclass_webview_children_for_nchittest,
     supports_system_backdrop, theme_background_rgba, update_maximize_button_rect,
     WindowBackdropStyle, WindowCornerStyle,
@@ -34,6 +35,7 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const WEBUI_INDEX_HTML: &[u8] = include_bytes!("../../../Sources/Resonant/WebUIBundle/index.html");
 const INDICATOR_HTML: &[u8] = include_bytes!("../../assets/indicator.html");
+const GEIST_FONT: &[u8] = include_bytes!("../../assets/geist-latin.woff2");
 const APP_ICON_ICO: &[u8] = include_bytes!("../../assets/resonant.ico");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,7 +116,13 @@ pub fn build_webui_init_script_with_chrome(
         Surface::Onboarding => "onboarding",
     };
     let win_ver_class = if is_windows_11() { "win11" } else { "win10" };
-    let mica_class = if mica_active { "win-mica" } else { "" };
+    let mica_class = if mica_active {
+        "win-mica"
+    } else if surface == Surface::Companion && supports_system_backdrop() {
+        "win-acrylic"
+    } else {
+        ""
+    };
     format!(
         r#"(function() {{
   function markWin() {{
@@ -263,7 +271,7 @@ pub fn create_webview_for_surface(
         Surface::Main => wb
             .with_title("Resonant")
             .with_inner_size(LogicalSize::new(1120.0, 740.0))
-            .with_min_inner_size(LogicalSize::new(860.0, 560.0))
+            .with_min_inner_size(LogicalSize::new(390.0, 560.0))
             .with_resizable(true)
             .with_skip_taskbar(!s.show_in_dock),
         Surface::Auth => wb
@@ -333,6 +341,36 @@ pub fn create_webview_for_surface(
                 None
             },
         );
+        if surface == Surface::Main {
+            let shutdown_state = Arc::clone(&state);
+            set_session_end_handler(
+                hwnd,
+                Arc::new(move || {
+                    shutdown_state.prepare_for_shutdown();
+                }),
+            );
+        }
+        if matches!(surface, Surface::Main | Surface::Onboarding) {
+            let sp_state = Arc::clone(&state);
+            let destroy_state = Arc::clone(&state);
+            let registered = install_session_power_listener(
+                hwnd,
+                Arc::new(move |ev| {
+                    crate::runaway_guard::handle_session_power_event(&sp_state, ev);
+                }),
+                Some(Arc::new(move |destroyed_hwnd| {
+                    destroy_state
+                        .runaway_guard
+                        .note_listener_destroyed(destroyed_hwnd);
+                })),
+            );
+            state
+                .runaway_guard
+                .note_listener_registration(hwnd, registered);
+            if !registered {
+                tracing::warn!(hwnd, "WTSRegisterSessionNotification failed; dictation start reads the live session state until a retry succeeds");
+            }
+        }
     }
 
     let full_url = format!("{}{}", resonant_origin(), url_path);
@@ -441,6 +479,8 @@ fn serve_custom_protocol(path: &str) -> Response<Cow<'static, [u8]>> {
     let clean = path.trim_start_matches('/');
     let (mime, bytes): (&str, &'static [u8]) = if clean == "indicator.html" {
         ("text/html; charset=utf-8", INDICATOR_HTML)
+    } else if clean == "geist-latin.woff2" {
+        ("font/woff2", GEIST_FONT)
     } else {
         ("text/html; charset=utf-8", WEBUI_INDEX_HTML)
     };
@@ -573,6 +613,16 @@ fn handle_indicator_ipc(
             .collect();
         let _ = proxy.send_event(GuiEvent::IndicatorRegions(parsed));
     }
+    if let Some(open) = msg.get("indicatorMenuOpen").and_then(Value::as_bool) {
+        if let Ok(hh) = state.hotkey_handle.lock() {
+            if let Some(ref h) = *hh {
+                h.set_indicator_menu_open(open);
+            }
+        }
+    }
+    if let Some(in_use) = msg.get("indicatorInUse").and_then(Value::as_bool) {
+        state.indicator_in_use.store(in_use, Ordering::SeqCst);
+    }
     if let Some(act) = msg.get("indicatorAction").and_then(Value::as_str) {
         let st = Arc::clone(state);
         match act {
@@ -652,7 +702,7 @@ fn handle_indicator_ipc(
                     });
                     st.push("feed.changed", Value::Null);
                 }
-                st.hide_indicator();
+                st.restore_indicator_after_transient();
             }
             "wordLearn.suppress" => {
                 if let (Some(spoken), Some(written)) = (
@@ -666,8 +716,9 @@ fn handle_indicator_ipc(
                         .filter(|v| !v.is_empty()),
                 ) {
                     st.suppress_word_learn(spoken, written);
+                } else {
+                    st.restore_indicator_after_transient();
                 }
-                st.hide_indicator();
             }
             "wordLearn.undo" => {
                 if let (Some(spoken), Some(written)) = (
@@ -681,11 +732,30 @@ fn handle_indicator_ipc(
                         .filter(|v| !v.is_empty()),
                 ) {
                     st.undo_word_learn(spoken, written);
+                } else {
+                    st.restore_indicator_after_transient();
                 }
-                st.hide_indicator();
             }
-            "wordLearn.dismiss" | "pasteHint.dismiss" => {
-                st.hide_indicator();
+            "wordLearn.dismiss" | "pasteHint.dismiss" | "notice.dismiss" => {
+                st.restore_indicator_after_transient();
+            }
+            "pasteRecovery.copy" => {
+                st.copy_active_paste_recovery();
+            }
+            "pasteRecovery.paste" => {
+                state.tokio_rt.spawn_blocking(move || {
+                    st.retry_active_paste_recovery();
+                });
+            }
+            "pasteRecovery.dismiss" => {
+                st.dismiss_paste_recovery();
+            }
+            "modelStatus.useFallback" => {
+                state.tokio_rt.spawn_blocking(move || {
+                    if let Err(err) = st.switch_to_fallback_dictation_model() {
+                        tracing::warn!(error = %err, "Failed switching to fallback speech model");
+                    }
+                });
             }
             "dictation.lock" => {
                 st.lock_dictation_hands_free();
@@ -708,6 +778,21 @@ fn handle_indicator_ipc(
                 {
                     state.tokio_rt.spawn_blocking(move || {
                         let _ = st.select_microphone_from_indicator(&sel);
+                    });
+                }
+            }
+            "models.menu" => {
+                state.tokio_rt.spawn_blocking(move || st.show_indicator_models());
+            }
+            "model.select" => {
+                if let Some(id) = msg.get("modelId").and_then(Value::as_str).map(ToOwned::to_owned) {
+                    state.tokio_rt.spawn_blocking(move || {
+                        // The pill can be a moment behind a model deleted in Settings.
+                        if !is_dictation_model_downloaded(&st.paths.models_dir, &id) {
+                            st.refresh_active_indicator();
+                        } else if st.select_dictation_model(&id).is_ok() {
+                            st.refresh_active_indicator();
+                        }
                     });
                 }
             }
@@ -735,6 +820,42 @@ fn handle_indicator_ipc(
                             st.push("settings.changed", dto);
                         }
                         st.refresh_active_indicator();
+                    }
+                }
+            }
+            "pill.move" => {
+                if let (Some(x), Some(y)) = (
+                    msg.get("x").and_then(Value::as_f64),
+                    msg.get("y").and_then(Value::as_f64),
+                ) {
+                    if x.is_finite() && y.is_finite() {
+                        let _ = st.settings.update(|s| {
+                            s.bottom_pill_position_x = Some(x.clamp(0.02, 0.98));
+                            s.bottom_pill_position_y = Some(y.clamp(0.02, 0.98));
+                        });
+                        if let Ok(dto) = serde_json::to_value(st.full_settings_dto()) {
+                            st.push("settings.changed", dto);
+                        }
+                        st.refresh_active_indicator();
+                        st.emit_host(HostEvent::RefreshTrayMenu);
+                    }
+                }
+            }
+            "circle.move" => {
+                if let (Some(x), Some(y)) = (
+                    msg.get("x").and_then(Value::as_f64),
+                    msg.get("y").and_then(Value::as_f64),
+                ) {
+                    if x.is_finite() && y.is_finite() {
+                        let _ = st.settings.update(|s| {
+                            s.glass_circle_position_x = Some(x.clamp(0.02, 0.98));
+                            s.glass_circle_position_y = Some(y.clamp(0.02, 0.98));
+                        });
+                        if let Ok(dto) = serde_json::to_value(st.full_settings_dto()) {
+                            st.push("settings.changed", dto);
+                        }
+                        st.refresh_active_indicator();
+                        st.emit_host(HostEvent::RefreshTrayMenu);
                     }
                 }
             }
@@ -768,6 +889,30 @@ pub fn eval_reply(webview: &WebView, id: u64, ok: bool, payload_json: &str) {
     let _ = webview.evaluate_script(&script);
 }
 
+fn bottom_pill_geometry(
+    vis: &IndicatorVisualState,
+    mx: f64,
+    my: f64,
+    sw: f64,
+    sh: f64,
+) -> (f64, f64, f64, f64) {
+    // The pill sits 18 DIP inside the window's bottom edge (room for its
+    // shadow), so the window ends 2 DIP above the taskbar: a 20 DIP gap.
+    let w = (sw - 32.0).clamp(460.0, 760.0);
+    let h = 260.0;
+    let x = if let Some(nx) = vis.bottom_pill_position_x {
+        mx + (sw - w) * nx.clamp(0.02, 0.98)
+    } else {
+        mx + (sw - w) * 0.5
+    };
+    let y = if let Some(ny) = vis.bottom_pill_position_y {
+        my + (sh - h) * ny.clamp(0.02, 0.98)
+    } else {
+        my + sh - h - 2.0
+    };
+    (w, h, x, y)
+}
+
 /// Computes the indicator window logical `(width, height, x, y)` within work area `(mx, my, sw, sh)`.
 pub fn compute_indicator_geometry(
     vis: &IndicatorVisualState,
@@ -782,7 +927,7 @@ pub fn compute_indicator_geometry(
             let h = 260.0;
             (w, h, mx + (sw - w) * 0.5, my + sh - h - 16.0)
         }
-        "wordLearn" | "pasteHint" => {
+        "wordLearn" | "pasteHint" | "notice" => {
             let w = (sw - 32.0).clamp(360.0, 520.0);
             let h = 220.0;
             (w, h, mx + (sw - w) * 0.5, my + sh - h - 16.0)
@@ -800,9 +945,34 @@ pub fn compute_indicator_geometry(
             }
         },
         _ => {
+            if vis.kind == "dictation" && vis.state == "pasteRecovery" {
+                return bottom_pill_geometry(vis, mx, my, sw, sh);
+            }
             let has_transfer = vis.kind == "dictation"
                 && vis.state == "idle"
                 && vis.model_transfer.is_some();
+            let has_runaway_warning = vis.kind == "dictation"
+                && (vis.state == "recording" || vis.state == "listening")
+                && vis
+                    .runaway_warning_hint
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            let needs_callout = has_transfer || has_runaway_warning;
+            if vis.glass_circle_enabled == Some(true) {
+                let w = (if needs_callout { 360.0_f64 } else { 340.0_f64 }).min(sw);
+                let h = 240.0_f64.min(sh);
+                let px = if let Some(nx) = vis.glass_circle_position_x {
+                    mx + (sw - w) * nx.clamp(0.02, 0.98)
+                } else {
+                    mx + (sw - w) * 0.5
+                };
+                let py = if let Some(ny) = vis.glass_circle_position_y {
+                    my + (sh - h) * ny.clamp(0.02, 0.98)
+                } else {
+                    my + 8.0
+                };
+                return (w, h, px, py);
+            }
             match vis.style.as_str() {
                 "glassOrb" => {
                     let (mut w, mut h): (f64, f64) = match vis.glass_orb_size.as_str() {
@@ -810,8 +980,8 @@ pub fn compute_indicator_geometry(
                         "large" => (200.0, 230.0),
                         _ => (160.0, 195.0),
                     };
-                    if has_transfer {
-                        w = w.max(320.0).min(sw);
+                    if needs_callout {
+                        w = w.max(360.0).min(sw);
                         h = h.max(248.0).min(sh);
                     }
                     let px = mx + (sw - w) * vis.glass_orb_position_x.clamp(0.02, 0.98);
@@ -824,31 +994,26 @@ pub fn compute_indicator_geometry(
                     (w, h, mx + (sw - w) * 0.5, my)
                 }
                 "bezelSlit" => {
-                    let w = 340.0;
-                    let h = if has_transfer { 136.0 } else { 76.0 };
+                    let w = if needs_callout { 360.0 } else { 340.0 };
+                    let h = if needs_callout { 136.0 } else { 76.0 };
                     (w, h, mx + (sw - w) * 0.5, my + sh - h - 6.0)
                 }
                 "menuBarGlyph" => {
-                    let (w, h) = if has_transfer { (320.0, 136.0) } else { (180.0, 96.0) };
+                    let (w, h) = if needs_callout { (360.0, 136.0) } else { (180.0, 96.0) };
                     (w, h, mx + sw - w - 12.0, my + sh - h - 12.0)
                 }
                 "leftMarginSliver" | "leftSliver" => {
-                    let w = if has_transfer { 320.0 } else { 200.0 };
+                    let w = if needs_callout { 360.0 } else { 200.0 };
                     let h = (sh * 0.5).max(200.0);
                     (w, h, mx, my + (sh - h) * 0.5)
                 }
                 "cornerChamfer" => {
-                    let (w, h) = if has_transfer { (320.0, 156.0) } else { (160.0, 140.0) };
+                    let (w, h) = if needs_callout { (360.0, 156.0) } else { (160.0, 140.0) };
                     (w, h, mx + 10.0, my + sh - h - 10.0)
                 }
-                "caretDot" | "windowCornerPip" => (sw, sh, mx, my),
-                _ => {
-                    // The pill sits 18 DIP inside the window's bottom edge (room for its
-                    // shadow), so the window ends 2 DIP above the taskbar: a 20 DIP gap.
-                    let w = (sw - 32.0).clamp(460.0, 760.0);
-                    let h = 260.0;
-                    (w, h, mx + (sw - w) * 0.5, my + sh - h - 2.0)
-                }
+                "caretDot" | "cursorDot" | "windowCornerPip" => (sw, sh, mx, my),
+                // The Glass Pill and the bottom pill layouts; dragged positions persist (#220).
+                _ => bottom_pill_geometry(vis, mx, my, sw, sh),
             }
         }
     }
@@ -935,6 +1100,7 @@ pub fn position_indicator_window(
     normalize_indicator_coords_for_monitor(vis, work_x_phys, work_y_phys, scale);
 
     let (w, h, x, y) = compute_indicator_geometry(vis, mx, my, sw, sh);
+    vis.pill_menu_below = Some((y - my) < sh * 0.35);
 
     window.set_inner_size(LogicalSize::new(w, h));
     let phys = window.inner_size();
@@ -945,10 +1111,33 @@ pub fn position_indicator_window(
     window.set_outer_position(LogicalPosition::new(x, y));
 }
 
-/// Keep the transparent Companion free of DWM rectangular frame/corner clipping so CSS
-/// draws crisp rounded pills and cards over WebView2 per-pixel alpha transparency.
-fn companion_corner_style(_mode: CompanionMode) -> WindowCornerStyle {
-    WindowCornerStyle::DoNotRound
+/// Keep the transparent pill/detect Companion free of DWM rectangular frame clipping so CSS
+/// draws crisp rounded corners over per-pixel alpha transparency, while giving floating Panel
+/// notes native Windows 11 rounded corners and Acrylic backdrop.
+fn companion_corner_style(mode: CompanionMode) -> WindowCornerStyle {
+    if mode == CompanionMode::Panel && is_windows_11() {
+        WindowCornerStyle::Round
+    } else {
+        WindowCornerStyle::DoNotRound
+    }
+}
+
+fn companion_backdrop_style(mode: CompanionMode) -> WindowBackdropStyle {
+    if mode == CompanionMode::Panel && supports_system_backdrop() {
+        WindowBackdropStyle::Acrylic
+    } else {
+        WindowBackdropStyle::None
+    }
+}
+
+fn sync_companion_chrome(window: &Window, webview: &WebView, mode: CompanionMode, dark: bool) {
+    let backdrop = companion_backdrop_style(mode);
+    let applied = apply_window_chrome(window.hwnd(), dark, companion_corner_style(mode), backdrop);
+    let acrylic_active = applied && backdrop == WindowBackdropStyle::Acrylic;
+    let _ = webview.evaluate_script(&format!(
+        "document.documentElement?.classList.toggle('win-acrylic', {});",
+        if acrylic_active { "true" } else { "false" }
+    ));
 }
 
 pub fn position_companion_window(window: &Window, webview: &WebView, mode: CompanionMode) {
@@ -1035,6 +1224,7 @@ pub fn position_companion_window_at(
         };
         window.set_outer_position(LogicalPosition::new(x, y));
     }
+    sync_companion_chrome(window, webview, mode, is_windows_dark_mode());
 }
 
 fn refresh_available_mics() -> Vec<(String, String)> {
@@ -1063,12 +1253,9 @@ fn build_tray_context(state: &AppState, mics: &[(String, String)]) -> TrayMenuCo
             )
         })
         .unwrap_or((false, false, None));
-    let has_last_transcript = state
-        .store
-        .list_dictations(Some(1))
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
+    let has_last_transcript = state.has_any_dictation.load(Ordering::Relaxed);
     let s = state.settings.snapshot();
+    let has_custom_indicator_position = s.has_custom_indicator_position();
     TrayMenuContext {
         is_dictating,
         is_meeting_recording,
@@ -1077,7 +1264,8 @@ fn build_tray_context(state: &AppState, mics: &[(String, String)]) -> TrayMenuCo
         has_last_transcript,
         mic_selection: s.microphone_selection,
         mics: mics.to_vec(),
-        indicator_style: s.dictation_indicator_style,
+        indicator_style: s.labs_all_indicators_enabled.then_some(s.dictation_indicator_style),
+        has_custom_indicator_position,
         transcription_language: s.transcription_language,
         primed_languages: s.primed_languages,
     }
@@ -1171,11 +1359,19 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
     }
 
     // Background ticker polling tray actions and overlay hover hit-testing cleanly.
+    // Adapts between 25 ms when an overlay or active capture is live and 100 ms when idle.
+    let fast_tick = Arc::new(AtomicBool::new(false));
     let tick_proxy = proxy.clone();
+    let tick_fast = Arc::clone(&fast_tick);
     std::thread::Builder::new()
         .name("resonant-ui-tick".to_string())
         .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(25));
+            let sleep_ms = if tick_fast.load(Ordering::Relaxed) {
+                25
+            } else {
+                100
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
             if tick_proxy.send_event(GuiEvent::Tick).is_err() {
                 break;
             }
@@ -1192,6 +1388,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
         *control_flow = ControlFlow::Wait;
 
         if matches!(event, Event::LoopDestroyed) {
+            state.prepare_for_shutdown();
             if !analytics_session_finished {
                 analytics_session_finished = true;
                 state.finish_gui_analytics_session();
@@ -1202,6 +1399,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
 
         if let Some(ref qf) = quit_flag {
             if qf.load(std::sync::atomic::Ordering::SeqCst) {
+                state.prepare_for_shutdown();
                 *control_flow = ControlFlow::Exit;
                 return;
             }
@@ -1224,6 +1422,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                     surface,
                                 );
                                 if surface == Surface::Main && tray.is_none() {
+                                    state.prepare_for_shutdown();
                                     *control_flow = ControlFlow::Exit;
                                 }
                             }
@@ -1268,8 +1467,22 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
             }
 
             Event::UserEvent(GuiEvent::Tick) => {
+                let ind_visible = indicator.as_ref().is_some_and(|ind| ind.visible);
+                let active_capture = state
+                    .dictation
+                    .try_lock()
+                    .map(|d| d.is_recording)
+                    .unwrap_or(false)
+                    || state
+                        .meeting
+                        .try_lock()
+                        .map(|m| m.is_active_or_starting())
+                        .unwrap_or(false);
+                fast_tick.store(ind_visible || active_capture, Ordering::Relaxed);
                 if let Some(ref mut ind) = indicator {
-                    update_indicator_hit_test(ind);
+                    if ind.visible || !ind.click_through {
+                        update_indicator_hit_test(ind);
+                    }
                 }
                 if let Some(ref mut tr) = tray {
                     if last_tray_poll.elapsed() >= Duration::from_millis(50) {
@@ -1321,7 +1534,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                         });
                                     } else {
                                         state.tokio_rt.spawn_blocking(move || {
-                                            let _ = st.start_meeting(None, false);
+                                            let _ = st.start_meeting(None, false, false);
                                         });
                                     }
                                 }
@@ -1332,6 +1545,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                     if let Ok(mut m) = state.meeting.lock() {
                                         m.add_bookmark(None);
                                     }
+                                    state.autosave_active_meeting();
                                     state.push("meeting.changed", Value::Null);
                                 }
                                 TrayAction::OpenCompanion => {
@@ -1362,6 +1576,9 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                     state.refresh_active_indicator();
                                     state.emit_host(HostEvent::RefreshTrayMenu);
                                 }
+                                TrayAction::ResetIndicatorPosition => {
+                                    let _ = state.reset_indicator_position();
+                                }
                                 TrayAction::SelectLanguage(code) => {
                                     let trimmed = code.trim().to_ascii_lowercase();
                                     let resolved = if trimmed.is_empty() {
@@ -1387,6 +1604,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                     let _ = open_url("https://www.onresonant.com/download?platform=windows&auto=0");
                                 }
                                 TrayAction::Quit => {
+                                    state.prepare_for_shutdown();
                                     *control_flow = ControlFlow::Exit;
                                 }
                             }
@@ -1452,6 +1670,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                                 surface,
                                             );
                                             if surface == Surface::Main && tray.is_none() {
+                                                state.prepare_for_shutdown();
                                                 *control_flow = ControlFlow::Exit;
                                             }
                                         }
@@ -1575,31 +1794,45 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                 }
                 HostEvent::SystemThemeChanged(dark) => {
                     for (&surf, sw) in &windows_map {
-                        let corner = if surf == Surface::Companion {
-                            companion_corner_style(
-                                state
-                                    .companion
-                                    .lock()
-                                    .map(|c| c.mode)
-                                    .unwrap_or(CompanionMode::Dock),
-                            )
+                        if surf == Surface::Companion {
+                            let mode = state
+                                .companion
+                                .lock()
+                                .map(|c| c.mode)
+                                .unwrap_or(CompanionMode::Dock);
+                            sync_companion_chrome(&sw.window, &sw.webview, mode, dark);
                         } else {
-                            WindowCornerStyle::Round
-                        };
-                        let backdrop = if !supports_system_backdrop() || surf == Surface::Companion {
-                            WindowBackdropStyle::None
-                        } else {
-                            WindowBackdropStyle::Mica
-                        };
-                        apply_window_chrome(sw.window.hwnd(), dark, corner, backdrop);
+                            let backdrop = if supports_system_backdrop() {
+                                WindowBackdropStyle::Mica
+                            } else {
+                                WindowBackdropStyle::None
+                            };
+                            apply_window_chrome(sw.window.hwnd(), dark, WindowCornerStyle::Round, backdrop);
+                        }
+                    }
+                }
+                HostEvent::IndicatorModels(models) => {
+                    if let Some(ref ind) = indicator {
+                        let list = serde_json::to_string(&models).unwrap_or_else(|_| "[]".to_string());
+                        let _ = ind.webview.evaluate_script(&format!(
+                            "window.__resonantIndicatorModels && window.__resonantIndicatorModels({list});"
+                        ));
+                    }
+                }
+                HostEvent::CloseIndicatorMenu => {
+                    if let Some(ref ind) = indicator {
+                        let _ = ind.webview.evaluate_script(
+                            "window.__resonantIndicatorCloseMenu && window.__resonantIndicatorCloseMenu();",
+                        );
                     }
                 }
                 HostEvent::IndicatorUpdate(mut vis) => {
                     if let Some(ref mut ind) = indicator {
-                        let notch_hidden = state.settings.snapshot().notch_hidden;
+                        let snap = state.settings.snapshot();
+                        let notch_hidden = snap.notch_hidden;
                         let overlay_ready = state.is_overlay_ready();
                         let should_show =
-                            crate::app_state::indicator_policy::should_show_indicator(
+                            crate::app_state::indicator_policy::should_show_indicator_with_options(
                                 &vis.kind,
                                 &vis.state,
                                 &vis.style,
@@ -1607,6 +1840,8 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                                 vis.notch_idle_visible.unwrap_or(false),
                                 overlay_ready,
                                 vis.model_transfer.is_some(),
+                                snap.glass_circle_enabled,
+                                snap.glass_circle_hide_when_idle,
                             );
                         if should_show {
                             let pinned_display_id = state.settings.snapshot().pinned_display_id;
@@ -1811,6 +2046,7 @@ pub fn run_gui_app(state: Arc<AppState>, quit_flag: Option<Arc<std::sync::atomic
                     }
                 }
                 HostEvent::Quit => {
+                    state.prepare_for_shutdown();
                     *control_flow = ControlFlow::Exit;
                 }
             },
@@ -1955,6 +2191,22 @@ mod tests {
             assert!(x >= 0.0 && x + w <= 1920.0 + 0.01, "x out of bounds for {style}");
             assert!(y >= 0.0 && y + h <= 1080.0 + 0.01, "y out of bounds for {style}");
         }
+
+        vis.kind = "notice".into();
+        let (w, h, x, y) = compute_indicator_geometry(&vis, 0.0, 0.0, 1920.0, 1080.0);
+        assert!(w >= 360.0 && h == 220.0 && x > 0.0 && y + h < 1080.0);
+
+        vis.kind = "dictation".into();
+        vis.state = "recording".into();
+        vis.model_transfer = None;
+        vis.runaway_warning_hint = Some("No voice detected — cancelling in 12s".into());
+        for style in ["bottomPill", "notch", "glassOrb", "bezelSlit", "menuBarGlyph", "leftMarginSliver", "cornerChamfer"] {
+            vis.style = style.into();
+            let (w, h, x, y) = compute_indicator_geometry(&vis, 0.0, 0.0, 1920.0, 1080.0);
+            assert!(w >= 360.0 && h >= 136.0, "insufficient runaway warning geometry for {style}: {w}x{h}");
+            assert!(x >= 0.0 && x + w <= 1920.0 + 0.01, "x out of bounds for {style}");
+            assert!(y >= 0.0 && y + h <= 1080.0 + 0.01, "y out of bounds for {style}");
+        }
     }
 
     #[test]
@@ -1983,5 +2235,33 @@ mod tests {
                 height: 400,
             })
         );
+    }
+
+    #[test]
+    fn indicator_geometry_handles_draggable_pill_and_glass_circle_bounds() {
+        let mut pill = IndicatorVisualState::default();
+        pill.kind = "dictation".into();
+        pill.style = "bottomPill".into();
+        pill.bottom_pill_position_x = Some(0.0);
+        pill.bottom_pill_position_y = Some(0.0);
+        let (pw, ph, px, py) = compute_indicator_geometry(&pill, 0.0, 0.0, 1920.0, 1080.0);
+        assert!(px >= 0.0 && px + pw <= 1920.0 + 0.01);
+        assert!(py >= 0.0 && py + ph <= 1080.0 + 0.01);
+        assert!(py < 100.0);
+
+        let mut circle = IndicatorVisualState::default();
+        circle.kind = "dictation".into();
+        circle.style = "bottomPill".into();
+        circle.glass_circle_enabled = Some(true);
+        let (cw, ch, cx, cy) = compute_indicator_geometry(&circle, 0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!((cw, ch), (340.0, 240.0));
+        assert!((cx - (1920.0 - 340.0) * 0.5).abs() < 0.01);
+        assert!((cy - 8.0).abs() < 0.01);
+
+        circle.glass_circle_position_x = Some(0.95);
+        circle.glass_circle_position_y = Some(0.95);
+        let (cw2, ch2, cx2, cy2) = compute_indicator_geometry(&circle, 100.0, 50.0, 1920.0, 1080.0);
+        assert!(cx2 >= 100.0 && cx2 + cw2 <= 2020.0 + 0.01);
+        assert!(cy2 >= 50.0 && cy2 + ch2 <= 1130.0 + 0.01);
     }
 }

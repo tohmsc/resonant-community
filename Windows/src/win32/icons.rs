@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 use windows::core::PCWSTR;
@@ -44,7 +45,31 @@ pub fn extract_exe_icon_data_url(exe_path: &Path) -> Option<String> {
     result
 }
 
+/// `SHGetFileInfoW` needs COM initialized on the calling thread. Bridge handlers and
+/// test threads don't do that, and calling it there crashed intermittently with
+/// `STATUS_ACCESS_VIOLATION` when several threads extracted icons at once.
+/// Initializes an STA for the call and balances it; a thread that is already in an
+/// apartment (`S_FALSE`, or `RPC_E_CHANGED_MODE` for an MTA thread) keeps its own.
+struct ComScope(bool);
+
+impl ComScope {
+    fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // S_OK and S_FALSE both take a reference that must be released.
+        ComScope(hr.is_ok())
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn extract_exe_icon_uncached(exe_path: &Path) -> Option<String> {
+    let _com = ComScope::enter();
     let wide = to_wide(&exe_path.to_string_lossy());
     let mut shfi = SHFILEINFOW::default();
     let res = unsafe {

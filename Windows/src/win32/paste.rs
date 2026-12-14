@@ -17,7 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, HWND_MESSAGE, WINDOW_EX_STYLE,
+    WINDOW_STYLE,
 };
 
 const CF_TEXT: u32 = 1;
@@ -54,6 +55,26 @@ pub struct PasteOutcome {
     pub pasted: bool,
     pub auto_sent: bool,
     pub method_used: &'static str,
+}
+
+#[derive(Default)]
+pub struct DeliveryGuard<'a> {
+    pub expected_hwnd: Option<isize>,
+    pub pre_dispatch_check: Option<&'a dyn Fn() -> bool>,
+    pub auto_send_check: Option<&'a dyn Fn() -> bool>,
+}
+
+pub(crate) fn evaluate_pre_dispatch(
+    expected_hwnd: Option<isize>,
+    current_hwnd: isize,
+    validator_ok: bool,
+) -> bool {
+    if let Some(exp) = expected_hwnd.filter(|&h| h != 0) {
+        if current_hwnd != exp {
+            return false;
+        }
+    }
+    validator_ok
 }
 
 pub fn normalize_line_endings_for_paste(text: &str) -> String {
@@ -121,7 +142,33 @@ fn send_enter_key() -> bool {
     sent as usize == inputs.len()
 }
 
-fn send_unicode_text(text: &str) -> bool {
+fn should_abort_inter_chunk(
+    chunk_idx: usize,
+    focus_changed: bool,
+    started_key_ms: u64,
+    current_key_ms: u64,
+) -> bool {
+    chunk_idx > 0 && (focus_changed || current_key_ms > started_key_ms)
+}
+
+fn should_abort_unicode_dispatch(
+    chunk_idx: usize,
+    has_explicit_target: bool,
+    focus_changed: bool,
+    started_key_ms: u64,
+    current_key_ms: u64,
+) -> bool {
+    (chunk_idx == 0 && has_explicit_target && focus_changed)
+        || should_abort_inter_chunk(chunk_idx, focus_changed, started_key_ms, current_key_ms)
+}
+
+fn target_window_still_focused(expected_hwnd: Option<isize>) -> bool {
+    expected_hwnd
+        .filter(|&h| h != 0)
+        .is_none_or(|exp| unsafe { GetForegroundWindow() }.0 as isize == exp)
+}
+
+fn build_unicode_inputs(text: &str) -> Vec<INPUT> {
     let mut inputs = Vec::new();
     for unit in text.encode_utf16() {
         if unit == b'\n' as u16 {
@@ -133,11 +180,32 @@ fn send_unicode_text(text: &str) -> bool {
             inputs.push(pair[1]);
         }
     }
+    inputs
+}
+
+fn send_unicode_inputs_checked(inputs: &[INPUT], expected_hwnd_override: Option<isize>) -> bool {
     if inputs.is_empty() {
         return true;
     }
+    let explicit_hwnd = expected_hwnd_override.filter(|&h| h != 0);
+    let expected_hwnd = explicit_hwnd
+        .map(|h| HWND(h as *mut std::ffi::c_void))
+        .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+    let started_key_ms = crate::win32::hotkeys::last_physical_key_ms();
     let mut ok = true;
-    for chunk in inputs.chunks(64) {
+    for (idx, chunk) in inputs.chunks(64).enumerate() {
+        let focus_changed = !expected_hwnd.is_invalid()
+            && unsafe { GetForegroundWindow() } != expected_hwnd;
+        let current_key_ms = crate::win32::hotkeys::last_physical_key_ms();
+        if should_abort_unicode_dispatch(
+            idx,
+            explicit_hwnd.is_some(),
+            focus_changed,
+            started_key_ms,
+            current_key_ms,
+        ) {
+            return false;
+        }
         let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
         if sent as usize != chunk.len() {
             ok = false;
@@ -348,6 +416,172 @@ fn capture_prior_clipboard_locked() -> PriorClipboard {
     }
 }
 
+fn focus_target_intact(
+    baseline_hwnd: isize,
+    baseline_focus_hwnd: isize,
+    auto_send_check: Option<&dyn Fn() -> bool>,
+) -> bool {
+    if !target_window_still_focused(Some(baseline_hwnd)) {
+        return false;
+    }
+    if baseline_focus_hwnd != 0
+        && crate::win32::context::window_focus_hwnd(baseline_hwnd) != baseline_focus_hwnd
+    {
+        return false;
+    }
+    auto_send_check.map(|f| f()).unwrap_or(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_unicode_stage<FBuild, FReady, FSend, FCopy, FEnterCheck, FEnter>(
+    text: &str,
+    keep_clipboard: bool,
+    auto_send: bool,
+    method_used: &'static str,
+    build_inputs: FBuild,
+    pre_dispatch: FReady,
+    send_chunks: FSend,
+    mut copy_fn: FCopy,
+    can_auto_send: FEnterCheck,
+    do_enter: FEnter,
+) -> PasteOutcome
+where
+    FBuild: FnOnce(&str) -> Vec<INPUT>,
+    FReady: FnOnce() -> bool,
+    FSend: FnOnce(&[INPUT]) -> bool,
+    FCopy: FnMut(&str) -> bool,
+    FEnterCheck: FnOnce() -> bool,
+    FEnter: FnOnce() -> bool,
+{
+    let inputs = build_inputs(text);
+    if !pre_dispatch() {
+        let copied = copy_fn(text);
+        return PasteOutcome {
+            copied_to_clipboard: copied,
+            pasted: false,
+            auto_sent: false,
+            method_used: "clipboard-only-target-changed",
+        };
+    }
+    let pasted = if inputs.is_empty() {
+        true
+    } else {
+        send_chunks(&inputs)
+    };
+    if !pasted {
+        let copied = copy_fn(text);
+        return PasteOutcome {
+            copied_to_clipboard: copied,
+            pasted: false,
+            auto_sent: false,
+            method_used: "clipboard-only-target-changed",
+        };
+    }
+    let copied = if keep_clipboard { copy_fn(text) } else { false };
+    let auto_sent = if auto_send && can_auto_send() {
+        do_enter()
+    } else {
+        false
+    };
+    PasteOutcome {
+        copied_to_clipboard: copied,
+        pasted: true,
+        auto_sent,
+        method_used,
+    }
+}
+
+fn send_unicode_with_guard(
+    text: &str,
+    keep_clipboard: bool,
+    auto_send: bool,
+    method_used: &'static str,
+    guard: &DeliveryGuard<'_>,
+) -> PasteOutcome {
+    let baseline_hwnd = guard
+        .expected_hwnd
+        .filter(|&h| h != 0)
+        .unwrap_or_else(|| unsafe { GetForegroundWindow() }.0 as isize);
+    let baseline_focus_hwnd = crate::win32::context::window_focus_hwnd(baseline_hwnd);
+    let expected_hwnd = guard.expected_hwnd;
+    let pre_dispatch_check = guard.pre_dispatch_check;
+    let auto_send_check = guard.auto_send_check;
+    finish_unicode_stage(
+        text,
+        keep_clipboard,
+        auto_send,
+        method_used,
+        build_unicode_inputs,
+        || {
+            let current_hwnd = unsafe { GetForegroundWindow() }.0 as isize;
+            let validator_ok = pre_dispatch_check.map(|f| f()).unwrap_or(true);
+            evaluate_pre_dispatch(expected_hwnd, current_hwnd, validator_ok)
+        },
+        |inputs| send_unicode_inputs_checked(inputs, expected_hwnd),
+        |t| copy_to_clipboard(t).is_ok(),
+        || {
+            std::thread::sleep(Duration::from_millis(25));
+            focus_target_intact(baseline_hwnd, baseline_focus_hwnd, auto_send_check)
+        },
+        send_enter_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ctrl_v_stage<FReady, FClip, FTarget, FCtrlV, FEnter, FRestore>(
+    keep_clipboard: bool,
+    auto_send: bool,
+    pre_dispatch: FReady,
+    clipboard_still_ours: FClip,
+    target_still_focused: FTarget,
+    do_ctrl_v: FCtrlV,
+    do_enter: FEnter,
+    spawn_restore: FRestore,
+) -> PasteOutcome
+where
+    FReady: FnOnce() -> bool,
+    FClip: FnOnce() -> bool,
+    FTarget: FnOnce() -> bool,
+    FCtrlV: FnOnce() -> bool,
+    FEnter: FnOnce() -> bool,
+    FRestore: FnOnce(),
+{
+    if !pre_dispatch() {
+        // Text was already placed on clipboard; keep it there and skip Ctrl+V / Enter / restore.
+        return PasteOutcome {
+            copied_to_clipboard: true,
+            pasted: false,
+            auto_sent: false,
+            method_used: "clipboard-only-target-changed",
+        };
+    }
+    // Last check before Ctrl+V: something else was copied since we staged the text. Pasting
+    // now would insert that instead, so leave the newer clipboard alone and paste nothing.
+    if !clipboard_still_ours() {
+        return PasteOutcome {
+            copied_to_clipboard: false,
+            pasted: false,
+            auto_sent: false,
+            method_used: "none-clipboard-changed",
+        };
+    }
+    let pasted = do_ctrl_v();
+    let auto_sent = if pasted && auto_send && target_still_focused() {
+        do_enter()
+    } else {
+        false
+    };
+    if !keep_clipboard {
+        spawn_restore();
+    }
+    PasteOutcome {
+        copied_to_clipboard: keep_clipboard,
+        pasted,
+        auto_sent,
+        method_used: "clipboard-ctrl-v",
+    }
+}
+
 /// Copies and/or pastes dictated text into the currently focused Windows control.
 /// Atomically snapshots and restores all supported prior clipboard formats under `OpenClipboard`,
 /// falling back to direct keystroke delivery whenever unsupported formats would otherwise be lost.
@@ -357,6 +591,27 @@ pub fn deliver_text(
     keep_clipboard: bool,
     auto_send: bool,
     mode: PasteDeliveryMode,
+) -> anyhow::Result<PasteOutcome> {
+    deliver_text_with_guard(
+        text,
+        auto_paste,
+        keep_clipboard,
+        auto_send,
+        mode,
+        DeliveryGuard::default(),
+    )
+}
+
+/// Guarded variant of [`deliver_text`] that verifies `guard.expected_hwnd`,
+/// `guard.pre_dispatch_check`, and `guard.auto_send_check` right before sending `Ctrl+V`,
+/// Unicode keystrokes, or `Enter`.
+pub fn deliver_text_with_guard(
+    text: &str,
+    auto_paste: bool,
+    keep_clipboard: bool,
+    auto_send: bool,
+    mode: PasteDeliveryMode,
+    guard: DeliveryGuard<'_>,
 ) -> anyhow::Result<PasteOutcome> {
     if !auto_paste {
         if keep_clipboard {
@@ -374,22 +629,13 @@ pub fn deliver_text(
         || (matches!(mode, PasteDeliveryMode::Automatic) && text.len() <= 24 && !text.contains('\n'));
 
     if use_keystroke {
-        let pasted = send_unicode_text(text);
-        if keep_clipboard {
-            let _ = copy_to_clipboard(text);
-        }
-        let auto_sent = if pasted && auto_send {
-            std::thread::sleep(Duration::from_millis(25));
-            send_enter_key()
-        } else {
-            false
-        };
-        return Ok(PasteOutcome {
-            copied_to_clipboard: keep_clipboard,
-            pasted,
-            auto_sent,
-            method_used: "unicode-sendinput",
-        });
+        return Ok(send_unicode_with_guard(
+            text,
+            keep_clipboard,
+            auto_send,
+            "unicode-sendinput",
+            &guard,
+        ));
     }
 
     let captured = {
@@ -422,58 +668,66 @@ pub fn deliver_text(
     let Some((prior, seq_after_set)) = captured else {
         // Unsupported clipboard format present and keep_clipboard is false: paste via Unicode
         // keystrokes rather than calling EmptyClipboard() and losing the user's clipboard data.
-        let pasted = send_unicode_text(text);
-        let auto_sent = if pasted && auto_send {
-            std::thread::sleep(Duration::from_millis(25));
-            send_enter_key()
-        } else {
-            false
-        };
-        return Ok(PasteOutcome {
-            copied_to_clipboard: false,
-            pasted,
-            auto_sent,
-            method_used: "unicode-sendinput-preserve-clipboard",
-        });
+        return Ok(send_unicode_with_guard(
+            text,
+            false,
+            auto_send,
+            "unicode-sendinput-preserve-clipboard",
+            &guard,
+        ));
     };
 
     std::thread::sleep(Duration::from_millis(18));
-    let pasted = send_ctrl_v();
-
-    let auto_sent = if pasted && auto_send {
-        std::thread::sleep(Duration::from_millis(35));
-        send_enter_key()
-    } else {
-        false
-    };
-
-    if !keep_clipboard {
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(280));
-            let Ok(_lock) = ClipboardLock::acquire() else {
-                return;
-            };
-            if unsafe { GetClipboardSequenceNumber() } != seq_after_set {
-                return;
-            }
-            match prior {
-                PriorClipboard::Formats(formats) => {
-                    let _ = write_clipboard_formats(&formats);
+    let expected_hwnd = guard.expected_hwnd;
+    let pre_dispatch_check = guard.pre_dispatch_check;
+    let auto_send_check = guard.auto_send_check;
+    let baseline_hwnd = expected_hwnd
+        .filter(|&h| h != 0)
+        .unwrap_or_else(|| unsafe { GetForegroundWindow() }.0 as isize);
+    let baseline_focus_hwnd = crate::win32::context::window_focus_hwnd(baseline_hwnd);
+    Ok(finish_ctrl_v_stage(
+        keep_clipboard,
+        auto_send,
+        || {
+            let fg = unsafe { GetForegroundWindow() }.0 as isize;
+            let ok = pre_dispatch_check.map(|f| f()).unwrap_or(true);
+            evaluate_pre_dispatch(expected_hwnd, fg, ok)
+        },
+        || {
+            // Clipboard managers can re-post the same text, which bumps the sequence too.
+            let live_seq = unsafe { GetClipboardSequenceNumber() };
+            live_seq == seq_after_set
+                || read_clipboard_text().is_some_and(|live| {
+                    normalize_line_endings_for_paste(&live) == normalize_line_endings_for_paste(text)
+                })
+        },
+        || {
+            std::thread::sleep(Duration::from_millis(35));
+            focus_target_intact(baseline_hwnd, baseline_focus_hwnd, auto_send_check)
+        },
+        send_ctrl_v,
+        send_enter_key,
+        || {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(280));
+                let Ok(_lock) = ClipboardLock::acquire() else {
+                    return;
+                };
+                if unsafe { GetClipboardSequenceNumber() } != seq_after_set {
+                    return;
                 }
-                PriorClipboard::Empty => {
-                    let _ = unsafe { EmptyClipboard() };
+                match prior {
+                    PriorClipboard::Formats(formats) => {
+                        let _ = write_clipboard_formats(&formats);
+                    }
+                    PriorClipboard::Empty => {
+                        let _ = unsafe { EmptyClipboard() };
+                    }
+                    PriorClipboard::Unsupported => {}
                 }
-                PriorClipboard::Unsupported => {}
-            }
-        });
-    }
-
-    Ok(PasteOutcome {
-        copied_to_clipboard: keep_clipboard,
-        pasted,
-        auto_sent,
-        method_used: "clipboard-ctrl-v",
-    })
+            });
+        },
+    ))
 }
 
 /// Simple token diff after paste to detect manual user corrections (e.g. "kuber netes" -> "Kubernetes").
@@ -572,5 +826,216 @@ mod tests {
         let mut multi = [Ok(CF_UNICODETEXT), Ok(16), Ok(0)].into_iter();
         let formats = collect_clipboard_formats_with(|_| multi.next().unwrap());
         assert_eq!(formats, Ok(vec![CF_UNICODETEXT, 16]));
+    }
+
+    #[test]
+    fn inter_chunk_typing_guard_aborts_after_first_chunk_on_focus_or_keystroke() {
+        assert!(!should_abort_inter_chunk(0, true, 100, 200));
+        assert!(!should_abort_inter_chunk(1, false, 100, 100));
+        assert!(should_abort_inter_chunk(1, true, 100, 100));
+        assert!(should_abort_inter_chunk(1, false, 100, 101));
+
+        // Explicit target checks chunk 0 too when focus has already moved.
+        assert!(should_abort_unicode_dispatch(0, true, true, 100, 100));
+        assert!(!should_abort_unicode_dispatch(0, true, false, 100, 100));
+    }
+
+    #[test]
+    fn pre_dispatch_evaluation_and_ctrl_v_stage_abort_preserve_clipboard() {
+        assert!(evaluate_pre_dispatch(None, 42, true));
+        assert!(!evaluate_pre_dispatch(None, 42, false));
+        assert!(evaluate_pre_dispatch(Some(0), 42, true));
+        assert!(evaluate_pre_dispatch(Some(42), 42, true));
+        assert!(!evaluate_pre_dispatch(Some(42), 99, true));
+        assert!(!evaluate_pre_dispatch(Some(42), 42, false));
+
+        let mut sent_ctrl_v = false;
+        let mut sent_enter = false;
+        let mut restored = false;
+        let aborted = finish_ctrl_v_stage(
+            false,
+            true,
+            || false,
+            || true,
+            || true,
+            || {
+                sent_ctrl_v = true;
+                true
+            },
+            || {
+                sent_enter = true;
+                true
+            },
+            || {
+                restored = true;
+            },
+        );
+        assert!(!sent_ctrl_v);
+        assert!(!sent_enter);
+        assert!(!restored);
+        assert!(aborted.copied_to_clipboard);
+        assert!(!aborted.pasted);
+        assert!(!aborted.auto_sent);
+        assert_eq!(aborted.method_used, "clipboard-only-target-changed");
+
+        let mut ok_ctrl_v = false;
+        let mut ok_enter = false;
+        let mut ok_restore = false;
+        let dispatched = finish_ctrl_v_stage(
+            false,
+            true,
+            || true,
+            || true,
+            || true,
+            || {
+                ok_ctrl_v = true;
+                true
+            },
+            || {
+                ok_enter = true;
+                true
+            },
+            || {
+                ok_restore = true;
+            },
+        );
+        assert!(ok_ctrl_v);
+        assert!(ok_enter);
+        assert!(ok_restore);
+        assert!(!dispatched.copied_to_clipboard);
+        assert!(dispatched.pasted);
+        assert!(dispatched.auto_sent);
+        assert_eq!(dispatched.method_used, "clipboard-ctrl-v");
+
+        // Ctrl+V: intra-window control drift suppresses Enter even when pasted == true.
+        let mut ctrl_v_suppressed_enter = false;
+        let blocked_enter = finish_ctrl_v_stage(
+            false,
+            true,
+            || true,
+            || true,
+            || false,
+            || true,
+            || {
+                ctrl_v_suppressed_enter = true;
+                true
+            },
+            || {},
+        );
+        assert!(blocked_enter.pasted);
+        assert!(!blocked_enter.auto_sent);
+        assert!(!ctrl_v_suppressed_enter);
+    }
+
+    #[test]
+    fn a_newer_clipboard_stops_paste_enter_and_restore() {
+        let touched = std::cell::Cell::new(false);
+        let touch = || {
+            touched.set(true);
+            true
+        };
+        let outcome = finish_ctrl_v_stage(
+            false,
+            true,
+            || true,
+            || false,
+            || true,
+            touch,
+            touch,
+            || {
+                touch();
+            },
+        );
+        assert!(!touched.get());
+        assert!(!outcome.pasted && !outcome.copied_to_clipboard && !outcome.auto_sent);
+    }
+
+    #[test]
+    fn unicode_stage_validates_after_buffer_prep_copies_on_abort_and_guards_enter() {
+        // 1. Pre-dispatch validator must run AFTER build_inputs, and abort copies even when keep_clipboard == false.
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut copied_text = None;
+        let mut sent_inputs = false;
+        let aborted = finish_unicode_stage(
+            "HELLO",
+            false,
+            true,
+            "unicode-sendinput",
+            |t| {
+                events.borrow_mut().push("build");
+                build_unicode_inputs(t)
+            },
+            || {
+                events.borrow_mut().push("validate");
+                false
+            },
+            |_| {
+                sent_inputs = true;
+                true
+            },
+            |t| {
+                copied_text = Some(t.to_string());
+                true
+            },
+            || true,
+            || true,
+        );
+        assert_eq!(*events.borrow(), vec!["build", "validate"]);
+        assert!(!sent_inputs);
+        assert!(!aborted.pasted);
+        assert!(!aborted.auto_sent);
+        assert!(aborted.copied_to_clipboard);
+        assert_eq!(copied_text.as_deref(), Some("HELLO"));
+        assert_eq!(aborted.method_used, "clipboard-only-target-changed");
+
+        // 2. Interrupted mid-chunk Unicode dispatch falls back to clipboard even when keep_clipboard == false.
+        let mut copied_on_interrupt = None;
+        let mut enter_after_interrupt = false;
+        let interrupted = finish_unicode_stage(
+            "WORLD",
+            false,
+            true,
+            "unicode-sendinput",
+            build_unicode_inputs,
+            || true,
+            |_| false,
+            |t| {
+                copied_on_interrupt = Some(t.to_string());
+                true
+            },
+            || true,
+            || {
+                enter_after_interrupt = true;
+                true
+            },
+        );
+        assert!(!interrupted.pasted);
+        assert!(!interrupted.auto_sent);
+        assert!(interrupted.copied_to_clipboard);
+        assert_eq!(copied_on_interrupt.as_deref(), Some("WORLD"));
+        assert!(!enter_after_interrupt);
+        assert_eq!(interrupted.method_used, "clipboard-only-target-changed");
+
+        // 3. Control focus drift before Enter suppresses auto_send on Unicode path too.
+        let mut enter_called = false;
+        let enter_blocked = finish_unicode_stage(
+            "OK",
+            false,
+            true,
+            "unicode-sendinput",
+            build_unicode_inputs,
+            || true,
+            |_| true,
+            |_| true,
+            || false,
+            || {
+                enter_called = true;
+                true
+            },
+        );
+        assert!(enter_blocked.pasted);
+        assert!(!enter_blocked.auto_sent);
+        assert!(!enter_called);
+        assert_eq!(enter_blocked.method_used, "unicode-sendinput");
     }
 }

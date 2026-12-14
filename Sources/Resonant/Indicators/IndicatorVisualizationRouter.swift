@@ -245,7 +245,7 @@ final class IndicatorVisualizationRouter {
 
             _ = coordinator.state
             _ = coordinator.recordingLocked
-            _ = coordinator.recordingLiveText
+            _ = coordinator.observedMicroCalloutTextTuple
             _ = coordinator.recordingMicInfo
             _ = coordinator.isAudioInputSilent
             _ = coordinator.activeLearningPrompt

@@ -156,6 +156,10 @@ extension WebUIBridge {
         var domains: [String]?
     }
 
+    private struct PeopleEmailsParams: Decodable {
+        var emails: [String]?
+    }
+
     private struct BundleIDsParams: Decodable {
         var bundleIds: [String]?
     }
@@ -240,8 +244,15 @@ extension WebUIBridge {
             }
         case .iconsDomains:
             let p = try BridgeParams.decode(DomainsParams.self, from: params)
-            let domains = (p.domains ?? []).prefix(64)
+            let domains = (p.domains ?? []).prefix(48)
             return await DomainIconFetcher.shared.icons(for: Array(domains))
+        case .iconsPeople:
+            let p = try BridgeParams.decode(PeopleEmailsParams.self, from: params)
+            let emails = (p.emails ?? []).prefix(64)
+            return await appState.personAvatarManager.avatarDataURLs(
+                for: Array(emails),
+                allowGravatar: appState.settingsManager.peopleGravatarLookupEnabled
+            )
         case .iconsNative:
             let p = try BridgeParams.decode(BundleIDsParams.self, from: params)
             let ids = (p.bundleIds ?? []).prefix(64)
@@ -369,6 +380,7 @@ extension WebUIBridge {
         sidebarOrder: SidebarOrderStore,
         ledger: MeetingAutoFileLedger,
         allItemDates: [String: String] = [:],
+        personMergeSuggestionsByKey: [String: VoiceMergeSuggestionDTO] = [:],
         assign: (_ itemID: String, _ folderID: String) -> Bool,
         commit: () -> Bool = { true },
         rollback: () -> Void = {}
@@ -406,7 +418,8 @@ extension WebUIBridge {
             detectedSelfEmails: detectedSelfEmails,
             orgStore: orgStore,
             sidebarOrder: sidebarOrder.snapshot,
-            allItemDates: allItemDates
+            allItemDates: allItemDates,
+            personMergeSuggestionsByKey: personMergeSuggestionsByKey
         )
         return filed
     }
@@ -442,6 +455,13 @@ extension WebUIBridge {
         var pending: [(meeting: MeetingEntry, previousUpdatedAt: Date?, previousSourceDeviceID: String?)] = []
         let autoFileTimestamp = Date()
         let autoFileSourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
+        let personSuggestionsByKey = appState.cachedVoiceMergeSuggestionsByKey()
+        appState.scheduleVoiceMergeSuggestionsRefreshIfNeeded(
+            orgStore: orgStore,
+            meetingCount: snapshot.counts.meeting
+        ) { [weak self] in
+            self?.push("feed.changed", payload: nil)
+        }
         let filed = await Self.finalizeHomeSnapshot(
             &snapshot,
             dataStore: store,
@@ -452,7 +472,8 @@ extension WebUIBridge {
             orgStore: orgStore,
             sidebarOrder: SidebarOrderStore.shared,
             ledger: MeetingAutoFileLedger.shared,
-            allItemDates: Self.itemDatesByID(from: feed)
+            allItemDates: Self.itemDatesByID(from: feed),
+            personMergeSuggestionsByKey: personSuggestionsByKey
         ) { itemID, folderID in
             guard let uuid = UUID(uuidString: itemID) else { return false }
             var descriptor = FetchDescriptor<MeetingEntry>(predicate: #Predicate { $0.id == uuid })
@@ -531,7 +552,8 @@ extension WebUIBridge {
             companyByEmail: companyByEmail,
             excludedCompanyEmails: excluded,
             ownDomains: own,
-            handled: ledger.handled
+            handled: ledger.handled,
+            canonicalPersonKey: { orgStore.canonicalPersonKey(for: $0) }
         )
         return plan.first(where: { $0.itemID == entryID })
     }
@@ -732,7 +754,8 @@ extension WebUIBridge {
             companyByEmail: companyByEmail,
             excludedCompanyEmails: excluded,
             ownDomains: own,
-            handled: ledger.handled
+            handled: ledger.handled,
+            canonicalPersonKey: { orgStore.canonicalPersonKey(for: $0) }
         )
         var filed: [String: (folderID: String, reason: String)] = [:]
         for entry in plan where assign(entry.itemID, entry.folderID) {

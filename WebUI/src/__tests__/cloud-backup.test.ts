@@ -35,9 +35,11 @@ describe("Free offline local backup & zero-login support bridge methods", () => 
       kind: "bug",
       email: "user@example.com",
       message: "Hotkey did not trigger",
-    })) as { ok: boolean; ticketId: string; t3Dispatched: boolean };
+      includeDiagnostics: true,
+    })) as { ok: boolean; ticketId: string; t3Dispatched: boolean; diagnosticsAttached?: boolean };
     expect(supportRes.ok).toBe(true);
     expect(supportRes.ticketId).toMatch(/^sup_/);
     expect(supportRes.t3Dispatched).toBe(true);
+    expect(supportRes.diagnosticsAttached).toBe(true);
   });
 });

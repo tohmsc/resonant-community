@@ -107,8 +107,42 @@ final class OrganizationStore {
         let removedDomain: String
     }
 
+    struct PersonRecord: Codable, Equatable, Sendable, Identifiable {
+        var id: String
+        var displayName: String?
+        var primaryEmail: String?
+        var aliasKeys: [String]
+    }
+
+    struct PersonMergeUndoDelta: Equatable, Sendable {
+        let primaryKey: String
+        let mergedRecord: PersonRecord
+        let previousPeopleRecords: [PersonRecord]
+        let migratedRulePreviousValues: [String: String]
+        let removedDuplicateRules: [FilingRule]
+        let unhiddenKeys: [String]
+        let addedDismissedPairs: [String]
+        let removedDismissedPairs: [String]
+    }
+
+    struct PersonUnmergeUndoDelta: Equatable, Sendable {
+        let primaryKey: String
+        let aliasKey: String
+        let previousRecord: PersonRecord
+        let addedDismissedPair: String?
+    }
+
+    struct PersonMergeResult: Equatable, Sendable {
+        let primaryKey: String
+        let mergedKeys: [String]
+        let consumedKeys: [String]
+        let previousState: State
+        var undoDelta: PersonMergeUndoDelta? = nil
+    }
+
     struct State: Codable, Equatable, Sendable {
         var companies: [CompanyRecord] = []
+        var people: [PersonRecord] = []
         var rules: [FilingRule] = []
         var selfEmails: [String] = []
         var notSelfEmails: [String] = []
@@ -116,8 +150,59 @@ final class OrganizationStore {
         var dismissedFilingSuggestions: [String] = []
         var dismissedRuleOffers: [String] = []
         var dismissedPersonLinks: [String] = []
+        var dismissedPersonMerges: [String] = []
         var filedByRuleMeetings: [String: String] = [:]
         var hasMigratedBuiltInFolders: Bool = false
+
+        private enum CodingKeys: String, CodingKey {
+            case companies, people, rules, selfEmails, notSelfEmails, hiddenPeople,
+                 dismissedFilingSuggestions, dismissedRuleOffers, dismissedPersonLinks,
+                 dismissedPersonMerges, filedByRuleMeetings, hasMigratedBuiltInFolders
+        }
+
+        init(
+            companies: [CompanyRecord] = [],
+            people: [PersonRecord] = [],
+            rules: [FilingRule] = [],
+            selfEmails: [String] = [],
+            notSelfEmails: [String] = [],
+            hiddenPeople: [String] = [],
+            dismissedFilingSuggestions: [String] = [],
+            dismissedRuleOffers: [String] = [],
+            dismissedPersonLinks: [String] = [],
+            dismissedPersonMerges: [String] = [],
+            filedByRuleMeetings: [String: String] = [:],
+            hasMigratedBuiltInFolders: Bool = false
+        ) {
+            self.companies = companies
+            self.people = people
+            self.rules = rules
+            self.selfEmails = selfEmails
+            self.notSelfEmails = notSelfEmails
+            self.hiddenPeople = hiddenPeople
+            self.dismissedFilingSuggestions = dismissedFilingSuggestions
+            self.dismissedRuleOffers = dismissedRuleOffers
+            self.dismissedPersonLinks = dismissedPersonLinks
+            self.dismissedPersonMerges = dismissedPersonMerges
+            self.filedByRuleMeetings = filedByRuleMeetings
+            self.hasMigratedBuiltInFolders = hasMigratedBuiltInFolders
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            companies = try container.decodeIfPresent([CompanyRecord].self, forKey: .companies) ?? []
+            people = try container.decodeIfPresent([PersonRecord].self, forKey: .people) ?? []
+            rules = try container.decodeIfPresent([FilingRule].self, forKey: .rules) ?? []
+            selfEmails = try container.decodeIfPresent([String].self, forKey: .selfEmails) ?? []
+            notSelfEmails = try container.decodeIfPresent([String].self, forKey: .notSelfEmails) ?? []
+            hiddenPeople = try container.decodeIfPresent([String].self, forKey: .hiddenPeople) ?? []
+            dismissedFilingSuggestions = try container.decodeIfPresent([String].self, forKey: .dismissedFilingSuggestions) ?? []
+            dismissedRuleOffers = try container.decodeIfPresent([String].self, forKey: .dismissedRuleOffers) ?? []
+            dismissedPersonLinks = try container.decodeIfPresent([String].self, forKey: .dismissedPersonLinks) ?? []
+            dismissedPersonMerges = try container.decodeIfPresent([String].self, forKey: .dismissedPersonMerges) ?? []
+            filedByRuleMeetings = try container.decodeIfPresent([String: String].self, forKey: .filedByRuleMeetings) ?? [:]
+            hasMigratedBuiltInFolders = try container.decodeIfPresent(Bool.self, forKey: .hasMigratedBuiltInFolders) ?? false
+        }
     }
 
     static let shared: OrganizationStore = {
@@ -282,7 +367,80 @@ final class OrganizationStore {
     }
 
     func isHiddenPerson(key: String) -> Bool {
-        state.hiddenPeople.contains(key.lowercased())
+        let keysToCheck = allPersonKeys(for: key)
+        guard !keysToCheck.isEmpty else { return false }
+        return state.hiddenPeople.contains { keysToCheck.contains($0.lowercased()) }
+    }
+
+    nonisolated static func normalizedPersonKey(_ raw: String) -> String {
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return "" }
+        if norm.contains("@") && !norm.hasPrefix("name:") {
+            return norm
+        }
+        if norm.hasPrefix("name:") {
+            return String(norm.dropFirst("name:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return norm
+    }
+
+    nonisolated static func personKeyVariants(for raw: String) -> [String] {
+        let canon = normalizedPersonKey(raw)
+        guard !canon.isEmpty else { return [] }
+        if canon.contains("@") {
+            return [canon]
+        }
+        return [canon, "name:\(canon)"]
+    }
+
+    func canonicalPersonKey(for rawKey: String) -> String {
+        let canonInput = Self.normalizedPersonKey(rawKey)
+        guard !canonInput.isEmpty else { return "" }
+        if let record = personRecord(for: canonInput) {
+            return Self.normalizedPersonKey(record.id)
+        }
+        return canonInput
+    }
+
+    func personRecord(for rawKeyOrEmail: String) -> PersonRecord? {
+        let variants = Set(Self.personKeyVariants(for: rawKeyOrEmail))
+        guard !variants.isEmpty else { return nil }
+        for record in state.people {
+            if !variants.isDisjoint(with: Self.personKeyVariants(for: record.id)) { return record }
+            if let email = record.primaryEmail,
+               !variants.isDisjoint(with: Self.personKeyVariants(for: email)) { return record }
+            if record.aliasKeys.contains(where: { !variants.isDisjoint(with: Self.personKeyVariants(for: $0)) }) {
+                return record
+            }
+        }
+        return nil
+    }
+
+    func allPersonKeys(for rawKeyOrEmail: String) -> Set<String> {
+        let variants = Self.personKeyVariants(for: rawKeyOrEmail)
+        guard !variants.isEmpty else { return [] }
+        guard let record = personRecord(for: rawKeyOrEmail) else {
+            return Set(variants)
+        }
+        var keys = Set(Self.personKeyVariants(for: record.id))
+        if let primary = record.primaryEmail {
+            keys.formUnion(Self.personKeyVariants(for: primary))
+        }
+        for alias in record.aliasKeys {
+            keys.formUnion(Self.personKeyVariants(for: alias))
+        }
+        return keys
+    }
+
+    func dismissedPersonMergePairs() -> Set<String> {
+        Set(state.dismissedPersonMerges)
+    }
+
+    nonisolated static func canonicalMergePairKey(_ a: String, _ b: String) -> String? {
+        let lhs = normalizedPersonKey(a)
+        let rhs = normalizedPersonKey(b)
+        guard !lhs.isEmpty, !rhs.isEmpty, lhs != rhs else { return nil }
+        return lhs <= rhs ? "\(lhs)|\(rhs)" : "\(rhs)|\(lhs)"
     }
 
     /// Precedence: explicit member link > domain alias match > implicit non-generic non-own domain > nil.
@@ -1244,14 +1402,408 @@ final class OrganizationStore {
         guard !norm.isEmpty else { return }
         try ensureLoadedForWrite()
         var next = state
+        let keysToApply = allPersonKeys(for: norm)
         if hidden {
-            if !next.hiddenPeople.contains(norm) {
-                next.hiddenPeople.append(norm)
+            for k in keysToApply where !next.hiddenPeople.contains(k) {
+                next.hiddenPeople.append(k)
             }
         } else {
-            next.hiddenPeople.removeAll { $0 == norm }
+            next.hiddenPeople.removeAll { keysToApply.contains($0.lowercased()) }
         }
         try commit(next)
+    }
+
+    // MARK: - Person Merges
+
+    @discardableResult
+    func mergePeople(
+        primaryKey rawPrimaryKey: String,
+        sourceKeys rawSourceKeys: [String],
+        displayName rawDisplayName: String? = nil,
+        rejectedKeys rawRejectedKeys: [String] = [],
+        notify: Bool = true
+    ) throws -> PersonMergeResult {
+        try ensureLoadedForWrite()
+        let previousState = state
+        let primaryKey = Self.normalizedPersonKey(rawPrimaryKey)
+        guard !primaryKey.isEmpty else {
+            return PersonMergeResult(primaryKey: "", mergedKeys: [], consumedKeys: [], previousState: previousState)
+        }
+
+        let cleanedSources = rawSourceKeys
+            .map { Self.normalizedPersonKey($0) }
+            .filter { !$0.isEmpty && $0 != primaryKey }
+        let cleanedRejected = rawRejectedKeys
+            .map { Self.normalizedPersonKey($0) }
+            .filter { !$0.isEmpty }
+
+        var next = state
+        var affectedIndices: Set<Int> = []
+        var previousPeopleRecords: [PersonRecord] = []
+        var collectedKeys = Set<String>([primaryKey])
+        var collectedDisplayName = rawDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if collectedDisplayName?.isEmpty == true { collectedDisplayName = nil }
+        var primaryEmail: String? = primaryKey.contains("@") ? primaryKey : nil
+
+        let lookupKeys = Set([primaryKey] + cleanedSources)
+        for (idx, record) in next.people.enumerated() {
+            var recordNormKeys = Set<String>([Self.normalizedPersonKey(record.id)])
+            if let email = record.primaryEmail {
+                let normEmail = Self.normalizedPersonKey(email)
+                if !normEmail.isEmpty { recordNormKeys.insert(normEmail) }
+            }
+            for alias in record.aliasKeys {
+                let normAlias = Self.normalizedPersonKey(alias)
+                if !normAlias.isEmpty { recordNormKeys.insert(normAlias) }
+            }
+            recordNormKeys.remove("")
+            if !recordNormKeys.isDisjoint(with: lookupKeys) {
+                affectedIndices.insert(idx)
+                previousPeopleRecords.append(record)
+                collectedKeys.formUnion(recordNormKeys)
+                if collectedDisplayName == nil, let existingName = record.displayName, !existingName.isEmpty {
+                    collectedDisplayName = existingName
+                }
+                if primaryEmail == nil,
+                   Self.normalizedPersonKey(record.id) == primaryKey,
+                   let existingPrimary = record.primaryEmail,
+                   !existingPrimary.isEmpty {
+                    primaryEmail = Self.normalizedPersonKey(existingPrimary)
+                }
+            }
+        }
+        collectedKeys.formUnion(cleanedSources)
+        collectedKeys.remove(primaryKey)
+
+        let sortedAliases = Array(collectedKeys).sorted()
+        if let currentPrimaryEmail = primaryEmail, sortedAliases.contains(currentPrimaryEmail) {
+            primaryEmail = nil
+        }
+        let newRecord = PersonRecord(
+            id: primaryKey,
+            displayName: collectedDisplayName,
+            primaryEmail: primaryEmail,
+            aliasKeys: sortedAliases
+        )
+
+        for idx in affectedIndices.sorted(by: >) {
+            next.people.remove(at: idx)
+        }
+        next.people.append(newRecord)
+
+        let allMergedKeys = Set([primaryKey] + sortedAliases)
+
+        // Remove any prior dismissal pairs that are now explicitly merged,
+        // and persist dismissals for unchecked `rejectedKeys`.
+        var removedDismissedPairs: [String] = []
+        next.dismissedPersonMerges.removeAll { pair in
+            let parts = pair.split(separator: "|", maxSplits: 1).map { Self.normalizedPersonKey(String($0)) }
+            guard parts.count == 2 else { return false }
+            let shouldRemove = allMergedKeys.contains(parts[0]) && allMergedKeys.contains(parts[1])
+            if shouldRemove { removedDismissedPairs.append(pair) }
+            return shouldRemove
+        }
+        var addedDismissedPairs: [String] = []
+        for rejected in cleanedRejected {
+            for mergedKey in allMergedKeys {
+                if let pair = Self.canonicalMergePairKey(rejected, mergedKey),
+                   !next.dismissedPersonMerges.contains(pair) {
+                    next.dismissedPersonMerges.append(pair)
+                    addedDismissedPairs.append(pair)
+                }
+            }
+        }
+
+        // Migrate `.person` filing rules onto `primaryKey`, deduplicating collisions.
+        var hasPrimaryRule = next.rules.contains {
+            $0.kind == .person && Self.normalizedPersonKey($0.value) == primaryKey
+        }
+        var migratedRules: [FilingRule] = []
+        var migratedRulePreviousValues: [String: String] = [:]
+        var removedDuplicateRules: [FilingRule] = []
+        for var rule in next.rules {
+            if rule.kind == .person {
+                let normVal = Self.normalizedPersonKey(rule.value)
+                if normVal == primaryKey {
+                    migratedRules.append(rule)
+                    continue
+                }
+                if sortedAliases.contains(normVal) {
+                    if hasPrimaryRule {
+                        removedDuplicateRules.append(rule)
+                        continue
+                    }
+                    migratedRulePreviousValues[rule.id] = rule.value
+                    rule.value = primaryKey
+                    hasPrimaryRule = true
+                }
+            }
+            migratedRules.append(rule)
+        }
+        next.rules = migratedRules
+
+        let consumed = sortedAliases.filter { $0 != primaryKey }
+        var unhiddenKeys: [String] = []
+        let primaryVariants = Set(Self.personKeyVariants(for: primaryKey))
+        if next.hiddenPeople.allSatisfy({ !primaryVariants.contains($0.lowercased()) }) {
+            let consumedVariants = Set(consumed.flatMap { Self.personKeyVariants(for: $0) })
+            next.hiddenPeople.removeAll { item in
+                let hit = consumedVariants.contains(item.lowercased())
+                if hit { unhiddenKeys.append(item) }
+                return hit
+            }
+        }
+        try commit(next, notify: notify, bumpRevision: true)
+        let delta = PersonMergeUndoDelta(
+            primaryKey: primaryKey,
+            mergedRecord: newRecord,
+            previousPeopleRecords: previousPeopleRecords,
+            migratedRulePreviousValues: migratedRulePreviousValues,
+            removedDuplicateRules: removedDuplicateRules,
+            unhiddenKeys: unhiddenKeys,
+            addedDismissedPairs: addedDismissedPairs,
+            removedDismissedPairs: removedDismissedPairs
+        )
+        return PersonMergeResult(
+            primaryKey: primaryKey,
+            mergedKeys: Array(allMergedKeys).sorted(),
+            consumedKeys: consumed,
+            previousState: previousState,
+            undoDelta: delta
+        )
+    }
+
+    func canUndoPersonMerge(_ delta: PersonMergeUndoDelta) -> Bool {
+        state.people.contains { $0 == delta.mergedRecord }
+    }
+
+    @discardableResult
+    func undoPersonMerge(_ delta: PersonMergeUndoDelta, notify: Bool = true) throws -> Bool {
+        try ensureLoadedForWrite()
+        guard let idx = state.people.firstIndex(where: { $0 == delta.mergedRecord }) else {
+            return false
+        }
+        var next = state
+        next.people.remove(at: idx)
+        for prev in delta.previousPeopleRecords where !next.people.contains(where: { $0.id == prev.id }) {
+            next.people.append(prev)
+        }
+        let normPrimary = Self.normalizedPersonKey(delta.primaryKey)
+        for i in next.rules.indices {
+            let rid = next.rules[i].id
+            if let oldVal = delta.migratedRulePreviousValues[rid],
+               next.rules[i].kind == .person,
+               Self.normalizedPersonKey(next.rules[i].value) == normPrimary {
+                next.rules[i].value = oldVal
+            }
+        }
+        for removedRule in delta.removedDuplicateRules where !next.rules.contains(where: { $0.id == removedRule.id }) {
+            next.rules.append(removedRule)
+        }
+        for key in delta.unhiddenKeys where !next.hiddenPeople.contains(where: { $0.lowercased() == key.lowercased() }) {
+            next.hiddenPeople.append(key)
+        }
+        let addedSet = Set(delta.addedDismissedPairs)
+        next.dismissedPersonMerges.removeAll { addedSet.contains($0) }
+        for restoredPair in delta.removedDismissedPairs where !next.dismissedPersonMerges.contains(restoredPair) {
+            next.dismissedPersonMerges.append(restoredPair)
+        }
+        try commit(next, notify: notify, bumpRevision: true)
+        return true
+    }
+
+    @discardableResult
+    func reapplyPersonMerge(_ delta: PersonMergeUndoDelta, notify: Bool = true) throws -> Bool {
+        try ensureLoadedForWrite()
+        guard !state.people.contains(where: { $0 == delta.mergedRecord }) else {
+            return false
+        }
+        var next = state
+        let consumedIDs = Set(delta.previousPeopleRecords.map(\.id))
+        next.people.removeAll { consumedIDs.contains($0.id) || $0.id == delta.mergedRecord.id }
+        next.people.append(delta.mergedRecord)
+
+        let normPrimary = Self.normalizedPersonKey(delta.primaryKey)
+        for i in next.rules.indices {
+            if delta.migratedRulePreviousValues[next.rules[i].id] != nil,
+               next.rules[i].kind == .person {
+                next.rules[i].value = normPrimary
+            }
+        }
+        let removedRuleIDs = Set(delta.removedDuplicateRules.map(\.id))
+        next.rules.removeAll { removedRuleIDs.contains($0.id) }
+
+        let unhiddenSet = Set(delta.unhiddenKeys.map { $0.lowercased() })
+        next.hiddenPeople.removeAll { unhiddenSet.contains($0.lowercased()) }
+
+        for added in delta.addedDismissedPairs where !next.dismissedPersonMerges.contains(added) {
+            next.dismissedPersonMerges.append(added)
+        }
+        let removedPairs = Set(delta.removedDismissedPairs)
+        next.dismissedPersonMerges.removeAll { removedPairs.contains($0) }
+        try commit(next, notify: notify, bumpRevision: true)
+        return true
+    }
+
+    @discardableResult
+    func unmergePersonAlias(
+        primaryKey rawPrimaryKey: String,
+        aliasKey rawAliasKey: String,
+        dismissPair: Bool = true,
+        notify: Bool = true
+    ) throws -> Bool {
+        try unmergePersonAliasWithDelta(
+            primaryKey: rawPrimaryKey,
+            aliasKey: rawAliasKey,
+            dismissPair: dismissPair,
+            notify: notify
+        ).changed
+    }
+
+    func unmergePersonAliasWithDelta(
+        primaryKey rawPrimaryKey: String,
+        aliasKey rawAliasKey: String,
+        dismissPair: Bool = true,
+        notify: Bool = true
+    ) throws -> (changed: Bool, undoDelta: PersonUnmergeUndoDelta?) {
+        try ensureLoadedForWrite()
+        let primaryKey = Self.normalizedPersonKey(rawPrimaryKey)
+        let aliasKey = Self.normalizedPersonKey(rawAliasKey)
+        guard !primaryKey.isEmpty, !aliasKey.isEmpty, primaryKey != aliasKey else { return (false, nil) }
+
+        let primaryVariants = Set(Self.personKeyVariants(for: primaryKey))
+        let aliasVariants = Set(Self.personKeyVariants(for: aliasKey))
+        var next = state
+        guard let idx = next.people.firstIndex(where: { record in
+            !primaryVariants.isDisjoint(with: Self.personKeyVariants(for: record.id))
+                || (record.primaryEmail.map { !primaryVariants.isDisjoint(with: Self.personKeyVariants(for: $0)) } ?? false)
+                || record.aliasKeys.contains(where: { !primaryVariants.isDisjoint(with: Self.personKeyVariants(for: $0)) })
+        }) else {
+            return (false, nil)
+        }
+
+        let previousRecord = next.people[idx]
+        var record = previousRecord
+        let prevCount = record.aliasKeys.count
+        record.aliasKeys.removeAll { !aliasVariants.isDisjoint(with: Self.personKeyVariants(for: $0)) }
+        guard record.aliasKeys.count != prevCount else { return (false, nil) }
+        if let existingPrimary = record.primaryEmail,
+           !aliasVariants.isDisjoint(with: Self.personKeyVariants(for: existingPrimary)) {
+            record.primaryEmail = nil
+        }
+
+        if record.aliasKeys.isEmpty {
+            next.people.remove(at: idx)
+        } else {
+            next.people[idx] = record
+        }
+
+        var addedPair: String?
+        if dismissPair, let pair = Self.canonicalMergePairKey(record.id, aliasKey),
+           !next.dismissedPersonMerges.contains(pair) {
+            next.dismissedPersonMerges.append(pair)
+            addedPair = pair
+        }
+        try commit(next, notify: notify, bumpRevision: true)
+        return (true, PersonUnmergeUndoDelta(
+            primaryKey: primaryKey,
+            aliasKey: aliasKey,
+            previousRecord: previousRecord,
+            addedDismissedPair: addedPair
+        ))
+    }
+
+    @discardableResult
+    func undoUnmergePersonAlias(_ delta: PersonUnmergeUndoDelta, notify: Bool = true) throws -> Bool {
+        try ensureLoadedForWrite()
+        var next = state
+        next.people.removeAll { $0.id == delta.previousRecord.id }
+        next.people.append(delta.previousRecord)
+        if let addedPair = delta.addedDismissedPair {
+            next.dismissedPersonMerges.removeAll { $0 == addedPair }
+        }
+        try commit(next, notify: notify, bumpRevision: true)
+        return true
+    }
+
+    @discardableResult
+    func dismissPersonMerge(keys rawKeys: [String], notify: Bool = true) throws -> [String] {
+        let cleaned = rawKeys
+            .map { Self.normalizedPersonKey($0) }
+            .filter { !$0.isEmpty }
+        guard cleaned.count >= 2 else { return [] }
+        try ensureLoadedForWrite()
+        var next = state
+        var addedPairs: [String] = []
+        for i in 0..<(cleaned.count - 1) {
+            for j in (i + 1)..<cleaned.count {
+                if let pair = Self.canonicalMergePairKey(cleaned[i], cleaned[j]),
+                   !next.dismissedPersonMerges.contains(pair) {
+                    next.dismissedPersonMerges.append(pair)
+                    addedPairs.append(pair)
+                }
+            }
+        }
+        if !addedPairs.isEmpty {
+            try commit(next, notify: notify, bumpRevision: true)
+        }
+        return addedPairs
+    }
+
+    func undoDismissPersonMerge(addedPairs: [String], notify: Bool = true) throws {
+        guard !addedPairs.isEmpty else { return }
+        try ensureLoadedForWrite()
+        let removeSet = Set(addedPairs)
+        var next = state
+        next.dismissedPersonMerges.removeAll { removeSet.contains($0) }
+        try commit(next, notify: notify, bumpRevision: true)
+    }
+
+    nonisolated static func canonicalEnrollmentTarget(
+        forKey rawKey: String?,
+        displayName: String?,
+        email: String?,
+        records: [PersonRecord]
+    ) -> MeetingVoiceprintVault.CanonicalEnrollmentTarget? {
+        guard !records.isEmpty else { return nil }
+        var lookupVariants = Set<String>()
+        if let rawKey {
+            lookupVariants.formUnion(personKeyVariants(for: rawKey))
+        }
+        if let emailNorm = normalizeEmail(email) {
+            lookupVariants.formUnion(personKeyVariants(for: emailNorm))
+        }
+        if let cleanName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cleanName.isEmpty,
+           normalizeEmail(email) == nil && (rawKey?.isEmpty ?? true) {
+            lookupVariants.formUnion(personKeyVariants(for: cleanName))
+        }
+        guard !lookupVariants.isEmpty else { return nil }
+
+        guard let match = records.first(where: { record in
+            !lookupVariants.isDisjoint(with: personKeyVariants(for: record.id))
+                || (record.primaryEmail.map { !lookupVariants.isDisjoint(with: personKeyVariants(for: $0)) } ?? false)
+                || record.aliasKeys.contains(where: { !lookupVariants.isDisjoint(with: personKeyVariants(for: $0)) })
+        }) else {
+            return nil
+        }
+
+        let canonicalKey = normalizedPersonKey(match.id)
+        guard !canonicalKey.isEmpty else { return nil }
+        let isMergedRecord = !match.aliasKeys.isEmpty || !lookupVariants.contains(canonicalKey)
+        guard isMergedRecord else { return nil }
+
+        let primaryEmail = normalizeEmail(match.primaryEmail)
+            ?? ((canonicalKey.contains("@") && !canonicalKey.hasPrefix("name:")) ? canonicalKey : nil)
+        let aliasKeys = Array(Set(match.aliasKeys.map { normalizedPersonKey($0) }).filter { !$0.isEmpty && $0 != canonicalKey }).sorted()
+        let aliasEmails = Array(Set(aliasKeys.filter { $0.contains("@") && !$0.hasPrefix("name:") && $0 != primaryEmail })).sorted()
+        return MeetingVoiceprintVault.CanonicalEnrollmentTarget(
+            personKey: canonicalKey,
+            displayName: match.displayName,
+            email: primaryEmail,
+            aliasKeys: aliasKeys,
+            aliasEmails: aliasEmails
+        )
     }
 
     // MARK: - Filing Rules & Dismissals
@@ -1635,7 +2187,11 @@ final class OrganizationStore {
 
     private func commit(_ candidate: State, notify: Bool = true, bumpRevision: Bool = false) throws {
         guard candidate != state else { return }
-        let companyGraphChanged = bumpRevision || candidate.companies != state.companies || candidate.rules != state.rules
+        let companyGraphChanged = bumpRevision
+            || candidate.companies != state.companies
+            || candidate.people != state.people
+            || candidate.dismissedPersonMerges != state.dismissedPersonMerges
+            || candidate.rules != state.rules
         try persist(candidate)
         state = candidate
         if companyGraphChanged {

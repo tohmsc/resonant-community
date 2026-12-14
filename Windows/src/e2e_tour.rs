@@ -23,7 +23,7 @@ use crate::db::{
     ActionItem, Bookmark, DictationRecord, DictionaryWordRecord, FolderRecord, MeetingRecord,
     MemoRecord, Person, SmartLinkDTO,
 };
-use crate::meetings::{CompanionMode, MeetingPhase};
+use crate::meetings::{CompanionMode, InterruptedMeetingMarkerStore, MeetingPhase};
 use crate::paths::AppPaths;
 use crate::ui::windows::{
     create_indicator_window, create_webview_for_surface, eval_push, eval_reply,
@@ -62,6 +62,8 @@ enum TourAction {
     CaptureIndicatorImmediateRecording,
     CaptureIndicatorModelDownload,
     CaptureIndicatorOrbModelDownload,
+    CaptureContinueBar,
+    CaptureCompanionRejoin,
 }
 
 fn push_indicator_tour(ind: &IndicatorWindow, w: f64, h: f64, vis: &IndicatorVisualState, extra_js: Option<&str>) {
@@ -320,6 +322,16 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
             action: TourAction::CaptureIndicatorOrbModelDownload,
             wait_ms: 850,
         },
+        TourStep {
+            file_name: "live_32_meeting_continue_bar.png",
+            action: TourAction::CaptureContinueBar,
+            wait_ms: 950,
+        },
+        TourStep {
+            file_name: "live_33_companion_rejoin.png",
+            action: TourAction::CaptureCompanionRejoin,
+            wait_ms: 700,
+        },
     ];
 
     let out_dir_owned = out_dir.to_path_buf();
@@ -520,7 +532,8 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         hue: 0.6,
                                         hotkey_label: Some("Right Alt".into()),
                                         hotkey_mode: Some("hold".into()),
-                                        bottom_pill_layout: "classic".into(),
+                                        bottom_pill_layout: "glass".into(),
+                                        model_maker: "nvidia".into(),
                                         preview_text: Some("The invoice is $250 for 21 seats at 2:50 p.m.".into()),
                                         mic_name: Some("Shure MV7".into()),
                                         mic_selection: Some("automatic".into()),
@@ -535,11 +548,13 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         state: "recording".into(),
                                         mode: Some("dictation".into()),
                                         locked: Some(true),
+                                        elapsed_seconds: Some(42.0),
                                         level: 0.58,
                                         hue: 0.6,
                                         hotkey_label: Some("Right Alt".into()),
                                         hotkey_mode: Some("hold".into()),
-                                        bottom_pill_layout: "classic".into(),
+                                        bottom_pill_layout: "glass".into(),
+                                        model_maker: "nvidia".into(),
                                         preview_text: Some("Hands-free lock with fallback microphone warning".into()),
                                         mic_name: Some("Realtek Microphone Array".into()),
                                         mic_fallback: Some(true),
@@ -564,7 +579,7 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         760.0,
                                         260.0,
                                         &vis,
-                                        Some("document.getElementById('pill-mic-btn')?.click();"),
+                                        Some("document.getElementById('gp-slot').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));"),
                                     );
                                 }
                                 TourAction::CaptureIndicatorProcessing => {
@@ -575,7 +590,8 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         mode: Some("dictation".into()),
                                         level: 0.0,
                                         hue: 0.6,
-                                        bottom_pill_layout: "classic".into(),
+                                        bottom_pill_layout: "glass".into(),
+                                        model_maker: "nvidia".into(),
                                         processing_stage: Some("Refining with local LLM…".into()),
                                         mic_name: Some("Shure MV7".into()),
                                         ..Default::default()
@@ -589,7 +605,8 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         state: "done".into(),
                                         mode: Some("dictation".into()),
                                         hue: 0.6,
-                                        bottom_pill_layout: "classic".into(),
+                                        bottom_pill_layout: "glass".into(),
+                                        model_maker: "nvidia".into(),
                                         done_text: Some("Pasted".into()),
                                         ..Default::default()
                                     };
@@ -601,7 +618,8 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         style: "bottomPill".into(),
                                         state: "error".into(),
                                         mode: Some("dictation".into()),
-                                        bottom_pill_layout: "classic".into(),
+                                        bottom_pill_layout: "glass".into(),
+                                        model_maker: "nvidia".into(),
                                         error_title: Some("Microphone issue".into()),
                                         error_message: Some("No active input device found.".into()),
                                         error_action_label: Some("Choose microphone".into()),
@@ -675,7 +693,8 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         hue: 0.6,
                                         hotkey_label: Some("Right Alt".into()),
                                         hotkey_mode: Some("hold".into()),
-                                        bottom_pill_layout: "classic".into(),
+                                        bottom_pill_layout: "glass".into(),
+                                        model_maker: "nvidia".into(),
                                         preview_text: None,
                                         mic_name: None,
                                         mic_selection: Some("automatic".into()),
@@ -688,7 +707,8 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         kind: "dictation".into(),
                                         style: "bottomPill".into(),
                                         state: "idle".into(),
-                                        bottom_pill_layout: "classic".into(),
+                                        bottom_pill_layout: "glass".into(),
+                                        model_maker: "nvidia".into(),
                                         model_transfer: Some(IndicatorModelTransferState {
                                             model_name: "Parakeet Ultra".into(),
                                             status_text: "Downloading Parakeet Ultra…".into(),
@@ -720,6 +740,54 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                     };
                                     push_indicator_tour(&indicator_win, 320.0, 248.0, &vis, None);
                                 }
+                                TourAction::CaptureContinueBar => {
+                                    indicator_win.window.set_visible(false);
+                                    backdrop_win.set_visible(false);
+                                    if let Ok(mut m) = state.meeting.lock() {
+                                        m.phase = None;
+                                        m.session_id = None;
+                                        m.continuing_meeting_id = None;
+                                        m.continuing_meeting_title = None;
+                                    }
+                                    let _ = InterruptedMeetingMarkerStore::save(
+                                        &state.paths.interrupted_meeting_file(),
+                                        "meet-tour-1",
+                                        Utc::now() - ChronoDuration::minutes(8),
+                                    );
+                                    main_win.window.set_visible(true);
+                                    restore_or_focus_hwnd(main_win.window.hwnd());
+                                    eval_push(&main_win.webview, "nav.open", &json!({ "screen": "home" }));
+                                    eval_push(&main_win.webview, "meeting.changed", &serde_json::Value::Null);
+                                    let _ = main_win.webview.evaluate_script(
+                                        "setTimeout(() => document.querySelector('.mc-main')?.click(), 300);",
+                                    );
+                                }
+                                TourAction::CaptureCompanionRejoin => {
+                                    main_win.window.set_visible(false);
+                                    backdrop_win.set_visible(true);
+                                    restore_or_focus_hwnd(backdrop_win.hwnd());
+                                    if let Ok(mut m) = state.meeting.lock() {
+                                        m.phase = Some(MeetingPhase::Detecting);
+                                        m.title = Some("Windows Parity Launch Review".to_string());
+                                        m.app_name = Some("Microsoft Teams".to_string());
+                                        m.continuing_meeting_id = Some("meet-tour-1".to_string());
+                                        m.continuing_meeting_title = Some("Windows Parity Launch Review".to_string());
+                                        m.resumed_at = None;
+                                    }
+                                    position_companion_window(
+                                        &companion_win.window,
+                                        &companion_win.webview,
+                                        CompanionMode::Detect,
+                                    );
+                                    companion_win.window.set_visible(true);
+                                    restore_or_focus_hwnd(companion_win.window.hwnd());
+                                    eval_push(&companion_win.webview, "meeting.changed", &serde_json::Value::Null);
+                                    eval_push(
+                                        &companion_win.webview,
+                                        "companion.mode",
+                                        &json!({ "mode": "detect" }),
+                                    );
+                                }
                             }
                         }
                     }
@@ -730,7 +798,8 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                             let hwnd = match &step.action {
                                 TourAction::CaptureCompanionPanel
                                 | TourAction::CaptureCompanionDock
-                                | TourAction::CaptureCompanionDetect => companion_win.window.hwnd(),
+                                | TourAction::CaptureCompanionDetect
+                                | TourAction::CaptureCompanionRejoin => companion_win.window.hwnd(),
                                 TourAction::CaptureOnboarding => onboarding_win.window.hwnd(),
                                 TourAction::CaptureIndicatorPill
                                 | TourAction::CaptureIndicatorLockedMic
@@ -756,9 +825,11 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                     | TourAction::MainReloadLight
                                     | TourAction::CaptureLiveMeetingMain
                                     | TourAction::CaptureOnboarding
+                                    | TourAction::CaptureContinueBar
                             );
                             let _ = if transparent {
                                 capture_screen_around_hwnd_png(hwnd, 24, &target_png)
+                                    .or_else(|_| capture_hwnd_png(hwnd, &target_png))
                             } else {
                                 capture_hwnd_png(hwnd, &target_png)
                             };
@@ -964,6 +1035,8 @@ fn seed_tour_data(state: &AppState) -> Result<()> {
         active_jsonl_path: None,
         tags: vec!["launch".to_string()],
         enhanced_notes_engine: None,
+        calendar_event_id: None,
+        screen_scenes: Vec::new(),
     };
     state.store.insert_meeting(&meet1)?;
     let _ = state.archive.write_meeting(&meet1);

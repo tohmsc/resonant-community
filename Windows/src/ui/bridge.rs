@@ -41,8 +41,8 @@ impl From<serde_json::Error> for BridgeError {
     }
 }
 
-/// Exact 1:1 mirror of `BRIDGE_METHODS` in `WebUI/src/bridge.ts` (187 methods).
-pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
+/// Exact 1:1 mirror of `BRIDGE_METHODS` in `WebUI/src/bridge.ts` (202 methods).
+pub const SUPPORTED_BRIDGE_METHODS: [&str; 202] = [
     "home.snapshot",
     "settings.get",
     "settings.set",
@@ -89,6 +89,10 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
     "meetings.renameSpeaker",
     "meetings.regenerateNotes",
     "meetings.importAudio",
+    "meetings.captureScreenNow",
+    "meetings.screenImage",
+    "meetings.requestScreenPermission",
+    "meetings.setScreenCapturePaused",
     "templates.list",
     "templates.save",
     "templates.delete",
@@ -100,6 +104,11 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
     "mcp.check",
     "mcp.register",
     "mcp.openClient",
+    "mcp.remoteStatus",
+    "mcp.remoteConfigure",
+    "mcp.remoteRotateToken",
+    "mcp.remoteRotatePairingCode",
+    "mcp.remoteRevokeClient",
     "memo.record",
     "memo.stop",
     "commands.run",
@@ -147,6 +156,10 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
     "org.removeCompanyDomain",
     "org.undoCompanyLink",
     "org.mergeCompanies",
+    "org.mergePeople",
+    "org.undoMergePeople",
+    "org.unmergePersonAlias",
+    "org.dismissPersonMerge",
     "org.setSelf",
     "org.hideEntity",
     "org.addRule",
@@ -173,6 +186,7 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
     "window.drag",
     "window.zoom",
     "icons.domains",
+    "icons.people",
     "icons.native",
     "backup.exportLocal",
     "backup.importLocal",
@@ -199,6 +213,7 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
     "account.signOut",
     "onboarding.reopen",
     "voice.status",
+    "voice.mergeSuggestions",
     "voice.enrollStart",
     "voice.enrollSave",
     "voice.enrollCancel",
@@ -232,8 +247,8 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 187] = [
     "onboarding.finish",
 ];
 
-/// Exact 1:1 mirror of `PUSH_EVENTS` in `WebUI/src/bridge.ts` (17 events).
-pub const SUPPORTED_PUSH_EVENTS: [&str; 17] = [
+/// Exact 1:1 mirror of `PUSH_EVENTS` in `WebUI/src/bridge.ts` (20 events).
+pub const SUPPORTED_PUSH_EVENTS: [&str; 20] = [
     "feed.changed",
     "import.progress",
     "recording.changed",
@@ -242,6 +257,7 @@ pub const SUPPORTED_PUSH_EVENTS: [&str; 17] = [
     "companion.mode",
     "meeting.level",
     "mcp.changed",
+    "mcp.remoteChanged",
     "models.changed",
     "nav.open",
     "update.changed",
@@ -251,6 +267,8 @@ pub const SUPPORTED_PUSH_EVENTS: [&str; 17] = [
     "appleNotes.changed",
     "localSync.changed",
     "commands.pairing",
+    "icons.peopleChanged",
+    "voice.suggestionsChanged",
 ];
 
 /// Origin allowlist for WebView2 IPC messages matching `WebUIBridge.swift`.
@@ -424,6 +442,10 @@ pub async fn dispatch_bridge_rpc(
         | "org.removeCompanyDomain"
         | "org.undoCompanyLink"
         | "org.mergeCompanies"
+        | "org.mergePeople"
+        | "org.undoMergePeople"
+        | "org.unmergePersonAlias"
+        | "org.dismissPersonMerge"
         | "org.setSelf"
         | "org.hideEntity"
         | "org.addRule"
@@ -437,6 +459,7 @@ pub async fn dispatch_bridge_rpc(
         | "org.setHidden"
         | "ui.setSidebarPrefs"
         | "icons.domains"
+        | "icons.people"
         | "icons.native"
         | "window.drag"
         | "window.zoom"
@@ -455,6 +478,11 @@ pub async fn dispatch_bridge_rpc(
         | "mcp.check"
         | "mcp.register"
         | "mcp.openClient"
+        | "mcp.remoteStatus"
+        | "mcp.remoteConfigure"
+        | "mcp.remoteRotateToken"
+        | "mcp.remoteRotatePairingCode"
+        | "mcp.remoteRevokeClient"
         | "appleNotes.status"
         | "appleNotes.configure"
         | "appleNotes.syncAll"
@@ -539,6 +567,10 @@ pub async fn dispatch_bridge_rpc(
         | "meetings.renameSpeaker"
         | "meetings.regenerateNotes"
         | "meetings.importAudio"
+        | "meetings.captureScreenNow"
+        | "meetings.screenImage"
+        | "meetings.requestScreenPermission"
+        | "meetings.setScreenCapturePaused"
         | "templates.list"
         | "templates.save"
         | "templates.delete"
@@ -556,6 +588,7 @@ pub async fn dispatch_bridge_rpc(
         | "models.downloadSpeaker"
         | "models.ensureSpeakers"
         | "voice.status"
+        | "voice.mergeSuggestions"
         | "voice.enrollStart"
         | "voice.enrollSave"
         | "voice.enrollCancel"

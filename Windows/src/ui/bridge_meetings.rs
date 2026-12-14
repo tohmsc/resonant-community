@@ -101,15 +101,19 @@ pub async fn handle(
         }
         "meetings.record" => {
             let event_id = opt_str(params, "eventId");
+            let force_new = opt_bool(params, "forceNew").unwrap_or(false);
             let st = Arc::clone(&state);
-            let res = tokio::task::spawn_blocking(move || st.start_meeting(event_id.as_deref(), false))
-                .await
-                .map_err(|e| BridgeError::new(e.to_string()))?
-                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let res = tokio::task::spawn_blocking(move || {
+                st.start_meeting(event_id.as_deref(), false, force_new)
+            })
+            .await
+            .map_err(|e| BridgeError::new(e.to_string()))?
+            .map_err(|e| BridgeError::new(e.to_string()))?;
             Ok(res)
         }
         "meetings.joinAndRecord" => {
             let event_id = opt_str(params, "eventId");
+            let force_new = opt_bool(params, "forceNew").unwrap_or(false);
             if let Some(ref eid) = event_id {
                 if let Some(url) = state
                     .calendar
@@ -124,15 +128,23 @@ pub async fn handle(
                 let _ = open_url(&det);
             }
             let st = Arc::clone(&state);
-            let res = tokio::task::spawn_blocking(move || st.start_meeting(event_id.as_deref(), false))
+            let res = tokio::task::spawn_blocking(move || {
+                st.start_meeting(event_id.as_deref(), false, force_new)
+            })
+            .await
+            .map_err(|e| BridgeError::new(e.to_string()))?
+            .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(res)
+        }
+        "meetings.continue" => {
+            let meeting_id = req_str(params, "meetingId")?;
+            let st = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || st.continue_meeting(&meeting_id, false))
                 .await
                 .map_err(|e| BridgeError::new(e.to_string()))?
                 .map_err(|e| BridgeError::new(e.to_string()))?;
             Ok(res)
         }
-        "meetings.continue" => Err(BridgeError::new(
-            "Continuing a meeting recording is not yet supported on Windows.",
-        )),
         "meetings.stop" => {
             let st = Arc::clone(&state);
             let res = tokio::task::spawn_blocking(move || st.stop_meeting())
@@ -193,10 +205,12 @@ pub async fn handle(
         "meetings.startRoom" => {
             let event_id = opt_str(params, "eventId");
             let st = Arc::clone(&state);
-            let res = tokio::task::spawn_blocking(move || st.start_meeting(event_id.as_deref(), true))
-                .await
-                .map_err(|e| BridgeError::new(e.to_string()))?
-                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let res = tokio::task::spawn_blocking(move || {
+                st.start_meeting(event_id.as_deref(), true, false)
+            })
+            .await
+            .map_err(|e| BridgeError::new(e.to_string()))?
+            .map_err(|e| BridgeError::new(e.to_string()))?;
             Ok(res)
         }
         "meetings.pause" => {
@@ -263,6 +277,7 @@ pub async fn handle(
                 false
             };
             if ok {
+                state.autosave_active_meeting();
                 state.push("meeting.changed", Value::Null);
             }
             Ok(json!({ "ok": ok }))
@@ -306,11 +321,18 @@ pub async fn handle(
                 .get_meeting(&id)?
                 .ok_or_else(|| BridgeError::new("Meeting not found"))?;
             let mut detail = rec.to_detail();
+            let autofile_meta = state.store.list_meeting_autofile_meta().unwrap_or_default();
+            detail.filed_reason = autofile_meta
+                .get(&id)
+                .and_then(|meta| meta.filed_reason.clone());
             detail.is_enhancing_notes = state
                 .enhancing_meeting_ids
                 .lock()
                 .map(|s| s.contains(&id))
                 .unwrap_or(false);
+            detail.can_continue = rec.active_jsonl_path.is_none()
+                && !state.is_meeting_recording_or_processing(&id);
+            state.enrich_meeting_detail(&mut detail);
             Ok(serde_json::to_value(detail)?)
         }
         "meetings.openInCalendar" => {
@@ -405,6 +427,9 @@ pub async fn handle(
                 .lock()
                 .map(|mut m| m.update_notes(session.as_deref(), text))
                 .unwrap_or(false);
+            if ok {
+                state.autosave_active_meeting();
+            }
             Ok(json!({ "ok": ok }))
         }
         "meetings.fileSaved" => {
@@ -473,6 +498,7 @@ pub async fn handle(
             if let Some(pinned) = opt_bool(params, "pinned") {
                 rec.pinned = pinned;
             }
+            let previous_folder = rec.folder_id.clone();
             if let Some(v) = params.get("folderId") {
                 let fid = v.as_str().filter(|s| !s.is_empty()).map(String::from);
                 if let Some(ref f) = fid {
@@ -485,10 +511,18 @@ pub async fn handle(
                 rec.folder_id = fid;
             }
             state.store.insert_meeting(&rec)?;
+            if rec.folder_id != previous_folder {
+                // Chosen by hand, so no rule and no undo may move it again.
+                state
+                    .store
+                    .set_manual_meeting_folder(&id, rec.folder_id.as_deref())?;
+            }
             let _ = state.archive.write_meeting(&rec);
             state.memory.index_meeting(&rec);
             state.push("feed.changed", Value::Null);
-            Ok(serde_json::to_value(rec.to_detail())?)
+            let mut detail = rec.to_detail();
+            state.enrich_meeting_detail(&mut detail);
+            Ok(serde_json::to_value(detail)?)
         }
         "meetings.toggleActionItem" => {
             let id = req_str(params, "id")?;
@@ -501,6 +535,9 @@ pub async fn handle(
             let done_override = opt_bool(params, "done");
 
             let mut matched = false;
+            let mut toggled_text = text.clone();
+            let mut toggled_owner = opt_str(params, "owner");
+            let mut toggled_done = done_override.unwrap_or(true);
             for ai in &mut rec.action_items {
                 let id_match = item_id
                     .as_deref()
@@ -508,6 +545,9 @@ pub async fn handle(
                     .unwrap_or(false);
                 if id_match || ai.text == text {
                     ai.done = done_override.unwrap_or(!ai.done);
+                    toggled_text = ai.text.clone();
+                    toggled_owner = ai.owner.clone();
+                    toggled_done = ai.done;
                     matched = true;
                     break;
                 }
@@ -516,16 +556,28 @@ pub async fn handle(
                 rec.action_items.push(ActionItem {
                     id: item_id.or_else(|| Some(Uuid::new_v4().to_string())),
                     text,
-                    owner: opt_str(params, "owner"),
+                    owner: toggled_owner.clone(),
                     due: opt_str(params, "due"),
-                    done: done_override.unwrap_or(true),
+                    done: toggled_done,
                     seconds: params.get("seconds").and_then(Value::as_f64),
                 });
+            }
+            if let Some(ref md) = rec.enhanced_notes {
+                if let Some(updated_md) = crate::app_state::set_markdown_checklist_state(
+                    md,
+                    &toggled_text,
+                    toggled_owner.as_deref(),
+                    toggled_done,
+                ) {
+                    rec.enhanced_notes = Some(updated_md);
+                }
             }
             state.store.insert_meeting(&rec)?;
             let _ = state.archive.write_meeting(&rec);
             state.memory.index_meeting(&rec);
-            Ok(serde_json::to_value(rec.to_detail())?)
+            let mut detail = rec.to_detail();
+            state.enrich_meeting_detail(&mut detail);
+            Ok(serde_json::to_value(detail)?)
         }
         "meetings.renameSpeaker" => {
             let id = req_str(params, "id")?;
@@ -544,7 +596,9 @@ pub async fn handle(
             state.store.insert_meeting(&rec)?;
             let _ = state.archive.write_meeting(&rec);
             state.memory.index_meeting(&rec);
-            Ok(serde_json::to_value(rec.to_detail())?)
+            let mut detail = rec.to_detail();
+            state.enrich_meeting_detail(&mut detail);
+            Ok(serde_json::to_value(detail)?)
         }
         "meetings.regenerateNotes" => {
             let id = req_str(params, "id")?;
@@ -593,20 +647,26 @@ pub async fn handle(
                 id: id.clone(),
             };
             let synth = state
-                .synthesize_meeting_notes_async(
+                .synthesize_meeting_notes_async_with_screens(
                     &rec.title,
                     &lines,
                     rec.user_notes.as_deref().unwrap_or(""),
                     &tpl,
                     MeetingSummaryStyle::from_wire(&s.meeting_summary_style),
+                    &rec.screen_scenes,
                 )
                 .await;
+            let (merged_items, synced_notes) =
+                crate::app_state::merge_action_items_preserving_completion(
+                    &rec.action_items,
+                    synth.action_items,
+                    &synth.enhanced_notes,
+                );
             rec.template_id = Some(tpl.id);
             rec.summary = Some(synth.summary);
-            rec.enhanced_notes = Some(synth.enhanced_notes);
+            rec.enhanced_notes = Some(synced_notes);
             rec.enhanced_notes_engine = synth.engine_name;
-            rec.action_items = synth
-                .action_items
+            rec.action_items = merged_items
                 .into_iter()
                 .map(|a| ActionItem {
                     id: Some(a.id),
@@ -620,7 +680,8 @@ pub async fn handle(
             state.store.insert_meeting(&rec)?;
             let _ = state.archive.write_meeting(&rec);
             state.memory.index_meeting(&rec);
-            let detail = rec.to_detail();
+            let mut detail = rec.to_detail();
+            state.enrich_meeting_detail(&mut detail);
             drop(_enhancing_guard);
             Ok(serde_json::to_value(detail)?)
         }
@@ -745,9 +806,11 @@ pub async fn handle(
                     .ok()
                     .flatten()
                     .unwrap_or_default();
+                let mut detail = meeting.to_detail();
+                state.enrich_meeting_detail(&mut detail);
                 let payload = json!({
                     "event": prev.event,
-                    "meeting": meeting.to_detail(),
+                    "meeting": detail,
                     "retriedFromDeliveryId": prev.id,
                     "timestamp": Utc::now().to_rfc3339(),
                 });
@@ -773,6 +836,42 @@ pub async fn handle(
             let _keep: HashMap<String, String> = HashMap::new();
             let list = state.store.list_webhook_deliveries(Some(50))?;
             Ok(serde_json::to_value(list)?)
+        }
+        "meetings.captureScreenNow" => {
+            let label = opt_str(params, "label");
+            let res = std::sync::Arc::clone(&state)
+                .capture_meeting_screen_now(label)
+                .await
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(res)
+        }
+        "meetings.screenImage" => {
+            use base64::Engine as _;
+            let meeting_id = req_str(params, "meetingId")?;
+            let scene_id = req_str(params, "sceneId")?;
+            let path = state
+                .paths
+                .meeting_screen_scene_file(&meeting_id, &scene_id)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let data_url = if path.exists() {
+                std::fs::read(&path).ok().map(|bytes| {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    format!("data:image/png;base64,{encoded}")
+                })
+            } else {
+                None
+            };
+            Ok(json!({ "dataUrl": data_url }))
+        }
+        "meetings.requestScreenPermission" => Ok(json!({ "authorized": true })),
+        "meetings.setScreenCapturePaused" => {
+            let paused = opt_bool(params, "paused")
+                .ok_or_else(|| BridgeError::new("Malformed parameters"))?;
+            if let Ok(mut m) = state.meeting.lock() {
+                m.screen_capture_paused = paused;
+            }
+            state.push("meeting.changed", Value::Null);
+            Ok(json!({ "ok": true, "paused": paused }))
         }
         _ => Err(BridgeError::new("Unhandled meetings bridge method")),
     }

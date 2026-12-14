@@ -883,6 +883,8 @@ mod tests {
             active_jsonl_path: None,
             tags: vec![],
             enhanced_notes_engine: None,
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
         }];
 
         let today = build_insights_snapshot(&dictations, &memos, &meetings, InsightsTimeRange::Today, now);

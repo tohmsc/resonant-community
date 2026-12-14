@@ -334,6 +334,43 @@ enum MeetingTranscriptSupport {
             text = candidate
         }
 
+        // Strip trailing `(due ...)` / `(by ...)` / `(before ...)` / `(until ...)` / `(Owner: ...)` metadata.
+        if text.hasSuffix(")"),
+           let openIdx = text.lastIndex(of: "(") {
+            let prefix = String(text[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let inner = String(text[text.index(after: openIdx)..<text.index(before: text.endIndex)])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let innerLower = inner.lowercased()
+            let isDueOrOwnerTag = innerLower.hasPrefix("due ")
+                || innerLower.hasPrefix("due:")
+                || innerLower.hasPrefix("by ")
+                || innerLower.hasPrefix("before ")
+                || innerLower.hasPrefix("until ")
+                || innerLower.contains("owner:")
+            if !prefix.isEmpty && isDueOrOwnerTag {
+                for part in inner.components(separatedBy: CharacterSet(charactersIn: "·,;")) {
+                    let piece = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let pieceLower = piece.lowercased()
+                    if pieceLower.hasPrefix("owner:") {
+                        let rawOwner = String(piece.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !rawOwner.isEmpty { rawSegments.insert(rawOwner, at: 0) }
+                    } else if let normalizedDue = MeetingActionItemExtractor.normalizeDueDate(piece) {
+                        rawSegments.append(normalizedDue)
+                    } else if !piece.isEmpty {
+                        rawSegments.append(piece)
+                    }
+                }
+                text = prefix
+            }
+        }
+
+        // Peel leading `**Owner** — `, `Owner — `, `**Owner**: `, `Owner: ` when owner is plausible.
+        let leadingOwner = MeetingActionItemExtractor.peelLeadingOwnerPrefix(from: text, knownNames: [])
+        if let owner = leadingOwner.owner {
+            rawSegments.insert(owner, at: 0)
+            text = leadingOwner.body
+        }
+
         let cleanedText = text
             .replacingOccurrences(of: "**", with: "")
             .replacingOccurrences(of: "__", with: "")
@@ -632,21 +669,41 @@ enum MeetingVoiceprintEnrollmentHelper {
 
             let clusters = vault.loadMeetingClusterEmbeddings(meetingID: meetingID) ?? []
             let clusterByKey = Dictionary(uniqueKeysWithValues: clusters.map { ($0.storageKey, $0) })
+            let orgPeopleRecords = await MainActor.run { OrganizationStore.shared.state.people }
 
             var didMutateVault = false
             for item in changedAliases {
                 let cluster = clusterByKey[item.storageKey]
+                let prevEmail = item.previousName.flatMap { resolvedEmail(for: $0) }
+                let prevTarget = item.previousName.flatMap {
+                    OrganizationStore.canonicalEnrollmentTarget(
+                        forKey: prevEmail,
+                        displayName: $0,
+                        email: prevEmail,
+                        records: orgPeopleRecords
+                    )
+                }
                 let effectiveNewName = isLearningEnabled ? item.newName : nil
                 let effectiveNewEmail = effectiveNewName.flatMap { resolvedEmail(for: $0) }
+                let newTarget = effectiveNewName.flatMap {
+                    OrganizationStore.canonicalEnrollmentTarget(
+                        forKey: effectiveNewEmail,
+                        displayName: $0,
+                        email: effectiveNewEmail,
+                        records: orgPeopleRecords
+                    )
+                }
                 if (try? vault.replaceMeetingContribution(
                     meetingID: meetingID,
                     previousDisplayName: item.previousName,
-                    previousEmail: item.previousName.flatMap { resolvedEmail(for: $0) },
+                    previousEmail: prevEmail,
                     newDisplayName: effectiveNewName,
                     newEmail: effectiveNewEmail,
                     embedding: cluster?.embedding,
                     speechSeconds: cluster?.cleanSpeechSeconds ?? 0,
-                    expectedClearGeneration: clearGeneration
+                    expectedClearGeneration: clearGeneration,
+                    previousCanonicalTarget: prevTarget,
+                    newCanonicalTarget: newTarget
                 )) == true {
                     didMutateVault = true
                 }

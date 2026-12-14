@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Default local dictation speech model ID on Windows.
-pub const DEFAULT_DICTATION_MODEL_ID: &str = "parakeet-tdt-0.6b-v3";
+pub const DEFAULT_DICTATION_MODEL_ID: &str = "cohere-transcribe-2-nano-q8";
 /// Default meeting transcription backend ID on Windows.
-pub const DEFAULT_MEETING_BACKEND_ID: &str = "parakeet";
+pub const DEFAULT_MEETING_BACKEND_ID: &str = "cohere2Nano";
 
 /// Which ONNX inference engine runs a cataloged dictation/meeting model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,8 +176,8 @@ pub struct VoiceProfileStatusDTO {
 
 // Language tables matching Swift adapters & WebUI/src/modelCatalog.ts.
 const PARAKEET_V3_LANGS: &[&str] = &[
-    "be", "bg", "bs", "cs", "de", "en", "es", "fr", "hr", "it", "pl", "pt", "ro", "ru", "sk",
-    "sl", "sr", "uk",
+    "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv",
+    "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
 ];
 const NEMOTRON_UNIFIED_LANGS: &[&str] = &[
     "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv",
@@ -186,10 +186,6 @@ const NEMOTRON_UNIFIED_LANGS: &[&str] = &[
 const ENGLISH_ONLY: &[&str] = &["en"];
 const COHERE_LANGS: &[&str] = &[
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
-];
-const QWEN3_LANGS: &[&str] = &[
-    "ar", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fil", "fr", "hi", "hu", "id", "it",
-    "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi", "yue", "zh",
 ];
 
 /// Returns the default local directory where Resonant stores downloaded ONNX models on Windows.
@@ -442,13 +438,13 @@ pub fn dictation_model_catalog() -> Vec<DictationModelSpec> {
         DictationModelSpec {
             id: "qwen3-asr-0.6b",
             display_name: "Qwen3 ASR",
-            description: "30 languages · local ONNX fallback via Parakeet v3 on Windows · ~670 MB",
+            description: "25 European languages · local ONNX fallback via Parakeet v3 on Windows · ~670 MB",
             size_bytes: 670_000_000,
             model_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx",
             maker: "qwen",
             engine: SttEngineKind::Qwen3Fallback,
             supports_auto_language: true,
-            supported_languages: QWEN3_LANGS,
+            supported_languages: PARAKEET_V3_LANGS,
             // Shares the Parakeet TDT v3 ONNX artifacts on Windows until a dedicated Qwen3 ONNX runtime lands.
             files: vec![
                 ModelFileSpec {
@@ -569,7 +565,7 @@ pub fn meeting_backend_catalog() -> Vec<MeetingBackendSpec> {
             display_name: "Parakeet v3",
             description: "Best latency (~5 s captions). Shares weights with dictation.",
             size_label: "~670 MB",
-            is_default: true,
+            is_default: false,
             shares_memory: true,
             shared_dictation_model_id: Some("parakeet-tdt-0.6b-v3"),
             unavailable_reason: None,
@@ -606,7 +602,7 @@ pub fn meeting_backend_catalog() -> Vec<MeetingBackendSpec> {
         MeetingBackendSpec {
             id: "qwen3",
             display_name: "Qwen3 ASR",
-            description: "30 languages with strong multilingual accuracy (~7 s caption lag).",
+            description: "25 European languages via local Parakeet v3 fallback on Windows (~7 s caption lag).",
             size_label: "~670 MB",
             is_default: false,
             shares_memory: false,
@@ -634,8 +630,8 @@ pub fn meeting_backend_catalog() -> Vec<MeetingBackendSpec> {
             display_name: "Cohere Transcribe 2 Nano",
             description: "Fast 450M multilingual model with auto-detect and word timings across 14 languages.",
             size_label: "~530 MB",
-            is_default: false,
-            shares_memory: false,
+            is_default: true,
+            shares_memory: true,
             shared_dictation_model_id: Some("cohere-transcribe-2-nano-q8"),
             unavailable_reason: None,
             note: None,
@@ -988,5 +984,46 @@ mod tests {
         assert_eq!(v["isActive"], true);
         assert_eq!(v["supportedLanguageCount"], 18);
         assert_eq!(v["supportsAutoLanguage"], true);
+    }
+
+    #[test]
+    fn default_dictation_model_is_cohere2_nano() {
+        assert_eq!(DEFAULT_DICTATION_MODEL_ID, "cohere-transcribe-2-nano-q8");
+        assert!(dictation_model_spec(DEFAULT_DICTATION_MODEL_ID).is_some());
+        assert_eq!(DEFAULT_MEETING_BACKEND_ID, "cohere2Nano");
+        let meeting = meeting_backend_spec(DEFAULT_MEETING_BACKEND_ID).unwrap();
+        assert!(meeting.is_default);
+        assert!(meeting.shares_memory);
+        assert_eq!(
+            meeting.shared_dictation_model_id,
+            Some(DEFAULT_DICTATION_MODEL_ID)
+        );
+        assert!(!meeting_backend_spec("parakeet").unwrap().is_default);
+    }
+
+    #[test]
+    fn parakeet_v3_and_ultra_support_all_25_european_languages_including_dutch() {
+        for id in ["parakeet-tdt-0.6b-v3", "parakeet-ultra-0.6b"] {
+            let spec = dictation_model_spec(id).unwrap();
+            assert_eq!(spec.supported_languages.len(), 25, "{id}");
+            assert_eq!(spec.supported_languages, NEMOTRON_UNIFIED_LANGS, "{id}");
+            for code in ["nl", "en", "da", "el", "et", "fi", "hu", "lt", "lv", "mt", "sv"] {
+                assert!(
+                    spec.supported_languages.contains(&code),
+                    "{id} should support {code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_qwen3_fallback_reports_parakeet_v3_languages() {
+        let qwen = dictation_model_spec("qwen3-asr-0.6b").unwrap();
+        assert_eq!(qwen.supported_languages, PARAKEET_V3_LANGS);
+        assert_eq!(qwen.supported_languages.len(), 25);
+        assert!(qwen.supported_languages.contains(&"nl"));
+        assert!(qwen.supported_languages.contains(&"et"));
+        assert!(!qwen.supported_languages.contains(&"ja"));
+        assert!(!qwen.supported_languages.contains(&"zh"));
     }
 }

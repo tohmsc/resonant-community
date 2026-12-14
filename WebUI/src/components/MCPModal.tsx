@@ -6,6 +6,7 @@ import { call, onPush, type ClientLaunchResult, type MCPCheck, type MCPClientSta
 import { AppLogo } from "./AppLogo";
 import { Icons } from "./Icons";
 import { BotLogo, botPng } from "./BrandLogos";
+import { MCPRemoteSection } from "./MCPRemoteSection";
 import "../screens.css";
 import "./mcp-extra.css";
 import { thisDevice } from "../platform";
@@ -316,6 +317,8 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
         </div>
       )}
 
+      <MCPRemoteSection active={active} />
+
       <details className="mcp-manual">
         <summary className="mcp-link">Manual setup</summary>
         <div className="mcp-manual-body">
@@ -416,7 +419,7 @@ export function MCPModal({ open, onOpenChange }: { open: boolean; onOpenChange: 
             <div>
               <Dialog.Title className="h2 sm">Connect AI apps (MCP)</Dialog.Title>
               <Dialog.Description className="mcp-sub">
-                Let AI apps search your Resonant vault over a local connection. Anything an app reads may be sent to its AI servers.
+                Let AI apps search your Resonant vault over a local connection or a remote HTTPS URL for cloud agents. Anything an app reads may be sent to its AI servers.
               </Dialog.Description>
             </div>
             <Dialog.Close className="btn g sm icon" aria-label="Close">

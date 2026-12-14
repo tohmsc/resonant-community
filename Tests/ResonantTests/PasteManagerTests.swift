@@ -408,6 +408,324 @@ final class PasteManagerTests: XCTestCase {
         XCTAssertEqual(secureManager.lastDeliveryFailure, .secureInputActive)
     }
 
+    @MainActor
+    func testPasteShortcutAbortsAfterModifierWaitWhenOfficeFocusedFieldLost() async {
+        let probe = DispatchProbe()
+        probe.blockingFlags = .maskShift
+        var hasCurrentField = true
+        probe.duringSleep = { [weak probe] in
+            guard let probe else { return }
+            probe.blockingFlags = []
+            hasCurrentField = false
+        }
+        let manager = probe.manager()
+        let posted = await manager.simulateCmdV(
+            expectedTargetApplication: nil,
+            targetActivatedDuringDelivery: false,
+            selectionRestoredDuringDelivery: false,
+            preDispatchCheck: { [weak probe] in
+                probe?.events.append("preDispatch")
+                return SelectionReplacementSafety.focusedFieldStillMatchesCapturedTarget(
+                    hasCurrentField: hasCurrentField,
+                    hasCapturedField: true,
+                    fieldsEqual: hasCurrentField
+                )
+            }
+        )
+        XCTAssertFalse(posted)
+        XCTAssertFalse(probe.events.contains("post"))
+        XCTAssertEqual(
+            probe.events,
+            ["target", "secure", "modifiers", "sleep 50ms", "modifiers", "target", "secure", "preDispatch"]
+        )
+        XCTAssertEqual(manager.lastDeliveryFailure, .destinationChanged)
+    }
+
+    @MainActor
+    func testDirectTypingAbortsAfterModifierWaitWhenOfficeFocusedFieldLostOrChanged() async {
+        for (lostFocus, changedField) in [(true, false), (false, true)] {
+            let probe = DispatchProbe()
+            probe.blockingFlags = .maskShift
+            var hasCurrentField = true
+            var fieldsEqual = true
+            probe.duringSleep = { [weak probe] in
+                guard let probe else { return }
+                probe.blockingFlags = []
+                if lostFocus { hasCurrentField = false }
+                if changedField { fieldsEqual = false }
+            }
+            let manager = probe.manager()
+            var postedChunks: [String] = []
+            manager.directTypingHooks = .init(
+                sleep: { _ in },
+                postChunk: { postedChunks.append($0) }
+            )
+            let typed = await manager.typeText(
+                "Replacement",
+                bundleID: "com.microsoft.Word",
+                targetApplication: nil,
+                preDispatchCheck: { [weak probe] in
+                    probe?.events.append("preDispatch")
+                    return SelectionReplacementSafety.focusedFieldStillMatchesCapturedTarget(
+                        hasCurrentField: hasCurrentField,
+                        hasCapturedField: true,
+                        fieldsEqual: fieldsEqual
+                    )
+                }
+            )
+            XCTAssertFalse(typed)
+            XCTAssertTrue(postedChunks.isEmpty)
+            XCTAssertEqual(
+                probe.events,
+                ["secure", "modifiers", "sleep 50ms", "modifiers", "target", "target", "secure", "preDispatch"]
+            )
+            XCTAssertEqual(manager.lastDeliveryFailure, .destinationChanged)
+        }
+    }
+
+    @MainActor
+    func testDirectTypingStopsBetweenChunksWhenOfficeFocusedFieldIsLost() async {
+        let probe = DispatchProbe()
+        let manager = probe.manager()
+        var hasCurrentField = true
+        var postedChunks: [String] = []
+        manager.directTypingHooks = .init(
+            sleep: { _ in hasCurrentField = false },
+            postChunk: { postedChunks.append($0) }
+        )
+        let typed = await manager.typeText(
+            "First twenty chars!!Second chunk",
+            bundleID: "com.microsoft.Word",
+            targetApplication: nil,
+            preDispatchCheck: { [weak probe] in
+                probe?.events.append("preDispatch")
+                return true
+            },
+            interChunkFocusCheck: { [weak probe] in
+                probe?.events.append("interChunk")
+                return SelectionReplacementSafety.focusedFieldStillMatchesCapturedTarget(
+                    hasCurrentField: hasCurrentField,
+                    hasCapturedField: true,
+                    fieldsEqual: hasCurrentField
+                )
+            }
+        )
+        XCTAssertFalse(typed)
+        XCTAssertEqual(postedChunks, ["First twenty chars!!"])
+        XCTAssertEqual(manager.lastDeliveryFailure, .partialDelivery)
+        XCTAssertEqual(
+            probe.events,
+            ["secure", "modifiers", "target", "target", "secure", "preDispatch", "target", "interChunk"]
+        )
+    }
+
+    @MainActor
+    func testDirectTypingStopsBetweenChunksOnPhysicalClickEvenWhenFocusedFieldUnchanged() async {
+        let probe = DispatchProbe()
+        let manager = probe.manager()
+        var sawClick = false
+        var postedChunks: [String] = []
+        manager.directTypingHooks = .init(
+            sleep: { _ in sawClick = true },
+            postChunk: { postedChunks.append($0) },
+            sawUserActivity: { sawClick }
+        )
+        let typed = await manager.typeText(
+            "First twenty chars!!Second chunk",
+            bundleID: "com.microsoft.Word",
+            targetApplication: nil,
+            preDispatchCheck: { [weak probe] in
+                probe?.events.append("preDispatch")
+                return true
+            },
+            interChunkFocusCheck: { [weak probe] in
+                probe?.events.append("interChunk")
+                return SelectionReplacementSafety.focusedFieldStillMatchesCapturedTarget(
+                    hasCurrentField: true,
+                    hasCapturedField: true,
+                    fieldsEqual: true
+                )
+            }
+        )
+        XCTAssertFalse(typed)
+        XCTAssertEqual(postedChunks, ["First twenty chars!!"])
+        XCTAssertEqual(manager.lastDeliveryFailure, .partialDelivery)
+        XCTAssertEqual(
+            probe.events,
+            ["secure", "modifiers", "target", "target", "secure", "preDispatch", "target", "interChunk"]
+        )
+    }
+
+    func testIsOwnSyntheticDirectTypingEventIgnoresOnlyTaggedKeyDown() {
+        XCTAssertTrue(
+            PasteManager.isOwnSyntheticDirectTypingEvent(
+                eventType: .keyDown,
+                cgEventUserData: PasteManager.syntheticDirectTypingEventUserData
+            )
+        )
+        XCTAssertFalse(
+            PasteManager.isOwnSyntheticDirectTypingEvent(
+                eventType: .keyDown,
+                cgEventUserData: 0
+            )
+        )
+        XCTAssertFalse(
+            PasteManager.isOwnSyntheticDirectTypingEvent(
+                eventType: .keyDown,
+                cgEventUserData: nil
+            )
+        )
+        XCTAssertFalse(
+            PasteManager.isOwnSyntheticDirectTypingEvent(
+                eventType: .leftMouseDown,
+                cgEventUserData: PasteManager.syntheticDirectTypingEventUserData
+            )
+        )
+        XCTAssertFalse(
+            PasteManager.isOwnSyntheticDirectTypingEvent(
+                eventType: .rightMouseDown,
+                cgEventUserData: PasteManager.syntheticDirectTypingEventUserData
+            )
+        )
+    }
+
+    @MainActor
+    func testDeliverWithOutcomeUsesDeliveryTargetWordContextWhenCallerOmitsTitleAndURL() async {
+        let wordTarget = PasteManager.DeliveryTarget(
+            application: NSRunningApplication.current,
+            window: nil,
+            field: nil,
+            focus: .editable,
+            windowTitle: "Proposal.docx - Microsoft Word - Google Chrome",
+            browserURL: "https://word.cloud.microsoft/"
+        )
+        let manager = PasteManager(pasteOperation: { text, _ in
+            PasteManager.DeliveryOutcome(
+                delivered: true,
+                receipt: nil,
+                requestedText: text,
+                effectiveInsertedText: text
+            )
+        })
+        let outcome = await manager.deliverWithOutcome(
+            text: "Reply text",
+            copyToClipboard: false,
+            autoPaste: true,
+            autoSend: false,
+            captureReceipt: false,
+            targetApplication: nil,
+            windowTitle: nil,
+            browserURL: nil,
+            deliveryTarget: wordTarget
+        )
+        XCTAssertTrue(outcome.delivered)
+        XCTAssertEqual(manager.lastDeliveryTargetProfile?.kind, .microsoftOfficeApp)
+        XCTAssertTrue(manager.lastDeliveryTargetProfile?.bypassesAXValueInsertion ?? false)
+
+        let titleOnlyWordTarget = PasteManager.DeliveryTarget(
+            application: nil,
+            window: nil,
+            field: nil,
+            focus: .editable,
+            windowTitle: "Proposal.docx - Microsoft Word - Google Chrome",
+            browserURL: nil
+        )
+        let resolvedTitleOnly = PasteManager.resolvedTargetProfile(
+            bundleID: "com.google.Chrome",
+            windowTitle: nil,
+            browserURL: nil,
+            deliveryTarget: titleOnlyWordTarget
+        )
+        XCTAssertEqual(resolvedTitleOnly.kind, .microsoftOfficeApp)
+        XCTAssertTrue(resolvedTitleOnly.bypassesAXValueInsertion)
+
+        let resolvedExplicitCaller = PasteManager.resolvedTargetProfile(
+            bundleID: "com.google.Chrome",
+            windowTitle: "GitHub - Google Chrome",
+            browserURL: "https://github.com/org/repo",
+            deliveryTarget: wordTarget
+        )
+        XCTAssertEqual(resolvedExplicitCaller.kind, .unknown)
+        XCTAssertFalse(resolvedExplicitCaller.bypassesAXValueInsertion)
+    }
+
+    func testSyntheticDirectTypingEventSourcePermitsLocalInputWithoutSuppression() throws {
+        let source = try XCTUnwrap(PasteManager.syntheticDirectTypingEventSource())
+        XCTAssertEqual(source.localEventsSuppressionInterval, 0, accuracy: 0.0001)
+        let filter = source.getLocalEventsFilterDuringSuppressionState(.eventSuppressionStateSuppressionInterval)
+        XCTAssertTrue(filter.contains(.permitLocalMouseEvents))
+        XCTAssertTrue(filter.contains(.permitLocalKeyboardEvents))
+    }
+
+    @MainActor
+    func testOfficeRewriteWithTrailingNewlineDispatchesWhenMarkerMatchesAndBlocksWhenMarkerChanges() async throws {
+        let resolved = DictationManager.resolvedSelection(
+            liveText: "Quarterly results\n",
+            liveRange: SelectionRange(location: 0, length: 18),
+            fallbackText: nil,
+            fallbackRange: nil
+        )
+        let expectedSelectedText = try XCTUnwrap(resolved.rawSelectedText)
+        XCTAssertEqual(resolved.selectedText, "Quarterly results")
+        XCTAssertEqual(expectedSelectedText, "Quarterly results\n")
+        XCTAssertTrue(
+            SelectionReplacementSafety.requiresLiveSelectionCheckBeforeKeyboardDispatch(
+                targetKind: .microsoftOfficeApp,
+                bypassesAXValueInsertion: true,
+                isSelectionTransform: true,
+                expectedSelectedText: expectedSelectedText
+            )
+        )
+
+        let matchingProbe = DispatchProbe()
+        let matchingManager = matchingProbe.manager()
+        let dispatched = await matchingManager.simulateCmdV(
+            expectedTargetApplication: nil,
+            targetActivatedDuringDelivery: false,
+            selectionRestoredDuringDelivery: false,
+            preDispatchCheck: { [weak matchingProbe] in
+                matchingProbe?.events.append("preDispatch")
+                return SelectionReplacementSafety.liveSelectionMatches(
+                    liveSelectedText: "Quarterly results\n",
+                    expectedSelectedText: expectedSelectedText,
+                    selectionIdentityMatches: true
+                )
+            }
+        )
+        XCTAssertTrue(dispatched)
+        XCTAssertTrue(matchingProbe.events.contains("post"))
+
+        let blockedProbe = DispatchProbe()
+        let blockedManager = blockedProbe.manager()
+        let blocked = await blockedManager.simulateCmdV(
+            expectedTargetApplication: nil,
+            targetActivatedDuringDelivery: false,
+            selectionRestoredDuringDelivery: false,
+            preDispatchCheck: { [weak blockedProbe] in
+                blockedProbe?.events.append("preDispatch")
+                return SelectionReplacementSafety.liveSelectionMatches(
+                    liveSelectedText: "Quarterly results\n",
+                    expectedSelectedText: expectedSelectedText,
+                    selectionIdentityMatches: false
+                )
+            }
+        )
+        XCTAssertFalse(blocked)
+        XCTAssertFalse(blockedProbe.events.contains("post"))
+        XCTAssertEqual(blockedManager.lastDeliveryFailure, .destinationChanged)
+        XCTAssertEqual(
+            SelectionReplacementSafety.postEditAction(
+                targetKind: .microsoftOfficeApp,
+                bypassesAXValueInsertion: true,
+                liveFocusedFieldMatchesTarget: true,
+                liveSelectedText: nil,
+                originalText: expectedSelectedText,
+                replacedText: "Q3 results"
+            ),
+            .copyOriginal
+        )
+    }
+
     // MARK: AX attempt → keyboard fallback
 
     /// Runs the AX write against a described field, then the ⌘V step of the
@@ -944,6 +1262,22 @@ final class PasteManagerTests: XCTestCase {
             Sent with Resonant
             """
         )
+    }
+
+    @MainActor
+    func testCopyPlainTextPreservesLiteralMarkdownLinksAndTrailingNewline() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let original = "See [report](https://example.com)\n"
+        let manager = PasteManager(pasteboard: pasteboard)
+        XCTAssertTrue(manager.copyPlainText(original))
+
+        let item = try XCTUnwrap(pasteboard.pasteboardItems?.first)
+        XCTAssertNil(item.data(forType: .html))
+        XCTAssertNil(item.data(forType: .rtf))
+        XCTAssertEqual(pasteboard.string(forType: .string), original)
+        XCTAssertEqual(item.string(forType: .string), original)
     }
 
     @MainActor

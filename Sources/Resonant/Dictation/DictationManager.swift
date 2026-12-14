@@ -290,7 +290,8 @@ final class DictationManager {
         targetApplication: NSRunningApplication?,
         latencyLogger: DictationLatencyLogger? = nil,
         onModelWaitBegan: (() -> Void)? = nil,
-        onModelWaitEnded: (() -> Void)? = nil
+        onModelWaitEnded: (() -> Void)? = nil,
+        bypassesPreTranscriptionGate: Bool = true
     ) async throws -> TranscriptionResult {
         if let activePipeline {
             return try await activePipeline.task.value
@@ -313,7 +314,7 @@ final class DictationManager {
                 recordingRetention: .recoverable,
                 acquireRecording: { url },
                 recordedDurationOverride: duration,
-                bypassesPreTranscriptionGate: true,
+                bypassesPreTranscriptionGate: bypassesPreTranscriptionGate,
                 deletesRecordingOnCancellation: false
             )
         }
@@ -398,6 +399,9 @@ final class DictationManager {
                 }
             }
         }
+        let mirroredSamples: [Float]? = acquireRecording == nil
+            ? audioRecorder.consumeCanonicalSamples(for: url)
+            : nil
         var coldTask: Task<ContextExtractor.ColdContext, Never>?
         do {
             try cancellationToken.check()
@@ -414,14 +418,21 @@ final class DictationManager {
         recordingURL = nil
         recordingStart = nil
         let estimatedCaptureDiagnostics: DictationCaptureDiagnostics
-        do {
-            estimatedCaptureDiagnostics = try await Task.detached(priority: .userInitiated) {
-                try TranscriberAudioSupport.captureDiagnostics(from: url)
-            }.value
-        } catch {
-            let captureError = AudioRecorderError.finishFailed("recording file could not be read")
-            SentryManager.shared.micCaptureError(captureError)
-            throw captureError
+        if let mirroredSamples {
+            estimatedCaptureDiagnostics = DictationCaptureDiagnostics(
+                sampleCount: mirroredSamples.count,
+                sampleRate: DictationAudioAnalyzer.sampleRate
+            )
+        } else {
+            do {
+                estimatedCaptureDiagnostics = try await Task.detached(priority: .userInitiated) {
+                    try TranscriberAudioSupport.captureDiagnostics(from: url)
+                }.value
+            } catch {
+                let captureError = AudioRecorderError.finishFailed("recording file could not be read")
+                SentryManager.shared.micCaptureError(captureError)
+                throw captureError
+            }
         }
         guard var transcriber: any Transcriber = captureTranscriber ?? modelRegistry.active else {
             throw DictationError.noModelSelected
@@ -516,22 +527,29 @@ final class DictationManager {
             onModelWaitEnded?()
         }
         let canonicalSamples: [Float]?
-        do {
-            canonicalSamples = try await DictationAudioRouting.loadCanonicalSamplesIfNeeded(
-                from: url,
-                estimatedSampleCount: estimatedCaptureDiagnostics.sampleCount,
-                supportsDiskBackedURLTranscription: transcriber.supportsDiskBackedURLTranscription,
-                loader: canonicalAudioLoader
-            )
-        } catch is CancellationError {
-            if deletesRecordingOnCancellation {
-                _ = DictationRecordingFileDeletion.removeIfPresent(url)
+        if let mirroredSamples {
+            canonicalSamples = DictationAudioRouting.shouldLoadCanonicalSamples(
+                estimatedSampleCount: mirroredSamples.count,
+                supportsDiskBackedURLTranscription: transcriber.supportsDiskBackedURLTranscription
+            ) ? mirroredSamples : nil
+        } else {
+            do {
+                canonicalSamples = try await DictationAudioRouting.loadCanonicalSamplesIfNeeded(
+                    from: url,
+                    estimatedSampleCount: estimatedCaptureDiagnostics.sampleCount,
+                    supportsDiskBackedURLTranscription: transcriber.supportsDiskBackedURLTranscription,
+                    loader: canonicalAudioLoader
+                )
+            } catch is CancellationError {
+                if deletesRecordingOnCancellation {
+                    _ = DictationRecordingFileDeletion.removeIfPresent(url)
+                }
+                throw CancellationError()
+            } catch {
+                let captureError = AudioRecorderError.finishFailed("recording file could not be decoded")
+                SentryManager.shared.micCaptureError(captureError)
+                throw captureError
             }
-            throw CancellationError()
-        } catch {
-            let captureError = AudioRecorderError.finishFailed("recording file could not be decoded")
-            SentryManager.shared.micCaptureError(captureError)
-            throw captureError
         }
         try cancellationToken.check()
 
@@ -557,20 +575,19 @@ final class DictationManager {
             throw captureError
         }
 
+        var quietSpeechEligible = false
         do {
             var recognitionDiagnostics: DictationAudioAnalyzer.Diagnostics?
             if let canonicalSamples {
                 do {
-                    let gateDiagnostics = try await Task.detached(priority: .userInitiated) {
-                        try DictationAudioAnalyzer.preTranscriptionGateDiagnostics(
-                            audioSamples: canonicalSamples
-                        )
-                    }.value
-                    recognitionDiagnostics = gateDiagnostics
-                    if !bypassesPreTranscriptionGate,
-                       DictationAudioAnalyzer.shouldRejectBeforeTranscription(gateDiagnostics) {
+                    let gate = try await DictationQuietSpeechRecovery.evaluatePreTranscriptionGate(
+                        audioSamples: canonicalSamples
+                    )
+                    recognitionDiagnostics = gate.diagnostics
+                    quietSpeechEligible = gate.quietSpeechEligible
+                    if !bypassesPreTranscriptionGate, gate.shouldReject {
                         recordSilenceDiagnostics(
-                            gateDiagnostics,
+                            gate.diagnostics,
                             duration: duration,
                             reason: "pre_transcription_gate"
                         )
@@ -635,15 +652,25 @@ final class DictationManager {
             var detailedTranscription: DetailedTranscription
             let decodeTimeout = decodeTimeoutOverride
                 ?? DecodeDeadline.budget(forAudioDuration: duration)
+            let retryInput: (samples: [Float], wasBoosted: Bool)?
+            if bypassesPreTranscriptionGate, let canonicalSamples {
+                retryInput = await DictationQuietSpeechRecovery.prepareSamplesForExplicitRetry(canonicalSamples)
+                try cancellationToken.check()
+            } else {
+                retryInput = nil
+            }
+            let initialDecodeSamples = retryInput?.samples ?? canonicalSamples
+            let initialDecodeBoosted = retryInput?.wasBoosted ?? false
+            quietSpeechEligible = quietSpeechEligible || initialDecodeBoosted
             do {
                 detailedTranscription = try await DecodeDeadline.run(timeout: decodeTimeout) {
                     if let streamed = await self.streaming.finish(canonicalSamples: canonicalSamples, audioURL: url),
                        !streamed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         return streamed
                     }
-                    if let canonicalSamples {
+                    if let initialDecodeSamples {
                         return try await transcriber.transcribeDetailed(
-                            audioSamples: canonicalSamples,
+                            audioSamples: initialDecodeSamples,
                             language: language
                         )
                     }
@@ -662,13 +689,15 @@ final class DictationManager {
             modelRegistry.noteModelLoadedIfReady(transcriber)
             latencyLogger?.mark("txEnd")
             latencyLogger?.streamingOutcome = streaming.lastOutcome
-            // An empty full-clip decode on a short capture gets one voiced-window
-            // retry before the pipeline can conclude "no speech".
-            if let canonicalSamples,
+            // An empty full-clip decode gets one adaptive recovery pass
+            // (quiet-speech gain normalization + voiced-window crop) before
+            // the pipeline can conclude "no speech".
+            if let recoverySamples = initialDecodeSamples,
                detailedTranscription.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let retried = try await retranscribeVoicedWindow(
-                   samples: canonicalSamples,
+               let retried = try await recoverEmptyDecode(
+                   samples: recoverySamples,
                    clipDuration: captureDiagnostics.duration,
+                   alreadyBoostedOnInitialPass: initialDecodeBoosted,
                    transcriber: transcriber,
                    language: language,
                    cancellationToken: cancellationToken,
@@ -796,6 +825,7 @@ final class DictationManager {
                 styleApplicationProvenance: postProcessingResult.styleApplicationProvenance,
                 recordingURL: url,
                 selectedText: resolvedSelection.selectedText,
+                rawSelectedText: resolvedSelection.rawSelectedText,
                 selectedRange: resolvedSelection.selectedRange,
                 targetApp: resolvedHot.appName.nilIfEmpty,
                 targetBundleId: resolvedHot.bundleId.nilIfEmpty,
@@ -840,7 +870,8 @@ final class DictationManager {
                 throw CancellationError()
             }
             if let diagnostics = lastSilenceDiagnostics,
-               DictationAudioAnalyzer.shouldRejectBeforeTranscription(diagnostics) {
+               DictationAudioAnalyzer.shouldRejectBeforeTranscription(diagnostics),
+               !quietSpeechEligible {
                 discardFailedRecording(at: url)
             }
             // Whatever survived on disk is retryable — the user's words are
@@ -876,26 +907,26 @@ final class DictationManager {
         liveRange: SelectionRange?,
         fallbackText: String?,
         fallbackRange: SelectionRange?
-    ) -> (selectedText: String?, selectedRange: SelectionRange?) {
+    ) -> (selectedText: String?, rawSelectedText: String?, selectedRange: SelectionRange?) {
         let normalizedLiveText = normalizedSelectionText(liveText)
         let normalizedFallbackText = normalizedSelectionText(fallbackText)
 
         guard let normalizedLiveText else {
             guard let normalizedFallbackText else {
-                return (nil, nil)
+                return (nil, nil, nil)
             }
-            return (normalizedFallbackText, fallbackRange)
+            return (normalizedFallbackText, fallbackText, fallbackRange)
         }
 
         if let liveRange {
-            return (normalizedLiveText, liveRange)
+            return (normalizedLiveText, liveText, liveRange)
         }
 
         if normalizedFallbackText == normalizedLiveText {
-            return (normalizedLiveText, fallbackRange)
+            return (normalizedLiveText, liveText, fallbackRange)
         }
 
-        return (normalizedLiveText, nil)
+        return (normalizedLiveText, liveText, nil)
     }
 
     private func releaseCaptureModel() {
@@ -1040,61 +1071,39 @@ final class DictationManager {
         return .emptyTranscription
     }
 
-    /// One recovery decode for a short clip whose full-clip decode produced no
-    /// text: re-run ASR on just the voiced window (±250 ms) so long silent
-    /// margins or a clipped onset can't drown a one-word utterance. Returns nil
-    /// when the retry isn't sensible or also produced nothing.
-    private func retranscribeVoicedWindow(
+    /// Delegates empty-decode recovery (quiet-speech gain normalization and/or
+    /// voiced-window cropping) to `DictationQuietSpeechRecovery` inside the
+    /// decode deadline and latency markers.
+    private func recoverEmptyDecode(
         samples: [Float],
         clipDuration: TimeInterval,
+        alreadyBoostedOnInitialPass: Bool,
         transcriber: any Transcriber,
         language: String?,
         cancellationToken: DictationCancellationToken,
         latencyLogger: DictationLatencyLogger?
     ) async throws -> DetailedTranscription? {
-        guard DictationVoicedWindowRetry.shouldAttempt(clipDuration: clipDuration) else { return nil }
-        guard (try? cancellationToken.check()) != nil else { return nil }
-        let segmentation = try? await DictationAudioAnalyzer.segmentSpeechSamples(in: samples)
-        guard let segments = segmentation?.speechSegments,
-              let window = DictationVoicedWindowRetry.windowBounds(
-                  segments: segments,
-                  sampleCount: samples.count
-              )
-        else { return nil }
-        guard (try? cancellationToken.check()) != nil else { return nil }
-        latencyLogger?.mark("emptyRetryStart")
-        defer { latencyLogger?.mark("emptyRetryEnd") }
-        let retried: DetailedTranscription
-        do {
-            retried = try await DecodeDeadline.run(
-                timeout: decodeTimeoutOverride ?? DecodeDeadline.budget(
-                    forAudioDuration: Double(window.count) / 16_000
-                ),
-                onTimeout: { transcriber.unload() }
-            ) {
-                try await transcriber.transcribeDetailed(
-                    audioSamples: Array(samples[window]), language: language
-                )
+        let timeoutOverride = decodeTimeoutOverride
+        return try await DictationQuietSpeechRecovery.recoverEmptyDecode(
+            samples: samples,
+            clipDuration: clipDuration,
+            alreadyBoostedOnInitialPass: alreadyBoostedOnInitialPass,
+            checkCancellation: { try cancellationToken.check() },
+            decode: { candidateSamples in
+                latencyLogger?.mark("emptyRetryStart")
+                defer { latencyLogger?.mark("emptyRetryEnd") }
+                return try await DecodeDeadline.run(
+                    timeout: timeoutOverride ?? DecodeDeadline.budget(
+                        forAudioDuration: Double(candidateSamples.count) / 16_000
+                    ),
+                    onTimeout: { transcriber.unload() }
+                ) {
+                    try await transcriber.transcribeDetailed(
+                        audioSamples: candidateSamples,
+                        language: language
+                    )
+                }
             }
-        } catch DictationError.transcriptionTimedOut {
-            throw DictationError.transcriptionTimedOut
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return nil
-        }
-        guard !retried.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        log.info("Voiced-window retry recovered a transcript from an empty full-clip decode (window_samples=\(window.count, privacy: .public) of \(samples.count, privacy: .public))")
-        // Window-relative token timings don't align with the full capture; drop
-        // them. The boost audit is text-based (applied/vetoed term names), so it
-        // stays valid and must survive — else this retry's boost-inserted terms
-        // escape sighting exclusion and telemetry.
-        return DetailedTranscription(
-            text: retried.text,
-            tokenTimings: [],
-            boostAudit: retried.boostAudit
         )
     }
 

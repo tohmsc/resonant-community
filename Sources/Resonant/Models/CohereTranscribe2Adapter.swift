@@ -1,4 +1,5 @@
 import CTranscribe
+import Darwin
 import Defaults
 import FluidAudio
 import Foundation
@@ -611,7 +612,8 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
                 samples: silence,
                 languageHint: "en",
                 style: .clean,
-                timestamps: TRANSCRIBE_TIMESTAMPS_NONE
+                timestamps: TRANSCRIBE_TIMESTAMPS_NONE,
+                skipSilentChunks: false
             )
         } catch is CancellationError {
             if !handle.isUsable && !AppTerminationGate.isTerminating {
@@ -792,13 +794,88 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
         return result
     }
 
-    static func rmsEnergy(of samples: [Float]) -> Float {
-        guard !samples.isEmpty else { return 0 }
-        var sumSquares: Float = 0
-        for sample in samples {
-            sumSquares += sample * sample
+    static let silencePeakFrameRMSThreshold: Float = 3e-4
+
+    private static func frameMeanSquareExcludingPeak(_ samples: [Float], range: Range<Int>) -> Float {
+        var sumSq = 0.0
+        var maxSq = 0.0
+        var finiteCount = 0
+        for index in range {
+            let sample = samples[index]
+            if sample.isFinite {
+                let sq = Double(sample) * Double(sample)
+                sumSq += sq
+                if sq > maxSq {
+                    maxSq = sq
+                }
+                finiteCount += 1
+            }
         }
-        return (sumSquares / Float(samples.count)).squareRoot()
+        guard finiteCount > 0 else { return 0 }
+        if finiteCount == 1 {
+            return Float(sumSq)
+        }
+        return Float((sumSq - maxSq) / Double(finiteCount - 1))
+    }
+
+    /// Returns `true` when every 20 ms window sits below `silencePeakFrameRMSThreshold`
+    /// (~-70 dBFS) after excluding each window's single largest sample, blocking
+    /// digital silence and isolated clicks while keeping quiet whispers.
+    static func isSilentAudio(_ samples: [Float], sampleRate: Int = 16_000) -> Bool {
+        guard !samples.isEmpty else { return true }
+        let frameSize = max(1, sampleRate / 50)
+        let hopSize = max(1, sampleRate / 100)
+        let thresholdSquared = silencePeakFrameRMSThreshold * silencePeakFrameRMSThreshold
+        if samples.count < frameSize {
+            return frameMeanSquareExcludingPeak(samples, range: 0..<samples.count) < thresholdSquared
+        }
+        var offset = 0
+        while offset + frameSize <= samples.count {
+            if frameMeanSquareExcludingPeak(samples, range: offset..<(offset + frameSize)) >= thresholdSquared {
+                return false
+            }
+            offset += hopSize
+        }
+        let tailStart = samples.count - frameSize
+        if tailStart > offset - hopSize {
+            if frameMeanSquareExcludingPeak(samples, range: tailStart..<samples.count) >= thresholdSquared {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func resolvedCPUThreadCount(
+        perfLevel0PhysicalCores: Int?,
+        physicalCores: Int?,
+        activeProcessorCount: Int
+    ) -> Int {
+        let preferred: Int
+        if let pCores = perfLevel0PhysicalCores, pCores > 0 {
+            preferred = pCores
+        } else if let phys = physicalCores, phys > 0 {
+            preferred = phys
+        } else {
+            preferred = activeProcessorCount
+        }
+        return min(8, max(1, preferred))
+    }
+
+    static func optimalCPUThreadCount() -> Int {
+        resolvedCPUThreadCount(
+            perfLevel0PhysicalCores: sysctlInt("hw.perflevel0.physicalcpu"),
+            physicalCores: sysctlInt("hw.physicalcpu"),
+            activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount
+        )
+    }
+
+    private static func sysctlInt(_ name: String) -> Int? {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0, value > 0 else {
+            return nil
+        }
+        return Int(value)
     }
 
     /// Computes a safe restart offset when `transcribe_run` truncates or hits repetition.
@@ -1058,7 +1135,8 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         samples: [Float],
         languageHint: String?,
         style: CohereTranscribe2TranscriptStyle,
-        timestamps: transcribe_timestamp_kind = TRANSCRIBE_TIMESTAMPS_WORD
+        timestamps: transcribe_timestamp_kind = TRANSCRIBE_TIMESTAMPS_WORD,
+        skipSilentChunks: Bool = true
     ) async throws -> Result {
         guard !AppTerminationGate.isTerminating else {
             throw CancellationError()
@@ -1077,6 +1155,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                             languageHint: languageHint,
                             transcriptStyle: style.cValue,
                             timestamps: timestamps,
+                            skipSilentChunks: skipSilentChunks,
                             abortFlag: abortFlag
                         )
                         continuation.resume(returning: output)
@@ -1159,6 +1238,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         var createdSession: OpaquePointer?
         var resolvedBackend = TRANSCRIBE_BACKEND_CPU
         var lastError: Error?
+        let threadCount = Int32(CohereTranscribe2Adapter.optimalCPUThreadCount())
 
         for backend in candidates {
             if AppTerminationGate.isTerminating || lifecycleState.withLock({ $0 == .closed }) {
@@ -1205,6 +1285,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
 
             var sessionParams = transcribe_session_params()
             transcribe_session_params_init(&sessionParams)
+            sessionParams.n_threads = threadCount
             var candidateSession: OpaquePointer?
             let sessionStatus = transcribe_session_init(candidateModel, &sessionParams, &candidateSession)
             if sessionStatus == TRANSCRIBE_OK, let candidateSession {
@@ -1246,7 +1327,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
 
         let actualBackend = transcribe_model_backend(loadedModel).map { String(cString: $0) } ?? "unknown"
         Self.log.info(
-            "Loaded Cohere Transcribe 2 on backend=\(actualBackend, privacy: .public) maxAudioMs=\(self.effectiveMaxAudioMs, privacy: .public)"
+            "Loaded Cohere Transcribe 2 on backend=\(actualBackend, privacy: .public) nThreads=\(threadCount, privacy: .public) maxAudioMs=\(self.effectiveMaxAudioMs, privacy: .public)"
         )
     }
 
@@ -1255,6 +1336,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         languageHint: String?,
         transcriptStyle: transcribe_transcript_style,
         timestamps: transcribe_timestamp_kind,
+        skipSilentChunks: Bool,
         abortFlag: AbortFlag
     ) throws -> Result {
         if abortFlag.isAborted || AppTerminationGate.isTerminating {
@@ -1294,9 +1376,6 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                 throw CancellationError()
             }
             let slice = Array(samples[range])
-            if ranges.count > 1 && CohereTranscribe2Adapter.rmsEnergy(of: slice) < 1e-5 {
-                continue
-            }
 
             let chunkDuration = Double(slice.count) / 16_000.0
             let effectiveChunkHint: String? = {
@@ -1318,6 +1397,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                 languageHint: effectiveChunkHint,
                 transcriptStyle: transcriptStyle,
                 timestamps: timestamps,
+                skipSilentChunks: skipSilentChunks,
                 abortFlag: abortFlag,
                 remainingRecoveryDepth: 3
             )
@@ -1351,9 +1431,13 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
         languageHint: String?,
         transcriptStyle: transcribe_transcript_style,
         timestamps: transcribe_timestamp_kind,
+        skipSilentChunks: Bool,
         abortFlag: AbortFlag,
         remainingRecoveryDepth: Int
     ) throws -> Result {
+        if skipSilentChunks && CohereTranscribe2Adapter.isSilentAudio(slice) {
+            return Result(text: "", detectedLanguage: nil, words: [], wasTruncated: false)
+        }
         var initial = try executeChunkWithFallback(
             slice: slice,
             languageHint: languageHint,
@@ -1397,6 +1481,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                     languageHint: tailHint,
                     transcriptStyle: transcriptStyle,
                     timestamps: recoveryTimestamps,
+                    skipSilentChunks: skipSilentChunks,
                     abortFlag: abortFlag,
                     remainingRecoveryDepth: remainingRecoveryDepth - 1
                 )
@@ -1442,6 +1527,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                             languageHint: languageHint ?? detected,
                             transcriptStyle: transcriptStyle,
                             timestamps: timestamps,
+                            skipSilentChunks: skipSilentChunks,
                             abortFlag: abortFlag,
                             remainingRecoveryDepth: remainingRecoveryDepth - 1
                         )

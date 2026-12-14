@@ -47,6 +47,39 @@ struct MeetingVoiceprintVault: Sendable {
         let embedding: [Float]
         let speechSeconds: Double
         let recordedAt: Date
+        var sourcePersonKey: String? = nil
+        var sourceDisplayName: String? = nil
+        var sourceEmail: String? = nil
+
+        init(
+            meetingID: UUID,
+            embedding: [Float],
+            speechSeconds: Double,
+            recordedAt: Date,
+            sourcePersonKey: String? = nil,
+            sourceDisplayName: String? = nil,
+            sourceEmail: String? = nil
+        ) {
+            self.meetingID = meetingID
+            self.embedding = embedding
+            self.speechSeconds = speechSeconds
+            self.recordedAt = recordedAt
+            self.sourcePersonKey = sourcePersonKey
+            self.sourceDisplayName = sourceDisplayName
+            self.sourceEmail = sourceEmail
+        }
+    }
+
+    struct MergedVoiceprintSnapshot: Codable, Sendable, Equatable {
+        let personKey: String
+        var displayName: String
+        var email: String?
+        var centroid: [Float]
+        var exemplars: [[Float]]
+        var totalSpeechSeconds: Double
+        var sampleCount: Int
+        var lastUpdatedAt: Date
+        var contributions: [MeetingContribution]?
     }
 
     struct SpeakerVoiceprint: Codable, Sendable, Equatable {
@@ -59,6 +92,131 @@ struct MeetingVoiceprintVault: Sendable {
         var sampleCount: Int
         var lastUpdatedAt: Date
         var contributions: [MeetingContribution]?
+        var aliasKeys: [String]? = nil
+        var aliasEmails: [String]? = nil
+        var mergedSources: [MergedVoiceprintSnapshot]? = nil
+
+        init(
+            personKey: String,
+            displayName: String,
+            email: String?,
+            centroid: [Float],
+            exemplars: [[Float]],
+            totalSpeechSeconds: Double,
+            sampleCount: Int,
+            lastUpdatedAt: Date,
+            contributions: [MeetingContribution]? = nil,
+            aliasKeys: [String]? = nil,
+            aliasEmails: [String]? = nil,
+            mergedSources: [MergedVoiceprintSnapshot]? = nil
+        ) {
+            self.personKey = personKey
+            self.displayName = displayName
+            self.email = email
+            self.centroid = centroid
+            self.exemplars = exemplars
+            self.totalSpeechSeconds = totalSpeechSeconds
+            self.sampleCount = sampleCount
+            self.lastUpdatedAt = lastUpdatedAt
+            self.contributions = contributions
+            self.aliasKeys = aliasKeys
+            self.aliasEmails = aliasEmails
+            self.mergedSources = mergedSources
+        }
+
+        var allPersonKeys: Set<String> {
+            var keys = Set<String>()
+            for raw in [personKey] {
+                for variant in MeetingVoiceprintVault.personKeyVariants(for: raw) {
+                    keys.insert(variant)
+                }
+            }
+            if let primaryEmailNorm = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !primaryEmailNorm.isEmpty {
+                keys.insert(primaryEmailNorm)
+            }
+            for raw in aliasKeys ?? [] {
+                for variant in MeetingVoiceprintVault.personKeyVariants(for: raw) {
+                    keys.insert(variant)
+                }
+            }
+            for raw in aliasEmails ?? [] {
+                let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !norm.isEmpty {
+                    keys.insert(norm)
+                }
+            }
+            return keys
+        }
+
+        var allEmails: [String] {
+            var seen = Set<String>()
+            var out: [String] = []
+            if let primary = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !primary.isEmpty,
+               seen.insert(primary).inserted {
+                out.append(primary)
+            }
+            let sortedAliases = (aliasEmails ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+                .sorted()
+            for alias in sortedAliases where seen.insert(alias).inserted {
+                out.append(alias)
+            }
+            return out
+        }
+
+        func matches(keyOrEmail rawKey: String) -> Bool {
+            let variants = MeetingVoiceprintVault.personKeyVariants(for: rawKey)
+            guard !variants.isEmpty else { return false }
+            let keys = allPersonKeys
+            return variants.contains { keys.contains($0) }
+        }
+
+        func matches(candidate: CandidatePerson) -> Bool {
+            let keys = allPersonKeys
+            if MeetingVoiceprintVault.personKeyVariants(for: candidate.personKey).contains(where: { keys.contains($0) }) {
+                return true
+            }
+            if let candidateEmail = candidate.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !candidateEmail.isEmpty,
+               keys.contains(candidateEmail) {
+                return true
+            }
+            return false
+        }
+    }
+
+    struct VaultMergeUndoSnapshot: Codable, Sendable, Equatable {
+        let mergedPrimaryKey: String
+        let mergedSourceKeys: [String]
+        let previousEntriesByKey: [String: SpeakerVoiceprint]
+        var postMergeEntry: SpeakerVoiceprint? = nil
+        var postMergeSecondaryEntries: [String: SpeakerVoiceprint]? = nil
+        var clearGeneration: UInt64? = nil
+        var rootPath: String? = nil
+    }
+
+    struct CanonicalEnrollmentTarget: Sendable, Equatable {
+        let personKey: String
+        let displayName: String?
+        let email: String?
+        let aliasKeys: [String]
+        let aliasEmails: [String]
+    }
+
+    static func personKeyVariants(for rawKey: String) -> [String] {
+        let norm = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return [] }
+        if norm.contains("@") && !norm.hasPrefix("name:") {
+            return [norm]
+        }
+        let bare = norm.hasPrefix("name:")
+            ? String(norm.dropFirst("name:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            : norm
+        guard !bare.isEmpty else { return [] }
+        return bare == norm ? [bare, "name:\(bare)"] : [bare, "name:\(bare)"]
     }
 
     struct CandidatePerson: Sendable, Equatable {
@@ -119,6 +277,7 @@ struct MeetingVoiceprintVault: Sendable {
         final class RootCoordinator: @unchecked Sendable {
             private let lock = NSRecursiveLock()
             private var clearGeneration: UInt64 = 0
+            private var mutationRevision: UInt64 = 0
 
             func withLock<T>(
                 expectedClearGeneration: UInt64? = nil,
@@ -135,6 +294,13 @@ struct MeetingVoiceprintVault: Sendable {
             func bumpClearGeneration() {
                 lock.lock()
                 clearGeneration &+= 1
+                mutationRevision &+= 1
+                lock.unlock()
+            }
+
+            func bumpMutationRevision() {
+                lock.lock()
+                mutationRevision &+= 1
                 lock.unlock()
             }
 
@@ -142,6 +308,12 @@ struct MeetingVoiceprintVault: Sendable {
                 lock.lock()
                 defer { lock.unlock() }
                 return clearGeneration
+            }
+
+            func currentMutationRevision() -> UInt64 {
+                lock.lock()
+                defer { lock.unlock() }
+                return mutationRevision
             }
         }
 
@@ -193,6 +365,10 @@ struct MeetingVoiceprintVault: Sendable {
 
     func currentClearGeneration() -> UInt64 {
         coordinator.currentGeneration()
+    }
+
+    func currentMutationRevision() -> UInt64 {
+        coordinator.currentMutationRevision()
     }
 
     /// Captures a thread-safe fingerprint of both the in-process monotonic clear generation
@@ -256,10 +432,21 @@ struct MeetingVoiceprintVault: Sendable {
 
     func voiceprint(forPersonKey personKey: String) -> SpeakerVoiceprint? {
         let key = personKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let (_, payload) = coordinator.withLock { _ in
-            readValidPayloadOrNil()
+        guard !key.isEmpty else { return nil }
+        let (_, match) = coordinator.withLock { _ -> SpeakerVoiceprint? in
+            guard let payload = readValidPayloadOrNil() else { return nil }
+            if let direct = Self.sanitizedVoiceprint(payload.voiceprints[key]) {
+                return direct
+            }
+            for rawVP in payload.voiceprints.values {
+                guard let vp = Self.sanitizedVoiceprint(rawVP), vp.matches(keyOrEmail: key) else {
+                    continue
+                }
+                return vp
+            }
+            return nil
         }
-        return (payload ?? nil)?.voiceprints[key]
+        return match ?? nil
     }
 
     /// Resolves a stored voiceprint for `candidate` using personKey, email, or unique display-name match.
@@ -282,6 +469,7 @@ struct MeetingVoiceprintVault: Sendable {
         sourceMeetingID: UUID? = nil,
         expectedClearGeneration: UInt64? = nil,
         allowOutlierOverride: Bool = false,
+        canonicalTarget: CanonicalEnrollmentTarget? = nil,
         now: Date = Date()
     ) throws -> Bool {
         guard speechSeconds.isFinite, speechSeconds >= minimumSpeechSeconds else {
@@ -312,6 +500,7 @@ struct MeetingVoiceprintVault: Sendable {
                 speechSeconds: speechSeconds,
                 sourceMeetingID: sourceMeetingID,
                 allowOutlierOverride: allowOutlierOverride,
+                canonicalTarget: canonicalTarget,
                 now: now
             )
             guard targetVP else { return false }
@@ -334,6 +523,8 @@ struct MeetingVoiceprintVault: Sendable {
         embedding: [Float]?,
         speechSeconds: Double,
         expectedClearGeneration: UInt64? = nil,
+        previousCanonicalTarget: CanonicalEnrollmentTarget? = nil,
+        newCanonicalTarget: CanonicalEnrollmentTarget? = nil,
         now: Date = Date()
     ) throws -> Bool {
         let normalizedNew = embedding.flatMap(Self.l2Normalize)
@@ -354,6 +545,8 @@ struct MeetingVoiceprintVault: Sendable {
                 let prevCandidate = CandidatePerson(displayName: previousDisplayName, email: previousEmail)
                 if removeContribution(
                     for: prevCandidate,
+                    canonicalTarget: previousCanonicalTarget,
+                    allowCanonicalMeetingWideFallback: false,
                     meetingID: meetingID,
                     in: &payload,
                     now: now
@@ -375,6 +568,7 @@ struct MeetingVoiceprintVault: Sendable {
                     speechSeconds: speechSeconds,
                     sourceMeetingID: meetingID,
                     allowOutlierOverride: true,
+                    canonicalTarget: newCanonicalTarget,
                     now: now
                 ) {
                     didChange = true
@@ -422,6 +616,8 @@ struct MeetingVoiceprintVault: Sendable {
 
             guard removeContribution(
                 for: candidate,
+                canonicalTarget: nil,
+                allowCanonicalMeetingWideFallback: true,
                 meetingID: meetingID,
                 in: &payload,
                 now: now
@@ -436,28 +632,106 @@ struct MeetingVoiceprintVault: Sendable {
 
     private func removeContribution(
         for candidate: CandidatePerson,
+        canonicalTarget: CanonicalEnrollmentTarget? = nil,
+        allowCanonicalMeetingWideFallback: Bool = false,
         meetingID: UUID,
         in payload: inout VaultPayload,
         now: Date
     ) -> Bool {
-        guard let matched = resolveVoiceprint(for: candidate, in: payload.voiceprints),
-              let sanitized = Self.sanitizedVoiceprint(matched),
-              var contribs = sanitized.contributions,
-              contribs.contains(where: { $0.meetingID == meetingID }) else {
+        var matched = resolveVoiceprint(for: candidate, in: payload.voiceprints)
+        if matched == nil, let canonicalTarget {
+            let lookupTarget = CandidatePerson(
+                personKey: canonicalTarget.personKey,
+                displayName: canonicalTarget.displayName ?? candidate.displayName,
+                email: canonicalTarget.email ?? candidate.email
+            )
+            matched = resolveVoiceprint(for: lookupTarget, in: payload.voiceprints)
+        }
+        guard let matched, let sanitized = Self.sanitizedVoiceprint(matched) else {
             return false
         }
 
-        contribs.removeAll { $0.meetingID == meetingID }
-        if contribs.isEmpty {
-            payload.voiceprints.removeValue(forKey: sanitized.personKey)
+        var contribs = sanitized.contributions ?? []
+        let isMerged = Self.isMergedVoiceprint(sanitized)
+        let candVars = Self.candidateVariants(for: candidate)
+        let hasLiveMeeting = contribs.contains { $0.meetingID == meetingID }
+        let hasSourceMeeting = sanitized.mergedSources?.contains {
+            ($0.contributions ?? []).contains { $0.meetingID == meetingID }
+        } == true
+        guard hasLiveMeeting || hasSourceMeeting else {
+            return false
+        }
+
+        let matchVariants: Set<String>?
+        if !isMerged {
+            matchVariants = nil
         } else {
-            payload.voiceprints[sanitized.personKey] = Self.rebuiltVoiceprint(
-                from: sanitized,
-                contributions: contribs,
-                fallbackDisplayName: sanitized.displayName,
-                fallbackEmail: sanitized.email,
+            let matchesLiveForCandidate = contribs.contains {
+                $0.meetingID == meetingID && Self.contributionMatchesCandidate(
+                    $0,
+                    fallbackSourceKey: sanitized.personKey,
+                    fallbackSourceEmail: sanitized.email,
+                    candidateVariants: candVars
+                )
+            }
+            let matchesSourceForCandidate = sanitized.mergedSources?.contains { src in
+                (src.contributions ?? []).contains {
+                    $0.meetingID == meetingID && Self.contributionMatchesCandidate(
+                        $0,
+                        fallbackSourceKey: src.personKey,
+                        fallbackSourceEmail: src.email,
+                        candidateVariants: candVars
+                    )
+                }
+            } == true
+            if matchesLiveForCandidate || matchesSourceForCandidate {
+                matchVariants = candVars
+            } else if allowCanonicalMeetingWideFallback,
+                      Self.identityMatchesCandidate(
+                          sourceKey: sanitized.personKey,
+                          sourceEmail: sanitized.email,
+                          candidateVariants: candVars
+                      ) {
+                matchVariants = nil
+            } else {
+                return false
+            }
+        }
+
+        if let matchVariants {
+            contribs.removeAll {
+                $0.meetingID == meetingID && Self.contributionMatchesCandidate(
+                    $0,
+                    fallbackSourceKey: sanitized.personKey,
+                    fallbackSourceEmail: sanitized.email,
+                    candidateVariants: matchVariants
+                )
+            }
+        } else {
+            contribs.removeAll { $0.meetingID == meetingID }
+        }
+
+        var updatedSources = sanitized.mergedSources.map {
+            Self.removingContributions(
+                forMeetingID: meetingID,
+                matchingCandidateVariants: matchVariants,
+                from: $0,
                 now: now
             )
+        }
+        if let sources = updatedSources, sources.isEmpty {
+            updatedSources = nil
+        }
+
+        if let rebuilt = Self.rebuiltAfterContributionRemoval(
+            base: sanitized,
+            remainingContribs: contribs,
+            updatedSources: updatedSources,
+            now: now
+        ) {
+            payload.voiceprints[sanitized.personKey] = rebuilt
+        } else {
+            payload.voiceprints.removeValue(forKey: sanitized.personKey)
         }
         return true
     }
@@ -473,29 +747,730 @@ struct MeetingVoiceprintVault: Sendable {
             guard case .valid(var payload) = readVaultPayloadState() else { return }
             var changed = false
             for (key, rawVP) in payload.voiceprints {
-                guard let sanitized = Self.sanitizedVoiceprint(rawVP),
-                      var contribs = sanitized.contributions,
-                      contribs.contains(where: { $0.meetingID == meetingID }) else {
-                    continue
-                }
+                guard let sanitized = Self.sanitizedVoiceprint(rawVP) else { continue }
+                let hadDirectContrib = sanitized.contributions?.contains(where: { $0.meetingID == meetingID }) == true
+                let hadSourceContrib = sanitized.mergedSources?.contains(where: {
+                    $0.contributions?.contains(where: { $0.meetingID == meetingID }) == true
+                }) == true
+                guard hadDirectContrib || hadSourceContrib else { continue }
                 changed = true
+
+                var contribs = sanitized.contributions ?? []
                 contribs.removeAll { $0.meetingID == meetingID }
-                if contribs.isEmpty {
-                    payload.voiceprints.removeValue(forKey: key)
-                } else {
-                    payload.voiceprints[key] = Self.rebuiltVoiceprint(
-                        from: sanitized,
-                        contributions: contribs,
-                        fallbackDisplayName: sanitized.displayName,
-                        fallbackEmail: sanitized.email,
+                var updatedSources = sanitized.mergedSources.map {
+                    Self.removingContributions(
+                        forMeetingID: meetingID,
+                        matchingCandidateVariants: nil,
+                        from: $0,
                         now: now
                     )
+                }
+                if let sources = updatedSources, sources.isEmpty {
+                    updatedSources = nil
+                }
+
+                if let rebuilt = Self.rebuiltAfterContributionRemoval(
+                    base: sanitized,
+                    remainingContribs: contribs,
+                    updatedSources: updatedSources,
+                    now: now
+                ) {
+                    payload.voiceprints[key] = rebuilt
+                } else {
+                    payload.voiceprints.removeValue(forKey: key)
                 }
             }
             if changed {
                 try? writeVaultPayload(payload)
             }
         }
+    }
+
+    /// Atomically merges `sourceKeys` (and optional unenrolled alias emails/keys) into
+    /// `primaryKey`, combining contributions/exemplars, deduplicating aliases, and returning
+    /// an exact pre-merge snapshot for one-click Undo.
+    @discardableResult
+    func mergeVoiceprints(
+        primaryKey rawPrimaryKey: String,
+        sourceKeys rawSourceKeys: [String],
+        preferredDisplayName: String? = nil,
+        preferredEmail: String? = nil,
+        attachUnenrolledAliases: [(key: String, email: String?)] = [],
+        expectedClearGeneration: UInt64? = nil,
+        now: Date = Date()
+    ) throws -> (merged: SpeakerVoiceprint?, undo: VaultMergeUndoSnapshot?) {
+        let primaryLookup = rawPrimaryKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !primaryLookup.isEmpty else { return (nil, nil) }
+
+        let (executed, result) = try coordinator.withLock(expectedClearGeneration: expectedClearGeneration) { clearGen -> (SpeakerVoiceprint?, VaultMergeUndoSnapshot?) in
+            var payload: VaultPayload
+            switch readVaultPayloadState() {
+            case .missing:
+                payload = VaultPayload(voiceprints: [:])
+            case .valid(let existing):
+                payload = existing
+            case .corrupt:
+                throw MeetingVoiceprintVaultError.corruptVault
+            }
+
+            func findEntry(forKeyOrEmail lookup: String) -> (dictKey: String, vp: SpeakerVoiceprint)? {
+                let norm = lookup.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !norm.isEmpty else { return nil }
+                if let direct = Self.sanitizedVoiceprint(payload.voiceprints[norm]) {
+                    return (norm, direct)
+                }
+                for (dictKey, rawVP) in payload.voiceprints.sorted(by: { $0.key < $1.key }) {
+                    if let vp = Self.sanitizedVoiceprint(rawVP), vp.matches(keyOrEmail: norm) {
+                        return (dictKey, vp)
+                    }
+                }
+                return nil
+            }
+
+            let allLookupKeys = [primaryLookup] + rawSourceKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            var matchedEntriesByDictKey: [String: SpeakerVoiceprint] = [:]
+            for lookup in allLookupKeys where !lookup.isEmpty {
+                if let found = findEntry(forKeyOrEmail: lookup) {
+                    matchedEntriesByDictKey[found.dictKey] = found.vp
+                }
+            }
+
+            guard !matchedEntriesByDictKey.isEmpty else {
+                return (nil, nil)
+            }
+
+            let primaryExisting = findEntry(forKeyOrEmail: primaryLookup)
+            let fallbackEntry = matchedEntriesByDictKey
+                .sorted(by: { $0.key < $1.key })
+                .first
+                .map { (dictKey: $0.key, vp: $0.value) }
+            guard let chosenEntry = primaryExisting ?? fallbackEntry else {
+                return (nil, nil)
+            }
+            let orderedOthers = matchedEntriesByDictKey
+                .filter { $0.key != chosenEntry.dictKey }
+                .sorted { $0.key < $1.key }
+                .map(\.value)
+
+            let cleanPrefEmail = preferredEmail?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .nilIfEmpty
+            let cleanPrefName = preferredDisplayName?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfEmpty
+
+            let effectivePrimaryKey = primaryExisting != nil
+                ? chosenEntry.vp.personKey
+                : primaryLookup
+            let effectivePrimaryKeyVariants = Set(Self.personKeyVariants(for: effectivePrimaryKey))
+            let normalizedMergeSourceKeys: Set<String> = {
+                var keys = Set(rawSourceKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+                for alias in attachUnenrolledAliases {
+                    let normKey = alias.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !normKey.isEmpty { keys.insert(normKey) }
+                    if let email = alias.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !email.isEmpty {
+                        keys.insert(email)
+                    }
+                }
+                return keys
+            }()
+            let effectivePrimaryEmail: String? = {
+                if let cleanPrefEmail { return cleanPrefEmail }
+                if primaryExisting != nil {
+                    if let existingEmail = chosenEntry.vp.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !existingEmail.isEmpty,
+                       !effectivePrimaryKeyVariants.contains(existingEmail),
+                       normalizedMergeSourceKeys.contains(existingEmail)
+                           || (chosenEntry.vp.aliasKeys ?? []).contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == existingEmail }) {
+                        return nil
+                    }
+                    return chosenEntry.vp.email
+                }
+                return (primaryLookup.contains("@") && !primaryLookup.hasPrefix("name:")) ? primaryLookup : nil
+            }()
+
+            let effectiveDisplayName: String = {
+                if let cleanPrefName, !cleanPrefName.contains("@") || chosenEntry.vp.displayName.contains("@") {
+                    return cleanPrefName
+                }
+                if !chosenEntry.vp.displayName.contains("@") {
+                    return chosenEntry.vp.displayName
+                }
+                if let humanOther = orderedOthers.first(where: { !$0.displayName.contains("@") }) {
+                    return humanOther.displayName
+                }
+                return cleanPrefName ?? chosenEntry.vp.displayName
+            }()
+
+            var allParticipatingKeys = Set<String>()
+            var allParticipatingEmails = Set<String>()
+            var combinedContributions: [MeetingContribution] = []
+            var legacySnapshotsByKey: [String: MergedVoiceprintSnapshot] = [:]
+            var liveBucketsByKey: [String: (personKey: String, displayName: String, email: String?, contributions: [MeetingContribution])] = [:]
+
+            let appendLiveContributions = { (contribs: [MeetingContribution], defaultKey: String, defaultName: String, defaultEmail: String?) in
+                for item in contribs {
+                    let hasExplicitSource = item.sourcePersonKey?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .isEmpty == false
+                    let rawSourceKey = hasExplicitSource ? (item.sourcePersonKey ?? defaultKey) : defaultKey
+                    let normKey = rawSourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !normKey.isEmpty else { continue }
+                    let itemEmail = hasExplicitSource ? item.sourceEmail : (item.sourceEmail ?? defaultEmail)
+                    if var bucket = liveBucketsByKey[normKey] {
+                        bucket.contributions.append(item)
+                        if bucket.email == nil, let itemEmail {
+                            bucket.email = itemEmail
+                        }
+                        liveBucketsByKey[normKey] = bucket
+                    } else {
+                        liveBucketsByKey[normKey] = (
+                            personKey: rawSourceKey,
+                            displayName: item.sourceDisplayName ?? defaultName,
+                            email: itemEmail,
+                            contributions: [item]
+                        )
+                    }
+                }
+            }
+
+            let allVoiceprintsToMerge = [chosenEntry.vp] + orderedOthers
+            for vp in allVoiceprintsToMerge {
+                allParticipatingKeys.formUnion(vp.allPersonKeys)
+                for e in vp.allEmails {
+                    allParticipatingEmails.insert(e)
+                }
+                let vpKeyVariants = Set(Self.personKeyVariants(for: vp.personKey))
+                let vpOwnEmail: String? = {
+                    guard let rawEmail = vp.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                          !rawEmail.isEmpty else {
+                        return nil
+                    }
+                    if vpKeyVariants.contains(rawEmail) {
+                        return vp.email
+                    }
+                    let isBorrowedAlias = normalizedMergeSourceKeys.contains(rawEmail)
+                        || (vp.aliasKeys ?? []).contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == rawEmail }
+                        || (vp.aliasEmails ?? []).contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == rawEmail }
+                    return isBorrowedAlias ? nil : vp.email
+                }()
+                let taggedContribs = (vp.contributions ?? []).map { item in
+                    var copy = item
+                    if copy.sourcePersonKey == nil {
+                        copy.sourcePersonKey = vp.personKey
+                        copy.sourceDisplayName = vp.displayName
+                        copy.sourceEmail = vpOwnEmail
+                    }
+                    return copy
+                }
+                combinedContributions.append(contentsOf: taggedContribs)
+
+                if let existingSources = vp.mergedSources, !existingSources.isEmpty {
+                    for src in existingSources {
+                        let key = src.personKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        guard !key.isEmpty else { continue }
+                        if let srcContribs = src.contributions, !srcContribs.isEmpty {
+                            let taggedSrcContribs = srcContribs.map { item in
+                                var copy = item
+                                if copy.sourcePersonKey == nil {
+                                    copy.sourcePersonKey = src.personKey
+                                    copy.sourceDisplayName = src.displayName
+                                    copy.sourceEmail = src.email
+                                }
+                                return copy
+                            }
+                            appendLiveContributions(taggedSrcContribs, src.personKey, src.displayName, src.email)
+                        } else if legacySnapshotsByKey[key] == nil {
+                            var legacy = src
+                            legacy.contributions = nil
+                            legacySnapshotsByKey[key] = legacy
+                        }
+                    }
+                } else if taggedContribs.isEmpty {
+                    let key = vp.personKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !key.isEmpty && legacySnapshotsByKey[key] == nil {
+                        legacySnapshotsByKey[key] = MergedVoiceprintSnapshot(
+                            personKey: vp.personKey,
+                            displayName: vp.displayName,
+                            email: vpOwnEmail,
+                            centroid: vp.centroid,
+                            exemplars: vp.exemplars,
+                            totalSpeechSeconds: vp.totalSpeechSeconds,
+                            sampleCount: vp.sampleCount,
+                            lastUpdatedAt: vp.lastUpdatedAt,
+                            contributions: nil
+                        )
+                    }
+                }
+
+                if !taggedContribs.isEmpty {
+                    appendLiveContributions(taggedContribs, vp.personKey, vp.displayName, vpOwnEmail)
+                }
+            }
+
+            for key in allLookupKeys where !key.isEmpty {
+                allParticipatingKeys.insert(key)
+                if key.contains("@") && !key.hasPrefix("name:") {
+                    allParticipatingEmails.insert(key)
+                }
+            }
+            for alias in attachUnenrolledAliases {
+                let normKey = alias.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !normKey.isEmpty {
+                    allParticipatingKeys.insert(normKey)
+                }
+                if let email = alias.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !email.isEmpty {
+                    allParticipatingKeys.insert(email)
+                    allParticipatingEmails.insert(email)
+                }
+            }
+
+            allParticipatingKeys.remove(effectivePrimaryKey)
+            if let effectivePrimaryEmail {
+                allParticipatingKeys.remove(effectivePrimaryEmail)
+                allParticipatingEmails.remove(effectivePrimaryEmail)
+            }
+
+            var allSources = Array(legacySnapshotsByKey.values)
+            for bucket in liveBucketsByKey.values {
+                let deduped = Self.deduplicateMeetingContributions(bucket.contributions)
+                guard !deduped.isEmpty else { continue }
+                let bucketSeed = SpeakerVoiceprint(
+                    personKey: bucket.personKey,
+                    displayName: bucket.displayName,
+                    email: bucket.email,
+                    centroid: deduped[0].embedding,
+                    exemplars: [deduped[0].embedding],
+                    totalSpeechSeconds: 0,
+                    sampleCount: 0,
+                    lastUpdatedAt: now,
+                    contributions: deduped
+                )
+                let rebuiltBucket = Self.rebuiltVoiceprint(
+                    from: bucketSeed,
+                    contributions: deduped,
+                    fallbackDisplayName: bucket.displayName,
+                    fallbackEmail: bucket.email,
+                    now: now
+                )
+                allSources.append(MergedVoiceprintSnapshot(
+                    personKey: rebuiltBucket.personKey,
+                    displayName: rebuiltBucket.displayName,
+                    email: rebuiltBucket.email,
+                    centroid: rebuiltBucket.centroid,
+                    exemplars: rebuiltBucket.exemplars,
+                    totalSpeechSeconds: rebuiltBucket.totalSpeechSeconds,
+                    sampleCount: rebuiltBucket.sampleCount,
+                    lastUpdatedAt: rebuiltBucket.lastUpdatedAt,
+                    contributions: rebuiltBucket.contributions
+                ))
+            }
+            allSources.sort { lhs, rhs in
+                if lhs.personKey != rhs.personKey { return lhs.personKey < rhs.personKey }
+                return (lhs.contributions == nil ? 0 : 1) < (rhs.contributions == nil ? 0 : 1)
+            }
+
+            let dedupedContributions = Self.deduplicateMeetingContributions(combinedContributions)
+            let mergedVoiceprint: SpeakerVoiceprint
+            if !dedupedContributions.isEmpty {
+                let seed = SpeakerVoiceprint(
+                    personKey: effectivePrimaryKey,
+                    displayName: effectiveDisplayName,
+                    email: effectivePrimaryEmail,
+                    centroid: chosenEntry.vp.centroid,
+                    exemplars: chosenEntry.vp.exemplars,
+                    totalSpeechSeconds: chosenEntry.vp.totalSpeechSeconds,
+                    sampleCount: chosenEntry.vp.sampleCount,
+                    lastUpdatedAt: now,
+                    contributions: dedupedContributions,
+                    aliasKeys: allParticipatingKeys.isEmpty ? nil : Array(allParticipatingKeys).sorted(),
+                    aliasEmails: allParticipatingEmails.isEmpty ? nil : Array(allParticipatingEmails).sorted(),
+                    mergedSources: allSources
+                )
+                var rebuilt = Self.rebuiltVoiceprintWithLegacySources(
+                    from: seed,
+                    contributions: dedupedContributions,
+                    mergedSources: allSources,
+                    fallbackDisplayName: effectiveDisplayName,
+                    fallbackEmail: effectivePrimaryEmail,
+                    now: now
+                )
+                rebuilt.email = effectivePrimaryEmail
+                rebuilt.aliasKeys = allParticipatingKeys.isEmpty ? nil : Array(allParticipatingKeys).sorted()
+                rebuilt.aliasEmails = allParticipatingEmails.isEmpty ? nil : Array(allParticipatingEmails).sorted()
+                mergedVoiceprint = rebuilt
+            } else {
+                let seed = SpeakerVoiceprint(
+                    personKey: effectivePrimaryKey,
+                    displayName: effectiveDisplayName,
+                    email: effectivePrimaryEmail,
+                    centroid: chosenEntry.vp.centroid,
+                    exemplars: chosenEntry.vp.exemplars,
+                    totalSpeechSeconds: chosenEntry.vp.totalSpeechSeconds,
+                    sampleCount: chosenEntry.vp.sampleCount,
+                    lastUpdatedAt: now,
+                    contributions: nil,
+                    aliasKeys: allParticipatingKeys.isEmpty ? nil : Array(allParticipatingKeys).sorted(),
+                    aliasEmails: allParticipatingEmails.isEmpty ? nil : Array(allParticipatingEmails).sorted(),
+                    mergedSources: allSources
+                )
+                mergedVoiceprint = Self.rebuiltVoiceprintFromMergedSources(
+                    base: seed,
+                    sources: seed.mergedSources ?? [],
+                    now: now
+                )
+            }
+
+            let undoSnapshot = VaultMergeUndoSnapshot(
+                mergedPrimaryKey: effectivePrimaryKey,
+                mergedSourceKeys: matchedEntriesByDictKey.keys.sorted(),
+                previousEntriesByKey: matchedEntriesByDictKey,
+                postMergeEntry: canonicalDiskVoiceprint(mergedVoiceprint),
+                clearGeneration: clearGen,
+                rootPath: rootURL.standardizedFileURL.path
+            )
+
+            for oldDictKey in matchedEntriesByDictKey.keys {
+                payload.voiceprints.removeValue(forKey: oldDictKey)
+            }
+            payload.voiceprints[effectivePrimaryKey] = mergedVoiceprint
+            try writeVaultPayload(payload)
+            return (mergedVoiceprint, undoSnapshot)
+        }
+        return executed ? (result ?? (nil, nil)) : (nil, nil)
+    }
+
+    /// Removes `aliasKey` from `primaryKey`'s merged aliases and restores any separated
+    /// acoustic profile when contributions or pre-merge snapshot data exist for `aliasKey`.
+    @discardableResult
+    func unmergeVoiceprintAlias(
+        primaryKey rawPrimaryKey: String,
+        aliasKey rawAliasKey: String,
+        now: Date = Date()
+    ) throws -> Bool {
+        try unmergeVoiceprintAliasWithUndo(primaryKey: rawPrimaryKey, aliasKey: rawAliasKey, now: now).changed
+    }
+
+    func unmergeVoiceprintAliasWithUndo(
+        primaryKey rawPrimaryKey: String,
+        aliasKey rawAliasKey: String,
+        now: Date = Date()
+    ) throws -> (changed: Bool, undo: VaultMergeUndoSnapshot?) {
+        let primaryLookup = rawPrimaryKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let aliasLookup = rawAliasKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !primaryLookup.isEmpty, !aliasLookup.isEmpty else { return (false, nil) }
+
+        let aliasVariants = Set(Self.personKeyVariants(for: aliasLookup))
+        let (_, outcome) = try coordinator.withLock { clearGen -> (Bool, VaultMergeUndoSnapshot?) in
+            var payload: VaultPayload
+            switch readVaultPayloadState() {
+            case .missing:
+                return (false, nil)
+            case .valid(let existing):
+                payload = existing
+            case .corrupt:
+                throw MeetingVoiceprintVaultError.corruptVault
+            }
+
+            var targetEntry: (dictKey: String, vp: SpeakerVoiceprint)?
+            if let direct = Self.sanitizedVoiceprint(payload.voiceprints[primaryLookup]) {
+                targetEntry = (primaryLookup, direct)
+            } else {
+                for (dictKey, rawVP) in payload.voiceprints.sorted(by: { $0.key < $1.key }) {
+                    if let vp = Self.sanitizedVoiceprint(rawVP), vp.matches(keyOrEmail: primaryLookup) {
+                        targetEntry = (dictKey, vp)
+                        break
+                    }
+                }
+            }
+            guard let (dictKey, primaryVP) = targetEntry else { return (false, nil) }
+
+            let aliasMatchesKey = { (candidateKey: String?, candidateEmail: String?) -> Bool in
+                if let candidateKey {
+                    let variants = Self.personKeyVariants(for: candidateKey)
+                    if variants.contains(where: { aliasVariants.contains($0) }) { return true }
+                }
+                if let e = candidateEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !e.isEmpty,
+                   aliasVariants.contains(e) {
+                    return true
+                }
+                return false
+            }
+
+            let isKeyRemainingAlias = { (raw: String) -> Bool in
+                !Self.personKeyVariants(for: raw).contains(where: { aliasVariants.contains($0) })
+            }
+
+            var remainingAliases = (primaryVP.aliasKeys ?? []).filter(isKeyRemainingAlias)
+            var remainingAliasEmails = (primaryVP.aliasEmails ?? []).filter(isKeyRemainingAlias)
+
+            let matchingSnapshots = primaryVP.mergedSources?.filter {
+                aliasMatchesKey($0.personKey, $0.email)
+            } ?? []
+            let matchingSnapshot = matchingSnapshots.first
+            let remainingSources = primaryVP.mergedSources?.filter {
+                !aliasMatchesKey($0.personKey, $0.email)
+            }
+
+            let allContribs = primaryVP.contributions ?? []
+            let splitContribs = allContribs.filter { aliasMatchesKey($0.sourcePersonKey, $0.sourceEmail) }
+            let keptContribs = allContribs.filter { !aliasMatchesKey($0.sourcePersonKey, $0.sourceEmail) }
+
+            let primaryKeyVariants = Set(Self.personKeyVariants(for: primaryVP.personKey))
+            let borrowedPrimaryEmailMatchesAlias: Bool = {
+                guard let primaryEmail = primaryVP.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      !primaryEmail.isEmpty,
+                      !primaryKeyVariants.contains(primaryEmail) else {
+                    return false
+                }
+                return aliasVariants.contains(primaryEmail)
+            }()
+
+            let hadAlias = remainingAliases.count != (primaryVP.aliasKeys ?? []).count
+                || remainingAliasEmails.count != (primaryVP.aliasEmails ?? []).count
+                || !matchingSnapshots.isEmpty
+                || !splitContribs.isEmpty
+                || borrowedPrimaryEmailMatchesAlias
+            guard hadAlias else { return (false, nil) }
+
+            for snap in matchingSnapshots {
+                if let email = snap.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !email.isEmpty {
+                    let snapEmailVariants = Set(Self.personKeyVariants(for: email))
+                    remainingAliases.removeAll { snapEmailVariants.contains($0.lowercased()) }
+                    remainingAliasEmails.removeAll { snapEmailVariants.contains($0.lowercased()) }
+                }
+                let snapVariants = Set(Self.personKeyVariants(for: snap.personKey))
+                remainingAliases.removeAll { snapVariants.contains($0.lowercased()) }
+            }
+
+            var createdSplitKey: String?
+            // Recreate split standalone profile combining retained snapshot samples + live contributions + legacy history.
+            let snapshotContribs = matchingSnapshots.flatMap { $0.contributions ?? [] }
+            let combinedSplitContribs = Self.deduplicateMeetingContributions(snapshotContribs + splitContribs)
+            let splitLegacySources = matchingSnapshots.filter { $0.contributions?.isEmpty != false }
+            if !combinedSplitContribs.isEmpty {
+                let splitKey = matchingSnapshot?.personKey ?? aliasLookup
+                let splitEmail: String? = {
+                    if let email = matchingSnapshots.compactMap(\.email).first { return email }
+                    if let sourceEmail = combinedSplitContribs.first?.sourceEmail { return sourceEmail }
+                    return (aliasLookup.contains("@") && !aliasLookup.hasPrefix("name:")) ? aliasLookup : nil
+                }()
+                let splitName: String = {
+                    if let displayName = matchingSnapshot?.displayName { return displayName }
+                    if let sourceName = combinedSplitContribs.first?.sourceDisplayName { return sourceName }
+                    if let splitEmail { return splitEmail }
+                    return splitKey
+                }()
+                let splitSeed = SpeakerVoiceprint(
+                    personKey: splitKey,
+                    displayName: splitName,
+                    email: splitEmail,
+                    centroid: combinedSplitContribs[0].embedding,
+                    exemplars: [combinedSplitContribs[0].embedding],
+                    totalSpeechSeconds: 0,
+                    sampleCount: 0,
+                    lastUpdatedAt: now,
+                    contributions: combinedSplitContribs
+                )
+                let rebuiltSplit = Self.rebuiltVoiceprintWithLegacySources(
+                    from: splitSeed,
+                    contributions: combinedSplitContribs,
+                    mergedSources: splitLegacySources.isEmpty ? nil : splitLegacySources,
+                    fallbackDisplayName: splitName,
+                    fallbackEmail: splitEmail,
+                    now: now
+                )
+                payload.voiceprints[splitKey] = rebuiltSplit
+                createdSplitKey = splitKey
+            } else if let matchingSnapshot {
+                if matchingSnapshots.count == 1 {
+                    if let sanitizedSnap = Self.sanitizedVoiceprint(SpeakerVoiceprint(
+                        personKey: matchingSnapshot.personKey,
+                        displayName: matchingSnapshot.displayName,
+                        email: matchingSnapshot.email,
+                        centroid: matchingSnapshot.centroid,
+                        exemplars: matchingSnapshot.exemplars,
+                        totalSpeechSeconds: matchingSnapshot.totalSpeechSeconds,
+                        sampleCount: matchingSnapshot.sampleCount,
+                        lastUpdatedAt: matchingSnapshot.lastUpdatedAt,
+                        contributions: matchingSnapshot.contributions
+                    )) {
+                        payload.voiceprints[matchingSnapshot.personKey] = sanitizedSnap
+                        createdSplitKey = matchingSnapshot.personKey
+                    }
+                } else {
+                    let splitEmail = matchingSnapshots.compactMap(\.email).first
+                        ?? ((aliasLookup.contains("@") && !aliasLookup.hasPrefix("name:")) ? aliasLookup : nil)
+                    let splitSeed = SpeakerVoiceprint(
+                        personKey: matchingSnapshot.personKey,
+                        displayName: matchingSnapshot.displayName,
+                        email: splitEmail,
+                        centroid: matchingSnapshot.centroid,
+                        exemplars: matchingSnapshot.exemplars,
+                        totalSpeechSeconds: matchingSnapshot.totalSpeechSeconds,
+                        sampleCount: matchingSnapshot.sampleCount,
+                        lastUpdatedAt: now,
+                        contributions: nil,
+                        mergedSources: matchingSnapshots
+                    )
+                    let combined = Self.rebuiltVoiceprintFromMergedSources(
+                        base: splitSeed,
+                        sources: matchingSnapshots,
+                        now: now
+                    )
+                    if let sanitizedSnap = Self.sanitizedVoiceprint(combined) {
+                        payload.voiceprints[matchingSnapshot.personKey] = sanitizedSnap
+                        createdSplitKey = matchingSnapshot.personKey
+                    }
+                }
+            }
+
+            let nextAliases: [String]? = remainingAliases.isEmpty ? nil : remainingAliases
+            let nextAliasEmails: [String]? = remainingAliasEmails.isEmpty ? nil : remainingAliasEmails
+            let nextSources: [MergedVoiceprintSnapshot]? = (remainingSources?.isEmpty == false) ? remainingSources : nil
+            var retainedSourceContribs: [MeetingContribution] = []
+            if let nextSources {
+                for src in nextSources {
+                    if let srcContribs = src.contributions {
+                        retainedSourceContribs.append(contentsOf: srcContribs)
+                    }
+                }
+            }
+            let combinedKeptContribs = Self.deduplicateMeetingContributions(retainedSourceContribs + keptContribs)
+
+            let nextPrimaryEmail: String? = borrowedPrimaryEmailMatchesAlias ? nil : primaryVP.email
+            if !combinedKeptContribs.isEmpty {
+                var basePrimary = primaryVP
+                basePrimary.email = nextPrimaryEmail
+                basePrimary.aliasKeys = nextAliases
+                basePrimary.aliasEmails = nextAliasEmails
+                if createdSplitKey != dictKey {
+                    payload.voiceprints[dictKey] = Self.rebuiltVoiceprintWithLegacySources(
+                        from: basePrimary,
+                        contributions: combinedKeptContribs,
+                        mergedSources: nextSources,
+                        fallbackDisplayName: primaryVP.displayName,
+                        fallbackEmail: nextPrimaryEmail,
+                        now: now
+                    )
+                }
+            } else if let nextSources, !nextSources.isEmpty {
+                var updatedPrimary = primaryVP
+                updatedPrimary.email = nextPrimaryEmail
+                updatedPrimary.contributions = nil
+                updatedPrimary.aliasKeys = nextAliases
+                updatedPrimary.aliasEmails = nextAliasEmails
+                updatedPrimary.mergedSources = nextSources
+                if createdSplitKey != dictKey {
+                    payload.voiceprints[dictKey] = Self.rebuiltVoiceprintFromMergedSources(
+                        base: updatedPrimary,
+                        sources: nextSources,
+                        now: now
+                    )
+                }
+            } else if createdSplitKey != dictKey {
+                // Primary had no independent contributions or legacy sources left once this alias was unmerged.
+                payload.voiceprints.removeValue(forKey: dictKey)
+            }
+
+            let postPrimary = canonicalDiskVoiceprint(payload.voiceprints[dictKey])
+            var postSecondary: [String: SpeakerVoiceprint] = [:]
+            if let createdSplitKey, createdSplitKey != dictKey, let splitEntry = payload.voiceprints[createdSplitKey] {
+                postSecondary[createdSplitKey] = canonicalDiskVoiceprint(splitEntry) ?? splitEntry
+            }
+            var rollbackKeys = [dictKey]
+            if let createdSplitKey { rollbackKeys.append(createdSplitKey) }
+            let undo = VaultMergeUndoSnapshot(
+                mergedPrimaryKey: dictKey,
+                mergedSourceKeys: rollbackKeys,
+                previousEntriesByKey: [dictKey: primaryVP],
+                postMergeEntry: postPrimary,
+                postMergeSecondaryEntries: postSecondary.isEmpty ? nil : postSecondary,
+                clearGeneration: clearGen,
+                rootPath: rootURL.standardizedFileURL.path
+            )
+            try writeVaultPayload(payload)
+            return (true, undo)
+        }
+        return outcome ?? (false, nil)
+    }
+
+    private func matchesExpectedPostStateUnlocked(
+        _ undo: VaultMergeUndoSnapshot,
+        in existing: VaultPayload
+    ) -> Bool {
+        if undo.rootPath != nil,
+           existing.voiceprints[undo.mergedPrimaryKey] != canonicalDiskVoiceprint(undo.postMergeEntry) {
+            return false
+        }
+        if let secondary = undo.postMergeSecondaryEntries {
+            for (secKey, expectedSec) in secondary {
+                if existing.voiceprints[secKey] != canonicalDiskVoiceprint(expectedSec) {
+                    return false
+                }
+            }
+        }
+        for prevKey in undo.previousEntriesByKey.keys where prevKey != undo.mergedPrimaryKey {
+            if undo.postMergeSecondaryEntries?[prevKey] != nil {
+                continue
+            }
+            if existing.voiceprints[prevKey] != nil {
+                return false
+            }
+        }
+        return true
+    }
+
+    func canRestoreMergeSnapshot(_ undo: VaultMergeUndoSnapshot) -> Bool {
+        if let expectedRoot = undo.rootPath, expectedRoot != rootURL.standardizedFileURL.path {
+            return false
+        }
+        let (executed, valid) = coordinator.withLock(expectedClearGeneration: undo.clearGeneration) { _ -> Bool in
+            switch readVaultPayloadState() {
+            case .valid(let existing):
+                return matchesExpectedPostStateUnlocked(undo, in: existing)
+            case .missing, .corrupt:
+                return false
+            }
+        }
+        return executed ? (valid ?? false) : false
+    }
+
+    /// Atomically restores an exact pre-merge vault state from `undo`.
+    /// Never bypasses clear-generation fencing and never resurrects a deleted/missing vault.
+    @discardableResult
+    func restoreMergeSnapshot(_ undo: VaultMergeUndoSnapshot, enforceUnmodified: Bool = true) throws -> Bool {
+        if let expectedRoot = undo.rootPath, expectedRoot != rootURL.standardizedFileURL.path {
+            return false
+        }
+        let (executed, restored) = try coordinator.withLock(expectedClearGeneration: undo.clearGeneration) { _ -> Bool in
+            var payload: VaultPayload
+            switch readVaultPayloadState() {
+            case .missing:
+                return false
+            case .valid(let existing):
+                if enforceUnmodified && !matchesExpectedPostStateUnlocked(undo, in: existing) {
+                    return false
+                }
+                payload = existing
+            case .corrupt:
+                throw MeetingVoiceprintVaultError.corruptVault
+            }
+            payload.voiceprints.removeValue(forKey: undo.mergedPrimaryKey)
+            for key in undo.mergedSourceKeys {
+                payload.voiceprints.removeValue(forKey: key)
+            }
+            for (key, vp) in undo.previousEntriesByKey {
+                payload.voiceprints[key] = vp
+            }
+            try writeVaultPayload(payload)
+            return true
+        }
+        return executed ? (restored ?? false) : false
     }
 
     /// Computes similarity scores `[clusterKey: [candidate.personKey: score]]`
@@ -514,13 +1489,17 @@ struct MeetingVoiceprintVault: Sendable {
             return [:]
         }
 
-        // Pre-index stored voiceprints by canonical key and unique lowercase displayName so
-        // large calendar candidate lists resolve in O(N + M) rather than O(N * M).
+        // Pre-index stored voiceprints by canonical key, alias keys/emails, and unique
+        // lowercase displayName so large calendar candidate lists resolve in O(N + M).
         var sanitizedByKey: [String: SpeakerVoiceprint] = [:]
+        var sanitizedByAliasKey: [String: SpeakerVoiceprint] = [:]
         var byLowerName: [String: SpeakerVoiceprint?] = [:]
         for (key, rawVP) in payload.voiceprints {
             guard let vp = Self.sanitizedVoiceprint(rawVP) else { continue }
             sanitizedByKey[key] = vp
+            for aliasKey in vp.allPersonKeys {
+                sanitizedByAliasKey[aliasKey] = sanitizedByAliasKey[aliasKey] ?? vp
+            }
             let lowerName = vp.displayName.lowercased()
             if byLowerName.index(forKey: lowerName) == nil {
                 byLowerName[lowerName] = vp
@@ -534,9 +1513,14 @@ struct MeetingVoiceprintVault: Sendable {
         for candidate in candidates {
             if let direct = sanitizedByKey[candidate.personKey] {
                 matchedVoiceprints.append((candidate.personKey, direct))
+            } else if let byAlias = sanitizedByAliasKey[candidate.personKey]
+                        ?? candidate.email.flatMap({ sanitizedByAliasKey[$0.lowercased()] }) {
+                matchedVoiceprints.append((candidate.personKey, byAlias))
             } else {
                 let lowerName = candidate.displayName.lowercased()
-                if let byNameKey = sanitizedByKey["name:\(lowerName)"] {
+                if !lowerName.isEmpty,
+                   !lowerName.contains("@"),
+                   let byNameKey = sanitizedByKey["name:\(lowerName)"] ?? sanitizedByKey[lowerName] {
                     matchedVoiceprints.append((candidate.personKey, byNameKey))
                 } else if let entry = byLowerName[lowerName], let unique = entry {
                     matchedVoiceprints.append((candidate.personKey, unique))
@@ -585,10 +1569,27 @@ struct MeetingVoiceprintVault: Sendable {
             return [:]
         }
 
-        let enrolledCandidates = activeCandidates.filter {
-            resolveVoiceprint(for: $0, in: payload.voiceprints) != nil
+        // Deduplicate candidates resolving to the same merged voiceprint so Hungarian
+        // assignment cannot assign one person to multiple clusters or suppress margins.
+        var enrolledEntries: [(candidate: CandidatePerson, voiceprint: SpeakerVoiceprint)] = []
+        var entryIndexByVoiceprintKey: [String: Int] = [:]
+        for candidate in activeCandidates {
+            guard let vp = resolveVoiceprint(for: candidate, in: payload.voiceprints) else { continue }
+            if let existingIndex = entryIndexByVoiceprintKey[vp.personKey] {
+                let existing = enrolledEntries[existingIndex].candidate
+                let existingIsCanonical = existing.personKey == vp.personKey
+                    || (vp.email != nil && existing.email?.lowercased() == vp.email?.lowercased())
+                let candidateIsCanonical = candidate.personKey == vp.personKey
+                    || (vp.email != nil && candidate.email?.lowercased() == vp.email?.lowercased())
+                if candidateIsCanonical && !existingIsCanonical {
+                    enrolledEntries[existingIndex] = (candidate, vp)
+                }
+                continue
+            }
+            entryIndexByVoiceprintKey[vp.personKey] = enrolledEntries.count
+            enrolledEntries.append((candidate, vp))
         }
-        guard !enrolledCandidates.isEmpty else { return [:] }
+        guard !enrolledEntries.isEmpty else { return [:] }
 
         let clusterKeys = clusterEmbeddings.keys.sorted()
         let autoThreshold = isGlobalFallback ? Self.globalAutoAssignThreshold : Self.calendarAutoAssignThreshold
@@ -599,12 +1600,11 @@ struct MeetingVoiceprintVault: Sendable {
         matrix.reserveCapacity(clusterKeys.count)
         for clusterKey in clusterKeys {
             guard let embedding = Self.l2Normalize(clusterEmbeddings[clusterKey] ?? []) else {
-                matrix.append(Array(repeating: 0, count: enrolledCandidates.count))
+                matrix.append(Array(repeating: 0, count: enrolledEntries.count))
                 continue
             }
-            let row = enrolledCandidates.map { candidate -> Double in
-                guard let vp = resolveVoiceprint(for: candidate, in: payload.voiceprints) else { return 0 }
-                return Double(Self.similarity(embedding: embedding, to: vp))
+            let row = enrolledEntries.map { entry -> Double in
+                Double(Self.similarity(embedding: embedding, to: entry.voiceprint))
             }
             matrix.append(row)
         }
@@ -621,11 +1621,11 @@ struct MeetingVoiceprintVault: Sendable {
                 .filter { $0.offset != colIndex }
                 .map { Float($0.element) }
                 .max() ?? 0
-            let hasMargin = enrolledCandidates.count < 2 || (similarity - runnerUp) >= autoMargin
+            let hasMargin = enrolledEntries.count < 2 || (similarity - runnerUp) >= autoMargin
             let isAuto = similarity >= autoThreshold && hasMargin
 
             matches[clusterKeys[rowIndex]] = VoiceprintMatch(
-                candidate: enrolledCandidates[colIndex],
+                candidate: enrolledEntries[colIndex].candidate,
                 similarity: similarity,
                 isAutoAssignable: isAuto
             )
@@ -851,29 +1851,132 @@ struct MeetingVoiceprintVault: Sendable {
         speechSeconds: Double,
         sourceMeetingID: UUID?,
         allowOutlierOverride: Bool,
+        canonicalTarget: CanonicalEnrollmentTarget? = nil,
         now: Date
     ) -> Bool {
-        var existingRecord: SpeakerVoiceprint? = sanitizedVoiceprint(payload.voiceprints[candidate.personKey])
+        let storageCandidate: CandidatePerson = {
+            guard let canonicalTarget else { return candidate }
+            let canonicalEmail: String? = {
+                if let explicit = canonicalTarget.email { return explicit }
+                if !Set(Self.personKeyVariants(for: canonicalTarget.personKey))
+                    .isDisjoint(with: Self.personKeyVariants(for: candidate.personKey)) {
+                    return candidate.email
+                }
+                return nil
+            }()
+            return CandidatePerson(
+                personKey: canonicalTarget.personKey,
+                displayName: canonicalTarget.displayName ?? candidate.displayName,
+                email: canonicalEmail
+            )
+        }()
+
+        var existingKey = storageCandidate.personKey
+        var existingRecord: SpeakerVoiceprint? = sanitizedVoiceprint(payload.voiceprints[storageCandidate.personKey])
+        if existingRecord == nil, storageCandidate.personKey != candidate.personKey {
+            existingRecord = sanitizedVoiceprint(payload.voiceprints[candidate.personKey])
+            if existingRecord != nil { existingKey = candidate.personKey }
+        }
+        // If `storageCandidate` or raw `candidate` is an alias email/key of an existing merged voiceprint,
+        // update that canonical profile directly instead of spawning a duplicate entry.
+        if existingRecord == nil {
+            for (dictKey, rawVP) in payload.voiceprints.sorted(by: { $0.key < $1.key }) {
+                if let vp = sanitizedVoiceprint(rawVP),
+                   vp.matches(candidate: storageCandidate) || vp.matches(candidate: candidate) {
+                    existingKey = dictKey
+                    existingRecord = vp
+                    break
+                }
+            }
+        }
         // If this person was previously enrolled under a name-only key and we now
         // have their email key, promote the record cleanly to avoid duplicates.
         var migratedOldNameKey: String?
-        if existingRecord == nil, candidate.email != nil {
-            let nameKey = "name:\(candidate.displayName.lowercased())"
-            if let oldNameRecord = sanitizedVoiceprint(payload.voiceprints[nameKey]) {
+        if existingRecord == nil, storageCandidate.email != nil {
+            let bareNameKey = storageCandidate.displayName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let nameKeyCandidates = (!bareNameKey.isEmpty && !bareNameKey.contains("@"))
+                ? ["name:\(bareNameKey)", bareNameKey]
+                : []
+            if let matchedNameKey = nameKeyCandidates.first(where: { sanitizedVoiceprint(payload.voiceprints[$0]) != nil }),
+               let oldNameRecord = sanitizedVoiceprint(payload.voiceprints[matchedNameKey]) {
+                let promotedEmail = storageCandidate.email ?? oldNameRecord.email
+                let oldPrimaryVariants = Set(personKeyVariants(for: oldNameRecord.personKey))
+                    .union(personKeyVariants(for: matchedNameKey))
+                let rekeyContribution = { (contrib: MeetingContribution) -> MeetingContribution in
+                    let hasSourceEmail = contrib.sourceEmail?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .isEmpty == false
+                    guard !hasSourceEmail else { return contrib }
+                    let cleanSourceKey = contrib.sourcePersonKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let isOldPrimaryOwned = cleanSourceKey.isEmpty
+                        || !Set(Self.personKeyVariants(for: cleanSourceKey)).isDisjoint(with: oldPrimaryVariants)
+                    guard isOldPrimaryOwned else { return contrib }
+                    var updated = contrib
+                    updated.sourcePersonKey = storageCandidate.personKey
+                    updated.sourceDisplayName = storageCandidate.displayName
+                    updated.sourceEmail = promotedEmail
+                    return updated
+                }
+                let promotedContribs = oldNameRecord.contributions?.map(rekeyContribution)
+                let promotedSources = oldNameRecord.mergedSources?.map { src in
+                    let hasSrcEmail = src.email?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .isEmpty == false
+                    let isOldPrimarySnapshot = !hasSrcEmail
+                        && !Set(Self.personKeyVariants(for: src.personKey)).isDisjoint(with: oldPrimaryVariants)
+                    guard isOldPrimarySnapshot else { return src }
+                    return MergedVoiceprintSnapshot(
+                        personKey: storageCandidate.personKey,
+                        displayName: storageCandidate.displayName,
+                        email: promotedEmail,
+                        centroid: src.centroid,
+                        exemplars: src.exemplars,
+                        totalSpeechSeconds: src.totalSpeechSeconds,
+                        sampleCount: src.sampleCount,
+                        lastUpdatedAt: src.lastUpdatedAt,
+                        contributions: src.contributions?.map(rekeyContribution)
+                    )
+                }
                 existingRecord = SpeakerVoiceprint(
-                    personKey: candidate.personKey,
-                    displayName: candidate.displayName,
-                    email: candidate.email ?? oldNameRecord.email,
+                    personKey: storageCandidate.personKey,
+                    displayName: storageCandidate.displayName,
+                    email: promotedEmail,
                     centroid: oldNameRecord.centroid,
                     exemplars: oldNameRecord.exemplars,
                     totalSpeechSeconds: oldNameRecord.totalSpeechSeconds,
                     sampleCount: oldNameRecord.sampleCount,
                     lastUpdatedAt: oldNameRecord.lastUpdatedAt,
-                    contributions: oldNameRecord.contributions
+                    contributions: promotedContribs,
+                    aliasKeys: oldNameRecord.aliasKeys,
+                    aliasEmails: oldNameRecord.aliasEmails,
+                    mergedSources: promotedSources
                 )
-                migratedOldNameKey = nameKey
+                migratedOldNameKey = matchedNameKey
             }
         }
+
+        let extraAliasKeys: [String] = {
+            var keys = Set<String>()
+            if let canonicalTarget {
+                keys.formUnion(canonicalTarget.aliasKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+                if candidate.personKey != storageCandidate.personKey {
+                    keys.insert(candidate.personKey)
+                }
+            }
+            return keys.filter { !$0.isEmpty && $0 != existingKey }.sorted()
+        }()
+        let extraAliasEmails: [String] = {
+            var emails = Set<String>()
+            if let canonicalTarget {
+                emails.formUnion(canonicalTarget.aliasEmails.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+                if let candEmail = candidate.email, candEmail != storageCandidate.email {
+                    emails.insert(candEmail)
+                }
+            }
+            return emails.filter { !$0.isEmpty }.sorted()
+        }()
 
         if var existing = existingRecord {
             // Reject outlier updates unless explicitly overridden so a misattribution
@@ -885,20 +1988,85 @@ struct MeetingVoiceprintVault: Sendable {
                 }
             }
 
+            if !extraAliasKeys.isEmpty {
+                let combinedKeys = Set((existing.aliasKeys ?? []) + extraAliasKeys).filter { $0 != existing.personKey }.sorted()
+                existing.aliasKeys = combinedKeys.isEmpty ? nil : combinedKeys
+            }
+            if !extraAliasEmails.isEmpty {
+                let primaryEmailLower = (existing.email ?? storageCandidate.email)?.lowercased()
+                let combinedEmails = Set((existing.aliasEmails ?? []) + extraAliasEmails)
+                    .filter { !$0.isEmpty && $0 != primaryEmailLower }
+                    .sorted()
+                existing.aliasEmails = combinedEmails.isEmpty ? nil : combinedEmails
+            }
+
             if let sourceMeetingID {
                 var contribs = existing.contributions ?? []
-                contribs.removeAll { $0.meetingID == sourceMeetingID }
-                contribs.append(MeetingContribution(
+                var mergedSourcesToKeep = existing.mergedSources
+                if contribs.isEmpty && (mergedSourcesToKeep?.isEmpty != false) && existing.sampleCount > 0 {
+                    mergedSourcesToKeep = [
+                        MergedVoiceprintSnapshot(
+                            personKey: existing.personKey,
+                            displayName: existing.displayName,
+                            email: existing.email,
+                            centroid: existing.centroid,
+                            exemplars: existing.exemplars,
+                            totalSpeechSeconds: existing.totalSpeechSeconds,
+                            sampleCount: existing.sampleCount,
+                            lastUpdatedAt: existing.lastUpdatedAt,
+                            contributions: nil
+                        )
+                    ]
+                }
+                let isMerged = Self.isMergedVoiceprint(existing)
+                var enrollVars = Self.candidateVariants(for: candidate)
+                if let migratedOldNameKey {
+                    enrollVars.formUnion(Self.personKeyVariants(for: migratedOldNameKey))
+                }
+                contribs.removeAll { item in
+                    guard item.meetingID == sourceMeetingID else { return false }
+                    guard isMerged else { return true }
+                    return Self.contributionMatchesCandidate(
+                        item,
+                        fallbackSourceKey: existing.personKey,
+                        fallbackSourceEmail: existing.email,
+                        candidateVariants: enrollVars
+                    )
+                }
+                if let currentSources = mergedSourcesToKeep {
+                    let scrubbed = Self.removingContributions(
+                        forMeetingID: sourceMeetingID,
+                        matchingCandidateVariants: isMerged ? enrollVars : nil,
+                        from: currentSources,
+                        now: now
+                    )
+                    mergedSourcesToKeep = scrubbed.isEmpty ? nil : scrubbed
+                }
+                let newContribution = MeetingContribution(
                     meetingID: sourceMeetingID,
                     embedding: normalizedEmbedding,
                     speechSeconds: speechSeconds,
-                    recordedAt: now
-                ))
-                existing = rebuiltVoiceprint(
+                    recordedAt: now,
+                    sourcePersonKey: candidate.personKey,
+                    sourceDisplayName: candidate.displayName,
+                    sourceEmail: candidate.email
+                )
+                contribs.append(newContribution)
+                if isMerged {
+                    mergedSourcesToKeep = Self.upsertingLiveSourceSnapshot(
+                        newContribution,
+                        candidate: candidate,
+                        into: mergedSourcesToKeep,
+                        enrollVariants: enrollVars,
+                        now: now
+                    )
+                }
+                existing = rebuiltVoiceprintWithLegacySources(
                     from: existing,
                     contributions: contribs,
-                    fallbackDisplayName: candidate.displayName,
-                    fallbackEmail: candidate.email,
+                    mergedSources: mergedSourcesToKeep,
+                    fallbackDisplayName: storageCandidate.displayName,
+                    fallbackEmail: storageCandidate.email,
                     now: now
                 )
             } else {
@@ -939,10 +2107,10 @@ struct MeetingVoiceprintVault: Sendable {
                     }
                 }
 
-                if !candidate.displayName.contains("@") || existing.displayName.contains("@") {
-                    existing.displayName = candidate.displayName
+                if !storageCandidate.displayName.contains("@") || existing.displayName.contains("@") {
+                    existing.displayName = storageCandidate.displayName
                 }
-                if existing.email == nil, let email = candidate.email {
+                if existing.email == nil, let email = storageCandidate.email {
                     existing.email = email
                 }
                 existing.totalSpeechSeconds += speechSeconds
@@ -953,26 +2121,49 @@ struct MeetingVoiceprintVault: Sendable {
             if let migratedOldNameKey {
                 payload.voiceprints.removeValue(forKey: migratedOldNameKey)
             }
-            payload.voiceprints[candidate.personKey] = existing
+            payload.voiceprints[existingKey] = existing
         } else {
             let contributions: [MeetingContribution]? = sourceMeetingID.map {
                 [MeetingContribution(
                     meetingID: $0,
                     embedding: normalizedEmbedding,
                     speechSeconds: speechSeconds,
-                    recordedAt: now
+                    recordedAt: now,
+                    sourcePersonKey: candidate.personKey,
+                    sourceDisplayName: candidate.displayName,
+                    sourceEmail: candidate.email
                 )]
             }
-            payload.voiceprints[candidate.personKey] = SpeakerVoiceprint(
-                personKey: candidate.personKey,
-                displayName: candidate.displayName,
-                email: candidate.email,
+            let primaryEmailLower = storageCandidate.email?.lowercased()
+            let initialAliasKeys = extraAliasKeys.filter { $0 != storageCandidate.personKey }
+            let initialAliasEmails = extraAliasEmails.filter { $0 != primaryEmailLower }
+            payload.voiceprints[storageCandidate.personKey] = SpeakerVoiceprint(
+                personKey: storageCandidate.personKey,
+                displayName: storageCandidate.displayName,
+                email: storageCandidate.email,
                 centroid: normalizedEmbedding,
                 exemplars: [normalizedEmbedding],
                 totalSpeechSeconds: speechSeconds,
                 sampleCount: 1,
                 lastUpdatedAt: now,
-                contributions: contributions
+                contributions: contributions,
+                aliasKeys: initialAliasKeys.isEmpty ? nil : initialAliasKeys,
+                aliasEmails: initialAliasEmails.isEmpty ? nil : initialAliasEmails,
+                mergedSources: (contributions != nil && (!initialAliasKeys.isEmpty || !initialAliasEmails.isEmpty))
+                    ? [
+                        MergedVoiceprintSnapshot(
+                            personKey: candidate.personKey,
+                            displayName: candidate.displayName,
+                            email: candidate.email,
+                            centroid: normalizedEmbedding,
+                            exemplars: [normalizedEmbedding],
+                            totalSpeechSeconds: speechSeconds,
+                            sampleCount: 1,
+                            lastUpdatedAt: now,
+                            contributions: contributions
+                        )
+                    ]
+                    : nil
             )
         }
         return true
@@ -992,6 +2183,35 @@ struct MeetingVoiceprintVault: Sendable {
             return vp
         }
         return nil
+    }
+
+    private static func rebuiltVoiceprintWithLegacySources(
+        from existing: SpeakerVoiceprint,
+        contributions: [MeetingContribution],
+        mergedSources: [MergedVoiceprintSnapshot]?,
+        fallbackDisplayName: String,
+        fallbackEmail: String?,
+        now: Date
+    ) -> SpeakerVoiceprint {
+        var rebuilt = rebuiltVoiceprint(
+            from: existing,
+            contributions: contributions,
+            fallbackDisplayName: fallbackDisplayName,
+            fallbackEmail: fallbackEmail,
+            now: now
+        )
+        rebuilt.mergedSources = mergedSources
+        if let mergedSources {
+            let legacySources = mergedSources.filter { $0.contributions?.isEmpty != false }
+            if !legacySources.isEmpty {
+                rebuilt = rebuiltVoiceprintBlendingLegacySources(
+                    base: rebuilt,
+                    legacySources: legacySources,
+                    now: now
+                )
+            }
+        }
+        return rebuilt
     }
 
     private static func rebuiltVoiceprint(
@@ -1046,8 +2266,328 @@ struct MeetingVoiceprintVault: Sendable {
             totalSpeechSeconds: totalSpeech,
             sampleCount: sorted.count,
             lastUpdatedAt: now,
-            contributions: sorted
+            contributions: sorted,
+            aliasKeys: existing.aliasKeys,
+            aliasEmails: existing.aliasEmails,
+            mergedSources: existing.mergedSources
         )
+    }
+
+    private static func deduplicateMeetingContributions(_ items: [MeetingContribution]) -> [MeetingContribution] {
+        var bestByKey: [String: MeetingContribution] = [:]
+        for item in items where item.embedding.count == embeddingDimension {
+            let sourcePart = item.sourcePersonKey ?? ""
+            let dedupKey = "\(item.meetingID.uuidString.lowercased())|\(sourcePart)"
+            if let existing = bestByKey[dedupKey] {
+                if item.speechSeconds > existing.speechSeconds || (item.speechSeconds == existing.speechSeconds && item.recordedAt > existing.recordedAt) {
+                    bestByKey[dedupKey] = item
+                }
+            } else {
+                bestByKey[dedupKey] = item
+            }
+        }
+        return bestByKey.values.sorted { lhs, rhs in
+            if lhs.recordedAt != rhs.recordedAt { return lhs.recordedAt < rhs.recordedAt }
+            return lhs.meetingID.uuidString < rhs.meetingID.uuidString
+        }
+    }
+
+    private static func upsertingLiveSourceSnapshot(
+        _ contrib: MeetingContribution,
+        candidate: CandidatePerson,
+        into sources: [MergedVoiceprintSnapshot]?,
+        enrollVariants: Set<String>,
+        now: Date
+    ) -> [MergedVoiceprintSnapshot] {
+        var nextSources = sources ?? []
+        if let idx = nextSources.firstIndex(where: { src in
+            guard src.contributions != nil else { return false }
+            return !Set(personKeyVariants(for: src.personKey)).isDisjoint(with: enrollVariants)
+        }) {
+            var updatedContribs = nextSources[idx].contributions ?? []
+            updatedContribs.append(contrib)
+            let deduped = deduplicateMeetingContributions(updatedContribs)
+            let existing = nextSources[idx]
+            let seed = SpeakerVoiceprint(
+                personKey: existing.personKey,
+                displayName: existing.displayName,
+                email: existing.email,
+                centroid: existing.centroid,
+                exemplars: existing.exemplars,
+                totalSpeechSeconds: existing.totalSpeechSeconds,
+                sampleCount: existing.sampleCount,
+                lastUpdatedAt: now,
+                contributions: deduped
+            )
+            let rebuilt = rebuiltVoiceprint(
+                from: seed,
+                contributions: deduped,
+                fallbackDisplayName: existing.displayName,
+                fallbackEmail: existing.email,
+                now: now
+            )
+            nextSources[idx] = MergedVoiceprintSnapshot(
+                personKey: rebuilt.personKey,
+                displayName: rebuilt.displayName,
+                email: rebuilt.email,
+                centroid: rebuilt.centroid,
+                exemplars: rebuilt.exemplars,
+                totalSpeechSeconds: rebuilt.totalSpeechSeconds,
+                sampleCount: rebuilt.sampleCount,
+                lastUpdatedAt: rebuilt.lastUpdatedAt,
+                contributions: rebuilt.contributions
+            )
+        } else {
+            nextSources.append(MergedVoiceprintSnapshot(
+                personKey: candidate.personKey,
+                displayName: candidate.displayName,
+                email: candidate.email,
+                centroid: contrib.embedding,
+                exemplars: [contrib.embedding],
+                totalSpeechSeconds: contrib.speechSeconds,
+                sampleCount: 1,
+                lastUpdatedAt: now,
+                contributions: [contrib]
+            ))
+        }
+        return nextSources
+    }
+
+    private static func isMergedVoiceprint(_ vp: SpeakerVoiceprint) -> Bool {
+        if let aliasKeys = vp.aliasKeys, !aliasKeys.isEmpty {
+            return true
+        }
+        if let aliasEmails = vp.aliasEmails, !aliasEmails.isEmpty {
+            return true
+        }
+        guard let sources = vp.mergedSources, !sources.isEmpty else {
+            return false
+        }
+        let primaryVariants = Set(personKeyVariants(for: vp.personKey))
+        return sources.contains { src in
+            Set(personKeyVariants(for: src.personKey)).isDisjoint(with: primaryVariants)
+        }
+    }
+
+    private static func candidateVariants(for candidate: CandidatePerson) -> Set<String> {
+        var variants = Set(personKeyVariants(for: candidate.personKey))
+        if let email = candidate.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !email.isEmpty {
+            variants.insert(email)
+        }
+        return variants
+    }
+
+    private static func identityMatchesCandidate(
+        sourceKey: String?,
+        sourceEmail: String?,
+        candidateVariants: Set<String>
+    ) -> Bool {
+        guard !candidateVariants.isEmpty else { return false }
+        if let sourceKey,
+           !Set(personKeyVariants(for: sourceKey)).isDisjoint(with: candidateVariants) {
+            return true
+        }
+        if let email = sourceEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !email.isEmpty,
+           candidateVariants.contains(email) {
+            return true
+        }
+        return false
+    }
+
+    private static func contributionMatchesCandidate(
+        _ contrib: MeetingContribution,
+        fallbackSourceKey: String?,
+        fallbackSourceEmail: String?,
+        candidateVariants: Set<String>
+    ) -> Bool {
+        let hasSourceKey = contrib.sourcePersonKey?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+        let hasSourceEmail = contrib.sourceEmail?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+        if hasSourceKey || hasSourceEmail {
+            return identityMatchesCandidate(
+                sourceKey: contrib.sourcePersonKey,
+                sourceEmail: contrib.sourceEmail,
+                candidateVariants: candidateVariants
+            )
+        }
+        return identityMatchesCandidate(
+            sourceKey: fallbackSourceKey,
+            sourceEmail: fallbackSourceEmail,
+            candidateVariants: candidateVariants
+        )
+    }
+
+    private static func rebuiltAfterContributionRemoval(
+        base: SpeakerVoiceprint,
+        remainingContribs: [MeetingContribution],
+        updatedSources: [MergedVoiceprintSnapshot]?,
+        now: Date
+    ) -> SpeakerVoiceprint? {
+        if remainingContribs.isEmpty && updatedSources == nil {
+            return nil
+        }
+        if !remainingContribs.isEmpty {
+            return rebuiltVoiceprintWithLegacySources(
+                from: base,
+                contributions: remainingContribs,
+                mergedSources: updatedSources,
+                fallbackDisplayName: base.displayName,
+                fallbackEmail: base.email,
+                now: now
+            )
+        }
+        let retainedSourceContribs = deduplicateMeetingContributions(
+            (updatedSources ?? []).flatMap { $0.contributions ?? [] }
+        )
+        if !retainedSourceContribs.isEmpty {
+            return rebuiltVoiceprintWithLegacySources(
+                from: base,
+                contributions: retainedSourceContribs,
+                mergedSources: updatedSources,
+                fallbackDisplayName: base.displayName,
+                fallbackEmail: base.email,
+                now: now
+            )
+        }
+        var remaining = base
+        remaining.contributions = nil
+        remaining.mergedSources = updatedSources
+        return rebuiltVoiceprintFromMergedSources(
+            base: remaining,
+            sources: updatedSources ?? [],
+            now: now
+        )
+    }
+
+    private static func removingContributions(
+        forMeetingID meetingID: UUID,
+        matchingCandidateVariants: Set<String>? = nil,
+        from sources: [MergedVoiceprintSnapshot],
+        now: Date
+    ) -> [MergedVoiceprintSnapshot] {
+        var out: [MergedVoiceprintSnapshot] = []
+        for var src in sources {
+            guard var srcContribs = src.contributions else {
+                out.append(src)
+                continue
+            }
+            let shouldRemove = { (item: MeetingContribution) -> Bool in
+                guard item.meetingID == meetingID else { return false }
+                guard let matchingCandidateVariants else { return true }
+                return contributionMatchesCandidate(
+                    item,
+                    fallbackSourceKey: src.personKey,
+                    fallbackSourceEmail: src.email,
+                    candidateVariants: matchingCandidateVariants
+                )
+            }
+            if srcContribs.contains(where: shouldRemove) {
+                srcContribs.removeAll(where: shouldRemove)
+                guard !srcContribs.isEmpty else { continue }
+                let seed = SpeakerVoiceprint(
+                    personKey: src.personKey,
+                    displayName: src.displayName,
+                    email: src.email,
+                    centroid: src.centroid,
+                    exemplars: src.exemplars,
+                    totalSpeechSeconds: src.totalSpeechSeconds,
+                    sampleCount: src.sampleCount,
+                    lastUpdatedAt: now,
+                    contributions: srcContribs
+                )
+                let rebuilt = rebuiltVoiceprint(
+                    from: seed,
+                    contributions: srcContribs,
+                    fallbackDisplayName: src.displayName,
+                    fallbackEmail: src.email,
+                    now: now
+                )
+                src.centroid = rebuilt.centroid
+                src.exemplars = rebuilt.exemplars
+                src.totalSpeechSeconds = rebuilt.totalSpeechSeconds
+                src.sampleCount = rebuilt.sampleCount
+                src.lastUpdatedAt = rebuilt.lastUpdatedAt
+                src.contributions = rebuilt.contributions
+            }
+            out.append(src)
+        }
+        return out
+    }
+
+    private static func rebuiltVoiceprintFromMergedSources(
+        base: SpeakerVoiceprint,
+        sources: [MergedVoiceprintSnapshot],
+        now: Date
+    ) -> SpeakerVoiceprint {
+        guard !sources.isEmpty else { return base }
+        var accum = [Float](repeating: 0, count: embeddingDimension)
+        var totalSpeech: Double = 0
+        var totalSamples = 0
+        var candidateExemplars: [[Float]] = []
+        for src in sources {
+            let speech = max(1.0, src.totalSpeechSeconds)
+            if let norm = l2Normalize(src.centroid) {
+                let w = Float(speech)
+                for i in 0..<embeddingDimension {
+                    accum[i] += norm[i] * w
+                }
+                candidateExemplars.append(norm)
+            }
+            for ex in src.exemplars {
+                if let norm = l2Normalize(ex) {
+                    candidateExemplars.append(norm)
+                }
+            }
+            totalSpeech += src.totalSpeechSeconds
+            totalSamples += max(1, src.sampleCount)
+        }
+        let centroid = l2Normalize(accum) ?? base.centroid
+        var exemplars: [[Float]] = []
+        for vec in candidateExemplars.sorted(by: {
+            cosineSimilarity($0, centroid) > cosineSimilarity($1, centroid)
+        }) {
+            let dup = exemplars.contains { cosineSimilarity($0, vec) >= 0.985 }
+            if !dup {
+                exemplars.append(vec)
+                if exemplars.count >= maxExemplarsPerSpeaker { break }
+            }
+        }
+        if exemplars.isEmpty { exemplars = [centroid] }
+        var updated = base
+        updated.centroid = centroid
+        updated.exemplars = exemplars
+        updated.totalSpeechSeconds = totalSpeech
+        updated.sampleCount = max(1, totalSamples)
+        updated.lastUpdatedAt = now
+        return updated
+    }
+
+    private static func rebuiltVoiceprintBlendingLegacySources(
+        base: SpeakerVoiceprint,
+        legacySources: [MergedVoiceprintSnapshot],
+        now: Date
+    ) -> SpeakerVoiceprint {
+        guard !legacySources.isEmpty else { return base }
+        var combinedSources: [MergedVoiceprintSnapshot] = [
+            MergedVoiceprintSnapshot(
+                personKey: base.personKey,
+                displayName: base.displayName,
+                email: base.email,
+                centroid: base.centroid,
+                exemplars: base.exemplars,
+                totalSpeechSeconds: base.totalSpeechSeconds,
+                sampleCount: base.sampleCount,
+                lastUpdatedAt: base.lastUpdatedAt,
+                contributions: base.contributions
+            )
+        ]
+        combinedSources.append(contentsOf: legacySources)
+        return rebuiltVoiceprintFromMergedSources(base: base, sources: combinedSources, now: now)
     }
 
     private func resolveVoiceprint(
@@ -1057,11 +2597,19 @@ struct MeetingVoiceprintVault: Sendable {
         if let direct = Self.sanitizedVoiceprint(voiceprints[candidate.personKey]) {
             return direct
         }
+        for (_, rawVP) in voiceprints.sorted(by: { $0.key < $1.key }) {
+            if let vp = Self.sanitizedVoiceprint(rawVP), vp.matches(candidate: candidate) {
+                return vp
+            }
+        }
         // Fallback: if candidate has email key but was enrolled earlier by name only, match uniquely.
-        let lowerName = candidate.displayName.lowercased()
-        let nameKey = "name:\(lowerName)"
-        if let byNameKey = Self.sanitizedVoiceprint(voiceprints[nameKey]) {
-            return byNameKey
+        let lowerName = candidate.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lowerName.isEmpty && !lowerName.contains("@") {
+            for nameKey in ["name:\(lowerName)", lowerName] {
+                if let byNameKey = Self.sanitizedVoiceprint(voiceprints[nameKey]) {
+                    return byNameKey
+                }
+            }
         }
         let matchingByName = voiceprints.values.compactMap { vp -> SpeakerVoiceprint? in
             guard vp.displayName.caseInsensitiveCompare(candidate.displayName) == .orderedSame else {
@@ -1096,6 +2644,7 @@ struct MeetingVoiceprintVault: Sendable {
         try ensureSecureDirectory(rootURL)
         let data = try makeEncoder().encode(payload)
         try writeSecure(data, to: vaultURL)
+        coordinator.bumpMutationRevision()
     }
 
     private func ensureSecureDirectory(_ url: URL) throws {
@@ -1189,6 +2738,16 @@ struct MeetingVoiceprintVault: Sendable {
             for stale in sorted.dropFirst(Self.maxRetainedMeetingClusterFiles) {
                 try? fileManager.removeItem(at: stale.url)
             }
+        }
+    }
+
+    private func canonicalDiskVoiceprint(_ vp: SpeakerVoiceprint?) -> SpeakerVoiceprint? {
+        guard let vp else { return nil }
+        do {
+            let data = try makeEncoder().encode(vp)
+            return try makeDecoder().decode(SpeakerVoiceprint.self, from: data)
+        } catch {
+            return vp
         }
     }
 

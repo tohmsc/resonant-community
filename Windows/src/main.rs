@@ -15,11 +15,9 @@ use resonant::settings::SettingsManager;
 use resonant::win32::single_instance::{notify_existing_instance, SingleInstanceGuard};
 
 fn init_logging() {
+    use tracing_subscriber::util::SubscriberInitExt;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
+    let _ = resonant::diagnostics::build_process_log_subscriber(filter).try_init();
 }
 
 fn main() -> ExitCode {

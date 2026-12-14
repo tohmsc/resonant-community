@@ -269,7 +269,21 @@ impl AIEngineService {
         found
     }
 
+    fn has_byok_ready(cfg: &AIEngineConfig) -> bool {
+        let byok_endpoint = cfg.byok_provider.resolved_endpoint_url(&cfg.byok_base_url);
+        !cfg.hipaa_mode
+            && !cfg.byok_api_key.trim().is_empty()
+            && (cfg.byok_provider != AIBYOKProvider::Custom || is_allowed_endpoint_url(&byok_endpoint))
+    }
+
     pub async fn probe_capabilities(cfg: &AIEngineConfig) -> AICapabilities {
+        Self::probe_capabilities_with_options(cfg, true).await
+    }
+
+    pub async fn probe_capabilities_with_options(
+        cfg: &AIEngineConfig,
+        include_cli: bool,
+    ) -> AICapabilities {
         let local_fut = async {
             if is_allowed_endpoint_url(&cfg.local_endpoint_url)
                 && (!cfg.hipaa_mode || is_loopback_endpoint_url(&cfg.local_endpoint_url))
@@ -282,31 +296,38 @@ impl AIEngineService {
             }
             (false, Vec::new())
         };
-        let cli_fut = tokio::task::spawn_blocking(Self::detect_subscription_clis);
-
-        let ((local_reachable, detected_local_models), cli_res) = tokio::join!(local_fut, cli_fut);
-        let detected_clis = cli_res.unwrap_or_default();
-
-        let byok_endpoint = cfg.byok_provider.resolved_endpoint_url(&cfg.byok_base_url);
-        let has_byok_key = !cfg.hipaa_mode
-            && !cfg.byok_api_key.trim().is_empty()
-            && (cfg.byok_provider != AIBYOKProvider::Custom || is_allowed_endpoint_url(&byok_endpoint));
+        let (local_reachable, detected_local_models, detected_clis) = if include_cli {
+            let cli_fut = tokio::task::spawn_blocking(Self::detect_subscription_clis);
+            let ((local_ok, models), cli_res) = tokio::join!(local_fut, cli_fut);
+            (local_ok, models, cli_res.unwrap_or_default())
+        } else {
+            let (local_ok, models) = local_fut.await;
+            (local_ok, models, Vec::new())
+        };
 
         AICapabilities {
             local_reachable,
             detected_local_models,
             detected_clis,
-            has_byok_key,
+            has_byok_key: Self::has_byok_ready(cfg),
         }
     }
 
     pub async fn probe_capabilities_cached(cfg: &AIEngineConfig) -> AICapabilities {
+        Self::probe_capabilities_cached_with_options(cfg, true).await
+    }
+
+    pub async fn probe_capabilities_cached_with_options(
+        cfg: &AIEngineConfig,
+        include_cli: bool,
+    ) -> AICapabilities {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, String, AICapabilities)>>> =
             std::sync::OnceLock::new();
         let epoch = PROBE_CACHE_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
         let fp = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             epoch,
+            include_cli,
             cfg.mode.wire(),
             cfg.byok_provider.wire(),
             cfg.byok_model,
@@ -325,11 +346,23 @@ impl AIEngineService {
                 }
             }
         }
-        let fresh = Self::probe_capabilities(cfg).await;
+        let fresh = Self::probe_capabilities_with_options(cfg, include_cli).await;
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((Instant::now(), fp, fresh.clone()));
         }
         fresh
+    }
+
+    /// Warms non-CLI local AI capability probe cache ahead of dictation stop (`#199`).
+    pub async fn prewarm_capabilities(cfg: &AIEngineConfig) {
+        if matches!(
+            cfg.mode,
+            AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+        ) || (cfg.mode == AIProcessingMode::Byok && Self::has_byok_ready(cfg))
+        {
+            return;
+        }
+        let _ = Self::probe_capabilities_cached_with_options(cfg, false).await;
     }
 
     pub fn invalidate_probe_cache() {
@@ -510,7 +543,7 @@ impl AIEngineService {
                         message: format!("Enter a {} API key first.", cfg.byok_provider.display_name()),
                     };
                 }
-                match complete_byok(cfg, "Reply with the single word OK.", "Ping", 8).await {
+                match complete_byok(cfg, "Reply with the single word OK.", "Ping", 8, false).await {
                     Ok(_) => AITestResult {
                         ok: true,
                         engine: "byok".to_string(),
@@ -557,14 +590,51 @@ impl AIEngineService {
         cfg: &AIEngineConfig,
         max_tokens: u32,
     ) -> Option<(String, String)> {
-        let caps = Self::probe_capabilities(cfg).await;
+        let is_inline_task = matches!(
+            task,
+            AITaskKind::DictationCleanup | AITaskKind::SelectionTransform
+        );
+        if is_inline_task {
+            if Self::has_byok_ready(cfg)
+                && matches!(cfg.mode, AIProcessingMode::Byok | AIProcessingMode::Auto)
+            {
+                let byok_model = if cfg.byok_model.trim().is_empty() {
+                    cfg.byok_provider.default_model()
+                } else {
+                    cfg.byok_model.trim()
+                };
+                let byok_label = format!("{} ({})", cfg.byok_provider.display_name(), byok_model);
+                let reject_truncated = matches!(task, AITaskKind::DictationCleanup);
+                if let Ok(text) =
+                    complete_byok(cfg, system, user, max_tokens, reject_truncated).await
+                {
+                    return Some((text, byok_label));
+                }
+                if cfg.mode == AIProcessingMode::Byok {
+                    return None;
+                }
+            }
+            if matches!(
+                cfg.mode,
+                AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+            ) {
+                return None;
+            }
+        }
+
+        let include_cli = !is_inline_task
+            && (cfg.mode == AIProcessingMode::Cli || cfg.use_cli_in_auto);
+        let caps = Self::probe_capabilities_cached_with_options(cfg, include_cli).await;
         let resolved = Self::resolve(cfg, &caps, task);
         if !resolved.is_available {
             return None;
         }
+        let reject_truncated = matches!(task, AITaskKind::DictationCleanup);
         match resolved.engine_id.as_str() {
             "byok" => {
-                if let Ok(text) = complete_byok(cfg, system, user, max_tokens).await {
+                if let Ok(text) =
+                    complete_byok(cfg, system, user, max_tokens, reject_truncated).await
+                {
                     return Some((text, resolved.label));
                 }
                 if cfg.mode == AIProcessingMode::Auto && caps.local_reachable {
@@ -576,6 +646,7 @@ impl AIEngineService {
                         user,
                         max_tokens,
                         cfg.hipaa_mode,
+                        reject_truncated,
                     )
                     .await
                     {
@@ -592,6 +663,7 @@ impl AIEngineService {
                 user,
                 max_tokens,
                 cfg.hipaa_mode,
+                reject_truncated,
             )
             .await
             .ok()
@@ -608,26 +680,197 @@ impl AIEngineService {
         }
     }
 
+    pub(crate) fn filter_cleanup_dictation_output(
+        original: &str,
+        candidate: Option<(String, String)>,
+    ) -> Option<(String, String)> {
+        let (cleaned, engine) = candidate?;
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Err(reason) = crate::ai::currency_guard::accept_cleanup_output(original, trimmed) {
+            tracing::warn!(
+                reason = reason,
+                "AI dictation cleanup rejected by currency/number guard; falling back to local transcript"
+            );
+            return None;
+        }
+        Some((trimmed.to_string(), engine))
+    }
+
     pub async fn cleanup_dictation(
         transcript: &str,
         context_hint: Option<&str>,
         dictionary_terms: &[String],
         cfg: &AIEngineConfig,
     ) -> Option<(String, String)> {
-        if !cfg.dictation_cleanup_enabled || cfg.mode == AIProcessingMode::Offline {
+        Self::cleanup_dictation_guarded(
+            transcript,
+            transcript,
+            context_hint,
+            dictionary_terms,
+            &[],
+            cfg,
+        )
+        .await
+    }
+
+    pub async fn cleanup_dictation_guarded(
+        raw_transcript: &str,
+        deterministic_text: &str,
+        context_hint: Option<&str>,
+        dictionary_terms: &[String],
+        forbidden_context_terms: &[String],
+        cfg: &AIEngineConfig,
+    ) -> Option<(String, String)> {
+        if !cfg.dictation_cleanup_enabled
+            || matches!(
+                cfg.mode,
+                AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+            )
+        {
             return None;
         }
+        let relevant_terms =
+            super::cleanup_guard::filter_relevant_dictionary_terms(raw_transcript, dictionary_terms);
         let mut parts = Vec::new();
         if let Some(hint) = context_hint.filter(|s| !s.trim().is_empty()) {
-            parts.push(format!("Context: {hint}"));
+            parts.push(format!("App context: {hint}"));
         }
-        if !dictionary_terms.is_empty() {
-            let joined: Vec<&str> = dictionary_terms.iter().take(40).map(String::as_str).collect();
-            parts.push(format!("Preferred terms/spellings: {}", joined.join(", ")));
+        if !relevant_terms.is_empty() {
+            parts.push(format!(
+                "Preferred spellings relevant to this dictation: {}",
+                relevant_terms.join(", ")
+            ));
         }
-        parts.push(format!("Raw dictation:\n{transcript}"));
-        let system = "Clean up dictated speech punctuation, capitalization, paragraphing, and obvious speech-to-text errors. Keep the speaker's exact meaning, facts, numbers, and names intact. Output ONLY the cleaned text with no quotes or preamble.";
-        Self::complete(system, &parts.join("\n\n"), AITaskKind::DictationCleanup, cfg, 700).await
+        parts.push(format!("Dictation to clean:\n{deterministic_text}"));
+        let max_tokens = compute_cleanup_max_tokens(deterministic_text);
+        let (candidate, engine) = Self::complete(
+            super::cleanup_guard::DIRECT_AI_CLEANUP_SYSTEM_PROMPT,
+            &parts.join("\n\n"),
+            AITaskKind::DictationCleanup,
+            cfg,
+            max_tokens,
+        )
+        .await?;
+        let validated = super::cleanup_guard::sanitize_and_validate_cleanup(
+            raw_transcript,
+            &candidate,
+            forbidden_context_terms,
+        )?;
+        // #250 currency / number guard runs on the sanitized output, against
+        // the raw transcript, so a swapped or invented currency is rejected.
+        Self::filter_cleanup_dictation_output(raw_transcript, Some((validated, engine)))
+    }
+
+    pub async fn complete_with_image(
+        system: &str,
+        user: &str,
+        image_base64: &str,
+        mime_type: &str,
+        cfg: &AIEngineConfig,
+        max_tokens: u32,
+    ) -> Option<(String, String)> {
+        Self::complete_with_image_guarded(system, user, image_base64, mime_type, max_tokens, || {
+            Some(cfg.clone())
+        })
+        .await
+    }
+
+    /// Dispatches an image+text completion while re-checking live caller authorization
+    /// after capability probing and immediately before any local fallback request.
+    pub async fn complete_with_image_guarded<F>(
+        system: &str,
+        user: &str,
+        image_base64: &str,
+        mime_type: &str,
+        max_tokens: u32,
+        mut authorize: F,
+    ) -> Option<(String, String)>
+    where
+        F: FnMut() -> Option<AIEngineConfig>,
+    {
+        if image_base64.trim().is_empty() {
+            return None;
+        }
+        let initial_cfg = authorize()?;
+        if initial_cfg.mode == AIProcessingMode::Offline {
+            return None;
+        }
+        let caps = Self::probe_capabilities_cached(&initial_cfg).await;
+        // Re-check caller authorization after capability probing and before dispatching.
+        let cfg = authorize()?;
+        if cfg.mode == AIProcessingMode::Offline {
+            return None;
+        }
+        let resolved = Self::resolve(&cfg, &caps, AITaskKind::MeetingEnhancement);
+        if !resolved.is_available {
+            return None;
+        }
+        match resolved.engine_id.as_str() {
+            "byok" => {
+                if cfg.hipaa_mode {
+                    return None;
+                }
+                if let Ok(text) = complete_byok_with_image(
+                    &cfg,
+                    system,
+                    user,
+                    image_base64,
+                    mime_type,
+                    max_tokens,
+                )
+                .await
+                {
+                    return Some((text, resolved.label));
+                }
+                // Re-check authorization immediately before falling back to local AI.
+                let fb_cfg = authorize()?;
+                if fb_cfg.mode == AIProcessingMode::Auto
+                    && caps.local_reachable
+                    && fb_cfg.local_endpoint_url == initial_cfg.local_endpoint_url
+                    && !fb_cfg.hipaa_mode
+                {
+                    if let Ok(text) = complete_openai_compat_with_image(
+                        &fb_cfg.local_endpoint_url,
+                        &fb_cfg.local_api_key,
+                        &fb_cfg.local_model_name,
+                        system,
+                        user,
+                        image_base64,
+                        mime_type,
+                        max_tokens,
+                        fb_cfg.hipaa_mode,
+                    )
+                    .await
+                    {
+                        return Some((text, format!("Local AI ({})", fb_cfg.local_model_name)));
+                    }
+                }
+                None
+            }
+            "local_ai" => {
+                if cfg.local_endpoint_url != initial_cfg.local_endpoint_url {
+                    return None;
+                }
+                complete_openai_compat_with_image(
+                    &cfg.local_endpoint_url,
+                    &cfg.local_api_key,
+                    &cfg.local_model_name,
+                    system,
+                    user,
+                    image_base64,
+                    mime_type,
+                    max_tokens,
+                    cfg.hipaa_mode,
+                )
+                .await
+                .ok()
+                .map(|text| (text, resolved.label))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -693,11 +936,70 @@ async fn probe_local_models(endpoint: &str, api_key: &str) -> anyhow::Result<(bo
     Ok((false, vec![]))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletionText {
+    pub text: String,
+    pub truncated: bool,
+}
+
+pub(crate) fn compute_cleanup_max_tokens(transcript: &str) -> u32 {
+    (transcript.split_whitespace().count() as u32)
+        .saturating_mul(2)
+        .saturating_add(256)
+        .clamp(700, 8192)
+}
+
+pub(crate) fn extract_anthropic_completion(json: &serde_json::Value) -> anyhow::Result<CompletionText> {
+    let text = json["content"]
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|c| c["text"].as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Empty Anthropic response"))?;
+    let truncated = json["stop_reason"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|r| r.eq_ignore_ascii_case("max_tokens"));
+    Ok(CompletionText {
+        text: text.to_string(),
+        truncated,
+    })
+}
+
+pub(crate) fn extract_openai_completion(json: &serde_json::Value) -> anyhow::Result<CompletionText> {
+    let text = json["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Empty AI response"))?;
+    let truncated = json["choices"][0]["finish_reason"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|r| r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens"));
+    Ok(CompletionText {
+        text: text.to_string(),
+        truncated,
+    })
+}
+
+fn accept_completion_text(
+    completion: anyhow::Result<CompletionText>,
+    reject_truncated: bool,
+) -> anyhow::Result<String> {
+    let c = completion?;
+    anyhow::ensure!(
+        !(reject_truncated && c.truncated),
+        "AI response truncated by max_tokens limit"
+    );
+    Ok(c.text)
+}
+
 async fn complete_byok(
     cfg: &AIEngineConfig,
     system: &str,
     user: &str,
     max_tokens: u32,
+    reject_truncated: bool,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(!cfg.hipaa_mode, "Disabled in HIPAA mode");
     let key = cfg.byok_api_key.trim();
@@ -728,18 +1030,23 @@ async fn complete_byok(
         let status = resp.status();
         anyhow::ensure!(status.is_success(), "Anthropic HTTP {}", status.as_u16());
         let json: serde_json::Value = resp.json().await?;
-        let text = json["content"]
-            .as_array()
-            .and_then(|arr| arr.iter().find_map(|c| c["text"].as_str()))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Empty Anthropic response"))?;
-        return Ok(text.to_string());
+        return accept_completion_text(extract_anthropic_completion(&json), reject_truncated);
     }
 
-    complete_openai_compat(&endpoint, key, model, system, user, max_tokens, cfg.hipaa_mode).await
+    complete_openai_compat(
+        &endpoint,
+        key,
+        model,
+        system,
+        user,
+        max_tokens,
+        cfg.hipaa_mode,
+        reject_truncated,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_openai_compat(
     endpoint: &str,
     api_key: &str,
@@ -748,6 +1055,7 @@ async fn complete_openai_compat(
     user: &str,
     max_tokens: u32,
     hipaa_mode: bool,
+    reject_truncated: bool,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
         is_allowed_endpoint_url(endpoint),
@@ -778,6 +1086,134 @@ async fn complete_openai_compat(
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": user }
+            ]
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    anyhow::ensure!(status.is_success(), "AI HTTP {}", status.as_u16());
+    let json: serde_json::Value = resp.json().await?;
+    accept_completion_text(extract_openai_completion(&json), reject_truncated)
+}
+
+async fn complete_byok_with_image(
+    cfg: &AIEngineConfig,
+    system: &str,
+    user: &str,
+    image_base64: &str,
+    mime_type: &str,
+    max_tokens: u32,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(!cfg.hipaa_mode, "Disabled in HIPAA mode");
+    let key = cfg.byok_api_key.trim();
+    anyhow::ensure!(!key.is_empty(), "Missing API key");
+    let endpoint = cfg.byok_provider.resolved_endpoint_url(&cfg.byok_base_url);
+    anyhow::ensure!(is_allowed_endpoint_url(&endpoint), "Invalid endpoint URL");
+
+    let model = if cfg.byok_model.trim().is_empty() {
+        cfg.byok_provider.default_model()
+    } else {
+        cfg.byok_model.trim()
+    };
+
+    if cfg.byok_provider == AIBYOKProvider::Anthropic {
+        let client = no_redirect_client(Duration::from_secs(60))?;
+        let resp = client
+            .post(format!("{endpoint}/messages"))
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "system": system,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": mime_type,
+                                "data": image_base64
+                            }
+                        },
+                        { "type": "text", "text": user }
+                    ]
+                }]
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        anyhow::ensure!(status.is_success(), "Anthropic HTTP {}", status.as_u16());
+        let json: serde_json::Value = resp.json().await?;
+        let text = json["content"]
+            .as_array()
+            .and_then(|arr| arr.iter().find_map(|c| c["text"].as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Empty Anthropic response"))?;
+        return Ok(text.to_string());
+    }
+
+    complete_openai_compat_with_image(
+        &endpoint,
+        key,
+        model,
+        system,
+        user,
+        image_base64,
+        mime_type,
+        max_tokens,
+        cfg.hipaa_mode,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_openai_compat_with_image(
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    image_base64: &str,
+    mime_type: &str,
+    max_tokens: u32,
+    hipaa_mode: bool,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(is_allowed_endpoint_url(endpoint), "Endpoint URL is not allowed");
+    if hipaa_mode {
+        anyhow::ensure!(
+            is_loopback_endpoint_url(endpoint),
+            "Remote AI endpoints are blocked in HIPAA Mode"
+        );
+    }
+    let base = endpoint.trim().trim_end_matches('/');
+    let post_url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+    let data_url = format!("data:{mime_type};base64,{image_base64}");
+    let client = no_redirect_client(Duration::from_secs(60))?;
+    let mut req = client.post(&post_url);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+    let resp = req
+        .json(&serde_json::json!({
+            "model": model,
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+            "messages": [
+                { "role": "system", "content": system },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": user },
+                        { "type": "image_url", "image_url": { "url": data_url } }
+                    ]
+                }
             ]
         }))
         .send()
@@ -964,6 +1400,7 @@ mod tests {
             "usr",
             16,
             true,
+            false,
         )
         .await;
         assert!(direct.is_err());
@@ -1088,6 +1525,85 @@ mod tests {
         assert_eq!(
             AIEngineService::resolve(&cfg, &caps, AITaskKind::SelectionTransform).engine_id,
             "offline"
+        );
+    }
+
+    #[test]
+    fn cleanup_dictation_guard_rejects_currency_drift_and_allows_normalization() {
+        let swapped = AIEngineService::filter_cleanup_dictation_output(
+            "Oldendorf, 190,000 euro. 15,000 of which is paid.",
+            Some((
+                "Oldendorf, $190,000. $15,000 of which is paid.".to_string(),
+                "OpenAI".to_string(),
+            )),
+        );
+        assert!(swapped.is_none());
+
+        let invented = AIEngineService::filter_cleanup_dictation_output(
+            "Two thousand for her assistance. Convert to Euro.",
+            Some((
+                "$2,000 for her assistance. Convert to Euro.".to_string(),
+                "OpenAI".to_string(),
+            )),
+        );
+        assert!(invented.is_none());
+
+        let formatted = AIEngineService::filter_cleanup_dictation_output(
+            "Client A, 190,000 euro.",
+            Some(("Client A, €190,000.".to_string(), "OpenAI".to_string())),
+        );
+        assert_eq!(
+            formatted,
+            Some(("Client A, €190,000.".to_string(), "OpenAI".to_string()))
+        );
+    }
+
+    #[test]
+    fn cleanup_rejects_length_truncated_completions_and_scales_budget() {
+        assert_eq!(compute_cleanup_max_tokens("short note"), 700);
+        let long_input = "word ".repeat(2_000);
+        assert_eq!(compute_cleanup_max_tokens(&long_input), 4256);
+        let huge_input = "word ".repeat(10_000);
+        assert_eq!(compute_cleanup_max_tokens(&huge_input), 8192);
+
+        let openai_trunc = serde_json::json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": { "content": "Only the beginning..." }
+            }]
+        });
+        assert!(accept_completion_text(extract_openai_completion(&openai_trunc), true).is_err());
+        assert_eq!(
+            accept_completion_text(extract_openai_completion(&openai_trunc), false).unwrap(),
+            "Only the beginning..."
+        );
+
+        let openai_done = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "Complete text." }
+            }]
+        });
+        assert_eq!(
+            accept_completion_text(extract_openai_completion(&openai_done), true).unwrap(),
+            "Complete text."
+        );
+
+        let anthropic_trunc = serde_json::json!({
+            "stop_reason": "max_tokens",
+            "content": [{ "type": "text", "text": "Cut off..." }]
+        });
+        assert!(
+            accept_completion_text(extract_anthropic_completion(&anthropic_trunc), true).is_err()
+        );
+
+        let anthropic_done = serde_json::json!({
+            "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": "Finished cleanly." }]
+        });
+        assert_eq!(
+            accept_completion_text(extract_anthropic_completion(&anthropic_done), true).unwrap(),
+            "Finished cleanly."
         );
     }
 }

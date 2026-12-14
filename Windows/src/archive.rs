@@ -385,7 +385,7 @@ pub fn render_meeting_markdown(
             out.push_str("\n\n");
         }
     }
-    if !m.action_items.is_empty() {
+    if !m.action_items.is_empty() && !markdown_contains_checklist_items(m.enhanced_notes.as_deref()) {
         out.push_str("## Action Items\n\n");
         for item in &m.action_items {
             let check = if item.done { "x" } else { " " };
@@ -419,6 +419,54 @@ pub fn render_meeting_markdown(
         out.push('\n');
     }
 
+    if !m.screen_scenes.is_empty() {
+        out.push_str("## Shared Screens\n\n");
+        for scene in &m.screen_scenes {
+            let total = scene.started_at_seconds.max(0.0) as u64;
+            let presenter_tag = scene
+                .presenter
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!(" · {p}"))
+                .unwrap_or_default();
+            let dwell = scene.dwell_seconds.max(0.0).round() as u64;
+            out.push_str(&format!(
+                "### ({}:{:02}) {} [{} · {}s{}]\n\n",
+                total / 60,
+                total % 60,
+                scene.title,
+                scene.kind.display_label(),
+                dwell,
+                presenter_tag
+            ));
+            if let Some(ref vs) = scene.visual_summary {
+                if !vs.trim().is_empty() {
+                    out.push_str(&format!("{}\n\n", vs.trim()));
+                }
+            }
+            for kp in &scene.key_points {
+                out.push_str(&format!("- {}\n", kp.trim()));
+            }
+            if !scene.key_points.is_empty() {
+                out.push('\n');
+            }
+            if !scene.entities.urls.is_empty()
+                || !scene.entities.files_and_tickets.is_empty()
+                || !scene.entities.metrics.is_empty()
+            {
+                let mut chips = Vec::new();
+                chips.extend(scene.entities.urls.iter().cloned());
+                chips.extend(scene.entities.files_and_tickets.iter().cloned());
+                chips.extend(scene.entities.metrics.iter().cloned());
+                out.push_str(&format!("**Entities:** {}\n\n", chips.join(", ")));
+            }
+            if !scene.ocr_text.trim().is_empty() {
+                let preview: String = scene.ocr_text.trim().chars().take(600).collect();
+                out.push_str(&format!("```text\n{preview}\n```\n\n"));
+            }
+        }
+    }
+
     let transcript_body = refined_transcript_override
         .map(normalize_transcript_body)
         .or_else(|| m.transcript_md.as_deref().map(normalize_transcript_body))
@@ -432,6 +480,30 @@ pub fn render_meeting_markdown(
         out.push('\n');
     }
     out
+}
+
+fn markdown_contains_checklist_items(md: Option<&str>) -> bool {
+    let Some(text) = md else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let after = if let Some(r) = trimmed.strip_prefix("- [") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("* [") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("+ [") {
+            r
+        } else {
+            return false;
+        };
+        let mut chars = after.chars();
+        matches!(
+            (chars.next(), chars.next(), chars.next(), chars.next()),
+            (Some(' ' | 'x' | 'X'), Some(']'), Some(ws), Some(c))
+                if ws.is_ascii_whitespace() && !c.is_whitespace()
+        )
+    })
 }
 
 fn normalize_transcript_body(body: &str) -> String {
@@ -555,6 +627,8 @@ mod tests {
             active_jsonl_path: None,
             tags: vec!["standup".to_string()],
             enhanced_notes_engine: None,
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
         }
     }
 
@@ -643,5 +717,34 @@ mod tests {
         writer.clear_all().unwrap();
         assert!(!archived.original_path.exists());
         assert!(!archived.markdown_path.exists());
+    }
+
+    #[test]
+    fn archive_skips_duplicate_action_items_when_enhanced_notes_has_checklists() {
+        let tmp = TempDir::new().unwrap();
+        let writer = ArchiveWriter::new(AppPaths::from_root(tmp.path()));
+
+        let mut with_checks = make_meeting("meet-dup", "**Alice** (0:05)\nhello");
+        with_checks.enhanced_notes = Some("## Next Steps\n\n- [ ] **Alice** — Send summary".to_string());
+        with_checks.action_items = vec![crate::db::ActionItem {
+            id: Some("a1".into()),
+            text: "Send summary".into(),
+            owner: Some("Alice".into()),
+            due: None,
+            done: false,
+            seconds: Some(5.0),
+        }];
+        let path_with = writer.write_meeting(&with_checks).unwrap().markdown_path;
+        let md_with = fs::read_to_string(path_with).unwrap();
+        assert!(!md_with.contains("## Action Items"));
+        assert!(md_with.contains("## Next Steps"));
+
+        let mut without_checks = make_meeting("meet-nodup", "**Alice** (0:05)\nhello");
+        without_checks.enhanced_notes = Some("## Overview\n\nBrief sync.".to_string());
+        without_checks.action_items = with_checks.action_items.clone();
+        let path_without = writer.write_meeting(&without_checks).unwrap().markdown_path;
+        let md_without = fs::read_to_string(path_without).unwrap();
+        assert!(md_without.contains("## Action Items"));
+        assert!(md_without.contains("- [ ] Send summary — Alice"));
     }
 }

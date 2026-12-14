@@ -24,7 +24,9 @@ pub struct TrayMenuContext {
     pub has_last_transcript: bool,
     pub mic_selection: String,
     pub mics: Vec<(String, String)>, // (uid, name)
-    pub indicator_style: String,
+    /// The style in use, or `None` while only the Glass Pill is offered.
+    pub indicator_style: Option<String>,
+    pub has_custom_indicator_position: bool,
     pub transcription_language: String,
     pub primed_languages: Vec<String>,
 }
@@ -39,7 +41,8 @@ impl Default for TrayMenuContext {
             has_last_transcript: false,
             mic_selection: "automatic".to_string(),
             mics: Vec::new(),
-            indicator_style: "bottomPill".to_string(),
+            indicator_style: None,
+            has_custom_indicator_position: false,
             transcription_language: "auto".to_string(),
             primed_languages: Vec::new(),
         }
@@ -58,6 +61,7 @@ pub enum TrayAction {
     OpenCompanion,
     SelectMicrophone(String),
     SelectIndicatorStyle(String),
+    ResetIndicatorPosition,
     SelectLanguage(String),
     OpenSettings,
     CheckForUpdates,
@@ -87,6 +91,7 @@ struct MenuIds {
     meeting_companion: MenuId,
     mic_items: HashMap<MenuId, String>,
     indicator_items: HashMap<MenuId, String>,
+    reset_indicator_position: MenuId,
     language_items: HashMap<MenuId, String>,
     settings: MenuId,
     updates: MenuId,
@@ -221,9 +226,18 @@ fn build_tray_menu(ctx: &TrayMenuContext) -> anyhow::Result<(Menu, MenuIds)> {
     let mut indicator_items = HashMap::new();
     let ind_sub = Submenu::new("Dictation indicator", true);
     for (id, label) in INDICATOR_STYLE_OPTIONS {
-        let item = CheckMenuItem::new(*label, true, ctx.indicator_style == *id, None);
+        let item = CheckMenuItem::new(*label, true, ctx.indicator_style.as_deref() == Some(*id), None);
         indicator_items.insert(item.id().clone(), (*id).to_string());
         ind_sub.append(&item)?;
+    }
+    let item_reset_ind_pos = MenuItem::new(
+        "Reset indicator position",
+        ctx.has_custom_indicator_position,
+        None,
+    );
+    if ctx.indicator_style.is_some() {
+        ind_sub.append(&PredefinedMenuItem::separator())?;
+        ind_sub.append(&item_reset_ind_pos)?;
     }
 
     let active_lang = {
@@ -279,6 +293,7 @@ fn build_tray_menu(ctx: &TrayMenuContext) -> anyhow::Result<(Menu, MenuIds)> {
         meeting_companion: item_meeting_companion.id().clone(),
         mic_items,
         indicator_items,
+        reset_indicator_position: item_reset_ind_pos.id().clone(),
         language_items,
         settings: item_settings.id().clone(),
         updates: item_updates.id().clone(),
@@ -297,7 +312,12 @@ fn build_tray_menu(ctx: &TrayMenuContext) -> anyhow::Result<(Menu, MenuIds)> {
     menu.append(&item_meeting_companion)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&mic_sub)?;
-    menu.append(&ind_sub)?;
+    if ctx.indicator_style.is_some() {
+        menu.append(&ind_sub)?;
+    } else {
+        // Glass Pill only (the Mac default): dragging still moves it, so keep the reset.
+        menu.append(&item_reset_ind_pos)?;
+    }
     menu.append(&lang_sub)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_settings)?;
@@ -398,6 +418,8 @@ impl TrayController {
                 actions.push(TrayAction::SelectMicrophone(uid.clone()));
             } else if let Some(style) = self.ids.indicator_items.get(&ev.id) {
                 actions.push(TrayAction::SelectIndicatorStyle(style.clone()));
+            } else if ev.id == self.ids.reset_indicator_position {
+                actions.push(TrayAction::ResetIndicatorPosition);
             } else if let Some(code) = self.ids.language_items.get(&ev.id) {
                 actions.push(TrayAction::SelectLanguage(code.clone()));
             } else if ev.id == self.ids.settings {
@@ -441,7 +463,8 @@ mod tests {
             has_last_transcript: true,
             mic_selection: "mic-1".to_string(),
             mics: vec![("mic-1".to_string(), "Shure MV7".to_string())],
-            indicator_style: "bottomPill".to_string(),
+            indicator_style: Some("bottomPill".to_string()),
+            has_custom_indicator_position: true,
             transcription_language: "de".to_string(),
             primed_languages: vec!["en".to_string(), "de".to_string()],
         };
@@ -450,5 +473,10 @@ mod tests {
         assert_eq!(ids.mic_items.len(), 3);
         assert_eq!(ids.indicator_items.len(), INDICATOR_STYLE_OPTIONS.len());
         assert_eq!(ids.language_items.len(), 3);
+        let _ = ids.reset_indicator_position;
+
+        // Glass-only: the style submenu is hidden, "Reset indicator position" moves to the top level.
+        let glass_only = TrayMenuContext { indicator_style: None, ..ctx };
+        assert_eq!(build_tray_menu(&glass_only).unwrap().0.items().len(), 18);
     }
 }

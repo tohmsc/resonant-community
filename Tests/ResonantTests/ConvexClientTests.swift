@@ -2706,9 +2706,30 @@ final class ConvexClientSessionTests: XCTestCase {
 
     /// An AppState on temporary stores, so its rollback paths can run for
     /// real without touching the app's own data.
+    private final class ReadyStubTranscriber: Transcriber, @unchecked Sendable {
+        let id = "convex-test-ready-transcriber"
+        let displayName = "Ready Stub"
+        let description = "Stub"
+        var isLoaded = true
+        var isDownloaded = true
+        let requiresDownload = false
+        let downloadSizeBytes: Int64 = 0
+        let modelURL: URL? = nil
+        let supportedLanguageCodes: Set<String> = ["en"]
+        let supportsAutoLanguageDetection = true
+
+        func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+        func load() async throws { isLoaded = true }
+        func unload() { isLoaded = false }
+        func purgeDownloadedModel() { isDownloaded = false; isLoaded = false }
+        func transcribe(audioURL: URL, language: String?) async throws -> String { "stub" }
+        func transcribe(audioSamples: [Float], language: String?) async throws -> String { "stub" }
+    }
+
     private func makeIsolatedAppState(
         root: URL,
-        pasteboard: NSPasteboard? = nil
+        pasteboard: NSPasteboard? = nil,
+        modelRegistry: ModelRegistry? = nil
     ) async -> (AppState, DataStore, RecoveryStore) {
         let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
         await dataStore.setup()
@@ -2717,6 +2738,7 @@ final class ConvexClientSessionTests: XCTestCase {
             audioInputDeviceManager: AudioInputDeviceManager(
                 deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
             ),
+            modelRegistry: modelRegistry ?? ModelRegistry(),
             dataStore: dataStore,
             activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
             archiveWriter: ArchiveWriter(appSupportRoot: root),
@@ -3841,7 +3863,10 @@ final class ConvexClientSessionTests: XCTestCase {
 
         let root = try makeTempDirectory("ResonantHotMicResume")
         defer { try? FileManager.default.removeItem(at: root) }
-        let (appState, _, _) = await makeIsolatedAppState(root: root)
+        let stub = ReadyStubTranscriber()
+        let readyRegistry = ModelRegistry(adapters: [stub])
+        readyRegistry.select(id: stub.id, persistSelection: false)
+        let (appState, _, _) = await makeIsolatedAppState(root: root, modelRegistry: readyRegistry)
         let micOpens = Counter()
         stubMicrophone(of: appState, countingOpensIn: micOpens)
         appState.hotMicPausedForTesting = true

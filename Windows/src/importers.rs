@@ -452,6 +452,8 @@ where
         active_jsonl_path: None,
         tags: vec![],
         enhanced_notes_engine: None,
+        calendar_event_id: None,
+        screen_scenes: Vec::new(),
     };
 
     on_progress(ImportProgress {
@@ -705,6 +707,8 @@ where
             active_jsonl_path: None,
             tags: vec![],
             enhanced_notes_engine: None,
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
         };
 
         on_progress(ImportProgress {

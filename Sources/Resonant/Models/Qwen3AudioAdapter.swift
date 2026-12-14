@@ -96,8 +96,7 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
         }
 
         let preparedInput = try TranscriberAudioSupport.preparedInput(from: audioURL)
-        let langHint: String? = (language == nil || language == "auto") ? nil : language
-        let text = try await mgr.transcribe(audioSamples: preparedInput.preparedSamples, language: langHint)
+        let text = try await mgr.transcribe(audioSamples: preparedInput.preparedSamples, language: language)
         return text
     }
 
@@ -110,8 +109,7 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
         }
 
         let preparedSamples = try TranscriberAudioSupport.preparedSamples(audioSamples)
-        let langHint: String? = (language == nil || language == "auto") ? nil : language
-        return try await mgr.transcribe(audioSamples: preparedSamples, language: langHint)
+        return try await mgr.transcribe(audioSamples: preparedSamples, language: language)
     }
 
     func unload() {

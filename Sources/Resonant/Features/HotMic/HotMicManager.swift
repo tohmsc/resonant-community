@@ -42,38 +42,36 @@ final class HotMicManager {
     private(set) var audioLevel: Float = 0
 
     private let postProcessor: PostProcessor
-    private var audioEngine: AVAudioEngine?
-    private var streamingManager: SlidingWindowAsrManager?
+    var audioEngine: AVAudioEngine?
+    var streamingManager: SlidingWindowAsrManager?
     private var updateConsumerTask: Task<Void, Never>?
     private var levelPollingTask: Task<Void, Never>?
     private var isProcessingPaste = false
     private var lastLevelUpdate = Date.distantPast
-
     private var storedInputDeviceUID: String?
     private var storedLevelRef: OSAllocatedUnfairLock<Float>?
     private var configChangeObserver: NSObjectProtocol?
     private var healthWatchdogTask: Task<Void, Never>?
     private var restartTask: Task<Void, Never>?
-    private var lifecycleGeneration: UInt64 = 0
-    private var isStarting = false
+    var lifecycleGeneration: UInt64 = 0
+    private(set) var isStarting = false
     private var isStopping = false
     private var startupDrainWaiters: [CheckedContinuation<Void, Never>] = []
     private var stopDrainWaiters: [CheckedContinuation<Void, Never>] = []
     private var bufferTimestamp = OSAllocatedUnfairLock(initialState: Date())
-    private var isRestarting = OSAllocatedUnfairLock(initialState: false)
+    var isRestarting = OSAllocatedUnfairLock(initialState: false)
+    let hardwareGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var lastEngineStartAt: Date?
-
     private let log = Logger.resonant("HotMicManager")
-
     private static let healthTimeoutSeconds: TimeInterval = 10
     private static let maxRestartAttempts = 3
     private static let configChangeCooldownSeconds: TimeInterval = 3
-    /// How long a stopped engine stays alive before its final release.
     nonisolated static let engineReleaseDelay: TimeInterval = 5
-
-    init(postProcessor: PostProcessor) {
-        self.postProcessor = postProcessor
-    }
+    var shouldAllowMicrophoneActivation: @MainActor () -> Bool = { true }
+    var isHardwareActivationVetoedOffMain: @Sendable () -> Bool = { false }
+    var onActivationPausedByAdmissionLoss: (@MainActor () -> Void)?
+    func markPausedForAdmissionLoss() { isActive = false; isPaused = (streamingManager != nil) }
+    init(postProcessor: PostProcessor) { self.postProcessor = postProcessor }
 
     // MARK: - Lifecycle
 
@@ -86,17 +84,17 @@ final class HotMicManager {
         let models = try await Task.detached(priority: .userInitiated) {
             try await AsrModels.loadFromCache(version: .v3)
         }.value
-        guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+        guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else { return }
 
         let manager = SlidingWindowAsrManager(config: .streaming)
         do {
             try await manager.loadModels(models)
-            guard generation == lifecycleGeneration, !Task.isCancelled else {
+            guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else {
                 await manager.cancel()
                 return
             }
             try await manager.startStreaming(source: .microphone)
-            guard generation == lifecycleGeneration, !Task.isCancelled else {
+            guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else {
                 await manager.cancel()
                 return
             }
@@ -104,7 +102,7 @@ final class HotMicManager {
 
             storedInputDeviceUID = inputDeviceUID
             try await setupAudioEngineOffMain(inputDeviceUID: inputDeviceUID)
-            guard generation == lifecycleGeneration, !Task.isCancelled else {
+            guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else {
                 teardownPipeline()
                 await manager.cancel()
                 streamingManager = nil
@@ -125,7 +123,7 @@ final class HotMicManager {
                 await task.value
             }
             streamingManager = nil
-            guard generation == lifecycleGeneration else { return }
+            guard canProceedAfterEngineStartFailure(error, generation: generation) else { return }
             throw error
         }
     }
@@ -138,6 +136,7 @@ final class HotMicManager {
         guard isActive || isPaused || isStarting || streamingManager != nil else { return }
         isStopping = true
         lifecycleGeneration &+= 1
+        revokePendingMicrophoneStarts()
         isActive = false
         isPaused = false
 
@@ -172,7 +171,9 @@ final class HotMicManager {
     }
 
     func pause() async {
+        revokePendingMicrophoneStarts()
         guard isActive, !isPaused else { return }
+        lifecycleGeneration &+= 1
         isPaused = true
         isActive = false
 
@@ -192,19 +193,19 @@ final class HotMicManager {
         for task in staleTasks {
             await task.value
         }
-        guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+        guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else { return }
 
         do {
             try await manager.reset()
-            guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+            guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else { return }
             let device = await AudioInputDeviceManager.configuredDevice(using: SettingsManager.shared)
-            guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+            guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else { return }
             guard let uid = device?.id else {
                 throw AudioRecorderError.noInputDevice
             }
             storedInputDeviceUID = uid
             try await setupAudioEngineOffMain(inputDeviceUID: uid)
-            guard generation == lifecycleGeneration, !Task.isCancelled else {
+            guard generation == lifecycleGeneration, !Task.isCancelled, shouldAllowMicrophoneActivation() else {
                 teardownPipeline()
                 return
             }
@@ -219,7 +220,7 @@ final class HotMicManager {
             for task in failedPipelineTasks {
                 await task.value
             }
-            guard generation == lifecycleGeneration else { return }
+            guard canProceedAfterEngineStartFailure(error, generation: generation) else { return }
             SentryManager.shared.hotMicError(error)
             isPaused = true
             isActive = false
@@ -315,13 +316,9 @@ final class HotMicManager {
     }
 
     @discardableResult
-    private func teardownPipeline() -> [Task<Void, Never>] {
-        let tasks = [
-            healthWatchdogTask,
-            levelPollingTask,
-            updateConsumerTask,
-            restartTask,
-        ].compactMap { $0 }
+    func teardownPipeline() -> [Task<Void, Never>] {
+        revokePendingMicrophoneStarts()
+        let tasks = [healthWatchdogTask, levelPollingTask, updateConsumerTask, restartTask].compactMap { $0 }
         tasks.forEach { $0.cancel() }
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -353,8 +350,10 @@ final class HotMicManager {
         let levelRef = storedLevelRef ?? OSAllocatedUnfairLock(initialState: Float(0))
         storedLevelRef = levelRef
         let timestampRef = bufferTimestamp
+        let activationToken = makeHardwareActivationToken()
 
         let engine = try await Task.detached(priority: .userInitiated) {
+            try activationToken.ensurePermitted()
             let engine = AVAudioEngine()
             var inputNodeReady = false
             do {
@@ -371,9 +370,8 @@ final class HotMicManager {
                 let forwarder = manager.map(StreamingAudioForwarder.init)
 
                 let tapBlock: AVAudioNodeTapBlock = { buffer, _ in
+                    guard activationToken.isPermitted, let forwarder else { return }
                     timestampRef.withLock { $0 = Date() }
-
-                    guard let forwarder else { return }
 
                     // Meter before forwarding. The first channel read builds the
                     // buffer's channel-pointer table without a lock; racing the
@@ -393,12 +391,14 @@ final class HotMicManager {
                 // AVFAudio raises NSExceptions, not Swift errors, from both calls,
                 // e.g. when the hardware format changes after `tapFormat` read it
                 // (APPLE-IOS-ER). Rethrow them so start, resume, and restart recover.
+                try activationToken.ensurePermitted()
                 if let exception = ObjCTryCatch({
                     inputNode.installTap(onBus: 0, bufferSize: 4096, format: format, block: tapBlock)
                 }) {
                     throw HotMicAudioEngineError.tapInstallFailed(exception.reason ?? exception.name.rawValue)
                 }
 
+                try activationToken.ensurePermitted()
                 var startError: Error?
                 if let exception = ObjCTryCatch({
                     do {
@@ -412,6 +412,7 @@ final class HotMicManager {
                 if let startError {
                     throw startError
                 }
+                try activationToken.ensurePermitted()
                 return engine
             } catch {
                 Self.retireEngine(engine, removingTap: inputNodeReady)
@@ -419,7 +420,7 @@ final class HotMicManager {
             }
         }.value
 
-        audioEngine = engine
+        try acceptStartedEngineIfPermitted(engine, token: activationToken)
         bufferTimestamp.withLock { $0 = Date() }
 
         levelPollingTask?.cancel()
@@ -488,59 +489,42 @@ final class HotMicManager {
     }
 
     private func restartEngine(attempt: Int = 1) {
-        guard isRestarting.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
-        guard isActive else {
-            isRestarting.withLock { $0 = false }
-            return
-        }
-
+        guard isRestarting.withLock({ let was = $0; $0 = true; return !was }) else { return }
+        guard isActive else { isRestarting.withLock { $0 = false }; return }
+        let generation = lifecycleGeneration
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
             configChangeObserver = nil
         }
-
         if let engine = audioEngine {
             audioEngine = nil
             Self.retireEngine(engine, removingTap: true)
         }
-
+        revokePendingMicrophoneStarts()
         restartTask?.cancel()
         restartTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard let self, self.isActive, !Task.isCancelled else {
-                self?.isRestarting.withLock { $0 = false }
-                return
-            }
-
+            guard let self, self.shouldContinueRestartAttempt(generation: generation) else { return }
             do {
                 let device = await AudioInputDeviceManager.configuredDevice(using: SettingsManager.shared)
-                guard self.isActive, !Task.isCancelled else {
-                    self.isRestarting.withLock { $0 = false }
-                    return
-                }
-                guard let device else {
-                    throw AudioRecorderError.noInputDevice
-                }
+                guard self.shouldContinueRestartAttempt(generation: generation) else { return }
+                guard let device else { throw AudioRecorderError.noInputDevice }
                 self.storedInputDeviceUID = device.id
                 try await self.setupAudioEngineOffMain(inputDeviceUID: device.id)
-                guard self.isActive, !Task.isCancelled else {
-                    self.teardownPipeline()
-                    return
-                }
+                guard self.shouldContinueRestartAttempt(generation: generation) else { return }
                 self.lastEngineStartAt = Date()
                 self.observeAudioConfigurationChanges()
                 self.bufferTimestamp.withLock { $0 = Date() }
                 self.isRestarting.withLock { $0 = false }
                 self.log.info("Hot mic engine restarted successfully (attempt \(attempt))")
             } catch {
-                self.isRestarting.withLock { $0 = false }
+                guard self.shouldRetryRestartAfterError(error, generation: generation) else { return }
                 self.log.error("Hot mic engine restart failed (attempt \(attempt)): \(error.localizedDescription)")
                 SentryManager.shared.hotMicError(error)
-
                 if attempt < Self.maxRestartAttempts {
                     let delay = Double(1 << (attempt - 1))
                     try? await Task.sleep(for: .seconds(delay))
-                    guard !Task.isCancelled else { return }
+                    guard self.shouldContinueRestartAttempt(generation: generation) else { return }
                     self.restartEngine(attempt: attempt + 1)
                 } else {
                     self.log.error("Hot mic engine restart exhausted \(Self.maxRestartAttempts) attempts")

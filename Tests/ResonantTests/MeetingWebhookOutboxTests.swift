@@ -171,19 +171,44 @@ final class MeetingWebhookOutboxTests: XCTestCase {
         XCTAssertLessThanOrEqual(recent.count, cap)
     }
 
+    func testDropPendingForMeetingIDDropsOnlyMatchingPendingEnvelopes() async throws {
+        let outbox = MeetingWebhookOutbox(fileURL: tempFileURL)
+        let targetID = UUID().uuidString.lowercased()
+        let otherID = UUID().uuidString
+
+        let matchingPending = await outbox.enqueue(Self.makeEnvelope(meetingId: targetID.uppercased()))
+        let otherPending = await outbox.enqueue(Self.makeEnvelope(meetingId: otherID))
+
+        var matchingDelivered = await outbox.enqueue(Self.makeEnvelope(meetingId: targetID))
+        matchingDelivered.state = .delivered
+        await outbox.update(matchingDelivered)
+
+        let droppedCount = await outbox.dropPending(forMeetingID: targetID, reason: "Resumed")
+        XCTAssertEqual(droppedCount, 1)
+
+        let pending = await outbox.pendingEnvelopes()
+        XCTAssertEqual(pending.map(\.id), [otherPending.id])
+
+        let recent = await outbox.recent(limit: 10)
+        let updated = recent.first { $0.id == matchingPending.id }
+        XCTAssertEqual(updated?.state, .dropped)
+        XCTAssertEqual(updated?.lastError, "Resumed")
+    }
+
     // MARK: - Helpers
 
     private static func makeEnvelope(
         event: String = "meeting.completed",
         url: String = "https://hook.example.com/in",
-        nextAttemptAt: Date? = Date()
+        nextAttemptAt: Date? = Date(),
+        meetingId: String = UUID().uuidString
     ) -> MeetingWebhookOutbox.Envelope {
         let payload = MeetingWebhookSender.MeetingPayload(
             event: event,
             deliveryId: UUID().uuidString,
             generatedAt: "2026-05-21T00:00:00Z",
             meeting: .init(
-                meetingId: UUID().uuidString,
+                meetingId: meetingId,
                 title: "Test Meeting",
                 startedAt: "2026-05-21T00:00:00Z",
                 endedAt: nil,

@@ -28,6 +28,7 @@ extension WebUIBridge {
         let ticketId: String
         let state: String
         let t3Dispatched: Bool
+        let diagnosticsAttached: Bool
     }
 
     private struct SupportSubmitParams: Decodable {
@@ -35,6 +36,7 @@ extension WebUIBridge {
         var severity: String?
         var message: String?
         var email: String?
+        var includeDiagnostics: Bool?
     }
 
     func handleCloudBackup(method: String, params: [String: Any]) async throws -> any Encodable {
@@ -136,11 +138,24 @@ extension WebUIBridge {
             guard let email, !email.isEmpty else {
                 throw BridgeError(errorDescription: "Enter an email address so we can reply to your request.")
             }
+            guard let supportBaseURL = Self.resolveSupportServerURL() else {
+                throw BridgeError(
+                    errorDescription: "Hosted support is not configured in this Community build. Export diagnostics locally below or open an issue on GitHub."
+                )
+            }
             let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
             let macosVersion = ProcessInfo.processInfo.operatingSystemVersionString
+            let shouldAttachDiagnostics = decoded.includeDiagnostics ?? true
+            var diagnosticsFilename: String?
+            var diagnosticsReport: String?
+            if shouldAttachDiagnostics {
+                let report = await SupportDiagnostics.collectReport(windowMinutes: 30, maxEntries: 1_500)
+                diagnosticsFilename = SupportDiagnostics.defaultExportFilename(at: report.generatedAt)
+                diagnosticsReport = report.attachmentText()
+            }
             let client = CloudBackupClient()
             let receipt = try await client.submitSupportRequest(
-                baseURL: SelfHostEndpointConfig.defaultServerURL,
+                baseURL: supportBaseURL,
                 authToken: nil,
                 payload: SupportRequestPayload(
                     email: email,
@@ -150,19 +165,48 @@ extension WebUIBridge {
                     message: msg,
                     source: "mac_app",
                     appVersion: appVersion,
-                    macosVersion: macosVersion
+                    macosVersion: macosVersion,
+                    diagnosticsFilename: diagnosticsFilename,
+                    diagnosticsReport: diagnosticsReport
                 )
             )
             return SupportSubmitResultDTO(
                 ok: receipt.ok,
                 ticketId: receipt.ticketId,
                 state: receipt.state,
-                t3Dispatched: receipt.t3Dispatched
+                t3Dispatched: receipt.t3Dispatched,
+                diagnosticsAttached: receipt.diagnosticsAttached == true
             )
 
         default:
             throw BridgeError(errorDescription: "Unknown backup/support method \(method)")
         }
+    }
+
+    static func resolveSupportServerURL(
+        processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
+        customCloudServerURL: String? = Defaults[.customCloudServerURL]
+    ) -> String? {
+        if let envURL = processEnvironment[AppEnvironment.ProcessEnvironmentKey.authBaseURL]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty {
+            return envURL
+        }
+        if let plistURL = (infoDictionary?[AppEnvironment.InfoDictionaryKey.authBaseURL] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty {
+            return plistURL
+        }
+        if let customURL = customCloudServerURL?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty {
+            return customURL
+        }
+        if AppEnvironment.isCommunityDistribution(infoDictionary: infoDictionary) {
+            return nil
+        }
+        return SelfHostEndpointConfig.defaultServerURL
     }
 
     static func fetchDictionaryBackupItems(appState: AppState) -> [CloudBackupBundle.DictionaryBackupItem] {

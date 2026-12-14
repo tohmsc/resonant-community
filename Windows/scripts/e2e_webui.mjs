@@ -6,8 +6,15 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 let playwrightPkg;
+// Playwright stays out of the WebUI lockfile (like CI). `setup_e2e.ps1` installs it
+// once into %LOCALAPPDATA%\resonant-pw, which is looked up here by default.
+const localPw = process.env.LOCALAPPDATA
+  ? path.join(process.env.LOCALAPPDATA, "resonant-pw", "node_modules")
+  : null;
 for (const candidate of [
   process.env.PLAYWRIGHT_MODULE_PATH,
+  localPw && path.join(localPw, "playwright-core"),
+  localPw && path.join(localPw, "playwright"),
   "playwright",
   "playwright-core",
 ].filter(Boolean)) {
@@ -17,7 +24,9 @@ for (const candidate of [
   } catch {}
 }
 if (!playwrightPkg) {
-  console.error("Could not resolve playwright or playwright-core. Set PLAYWRIGHT_MODULE_PATH.");
+  console.error(
+    "Could not resolve playwright or playwright-core. Run Windows/scripts/setup_e2e.ps1 once, or set PLAYWRIGHT_MODULE_PATH.",
+  );
   process.exit(1);
 }
 const { chromium } = playwrightPkg;
@@ -78,9 +87,11 @@ function windowsBridgeInitScript() {
     showInDock: true,
     launchAtLogin: false,
     betaUpdates: false,
-    dictationAtBottom: false,
-    dictationIndicatorStyle: "notch",
-    bottomPillLayout: "classic",
+    dictationAtBottom: true,
+    dictationIndicatorStyle: "bottomPill",
+    glassOnlyIndicators: true,
+    labsAllIndicatorsEnabled: false,
+    bottomPillLayout: "glass",
     glassOrbSize: "medium",
     glassOrbTint: "clear",
     glassOrbOpacity: 1,
@@ -757,12 +768,91 @@ try {
       state: "recording",
       level: 0.72,
       hue: 0.6,
-      bottomPillLayout: "classic",
+      bottomPillLayout: "glass",
       previewText: "The invoice is $250 for 21 seats"
     });
   });
   await indPage.waitForTimeout(250);
   await indPage.screenshot({ path: path.join(outDir, "webui_12_indicator_pill.png"), omitBackground: false });
+
+  // The Glass Pill's menus come out on hover, and choosing a microphone reaches the app.
+  await indPage.evaluate(() => {
+    window.__sent = [];
+    window.chrome = { ...window.chrome, webview: { postMessage: (m) => window.__sent.push(JSON.parse(m)) } };
+    window.__resonantIndicatorUpdate?.({
+      kind: "dictation", style: "bottomPill", state: "recording", level: 0.6, bottomPillLayout: "glass", modelMaker: "nvidia",
+      micSelection: "a", availableMics: [{ id: "a", name: "Shure MV7" }, { id: "b", name: "Realtek Microphone Array" }],
+    });
+  });
+  await indPage.waitForTimeout(400);
+  await indPage.hover("#gp-slot");
+  await indPage.waitForTimeout(600);
+  await indPage.click('[data-gp-mic="b"]');
+  const picked = await indPage.evaluate(() => window.__sent.find((m) => m.indicatorAction === "mic.select")?.micId);
+  if (picked !== "b") throw new Error(`Glass Pill mic menu: expected mic.select for "b", got ${picked}`);
+  await indPage.evaluate(() => { for (const b of document.querySelectorAll("[data-gp-mic]")) b.click(); });
+  const gp = {
+    send: (over) => indPage.evaluate((o) => window.__resonantIndicatorUpdate?.({
+      kind: "dictation", style: "bottomPill", state: "recording", mode: "dictation", level: 0.5, bottomPillLayout: "glass", modelMaker: "nvidia",
+      micName: "Shure MV7", micSelection: "a", availableMics: [{ id: "a", name: "Shure MV7" }, { id: "b", name: "Realtek Microphone Array" }], ...o,
+    }), over ?? {}),
+    sent: (key) => indPage.evaluate((k) => window.__sent.filter((m) => k in m).map((m) => m[k]), key),
+    expect: (what, got, want) => {
+      if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`Glass Pill ${what}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
+    },
+  };
+  gp.expect("closing menu takes no second click", (await gp.sent("indicatorAction")).filter((a) => a === "mic.select").length, 1);
+
+  // The app hears when a menu opens, so Esc can close it and leave the recording alone.
+  gp.expect("menu open/closed messages", await gp.sent("indicatorMenuOpen"), [true, false]);
+  await indPage.mouse.move(5, 5);
+  await gp.send({ micSelection: "b", micPending: true });
+  await indPage.waitForTimeout(400);
+  await indPage.hover("#gp-slot");
+  await indPage.waitForTimeout(600);
+  gp.expect("pending microphone note", await indPage.textContent(".gp-note"), "Switches when you next start talking");
+  await indPage.evaluate(() => window.__resonantIndicatorCloseMenu());
+  await indPage.mouse.move(...(await indPage.locator("#gp-slot").boundingBox().then((b) => [b.x + 6, b.y + 6])));
+  await indPage.waitForTimeout(500);
+  gp.expect("menu stays shut under a resting pointer", await indPage.isHidden("#gp-menu"), true);
+  gp.expect("menu messages after Esc", (await gp.sent("indicatorMenuOpen")).at(-1), false);
+
+  // A model that isn't downloaded is listed, but can't pull the user out of their app.
+  await indPage.hover("#gp-disc");
+  await indPage.evaluate(() => window.__resonantIndicatorModels([
+    { id: "x", name: "Parakeet v3", maker: "nvidia", isActive: true, isDownloaded: true },
+    { id: "y", name: "Cohere Transcribe 2", maker: "cohere", isDownloaded: false, sizeLabel: "1.9 GB" },
+  ]));
+  await indPage.waitForTimeout(600);
+  gp.expect("undownloaded model row", await indPage.locator(".gp-opt").nth(1).isDisabled(), true);
+  // Deleting a model in Settings reaches a menu that is already showing it.
+  const modelRows = (isDownloaded) => indPage.evaluate((isDownloaded) => window.__resonantIndicatorModels([
+    { id: "x", name: "Parakeet v3", maker: "nvidia", isActive: true, isDownloaded: true },
+    { id: "y", name: "Cohere Transcribe 2", maker: "cohere", isDownloaded, sizeLabel: "1.9 GB" },
+  ]), isDownloaded);
+  for (const isDownloaded of [true, false]) {
+    await modelRows(isDownloaded);
+    await indPage.waitForTimeout(200);
+    gp.expect(`model row, downloaded: ${isDownloaded}`, await indPage.locator(".gp-opt").nth(1).isDisabled(), !isDownloaded);
+  }
+
+  // A running agent can be stopped from the pill.
+  await indPage.mouse.move(5, 5);
+  await gp.send({ state: "transcribing", mode: "command" });
+  gp.expect("no cancel before the agent starts", await indPage.isHidden("#gp-slot"), true);
+  await gp.send({ state: "processing", mode: "command", commandAgentName: "Claude", commandStepNote: "Reading files" });
+  await indPage.waitForTimeout(400);
+  await indPage.click("#gp-slot");
+  gp.expect("cancel command", (await gp.sent("indicatorAction")).at(-1), "command.cancel");
+
+  // A problem reports that it is being used, then that it is not.
+  await indPage.mouse.move(5, 5);
+  await gp.send({ state: "error", errorMessage: "No input device found", errorActionLabel: "Choose microphone", errorActionKind: "openAudioSettings" });
+  await indPage.waitForTimeout(700);
+  await indPage.hover(".gp-fix");
+  await indPage.mouse.move(5, 5);
+  await indPage.waitForTimeout(100);
+  gp.expect("problem in-use messages", await gp.sent("indicatorInUse"), [true, false]);
 
   await indPage.evaluate(() => {
     window.__resonantIndicatorUpdate?.({
@@ -777,6 +867,37 @@ try {
   });
   await indPage.waitForTimeout(250);
   await indPage.screenshot({ path: path.join(outDir, "webui_13_indicator_orb.png"), omitBackground: false });
+
+  // Idle model download / loading rows. These render without a desktop session,
+  // unlike `resonant.exe --e2e-visual-tour`, so the nightly always gets them.
+  const transferStates = [
+    {
+      file: "webui_14_indicator_model_download.png",
+      transfer: { modelName: "Parakeet TDT 0.6B v3", statusText: "Downloading Parakeet TDT 0.6B v3…", detailText: "Preparing files…", progress: 0.62, isLoading: false },
+    },
+    {
+      file: "webui_15_indicator_model_loading.png",
+      transfer: { modelName: "Parakeet TDT 0.6B v3", statusText: "Loading Parakeet TDT 0.6B v3…", isLoading: true },
+    },
+  ];
+  for (const { file, transfer } of transferStates) {
+    await indPage.evaluate((modelTransfer) => {
+      window.__resonantIndicatorUpdate?.({
+        kind: "dictation",
+        style: "bottomPill",
+        state: "idle",
+        level: 0,
+        bottomPillLayout: "glass",
+        modelTransfer,
+      });
+    }, transfer);
+    await indPage.waitForTimeout(250);
+    const bar = await indPage.locator("[role='progressbar']:visible").count();
+    if (bar < 1) {
+      throw new Error(`${file}: expected a visible role=progressbar for the model transfer row`);
+    }
+    await indPage.screenshot({ path: path.join(outDir, file), omitBackground: false });
+  }
   await indPage.close();
 
   if (errors.length > 0) {

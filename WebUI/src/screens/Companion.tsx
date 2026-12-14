@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { call, isNative, onPush } from "../bridge";
 import { MicPicker } from "../components/MeetingPanel";
-import { BrandMark } from "../components/AppLogo";
 import { Icons } from "../components/Icons";
 import { autoStopHeadline, autoStopLeft, liveElapsed, notesDraft, useMeetings } from "../meetings";
-import { isWindowsPlatform } from "../platform";
 
 // Compact floating meeting companion:
 // - detect: non-focus-stealing prompt card when a call starts
@@ -39,22 +37,6 @@ function useMeetingLevel(active: boolean): { me: number; them: number } {
   return lv;
 }
 
-function MeterBars({ level, paused }: { level: number; paused: boolean }) {
-  const clamped = paused ? 0 : Math.max(0, Math.min(1, level));
-  const bars = [
-    Math.round(28 + clamped * 52),
-    Math.round(36 + clamped * 64),
-    Math.round(24 + clamped * 46),
-  ];
-  return (
-    <span className={"comp-bars" + (paused ? " paused" : "")} aria-hidden="true">
-      {bars.map((pct, idx) => (
-        <i key={idx} style={{ transform: `scaleY(${(pct / 100).toFixed(2)})` }} />
-      ))}
-    </span>
-  );
-}
-
 function DetectCard({ onDismiss }: { onDismiss: () => void }) {
   const { data, busy, actionError, focus, focusStatus, record, join, joinAndRecord, continueMeeting, keepRecording } = useMeetings();
   const live = data?.live;
@@ -65,9 +47,9 @@ function DetectCard({ onDismiss }: { onDismiss: () => void }) {
   const appName = live?.appName ?? null;
   const joinUrl = isDetecting ? (live?.detectUrl ?? null) : (matchingFocus?.url ?? null);
   const targetEventId = isDetecting ? (live?.eventId ?? undefined) : matchingFocus?.id;
-  const continuingId = !isWindowsPlatform()
-    ? (isDetecting ? (live?.continuingMeetingId ?? null) : (matchingFocus?.recordedMeetingId ?? null))
-    : null;
+  const continuingId = isDetecting
+    ? (live?.continuingMeetingId ?? null)
+    : (matchingFocus?.recordedMeetingId ?? null);
   const continuingTitle = isDetecting
     ? (live?.continuingMeetingTitle ?? title)
     : (matchingFocus?.title ?? title);
@@ -78,33 +60,12 @@ function DetectCard({ onDismiss }: { onDismiss: () => void }) {
     return () => removeEventListener("keydown", onKey);
   }, [onDismiss]);
 
-  if (isError && live) {
-    return (
-      <div className="comp-detect is-err" role="alertdialog" aria-labelledby="detect-question">
-        <div className="comp-detect-w">
-          <span className="comp-detect-q" id="detect-question">{title}</span>
-          <span className="comp-detect-sub" title={live.error ?? "Recording failed"}>
-            <span className="ttl">{live.error ?? "Recording failed"}</span>
-          </span>
-        </div>
-        <div className="comp-detect-a">
-          <button type="button" className="btn p sm" onClick={() => void keepRecording()} disabled={busy}>
-            Retry
-          </button>
-          <button
-            type="button"
-            className="comp-x"
-            onClick={onDismiss}
-            disabled={busy}
-            aria-label="Dismiss"
-            title="Dismiss (Esc)"
-          >
-            <Icons.x />
-          </button>
-        </div>
-      </div>
-    );
-  }
+  const isErr = Boolean(isError && live);
+  const displayTitle = continuingId ? continuingTitle : title;
+  const primaryLabel = continuingId ? (joinUrl ? "Join + Continue" : "Continue") : (joinUrl ? "Join + Record" : "Record");
+  const cardTitle = isErr ? title : !continuingId && title === "Meeting" && appName ? `${appName} meeting` : displayTitle;
+  const statusKind = continuingId ? "Rejoined" : isDetecting ? "Detected" : "Starting now";
+  const cardSub = isErr ? (live?.error ?? "Recording failed") : appName && appName !== cardTitle && cardTitle !== `${appName} meeting` ? appName : null;
 
   const handleAction = () => {
     if (continuingId) {
@@ -124,49 +85,46 @@ function DetectCard({ onDismiss }: { onDismiss: () => void }) {
 
   return (
     <div
-      className="comp-detect"
+      className={"comp-detect" + (isErr ? " is-err" : "") + (!isErr && actionError ? " has-err" : "")}
       role="alertdialog"
       aria-labelledby="detect-question"
-      aria-describedby="detect-title"
+      aria-describedby={cardSub ? "detect-sub" : "detect-eyebrow"}
     >
-      <div className="comp-detect-w">
-        <span className="comp-detect-q" id="detect-question">
-          {continuingId ? "Rejoined meeting — continue recording?" : "Meeting available — record it?"}
+      <div className="comp-detect-head comp-cap">
+        <span className="comp-detect-disc" aria-hidden="true">
+          {isErr ? (
+            <svg viewBox="0 0 16 16" width={12} height={12} fill="currentColor">
+              <path d="M7.13 2.5a1 1 0 0 1 1.74 0l5.2 9.1A1 1 0 0 1 13.2 13.1H2.8a1 1 0 0 1-.87-1.5l5.2-9.1ZM8 5.6a.75.75 0 0 0-.75.75v2.6a.75.75 0 0 0 1.5 0v-2.6A.75.75 0 0 0 8 5.6Zm0 5.9a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z" />
+            </svg>
+          ) : (
+            <span className="comp-d-dot" />
+          )}
         </span>
-        <span className="comp-detect-sub" id="detect-title" title={continuingId ? continuingTitle : title}>
-          <BrandMark source={joinUrl ? { url: joinUrl } : { appName }} size={13} fallback={<Icons.meeting />} />
-          <span className="ttl">{continuingId ? continuingTitle : title}</span>
-          {appName && <span className="app">· {appName}</span>}
-        </span>
-      </div>
-      <div className="comp-detect-a">
-        <button type="button" className="btn p sm" onClick={handleAction} disabled={busy}>
-          <span className="mp-dot" />
-          {continuingId ? (joinUrl ? "Join + Continue" : "Continue") : (joinUrl ? "Join + Record" : "Record")}
-        </button>
-        {continuingId && (
-          <button
-            type="button"
-            className="btn s sm"
-            onClick={() => void record(targetEventId, { forceNew: true })}
-            disabled={busy}
-          >
-            Start new
-          </button>
-        )}
-        <button
-          type="button"
-          className="comp-x"
-          onClick={onDismiss}
-          disabled={busy}
-          aria-label="Not now"
-          aria-keyshortcuts="Escape"
-          title="Not now (Esc)"
-        >
+        <span className="comp-detect-eyebrow" id="detect-eyebrow">{isErr ? "Recording failed" : statusKind}</span>
+        <button type="button" className="comp-x" onClick={onDismiss} disabled={busy} aria-label={isErr ? "Dismiss" : "Not now"} aria-keyshortcuts="Escape">
           <Icons.x />
         </button>
       </div>
-      {actionError && <p className="mp-alert" role="alert">{actionError}</p>}
+      <div className="comp-detect-w comp-cap">
+        <span className="comp-detect-q" id="detect-question">{cardTitle}</span>
+        {cardSub && <span className="comp-detect-sub" id="detect-sub">{cardSub}</span>}
+      </div>
+      <div className="comp-detect-a">
+        <button type="button" className="comp-d-btn pri comp-cap" onClick={isErr ? () => void keepRecording() : handleAction} disabled={busy}>
+          <span className="comp-d-ico" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width={12} height={12} fill={isErr || joinUrl ? "none" : "currentColor"} stroke={isErr || joinUrl ? "currentColor" : "none"} strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round">
+              <path d={isErr ? "M12.6 8.2A4.6 4.6 0 1 1 11 4.6M11.6 2.4v2.8H8.8" : joinUrl ? "M5 11l6-6M6.5 5H11v4.5" : "M5.5 3.8l6.8 4.2-6.8 4.2V3.8z"} />
+            </svg>
+          </span>
+          {isErr ? "Retry" : primaryLabel}
+        </button>
+        {!isErr && continuingId && (
+          <button type="button" className="comp-d-btn sec comp-cap" onClick={() => void record(targetEventId, { forceNew: true })} disabled={busy}>
+            Start new
+          </button>
+        )}
+      </div>
+      {!isErr && actionError && <p className="comp-detect-err comp-cap" role="alert">{actionError}</p>}
     </div>
   );
 }
@@ -191,12 +149,6 @@ function GlassBars({ me, them, paused }: { me: number; them: number; paused: boo
       {GLASS_BAR_REACH.map((k, i) => <i key={i} style={{ "--k": k } as React.CSSProperties} />)}
     </span>
   );
-}
-
-/** Which tab the dock shows: the glass tab on the Mac, where it is the one
- *  meeting indicator; the classic pill elsewhere. */
-function DockPill(props: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
-  return isWindowsPlatform() ? <ClassicDockPill {...props} /> : <GlassDockPill {...props} />;
 }
 
 /** The meeting tab on the same principles as the dictation Glass pill:
@@ -292,111 +244,6 @@ function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-m
             </button>
           </span>
           {stopButton}
-        </>
-      )}
-    </div>
-  );
-}
-
-function ClassicDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
-  const { data, busy, now, recording, stop, togglePause, keepRecording } = useMeetings();
-  const live = data?.live;
-  const paused = Boolean(live?.paused);
-  const stopIn = recording ? autoStopLeft(live, now) : null;
-  const level = useMeetingLevel(recording && !paused);
-  const down = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
-
-  const onPointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
-    down.current = { x: e.screenX, y: e.screenY, dragging: false };
-  };
-  const onPointerMove = (e: React.PointerEvent) => {
-    const d = down.current;
-    if (!d || d.dragging) return;
-    if (Math.abs(e.screenX - d.x) + Math.abs(e.screenY - d.y) > 4) {
-      d.dragging = true;
-      if (isNativeRuntime()) void call("window.drag");
-    }
-  };
-  const onPointerUp = (e: React.PointerEvent) => {
-    const d = down.current;
-    down.current = null;
-    if (d && !d.dragging && !(e.target as HTMLElement).closest("button")) {
-      setMode("panel");
-    }
-  };
-  const onPointerCancel = () => { down.current = null; };
-
-  const title = live?.title ?? "Meeting";
-
-  return (
-    <div
-      className={"comp-pill" + (recording ? " is-rec" : "") + (paused ? " is-paused" : "")}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={onPointerCancel}
-      aria-label={`Recording ${title}`}
-    >
-      {stopIn != null ? (
-        <>
-          <span className="comp-countdown" role="timer" aria-live="off">Stops in {stopIn}s</span>
-          <span className="comp-pill-sp" />
-          <button
-            type="button"
-            className="comp-pill-keep"
-            onClick={() => void keepRecording()}
-            disabled={busy}
-            title="The call ended. Keep recording anyway."
-          >
-            Keep
-          </button>
-          <button
-            type="button"
-            className="comp-pill-stop"
-            onClick={() => void stop()}
-            disabled={busy}
-            aria-label="Stop recording"
-            title="Stop recording"
-          >
-            <span className="sq" aria-hidden="true" />
-          </button>
-        </>
-      ) : (
-        <>
-          <span className={"mc-rec" + (paused ? " paused" : "")} aria-hidden="true" />
-          <span className="comp-time">{live ? liveElapsed(live, now) : "0:00"}</span>
-          <MeterBars level={Math.max(level.me, level.them)} paused={paused} />
-          <span className="comp-pill-sp" />
-          <button
-            type="button"
-            className="comp-ico"
-            onClick={() => void togglePause()}
-            disabled={busy}
-            aria-label={paused ? "Resume recording" : "Pause recording"}
-            title={paused ? "Resume recording" : "Pause recording"}
-          >
-            {paused ? <Icons.play /> : <Icons.pause />}
-          </button>
-          <button
-            type="button"
-            className="comp-pill-stop"
-            onClick={() => void stop()}
-            disabled={busy}
-            aria-label="Stop recording"
-            title="Stop recording"
-          >
-            <span className="sq" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="comp-ico"
-            onClick={() => setMode("panel")}
-            aria-label="Meeting controls"
-            title="Meeting controls"
-          >
-            <Icons.chevDown />
-          </button>
         </>
       )}
     </div>
@@ -609,7 +456,7 @@ export function Companion() {
         ? <ControlPopover setMode={setMode} />
         : mode === "detect"
           ? <DetectCard onDismiss={handleDismissPrompt} />
-          : <DockPill setMode={setMode} />}
+          : <GlassDockPill setMode={setMode} />}
     </div>
   );
 }
